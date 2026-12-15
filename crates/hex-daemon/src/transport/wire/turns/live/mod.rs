@@ -340,7 +340,7 @@ impl Host {
                         vec![agent::ToolDefinition {
                             name: "count".into(),
                             schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-                        }]
+                        },tool::question_tool()]
                     },
                 }),
                 core::BackendTransport::DirectLlm,
@@ -424,6 +424,9 @@ impl Host {
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
         self.lease.take();
+        if let Some(audit)=observed.effort{
+            require(audit.requested==audit.encoded)?;
+        }
         if native {
             let group = self.token.group_exit().ok_or(Error::OutcomeUnknown)?;
             require(
@@ -497,6 +500,7 @@ pub(in crate::transport::wire) fn generate(
         },
     };
     let lane = Lane {
+        power:None,manual_effort:None,
         draft: Some(id),
         online: true,
         sent: None,

@@ -85,6 +85,8 @@ fn encode_frame(bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    DepositCredential {receipt_id:Uuid,binding_digest:[u8;32]},
+    AttestHumanApproval {kind:String,target_id:String,resource_digest:[u8;32],expected_rev_or_pin:String,decision_digest:[u8;32]},
     Group(Vec<BotId>),
     WorkspaceGroup(Vec<BotId>),
     Begin(SessionId, BotId),
@@ -125,6 +127,8 @@ pub enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
+    CredentialDeposited{fingerprint_redacted:String},
+    ApprovalAttested(Uuid),
     Stopped(Termination),
     Revoked(Revocation),
     Capabilities(crate::platform::Capabilities),
@@ -277,6 +281,9 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    receipts:wire::receipts::Book,
+    drafts:wire::services::Drafts,
+    runtime_state: wire::w3_runtime::State,
     resources: wire::Resources,
     host: HostServices,
     online: Option<wire::Online>,
@@ -288,7 +295,7 @@ struct Kernel {
     turns: wire::Engine,
     epoch: hex_protocol::SafeU64,
     cleanup_check: fn() -> bool,
-    vault: crate::platform::Vault<crate::platform::LocalStore>,
+    vault: Arc<crate::platform::Vault<crate::platform::LocalStore>>,
     accounts: std::sync::Mutex<std::collections::HashMap<BackendId, onboarding::Account>>,
     composer: Option<wire::Generator>,
     plans: wire::Plans,
@@ -381,6 +388,13 @@ impl Kernel {
                             }),
                         )?;
                     }
+                }
+                Ok(Request::DepositCredential {receipt_id,binding_digest})=>{
+                    let sealed=zeroize::Zeroizing::new(io.receive()?);
+                    send(io,&self.deposit(s,receipt_id,binding_digest,sealed).unwrap_or(Reply::Rejected))?;
+                }
+                Ok(Request::AttestHumanApproval{kind,target_id,resource_digest,expected_rev_or_pin,decision_digest})=>{
+                    send(io,&self.attest(s,kind,target_id,resource_digest,expected_rev_or_pin,decision_digest).unwrap_or(Reply::Rejected))?;
                 }
                 Ok(Request::ReadGuide) => runtime.read_guide(io)?,
                 Ok(Request::WriteGuide) => runtime.input(io, None)?,
@@ -569,7 +583,7 @@ pub fn serve_observed_loopback(
         Some(LiveSource::Live(providers)),
     )
 }
-pub use wire::{HostServices, HumanReview};
+pub use wire::{HostServices, HumanReview,w3_runtime::UpdateRelease,w3_work::{TurnEdit,TurnEditRequest}};
 pub fn serve_host(root: &Path, key: [u8; 32], services: HostServices) -> Result<()> {
     serve_configured(
         root,
@@ -630,15 +644,16 @@ fn serve_configured(
     let logs = logs::Logs::new(root, enabled, main.clone())?;
     let changes = wire::Changes::default();
     cua.attach(changes.clone())?;
+    let vault=Arc::new(crate::platform::Vault::new(store));
     let mut host = HostServices::default();
     let (generator, providers) = match generator {
         Some(LiveSource::Host(services)) => {
             host = *services;
-            (None, Default::default())
+            (None, wire::Providers::stored(key,&main,vault.clone(),std::mem::take(&mut host.efforts))?)
         }
         Some(LiveSource::Live(p)) => (None, p),
         Some(LiveSource::Socket(s)) => (Some(s), Default::default()),
-        None => (None, Default::default()),
+        None => (None, wire::Providers::stored(key,&main,vault.clone(),vec![])?),
     };
     providers.install(&main)?;
     let composer = generator
@@ -648,7 +663,9 @@ fn serve_configured(
     let _reaper = crate::scm::Reaper::start(main.clone())?;
     let resources = wire::Resources::default();
     resources.browser.prepare(root)?;
+    let runtime_state=wire::w3_runtime::State::load(&main)?;
     let kernel = Arc::new(Kernel {
+        receipts:Default::default(),drafts:Default::default(),
         resources,
         host,
         epoch,
@@ -660,8 +677,9 @@ fn serve_configured(
             changes.clone(),
             logs,
             telemetry.clone(),
-            providers.clone(),
+            providers.clone(),runtime_state.clone(),
         )?,
+        runtime_state,
         online: wire::Online::new(
             main.clone(),
             changes.clone(),
@@ -671,7 +689,7 @@ fn serve_configured(
         providers,
         changes,
         cleanup_check,
-        vault: crate::platform::Vault::new(store),
+        vault,
         accounts: Default::default(),
         plans: Default::default(),
         composer,
@@ -695,6 +713,8 @@ fn serve_configured(
         if nix::unistd::getppid() != launcher {
             break;
         }
+        kernel.runtime_state.tick(&kernel.changes);
+        kernel.expire_deposits(false)?;
         match poll(&mut fds, 250_u16) {
             Ok(0) => continue,
             Err(nix::errno::Errno::EINTR) => continue,
@@ -724,7 +744,7 @@ fn serve_configured(
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();
     }
-    Ok(())
+    kernel.expire_deposits(true)
 }
 
 use crate::ids::*;
@@ -896,6 +916,8 @@ impl Request {
             Login(id) => ((*id).into(), Op::Login),
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
+            DepositCredential{receipt_id,..} => (*receipt_id,Op::Keychain),
+            AttestHumanApproval{..}=>(subject,Op::Write),
             Enrollment(id) | SaveSecret(id) | DeleteSecret(id) | Revoke(id) => {
                 ((*id).into(), Op::Keychain)
             }

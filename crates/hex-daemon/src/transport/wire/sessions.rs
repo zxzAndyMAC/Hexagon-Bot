@@ -48,6 +48,7 @@ pub(super) fn append(
         timestamp_ms,
         kind,
     };
+    w3_work::observe(db, s, &entry)?;
     let body = json(&entry)?;
     valid(body.len() <= 32768)?;
     db.execute(
@@ -163,8 +164,8 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                     entries,
                     active_turns: turns::active(db, &session_id)?,
                     active_cua: None,
-                    context_usage: None,
-                    proposed_plans: Vec::new(),
+                    context_usage: Some(w3_work::usage(db, &session_id)?),
+                    proposed_plans: w3_work::plans(db, &session_id)?,
                 }),
             })
         }

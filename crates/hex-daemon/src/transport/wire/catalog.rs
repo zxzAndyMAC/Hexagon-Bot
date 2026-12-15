@@ -100,7 +100,7 @@ pub(super) fn save_bot(
             }),
     )?;
     let ts = now()?;
-    let bot = Bot {
+    let mut bot = Bot {
         bot_id: id.unwrap_or_else(|| BotId::new(fresh())),
         display_name,
         color_token,
@@ -118,6 +118,7 @@ pub(super) fn save_bot(
             .as_ref()
             .map_or_else(LookAroundConfig::default, |b| b.look_around.clone()),
     };
+    w3_bots::validate_bot(db,&mut bot)?;
     bot.save(db)?;
     Ok(bot)
 }
@@ -130,8 +131,9 @@ pub(super) fn save_chain(
 ) -> Result<FallbackChain> {
     label(&name)?;
     valid((1..=32).contains(&slots.len()))?;
+    let mut updated_at_ms=now()?;
     if let Some(id) = &id {
-        FallbackChain::get(db, id)?;
+        updated_at_ms=updated_at_ms.max(FallbackChain::get(db,id)?.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
         require(
             shared
                 || Bot::all(db)?
@@ -159,7 +161,7 @@ pub(super) fn save_chain(
         name,
         shared,
         slots,
-        updated_at_ms: now()?,
+        updated_at_ms,
     };
     chain.save(db)?;
     Ok(chain)
@@ -276,6 +278,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
                         |s| matches!(&s.target,SessionTarget::DirectBot{bot_id:id} if *id==bot_id),
                     ),
             )?;
+            w3_bots::delete_bot(db,&bot_id)?;
             Bot::remove(db, &bot_id)?;
             A::BotDeleted { bot_id }
         }

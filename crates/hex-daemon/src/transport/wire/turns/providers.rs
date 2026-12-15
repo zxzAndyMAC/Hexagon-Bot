@@ -51,6 +51,7 @@ struct Grant {
     composer: bool,
 }
 enum Binding {
+    Service(Box<ServiceView>,ModelDescriptor,Option<Uuid>),
     Native(NativeProfile),
     Loopback(SocketAddr, Option<u64>),
     Https(String, Uuid, u64),
@@ -76,12 +77,15 @@ pub struct LoopbackControls {
     pub clock: Arc<std::sync::atomic::AtomicU64>,
     pub hook: Arc<dyn Fn(LoopbackStage) -> Result<()> + Send + Sync>,
 }
+type Evidence = (ServiceId,SafeU64,hex_agent::ConfirmedEffort);
 struct Policy {
+    efforts:Arc<Vec<Evidence>>,
     registry: admission::Registry,
     controls: Option<LoopbackControls>,
     gate: AuthGate,
     session: Session,
-    routes: Vec<Route>,
+    routes: std::sync::RwLock<Vec<Arc<Route>>>,
+    vault: Option<Arc<crate::platform::Vault<crate::platform::LocalStore>>>,
 }
 #[derive(Clone, Default)]
 pub(in crate::transport) struct Providers(Option<Arc<Policy>>);
@@ -137,14 +141,14 @@ impl Providers {
             controls: None,
             gate,
             session,
-            routes,
+            routes:std::sync::RwLock::new(routes.into_iter().map(Arc::new).collect()),vault:None,efforts:Default::default(),
         }))))
     }
-    pub(in crate::transport) fn all(&self) -> &[Route] {
-        self.0.as_ref().map_or(&[], |p| p.routes.as_slice())
+    pub(in crate::transport) fn all(&self) -> Vec<Arc<Route>> {
+        self.0.as_ref().and_then(|p|p.routes.read().ok().map(|r|r.clone())).unwrap_or_default()
     }
-    pub(in crate::transport) fn route(&self, id: &BackendId) -> Option<&Route> {
-        self.all().iter().find(|r| r.id == *id)
+    pub(in crate::transport) fn route(&self, id: &BackendId) -> Option<Arc<Route>> {
+        self.0.as_ref()?.routes.read().ok()?.iter().find(|r| r.id == *id).cloned()
     }
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
@@ -171,6 +175,7 @@ impl Providers {
         &self,
         id: &BackendId,
         guard: &mut zeroize::Zeroizing<Vec<u8>>,
+        effort: Option<&str>,
     ) -> Result<Transport> {
         let policy = self.0.as_ref().ok_or(Error::Denied)?;
         let scope = parse(id.as_str())?;
@@ -180,6 +185,12 @@ impl Providers {
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
         let binding = match &r.binding {
+            Binding::Service(v,_,Some(key))=>{
+                *guard=policy.vault.as_ref().ok_or(Error::Denied)?.read_at(&crate::platform::Host::new(gate,session),*key)?;
+                let value=std::str::from_utf8(guard).map_err(|_|Error::Denied)?;
+                HttpBinding::https(r.api,&v.endpoint_display,value.into())
+            }
+            Binding::Service(_,_,None)=>return Err(Error::Rpc(ErrorCode::BackendUnavailable)),
             Binding::Native(p) => {
                 let install = p.verify()?;
                 gate.consume(session, scope, Op::Run, run)?;
@@ -200,7 +211,9 @@ impl Providers {
         }
         .map_err(|_| Error::Denied)?;
         gate.consume(session, scope, Op::Run, run)?;
-        Ok(Transport::Http(binding))
+        let requested=r.effort(effort)?;
+        let confirmed=if requested.is_some(){Some(selection::confirmation(r.api,&r.model,r.spec())?)}else{None};
+        Ok(Transport::Http(binding.with_effort(requested,confirmed)))
     }
 }
 
@@ -286,14 +299,14 @@ impl Providers {
             controls: None,
             gate,
             session,
-            routes: vec![Route {
+            vault:None,efforts:Default::default(),routes:std::sync::RwLock::new(vec![Arc::new(Route {
                 id: BackendId::new(profile.id.to_string()),
                 model: "native".into(),
                 pool: profile.id.to_string(),
                 composer: false,
                 api: Api::OpenAiChat,
                 binding: Binding::Native(profile),
-            }],
+            })]),
         }))))
     }
 }
@@ -312,7 +325,8 @@ impl Route {
                 Ready::Ready,
                 core::ProtocolAxis::Unknown,
             )),
-            Binding::Loopback(..) => {
+            Binding::Service(_,_,Some(_))=>Ok((Auth::Authenticated, Ready::Ready, core::ProtocolAxis::Unknown)),
+            Binding::Service(_,_,None)|Binding::Loopback(..) => {
                 Ok((Auth::NotRequired, Ready::Ready, core::ProtocolAxis::Unknown))
             }
             _ => Err(Error::Denied),
@@ -324,7 +338,8 @@ impl Route {
                 Ok(e) => (AuthState::Authenticated, Some(e.version)),
                 Err(_) => (AuthState::Unknown, None),
             },
-            Binding::Loopback(..) => (AuthState::NotRequired, None),
+            Binding::Service(_,_,Some(_))=>(AuthState::Configured,None),
+            Binding::Service(_,_,None)|Binding::Loopback(..) => (AuthState::NotRequired, None),
             Binding::Https(..) if self.readiness().is_ok() => (AuthState::Authenticated, None),
             _ => (AuthState::Unknown, None),
         }
@@ -332,8 +347,8 @@ impl Route {
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
         match self.binding {
-            Binding::Loopback(..) => Ok(DraftSource::Fixture),
-            Binding::Https(..) => Ok(DraftSource::Https(self.api)),
+            Binding::Service(_,_,None)|Binding::Loopback(..) => Ok(DraftSource::Fixture),
+            Binding::Service(_,_,Some(_))|Binding::Https(..) => Ok(DraftSource::Https(self.api)),
             Binding::Native(_) => Err(Error::Denied),
         }
     }
@@ -384,6 +399,7 @@ impl Providers {
     pub(super) fn binding_stamp(&self, id: &BackendId) -> Result<String> {
         let r = self.route(id).ok_or(Error::Denied)?;
         let descriptor = match &r.binding {
+            Binding::Service(v,_,key)=>json(&("service",&v.id,v.rev,&v.endpoint_display,key))?,
             Binding::Https(url, key, until) => json(&("https", url, key, until))?,
             Binding::Loopback(addr, until) => json(&("fixture", addr, until))?,
             Binding::Native(p) => json(&("native", p.pin, &p.approved_version))?,
@@ -391,7 +407,7 @@ impl Providers {
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
         Ok(core::sha256(data.as_bytes()).to_hex())
     }
-    pub(super) fn valid_now(&self, id: &BackendId) -> Result<()> {
+    pub(in crate::transport::wire) fn valid_now(&self, id: &BackendId) -> Result<()> {
         let r = self.route(id).ok_or(Error::Denied)?;
         match &r.binding {
             Binding::Https(_, _, until) => require(now()?.get() < *until),
@@ -403,6 +419,52 @@ impl Providers {
                 require(current < *until)
             }
             _ => Ok(()),
+        }
+    }
+}
+
+impl Providers {
+    pub(in crate::transport) fn stored(key:[u8;32],store:&Store,vault:Arc<crate::platform::Vault<crate::platform::LocalStore>>,efforts:Vec<Evidence>)->Result<Self>{
+        let gate=AuthGate::new(key);
+        let challenge=gate.challenge()?;
+        let proof=crate::auth::AppKey::new(key).prove(challenge.bytes());
+        let session=gate.accept(challenge,&proof)?;
+        let efforts=Arc::new(efforts);
+        let evidence=efforts.clone();
+        let routes=store.db.call(move|db|services::routes(db,&evidence))?;
+        Ok(Self(Some(Arc::new(Policy{efforts,registry:Default::default(),controls:None,gate,session,routes:std::sync::RwLock::new(routes),vault:Some(vault)}))))
+    }
+    pub(in crate::transport::wire) fn dynamic(&self)->bool{
+        self.0.as_ref().is_some_and(|p|p.vault.is_some())
+    }
+    pub(in crate::transport::wire) fn commit(&self,tx:rusqlite::Transaction<'_>)->Result<()>{
+        let policy=self.0.as_ref().filter(|p|p.vault.is_some()).ok_or(Error::Denied)?;
+        let next=services::routes(&tx,&policy.efforts)?;
+        let mut routes=policy.routes.write().map_err(|_|Error::Denied)?;
+        // No dispatcher can acquire the new binding until SQLite has committed it.
+        tx.commit()?;
+        *routes=next;
+        Ok(())
+    }
+}
+impl Route {
+    pub(in crate::transport::wire) fn service(id:BackendId,v:ServiceView,m:ModelDescriptor,key:Option<Uuid>,composer:bool)->Result<Self>{
+        let api=services::api(v.protocol)?;
+        let urls=hex_agent::provider_url::preview(api,&v.endpoint_display).map_err(|_|Error::Invalid)?;
+        let local=hex_agent::provider_loopback::is_loopback(&v.endpoint_display);
+        if urls.inference!=v.endpoint_display || local!=key.is_none() || local!=(v.key_state==ServiceKeyState::LocalNoKey) || !v.enabled{return Err(Error::Denied)}
+        Ok(Self{id,model:m.id.clone(),pool:v.id.to_string(),composer,api,binding:Binding::Service(Box::new(v),m,key)})
+    }
+    fn spec(&self)->&EffortSpec{
+        match &self.binding{ Binding::Service(_,m,_)=>&m.effort_spec, _=>&EffortSpec::Unknown }
+    }
+    pub(super) fn effort(&self,raw:Option<&str>)->Result<Option<hex_agent::Effort>>{selection::resolve(self.spec(),raw)}
+    pub(in crate::transport::wire) fn describe(&self,b:&mut AgentBackendStatus){
+        if let Binding::Service(v,m,_)=&self.binding{
+            b.display_name=v.name.clone();
+            b.brand_key=v.brand_key.clone();
+            b.product_icon_key=v.brand_key.clone();
+            b.model_descriptors=vec![m.clone()];
         }
     }
 }

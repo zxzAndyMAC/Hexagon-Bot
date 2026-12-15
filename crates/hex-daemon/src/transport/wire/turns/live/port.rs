@@ -135,7 +135,7 @@ impl LiveHost for Host {
         }
         self.rt
             .providers
-            .bind(&self.lane.active.summary.backend_id, &mut self.secret)
+            .bind(&self.lane.active.summary.backend_id, &mut self.secret,self.lane.effort(s.fence.slot))
             .map_err(|_| Denied)
     }
     fn take(

@@ -350,6 +350,38 @@ impl Kernel {
     }
 }
 
+impl Tree {
+    fn hook_plan(
+        &self,
+        git: &Worktrees<'_>,
+        action: &ScmHookActionKind,
+        enabled: bool,
+    ) -> Result<crate::scm::HookPlan> {
+        use crate::scm::Action;
+        let op = match action {
+            ScmHookActionKind::WorktreeSetup { setup_label } => {
+                clean(setup_label)?;
+                // The sidecar sends display_label (the live branch).
+                // Only an independent picker grant allows the
+                // existing relative script preview. A delegated
+                // handle never turns a label into a file read.
+                if git.inspect(&self.checkout)?.1 == *setup_label {
+                    Action::ReviewSetup
+                } else if git.selected(&self.checkout)? {
+                    Action::Setup(setup_label.into())
+                } else {
+                    return Err(Error::Denied);
+                }
+            }
+            ScmHookActionKind::Push { remote } => {
+                clean(remote)?;
+                Action::Push(remote.clone())
+            }
+        };
+        git.hooks(&self.checkout, op, enabled)
+    }
+}
+
 struct Pending {
     tree: Arc<Tree>,
     issued: std::time::Instant,
@@ -363,7 +395,14 @@ impl Pending {
 }
 impl Kernel {
     pub(super) fn hook_command(&self, s: &Session, c: C) -> Result<A> {
-        use crate::scm::Action;
+        self.hook_with_grant(s, c, None)
+    }
+    pub(super) fn hook_with_grant(
+        &self,
+        s: &Session,
+        c: C,
+        grant: Option<receipts::NeedsGrant>,
+    ) -> Result<A> {
         use HookExecutionOutcome as H;
         use hex_core::autonomy_hooks::HookKind as Kind;
         let principal = self.principal(s)?;
@@ -376,27 +415,7 @@ impl Kernel {
                 hooks_enabled_by_user,
             } => {
                 let tree = self.access(s, &worktree_id)?;
-                let op = match &action {
-                    ScmHookActionKind::WorktreeSetup { setup_label } => {
-                        clean(setup_label)?;
-                        // The sidecar sends display_label (the live branch).
-                        // Only an independent picker grant allows the
-                        // existing relative script preview. A delegated
-                        // handle never turns a label into a file read.
-                        if git.inspect(&tree.checkout)?.1 == *setup_label {
-                            Action::ReviewSetup
-                        } else if git.selected(&tree.checkout)? {
-                            Action::Setup(setup_label.into())
-                        } else {
-                            return Err(Error::Denied);
-                        }
-                    }
-                    ScmHookActionKind::Push { remote } => {
-                        clean(remote)?;
-                        Action::Push(remote.clone())
-                    }
-                };
-                let plan = git.hooks(&tree.checkout, op, hooks_enabled_by_user)?;
+                let plan = tree.hook_plan(&git, &action, hooks_enabled_by_user)?;
                 let inventory = plan.inventory();
                 let mut hooks = vec![];
                 for h in inventory.hooks() {
@@ -485,19 +504,26 @@ impl Kernel {
                         "Select this checkout before requesting hook execution.",
                     ));
                 }
-                self.host
-                    .confirm(&HumanReview::Hook {
-                        application: tree.owner.app,
-                        workspace_scope_id: tree.scope()?.clone(),
-                        generation: tree.owner.generation.clone().ok_or(Error::Denied)?,
-                        plan: p.summary.clone(),
-                    })
-                    .map_err(|_| {
-                        Error::Public(
-                            ErrorCode::Unauthorized,
-                            "Hook execution requires confirmation from the native host.",
-                        )
-                    })?;
+                if let Some(grant) = grant {
+                    grant.consume(
+                        hook_resource(&p.summary, &tree)?,
+                        w3_bots::needs_decision(&NeedsYouDecision::Approve)?,
+                    )?;
+                } else {
+                    self.host
+                        .confirm(&HumanReview::Hook {
+                            application: tree.owner.app,
+                            workspace_scope_id: tree.scope()?.clone(),
+                            generation: tree.owner.generation.clone().ok_or(Error::Denied)?,
+                            plan: p.summary.clone(),
+                        })
+                        .map_err(|_| {
+                            Error::Public(
+                                ErrorCode::Unauthorized,
+                                "Hook execution requires confirmation from the native host.",
+                            )
+                        })?;
+                }
                 require(p.valid() && Arc::ptr_eq(&tree, &self.access(s, &worktree_id)?))?;
                 let phase = tree.quiescing.try_lock().map_err(|_| Error::Stale)?;
                 require(phase.is_none())?;
@@ -560,5 +586,101 @@ impl Trees {
             .map_err(|_| Error::Stopped)
             .map(|mut pending| pending.retain(|_, p| !stale(&p.tree)));
         trees.and(plans)
+    }
+}
+
+impl Kernel {
+    pub(super) fn pending_hooks(
+        &self,
+        s: &Session,
+    ) -> Result<Vec<(WorkspaceScopeId, HookApprovalRequestSummary)>> {
+        let plans = self
+            .resources
+            .trees
+            .pending
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .values()
+            .filter(|p| p.valid())
+            .map(|p| (p.tree.clone(), p.summary.clone()))
+            .collect::<Vec<_>>();
+        let mut entries = vec![];
+        for (tree, summary) in plans {
+            match self.access(s, &summary.worktree_id) {
+                Ok(current) if Arc::ptr_eq(&current, &tree) => {
+                    entries.push((tree.scope()?.clone(), summary))
+                }
+                Ok(_) | Err(Error::Denied) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(entries)
+    }
+    pub(super) fn dismiss_hook(
+        &self,
+        s: &Session,
+        summary: &HookApprovalRequestSummary,
+        grant: receipts::NeedsGrant,
+    ) -> Result<()> {
+        let tree = self.access(s, &summary.worktree_id)?;
+        let git = self.store.worktrees(&self.gate, self.principal(s)?);
+        git.verify(&tree.checkout)?;
+        if !git.selected(&tree.checkout)? {
+            return Err(Error::Denied);
+        }
+        let observed = tree.hook_plan(&git, &summary.action, summary.hooks_enabled_by_user)?;
+        let mut plans = self
+            .resources
+            .trees
+            .pending
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        let pending = plans.get(&summary.plan_id).ok_or(Error::Denied)?;
+        if !pending.valid()
+            || !Arc::ptr_eq(&pending.tree, &tree)
+            || pending.summary != *summary
+            || observed.inventory() != pending.plan.inventory()
+        {
+            return Err(Error::Denied);
+        }
+        grant.consume(
+            hook_resource(&pending.summary, &tree)?,
+            w3_bots::needs_decision(&NeedsYouDecision::Deny)?,
+        )?;
+        plans.remove(&summary.plan_id);
+        Ok(())
+    }
+}
+
+fn hook_resource(plan: &HookApprovalRequestSummary, tree: &Tree) -> Result<[u8; 32]> {
+    let identities = plan.hooks.iter().map(|h| &h.identity).collect::<Vec<_>>();
+    receipts::digest(&(
+        &plan.plan_id,
+        SafeU64::from_u32(1),
+        plan,
+        identities,
+        tree.scope()?,
+        tree.owner.generation.as_ref().ok_or(Error::Denied)?,
+    ))
+}
+
+impl Kernel {
+    pub(super) fn hook_resource(
+        &self,
+        s: &Session,
+        summary: &HookApprovalRequestSummary,
+    ) -> Result<[u8; 32]> {
+        let tree = self.access(s, &summary.worktree_id)?;
+        let plans = self
+            .resources
+            .trees
+            .pending
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        let plan = plans.get(&summary.plan_id).ok_or(Error::Denied)?;
+        if !plan.valid() || !Arc::ptr_eq(&plan.tree, &tree) || plan.summary != *summary {
+            return Err(Error::Denied);
+        }
+        hook_resource(&plan.summary, &tree)
     }
 }

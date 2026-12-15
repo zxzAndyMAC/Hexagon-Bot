@@ -5,7 +5,7 @@ impl core::IdGen for WaveId {
         self.0
     }
 }
-pub(super) fn route(
+pub(in crate::transport::wire) fn route(
     db: &Connection,
     target: &SessionTarget,
     mentions: &[BotId],
@@ -132,7 +132,7 @@ impl Transfer {
                 result_digest: core::sha256(r.summary.as_bytes()),
             });
         }
-        let capsule = core::HandoffCapsule::build(core::HandoffCapsuleInput {
+        let capsule = core::HandoffCapsule::build_sanitized_cross_engine(core::StructuredHandoffRequest {
             capsule_id: parse(&self.id)?,
             session_id: parse(t.session_id.as_str())?,
             group_id: self
@@ -145,8 +145,7 @@ impl Transfer {
             source_epoch: core::ExecutionEpoch::new(t.from_attempt_epoch.get()),
             high_watermark: core::Seq::new(self.through.get()),
             policy_revision: core::Revision::initial(),
-            goal: self.goal.clone(),
-            constraints: vec!["Read only".into()],
+            summary:core::StructuredHandoffSummary{goal:self.goal.clone(),constraints:vec!["Read only".into()],open_questions:vec![],change_summary:vec![]},
             reply_slot: "assistant".into(),
             workspace_snapshot: core::WorkspaceSnapshot {
                 scope: workspace(&self.workspace)?,
@@ -154,7 +153,7 @@ impl Transfer {
                 git_head: None,
                 dirty_files: vec![],
             },
-            decisions: vec![],
+            contains_unverified_reasoning:false,max_budget_tokens:Some(128000),
             completed_tool_receipts: receipts,
             pending_effects: vec![],
             timeline_digest: if self.history.is_empty() {
@@ -169,7 +168,7 @@ impl Transfer {
                 memory_snippets: self.memory.clone(),
             },
             payload_bytes: vec![],
-        });
+        },&core::SecretRedactor::new()).map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
         core::verify_capsule(Some(&capsule), &core::SecretRedactor::new())
             .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
         Ok(capsule)
@@ -339,7 +338,7 @@ impl Lane {
             memory: self.identity.memory_snippets.clone(),
             receipt: self.receipt.clone(),
         };
-        transfer.capsule()?;
+        let sealed=transfer.capsule()?;
         let body = json(&transfer)?;
         let seal = core::sha256(body.as_bytes());
         db.execute(
@@ -352,6 +351,10 @@ impl Lane {
         t.backend_id = trace.to_backend_id.clone().ok_or(Error::Invalid)?;
         t.model_id = target.model_id.clone();
         self.active.save(db)?;
+        if reason==SwitchoverReason::ManualSwitch{
+            let capsule=HandoffCapsule{from_backend_id:trace.from_backend_id,from_model_id:trace.from_model_id,to_backend_id:self.active.summary.backend_id.clone(),to_model_id:self.active.summary.model_id.clone(),to_effort:self.effort(*slot_index).map(str::to_owned),goal_summary:sealed.goal,modified_files:sealed.workspace_snapshot.dirty_files,verified_checks:sealed.completed_tool_receipts.into_iter().map(|r|r.summary).collect(),open_constraints:sealed.constraints,synced_through_seq:transfer.through,created_at_ms:now()?};
+            selection::publish(db,&self.active.session_id,&self.active.summary.bot_id,Some(Box::new(capsule)),MidTurnSwitchPolicy::AbortAndHandoff)?;
+        }
         self.pending = Some(Pending {
             source_attempt: self.attempt.clone(),
             id: transfer.id,
@@ -474,6 +477,7 @@ pub(super) fn visible_history(
     let mut lines = vec![];
     let mut bytes = 0;
     let mut own = false;
+    let through=w3_work::through(db,session)?;
     for row in q.query_map([session.as_str()], |r| r.get(0))? {
         let entry: TimelineEntry = decode(row?)?;
         let text = match entry.kind {
@@ -490,6 +494,7 @@ pub(super) fn visible_history(
             TimelineEntryKind::WorkspaceChanged { .. } => break,
             _ => continue,
         };
+        let text=if entry.seq.get()<=through{w3_work::summary(&text)}else{text};
         bytes += text.len() + 1;
         // Do not acknowledge a prefix when any visible exchange would be
         // missing. Reserve space for identity, goal and transport framing.

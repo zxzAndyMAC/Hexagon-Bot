@@ -29,7 +29,7 @@ impl Lane {
     }
 }
 impl Host {
-    fn guard(&self, text: &str) -> Result<()> {
+    pub(super) fn guard(&self, text: &str) -> Result<()> {
         require(text.len() <= 65536 && !text.contains(['\0', '\x1b']))?;
         self.redactor.inspect(text).map_err(|_| Error::Denied)?;
         if !self.secret.is_empty()

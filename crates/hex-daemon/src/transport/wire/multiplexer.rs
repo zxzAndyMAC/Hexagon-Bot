@@ -7,11 +7,46 @@ pub(super) struct Registration {
     name: String,
     server: Server,
     tools: Vec<Tool>,
+    schemas: Vec<hex_core::CachedMcpToolSchema>,
     enabled: Mutex<Option<McpServerId>>,
     control: Mutex<()>,
     reference: Option<SecretRefDescriptor>,
 }
 impl HostServices {
+    /// Keep only metrics for the exact schema pinned by this registration.
+    pub fn with_mcp_schema(
+        mut self,
+        server_name: &str,
+        tool_name: &str,
+        schema_json: &str,
+    ) -> Result<Self> {
+        valid(schema_json.len() <= MAX_FRAME)?;
+        let r = self
+            .servers
+            .iter_mut()
+            .find(|r| r.name == server_name)
+            .ok_or(Error::Invalid)?;
+        let t = r
+            .tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .ok_or(Error::Invalid)?;
+        valid(
+            hex_core::sha256(schema_json.as_bytes()).to_hex() == t.schema_sha256
+                && serde_json::from_str::<serde_json::Value>(schema_json)
+                    .is_ok_and(|v| v.is_object())
+                && !r.schemas.iter().any(|s| s.tool_name == tool_name),
+        )?;
+        r.schemas
+            .push(hex_core::CachedMcpToolSchema::from_cached_strings(
+                server_name,
+                tool_name,
+                &t.description,
+                schema_json,
+            ));
+        Ok(self)
+    }
+
     /// Only native configuration supplies a process and optional sealed secret.
     pub fn with_mcp(mut self, name: &str, server: Server, tools: Vec<Tool>) -> Result<Self> {
         clean(name)?;
@@ -53,6 +88,7 @@ impl HostServices {
             name: name.into(),
             server,
             tools,
+            schemas: Vec::new(),
             enabled: Mutex::new(None),
             control: Mutex::new(()),
             reference,
@@ -100,6 +136,28 @@ fn state(v: h::McpServerState) -> Result<McpServerState> {
     })
 }
 impl Registration {
+    pub(super) fn schema(
+        &self,
+        server: &McpServerSummary,
+        tool: &McpToolSummary,
+    ) -> Option<hex_core::CachedMcpToolSchema> {
+        if self.name != server.name
+            || !self.tools.iter().any(|t| {
+                t.name == tool.name
+                    && t.schema_sha256 == tool.schema_digest.as_str()
+                    && t.description == tool.description
+            })
+        {
+            return None;
+        }
+        let mut schema = self
+            .schemas
+            .iter()
+            .find(|s| s.tool_name == tool.name)?
+            .clone();
+        schema.server_name = server.server_id.to_string();
+        Some(schema)
+    }
     fn id(&self, c: &Client<'_>) -> McpServerId {
         hex_core::sha256(format!("{}:{}", c.identity().0, self.name).as_bytes())
             .to_hex()

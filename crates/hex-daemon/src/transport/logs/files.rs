@@ -252,9 +252,16 @@ impl Logs {
         }
         let mut workspaces = vec![];
         for (id, (len, file_count)) in by_scope {
+            let scope = WorkspaceScopeId::new(id);
+            let key = scope.clone();
+            let display_name = match self.store.db.call(move |db| workspace::current(db, &key))? {
+                WorkspaceScope::Directory { display_name, .. }
+                | WorkspaceScope::GitRepo { display_name, .. } => display_name,
+                WorkspaceScope::Unbound => return Err(Error::Denied),
+            };
             workspaces.push(WorkspaceDebugLogUsage {
-                display_name: id[..12].to_string(),
-                workspace_scope_id: id.into(),
+                display_name,
+                workspace_scope_id: scope,
                 bytes: safe(len)?,
                 file_count,
             });

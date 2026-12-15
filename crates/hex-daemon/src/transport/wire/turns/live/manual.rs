@@ -6,7 +6,7 @@ pub(super) type Mailbox = Arc<Mutex<Pending>>;
 #[derive(Default)]
 pub(super) struct Pending {
     pub lane: Option<Lane>,
-    pub request: Option<(usize, mpsc::SyncSender<Result<A>>)>,
+    pub request: Option<(usize, Reply, Option<String>)>,
 }
 impl Workers {
     pub(in crate::transport::wire::turns) fn manual(
@@ -15,19 +15,19 @@ impl Workers {
         cmd: &C,
         reply: &mpsc::SyncSender<Result<A>>,
     ) -> Result<bool> {
-        let C::SwitchTurnBackend {
+        let (session_id, turn_id, bot_id, target_backend_id, target_model_id)=match cmd { C::SwitchTurnBackend {
             session_id,
             turn_id,
             bot_id,
             target_backend_id,
             target_model_id,
             policy: MidTurnSwitchPolicy::AbortAndHandoff,
-        } = cmd
-        else {
-            return Ok(false);
+        } => (session_id,turn_id.as_ref(),bot_id,target_backend_id,target_model_id),
+        C::SelectTurnModel{session_id,bot_id,backend_id,model_id,policy:MidTurnSwitchPolicy::AbortAndHandoff,..}=>(session_id,None,bot_id,backend_id,model_id),
+        _=>return Ok(false),
         };
         for (id, (control, _)) in &self.0 {
-            if turn_id.as_ref().is_some_and(|v| v != id) {
+            if turn_id.is_some_and(|v| v != id) {
                 continue;
             }
             let mut mailbox = control.1.lock().map_err(|_| Error::Stopped)?;
@@ -61,10 +61,18 @@ impl Workers {
                 )
                 .map_err(|_| Error::Exhausted)?;
             let checked = lane.clone();
-            rt.store.db.call(move |db| checked.check(db))?;
+            let select=matches!(cmd,C::SelectTurnModel{..});
+            let command=cmd.clone();
+            let providers=rt.providers.clone();
+            rt.store.db.call(move |db| {
+                checked.check(db)?;
+                if select { selection::validate(db,&command,&providers)?; }
+                Ok(())
+            })?;
             let mut token = control.0.lock().map_err(|_| Error::Stopped)?;
             require(!token.is_cancelled())?;
-            mailbox.request = Some((index, reply.clone()));
+            let effort=if let C::SelectTurnModel{effort,..}=cmd{effort.clone()}else{None};
+            mailbox.request = Some((index,(reply.clone(),select),effort));
             // Cancel only this transport. The fresh token is already reachable
             // by an immediately following workspace revoke or CancelTurn.
             std::mem::take(&mut *token).cancel();
@@ -76,7 +84,7 @@ impl Workers {
         Ok(false)
     }
 }
-type Reply = mpsc::SyncSender<Result<A>>;
+type Reply = (mpsc::SyncSender<Result<A>>,bool);
 impl Host {
     pub(super) fn manual(&mut self, runtime: &mut agent::TurnRuntime) -> Result<Option<Reply>> {
         // Closing this mailbox also prevents a late request from waiting
@@ -86,11 +94,12 @@ impl Host {
             pending.lane = None;
             pending.request.take()
         };
-        let Some((target_slot_index, reply)) = request else {
+        let Some((target_slot_index, reply,effort)) = request else {
             return Ok(None);
         };
         self.token = self.control.0.lock().map_err(|_| Error::Stopped)?.clone();
         let attempt = runtime.state().epoch();
+        if reply.1 { self.lane.manual_effort=Some((target_slot_index,effort)); }
         require(!self.token.is_cancelled() && self.lane.receipt.is_none())?;
         let capsule_required_tokens = self.lane.text.len() as u32;
         runtime
@@ -110,7 +119,13 @@ impl Host {
     }
     pub(super) fn acknowledge_switch(&self, reply: Reply) {
         let a = &self.lane.active;
-        let _ = reply.send(Ok(A::TurnBackendSwitched {
+        if reply.1{
+            let session=a.session_id.clone();
+            let bot=a.summary.bot_id.clone();
+            let _=reply.0.send(self.rt.store.db.call(move|db|selection::ack(db,&session,&bot)));
+            return;
+        }
+        let _ = reply.0.send(Ok(A::TurnBackendSwitched {
             session_id: a.session_id.clone(),
             bot_id: a.summary.bot_id.clone(),
             new_attempt_epoch: Some(a.summary.attempt_epoch),

@@ -121,11 +121,12 @@ fn status(
         },
         quota: None,
         credential_handle_id: None,
-        brand_key: None,
-        product_icon_key: None,
+        brand_key: Some(match name{"codex"=>"openai","claude"=>"anthropic","gemini"|"agy"=>"google","offline"|"backup"|"Direct LLM"=>"neutral",other=>other}.into()),
+        product_icon_key: Some(if demo || name=="Direct LLM"{"neutral"}else{name}.into()),
         model_descriptors: Vec::new(),
     }
 }
+impl DiscoveryCache{pub(super) fn invalidate(&mut self){self.list.clear();}}
 impl Kernel {
     pub(in crate::transport) fn home(&self) -> Result<PathBuf> {
         let root = self.store.root.canonicalize()?;
@@ -208,7 +209,7 @@ impl Kernel {
                         }
                         backend.ui_status =
                             derive_backend_ui_status(&backend.orthogonal, None, false, None);
-                        backend.quota = self.quota_for(route)?;
+                        backend.quota = self.quota_for(&route)?;
                     }
                 }
                 return Ok(list);
@@ -273,11 +274,12 @@ impl Kernel {
                             ProtocolState::Cli
                         };
                     }
-                    b.quota = self.quota_for(route)?;
+                    b.quota = self.quota_for(&route)?;
                     b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
                     b.capabilities.streaming = true;
                     b.capabilities.cancel_inflight = true;
                     b.available_models = vec![route.model.clone()];
+                    route.describe(&mut b);
                     list.push(b);
                 }
                 continue;
@@ -345,6 +347,15 @@ impl Kernel {
                 list.push(old.clone());
             } else {
                 list.push(status(id, &name, installation, ts, false));
+            }
+        }
+        for b in &mut list{
+            if b.model_descriptors.is_empty(){
+                b.model_descriptors=b.available_models.iter().cloned().map(turns::selection::descriptor).collect();
+            }
+            if let Some(agent)=self.providers.route(&b.backend_id).and_then(|r|r.native()){
+                b.brand_key=Some(if agent==Agent::Codex{"openai"}else{"google"}.into());
+                b.product_icon_key=Some(agent.binary().into());
             }
         }
         cache.candidates = candidates;

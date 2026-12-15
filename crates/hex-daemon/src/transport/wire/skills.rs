@@ -14,6 +14,26 @@ struct Binding {
 }
 record!(Binding, String, id);
 
+fn key(
+    scope: Option<&WorkspaceScopeId>,
+    generation: Option<&str>,
+    bot: Option<&BotId>,
+    name: &str,
+) -> Result<String> {
+    Ok(hex_core::sha256(json(&(scope, generation, bot, name))?.as_bytes()).to_hex())
+}
+
+pub(super) fn bound(
+    db: &Connection,
+    scope: Option<&WorkspaceScopeId>,
+    bot: &BotId,
+    name: &str,
+) -> Result<bool> {
+    let generation = scope.map(|id| workspace::generation(db, id)).transpose()?;
+    let key = key(scope, generation.as_deref(), Some(bot), name)?;
+    Ok(Binding::find(db, &key)?.is_some_and(|entry| entry.binding.enabled))
+}
+
 struct View<'a> {
     owner: Owner,
     bot: Option<BotId>,
@@ -23,10 +43,12 @@ struct View<'a> {
 }
 impl View<'_> {
     fn key(&self, name: &str) -> Result<String> {
-        Ok(hex_core::sha256(
-            json(&(&self.owner.scope, &self.owner.generation, &self.bot, name))?.as_bytes(),
+        key(
+            self.owner.scope.as_ref(),
+            self.owner.generation.as_deref(),
+            self.bot.as_ref(),
+            name,
         )
-        .to_hex())
     }
     fn project(&self, s: Summary) -> Result<SkillManifestSummary> {
         let m = s.manifest;
@@ -222,7 +244,8 @@ impl Kernel {
             }
         }
         let mut bindings = Vec::new();
-        if view.bot.is_some() {
+        if let Some(id) = view.bot.clone() {
+            let bot = self.store.db.call(move |db| Bot::get(db, &id))?;
             let keys = manifests
                 .iter()
                 .map(|m| view.key(&m.name))
@@ -239,6 +262,7 @@ impl Kernel {
                         && m.name == b.skill_name
                         && m.content_digest == b.content_digest
                 });
+                b.enabled = w3_bots::skill_enabled(&bot, &b.skill_name, b.enabled)?;
                 if b.enabled && view.apply(&b).is_err() {
                     b.enabled = false;
                 }
@@ -313,6 +337,13 @@ impl Kernel {
                 binding: old,
             }
         };
+        if entry.binding.enabled {
+            let id = bot.clone();
+            let current = self.store.db.call(move |db| Bot::get(db, &id))?;
+            if !w3_bots::skill_enabled(&current, &entry.binding.skill_name, true)? {
+                return Err(Error::Denied);
+            }
+        }
         view.apply(&entry.binding)?;
         if !view.picks.is_empty() {
             require(self.skill_paths(&view.owner)? == view.picks)?;
@@ -321,6 +352,11 @@ impl Kernel {
         self.store.db.write(move |db| {
             current(db, &owner, Some(&bot))?;
             require(json(&Binding::find(db, &entry.id)?)? == json(&prior)?)?;
+            if entry.binding.enabled
+                && !w3_bots::skill_enabled(&Bot::get(db, &bot)?, &entry.binding.skill_name, true)?
+            {
+                return Err(Error::Denied);
+            }
             entry.save(db)?;
             Ok(A::BotSkillBindingUpdated {
                 binding: entry.binding,

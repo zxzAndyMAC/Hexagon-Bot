@@ -78,13 +78,32 @@ impl Session {
 pub struct AuthGate {
     id: Uuid,
     key: Arc<AppKey>,
+    deposit_prk: ring::hkdf::Prk,
 }
 impl AuthGate {
-    pub fn new(key: [u8; 32]) -> Self {
+    pub fn new(mut key: [u8; 32]) -> Self {
+        let deposit_prk=ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256,b"hex-deposit-aead-v1").extract(&key);
+        let app=AppKey::new(key);
+        key.zeroize();
         Self {
+            deposit_prk,
             id: Uuid::now_v7(),
-            key: Arc::new(AppKey::new(key)),
+            key: Arc::new(app),
         }
+    }
+    pub(crate) fn open_deposit<'a>(&self,epoch:u64,id:Uuid,digest:[u8;32],data:&'a mut [u8])->Result<&'a [u8]>{
+        use ring::aead::{Aad,CHACHA20_POLY1305,LessSafeKey,Nonce};
+        if !(29..=4124).contains(&data.len()){return Err(Error::Denied)}
+        let (nonce,ciphertext)=data.split_at_mut(12);
+        if nonce==[0;12]{return Err(Error::Denied)}
+        let context=[epoch.to_be_bytes().as_slice(),id.as_bytes(),&digest].concat();
+        let info=[b"key".as_slice(),&context];
+        let key=LessSafeKey::new(self.deposit_prk.expand(&info,&CHACHA20_POLY1305).map_err(|_|Error::Denied)?.into());
+        let aad=[b"hex-deposit-v1".as_slice(),&context].concat();
+        let bytes=key.open_in_place(Nonce::try_assume_unique_for_key(nonce).map_err(|_|Error::Denied)?,Aad::from(aad),ciphertext).map_err(|_|Error::Denied)?;
+        let text=std::str::from_utf8(bytes).map_err(|_|Error::Denied)?;
+        if text.chars().any(char::is_control){return Err(Error::Denied)}
+        Ok(bytes)
     }
     pub fn challenge(&self) -> Result<Challenge> {
         let mut nonce = [0; 32];

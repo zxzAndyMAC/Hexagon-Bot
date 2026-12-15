@@ -162,7 +162,7 @@ use hex_daemon::{
     ids::{ActionId as Key, BackendId as Backend},
     store::{Store, Target},
 };
-fn checkpoint(h: &Path) -> Test<(PathBuf, hex_daemon::store::Fence, Key)> {
+pub(super) fn checkpoint(h: &Path) -> Test<(PathBuf, hex_daemon::store::Fence, Key)> {
     let root = h.join(".hexagon/v2/run");
     std::fs::create_dir_all(&root)?;
     std::fs::set_permissions(
@@ -231,12 +231,12 @@ fn wave_recovery_denies_self_approval() -> Test {
 }
 
 use hex_daemon::transport::{HostServices, HumanReview, serve_host};
-struct Host(
+pub(super) struct Host(
     PathBuf,
     Option<std::thread::JoinHandle<hex_daemon::Result<()>>>,
 );
 impl Host {
-    fn start(root: &Path, services: HostServices) -> Test<Self> {
+    pub(super) fn start(root: &Path, services: HostServices) -> Test<Self> {
         let socket = root.join("daemon.sock");
         let root = root.to_owned();
         let host = Self(
@@ -248,10 +248,10 @@ impl Host {
         host.client()?.epoch()?;
         Ok(host)
     }
-    fn client(&self) -> Test<Peer> {
+    pub(super) fn client(&self) -> Test<Peer> {
         Peer::connect(&self.0)
     }
-    fn stop(&mut self) -> Test {
+    pub(super) fn stop(&mut self) -> Test {
         let mut p = self.client()?;
         p.send(&"Shutdown")?;
         assert_eq!(p.read::<String>()?, "Ok");
@@ -673,7 +673,7 @@ fn bind(c: &mut Peer, path: &Path) -> Test<WorkspaceScopeId> {
     };
     Ok(scope.scope_id().ok_or("scope")?.clone())
 }
-fn trees(c: &mut Peer, id: &WorkspaceScopeId) -> Test<Vec<WorktreeSummary>> {
+pub(super) fn trees(c: &mut Peer, id: &WorkspaceScopeId) -> Test<Vec<WorktreeSummary>> {
     let R::WorktreeList { worktrees, .. } = c.query(Q::ListWorktrees {
         workspace_scope_id: id.clone(),
     })?
@@ -812,7 +812,7 @@ fn wave_picker_rejects_home_and_sensitive_aliases() -> Test {
     d.stop()
 }
 
-fn hook(c: &mut Peer, id: &WorktreeId) -> Test<C> {
+pub(super) fn hook(c: &mut Peer, id: &WorktreeId) -> Test<C> {
     let A::ScmHookPlanPrepared {
         plan,
         requires_human_approval,
@@ -991,7 +991,7 @@ fn wave_skill_digest_revalidation_and_unbind() -> Test {
     d.stop()
 }
 impl Peer {
-    fn ask(&mut self, query: Q) -> Test<Result<R, ErrorCode>> {
+    pub(super) fn ask(&mut self, query: Q) -> Test<Result<R, ErrorCode>> {
         let request_id = RequestId::new(uuid::Uuid::now_v7().to_string());
         self.send(&ClientFrame::Query {
             request_id: request_id.clone(),
@@ -1011,7 +1011,10 @@ impl Peer {
         }
     }
 }
-fn servers(c: &mut Peer, scope: Option<WorkspaceScopeId>) -> Test<Vec<McpServerSummary>> {
+pub(super) fn servers(
+    c: &mut Peer,
+    scope: Option<WorkspaceScopeId>,
+) -> Test<Vec<McpServerSummary>> {
     let R::McpServerList { servers } = c.query(Q::ListMcpServers {
         workspace_scope_id: scope,
     })?
@@ -1020,7 +1023,7 @@ fn servers(c: &mut Peer, scope: Option<WorkspaceScopeId>) -> Test<Vec<McpServerS
     };
     Ok(servers)
 }
-fn registration(
+pub(super) fn registration(
     host: HostServices,
     name: &str,
     path: Option<&Path>,
@@ -1078,7 +1081,7 @@ for line in sys.stdin:
         }],
     )?)
 }
-fn control(
+pub(super) fn control(
     c: &mut Peer,
     id: &McpServerId,
     action: McpServerControlAction,

@@ -3490,3 +3490,11 @@ mod live;
 mod native;
 #[path = "wire/wave.rs"]
 mod wave;
+#[path = "wire/w3_services.rs"]
+mod w3_services;
+#[path = "wire/w3_bots.rs"]
+mod w3_bots;
+#[path = "wire/w3_runtime.rs"]
+mod w3_runtime;
+#[path = "wire/w3_work.rs"]
+mod w3_work;

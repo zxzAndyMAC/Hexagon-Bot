@@ -1,0 +1,492 @@
+use super::*;
+use files::{Root, sha};
+use uuid::Uuid;
+
+pub(in crate::transport::wire) type TurnEditHost =
+    Box<dyn Fn(&TurnEditRequest) -> Result<Vec<TurnEdit>> + Send + Sync>;
+
+/// Only a registered native host can return a one-use approval for this exact proposal.
+pub struct TurnEditRequest {
+    pub application: Uuid,
+    pub plan: ProposedPlanCard,
+    pub attempt_id: Uuid,
+    pub scope_id: WorkspaceScopeId,
+    pub generation: String,
+    pub directory: String,
+    nonce: Uuid,
+}
+
+pub struct TurnEdit {
+    nonce: Uuid,
+    action: Uuid,
+    path: String,
+    pre: String,
+    after: String,
+    post: String,
+}
+
+impl TurnEditRequest {
+    pub fn approve(
+        &self,
+        path: String,
+        pre_sha256: String,
+        content: String,
+        post_sha256: String,
+    ) -> TurnEdit {
+        TurnEdit {
+            nonce: self.nonce,
+            action: Uuid::now_v7(),
+            path,
+            pre: pre_sha256,
+            after: content,
+            post: post_sha256,
+        }
+    }
+}
+
+impl HostServices {
+    pub fn with_turn_edit(
+        mut self,
+        approve: impl Fn(&TurnEditRequest) -> Result<Vec<TurnEdit>> + Send + Sync + 'static,
+    ) -> Self {
+        self.turn_edit = Some(Box::new(approve));
+        self
+    }
+}
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS w3_edits(
+        action BLOB PRIMARY KEY NOT NULL,session TEXT NOT NULL,turn TEXT NOT NULL,
+        attempt BLOB NOT NULL REFERENCES attempts(id),
+        generation TEXT NOT NULL REFERENCES workspace_bindings(generation) ON DELETE CASCADE,
+        directory TEXT NOT NULL,path TEXT NOT NULL,pre_sha TEXT NOT NULL,post_sha TEXT NOT NULL,
+        before_text TEXT NOT NULL,after_text TEXT NOT NULL,state TEXT NOT NULL,
+        UNIQUE(turn,path));",
+    )?;
+    db.prepare("SELECT session,through_seq FROM w3_context")?;
+    db.prepare("SELECT plan,session,turn,epoch,generation,body FROM w3_plans")?;
+    db.prepare("SELECT action,session,turn,attempt,generation,directory,path,pre_sha,post_sha,before_text,after_text,state FROM w3_edits")?;
+    Ok(())
+}
+
+fn uid(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id).map_err(|_| Error::Invalid)
+}
+
+fn pending(db: &Connection, id: &SessionId, plan: &ProposedPlanId) -> Result<ProposedPlanCard> {
+    idle(db, id)?;
+    let card: ProposedPlanCard = decode(
+        db.query_row(
+            "SELECT body FROM w3_plans WHERE session=? AND plan=?",
+            params![id.as_str(), plan.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?,
+    )?;
+    require(
+        card.session_id == *id
+            && card.plan_id == *plan
+            && card.status == ProposedPlanStatus::Pending,
+    )?;
+    Ok(card)
+}
+
+pub(super) fn review(
+    k: &Kernel,
+    s: &Session,
+    id: SessionId,
+    plan_id: ProposedPlanId,
+    approved: bool,
+    note: Option<String>,
+) -> Result<A> {
+    if let Some(text) = &note {
+        valid(text.len() <= 1024 && !text.trim().is_empty() && json(text)?.len() <= 2048)?;
+        inspect(text)?;
+    }
+    let app = k.gate.application(s)?;
+    let generation = k.gate.local_generation(s)?;
+    let (mut card, scope) = k.store.db.call(move |db| {
+        Ok((
+            pending(db, &id, &plan_id)?,
+            SessionSummary::get(db, &id)?.workspace.scope_id().cloned(),
+        ))
+    })?;
+    let mut batch = None;
+    if approved && let (Some(host), Some(scope)) = (&k.host.turn_edit, scope) {
+        let root = Root::load(k, s, card.session_id.clone(), scope)?;
+        let plan = card.clone();
+        let selected = root.clone();
+        let req = k.store.db.call(move |db| {
+            selected.check(db)?;
+            let turn = plan.turn_id.as_ref().ok_or(Error::Invalid)?;
+            // Approval follows terminal publication. Never reopen a closed live runtime.
+            let attempt_id = db.query_row(
+                "SELECT a.id FROM attempts a JOIN turns t ON a.turn_id=t.id AND a.attempt_epoch=t.attempt_epoch
+                 JOIN w3_plans p ON p.epoch=a.attempt_epoch AND p.turn=?
+                 WHERE t.id=? AND t.session_id=? AND p.plan=? AND p.generation=?
+                 AND a.status='closed' AND t.status='closed'
+                 AND NOT EXISTS(SELECT 1 FROM effects WHERE turn_id=t.id AND status='OutcomeUnknown')",
+                params![turn.as_str(), uid(turn.as_str())?, uid(plan.session_id.as_str())?,
+                    plan.plan_id.as_str(), selected.generation],
+                |r| r.get(0),
+            ).optional()?.ok_or(Error::Denied)?;
+            Ok(TurnEditRequest {
+                application: app,
+                plan,
+                attempt_id,
+                scope_id: selected.scope,
+                generation: selected.generation,
+                directory: selected.directory,
+                nonce: Uuid::now_v7(),
+            })
+        })?;
+        let edits = host(&req)?;
+        if !edits.is_empty() {
+            valid(edits.len() <= 32 && edits.iter().all(|edit| edit.nonce == req.nonce))?;
+            batch = Some((root, req.attempt_id, edits));
+        }
+    }
+    let _guard = k
+        .store
+        .scm
+        .admission
+        .try_read()
+        .map_err(|_| Error::Denied)?;
+    require(k.gate.local_generation(s)? == generation)?;
+    let (card, ledger) = k.store.db.write(move |db| {
+        require(pending(db, &card.session_id, &card.plan_id)? == card)?;
+        let ledger = if let Some((root, attempt, edits)) = batch {
+            let turn = card.turn_id.clone().ok_or(Error::Invalid)?;
+            Some(TurnCheckpointLedger::reserve(
+                db, root, turn, attempt, edits,
+            )?)
+        } else {
+            None
+        };
+        card.status = if approved {
+            ProposedPlanStatus::Approved
+        } else {
+            ProposedPlanStatus::RevisionRequested
+        };
+        card.revision_note = note;
+        card.updated_at_ms = now()?;
+        db.execute(
+            "UPDATE w3_plans SET body=? WHERE plan=?",
+            params![json(&card)?, card.plan_id.as_str()],
+        )?;
+        Ok((card, ledger))
+    })?;
+    if let Some(ledger) = ledger {
+        k.store.db.write(move |db| ledger.apply(db, false))?;
+    }
+    Ok(A::ProposedPlanReviewed { plan: card })
+}
+
+struct Edit {
+    action: Uuid,
+    path: String,
+    before: String,
+    after: String,
+    pre: String,
+    post: String,
+}
+struct TurnCheckpointLedger {
+    root: Root,
+    turn: TurnId,
+    edits: Vec<Edit>,
+}
+impl TurnCheckpointLedger {
+    // Persist the one-use claim before I/O. A crash leaves an unconfirmed claim, never a receipt.
+    fn reserve(
+        db: &Connection,
+        root: Root,
+        turn: TurnId,
+        attempt: Uuid,
+        edits: Vec<TurnEdit>,
+    ) -> Result<Self> {
+        root.check(db)?;
+        let mut batch = Self {
+            root,
+            turn,
+            edits: vec![],
+        };
+        let mut names = std::collections::HashSet::new();
+        for e in edits {
+            files::validate(&e.path, &e.after)?;
+            valid(
+                names.insert(e.path.to_lowercase()) && sha(&e.after) == e.post && e.pre != e.post,
+            )?;
+            let before = batch.root.text(&e.path)?;
+            require(sha(&before) == e.pre)?;
+            db.execute(
+                "INSERT INTO w3_edits VALUES(?,?,?,?,?,?,?,?,?,?,?,'reserved')",
+                params![
+                    e.action,
+                    batch.root.session.as_str(),
+                    batch.turn.as_str(),
+                    attempt,
+                    batch.root.generation,
+                    batch.root.directory,
+                    e.path,
+                    e.pre,
+                    e.post,
+                    before,
+                    e.after
+                ],
+            )?;
+            batch.edits.push(Edit {
+                action: e.action,
+                path: e.path,
+                before,
+                after: e.after,
+                pre: e.pre,
+                post: e.post,
+            });
+        }
+        valid(json(&batch.snapshot(true)?)?.len() < MAX_FRAME - 1024)?;
+        Ok(batch)
+    }
+    fn load(db: &Connection, root: Root, turn: TurnId) -> Result<Self> {
+        root.check(db)?;
+        let mut stmt = db.prepare(
+            "SELECT w.action,w.path,w.before_text,w.after_text,w.pre_sha,w.post_sha FROM w3_edits w
+             JOIN effects e ON e.id=w.action AND e.action_key=w.action AND e.turn_id=? AND e.attempt_id=w.attempt AND lower(hex(e.digest))=w.post_sha AND e.status='Committed'
+             WHERE w.session=? AND w.turn=? AND w.generation=? AND w.directory=? AND w.state='applied' ORDER BY w.path")?;
+        let edits = stmt
+            .query_map(
+                params![
+                    uid(turn.as_str())?,
+                    root.session.as_str(),
+                    turn.as_str(),
+                    root.generation,
+                    root.directory
+                ],
+                |r| {
+                    Ok(Edit {
+                        action: r.get(0)?,
+                        path: r.get(1)?,
+                        before: r.get(2)?,
+                        after: r.get(3)?,
+                        pre: r.get(4)?,
+                        post: r.get(5)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let claimed: u32 = db.query_row(
+            "SELECT count(*) FROM w3_edits WHERE turn=? AND session=? AND state!='reverted'",
+            params![turn.as_str(), root.session.as_str()],
+            |r| r.get(0),
+        )?;
+        if claimed as usize != edits.len() {
+            return Err(Error::OutcomeUnknown);
+        }
+        for e in &edits {
+            files::validate(&e.path, &e.before)?;
+            files::validate(&e.path, &e.after)?;
+            require(sha(&e.before) == e.pre && sha(&e.after) == e.post)?;
+        }
+        Ok(Self { root, turn, edits })
+    }
+    fn apply(&self, db: &Connection, undo: bool) -> Result<()> {
+        self.root.check(db)?;
+        idle(db, &self.root.session)?;
+        require(!self.edits.is_empty())?;
+        let count: u32=db.query_row(
+            "SELECT count(*) FROM w3_edits WHERE session=? AND turn=? AND generation=? AND directory=? AND state=?",
+            params![self.root.session.as_str(),self.turn.as_str(),self.root.generation,self.root.directory,if undo{"applied"}else{"reserved"}],
+            |r| r.get(0),
+        )?;
+        require(count as usize == self.edits.len())?;
+        for e in &self.edits {
+            let expected = if undo { &e.post } else { &e.pre };
+            require(self.root.text(&e.path).is_ok_and(|v| sha(&v) == *expected))?;
+        }
+        for (i, e) in self.edits.iter().enumerate() {
+            let (next, expected) = if undo {
+                (&e.before, &e.post)
+            } else {
+                (&e.after, &e.pre)
+            };
+            if let Err(error) = self.root.replace(&e.path, next, Some(expected)) {
+                for done in self.edits[..i].iter().rev() {
+                    let (prior, digest) = if undo {
+                        (&done.after, &done.pre)
+                    } else {
+                        (&done.before, &done.post)
+                    };
+                    self.root
+                        .replace(&done.path, prior, Some(digest))
+                        .map_err(|_| Error::OutcomeUnknown)?;
+                }
+                return Err(error);
+            }
+        }
+        for e in &self.edits {
+            if !undo {
+                let digest = hex_core::sha256(e.after.as_bytes());
+                require(
+                    db.execute(
+                        "INSERT INTO effects SELECT action,?,attempt,action,'Committed',?
+                     FROM w3_edits WHERE action=? AND state='reserved'",
+                        params![uid(self.turn.as_str())?, digest.as_bytes(), e.action],
+                    )? == 1,
+                )?;
+            }
+            require(
+                db.execute(
+                    "UPDATE w3_edits SET state=? WHERE action=?",
+                    params![if undo { "reverted" } else { "applied" }, e.action],
+                )? == 1,
+            )?;
+        }
+        Ok(())
+    }
+    fn snapshot(&self, available: bool) -> Result<TurnDiffSnapshot> {
+        let files = self
+            .edits
+            .iter()
+            .map(Edit::diff)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(TurnDiffSnapshot {
+            session_id: self.root.session.clone(),
+            turn_id: Some(self.turn.clone()),
+            checkpoint_available: available,
+            total_added_lines: files.iter().map(|f| f.added_lines).sum(),
+            total_removed_lines: files.iter().map(|f| f.removed_lines).sum(),
+            files,
+            generated_at_ms: now()?,
+        })
+    }
+}
+impl Edit {
+    fn diff(&self) -> Result<DiffFileEntry> {
+        let old: Vec<_> = self.before.split_inclusive('\n').collect();
+        let new: Vec<_> = self.after.split_inclusive('\n').collect();
+        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let suffix = old[prefix..]
+            .iter()
+            .rev()
+            .zip(new[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let old = &old[prefix..old.len() - suffix];
+        let new = &new[prefix..new.len() - suffix];
+        let (m, n) = (old.len(), new.len());
+        // A serialized DiffLine is at least 48 bytes. Bound the LCS matrix before allocating.
+        valid(m.max(n) <= MAX_FRAME / 48)?;
+        let mut common = vec![vec![0u16; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                common[i][j] = if old[i] == new[j] {
+                    common[i + 1][j + 1] + 1
+                } else {
+                    common[i + 1][j].max(common[i][j + 1])
+                };
+            }
+        }
+        let start = prefix as u32 + 1;
+        let mut lines = vec![];
+        let (mut i, mut j) = (0, 0);
+        while i < m || j < n {
+            let a = Some(start + i as u32);
+            let b = Some(start + j as u32);
+            let (kind, old_line, new_line, text) = if i < m && j < n && old[i] == new[j] {
+                i += 1;
+                j += 1;
+                (DiffLineKind::Context, a, b, old[i - 1])
+            } else if j == n || i < m && common[i + 1][j] >= common[i][j + 1] {
+                i += 1;
+                (DiffLineKind::Removed, a, None, old[i - 1])
+            } else {
+                j += 1;
+                (DiffLineKind::Added, None, b, new[j - 1])
+            };
+            lines.push(DiffLine {
+                kind,
+                old_line,
+                new_line,
+                text: text.trim_end_matches('\n').into(),
+            });
+        }
+        let header = format!(
+            "@@ -{},{m} +{},{n} @@",
+            prefix + usize::from(m > 0),
+            prefix + usize::from(n > 0)
+        );
+        Ok(DiffFileEntry {
+            relative_path: self.path.clone(),
+            added_lines: n as u32 - u32::from(common[0][0]),
+            removed_lines: m as u32 - u32::from(common[0][0]),
+            binary: false,
+            hunks: vec![DiffHunk {
+                hunk_id: self.action.to_string(),
+                header,
+                lines,
+            }],
+        })
+    }
+}
+
+fn root(k: &Kernel, s: &Session, id: SessionId) -> Result<Root> {
+    let key = id.clone();
+    let scope = k.store.db.call(move |db| {
+        idle(db, &key)?
+            .workspace
+            .scope_id()
+            .cloned()
+            .ok_or(Error::Denied)
+    })?;
+    Root::load(k, s, id, scope)
+}
+
+pub(super) fn diff(k: &Kernel, s: &Session, id: SessionId, turn: Option<TurnId>) -> Result<R> {
+    let root = root(k, s, id.clone())?;
+    k.store.db.call(move |db| {
+        let mut stmt =
+            db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC")?;
+        for row in stmt.query_map([id.as_str()], |r| r.get(0))? {
+            let entry: TimelineEntry = decode(row?)?;
+            match entry.kind {
+                TimelineEntryKind::WorkspaceChanged { .. } => break,
+                TimelineEntryKind::AssistantMessage { turn_id, .. }
+                    if turn.as_ref().is_none_or(|t| *t == turn_id) =>
+                {
+                    let ledger = TurnCheckpointLedger::load(db, root, turn_id)?;
+                    let available = !ledger.edits.is_empty()
+                        && ledger
+                            .edits
+                            .iter()
+                            .all(|e| ledger.root.text(&e.path).is_ok_and(|v| sha(&v) == e.post));
+                    return Ok(R::TurnDiff {
+                        diff: ledger.snapshot(available)?,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Err(Error::Rpc(ErrorCode::NotFound))
+    })
+}
+
+pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Result<A> {
+    let _guard = k
+        .store
+        .scm
+        .admission
+        .try_read()
+        .map_err(|_| Error::Denied)?;
+    let root = root(k, s, id.clone())?;
+    k.store.db.write(move |db| {
+        let ledger = TurnCheckpointLedger::load(db, root, turn.clone())?;
+        ledger.apply(db, true)?;
+        Ok(A::TurnCheckpointReverted {
+            session_id: id,
+            turn_id: turn,
+            reverted_files: ledger.edits.into_iter().map(|e| e.path).collect(),
+            reverted_at_ms: now()?,
+        })
+    })
+}

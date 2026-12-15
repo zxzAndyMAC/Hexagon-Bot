@@ -131,6 +131,9 @@ fn safe_leaf(name: &str) -> bool {
             .chars()
             .all(|c| c.is_alphanumeric() || " ._-".contains(c))
         && !lower.contains("private")
+        && !lower
+            .split(['-', '_', '.', ' '])
+            .any(|part| part.len() >= 8 && part.bytes().all(|c| c.is_ascii_hexdigit()))
         && !lower.ends_with(".env")
         && user.as_ref().is_some_and(|u| !lower.contains(u))
         && !home
@@ -155,7 +158,7 @@ fn named(id: &str, leaf: Option<String>) -> Result<WorkspaceScope> {
     let scope_id = WorkspaceScopeId::new(id);
     let display_name = leaf
         .filter(|s| safe_leaf(s))
-        .unwrap_or_else(|| format!("{prefix}-{}", &hash[..8]));
+        .unwrap_or_else(|| "Workspace".into());
     match prefix {
         "dir" => Ok(WorkspaceScope::Directory {
             scope_id,
@@ -205,10 +208,23 @@ impl Selection {
         )?;
         // One stable label per generation: picking a linked checkout
         // cannot invalidate the canonical DTO used by another session.
+        let base = self.leaf.as_deref().unwrap_or("Workspace");
+        let mut label = base.to_owned();
+        let mut suffix = 1;
+        while db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='PickedLeaf' AND body=json_quote(?))",
+            [&label], |r| r.get::<_,bool>(0),
+        )? {
+            suffix += 1;
+            label = format!("{base} {suffix}");
+            if !safe_leaf(&label) {
+                label = format!("Workspace {suffix}");
+            }
+        }
         db.execute(
             "INSERT INTO wire_records SELECT 'PickedLeaf',generation,json_quote(?)
              FROM workspace_bindings WHERE scope=? ON CONFLICT(kind,id) DO NOTHING",
-            rusqlite::params![self.leaf, id.as_str()],
+            rusqlite::params![label, id.as_str()],
         )?;
         current(db, id)
     }

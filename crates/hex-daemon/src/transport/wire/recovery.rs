@@ -16,7 +16,7 @@ const ROWS: &str =
  t.status='live' AND a.status='live' AND t.attempt_epoch=a.attempt_epoch AND a.fenced=0
  FROM resume_checkpoints c JOIN turns t ON c.turn=t.id
  JOIN attempts a ON a.id=c.attempt AND a.turn_id=t.id";
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 struct Row {
     id: Uuid,
     action: Uuid,
@@ -53,6 +53,23 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 impl Row {
+    fn resource(&self, db: &Connection) -> Result<[u8; 32]> {
+        // Bind the private checkpoint fields without copying their contents to the review DTO.
+        let private = db.query_row(
+            "SELECT directory,payload,receipt FROM resume_checkpoints WHERE command=?",
+            [self.id],
+            |r| {
+                let digest = |bytes: &[u8]| *hex_core::sha256(bytes).as_bytes();
+                Ok((
+                    r.get::<_, Option<String>>(0)?.map(|s| digest(s.as_bytes())),
+                    digest(r.get::<_, String>(1)?.as_bytes()),
+                    r.get::<_, Option<Vec<u8>>>(2)?.as_deref().map(digest),
+                ))
+            },
+        )?;
+        let rev = SafeU64::from_u32(u32::from(self.n) + 1);
+        receipts::digest(&(self.id, rev, self, private))
+    }
     fn summary(&self) -> Result<RecoveryCheckpointSummary> {
         let max = hex_core::upgrade_recovery::DEFAULT_MAX_RECOVERY_ATTEMPTS;
         let unknown = self.operation == "external";
@@ -109,6 +126,43 @@ impl Row {
         })
     }
 }
+pub(super) fn inbox(db: &Connection, resolved: bool) -> Result<Vec<NeedsYouEntry>> {
+    let mut stmt = db.prepare(&format!(
+        "{ROWS} WHERE ? OR c.state NOT IN ('completed','cancelled')"
+    ))?;
+    let mut items = vec![];
+    for record in stmt.query_map([resolved], row)? {
+        let r = record?;
+        let entry = r.summary()?;
+        if entry.status != State::Review
+            && !(resolved && matches!(entry.status, State::Completed | State::Cancelled))
+        {
+            continue;
+        }
+        if r.scope.is_some() {
+            match binding(db, &r) {
+                Ok(()) => {}
+                Err(Error::Denied) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        items.push(NeedsYouEntry {
+            item_id: entry.command_id.as_str().into(),
+            title: "Recovery review".into(),
+            summary: entry.summary.clone(),
+            severity: NeedsYouSeverity::High,
+            workspace_scope_id: r.scope.map(WorkspaceScopeId::new),
+            bot_id: Some(r.f.bot.to_string().into()),
+            requires_host_approval_receipt: true,
+            rev: SafeU64::from_u32(u32::from(r.n) + 1),
+            // Commands are daemon-issued UUIDv7. Their first 48 bits encode Unix milliseconds.
+            created_at_ms: safe((r.id.as_u128() >> 80) as u64)?,
+            detail: NeedsYouDetail::RecoveryCheckpoint { entry },
+        });
+    }
+    Ok(items)
+}
+
 pub(super) fn list(db: &Connection, terminal: bool) -> Result<R> {
     let mut stmt = db.prepare(&format!(
         "{ROWS} WHERE ? OR c.state NOT IN ('completed','cancelled') ORDER BY c.rowid"
@@ -168,6 +222,16 @@ fn binding(db: &Connection, r: &Row) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn resource(db: &Connection, entry: &RecoveryCheckpointSummary) -> Result<[u8; 32]> {
+    let id = Uuid::try_parse(entry.command_id.as_str()).map_err(|_| Error::Denied)?;
+    let action = Uuid::try_parse(entry.action_id.as_str()).map_err(|_| Error::Denied)?;
+    let r = lookup(db, id, action)?;
+    binding(db, &r)?;
+    if entry.status != State::Review || r.summary()? != *entry {
+        return Err(Error::Denied);
+    }
+    r.resource(db)
+}
 fn replay(db: &Connection, id: Uuid, key: &str, payload: &str) -> Result<Option<A>> {
     let saved = db
         .query_row(
@@ -199,6 +263,17 @@ impl Kernel {
         decision: Decision,
         new: Option<CommandId>,
     ) -> Result<A> {
+        self.resolve_with_grant(s, command, action, decision, new, None)
+    }
+    pub(super) fn resolve_with_grant(
+        &self,
+        s: &Session,
+        command: CommandId,
+        action: ActionId,
+        decision: Decision,
+        new: Option<CommandId>,
+        proof: Option<receipts::NeedsGrant>,
+    ) -> Result<A> {
         let parse = |value: &str| Uuid::try_parse(value).map_err(|_| Error::Invalid);
         let (id, action) = (parse(command.as_str())?, parse(action.as_str())?);
         // Frozen desktop sends an opaque "resume-..." key. Never persist
@@ -220,6 +295,7 @@ impl Kernel {
             Ok((r, replay(db, id, &k, &p)?))
         })?;
         if let Some(ack) = prior {
+            require(proof.is_none())?;
             return Ok(ack);
         }
         require(r.summary()?.status == State::Review)?;
@@ -237,21 +313,26 @@ impl Kernel {
             workspace_scope_id: r.scope.clone().map(Into::into),
             generation: r.generation.clone(),
             decision,
-            new_command_id: new,
+            new_command_id: new.clone(),
         };
-        let grant = self
-            .gate
-            .review_recovery(s, id, || self.host.confirm(&prompt))?;
+        let grant = self.gate.review_recovery(s, id, || match &proof {
+            Some(receipt) => require(receipt.new_command_id() == new),
+            None => self.host.confirm(&prompt),
+        })?;
         // The writer opens BEGIN IMMEDIATE before consuming the permit.
         // Compare the reviewed fence, binding, operation and state together
         // so a stale prompt cannot authorize a replacement attempt.
         let answer = self.store.db.write(move |db| {
             binding(db, &r)?;
             if let Some(ack) = replay(db, id, &key, &payload)? {
+                require(proof.is_none())?;
                 return Ok(ack);
             }
             grant.consume(subject, id)?;
             require(lookup(db, id, action)? == r)?;
+            if let Some(receipt) = proof {
+                receipt.consume(r.resource(db)?, receipts::digest(&(decision, &new))?)?;
+            }
             let event = if r.observation {
                 require(
                     r.live
