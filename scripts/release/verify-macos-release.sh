@@ -4,17 +4,29 @@
 set -euo pipefail
 
 readonly CACHE_ROOT="/Volumes/HexagonBuildCache"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+readonly REPO_ROOT
+readonly TCC_PLIST_HELPER="$SCRIPT_DIR/tcc-plist.py"
 
 APP_PATH=""
 DMG_PATH=""
 MANIFEST_PATH=""
+TCC_SOURCE_PLIST="$REPO_ROOT/crates/hex-desktop/Info.plist"
+TMP_ROOT=""
+SKIP_RUNTIME_SMOKE=0
 TIMEOUT_SEC=15
 
 SANDBOX_DIR=""
-DMG_MOUNT=""
+DMG_PRIVATE_MOUNT=""
+DMG_FALLBACK_MOUNT=""
 DMG_ACTUAL_MOUNT=""
-DMG_DEV_ENTRY=""
-DMG_ATTACHED=0
+DMG_OWNED_DEVS=""
+DMG_ATTACH_PENDING=0
+DMG_ATTACH_PARSED=0
+DMG_CLEANUP_FAILED=0
+SMOKE_STARTED=0
 FAILURES=0
 
 usage() {
@@ -24,11 +36,14 @@ Usage: scripts/release/verify-macos-release.sh --app-path <Hexagon.app> [options
 Read-only end-to-end verification for macOS arm64 Hexagon.app and optional .dmg.
 
 Options:
-  --app-path <path>     Path to Hexagon.app bundle (required, never mutated)
-  --dmg-path <path>     Optional path to Hexagon-<ver>-arm64.dmg (never mutated)
-  --manifest <path>     Optional path to build manifest.json for parity checks
-  --timeout <sec>       Runtime daemon readiness timeout in seconds (default: 15)
-  -h, --help            Show this help message
+  --app-path <path>          Path to Hexagon.app bundle (required, never mutated)
+  --dmg-path <path>          Optional path to Hexagon-<ver>-arm64.dmg (never mutated)
+  --manifest <path>          Optional path to build manifest.json for parity checks
+  --tcc-source-plist <path>  Single-source TCC Info.plist (default: crates/hex-desktop/Info.plist)
+  --tmp-dir <dir>            Override scratch/mount root (default: /Volumes/HexagonBuildCache/tmp)
+  --skip-runtime-smoke       Skip Stage 7 daemon runtime smoke test (offline mock-bundle testing only)
+  --timeout <sec>            Runtime daemon readiness timeout in seconds (default: 15)
+  -h, --help                 Show this help message
 EOF
 }
 
@@ -46,10 +61,317 @@ fail() {
   FAILURES=$((FAILURES + 1))
 }
 
+verify_tcc_info_plist() {
+  local target_plist="$1"
+  local label="$2"
+  local skip_lint="${3:-0}"
+  if [[ ! -f "$target_plist" || -L "$target_plist" ]]; then
+    echo "missing or symlink Info.plist: $target_plist" >&2
+    return 1
+  fi
+  if [[ "$skip_lint" -eq 0 ]] && ! plutil -lint "$target_plist" >/dev/null 2>&1; then
+    echo "plutil -lint failed on $target_plist" >&2
+    return 1
+  fi
+  python3 "$TCC_PLIST_HELPER" verify \
+    --source "$TCC_SOURCE_PLIST" \
+    --target "$target_plist" \
+    --label "$label"
+}
+
+# Single shared ownership query for this run's DMG attachment(s).
+# Args: <known_owned_devs_newline_list> <allow_discover_by_private_mp: 0|1>
+# Outputs one confirmed owned dev-entry per line on stdout.
+# Returns 0 on verified query (0 lines => confirmed clean), or 2 on query/schema/ownership conflict.
+query_owned_dmg_attachments() {
+  local known_devs_arg="$1"
+  local allow_discover_arg="$2"
+  python3 - "$DMG_PRIVATE_MOUNT" "$DMG_FALLBACK_MOUNT" "$DMG_PATH" "$known_devs_arg" "$allow_discover_arg" <<'PY'
+import os, plistlib, re, subprocess, sys
+from xml.parsers.expat import ExpatError
+
+dmg_private_mount, dmg_fallback_mount, dmg_path, known_devs_raw, allow_discover_flag = sys.argv[1:6]
+
+private_mp = os.path.realpath(dmg_private_mount) if dmg_private_mount else ""
+fallback_mp = os.path.realpath(dmg_fallback_mount) if dmg_fallback_mount else ""
+expected_dmg_realpath = os.path.realpath(dmg_path) if dmg_path else ""
+known_devs = {line.strip() for line in known_devs_raw.splitlines() if line.strip()}
+allow_discover = allow_discover_flag == "1"
+
+allowed_mps = set()
+if private_mp:
+    allowed_mps.add(private_mp)
+if fallback_mp:
+    allowed_mps.add(fallback_mp)
+
+try:
+    proc = subprocess.run(
+        ["hdiutil", "info", "-plist"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+except OSError as exc:
+    print(f"[verify-macos-release] ERROR: failed to invoke hdiutil info: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+if proc.returncode != 0:
+    err_detail = proc.stderr.decode("utf-8", errors="replace").strip()
+    print(
+        f"[verify-macos-release] ERROR: hdiutil info -plist exited {proc.returncode}"
+        + (f": {err_detail}" if err_detail else ""),
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+try:
+    doc = plistlib.loads(proc.stdout)
+except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+    print(f"[verify-macos-release] ERROR: failed to parse hdiutil info -plist: {exc}", file=sys.stderr)
+    raise SystemExit(2)
+
+if type(doc) is not dict or "images" not in doc or not isinstance(doc["images"], list):
+    print(
+        "[verify-macos-release] ERROR: hdiutil info -plist has incomplete or invalid structure (missing 'images' list)",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+def whole_disk_of(dev: str) -> str:
+    return re.sub(r"s\d+$", "", dev)
+
+
+targets = []
+seen = set()
+for img in doc["images"]:
+    if not isinstance(img, dict):
+        print(
+            "[verify-macos-release] ERROR: hdiutil info -plist contains non-dict image entry",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    if "image-path" not in img or type(img["image-path"]) is not str or img["image-path"].strip() == "":
+        print(
+            "[verify-macos-release] ERROR: hdiutil info -plist image entry missing valid non-empty string 'image-path'",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    if "system-entities" not in img or not isinstance(img["system-entities"], list):
+        print(
+            "[verify-macos-release] ERROR: hdiutil info -plist image entry missing valid 'system-entities' list",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    entities = img["system-entities"]
+    img_devs = set()
+    img_mps = set()
+    for ent in entities:
+        if not isinstance(ent, dict):
+            print(
+                f"[verify-macos-release] ERROR: hdiutil info -plist contains non-dict system-entity ({type(ent).__name__})",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if "dev-entry" in ent:
+            if type(ent["dev-entry"]) is not str or ent["dev-entry"].strip() == "":
+                print(
+                    f"[verify-macos-release] ERROR: hdiutil info -plist system-entity has invalid 'dev-entry' ({type(ent['dev-entry']).__name__})",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            img_devs.add(ent["dev-entry"])
+        if "mount-point" in ent:
+            if type(ent["mount-point"]) is not str or ent["mount-point"].strip() == "":
+                print(
+                    f"[verify-macos-release] ERROR: hdiutil info -plist system-entity has invalid 'mount-point' ({type(ent['mount-point']).__name__})",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            img_mps.add(os.path.realpath(ent["mount-point"]))
+
+    raw_img_path = img["image-path"]
+    img_path_matches = bool(expected_dmg_realpath) and (os.path.realpath(raw_img_path) == expected_dmg_realpath)
+
+    hits_known_dev = bool(known_devs and (img_devs & known_devs))
+    hits_private_mp = bool(private_mp and (private_mp in img_mps))
+    hits_fallback_mp = bool(fallback_mp and (fallback_mp in img_mps))
+
+    if hits_private_mp or hits_fallback_mp:
+        if not img_path_matches:
+            print(
+                f"[verify-macos-release] ERROR: Mount ownership conflict: foreign image {raw_img_path!r} at tracked mountpoint",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if known_devs and not hits_known_dev:
+            print(
+                f"[verify-macos-release] ERROR: Mount ownership conflict: device replaced at tracked mountpoint (expected {sorted(known_devs)}, saw {sorted(img_devs)})",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if not known_devs and hits_fallback_mp and not hits_private_mp:
+            print(
+                f"[verify-macos-release] ERROR: Ambiguous non-private fallback mountpoint ({fallback_mp}) without known device identity",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if not known_devs and hits_private_mp:
+            if not allow_discover:
+                print(
+                    f"[verify-macos-release] ERROR: Mount ownership conflict: newly appearing device {sorted(img_devs)} at private mountpoint during retry/post-detach",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            extra_mps = img_mps - {private_mp}
+            if extra_mps:
+                print(
+                    f"[verify-macos-release] ERROR: Mount location conflict: image at private mountpoint ({private_mp}) also mounted at extra location(s) {sorted(extra_mps)}",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            if not img_devs:
+                print(
+                    f"[verify-macos-release] ERROR: Ambiguous mount at private mountpoint ({private_mp}) without dev-entry",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+
+    if hits_known_dev:
+        if not img_path_matches:
+            print(
+                f"[verify-macos-release] ERROR: Mount ownership conflict: known device {sorted(img_devs & known_devs)} now belongs to foreign image {raw_img_path!r}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        known_whole_disks = {whole_disk_of(d) for d in known_devs}
+        foreign_devs = {
+            d for d in img_devs
+            if d not in known_devs and whole_disk_of(d) not in known_whole_disks
+        }
+        if foreign_devs:
+            print(
+                f"[verify-macos-release] ERROR: Mount identity ambiguity: image retains known device(s) {sorted(img_devs & known_devs)} alongside foreign device(s) {sorted(foreign_devs)}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        unexpected_mps = img_mps - allowed_mps
+        if unexpected_mps:
+            print(
+                f"[verify-macos-release] ERROR: Mount location conflict: known device {sorted(img_devs & known_devs)} mounted at unregistered location(s) {sorted(unexpected_mps)}",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
+    discovered_private = (
+        not known_devs
+        and allow_discover
+        and hits_private_mp
+        and img_path_matches
+        and (img_mps - {private_mp}) == set()
+    )
+    if not (hits_known_dev or discovered_private):
+        continue
+
+    selectable_devs = (img_devs & known_devs) if known_devs else img_devs
+    if not selectable_devs:
+        print(
+            "[verify-macos-release] ERROR: Owned DMG attachment has no selectable dev-entry in hdiutil info -plist",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    whole_disks = sorted(d for d in selectable_devs if re.fullmatch(r"disk\d+", os.path.basename(d)))
+    detach_target = whole_disks[0] if whole_disks else sorted(selectable_devs)[0]
+    if detach_target not in seen:
+        seen.add(detach_target)
+        targets.append(detach_target)
+
+for t in targets:
+    print(t)
+PY
+}
+
+# Unified teardown for EVERY successful hdiutil attach path (normal, failure, empty/malformed plist, EXIT).
+# Locks discovered devices before first detach, forbids device expansion on retry/post-detach,
+# and clears DMG_ATTACH_PENDING=0 ONLY when confirmed owned residual count == 0.
+finalize_dmg_mount() {
+  if [[ "$DMG_ATTACH_PENDING" -eq 0 ]]; then
+    return 0
+  fi
+
+  local allow_discover=0
+  if [[ -z "$DMG_OWNED_DEVS" ]]; then
+    allow_discover=1
+  fi
+
+  local owned_out=""
+  if ! owned_out="$(query_owned_dmg_attachments "$DMG_OWNED_DEVS" "$allow_discover")"; then
+    DMG_CLEANUP_FAILED=1
+    echo "[verify-macos-release] ERROR: Cannot verify DMG mount ownership during teardown; refusing blind detach." >&2
+    return 1
+  fi
+
+  if [[ -z "$owned_out" ]]; then
+    if [[ "$DMG_ATTACH_PARSED" -eq 0 ]]; then
+      DMG_CLEANUP_FAILED=1
+      echo "[verify-macos-release] ERROR: hdiutil attach succeeded with empty/unparseable plist and no attachment matched private mountpoint ($DMG_PRIVATE_MOUNT); ownership unconfirmed, refusing to detach unrelated mounts." >&2
+      return 1
+    fi
+    DMG_ATTACH_PENDING=0
+    return 0
+  fi
+
+  # Lock discovered devices before the first detach so retries can NEVER expand to a new device.
+  if [[ -z "$DMG_OWNED_DEVS" ]]; then
+    DMG_OWNED_DEVS="$owned_out"
+  fi
+
+  local attempt target
+  for attempt in normal force; do
+    if [[ "$attempt" == "force" ]]; then
+      if ! owned_out="$(query_owned_dmg_attachments "$DMG_OWNED_DEVS" 0)"; then
+        DMG_CLEANUP_FAILED=1
+        echo "[verify-macos-release] ERROR: Ownership re-verification failed before force detach; stopping without detaching unrelated mounts." >&2
+        return 1
+      fi
+      if [[ -z "$owned_out" ]]; then
+        break
+      fi
+    fi
+
+    while IFS= read -r target; do
+      [[ -n "$target" ]] || continue
+      if [[ "$attempt" == "normal" ]]; then
+        hdiutil detach "$target" >/dev/null 2>&1 || true
+      else
+        hdiutil detach "$target" -force >/dev/null 2>&1 || true
+      fi
+    done <<< "$owned_out"
+  done
+
+  if ! owned_out="$(query_owned_dmg_attachments "$DMG_OWNED_DEVS" 0)"; then
+    DMG_CLEANUP_FAILED=1
+    echo "[verify-macos-release] ERROR: Final residual DMG ownership query failed; cannot confirm clean unmount." >&2
+    return 1
+  fi
+
+  if [[ -n "$owned_out" ]]; then
+    DMG_CLEANUP_FAILED=1
+    echo "[verify-macos-release] ERROR: Owned DMG attachment(s) remain mounted after teardown: $(printf '%s' "$owned_out" | tr '\n' ' ')" >&2
+    return 1
+  fi
+
+  DMG_ATTACH_PENDING=0
+  return 0
+}
+
 cleanup() {
   local rc=$?
-  # Guarantee any lingering smoke child process referencing our sandbox is terminated.
-  if [[ -n "$SANDBOX_DIR" ]]; then
+  # Only sweep lingering smoke child processes if Stage 7 was actually started.
+  if [[ "$SMOKE_STARTED" -eq 1 && -n "$SANDBOX_DIR" ]]; then
     local pids
     pids="$(pgrep -f "$SANDBOX_DIR" 2>/dev/null || true)"
     if [[ -n "$pids" ]]; then
@@ -61,16 +383,19 @@ cleanup() {
       fi
     fi
   fi
-  if [[ "$DMG_ATTACHED" -eq 1 ]]; then
-    local detach_target="${DMG_DEV_ENTRY:-$DMG_ACTUAL_MOUNT}"
-    if [[ -n "$detach_target" ]]; then
-      hdiutil detach "$detach_target" >/dev/null 2>&1 || hdiutil detach "$detach_target" -force >/dev/null 2>&1 || true
-    fi
-    DMG_ATTACHED=0
+  if [[ "$DMG_ATTACH_PENDING" -eq 1 && "$DMG_CLEANUP_FAILED" -eq 0 ]]; then
+    finalize_dmg_mount || true
   fi
-  if [[ -n "$SANDBOX_DIR" && -d "$SANDBOX_DIR" ]]; then
-    chmod -R u+w "$SANDBOX_DIR" 2>/dev/null || true
-    rm -rf "$SANDBOX_DIR"
+  if [[ "$DMG_ATTACH_PENDING" -eq 0 && "$DMG_CLEANUP_FAILED" -eq 0 ]]; then
+    if [[ -n "$SANDBOX_DIR" && -d "$SANDBOX_DIR" ]]; then
+      chmod -R u+w "$SANDBOX_DIR" 2>/dev/null || true
+      rm -rf "$SANDBOX_DIR"
+    fi
+  else
+    echo "[verify-macos-release] ERROR: Preserving sandbox directory on disk because DMG teardown did not confirm clean unmount (DMG_ATTACH_PENDING=$DMG_ATTACH_PENDING, DMG_CLEANUP_FAILED=$DMG_CLEANUP_FAILED): ${SANDBOX_DIR:-<unset>}" >&2
+    if [[ "$rc" -eq 0 ]]; then
+      rc=1
+    fi
   fi
   exit "$rc"
 }
@@ -92,6 +417,20 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--manifest requires a value"
       MANIFEST_PATH="$2"
       shift 2
+      ;;
+    --tcc-source-plist)
+      [[ $# -ge 2 ]] || die "--tcc-source-plist requires a value"
+      TCC_SOURCE_PLIST="$2"
+      shift 2
+      ;;
+    --tmp-dir)
+      [[ $# -ge 2 ]] || die "--tmp-dir requires a value"
+      TMP_ROOT="$2"
+      shift 2
+      ;;
+    --skip-runtime-smoke)
+      SKIP_RUNTIME_SMOKE=1
+      shift
       ;;
     --timeout)
       [[ $# -ge 2 ]] || die "--timeout requires a value"
@@ -117,14 +456,21 @@ if [[ -n "$MANIFEST_PATH" && ! -f "$MANIFEST_PATH" ]]; then
   die "Manifest file not found: $MANIFEST_PATH"
 fi
 
-# D08 external cache check.
-[[ -d "$CACHE_ROOT" && -w "$CACHE_ROOT" ]] || die "D08 external disk not mounted or writable: $CACHE_ROOT"
-mkdir -p "$CACHE_ROOT/tmp"
-export TMPDIR="$CACHE_ROOT/tmp"
+# Scratch/mount root: defaults to D08 external cache unless --tmp-dir is explicitly supplied.
+if [[ -n "$TMP_ROOT" ]]; then
+  [[ -d "$TMP_ROOT" && -w "$TMP_ROOT" ]] || die "Scratch directory not found or writable: $TMP_ROOT"
+  TMP_ROOT="$(cd "$TMP_ROOT" && pwd -P)"
+else
+  [[ -d "$CACHE_ROOT" && -w "$CACHE_ROOT" ]] || die "D08 external disk not mounted or writable: $CACHE_ROOT"
+  mkdir -p "$CACHE_ROOT/tmp"
+  TMP_ROOT="$CACHE_ROOT/tmp"
+fi
+export TMPDIR="$TMP_ROOT"
 
 for cmd in python3 plutil lipo otool codesign shasum hdiutil; do
   command -v "$cmd" >/dev/null 2>&1 || die "Required tool not found: $cmd"
 done
+[[ -f "$TCC_PLIST_HELPER" ]] || die "TCC plist helper not found: $TCC_PLIST_HELPER"
 
 APP_PATH="$(cd "$APP_PATH" && pwd -P)"
 if [[ -n "$DMG_PATH" ]]; then
@@ -132,13 +478,13 @@ if [[ -n "$DMG_PATH" ]]; then
 fi
 
 # Keep sandbox path short so macOS AF_UNIX sun_path (<104 bytes) always fits cleanly.
-SANDBOX_DIR="$CACHE_ROOT/tmp/vmr-$$"
-mkdir -p "$SANDBOX_DIR"
+SANDBOX_DIR="$(mktemp -d "$TMP_ROOT/vmr-XXXXXX")"
 chmod 0700 "$SANDBOX_DIR"
-DMG_MOUNT="$SANDBOX_DIR/mnt"
+DMG_PRIVATE_MOUNT="$SANDBOX_DIR/mnt"
 
 echo "=== Hexagon macOS Release Verification ==="
 echo "APP_PATH=$APP_PATH"
+echo "TCC_SOURCE_PLIST=$TCC_SOURCE_PLIST"
 [[ -n "$DMG_PATH" ]] && echo "DMG_PATH=$DMG_PATH"
 [[ -n "$MANIFEST_PATH" ]] && echo "MANIFEST_PATH=$MANIFEST_PATH"
 
@@ -148,9 +494,11 @@ echo "APP_PATH=$APP_PATH"
 PLIST_PATH="$APP_PATH/Contents/Info.plist"
 DESKTOP_BIN="$APP_PATH/Contents/MacOS/hex-desktop"
 DAEMON_BIN="$APP_PATH/Contents/MacOS/hex-daemon"
+APP_PLIST_LINTED=0
 
 if [[ -f "$PLIST_PATH" && -f "$DESKTOP_BIN" && -f "$DAEMON_BIN" && -d "$APP_PATH/Contents/Resources" ]]; then
   if plutil -lint "$PLIST_PATH" >/dev/null 2>&1; then
+    APP_PLIST_LINTED=1
     if PLIST_SUMMARY="$(python3 - "$PLIST_PATH" <<'PY'
 import plistlib, sys
 from pathlib import Path
@@ -190,6 +538,15 @@ PY
   fi
 else
   fail "1. Missing required Hexagon.app bundle files under $APP_PATH/Contents"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. App Info.plist exact TCC usage descriptions verification
+# ---------------------------------------------------------------------------
+if TCC_APP_OUT="$(verify_tcc_info_plist "$PLIST_PATH" "app-info-plist" "$APP_PLIST_LINTED" 2>&1)"; then
+  pass "1b. App Info.plist TCC usage descriptions verified ($TCC_APP_OUT)"
+else
+  fail "1b. App Info.plist TCC usage descriptions verification failed: $TCC_APP_OUT"
 fi
 
 # ---------------------------------------------------------------------------
@@ -396,38 +753,72 @@ if [[ -n "$DMG_PATH" ]]; then
   fi
 
   if [[ "$DMG_OK" -eq 1 ]]; then
-    mkdir -p "$DMG_MOUNT"
-    ATTACH_PLIST=""
-    if ATTACH_PLIST="$(hdiutil attach -readonly -nobrowse -noautoopen -plist -mountpoint "$DMG_MOUNT" "$DMG_PATH" 2>/dev/null)"; then
-      :
+    mkdir -p "$DMG_PRIVATE_MOUNT"
+    if ATTACH_PLIST="$(hdiutil attach -readonly -nobrowse -noautoopen -plist -mountpoint "$DMG_PRIVATE_MOUNT" "$DMG_PATH" 2>/dev/null)"; then
+      DMG_ATTACH_PENDING=1
     elif ATTACH_PLIST="$(hdiutil attach -readonly -nobrowse -noautoopen -plist "$DMG_PATH" 2>/dev/null)"; then
       # Fallback for noowners/sparseimage TMPDIR volumes where macOS disallows nested mountpoints;
       # read-only virtual mount under /Volumes/ writes zero files to internal disk.
-      :
-    else
-      ATTACH_PLIST=""
+      DMG_ATTACH_PENDING=1
     fi
 
-    if [[ -n "$ATTACH_PLIST" ]]; then
-      PARSED_MOUNT="$(python3 - "$ATTACH_PLIST" <<'PY'
-import plistlib, sys
-data = plistlib.loads(sys.argv[1].encode("utf-8"))
-entities = data.get("system-entities", [])
+    if [[ "$DMG_ATTACH_PENDING" -eq 1 ]]; then
+      if [[ -z "$ATTACH_PLIST" ]]; then
+        fail "6. hdiutil attach succeeded with empty plist output"
+        DMG_OK=0
+      elif PARSED_ATTACH="$(python3 - "$ATTACH_PLIST" "$DMG_PRIVATE_MOUNT" <<'PY'
+import os, plistlib, sys
+from xml.parsers.expat import ExpatError
+
+try:
+    data = plistlib.loads(sys.argv[1].encode("utf-8"))
+except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+    raise SystemExit(f"invalid attach plist: {exc}")
+
+if type(data) is not dict:
+    raise SystemExit(f"attach plist root must be dict, got {type(data).__name__}")
+
+entities = data.get("system-entities")
+if not isinstance(entities, list) or not entities:
+    raise SystemExit("attach plist missing system-entities")
+
+private_mp_real = os.path.realpath(sys.argv[2]) if sys.argv[2] else ""
 mp = ""
-dev = ""
+devs = []
+seen = set()
 for ent in entities:
-    if not dev and ent.get("dev-entry"):
-        dev = str(ent["dev-entry"])
-    if ent.get("mount-point"):
-        mp = str(ent["mount-point"])
-print(f"{dev}\t{mp}")
+    if type(ent) is not dict:
+        continue
+    dev = ent.get("dev-entry")
+    if isinstance(dev, str) and dev:
+        if dev not in seen:
+            seen.add(dev)
+            devs.append(dev)
+    if not mp and isinstance(ent.get("mount-point"), str) and ent["mount-point"]:
+        mp = ent["mount-point"]
+
+if not devs and not mp:
+    raise SystemExit("attach plist contained no dev-entry or mount-point")
+
+fallback_mp = mp if (mp and os.path.realpath(mp) != private_mp_real) else ""
+print(mp)
+print(fallback_mp)
+for d in devs:
+    print(d)
 PY
-)"
-      DMG_DEV_ENTRY="${PARSED_MOUNT%%$'\t'*}"
-      DMG_ACTUAL_MOUNT="${PARSED_MOUNT#*$'\t'}"
-      DMG_ATTACHED=1
-      if [[ -z "$DMG_ACTUAL_MOUNT" || ! -d "$DMG_ACTUAL_MOUNT" ]]; then
-        fail "6. DMG attached without a valid mount point"
+)"; then
+        DMG_ACTUAL_MOUNT="$(printf '%s\n' "$PARSED_ATTACH" | sed -n '1p')"
+        DMG_FALLBACK_MOUNT="$(printf '%s\n' "$PARSED_ATTACH" | sed -n '2p')"
+        DMG_OWNED_DEVS="$(printf '%s\n' "$PARSED_ATTACH" | sed '1,2d')"
+        if [[ -n "$DMG_OWNED_DEVS" ]]; then
+          DMG_ATTACH_PARSED=1
+        fi
+        if [[ -z "$DMG_ACTUAL_MOUNT" || ! -d "$DMG_ACTUAL_MOUNT" ]]; then
+          fail "6. DMG attached without a valid mount point"
+          DMG_OK=0
+        fi
+      else
+        fail "6. Failed to parse hdiutil attach plist output"
         DMG_OK=0
       fi
       # Verify Applications symlink
@@ -435,18 +826,30 @@ PY
         fail "6. DMG missing valid Applications -> /Applications symlink"
         DMG_OK=0
       fi
-      # Verify Hexagon.app presence & clean DMG root
-      if [[ "$DMG_OK" -eq 1 && ! -d "$DMG_ACTUAL_MOUNT/Hexagon.app" ]]; then
-        fail "6. DMG missing Hexagon.app at root"
+      # Verify Hexagon.app directory presence & clean DMG root
+      DMG_APP_DIR=""
+      if [[ -n "$DMG_ACTUAL_MOUNT" && ! -L "$DMG_ACTUAL_MOUNT/Hexagon.app" && -d "$DMG_ACTUAL_MOUNT/Hexagon.app" ]]; then
+        DMG_APP_DIR="$DMG_ACTUAL_MOUNT/Hexagon.app"
+      fi
+      if [[ "$DMG_OK" -eq 1 && -z "$DMG_APP_DIR" ]]; then
+        fail "6. DMG missing Hexagon.app directory at root"
         DMG_OK=0
       fi
       if [[ "$DMG_OK" -eq 1 && -e "$DMG_ACTUAL_MOUNT/.DS_Store" ]]; then
         fail "6. DMG root contains unwanted .DS_Store"
         DMG_OK=0
       fi
+      # Verify mounted DMG inner Hexagon.app/Contents/Info.plist (plutil -lint + exact TCC match)
+      if [[ -n "$DMG_APP_DIR" ]]; then
+        DMG_APP_INFO_PLIST="$DMG_APP_DIR/Contents/Info.plist"
+        if ! MNT_TCC_OUT="$(verify_tcc_info_plist "$DMG_APP_INFO_PLIST" "dmg-info-plist" 2>&1)"; then
+          fail "6. Mounted DMG Hexagon.app/Contents/Info.plist TCC verification failed: $MNT_TCC_OUT"
+          DMG_OK=0
+        fi
+      fi
       # Verify codesign on mounted .app
       if [[ "$DMG_OK" -eq 1 ]]; then
-        if ! MNT_CS="$(codesign --verify --deep --strict --verbose=2 "$DMG_ACTUAL_MOUNT/Hexagon.app" 2>&1)"; then
+        if ! MNT_CS="$(codesign --verify --deep --strict --verbose=2 "$DMG_APP_DIR" 2>&1)"; then
           fail "6. Mounted DMG Hexagon.app codesign verification failed: $MNT_CS"
           DMG_OK=0
         fi
@@ -455,45 +858,20 @@ PY
       if [[ "$DMG_OK" -eq 1 ]]; then
         for bin in "Contents/MacOS/hex-desktop" "Contents/MacOS/hex-daemon"; do
           src_sha="$(shasum -a 256 "$APP_PATH/$bin" | awk '{print $1}')"
-          mnt_sha="$(shasum -a 256 "$DMG_ACTUAL_MOUNT/Hexagon.app/$bin" | awk '{print $1}')"
+          mnt_sha="$(shasum -a 256 "$DMG_APP_DIR/$bin" | awk '{print $1}')"
           if [[ "$src_sha" != "$mnt_sha" ]]; then
             fail "6. DMG binary parity mismatch for $bin ($mnt_sha != $src_sha)"
             DMG_OK=0
           fi
         done
       fi
-      # Detach cleanly
-      DETACH_TARGET="${DMG_DEV_ENTRY:-$DMG_ACTUAL_MOUNT}"
-      if ! hdiutil detach "$DETACH_TARGET" >/dev/null 2>&1; then
-        hdiutil detach "$DETACH_TARGET" -force >/dev/null 2>&1 || true
-      fi
-      DMG_ATTACHED=0
-
-      # Assert 0 residual mounts for our exact mountpoint or DMG path via plist parsing
-      # (avoids substring collisions like /Volumes/Hexagon vs /Volumes/HexagonBuildCache).
-      RESIDUAL_MOUNTS="$(python3 - "$DMG_ACTUAL_MOUNT" "$DMG_PATH" <<'PY'
-import plistlib, subprocess, sys
-target_mp, target_dmg = sys.argv[1], sys.argv[2]
-raw = subprocess.check_output(["hdiutil", "info", "-plist"])
-info = plistlib.loads(raw)
-hits = 0
-for img in info.get("images", []):
-    if img.get("image-path") == target_dmg or img.get("image-alias") == target_dmg:
-        hits += 1
-        continue
-    for ent in img.get("system-entities", []):
-        if ent.get("mount-point") == target_mp:
-            hits += 1
-            break
-print(hits)
-PY
-)"
-      if [[ "$RESIDUAL_MOUNTS" -ne 0 ]]; then
-        fail "6. Residual DMG mounts detected after detach: $RESIDUAL_MOUNTS"
+      # Unified teardown: re-verifies strict ownership before detach & retry and confirms residual_mounts=0.
+      if ! finalize_dmg_mount; then
+        fail "6. DMG teardown did not confirm clean unmount for this run's attachment"
         DMG_OK=0
       fi
       if [[ "$DMG_OK" -eq 1 ]]; then
-        pass "6. DMG verified (hdiutil verify, Applications symlink, clean root, mounted codesign, binary SHA-256 parity, residual_mounts=0)"
+        pass "6. DMG verified (hdiutil verify, Applications symlink, clean root, mounted Info.plist TCC exact match, mounted codesign, binary SHA-256 parity, residual_mounts=0)"
       fi
     else
       fail "6. Failed to attach DMG read-only: $DMG_PATH"
@@ -504,6 +882,10 @@ fi
 # ---------------------------------------------------------------------------
 # 7. Isolated runtime launch smoke test (real hex-daemon UDS auth Ping + Shutdown)
 # ---------------------------------------------------------------------------
+if [[ "$SKIP_RUNTIME_SMOKE" -eq 1 ]]; then
+  echo "[SKIP] 7. Isolated hex-daemon runtime smoke test skipped (--skip-runtime-smoke)"
+else
+SMOKE_STARTED=1
 SMOKE_HOME="$SANDBOX_DIR/h"
 SMOKE_TMP="$SANDBOX_DIR/t"
 mkdir -p "$SMOKE_HOME/.hexagon/v2/run" "$SMOKE_TMP"
@@ -639,8 +1021,13 @@ PY
 else
   fail "7. Isolated hex-daemon runtime smoke test failed: $RUNTIME_OUT"
 fi
+fi
 
-echo "=== Verification Summary: failures=$FAILURES ==="
+if [[ "$SKIP_RUNTIME_SMOKE" -eq 1 ]]; then
+  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=SKIPPED (offline mode; NOT full release verification) ==="
+else
+  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=EXECUTED ==="
+fi
 if [[ "$FAILURES" -ne 0 ]]; then
   exit 1
 fi

@@ -7,11 +7,13 @@ umask 022
 readonly CACHE_ROOT="/Volumes/HexagonBuildCache"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
+readonly TCC_PLIST_HELPER="$SCRIPT_DIR/tcc-plist.py"
 
 OUTPUT_DIR=""
 VERSION=""
 BUNDLE_ID=""
 MIN_MACOS_VERSION="13.0"
+TCC_SOURCE_PLIST="$REPO_ROOT/crates/hex-desktop/Info.plist"
 DRY_RUN=0
 PREBUILT_APP=""
 PREBUILT_DESKTOP=""
@@ -32,7 +34,8 @@ Options:
   --version <ver>              Release version (default: [workspace.package].version in Cargo.toml)
   --bundle-id <id>             CFBundleIdentifier (default: identifier in crates/hex-desktop/tauri.conf.json)
   --min-macos-version <ver>    LSMinimumSystemVersion (default: 13.0)
-  --dry-run                    Validate D08 mount, toolchain, paths, and signing config without mutating outputs
+  --tcc-source-plist <path>    Single-source TCC Info.plist (default: crates/hex-desktop/Info.plist)
+  --dry-run                    Validate D08 mount, toolchain, paths, TCC source plist, and signing config without mutating outputs
   --prebuilt-app <dir>         Assembly-only mode reusing binaries/resources from an existing Hexagon.app (read-only)
   --prebuilt-desktop <path>    Assembly-only mode specifying prebuilt hex-desktop Mach-O binary
   --prebuilt-daemon <path>     Assembly-only mode specifying prebuilt hex-daemon Mach-O binary
@@ -88,6 +91,11 @@ while [[ $# -gt 0 ]]; do
     --min-macos-version)
       [[ $# -ge 2 ]] || die "--min-macos-version requires a value"
       MIN_MACOS_VERSION="$2"
+      shift 2
+      ;;
+    --tcc-source-plist)
+      [[ $# -ge 2 ]] || die "--tcc-source-plist requires a value"
+      TCC_SOURCE_PLIST="$2"
       shift 2
       ;;
     --dry-run)
@@ -166,6 +174,7 @@ require_cmd otool
 require_cmd ditto
 require_cmd shasum
 require_cmd git
+[[ -f "$TCC_PLIST_HELPER" ]] || die "TCC plist helper not found: $TCC_PLIST_HELPER"
 
 # Determine build mode.
 BUILD_MODE="workspace"
@@ -324,6 +333,7 @@ log "Mode:              $BUILD_MODE"
 log "Version:           $VERSION (git $GIT_SHORT_SHA, dirty=$GIT_DIRTY)"
 log "Bundle ID:         $BUNDLE_ID"
 log "Min macOS:         $MIN_MACOS_VERSION"
+log "TCC source plist:  $TCC_SOURCE_PLIST"
 log "Output dir:        $OUTPUT_DIR"
 log "Cargo target dir:  $RESOLVED_CARGO_TARGET_DIR (.cargo/config.toml present: $([[ -f "$CARGO_CONFIG_FILE" ]] && echo yes || echo no))"
 log "Signing mode:      $SIGNING_LABEL"
@@ -334,8 +344,11 @@ if [[ "$BUILD_MODE" == "prebuilt" ]]; then
   log "Prebuilt daemon:   $PREBUILT_DAEMON"
 fi
 
+# Fail-closed validation of the single-source TCC Info.plist (runs in --dry-run too).
+python3 "$TCC_PLIST_HELPER" validate-source --source "$TCC_SOURCE_PLIST"
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  log "DRY-RUN OK: D08 cache, toolchain, paths, and signing config validated (no files modified)."
+  log "DRY-RUN OK: D08 cache, toolchain, paths, TCC source plist, and signing config validated (no files modified)."
   exit 0
 fi
 
@@ -410,8 +423,10 @@ if [[ -n "$ICON_PATH" ]]; then
   chmod 0644 "$STAGED_APP/Contents/Resources/icon.icns"
 fi
 
-# Generate and lint Contents/Info.plist.
-python3 - "$STAGED_APP/Contents/Info.plist" "$VERSION" "$BUNDLE_ID" "$MIN_MACOS_VERSION" "${ICON_PATH:+icon.icns}" <<'PY'
+# Generate base Contents/Info.plist, merge single-source TCC keys verbatim, lint,
+# and verify strictly BEFORE inside-out codesign so all 4 TCC keys are signed.
+INFO_PLIST="$STAGED_APP/Contents/Info.plist"
+python3 - "$INFO_PLIST" "$VERSION" "$BUNDLE_ID" "$MIN_MACOS_VERSION" "${ICON_PATH:+icon.icns}" <<'PY'
 import plistlib, sys
 from pathlib import Path
 
@@ -437,7 +452,10 @@ if icon_file:
 with Path(plist_path).open("wb") as fh:
     plistlib.dump(info, fh, fmt=plistlib.FMT_XML, sort_keys=True)
 PY
-plutil -lint "$STAGED_APP/Contents/Info.plist" >/dev/null
+log "Merging TCC usage descriptions from $TCC_SOURCE_PLIST into Contents/Info.plist..."
+python3 "$TCC_PLIST_HELPER" merge --source "$TCC_SOURCE_PLIST" --target "$INFO_PLIST"
+plutil -lint "$INFO_PLIST" >/dev/null
+python3 "$TCC_PLIST_HELPER" verify --source "$TCC_SOURCE_PLIST" --target "$INFO_PLIST" --label "staged-info-plist"
 
 STAGED_DAEMON="$STAGED_APP/Contents/MacOS/hex-daemon"
 STAGED_DESKTOP="$STAGED_APP/Contents/MacOS/hex-desktop"
