@@ -1020,6 +1020,11 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         );
     }
 
+    assert!(
+        !ts.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy / network proxy fields"
+    );
+
     // Also audit all non-test protocol Rust source files for blacklisted terms.
     let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     for file_name in [
@@ -1034,6 +1039,7 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "scm_github.rs",
         "harness_mcp.rs",
         "pty_terminal.rs",
+        "settings.rs",
         "upgrade_recovery.rs",
         "frames.rs",
     ] {
@@ -4884,6 +4890,12 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
     assert!(defaults.completion_sound_enabled);
     assert_eq!(defaults.default_auto_compact_threshold_pct, 80);
     assert_eq!(defaults.image_generation_route, None);
+    assert_eq!(defaults.send_shortcut_mode, SendShortcutMode::Enter);
+    assert_eq!(defaults.spend_guardrails, SpendGuardrails::default());
+    assert!(defaults.close_to_tray);
+    assert!(!defaults.launch_at_login);
+    assert_eq!(defaults.preferred_editor, None);
+    assert_eq!(defaults.preferred_terminal, None);
 
     let mut settings = defaults;
     settings.image_generation_route = Some(image_route);
@@ -4909,6 +4921,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
                 low_battery_guard_enabled: Some(false),
                 completion_sound_enabled: Some(true),
                 default_auto_compact_threshold_pct: Some(70),
+                ..AppSettingsPatch::default()
             },
             host_approval_receipt_id: Some(receipt_id.clone()),
         },
@@ -5110,6 +5123,9 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         "export type AvatarSpec =",
         "export type ModelRoute =",
         "export type UpdateCheckCadence =",
+        "export type SendShortcutMode =",
+        "export type SpendGuardrails =",
+        "export type OptionalStringPatch =",
         "export type AppSettings =",
         "export type AppSettingsPatch =",
         "export type McpServerTransportSpec =",
@@ -5180,6 +5196,144 @@ fn w32a_media_chunks_32kib_wire_budget() -> TestResult {
     );
     assert!(preview_json.len() <= 52 * 1024);
     assert!(preview_json.len() < 65_536);
+
+    Ok(())
+}
+
+#[test]
+fn w32a_d41_app_settings_backward_compat_and_roundtrip() -> TestResult {
+    assert_eq!(MIN_TOOL_STEPS_PER_TURN, 1);
+    assert_eq!(DEFAULT_MAX_TOOL_STEPS_PER_TURN, 32);
+    assert_eq!(MAX_TOOL_STEPS_PER_TURN, 200);
+    assert_eq!(SendShortcutMode::default(), SendShortcutMode::Enter);
+
+    // 1. Legacy AppSettings JSON without any D41 fields must deserialize cleanly to defaults.
+    let legacy_settings_json = r#"{
+        "default_autonomy_tier": "l1",
+        "apfs_external_cache_enabled": true,
+        "require_hook_sha256_verification": true,
+        "anti_poisoning_guard_enabled": true,
+        "update_check_cadence": "weekly",
+        "low_battery_guard_enabled": false,
+        "completion_sound_enabled": true,
+        "default_auto_compact_threshold_pct": 75
+    }"#;
+    let decoded_legacy: AppSettings = from_str(legacy_settings_json)?;
+    assert_eq!(decoded_legacy.default_autonomy_tier, AutonomyTier::L1);
+    assert!(decoded_legacy.apfs_external_cache_enabled);
+    assert_eq!(
+        decoded_legacy.update_check_cadence,
+        UpdateCheckCadence::Weekly
+    );
+    assert!(!decoded_legacy.low_battery_guard_enabled);
+    assert_eq!(decoded_legacy.default_auto_compact_threshold_pct, 75);
+    assert_eq!(decoded_legacy.image_generation_route, None);
+    assert_eq!(decoded_legacy.send_shortcut_mode, SendShortcutMode::Enter);
+    assert_eq!(decoded_legacy.spend_guardrails, SpendGuardrails::default());
+    assert_eq!(
+        decoded_legacy.spend_guardrails.max_tool_steps_per_turn,
+        DEFAULT_MAX_TOOL_STEPS_PER_TURN
+    );
+    assert!(decoded_legacy.spend_guardrails.group_loop_breaker_enabled);
+    assert!(decoded_legacy.close_to_tray);
+    assert!(!decoded_legacy.launch_at_login);
+    assert_eq!(decoded_legacy.preferred_editor, None);
+    assert_eq!(decoded_legacy.preferred_terminal, None);
+
+    // Empty object also restores all defaults cleanly.
+    let decoded_empty_settings: AppSettings = from_str("{}")?;
+    assert_eq!(decoded_empty_settings, AppSettings::default());
+
+    // 2. Legacy AppSettingsPatch JSON without D41 fields must deserialize cleanly.
+    let legacy_patch_json = r#"{
+        "update_check_cadence": "manual",
+        "default_auto_compact_threshold_pct": 85
+    }"#;
+    let decoded_legacy_patch: AppSettingsPatch = from_str(legacy_patch_json)?;
+    assert_eq!(
+        decoded_legacy_patch.update_check_cadence,
+        Some(UpdateCheckCadence::Manual)
+    );
+    assert_eq!(
+        decoded_legacy_patch.default_auto_compact_threshold_pct,
+        Some(85)
+    );
+    assert_eq!(decoded_legacy_patch.send_shortcut_mode, None);
+    assert_eq!(decoded_legacy_patch.spend_guardrails, None);
+    assert_eq!(decoded_legacy_patch.close_to_tray, None);
+    assert_eq!(decoded_legacy_patch.launch_at_login, None);
+    assert_eq!(decoded_legacy_patch.preferred_editor, None);
+    assert_eq!(decoded_legacy_patch.preferred_terminal, None);
+
+    let decoded_empty_guardrails: SpendGuardrails = from_str("{}")?;
+    assert_eq!(decoded_empty_guardrails, SpendGuardrails::default());
+
+    // 3. Full D41 AppSettings & SpendGuardrails roundtrip with exact SafeU64 micro-USD values.
+    let guardrails = SpendGuardrails {
+        daily_warn_micro_usd: Some(SafeU64::new(5_500_000)?),
+        daily_hard_cap_micro_usd: Some(SafeU64::new(25_000_000)?),
+        monthly_hard_cap_micro_usd: Some(SafeU64::new(250_000_000)?),
+        max_tool_steps_per_turn: 64,
+        group_loop_breaker_enabled: false,
+    };
+    let full_settings = AppSettings {
+        send_shortcut_mode: SendShortcutMode::CmdEnter,
+        spend_guardrails: guardrails,
+        close_to_tray: false,
+        launch_at_login: true,
+        preferred_editor: Some("cursor".to_owned()),
+        preferred_terminal: Some("ghostty".to_owned()),
+        ..AppSettings::default()
+    };
+    let settings_json = roundtrip(&full_settings)?;
+    assert!(settings_json.contains(r#""send_shortcut_mode":"cmd_enter""#));
+    assert!(settings_json.contains(r#""daily_warn_micro_usd":5500000"#));
+    assert!(settings_json.contains(r#""daily_hard_cap_micro_usd":25000000"#));
+    assert!(settings_json.contains(r#""monthly_hard_cap_micro_usd":250000000"#));
+    assert!(settings_json.contains(r#""max_tool_steps_per_turn":64"#));
+    assert!(settings_json.contains(r#""group_loop_breaker_enabled":false"#));
+    assert!(settings_json.contains(r#""close_to_tray":false"#));
+    assert!(settings_json.contains(r#""launch_at_login":true"#));
+    assert!(settings_json.contains(r#""preferred_editor":"cursor""#));
+    assert!(settings_json.contains(r#""preferred_terminal":"ghostty""#));
+
+    // 4. OptionalStringPatch::Set / Clear wire format and AppSettingsPatch frame roundtrip.
+    let set_patch = OptionalStringPatch::Set {
+        value: "zed".to_owned(),
+    };
+    let set_json = roundtrip(&set_patch)?;
+    assert_eq!(set_json, r#"{"op":"set","value":"zed"}"#);
+
+    let clear_patch = OptionalStringPatch::Clear;
+    let clear_json = roundtrip(&clear_patch)?;
+    assert_eq!(clear_json, r#"{"op":"clear"}"#);
+
+    let update_frame = ClientFrame::Command {
+        request_id: RequestId::new("c-d41-settings"),
+        command: CommandRequest::UpdateAppSettings {
+            patch: AppSettingsPatch {
+                send_shortcut_mode: Some(SendShortcutMode::CmdEnter),
+                spend_guardrails: Some(guardrails),
+                close_to_tray: Some(false),
+                launch_at_login: Some(true),
+                preferred_editor: Some(set_patch),
+                preferred_terminal: Some(clear_patch),
+                ..AppSettingsPatch::default()
+            },
+            host_approval_receipt_id: Some(ApprovalReceiptId::new(
+                "01960c1a-7b2e-7a11-8f30-5a2b3c4d5e99",
+            )),
+        },
+    };
+    let _ = roundtrip(&update_frame)?;
+
+    // 5. SafeU64 overflow in SpendGuardrails fails closed during deserialization.
+    let overflow_guardrails: Result<SpendGuardrails, _> =
+        from_str(r#"{"daily_hard_cap_micro_usd":9007199254740992}"#);
+    assert!(
+        overflow_guardrails.is_err(),
+        "SpendGuardrails micro-USD fields must fail closed above MAX_SAFE_JS_INTEGER"
+    );
 
     Ok(())
 }

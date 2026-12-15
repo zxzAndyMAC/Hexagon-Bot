@@ -66,12 +66,24 @@ export type AppSettings = {
 	 *  Updated exclusively via `CommandRequest::SetImageGenerationRoute`.
 	 */
 	image_generation_route?: ModelRoute | null,
+	send_shortcut_mode?: SendShortcutMode,
+	spend_guardrails?: SpendGuardrails,
+	close_to_tray?: boolean,
+	launch_at_login?: boolean,
+	preferred_editor?: string | null,
+	preferred_terminal?: string | null,
 };
 
 /**
  *  Incremental patch submitted to `CommandRequest::UpdateAppSettings`.
  * 
  *  Omits `image_generation_route`, which is updated solely via `SetImageGenerationRoute`.
+ * 
+ *  Security boundary (fail-closed): raising `default_autonomy_tier >= L2`, disabling
+ *  `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising or removing
+ *  [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`,
+ *  `max_tool_steps_per_turn`), or disabling `group_loop_breaker_enabled` MUST carry a trusted
+ *  desktop host-minted `host_approval_receipt_id` (fail-closed rejection when omitted).
  */
 export type AppSettingsPatch = {
 	default_autonomy_tier?: AutonomyTier | null,
@@ -82,6 +94,12 @@ export type AppSettingsPatch = {
 	low_battery_guard_enabled?: boolean | null,
 	completion_sound_enabled?: boolean | null,
 	default_auto_compact_threshold_pct?: number | null,
+	send_shortcut_mode?: SendShortcutMode | null,
+	spend_guardrails?: SpendGuardrails | null,
+	close_to_tray?: boolean | null,
+	launch_at_login?: boolean | null,
+	preferred_editor?: OptionalStringPatch | null,
+	preferred_terminal?: OptionalStringPatch | null,
 };
 
 /**  Single-use host-minted human approval receipt identifier (`UuidV7`); NEVER carries raw OS handles. */
@@ -1279,6 +1297,14 @@ export type NoticeSeverity = "info" | "warning" | "alert";
 /**  Active onboarding activity in progress on a backend. */
 export type OnboardingActivity = "installing" | "authenticating";
 
+/**
+ *  Explicit tri-state patch for optional string settings fields.
+ * 
+ *  Avoids `Option<Option<String>>` wire ambiguity between omitted (`None`) and explicitly cleared
+ *  (`null`) across Rust/TypeScript re-encoding.
+ */
+export type OptionalStringPatch = { op: "set"; value: string } | { op: "clear" };
+
 /**  macOS OS-level permissions required for non-preemptive desktop automation. */
 export type OsPermissionKind = "screen_recording" | "accessibility";
 
@@ -1670,6 +1696,9 @@ export type SecretRefDescriptor = {
 /**  Vault backend scheme backing a last-hop redacted secret reference. */
 export type SecretRefScheme = "keychain" | "one_password" | "env_var";
 
+/**  Composer submit shortcut preference stored in global [`AppSettings`]. */
+export type SendShortcutMode = "enter" | "cmd_enter";
+
 /**  Top-level server-to-client wire frame (`Pong` + `QueryResult` / `CommandAck` / `StreamEvent` / `ResyncRequired` / `Error`). */
 export type ServerFrame = { type: "pong"; seq: number; protocol_version: number; host: ExecutionHostId; daemon_instance_epoch: SafeU64 } | { type: "query_result"; request_id: RequestId; result: QueryResponse } | { type: "command_ack"; request_id: RequestId; result: CommandResponse } | { type: "stream_event"; subscription_id: SubscriptionId; daemon_instance_epoch: SafeU64; seq: SafeU64; payload: StreamPayload } | { type: "resync_required"; subscription_id: SubscriptionId; reason: string; current_head_seq: SafeU64 } | { type: "error"; request_id?: RequestId | null; subscription_id?: SubscriptionId | null; error: ProtocolError };
 
@@ -1854,6 +1883,31 @@ export type SoulPolishResult = {
 	diff_preview: string,
 	estimated_tokens_before: number,
 	estimated_tokens_after: number,
+};
+
+/**
+ *  Spend and execution loop guardrails persisted in global [`AppSettings`].
+ * 
+ *  Monetary thresholds use exact integer [`SafeU64`] micro-USD (`1 USD = 1_000_000`) to avoid
+ *  floating-point rounding drift across Rust and TypeScript wire encoding.
+ * 
+ *  Security boundary (fail-closed): raising or removing hard limits
+ *  (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`, `max_tool_steps_per_turn`) or
+ *  disabling `group_loop_breaker_enabled` is a security-sensitive mutation and MUST carry a
+ *  trusted desktop host-minted `host_approval_receipt_id` on `CommandRequest::UpdateAppSettings`
+ *  (fail-closed rejection if omitted).
+ */
+export type SpendGuardrails = {
+	/**  Optional daily spend soft warning threshold in micro-USD (`1 USD = 1_000_000`). */
+	daily_warn_micro_usd?: SafeU64 | null,
+	/**  Optional daily spend hard cap in micro-USD (`1 USD = 1_000_000`). */
+	daily_hard_cap_micro_usd?: SafeU64 | null,
+	/**  Optional monthly spend hard cap in micro-USD (`1 USD = 1_000_000`). */
+	monthly_hard_cap_micro_usd?: SafeU64 | null,
+	/**  Maximum tool execution steps permitted per turn (default `32`, contract range `1..=200`). */
+	max_tool_steps_per_turn?: number,
+	/**  Whether the bot-group loop breaker stays enabled (default `true`). */
+	group_loop_breaker_enabled?: boolean,
 };
 
 /**

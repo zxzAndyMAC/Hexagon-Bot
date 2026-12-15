@@ -61,6 +61,9 @@ pub fn protocol_types() -> specta::Types {
         .register::<ErrorRecoveryAction>()
         .register::<ProtocolError>()
         .register::<StreamDeliveryMode>()
+        .register::<SendShortcutMode>()
+        .register::<SpendGuardrails>()
+        .register::<OptionalStringPatch>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }
