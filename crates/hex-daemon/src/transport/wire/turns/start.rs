@@ -240,16 +240,16 @@ impl Lane {
             slots,
             core::SwitchoverPolicy::default(),
         );
+        let is_native = providers
+            .route(&primary.backend_id)
+            .is_some_and(|r| r.native().is_some());
         let state = core::SwitchoverState::new(
             parse(s.session_id.as_str())?,
             parse(bot.bot_id.as_str())?,
             parse(turn_id.as_str())?,
             core::ExecutionEpoch::initial(),
             chain,
-            if providers
-                .route(&primary.backend_id)
-                .is_some_and(|r| r.native().is_some())
-            {
+            if is_native {
                 core::ExecutionMode::Opaque
             } else {
                 core::ExecutionMode::HostMediated
@@ -276,7 +276,7 @@ impl Lane {
         lane.rationale = rationale;
         lane.due += TICK;
         if online {
-            lane.check_initial_prompt(db, s, history)?;
+            lane.check_initial_prompt(db, s, history, !is_native)?;
             require(Active::all(db)?.len() < 64)?;
             w3_bots::check_halt_capacity(db, s, 1)?;
             lane.active.save(db)?;
@@ -293,9 +293,50 @@ impl Lane {
         db: &Connection,
         s: &SessionSummary,
         history: String,
+        is_direct: bool,
     ) -> Result<()> {
-        let prompt = self.prompt(s.last_seq.get(), history, handoff::instruction(db, s)?);
-        let bytes = self.rendered_len(&prompt, &core::SecretRedactor::new())?;
+        let redactor = core::SecretRedactor::new();
+        let bytes = if is_direct {
+            self.resources
+                .host
+                .as_ref()
+                .ok_or(Error::Denied)?
+                .running()?;
+            let bot = Bot::get(db, &self.active.summary.bot_id)?;
+            let assembled = context::assemble::assemble(
+                db,
+                context::assemble::AssembleInput {
+                    session: s,
+                    bot: &bot,
+                    backend_id: &self.active.summary.backend_id,
+                    model_id: &self.active.summary.model_id,
+                    api: hex_agent::Api::OpenAiChat,
+                    endpoint: None,
+                    tools: &[],
+                    workspace_instructions: self.resources.workspace_instructions.as_deref(),
+                    current_user_input: &self.text,
+                    through_seq: s.last_seq.get(),
+                    observed_at_ms: 0,
+                    git_dirty_summary: None,
+                    quota_warning: None,
+                    citations: Vec::new(),
+                    media_tokens: 0,
+                },
+            )?;
+            assembled
+                .structured
+                .validate(&redactor)
+                .map_err(|e| match e {
+                    hex_agent::AgentError::Budget | hex_agent::AgentError::TooLarge => {
+                        Error::Rpc(ErrorCode::ContextOverflow)
+                    }
+                    _ => Error::Denied,
+                })?;
+            context::assemble::structured_rendered_len(&assembled.structured)
+        } else {
+            let prompt = self.prompt(s.last_seq.get(), history, handoff::instruction(db, s)?);
+            self.rendered_len(&prompt, &redactor)?
+        };
         context::check_rendered(
             db,
             &s.session_id,

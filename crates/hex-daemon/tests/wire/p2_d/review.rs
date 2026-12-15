@@ -65,8 +65,10 @@ fn attachment_budget_counts_all_utf8_documents_before_dispatch() -> Test {
     assert_eq!(body.matches(text.as_str()).count(), 2);
     assert!(body.contains("folder_manifest"));
     let request: Value = serde_json::from_str(&body)?;
-    let prompt = request["messages"][0]["content"][0]["text"]
-        .as_str()
+    let prompt = request["messages"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|msg| msg["content"][0]["text"].as_str())
         .ok_or("prompt")?;
     let (_, media) = prompt.split_once('\n').ok_or("attachments")?;
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
@@ -232,9 +234,12 @@ fn receipt_only_turn_keeps_its_goal_and_prior_outcome_without_a_blank_reply() ->
     };
     let (_, body) = utility(&d, &server, cmd, json!({"goal":"omit","outcome":""}))?;
     let request: Value = serde_json::from_str(&body)?;
-    let prompt: Value =
-        serde_json::from_str(request["messages"][0]["content"].as_str().ok_or("prompt")?)?;
-    let input: Value = serde_json::from_str(prompt["goal"].as_str().ok_or("goal")?)?;
+    let goal = request["messages"]
+        .as_array()
+        .and_then(|arr| arr.last())
+        .and_then(|msg| msg["content"].as_str())
+        .ok_or("goal")?;
+    let input: Value = serde_json::from_str(goal)?;
     assert_eq!(
         input["messages"],
         json!([["user", "retain this task. ".repeat(80)]])

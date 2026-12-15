@@ -2,11 +2,22 @@ use super::*;
 use rusqlite::params;
 use std::collections::VecDeque;
 
+pub mod lag;
+
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS wire_log(topic TEXT NOT NULL,seq INTEGER NOT NULL,body TEXT NOT NULL,
          PRIMARY KEY(topic,seq));
-         CREATE TABLE IF NOT EXISTS wire_subscriptions(digest TEXT UNIQUE NOT NULL,epoch INTEGER NOT NULL);")?;
+         CREATE TABLE IF NOT EXISTS wire_subscriptions(digest TEXT UNIQUE NOT NULL,epoch INTEGER NOT NULL);",
+    )?;
+    activate(db)
+}
+pub(super) fn activate(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS wire_log_cum(
+            topic TEXT NOT NULL,seq INTEGER NOT NULL,cum_bytes INTEGER NOT NULL,
+            PRIMARY KEY(topic,seq));",
+    )?;
     Ok(())
 }
 fn head(db: &Connection, key: &str) -> Result<SafeU64> {
@@ -29,6 +40,14 @@ pub(super) fn emit(
         "INSERT INTO wire_log VALUES(?,?,?)",
         params![key, seq.get() as i64, body],
     )?;
+    if db.table_exists(Some("temp"), "wire_log_cum")? {
+        let prev = seq.get().saturating_sub(1) as i64;
+        db.execute(
+            "INSERT OR REPLACE INTO temp.wire_log_cum(topic,seq,cum_bytes)
+             VALUES(?1,?2,coalesce((SELECT cum_bytes FROM temp.wire_log_cum WHERE topic=?1 AND seq=?3),0)+?4)",
+            params![key, seq.get() as i64, prev, body.len() as i64],
+        )?;
+    }
     Ok(seq)
 }
 
@@ -37,7 +56,10 @@ struct Sub {
     round: Option<cua::Challenge>,
     id: SubscriptionId,
     topic: StreamTopic,
+    topic_key: String,
     cursor: SafeU64,
+    sent_cum_bytes: u64,
+    cum_initialized: bool,
     dirty: bool,
     last: Vec<StreamPayload>,
     observed: std::collections::HashMap<CuaRunId, cua::Terminal>,
@@ -61,16 +83,32 @@ impl Streams {
         }
         valid(!id.as_str().is_empty() && id.as_str().len() <= 128 && self.0.len() < 32)?;
         require(!self.0.iter().any(|s| s.id == id))?;
+        let topic_key = json(&topic)?;
+        let initial_cursor = if topic.delivery_mode() == StreamDeliveryMode::Snapshot {
+            SafeU64::ZERO
+        } else {
+            since.unwrap_or(SafeU64::ZERO)
+        };
+        let (sent_cum_bytes, cum_initialized) = if initial_cursor == SafeU64::ZERO {
+            (0, true)
+        } else if let Some(b) = k
+            .changes
+            .byte_index()
+            .cum_bytes_at(&topic_key, initial_cursor.get())
+        {
+            (b, true)
+        } else {
+            (0, false)
+        };
         self.0.push_back(Sub {
             first: true,
             round: None,
             id,
-            topic: topic.clone(),
-            cursor: if topic.delivery_mode() == StreamDeliveryMode::Snapshot {
-                SafeU64::ZERO
-            } else {
-                since.unwrap_or(SafeU64::ZERO)
-            },
+            topic,
+            topic_key,
+            cursor: initial_cursor,
+            sent_cum_bytes,
+            cum_initialized,
             dirty: true,
             last: vec![],
             observed: Default::default(),
@@ -140,25 +178,91 @@ impl Streams {
                 );
             }
         }
+        // O(1) memory-only lag check before touching SQLite for slow subscribers.
+        if !matches!(topic, StreamTopic::PtyOutput { .. })
+            && topic.delivery_mode() == StreamDeliveryMode::AppendOnlyLog
+            && sub.cum_initialized
+            && let Some(head_seq) = k
+                .changes
+                .byte_index()
+                .check_exceeded(&sub.topic_key, sub.sent_cum_bytes)
+        {
+            return super::super::send(
+                io,
+                &ServerFrame::ResyncRequired {
+                    subscription_id: sub.id,
+                    reason: lag::LAG_RESYNC_REASON.into(),
+                    current_head_seq: safe(head_seq)?,
+                },
+            );
+        }
+        let mut next_cum_bytes: Option<u64> = None;
         let data = if let StreamTopic::BackendUpdate { plan_id } = &topic {
             w3_runtime::update_plan(k,s,plan_id).and_then(|plan|{
-                let page=k.store.db.call(move|db|read_log(db,topic,cursor))?;
-                if let Some((seq,payload))=&page.1 {
+                let log=k.store.db.call(move|db|read_log_meta(db,topic,cursor))?;
+                if let Some((seq,payload))=&log.page.1 {
                     require(matches!(payload,StreamPayload::BackendUpdateProgress{event} if event.seq==*seq && event.plan_id==plan.plan_id && event.backend_id==plan.backend_id))?;
                 }
-                Ok(page)
+                Ok(log)
             })
         } else if let StreamTopic::PtyOutput { pty_session_id } = &topic {
-            k.pty_page(s, pty_session_id, cursor)
+            k.pty_page(s, pty_session_id, cursor).map(|page| LogPage {
+                page,
+                head_cum: 0,
+                cursor_cum: None,
+                next_cum: None,
+            })
         } else {
             match topic.delivery_mode() {
                 StreamDeliveryMode::AppendOnlyLog => {
-                    k.store.db.call(move |db| read_log(db, topic, cursor))
+                    k.store.db.call(move |db| read_log_meta(db, topic, cursor))
                 }
-                StreamDeliveryMode::Snapshot => sub.snapshot(k, s),
+                StreamDeliveryMode::Snapshot => sub.snapshot(k, s).map(|page| LogPage {
+                    page,
+                    head_cum: 0,
+                    cursor_cum: None,
+                    next_cum: None,
+                }),
             }
         };
         sub.first = false;
+        let data = match data {
+            Err(e) => Err(e),
+            Ok(log) => {
+                if !matches!(sub.topic, StreamTopic::PtyOutput { .. })
+                    && sub.topic.delivery_mode() == StreamDeliveryMode::AppendOnlyLog
+                {
+                    k.changes
+                        .byte_index()
+                        .sync(&sub.topic_key, log.page.0.get(), log.head_cum);
+                    if !sub.cum_initialized {
+                        sub.sent_cum_bytes = log
+                            .cursor_cum
+                            .or_else(|| {
+                                k.changes
+                                    .byte_index()
+                                    .cum_bytes_at(&sub.topic_key, sub.cursor.get())
+                            })
+                            .unwrap_or(0);
+                        sub.cum_initialized = true;
+                    }
+                    if log.head_cum.saturating_sub(sub.sent_cum_bytes)
+                        > lag::MAX_SUBSCRIBER_LAG_BYTES as u64
+                    {
+                        return super::super::send(
+                            io,
+                            &ServerFrame::ResyncRequired {
+                                subscription_id: sub.id,
+                                reason: lag::LAG_RESYNC_REASON.into(),
+                                current_head_seq: log.page.0,
+                            },
+                        );
+                    }
+                    next_cum_bytes = log.next_cum;
+                }
+                Ok(log.page)
+            }
+        };
         match data {
             Err(e) => return super::super::send(io, &failure(None, Some(sub.id), code(e))),
             Ok((head, Some((seq, payload)))) => {
@@ -175,6 +279,9 @@ impl Streams {
                     sub.round = k.cua.challenge(&sub.id, seq)?;
                 }
                 sub.cursor = seq;
+                if let Some(cum) = next_cum_bytes {
+                    sub.sent_cum_bytes = cum;
+                }
                 sub.dirty = seq < head;
             }
             Ok((head, None)) if head != cursor => {
@@ -194,10 +301,46 @@ impl Streams {
     }
 }
 pub(super) type Page = (SafeU64, Option<(SafeU64, StreamPayload)>);
-fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page> {
+struct LogPage {
+    page: Page,
+    head_cum: u64,
+    cursor_cum: Option<u64>,
+    next_cum: Option<u64>,
+}
+fn cum_at(db: &Connection, key: &str, seq: u64) -> Result<Option<u64>> {
+    use rusqlite::OptionalExtension;
+    if seq == 0 {
+        return Ok(Some(0));
+    }
+    if !db.table_exists(Some("temp"), "wire_log_cum")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT cum_bytes FROM temp.wire_log_cum WHERE topic=? AND seq=?",
+            params![key, seq as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .and_then(|v| u64::try_from(v).ok()))
+}
+fn read_log_meta(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<LogPage> {
     use rusqlite::OptionalExtension;
     let key = json(&topic)?;
     let end = head(db, &key)?;
+    let head_cum = if db.table_exists(Some("temp"), "wire_log_cum")? {
+        db.query_row(
+            "SELECT cum_bytes FROM temp.wire_log_cum WHERE topic=? ORDER BY seq DESC LIMIT 1",
+            [&key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let cursor_cum = cum_at(db, &key, cursor.get())?;
     if end == SafeU64::ZERO && cursor == SafeU64::ZERO {
         match topic {
             StreamTopic::SessionTimeline { session_id } => {
@@ -214,7 +357,12 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
         }
     }
     if end <= cursor {
-        return Ok((end, None));
+        return Ok(LogPage {
+            page: (end, None),
+            head_cum,
+            cursor_cum,
+            next_cum: None,
+        });
     }
     let next = cursor.checked_add(1).ok_or(Error::Invalid)?;
     let row = db
@@ -224,7 +372,13 @@ fn read_log(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result<Page
             |r| r.get(0),
         )
         .optional()?;
-    Ok((end, row.map(decode).transpose()?.map(|p| (next, p))))
+    let next_cum = cum_at(db, &key, next.get())?;
+    Ok(LogPage {
+        page: (end, row.map(decode).transpose()?.map(|p| (next, p))),
+        head_cum,
+        cursor_cum,
+        next_cum,
+    })
 }
 
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -235,14 +389,20 @@ use std::{
     time::{Duration, Instant},
 };
 #[derive(Default, Clone)]
-pub(in crate::transport) struct Changes(Arc<Mutex<Vec<Weak<UnixStream>>>>);
+pub(in crate::transport) struct Changes {
+    listeners: Arc<Mutex<Vec<Weak<UnixStream>>>>,
+    bytes: lag::ByteIndexMap,
+}
 impl Changes {
+    pub(super) fn byte_index(&self) -> &lag::ByteIndexMap {
+        &self.bytes
+    }
     pub(in crate::transport) fn listen(&self) -> Result<Listener> {
         let (read, write) = UnixStream::pair()?;
         read.set_nonblocking(true)?;
         write.set_nonblocking(true)?;
         let write = Arc::new(write);
-        let mut list = self.0.lock().map_err(|_| Error::Stopped)?;
+        let mut list = self.listeners.lock().map_err(|_| Error::Stopped)?;
         list.retain(|w| w.strong_count() > 0);
         list.push(Arc::downgrade(&write));
         Ok(Listener {
@@ -252,7 +412,7 @@ impl Changes {
         })
     }
     pub(super) fn notify(&self) {
-        if let Ok(list) = self.0.lock() {
+        if let Ok(list) = self.listeners.lock() {
             for fd in list.iter().filter_map(Weak::upgrade) {
                 // WouldBlock means a wake is already pending. The log is authoritative.
                 let _ = fd.as_ref().write(&[1]);

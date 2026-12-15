@@ -67,9 +67,15 @@ impl Lane {
             .publish_approval(db, receipt, String::new(), Some(self))
     }
 
-    pub(super) fn observe_tool(&mut self, db: &Connection, tool: Tool) -> Result<()> {
+    pub(super) fn observe_tool(
+        &mut self,
+        db: &Connection,
+        spool: Option<&crate::spool::SpoolStore>,
+        redactor: &core::SecretRedactor,
+        tool: Tool,
+    ) -> Result<()> {
         if let Tool::Native(original, event) = tool {
-            return self.observed(db, original, event.map(|e| *e));
+            return self.observed(db, spool, redactor, original, event.map(|e| *e));
         }
         if !self.step_allowed(db)? {
             return Ok(());

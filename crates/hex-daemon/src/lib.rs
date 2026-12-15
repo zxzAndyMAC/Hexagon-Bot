@@ -50,4 +50,5 @@ pub mod ids;
 pub mod mcp;
 pub mod pty;
 pub mod skills;
+pub mod spool;
 pub mod telemetry_store;

@@ -145,5 +145,6 @@ pub(super) fn background_host(
             std::sync::Arc::new(std::sync::Mutex::new(token)),
             Default::default(),
         ),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     ))
 }

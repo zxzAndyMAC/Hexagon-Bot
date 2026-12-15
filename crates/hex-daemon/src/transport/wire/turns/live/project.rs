@@ -2,8 +2,11 @@ mod completion;
 use super::*;
 use completion::finish;
 
+const MAX_REASONING_BUFFER_BYTES: usize = 65_536;
+const MAX_REASONING_FOLD_BYTES: usize = 32_768;
+
 impl Active {
-    fn emit_delta(
+    pub(super) fn emit_delta(
         &self,
         db: &Connection,
         delta: String,
@@ -121,6 +124,9 @@ impl Host {
                         if !late {
                             self.actual = spend::actual(self.price.as_ref(), record);
                             self.counts = measured;
+                            if delta.measurement_source == core::MeasurementSource::Exact {
+                                self.has_exact_usage = true;
+                            }
                         }
                         sample = Some(usage::Point {
                             attempt_id: parse(&delta.attempt_id.to_string())?,
@@ -160,8 +166,14 @@ impl Host {
                     self.guard(&self.reasoning)?;
                     Some(s.clone())
                 }
-                // Chat's existing public progress event does not constitute a summary.
+                // Accumulate public OpenAiChat reasoning_content (<= 64 KiB) for ReasoningFold persistence.
                 (None, agent::Api::OpenAiChat) => {
+                    if self.reasoning.len() < MAX_REASONING_BUFFER_BYTES {
+                        let rem = MAX_REASONING_BUFFER_BYTES - self.reasoning.len();
+                        let end = s.floor_char_boundary(rem);
+                        self.reasoning.push_str(&s[..end]);
+                    }
+                    self.guard(&self.reasoning)?;
                     self.guard(s)?;
                     Some(s.clone())
                 }
@@ -228,11 +240,89 @@ impl Host {
             })
             .flatten();
         if completed && !self.reasoning.is_empty() && observed.is_some() {
+            let mut summary_text = std::mem::take(&mut self.reasoning);
+            if summary_text.len() > MAX_REASONING_FOLD_BYTES {
+                let end = summary_text.floor_char_boundary(MAX_REASONING_FOLD_BYTES);
+                summary_text.truncate(end);
+            }
             lane.reasoning = Some(ReasoningFold {
-                summary_text: std::mem::take(&mut self.reasoning),
+                summary_text,
                 duration_ms: active,
                 tok_per_sec: rate.filter(|v| v.is_finite()),
             });
+        }
+        let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
+        let has_control_effect = matches!(
+            effects.as_slice(),
+            [Effect::StartAttempt { .. }]
+                | [
+                    Effect::CancelAttempt { .. },
+                    Effect::PersistStartIntent { .. }
+                ]
+        );
+        let non_delta = late
+            || completed
+            || retiring
+            || terminal
+            || submitted
+            || sample.is_some()
+            || tool.is_some()
+            || has_control_effect
+            || !regular;
+        let emit_gate = self.coalescer.gate();
+        let _emit_guard = emit_gate.lock().map_err(|_| Error::Stopped)?;
+        let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
+            let f = self.coalescer.buffer_text(
+                &self.rt,
+                &self.token,
+                &lane,
+                delta.as_deref().unwrap_or(""),
+                rate,
+                false,
+            )?;
+            if f.is_empty() {
+                self.lane = lane;
+                owner.lane = Some(self.lane.clone());
+                return Ok(());
+            }
+            f
+        } else if !non_delta && thinking.is_some() && delta.is_none() {
+            let f = self.coalescer.buffer_reasoning(
+                &self.rt,
+                &self.token,
+                &lane,
+                thinking.as_deref().unwrap_or(""),
+                active,
+                rate,
+            )?;
+            if f.is_empty() {
+                self.lane = lane;
+                owner.lane = Some(self.lane.clone());
+                return Ok(());
+            }
+            f
+        } else {
+            let mut f = self.coalescer.drain_all(rate)?;
+            if let Some(t) = thinking {
+                match &mut f.reasoning {
+                    Some((buf, ms, r)) => {
+                        buf.push_str(&t);
+                        *ms = active;
+                        *r = rate;
+                    }
+                    None => f.reasoning = Some((t, active, rate)),
+                }
+            }
+            if let Some(d) = delta {
+                match &mut f.text {
+                    Some(buf) => buf.push_str(&d),
+                    None => f.text = Some(d),
+                }
+            }
+            f
+        };
+        if flush.rate.is_none() {
+            flush.rate = rate;
         }
         let notify = sample.is_some();
         let run = self.run.to_string();
@@ -249,6 +339,11 @@ impl Host {
         let actual = self.actual;
         let self_is_dispatched = self.dispatched;
         let providers = self.rt.providers.clone();
+        let spool = self.rt.spool.clone();
+        let unknown_flag = self.unknown_side_effect.clone();
+        let cache_meta = (completed && direct && self.has_exact_usage)
+            .then(|| self.cache_meta.clone())
+            .flatten();
         let grant = self.grant()?;
         let (saved, imported) = self.rt.store.db.write(move |db| {
             let mut imported = None;
@@ -354,6 +449,12 @@ impl Host {
                 return Ok((lane, imported));
             }
             if completed {
+                if !flush.is_empty() {
+                    coalesce::emit_pending_flush(db, a, flush)?;
+                }
+                if let Some(meta) = cache_meta {
+                    context::cache::record_cache_telemetry(db, &a.session_id, &meta, counts)?;
+                }
                 if let Some(text) = text {
                     grant.advance(db, &lane, "dispatched", "completed")?;
                     finish(
@@ -375,45 +476,17 @@ impl Host {
                 selection::refresh(db, a)?;
             }
             if let Some(tool) = tool {
-                lane.observe_tool(db, tool)?;
+                if !flush.is_empty() {
+                    coalesce::emit_pending_flush(db, a, flush)?;
+                }
+                let redactor = core::SecretRedactor::new();
+                lane.observe_tool(db, spool.as_deref(), &redactor, tool)?;
+                if lane.active.summary.state == TurnState::PausedUnknownSideEffect {
+                    unknown_flag.store(true, std::sync::atomic::Ordering::Release);
+                }
                 return Ok((lane, imported));
             }
-            if let Some(delta) = thinking {
-                a.emit_delta(db, delta, |seq, delta| StreamDeltaEvent::ReasoningDelta {
-                    session_id: a.session_id.clone(),
-                    turn_id: a.turn_id.clone(),
-                    bot_id: t.bot_id.clone(),
-                    attempt_epoch: t.attempt_epoch,
-                    seq,
-                    delta,
-                    elapsed_ms: active,
-                    live_tok_per_sec: rate,
-                })?;
-            }
-            if let Some(delta) = delta {
-                a.emit_delta(db, delta, |seq, delta| StreamDeltaEvent::TextDelta {
-                    session_id: a.session_id.clone(),
-                    turn_id: a.turn_id.clone(),
-                    bot_id: t.bot_id.clone(),
-                    attempt_epoch: t.attempt_epoch,
-                    seq,
-                    delta,
-                })?;
-            }
-            if let Some(live_tok_per_sec) = rate {
-                usage::publish(
-                    db,
-                    &a.turn_id,
-                    UsageMicroCardTick {
-                        live_tok_per_sec,
-                        primary_backend_id: Some(t.backend_id.clone()),
-                        primary_backend_name: Some(t.model_id.clone()),
-                        primary_remaining_percent: None,
-                        measurement_source: MeasurementSource::Estimated,
-                        timestamp_ms: now()?,
-                    },
-                )?;
-            }
+            coalesce::emit_pending_flush(db, a, flush)?;
             Ok((lane, imported))
         })?;
         let source_attempt = self.lane.attempt.clone();
@@ -431,6 +504,10 @@ impl Host {
         self.completed |= completed;
         if let Some(route) = observed {
             route.observed(completed);
+        }
+        if self.lane.active.summary.state == TurnState::PausedUnknownSideEffect {
+            self.unknown_side_effect
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         if self.lane.halted || self.lane.active.summary.state == TurnState::PausedUnknownSideEffect
         {

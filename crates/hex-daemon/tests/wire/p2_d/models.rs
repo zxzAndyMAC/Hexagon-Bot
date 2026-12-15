@@ -476,7 +476,7 @@ fn rendered_relay_over_budget_does_not_send_or_erase_the_parent() -> Test {
             bot_id: bots[0].clone(),
         },
     ))?;
-    let reply = format!("@{} {}", bots[1], "review ".repeat(15));
+    let reply = format!("@{} {}", bots[1], "review ".repeat(35));
     review::answer(&server, &reply)?;
     assert!(matches!(
         p.turn("small", 1)?.last(),

@@ -52,6 +52,7 @@ impl Online {
             changes,
             ledger,
             providers,
+            spool: None,
         };
         let worker = thread::Builder::new()
             .name("model-composer".into())

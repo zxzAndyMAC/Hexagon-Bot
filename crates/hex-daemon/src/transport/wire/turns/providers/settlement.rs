@@ -132,6 +132,7 @@ fn exact_charge_survives_only_expiry_in_the_writer_queue() -> Result<()> {
         ledger: crate::telemetry_store::Telemetry::open(home.path())?,
         changes: Default::default(),
         providers: providers.clone(),
+        spool: None,
     };
     let slot = FallbackSlot {
         backend_id: route.id.clone(),

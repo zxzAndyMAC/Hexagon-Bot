@@ -60,6 +60,7 @@ pub(in crate::transport::wire) fn infer(
         changes: k.changes.clone(),
         ledger: k.telemetry.clone(),
         providers: k.providers.clone(),
+        spool: None,
     };
     let attempt = Uuid::now_v7();
     let mut host = background_host(

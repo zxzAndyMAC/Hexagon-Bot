@@ -3522,3 +3522,5 @@ mod w32b1_r2_regressions;
 mod w32b1_search_ops;
 #[path = "wire/w32b1_workspace_policy.rs"]
 mod w32b1_workspace_policy;
+#[path = "wire/w32b2_daemon.rs"]
+mod w32b2_daemon;

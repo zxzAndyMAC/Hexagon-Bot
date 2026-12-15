@@ -7,6 +7,8 @@ use rusqlite::{OptionalExtension, params};
 use turns::live::utility;
 use turns::parse;
 
+pub(super) mod assemble;
+pub(super) mod cache;
 mod compact;
 mod handoff;
 mod host;
@@ -47,7 +49,20 @@ pub(super) fn activate(db: &Connection) -> Result<()> {
         CREATE TEMP TABLE IF NOT EXISTS context_mcp(
         session TEXT NOT NULL,bot TEXT NOT NULL,tokens INTEGER NOT NULL,PRIMARY KEY(session,bot));
         CREATE TEMP TABLE IF NOT EXISTS context_instructions(
-        session TEXT PRIMARY KEY, tokens INTEGER NOT NULL);",
+        session TEXT PRIMARY KEY, tokens INTEGER NOT NULL);
+        CREATE TEMP TABLE IF NOT EXISTS context_cache(
+        session TEXT PRIMARY KEY,
+        backend_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        l0_digest TEXT NOT NULL,
+        l1_digest TEXT NOT NULL,
+        l2_digest TEXT NOT NULL,
+        prefix_tokens INTEGER NOT NULL,
+        hit_rate_bps INTEGER,
+        cache_read INTEGER,
+        cache_creation INTEGER,
+        regression_warning INTEGER NOT NULL DEFAULT 0,
+        masked_through_seq INTEGER);",
     )?;
     Ok(())
 }
@@ -323,6 +338,7 @@ fn meter(
     let working = budget.unwrap_or(capacity).min(capacity);
     let report = ContextBudgetCalculator::evaluate(working.into(), segments, threshold)
         .map_err(|_| Error::Invalid)?;
+    let cache_view = cache::read_cache_usage(db, &s.session_id)?;
     let usage = ContextUsage {
         used_tokens: safe(report.total_used_tokens())?,
         window_tokens: l.model.unwrap_or_default().into(),
@@ -335,10 +351,10 @@ fn meter(
             conversation: safe(segments.conversation)?,
             output_reserve: safe(segments.output_reserve)?,
         }),
-        cache_hit_rate_bps: None,
-        cache_read_tokens: None,
-        cache_creation_tokens: None,
-        cache_regression_warning: false,
+        cache_hit_rate_bps: cache_view.hit_rate_bps,
+        cache_read_tokens: cache_view.cache_read_tokens,
+        cache_creation_tokens: cache_view.cache_creation_tokens,
+        cache_regression_warning: cache_view.regression_warning,
     };
     // The stateless host has a byte limit independent of the model token window.
     let pressure = match report.compaction_status() {
@@ -473,13 +489,30 @@ pub(super) fn admit_at(
     // (a user message or a relay). Only its committed prefix can shrink.
     let through = user_seq.get().saturating_sub(1);
     let mut t = compact::read(db, s, &b.bot_id, through, false)?;
-    let pressure = |t: &compact::Transcript| {
-        meter(db, s, b, &l, t.conversation(Some(goal)), media).map(|(_, status)| status)
-    };
-    let mut status = pressure(&t)?;
+    let (u0, mut status) = meter(db, s, b, &l, t.conversation(Some(goal)), media)?;
+    let working = u0
+        .working_budget_tokens
+        .map_or(l.capacity(), |w| w.get() as u32);
+    let (saved_bytes, masked_seq) = cache::stage1_mask_savings(
+        db,
+        s,
+        &b.bot_id,
+        through,
+        u0.used_tokens.get().min(u64::from(u32::MAX)) as u32,
+        working,
+    )?;
+    if masked_seq.is_some() {
+        cache::save_masked_through_seq(db, &s.session_id, masked_seq)?;
+    }
+    if saved_bytes > 0 {
+        let (conv, bytes) = t.conversation(Some(goal));
+        let post_conv = conv.saturating_sub((saved_bytes / 4) as u64);
+        let post_bytes = bytes.saturating_sub(saved_bytes);
+        status = meter(db, s, b, &l, (post_conv, post_bytes), media)?.1;
+    }
     if status != Pressure::Healthy && compact::automatic(db, s, &b.bot_id, through, &t)? {
         t = compact::saved(db, &s.session_id, &b.bot_id)?;
-        status = pressure(&t)?;
+        status = meter(db, s, b, &l, t.conversation(Some(goal)), media)?.1;
     }
     if status == Pressure::Overflow {
         return Err(Error::Rpc(ErrorCode::ContextOverflow));
@@ -537,7 +570,36 @@ pub(super) fn completed(db: &Connection, s: &SessionSummary, t: &TurnSummary) ->
     let b = Bot::get(db, id)?;
     let l = limits(db, &t.backend_id, &t.model_id)?;
     let history = compact::read(db, s, id, s.last_seq.get(), false)?;
-    let (_, status) = meter(db, s, &b, &l, history.conversation(None), 0)?;
+    let (u0, mut status) = meter(db, s, &b, &l, history.conversation(None), 0)?;
+    let working = u0
+        .working_budget_tokens
+        .map_or(l.capacity(), |w| w.get() as u32);
+    let (saved_bytes, masked_seq) = cache::stage1_mask_savings(
+        db,
+        s,
+        id,
+        s.last_seq.get(),
+        u0.used_tokens.get().min(u64::from(u32::MAX)) as u32,
+        working,
+    )?;
+    if masked_seq.is_some() {
+        cache::save_masked_through_seq(db, &s.session_id, masked_seq)?;
+    }
+    if saved_bytes > 0 {
+        let (conv, bytes) = history.conversation(None);
+        status = meter(
+            db,
+            s,
+            &b,
+            &l,
+            (
+                conv.saturating_sub((saved_bytes / 4) as u64),
+                bytes.saturating_sub(saved_bytes),
+            ),
+            0,
+        )?
+        .1;
+    }
     if status != Pressure::Healthy {
         compact::automatic(db, s, id, s.last_seq.get(), &history)?;
     }
