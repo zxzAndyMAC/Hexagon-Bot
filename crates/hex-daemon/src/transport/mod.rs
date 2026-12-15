@@ -719,6 +719,7 @@ fn serve_configured(
             })?,
         ));
     }
+    kernel.resources.browser.stop_opening();
     for (socket, h) in workers {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();

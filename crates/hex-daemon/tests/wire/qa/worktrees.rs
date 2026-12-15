@@ -462,3 +462,150 @@ fn qa_preview_does_not_request_execution_consent_for_unpicked_tree() -> Test {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     host.stop()
 }
+
+// The first click is either the frozen UI's single middle stage, or the
+// complete sequence. Never "repair" a failed click on the same checkout.
+#[test]
+fn r2_reclaim() -> Test {
+    use WorktreeLifecycle as Life;
+    use WorktreeReclaimOutcome as Outcome;
+    use WorktreeReclaimStage::*;
+    for staged in [false, true] {
+        let h = home()?;
+        let main = repo(h.path())?.canonicalize()?;
+        git(&main, &["branch", "qa-second"])?;
+        assert!(git(&main, &["remote"])?.is_empty());
+        let head = git(&main, &["rev-parse", "HEAD"])?;
+        let list = || git(&main, &["worktree", "list", "--porcelain"]);
+        let baseline = list()?;
+        let d = desktop(h.path())?;
+        let w = pick(&d, &main)?;
+        let scope = w.scope_id().ok_or("scope")?;
+        let shared = trees(&mut d.client()?, scope)?.remove(0);
+        assert_eq!(shared.kind, CheckoutKind::SharedCheckout);
+        assert_eq!(
+            reclaim(&mut d.client()?, &shared.worktree_id, TombstoneToTrash)?,
+            Outcome::RejectedSharedCheckout
+        );
+        for name in ["qa-fresh", "qa-review"] {
+            let A::WorktreeCreated { worktree } = d.client()?.cmd(C::CreateManagedWorktree {
+                workspace_scope_id: scope.clone(),
+                branch_name: name.into(),
+                base_ref: None,
+                account_scope: None,
+            })?
+            else {
+                return Err("create".into());
+            };
+            let id = worktree.worktree_id;
+            assert_eq!(worktree.kind, CheckoutKind::ManagedWorktree);
+            assert_eq!(&worktree.workspace_scope_id, scope);
+            assert_eq!(worktree.lifecycle, Life::Active);
+            let path = fs::read_dir(h.path().join(".hexagon-worktrees"))?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| branch(p).as_deref().ok() == Some(name))
+                .ok_or("missing checkout")?
+                .canonicalize()?;
+            let admin = PathBuf::from(git(&path, &["rev-parse", "--absolute-git-dir"])?);
+            assert!(admin.starts_with(main.join(".git/worktrees")));
+            let target = if name == "qa-review" {
+                assert!(
+                    matches!(d.client()?.cmd(switch(&id))?,A::WorktreeSwitched{worktree} if worktree.worktree_id==id && worktree.branch_name=="qa-second")
+                );
+                "qa-second"
+            } else {
+                name
+            };
+            assert_eq!(branch(&path)?, target);
+            assert_eq!(git(&path, &["rev-parse", "HEAD"])?, head);
+            assert!(git(&path, &["status", "--porcelain"])?.is_empty());
+            let before = list()?;
+            assert!(before.contains(&format!(
+                "worktree {}\nHEAD {head}\nbranch refs/heads/{target}",
+                path.display()
+            )));
+            let step = |stage| -> Test<Result<WorktreeReclaimOutcome, ErrorCode>> {
+                // Same launcher grant, separate authenticated RPC sockets.
+                // No UI session id or workspace path travels in this command.
+                let mut c = d.client()?;
+                c.0.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let start = Instant::now();
+                let reply = c.call(C::ReclaimManagedWorktree {
+                    worktree_id: id.clone(),
+                    stage,
+                })?;
+                writeln!(
+                    std::io::stderr(),
+                    "{target} {stage:?} {:?} {reply:?}",
+                    start.elapsed()
+                )?;
+                match reply {
+                    Ok(A::WorktreeReclaimed {
+                        worktree_id,
+                        outcome,
+                    }) if worktree_id == id => Ok(Ok(outcome)),
+                    Err(e) => Ok(Err(e)),
+                    _ => Err("uncorrelated reclaim".into()),
+                }
+            };
+            if !staged {
+                let response = step(TombstoneToTrash)?;
+                assert_eq!(list()?, before);
+                assert!(path.is_dir() && admin.is_dir());
+                assert!(
+                    trees(&mut d.client()?, scope)?
+                        .iter()
+                        .any(|t| t.worktree_id == id && t.lifecycle == Life::Active)
+                );
+                assert_eq!(response, Err(ErrorCode::Conflict));
+                continue;
+            }
+            assert_eq!(
+                step(BeginQuiesce)?,
+                Ok(Outcome::Transitioned {
+                    lifecycle: Life::Quiescing
+                })
+            );
+            assert!(
+                trees(&mut d.client()?, scope)?
+                    .iter()
+                    .any(|t| t.worktree_id == id && t.lifecycle == Life::Quiescing)
+            );
+            assert_eq!(list()?, before);
+            assert!(matches!(
+                step(TombstoneToTrash)?,
+                Ok(Outcome::Transitioned {
+                    lifecycle: Life::TombstonedInTrash { .. }
+                })
+            ));
+            assert_eq!(list()?, baseline);
+            assert!(!path.try_exists()? && !admin.try_exists()?);
+            let receipt = step(CompleteReap)?;
+            assert!(matches!(
+                receipt,
+                Ok(Outcome::Transitioned {
+                    lifecycle: Life::Reaped { .. }
+                })
+            ));
+            assert_eq!(step(CompleteReap)?, receipt);
+            assert_eq!(trees(&mut d.client()?, scope)?, vec![shared.clone()]);
+            assert_eq!(list()?, baseline);
+            assert!(
+                !h.path()
+                    .join(".hexagon/v2/trash/worktrees")
+                    .join(id.as_str())
+                    .try_exists()?
+            );
+            assert!(main.join(".git/hex-retired").join(id.as_str()).is_dir());
+        }
+        assert_eq!(branch(&main)?, "main");
+        assert_eq!(git(&main, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(
+            list()?.matches("worktree ").count(),
+            if staged { 1 } else { 3 }
+        );
+        d.stop()?;
+    }
+    Ok(())
+}
