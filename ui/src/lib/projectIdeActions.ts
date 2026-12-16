@@ -179,7 +179,7 @@ export function createProjectIdeActionController<T extends W3Slice & W3SliceHost
       if (!sid || get().client !== client) return false
       if (get().activeSessionId !== sid) {
         await get().selectSession(sid)
-        if (get().client !== client) return false
+        if (get().client !== client || get().activeSessionId !== sid) return false
       }
       get().setActiveView('chat')
       get().setSidecarOpen(true)

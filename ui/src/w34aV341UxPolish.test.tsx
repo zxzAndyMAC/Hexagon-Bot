@@ -333,6 +333,34 @@ describe('W34A-v3.4.1 Req 2: <= 1-Click Open Project in IDE Across All 3 Entry P
     )
     expect(container!.querySelector('[data-slot="chat-header-ide-controls"]')).toBeNull()
   })
+
+  it('aborts openProjectInBuiltinIde fail-closed if selectSession does not settle on target sessionId', async () => {
+    const scopeId = useAppStore.getState().boundWorkspaces[0]!.scope_id
+    const loadSpy = vi.fn().mockResolvedValue([])
+    const selectSpy = vi.fn(async () => {
+      // Simulate selectSession failing or being superseded by another session
+      useAppStore.setState({ activeSessionId: 'sess-other-winner' })
+    })
+    await act(async () => {
+      useAppStore.setState({
+        activeSessionId: 'sess-initial-different',
+        activeView: 'projects',
+        sidecarOpen: false,
+        sidecarTab: 'browser',
+        selectSession: selectSpy,
+        loadWorkspaceFiles: loadSpy,
+      })
+    })
+    let opened = true
+    await act(async () => {
+      opened = await useAppStore.getState().openProjectInBuiltinIde(scopeId)
+    })
+    expect(opened).toBe(false)
+    expect(selectSpy).toHaveBeenCalledTimes(1)
+    expect(loadSpy).not.toHaveBeenCalled()
+    expect(useAppStore.getState().sidecarOpen).toBe(false)
+    expect(useAppStore.getState().sidecarTab).toBe('browser')
+  })
 })
 
 describe('W34A-v3.4.1 R2 Micro-Fixes: Memory IME/Escape & Ecosystem Rescan Race', () => {

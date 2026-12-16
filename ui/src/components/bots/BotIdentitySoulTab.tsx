@@ -1,10 +1,11 @@
 // Bot Detail Tab 1: Identity & Soul Markdown Editor + AI Polish preview.
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Bot, FallbackSlot } from '@hexagon/protocol-ts'
+import type { Bot } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
-import { resolveEffectiveBotRoute, setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -17,7 +18,6 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
-  const saveFallbackChain = useAppStore((s) => s.saveFallbackChain)
   const soulPolishPreview = useAppStore((s) => s.soulPolishPreview)
   const saveBotIdentityAndSoul = useAppStore((s) => s.saveBotIdentityAndSoul)
   const polishBotSoul = useAppStore((s) => s.polishBotSoul)
@@ -33,35 +33,14 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
     setSoulDraft(bot.soul.markdown)
   }
 
-  const currentChain = useMemo(
-    () => fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) ?? fallbackChains[0] ?? null,
-    [bot.fallback_chain_id, fallbackChains],
-  )
   const primaryRoute = useMemo(
     () => resolveEffectiveBotRoute(bot, fallbackChains, backends),
     [bot, fallbackChains, backends],
   )
 
   const handlePrimaryRouteChange = async (next: { backendId: string; modelId: string; effort: string | null }) => {
-    setBotReasoningPref(bot.bot_id, next)
-    if (!currentChain) return
-    const nextSlot0: FallbackSlot = currentChain.slots[0]
-      ? {
-          ...currentChain.slots[0],
-          backend_id: next.backendId,
-          model_id: next.modelId,
-          effort: next.effort,
-        }
-      : {
-          backend_id: next.backendId,
-          model_id: next.modelId,
-          effort: next.effort,
-          permission_profile: 'standard_workspace',
-          health: { kind: 'ready' },
-        }
-    const nextSlots: FallbackSlot[] = [nextSlot0, ...currentChain.slots.slice(1)]
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, nextSlots)
-    toastOk(t('common.saved'))
+    const ok = await saveBotPrimaryRoute(bot, next)
+    if (ok) toastOk(t('common.saved'))
   }
 
   const soulDirty = nameDraft !== bot.display_name || soulDraft !== bot.soul.markdown

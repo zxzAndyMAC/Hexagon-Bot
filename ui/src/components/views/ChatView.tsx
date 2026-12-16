@@ -14,6 +14,7 @@ import {
   type IncomingAttachmentCandidate,
 } from '@/lib/attachments'
 import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
+import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { isMac } from '@/keymap'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
@@ -366,6 +367,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (targetSummary?.archived) return
     setComposerPopover(null)
     setReasoningEffort(targetSessionId, effort ?? '')
+
+    const stateNow = useAppStore.getState()
+    const client = stateNow.client
     const targetBotId =
       liveTurn?.bot_id ??
       (targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
@@ -373,14 +377,39 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       activeGroupMembers[0]?.bot_id ??
       bots[0]?.bot_id ??
       'bot-architect'
+    const targetBot = stateNow.bots.find((b) => b.bot_id === targetBotId)
+    const botChain = targetBot
+      ? stateNow.fallbackChains.find((c) => c.chain_id === targetBot.fallback_chain_id)
+      : undefined
+    const inBotChainReady = Boolean(
+      botChain?.slots.some(
+        (s) => s.backend_id === backendId && s.model_id === modelId && s.health.kind === 'ready',
+      ),
+    )
+    const selectedBackend = backends.find((b) => b.backend_id === backendId)
+    const selectedModelDesc =
+      selectedBackend?.model_descriptors?.find((m) => m.id === modelId) ?? { id: modelId }
+    const wireEffort =
+      client.mode === 'tauri' ? toDaemonWireEffort(selectedModelDesc, effort) : (effort ?? null)
+
     if (liveTurn) {
-      await Promise.all([
-        switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy),
-        selectTurnModel(targetSessionId, targetBotId, backendId, modelId, effort ?? null, policy),
-      ])
+      if (client.mode === 'tauri') {
+        if (inBotChainReady) {
+          await selectTurnModel(targetSessionId, liveTurn.bot_id, backendId, modelId, wireEffort, policy)
+        } else {
+          await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
+        }
+      } else {
+        await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
+        const after = useAppStore.getState()
+        if (after.client !== client || after.activeSessionId !== targetSessionId) return
+        await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+      }
     } else {
       setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
-      await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, effort ?? null, policy)
+      if (client.mode !== 'tauri' || inBotChainReady) {
+        await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+      }
     }
   }
 

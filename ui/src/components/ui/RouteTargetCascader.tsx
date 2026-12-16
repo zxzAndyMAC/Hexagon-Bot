@@ -10,7 +10,6 @@ import {
   useRef,
   useState,
   type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
@@ -174,45 +173,6 @@ export function RouteTargetCascader({
     }
   }
 
-  useLayoutEffect(() => {
-    if (!open) return
-    const update = () => setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 340, align))
-    update()
-    window.addEventListener('resize', update)
-    window.addEventListener('scroll', update, true)
-    return () => {
-      window.removeEventListener('resize', update)
-      window.removeEventListener('scroll', update, true)
-    }
-  }, [open, align])
-
-  useEffect(() => {
-    if (!open) return
-    const onKeyCapture = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        e.stopPropagation()
-        e.stopImmediatePropagation()
-        setOpen(false, true)
-      }
-    }
-    const onPointerDown = (e: MouseEvent | PointerEvent) => {
-      const target = e.target as Node | null
-      if (!target || portalRef.current?.contains(target) || triggerRef.current?.contains(target)) return
-      setOpen(false, false)
-    }
-    document.addEventListener('keydown', onKeyCapture, true)
-    document.addEventListener('mousedown', onPointerDown, true)
-    return () => {
-      document.removeEventListener('keydown', onKeyCapture, true)
-      document.removeEventListener('mousedown', onPointerDown, true)
-    }
-  }, [open, setOpen])
-
-  useEffect(() => {
-    if (open) portalRef.current?.focus({ preventScroll: true })
-  }, [open])
-
   const selectPreviewAgent = useCallback(
     (agent: AgentBackendStatus) => {
       setPreviewAgentId(agent.backend_id)
@@ -236,53 +196,110 @@ export function RouteTargetCascader({
     [onChange, setOpen],
   )
 
-  const handlePortalKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+  useLayoutEffect(() => {
     if (!open) return
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      setOpen(false, true)
-      return
+    setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 340, align))
+  }, [open, align])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (e: Event) => {
+      const target = e.target as Node | null
+      if (!target || portalRef.current?.contains(target) || triggerRef.current?.contains(target)) return
+      setOpen(false, false)
     }
-    if (e.key === 'ArrowRight') {
-      e.preventDefault()
-      setFocusCol((col) => (col === 0 ? 1 : col === 1 && previewSpec.supported && previewSpec.tiers.length > 0 ? 2 : col))
-      return
-    }
-    if (e.key === 'ArrowLeft') {
-      e.preventDefault()
-      setFocusCol((col) => (col === 2 ? 1 : 0))
-      return
-    }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault()
-      const delta = e.key === 'ArrowDown' ? 1 : -1
-      if (focusCol === 0 && orderedAgents.length > 0) {
-        const cur = Math.max(0, orderedAgents.findIndex((a) => a.backend_id === previewAgent?.backend_id))
-        selectPreviewAgent(orderedAgents[(cur + delta + orderedAgents.length) % orderedAgents.length])
-      } else if (focusCol === 1 && previewModels.length > 0) {
-        const cur = Math.max(0, previewModels.findIndex((m) => m.id === previewModel?.id))
-        setPreviewModelId(previewModels[(cur + delta + previewModels.length) % previewModels.length].id)
-      } else if (focusCol === 2 && previewSpec.tiers.length > 0) {
-        setFocusedEffortIdx((cur) => (cur + delta + previewSpec.tiers.length) % previewSpec.tiers.length)
-      }
-      return
-    }
-    if (e.key === 'Enter' && previewAgent) {
-      e.preventDefault()
-      if (focusCol === 0) {
-        setFocusCol(1)
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        e.stopImmediatePropagation()
+        setOpen(false, true)
         return
       }
-      if (!previewModel) return
-      const pol = liveTurnActive ? 'next_turn_only' : undefined
-      if (focusCol === 1) {
-        commitSelection(previewAgent, previewModel, resolveEffortFor(previewAgent, previewModel), pol)
-      } else if (focusCol === 2 && previewSpec.supported && previewSpec.tiers[focusedEffortIdx]) {
-        commitSelection(previewAgent, previewModel, previewSpec.tiers[focusedEffortIdx].value, pol)
+      if (e.key === 'Tab') {
+        setOpen(false, false)
+        return
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        e.stopPropagation()
+        setFocusCol((col) => (col === 0 ? 1 : col === 1 && previewSpec.supported && previewSpec.tiers.length > 0 ? 2 : col))
+        return
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        e.stopPropagation()
+        setFocusCol((col) => (col === 2 ? 1 : 0))
+        return
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        e.stopPropagation()
+        const delta = e.key === 'ArrowDown' ? 1 : -1
+        if (focusCol === 0 && orderedAgents.length > 0) {
+          const cur = Math.max(0, orderedAgents.findIndex((a) => a.backend_id === previewAgent?.backend_id))
+          selectPreviewAgent(orderedAgents[(cur + delta + orderedAgents.length) % orderedAgents.length])
+        } else if (focusCol === 1 && previewModels.length > 0) {
+          const cur = Math.max(0, previewModels.findIndex((m) => m.id === previewModel?.id))
+          setPreviewModelId(previewModels[(cur + delta + previewModels.length) % previewModels.length].id)
+        } else if (focusCol === 2 && previewSpec.tiers.length > 0) {
+          setFocusedEffortIdx((cur) => (cur + delta + previewSpec.tiers.length) % previewSpec.tiers.length)
+        }
+        return
+      }
+      if (e.key === 'Enter' && previewAgent) {
+        e.preventDefault()
+        e.stopPropagation()
+        if (focusCol === 0) {
+          setFocusCol(1)
+          return
+        }
+        if (!previewModel) return
+        const pol = liveTurnActive ? 'next_turn_only' : undefined
+        if (focusCol === 1) {
+          commitSelection(previewAgent, previewModel, resolveEffortFor(previewAgent, previewModel), pol)
+        } else if (focusCol === 2 && previewSpec.supported && previewSpec.tiers[focusedEffortIdx]) {
+          commitSelection(previewAgent, previewModel, previewSpec.tiers[focusedEffortIdx].value, pol)
+        }
       }
     }
-  }
+    const onScrollOrResize = (e: Event) => {
+      if (e.type === 'scroll' && portalRef.current?.contains(e.target as Node)) return
+      setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 340, align))
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('resize', onScrollOrResize)
+    window.addEventListener('scroll', onScrollOrResize, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown, true)
+      window.removeEventListener('resize', onScrollOrResize)
+      window.removeEventListener('scroll', onScrollOrResize, true)
+    }
+  }, [
+    open,
+    align,
+    focusCol,
+    focusedEffortIdx,
+    liveTurnActive,
+    orderedAgents,
+    previewAgent,
+    previewModel,
+    previewModels,
+    previewSpec.supported,
+    previewSpec.tiers,
+    commitSelection,
+    resolveEffortFor,
+    selectPreviewAgent,
+    setOpen,
+  ])
+
+  useEffect(() => {
+    if (open) portalRef.current?.focus({ preventScroll: true })
+  }, [open])
 
   const isPreviewCurrentModel = previewAgent?.backend_id === backendId && previewModel?.id === modelId
   const previewActiveEffort = previewAgent && previewModel ? resolveEffortFor(previewAgent, previewModel) : null
@@ -354,7 +371,6 @@ export function RouteTargetCascader({
             data-slot={popoverDataSlot}
             data-route-cascader-portal="true"
             style={portalStyle}
-            onKeyDown={handlePortalKeyDown}
             className="pointer-events-auto hx-reveal z-[100] flex flex-col overflow-hidden rounded-[var(--r-card)] bg-surface text-ink shadow-[var(--shadow-overlay)] ring-1 ring-line outline-none"
           >
             <div className="grid shrink-0 grid-cols-[minmax(150px,1.05fr)_minmax(180px,1.2fr)_minmax(150px,1fr)] border-b border-line-soft bg-page/70 text-[10.5px] font-semibold tracking-[0.02em] text-ink-3">

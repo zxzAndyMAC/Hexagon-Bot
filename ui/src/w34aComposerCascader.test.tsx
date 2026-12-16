@@ -13,10 +13,12 @@ import {
   formatEffortCapsuleLabel,
   normalizeReasoningEffort,
   resolveVendorReasoning,
+  toDaemonWireEffort,
 } from './lib/vendorReasoning'
 import { resetAllBotReasoningPrefs } from './lib/botReasoningPrefs'
 import { TooltipProvider } from './components/ui/tooltip'
 import { UnifiedModelPickerPopover } from './components/chat/UnifiedModelPickerPopover'
+import { ChatView } from './components/views/ChatView'
 import { BotIdentitySoulTab } from './components/bots/BotIdentitySoulTab'
 import { BotEngineChainTab } from './components/bots/BotEngineChainTab'
 import { GroupDetailPanel } from './components/bots/GroupDetailPanel'
@@ -111,6 +113,23 @@ describe('D47-3/4 Core: vendorReasoning pure metadata', () => {
     expect(unsupported.tiers).toEqual([])
     expect(normalizeReasoningEffort(unsupported, 'high')).toBeNull()
     expect(formatEffortCapsuleLabel(unsupported, 'high')).toBeNull()
+
+    // Fix 2: Budget < 2048 (selection.rs:288) yields clean human labels (never budget_0k/budget_1k) & exact toDaemonWireEffort
+    const cappedAnthropic = { id: 'claude-sonnet-4-5', effort_spec: { kind: 'budget' as const, min: 1, max: 2047, step: 1 } }
+    const cappedSpec = resolveVendorReasoning(cappedAnthropic, 'claude-code')
+    expect(cappedSpec.supported).toBe(true)
+    for (const tier of cappedSpec.tiers) {
+      expect(tier.label).not.toMatch(/budget_[01]k/i)
+      expect(tier.value).not.toMatch(/budget_[01]k/i)
+    }
+    expect(toDaemonWireEffort(cappedAnthropic, 'off')).toBeNull()
+    expect(toDaemonWireEffort(cappedAnthropic, '1024')).toBe('1024')
+    expect(toDaemonWireEffort(cappedAnthropic, 'budget_1k')).toBe('1024')
+    expect(toDaemonWireEffort(cappedAnthropic, '4096')).toBeNull()
+    expect(toDaemonWireEffort({ id: 'gpt-5-codex', effort_spec: { kind: 'levels', values: ['low', 'medium', 'high', 'xhigh'] } }, 'x-high')).toBe('xhigh')
+    expect(toDaemonWireEffort({ id: 'gpt-5-codex', effort_spec: { kind: 'levels', values: ['low', 'medium'] } }, 'xhigh')).toBeNull()
+    expect(toDaemonWireEffort({ id: 'claude-sonnet-4-5', effort_spec: { kind: 'unknown' } }, 'budget_16k')).toBeNull()
+    expect(toDaemonWireEffort({ id: 'llama-3.2-3b', effort_spec: { kind: 'unsupported' } }, 'high')).toBeNull()
   })
 })
 
@@ -179,16 +198,16 @@ describe('D47-3: Chat Composer 3-Column Cascading Popover', () => {
     await flush()
     expect(portal.querySelector('[data-cascader-effort="xhigh"]')).not.toBeNull()
 
-    // Keyboard: ArrowRight into Effort col, ArrowDown to xhigh, Enter commits
+    // Keyboard (window capture): ArrowRight into Effort col, ArrowDown to xhigh, Enter commits
     await act(async () => {
-      portal.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
     })
     await act(async () => {
-      portal.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
-      portal.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
     })
     await act(async () => {
-      portal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
     })
     await flush()
 
@@ -206,15 +225,81 @@ describe('D47-3: Chat Composer 3-Column Cascading Popover', () => {
     await renderPicker('claude-sonnet-4-5', false)
     expect(container!.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.disabled).toBe(true)
   })
+
+  it('sends expected_rev === bot FallbackChain.updated_at_ms and serializes live-turn switch without concurrent race', async () => {
+    const sid = useAppStore.getState().activeSessionId!
+    const bot = useAppStore.getState().bots.find((b) => b.bot_id === 'bot-architect')!
+    const chain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)!
+    const events: string[] = []
+    let inFlight = 0
+    let maxConcurrent = 0
+    const origCmd = demo.command.bind(demo)
+    vi.spyOn(demo, 'command').mockImplementation(async (req) => {
+      if (req.op === 'switch_turn_backend' || req.op === 'select_turn_model') {
+        events.push(req.op)
+        inFlight += 1
+        maxConcurrent = Math.max(maxConcurrent, inFlight)
+        await Promise.resolve()
+        const out = await origCmd(req)
+        inFlight -= 1
+        return out
+      }
+      return origCmd(req)
+    })
+
+    // First selectTurnModel must carry expected_rev === chain.updated_at_ms
+    await act(async () => {
+      await useAppStore.getState().selectTurnModel(sid, bot.bot_id, chain.slots[0].backend_id, chain.slots[0].model_id, 'medium', 'next_turn_only')
+    })
+    const firstSelect = (demo.command as unknown as ReturnType<typeof vi.fn>).mock.calls.find(
+      (call) => (call[0] as { op?: string } | undefined)?.op === 'select_turn_model',
+    )![0] as { expected_rev: number }
+    expect(firstSelect.expected_rev).toBe(chain.updated_at_ms)
+
+    // Live turn switch via ChatView must NEVER run switch_turn_backend & select_turn_model concurrently
+    events.length = 0
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'turn_started',
+        session_id: sid,
+        turn_id: 'turn-serial-check',
+        bot_id: bot.bot_id,
+        attempt_epoch: 1,
+        backend_id: 'claude-code',
+        model_id: 'claude-sonnet-4-5',
+        seq: 80,
+        timestamp_ms: Date.now(),
+      })
+    })
+    await renderNode(<ChatView />)
+    await flush()
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
+    })
+    await flush()
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-slot="backend-popover"] [data-cascader-agent="codex-acp"]')!.click()
+    })
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-slot="backend-popover"] [data-switch-next="codex-acp:gpt-5-codex"]')!.click()
+    })
+    await flush()
+    expect(maxConcurrent).toBe(1)
+    expect(events).toEqual(['switch_turn_backend', 'select_turn_model'])
+  })
 })
 
 describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & Create-Bot Modal', () => {
-  it('updates Bot primary route and Fallback Chain steps natively on FallbackSlot.effort', async () => {
-    const bot = useAppStore.getState().bots[0]!
+  it('copy-on-writes shared chain for bot-architect without mutating peer bot-coder, and updates dedicated Fallback Chain steps', async () => {
+    const architect = useAppStore.getState().bots.find((b) => b.bot_id === 'bot-architect')!
+    const peerBot = useAppStore.getState().bots.find((b) => b.bot_id !== architect.bot_id && b.fallback_chain_id === architect.fallback_chain_id)!
+    expect(peerBot).toBeDefined()
+    const origSharedChainId = architect.fallback_chain_id
+    const origPeerSlot0 = { ...useAppStore.getState().fallbackChains.find((c) => c.chain_id === origSharedChainId)!.slots[0] }
 
-    await renderNode(<BotIdentitySoulTab bot={bot} />)
+    await renderNode(<BotIdentitySoulTab bot={architect} />)
     await flush()
-    const botTrigger = container!.querySelector<HTMLButtonElement>(`[data-bot-primary-route-trigger="${bot.bot_id}"]`)!
+    const botTrigger = container!.querySelector<HTMLButtonElement>(`[data-bot-primary-route-trigger="${architect.bot_id}"]`)!
     expect(botTrigger).not.toBeNull()
     await act(async () => {
       botTrigger.click()
@@ -225,11 +310,21 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     })
     await flush()
 
-    const chainAfterBot = useAppStore.getState().fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)!
-    expect(chainAfterBot.slots[0].effort).toBe('budget_32k')
+    // bot-architect was forked onto a dedicated chain; peer bot on shared chain-primary is UNTOUCHED!
+    const updatedArchitect = useAppStore.getState().bots.find((b) => b.bot_id === architect.bot_id)!
+    const updatedPeer = useAppStore.getState().bots.find((b) => b.bot_id === peerBot.bot_id)!
+    expect(updatedArchitect.fallback_chain_id).not.toBe(origSharedChainId)
+    expect(updatedPeer.fallback_chain_id).toBe(origSharedChainId)
+    const archChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === updatedArchitect.fallback_chain_id)!
+    const sharedChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === origSharedChainId)!
+    expect(archChain.shared).toBe(false)
+    expect(archChain.slots[0].effort).toBe('budget_32k')
+    expect(sharedChain.slots[0].backend_id).toBe(origPeerSlot0.backend_id)
+    expect(sharedChain.slots[0].model_id).toBe(origPeerSlot0.model_id)
+    expect(sharedChain.slots[0].effort).toBe(origPeerSlot0.effort)
 
-    // Fallback Chain Tab: inline step cascader + Add step cascader
-    await renderNode(<BotEngineChainTab bot={bot} />)
+    // Fallback Chain Tab: inline step cascader updates the dedicated chain
+    await renderNode(<BotEngineChainTab bot={updatedArchitect} />)
     await flush()
     const slot0Trigger = container!.querySelector<HTMLButtonElement>('[data-fallback-slot-cascader="0"]')!
     expect(slot0Trigger).not.toBeNull()
@@ -245,12 +340,12 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     })
     await flush()
 
-    const chainAfterSlot = useAppStore.getState().fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)!
+    const chainAfterSlot = useAppStore.getState().fallbackChains.find((c) => c.chain_id === updatedArchitect.fallback_chain_id)!
     expect(chainAfterSlot.slots[0].backend_id).toBe('codex-acp')
     expect(chainAfterSlot.slots[0].effort).toBe('high')
   })
 
-  it('isolates Escape inside "+ Create Bot & Add to Group" Radix Dialog and sends ZERO unknown wire fields on upsert_bot / upsert_group', async () => {
+  it('keeps "+ Create Bot & Add to Group" Radix Dialog open on real pointerdown+click and keyboard nav/Escape, fails closed on chain error, and sends ZERO unknown wire fields', async () => {
     const cmdSpy = vi.spyOn(demo, 'command')
     const group = useAppStore.getState().groups[0]!
     const bots = useAppStore.getState().bots
@@ -265,7 +360,6 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     )
     await flush()
 
-    // Group member routes reuse RouteTargetCascader
     expect(container!.querySelector(`[data-group-member-route="${group.member_bot_ids[0]}"]`)).not.toBeNull()
 
     // Open "+ New Bot & Add" modal
@@ -276,7 +370,7 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     const dialog = document.querySelector('[data-slot="create-bot-for-group-dialog"]')!
     expect(dialog).not.toBeNull()
 
-    // Open RouteTargetCascader inside the Dialog
+    // Open RouteTargetCascader inside Dialog -> Escape closes ONLY cascader, Dialog remains open
     const modalCascader = dialog.querySelector<HTMLButtonElement>('[data-create-group-bot-cascader]')!
     await act(async () => {
       modalCascader.click()
@@ -284,27 +378,43 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     await flush()
     expect(document.querySelector('[data-route-cascader-portal="true"]')).not.toBeNull()
 
-    // Escape closes ONLY the cascader popover — parent Dialog MUST stay open!
     await act(async () => {
-      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
     })
     await flush()
     expect(document.querySelector('[data-route-cascader-portal="true"]')).toBeNull()
     expect(document.querySelector('[data-slot="create-bot-for-group-dialog"]')).not.toBeNull()
 
-    // Re-open cascader inside Dialog, pick Codex + high effort, fill Bot name, and submit
+    // Re-open cascader, dispatch real pointerdown + click on portal option (Dialog MUST NOT dismiss!)
     await act(async () => {
       modalCascader.click()
     })
     await flush()
+    const codexOpt = document.querySelector<HTMLButtonElement>('[data-cascader-agent="codex-acp"]')!
     await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-cascader-agent="codex-acp"]')!.click()
-    })
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[data-cascader-effort="high"]')!.click()
+      codexOpt.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }))
+      codexOpt.click()
     })
     await flush()
+    expect(document.querySelector('[data-slot="create-bot-for-group-dialog"]')).not.toBeNull()
 
+    // Keyboard ArrowRight -> ArrowDown -> Enter selects effort inside modal without closing Dialog
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    })
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    await flush()
+    expect(document.querySelector('[data-slot="create-bot-for-group-dialog"]')).not.toBeNull()
+
+    // Fail-closed test: if upsert_fallback_chain rejects, abort without creating bot or closing dialog
+    cmdSpy.mockImplementationOnce(async () => {
+      throw new Error('chain_write_failed')
+    })
     const nameInput = dialog.querySelector<HTMLInputElement>('[data-create-group-bot-name]')!
     await act(async () => {
       setInputVal(nameInput, 'Perf Profiler')
@@ -313,8 +423,15 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
       dialog.querySelector<HTMLButtonElement>('[data-create-group-bot-submit]')!.click()
     })
     await flush()
+    expect(document.querySelector('[data-slot="create-bot-for-group-dialog"]')).not.toBeNull()
+    expect(cmdSpy.mock.calls.filter(([r]) => r.op === 'upsert_bot').length).toBe(0)
 
-    // Verify wire safety: ZERO unknown keys (e.g. `reasoning_effort` or `effort`) on `upsert_bot` / `upsert_group`
+    // Next submit uses real DemoTransport command and succeeds cleanly
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-create-group-bot-submit]')!.click()
+    })
+    await flush()
+
     const upsertBotCalls = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_bot').map(([req]) => req as Record<string, unknown>)
     const upsertGroupCalls = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_group').map(([req]) => req as Record<string, unknown>)
     const upsertChainCalls = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_fallback_chain').map(([req]) => req)
@@ -329,7 +446,6 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
       expect('reasoning_effort' in payload).toBe(false)
       expect('effort' in payload).toBe(false)
     }
-    // Native `FallbackSlot.effort` IS persisted on the new bot's dedicated chain
     expect(upsertChainCalls.length).toBeGreaterThanOrEqual(1)
     const lastChain = upsertChainCalls[upsertChainCalls.length - 1]
     if (lastChain.op === 'upsert_fallback_chain') {

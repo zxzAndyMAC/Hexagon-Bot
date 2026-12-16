@@ -2,9 +2,10 @@
 // D47-4 Member Routes (`RouteTargetCascader`) + "+ Create Bot & Add to Group" Dialog, Shared Memory.
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Bot, BotId, FallbackSlot, Group, GroupPolicy, WorkspaceScope } from '@hexagon/protocol-ts'
+import type { Bot, BotId, Group, GroupPolicy, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { resolveEffectiveBotRoute, setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Avatar } from '@/components/ui/avatar'
@@ -33,7 +34,6 @@ export function GroupDetailPanel({
   const backends = useAppStore((s) => s.backends)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const saveGroup = useAppStore((s) => s.saveGroup)
-  const saveFallbackChain = useAppStore((s) => s.saveFallbackChain)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const [createBotOpen, setCreateBotOpen] = useState(false)
 
@@ -49,19 +49,7 @@ export function GroupDetailPanel({
     member: Bot,
     next: { backendId: string; modelId: string; effort: string | null },
   ) => {
-    setBotReasoningPref(member.bot_id, next)
-    const chain = fallbackChains.find((c) => c.chain_id === member.fallback_chain_id)
-    if (!chain) return
-    const nextSlot0: FallbackSlot = chain.slots[0]
-      ? { ...chain.slots[0], backend_id: next.backendId, model_id: next.modelId, effort: next.effort }
-      : {
-          backend_id: next.backendId,
-          model_id: next.modelId,
-          effort: next.effort,
-          permission_profile: 'standard_workspace',
-          health: { kind: 'ready' },
-        }
-    await saveFallbackChain(chain.chain_id, chain.name, chain.shared, [nextSlot0, ...chain.slots.slice(1)])
+    await saveBotPrimaryRoute(member, next)
   }
 
   const groupMemories = useMemo(

@@ -1,0 +1,113 @@
+// D47-4 Copy-on-Write Bot Primary Route Persistence (<= 120L).
+// Isolates shared FallbackChains by forking a dedicated chain before rebinding the target Bot,
+// verifies authoritative wire acks & client identity, prunes invalidated session route caches,
+// and ONLY writes local `botReasoningPrefs` after persistence succeeds.
+import type { BackendId, Bot, FallbackChain, FallbackSlot } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { normalizeProtocolError } from '@/transport'
+
+export interface BotPrimaryRouteInput {
+  backendId: BackendId
+  modelId: string
+  effort: string | null
+}
+
+function pruneSessionRouteCaches(botId: string, nextChain: FallbackChain) {
+  const s = useAppStore.getState()
+  const activeSlots = nextChain.slots.filter((sl) => sl.health.kind !== 'disabled')
+  const ok = (b: string, m: string) => activeSlots.some((sl) => sl.backend_id === b && sl.model_id === m)
+  const nextOv = { ...s.overrideBackendBySession }
+  const nextSel = { ...s.activeModelSelectionBySession }
+  let ovChanged = false
+  let selChanged = false
+  for (const sess of s.sessions) {
+    const sel = nextSel[sess.session_id]
+    if (sel && sel.bot_id === botId && !ok(sel.next_turn_backend_id, sel.next_turn_model_id)) {
+      delete nextSel[sess.session_id]
+      selChanged = true
+    }
+    if (sess.target.kind === 'direct_bot' && sess.target.bot_id === botId) {
+      const ov = nextOv[sess.session_id]
+      if (ov && !ok(ov.backend_id, ov.model_id)) {
+        delete nextOv[sess.session_id]
+        ovChanged = true
+      }
+    }
+  }
+  return {
+    ...(ovChanged ? { overrideBackendBySession: nextOv } : {}),
+    ...(selChanged ? { activeModelSelectionBySession: nextSel } : {}),
+  }
+}
+
+export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput): Promise<boolean> {
+  const state = useAppStore.getState()
+  const client = state.client
+  // Strictly resolve by bot.fallback_chain_id — NEVER fall back to fallbackChains[0].
+  const chain = state.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)
+  const sharedByOthers = Boolean(chain && state.bots.filter((b) => b.fallback_chain_id === chain.chain_id).length > 1)
+  const isSharedOrMissing = !chain || chain.shared || sharedByOthers
+  const slot0: FallbackSlot = chain?.slots[0]
+    ? { ...chain.slots[0], backend_id: next.backendId, model_id: next.modelId, effort: next.effort }
+    : { backend_id: next.backendId, model_id: next.modelId, effort: next.effort, permission_profile: 'standard_workspace', health: { kind: 'ready' } }
+  const nextSlots: FallbackSlot[] = [slot0, ...(chain ? chain.slots.slice(1) : [])]
+
+  try {
+    if (isSharedOrMissing) {
+      const chainRes = await client.command({
+        op: 'upsert_fallback_chain',
+        chain_id: null,
+        name: `${bot.display_name} Chain`,
+        shared: false,
+        slots: nextSlots,
+      })
+      if (useAppStore.getState().client !== client || chainRes.op !== 'fallback_chain_saved') return false
+      const savedChain = chainRes.chain
+      // Strictly valid protocol fields only — zero unknown JSON properties on `upsert_bot`.
+      const botRes = await client.command({
+        op: 'upsert_bot',
+        bot_id: bot.bot_id,
+        display_name: bot.display_name,
+        color_token: bot.color_token,
+        soul_markdown: bot.soul.markdown,
+        fallback_chain_id: savedChain.chain_id,
+        tool_permissions: bot.tool_permissions,
+      })
+      if (useAppStore.getState().client !== client || botRes.op !== 'bot_saved') return false
+      const pruned = pruneSessionRouteCaches(bot.bot_id, savedChain)
+      useAppStore.setState((s) => ({
+        fallbackChains: [...s.fallbackChains.filter((c) => c.chain_id !== savedChain.chain_id), savedChain],
+        bots: s.bots.map((b) => (b.bot_id === bot.bot_id ? botRes.bot : b)),
+        ...pruned,
+      }))
+      setBotReasoningPref(bot.bot_id, next)
+      return true
+    }
+
+    const chainRes = await client.command({
+      op: 'upsert_fallback_chain',
+      chain_id: chain.chain_id,
+      name: chain.name,
+      shared: false,
+      slots: nextSlots,
+    })
+    if (useAppStore.getState().client !== client || chainRes.op !== 'fallback_chain_saved') return false
+    const savedChain = chainRes.chain
+    const pruned = pruneSessionRouteCaches(bot.bot_id, savedChain)
+    useAppStore.setState((s) => ({
+      fallbackChains: s.fallbackChains.map((c) => (c.chain_id === savedChain.chain_id ? savedChain : c)),
+      ...pruned,
+    }))
+    setBotReasoningPref(bot.bot_id, next)
+    return true
+  } catch (err) {
+    if (useAppStore.getState().client === client) {
+      const pe = normalizeProtocolError(err)
+      if (pe.code !== 'user_cancelled') {
+        useAppStore.getState().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+      }
+    }
+    return false
+  }
+}

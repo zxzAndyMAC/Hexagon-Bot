@@ -20,6 +20,7 @@ import type {
   ConnectorView,
   CredentialEnrollmentChallenge,
   DiffAnnotationRef,
+  FallbackChain,
   Group,
   KeepAwakeMode,
   KeepAwakeState,
@@ -168,6 +169,7 @@ export interface W3SliceHost {
   client: HexClient
   bots: Bot[]
   groups: Group[]
+  fallbackChains: FallbackChain[]
   sessions: SessionSummary[]
   snapshots: Record<SessionId, CanonicalSessionSnapshot>
   liveTurns: Record<SessionId, unknown>

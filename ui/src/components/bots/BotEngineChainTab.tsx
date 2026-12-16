@@ -45,7 +45,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
   const [newSlotEffort, setNewSlotEffort] = useState<string | null>(defaultSpec.defaultValue)
 
   const currentChain = useMemo(
-    () => fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) ?? fallbackChains[0] ?? null,
+    () => fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) ?? null,
     [bot.fallback_chain_id, fallbackChains],
   )
 
@@ -99,13 +99,19 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     setFallbackAnnouncement(
       t('bots.fallbackReordered', { name: label, pos: toIdx + 1, total: next.length }),
     )
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
-    if (next[0]) {
-      setBotReasoningPref(bot.bot_id, {
-        backendId: next[0].backend_id,
-        modelId: next[0].model_id,
-        effort: next[0].effort ?? null,
-      })
+    const prevUpdatedAt = currentChain.updated_at_ms
+    try {
+      await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+      const saved = useAppStore.getState().fallbackChains.find((c) => c.chain_id === currentChain.chain_id)
+      if (saved && saved.updated_at_ms !== prevUpdatedAt && saved.slots[0]) {
+        setBotReasoningPref(bot.bot_id, {
+          backendId: saved.slots[0].backend_id,
+          modelId: saved.slots[0].model_id,
+          effort: saved.slots[0].effort ?? null,
+        })
+      }
+    } catch {
+      // saveFallbackChain surfaces protocol error toast
     }
   }
 
@@ -124,9 +130,21 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
           }
         : s,
     )
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
-    if (idx === 0) {
-      setBotReasoningPref(bot.bot_id, selection)
+    const prevUpdatedAt = currentChain.updated_at_ms
+    try {
+      await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+      const saved = useAppStore.getState().fallbackChains.find((c) => c.chain_id === currentChain.chain_id)
+      if (
+        idx === 0 &&
+        saved &&
+        saved.updated_at_ms !== prevUpdatedAt &&
+        saved.slots[0]?.backend_id === selection.backendId &&
+        saved.slots[0]?.model_id === selection.modelId
+      ) {
+        setBotReasoningPref(bot.bot_id, selection)
+      }
+    } catch {
+      // saveFallbackChain surfaces protocol error toast
     }
   }
 
