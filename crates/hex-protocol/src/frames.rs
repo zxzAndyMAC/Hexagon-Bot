@@ -38,10 +38,10 @@ use crate::primitives::{
     ActionId, ApprovalReceiptId, AttachmentToken, BackendId, BackendUpdatePlanId, BotId, CommandId,
     ConnectorId, CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId,
     FallbackChainId, GroupId, GroupTaskCommentId, GroupTaskId, HookPlanId, LookAroundSuggestionId,
-    McpServerId, MemoryId,
-    NeedsYouEntryId, ProcessCleanupStatus, ProjectId, ProposedPlanId, ProtocolError,
-    ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, ServiceDraftId, ServiceId, SessionId,
-    Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, WorkspaceScopeId, WorktreeId,
+    McpServerId, MemoryId, NeedsYouEntryId, ProcessCleanupStatus, ProjectId, ProposedPlanId,
+    ProtocolError, ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, ServiceDraftId,
+    ServiceId, SessionId, Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, WorkspaceScopeId,
+    WorktreeId,
 };
 use crate::pty_terminal::{PtyDimensions, PtyInputLane, PtySessionSummary, PtyStreamEvent};
 use crate::scm_github::{
@@ -58,7 +58,13 @@ use crate::session::{
 };
 use crate::settings::{AppSettings, AppSettingsPatch, OptionalStringPatch};
 use crate::upgrade_recovery::{
-    RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot, UpgradeStatusSnapshot,
+    RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot,
+    UpgradeSnapshotPrecheckSummary, UpgradeStatusSnapshot,
+};
+use crate::w34_ops::{
+    AppUpdateAvailability, AppUpdateProgressEvent, AuditLogEntry, AuditLogFilter,
+    ConfigBackupExport, ConfigImportMode, ConfigImportPreview, EcosystemImportItem,
+    SlashCommandEntry, StorageCleanupTarget, StorageSummary, UiResumeState,
 };
 use crate::workspace_ops::{
     ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
@@ -313,6 +319,38 @@ pub enum QueryRequest {
     GetSessionDraft {
         session_id: SessionId,
     },
+
+    // Wave 3.4A: Hot-upgrade discovery/UI resume, on-demand quota refresh, storage telemetry,
+    // unified redacted audit log, zero-secret config backup, ecosystem scan, and slash catalog
+    CheckAppUpdate,
+    GetUiResumeState,
+    RefreshQuotaWindows {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_id: Option<BackendId>,
+    },
+    GetStorageSummary,
+    QueryAuditLog {
+        #[serde(default)]
+        filter: AuditLogFilter,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_ms: Option<SafeU64>,
+        limit: u16,
+    },
+    ExportConfigBackup,
+    PreviewConfigBackupImport {
+        payload_json: String,
+        mode: ConfigImportMode,
+    },
+    ScanEcosystemConfigs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    ListSlashCommands {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -515,6 +553,38 @@ pub enum QueryResponse {
     // Wave 3.3B Query Responses
     SessionDraft {
         draft: Option<SessionDraft>,
+    },
+
+    // Wave 3.4A Query Responses
+    AppUpdateInfo {
+        info: AppUpdateAvailability,
+    },
+    UiResumeState {
+        state: UiResumeState,
+    },
+    StorageSummary {
+        summary: StorageSummary,
+    },
+    AuditLogPage {
+        entries: Vec<AuditLogEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_ms: Option<SafeU64>,
+        has_more: bool,
+    },
+    ConfigBackupExported {
+        backup: ConfigBackupExport,
+    },
+    ConfigBackupPreview {
+        preview: ConfigImportPreview,
+    },
+    EcosystemScanResult {
+        items: Vec<EcosystemImportItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ai_conflict_hint: Option<String>,
+        scanned_at_ms: SafeU64,
+    },
+    SlashCommandCatalog {
+        commands: Vec<SlashCommandEntry>,
     },
 }
 
@@ -1258,6 +1328,61 @@ pub enum CommandRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stashed_text: Option<String>,
     },
+
+    // Wave 3.4A: Hot-upgrade control, UI resume persistence, whitelisted storage cleanup,
+    // zero-secret config backup apply, read-only ecosystem import, and slash command expansion
+    SaveUiResumeState {
+        state: UiResumeState,
+    },
+    StartAppUpdateDownload {
+        target_version: String,
+        expected_sha256: Sha256Hex,
+    },
+    CancelAppUpdate,
+    /// Prepares atomic SQLite+WAL+SHM snapshot and `TrialPrepared` state before desktop app swap.
+    ///
+    /// Security boundary (fail-closed): ALWAYS requires a host-minted `host_approval_receipt_id`.
+    PrepareAppUpdateRestart {
+        target_version: String,
+        expected_sha256: Sha256Hex,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    CleanStorage {
+        targets: Vec<StorageCleanupTarget>,
+    },
+    /// Applies a validated zero-secret configuration backup snapshot.
+    ///
+    /// Security boundary (fail-closed): requires a host-minted `host_approval_receipt_id` when
+    /// `PreviewConfigBackupImport` reports `requires_host_approval == true` or `ReplaceSettings`.
+    ApplyConfigBackupImport {
+        payload_json: String,
+        mode: ConfigImportMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    /// Imports selected redacted items from an external ecosystem into Hexagon.
+    ///
+    /// Security boundary (fail-closed): requires a host-minted `host_approval_receipt_id` when
+    /// importing MCP servers or overwriting conflicts.
+    ApplyEcosystemImport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        selected_item_ids: Vec<String>,
+        #[serde(default)]
+        overwrite_conflicts: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    ExpandSlashCommand {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+        command: String,
+        #[serde(default)]
+        raw_arguments: String,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1643,6 +1768,43 @@ pub enum CommandResponse {
         #[serde(default)]
         cleared: bool,
     },
+
+    // Wave 3.4A Command Responses
+    UiResumeStateSaved {
+        updated_at_ms: SafeU64,
+    },
+    AppUpdateDownloadStarted {
+        target_version: String,
+    },
+    AppUpdateCancelled {
+        status: UpgradeStatusSnapshot,
+    },
+    AppUpdateRestartPrepared {
+        target_version: String,
+        binary_digest: Sha256Hex,
+        snapshot_precheck: UpgradeSnapshotPrecheckSummary,
+    },
+    StorageCleaned {
+        freed_bytes: SafeU64,
+        removed_files: u32,
+        summary: StorageSummary,
+    },
+    ConfigBackupImported {
+        applied_settings: bool,
+        bots_imported: u32,
+        groups_imported: u32,
+        services_imported: u32,
+    },
+    EcosystemImported {
+        imported_count: u32,
+        skipped_count: u32,
+        pending_keychain_bindings: Vec<String>,
+    },
+    SlashCommandExpanded {
+        expanded_prompt: String,
+        command: String,
+        content_digest: Sha256Hex,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -1664,23 +1826,40 @@ pub enum StreamDeliveryMode {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StreamTopic {
-    SessionTimeline { session_id: SessionId },
-    ComposeDraft { draft_id: DraftId },
+    SessionTimeline {
+        session_id: SessionId,
+    },
+    ComposeDraft {
+        draft_id: DraftId,
+    },
     BackendStatus,
     UsageMicroCard,
-    CuaStatus { session_id: Option<SessionId> },
+    CuaStatus {
+        session_id: Option<SessionId>,
+    },
     CuaGlobalStatus,
-    BrowserStatus { session_id: SessionId },
-    PtyOutput { pty_session_id: PtySessionId },
+    BrowserStatus {
+        session_id: SessionId,
+    },
+    PtyOutput {
+        pty_session_id: PtySessionId,
+    },
     ServiceEvents,
-    ModelSelection { session_id: SessionId },
-    QuotaWindows { backend_id: Option<BackendId> },
+    ModelSelection {
+        session_id: SessionId,
+    },
+    QuotaWindows {
+        backend_id: Option<BackendId>,
+    },
     KeepAwake,
-    BackendUpdate { plan_id: BackendUpdatePlanId },
+    BackendUpdate {
+        plan_id: BackendUpdatePlanId,
+    },
     GroupTasks {
         #[serde(default)]
         group_id: Option<GroupId>,
     },
+    AppUpdate,
 }
 
 impl StreamTopic {
@@ -1702,7 +1881,8 @@ impl StreamTopic {
             | Self::ServiceEvents
             | Self::ModelSelection { .. }
             | Self::QuotaWindows { .. }
-            | Self::KeepAwake => StreamDeliveryMode::Snapshot,
+            | Self::KeepAwake
+            | Self::AppUpdate => StreamDeliveryMode::Snapshot,
         }
     }
 }
@@ -1755,6 +1935,9 @@ pub enum StreamPayload {
     },
     GroupTaskChanged {
         event: GroupTaskChangedEvent,
+    },
+    AppUpdateProgress {
+        event: AppUpdateProgressEvent,
     },
 }
 

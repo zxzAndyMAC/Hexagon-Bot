@@ -105,7 +105,7 @@ static BOOL walk(int fd, NSString *prefix, unsigned depth, NSMutableArray *entri
     char actual[PATH_MAX];
     BOOL ok = !fstat(fd,&st) && (uint64_t)st.st_dev == device && st.st_ino == inode &&
         (dir ? S_ISDIR(st.st_mode) : (S_ISREG(st.st_mode) && st.st_nlink == 1)) &&
-        (!edit || (!dir && !(st.st_mode & 0111))) && !fcntl(fd,F_GETPATH,actual) &&
+        (!edit || dir || !(st.st_mode & 0111)) && !fcntl(fd,F_GETPATH,actual) &&
         !strcmp(actual,(const char *)path);
     if (ok) {
         NSURL *url = [NSURL fileURLWithFileSystemRepresentation:actual isDirectory:dir relativeToURL:nil].fileReferenceURL;
@@ -118,10 +118,17 @@ static BOOL walk(int fd, NSString *prefix, unsigned depth, NSMutableArray *entri
         if (ok && edit) {
             NSString *identifier = [[NSString alloc] initWithBytes:appID
                 length:strnlen((const char *)appID,sizeof(Buffer)) encoding:NSUTF8StringEncoding];
-            NSDictionary *allowed = @{@"com.apple.TextEdit":@"/System/Applications/TextEdit.app",
-                @"com.todesktop.230313mzl4w4u92":@"/Applications/Cursor.app",
-                @"dev.zed.Zed":@"/Applications/Zed.app",
-                @"com.microsoft.VSCode":@"/Applications/Visual Studio Code.app"};
+            NSDictionary *allowed = dir
+                ? @{@"com.todesktop.230313mzl4w4u92":@"/Applications/Cursor.app",
+                    @"dev.zed.Zed":@"/Applications/Zed.app",
+                    @"com.microsoft.VSCode":@"/Applications/Visual Studio Code.app",
+                    @"com.mitchellh.ghostty":@"/Applications/Ghostty.app",
+                    @"com.googlecode.iterm2":@"/Applications/iTerm.app",
+                    @"com.apple.Terminal":@"/System/Applications/Utilities/Terminal.app"}
+                : @{@"com.apple.TextEdit":@"/System/Applications/TextEdit.app",
+                    @"com.todesktop.230313mzl4w4u92":@"/Applications/Cursor.app",
+                    @"dev.zed.Zed":@"/Applications/Zed.app",
+                    @"com.microsoft.VSCode":@"/Applications/Visual Studio Code.app"};
             NSString *name = allowed[identifier];
             NSURL *app = name ? [NSURL fileURLWithPath:name isDirectory:YES] : nil;
             NSURL *reference = app.fileReferenceURL;

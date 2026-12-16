@@ -125,6 +125,50 @@ pub(crate) fn respond<T: IpcResponse, F: Future<Output = Result<T>> + Send + 'st
     }
 }
 
+#[derive(serde::Serialize)]
+struct RestartDaemonResult {
+    restarted: bool,
+    daemon_pid: u32,
+    daemon_instance_epoch: SafeU64,
+}
+
+async fn restart_daemon(view: tauri::WebviewWindow, page: u64) -> Result<RestartDaemonResult> {
+    let state = view.state::<Desktop>();
+    let _permit = state.selection.try_acquire().map_err(|_| busy())?;
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    if let Ok(peer) = state.host.current()
+        && let Ok(hex_protocol::QueryResponse::SessionList { sessions }) = bridge::query(
+            &peer,
+            hex_protocol::QueryRequest::ListSessions {
+                search: None,
+                limit: None,
+                include_archived: false,
+            },
+        )
+        .await
+    {
+        let active_count = sessions.iter().filter(|s| s.is_running).count();
+        if active_count > 0 {
+            let body = format!(
+                "Restart Hexagon daemon now?\n{active_count} active turn(s) will be saved as ResumeCheckpoint before restarting."
+            );
+            native::confirm(&view, page, body).await?;
+        }
+    }
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    state.clear_prepared_upgrade();
+    let peer = state.host.restart().await?;
+    Ok(RestartDaemonResult {
+        restarted: true,
+        daemon_pid: peer.pid,
+        daemon_instance_epoch: peer.epoch,
+    })
+}
+
 fn empty(body: &tauri::ipc::InvokeBody) -> Result<()> {
     invoke_args::<Empty>(body).map(|_| ())
 }
@@ -193,16 +237,61 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                     .await
                 })
             }
-            "reveal_in_finder" | "open_with" => {
+            "reveal_in_finder" | "open_with" | "open_in_editor" | "open_in_terminal" => {
+                let mode = match name {
+                    "reveal_in_finder" => files::OpenMode::Reveal,
+                    "open_with" => files::OpenMode::OpenFile,
+                    "open_in_editor" => files::OpenMode::OpenEditor,
+                    _ => files::OpenMode::OpenTerminal,
+                };
                 respond(invoke.resolver, interactive.enter(), |_| async move {
-                    files::show(
-                        window,
-                        page,
-                        invoke_args(invoke.message.payload())?,
-                        invoke.message.command() == "open_with",
-                    )
-                    .await
+                    files::open_target(window, page, invoke_args(invoke.message.payload())?, mode)
+                        .await
                 })
+            }
+            "hex_restart_daemon" => {
+                if empty(body).is_err() {
+                    invoke.resolver.reject(denied());
+                    return true;
+                }
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    restart_daemon(window, page).await
+                })
+            }
+            "hex_apply_app_update_restart" => {
+                let req: upgrade_launcher::ApplyUpgradeRequest = match invoke_args(body) {
+                    Ok(req) => req,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    let state = window.state::<Desktop>();
+                    if state.page() != page || !workspace::valid_document(&window, &state, page) {
+                        return Err(denied());
+                    }
+                    upgrade_launcher::apply_restart(window.app_handle().clone(), &state, page, req)
+                        .await
+                })
+            }
+            "hex_read_third_party_notices" => {
+                if empty(body).is_err() {
+                    invoke.resolver.reject(denied());
+                    return true;
+                }
+                respond(
+                    invoke.resolver,
+                    events::acquire(&state.queries),
+                    |_| async move {
+                        let state = window.state::<Desktop>();
+                        if state.page() != page || !workspace::valid_document(&window, &state, page)
+                        {
+                            return Err(denied());
+                        }
+                        notices::load().await
+                    },
+                )
             }
             "hex_system_permissions_status" => respond(
                 invoke.resolver,

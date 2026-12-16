@@ -188,14 +188,15 @@ impl Streams {
                 StreamTopic::QuotaWindows { backend_id } => backend_id
                     .as_ref()
                     .is_none_or(|b| crate::v3::id(b.as_str())),
-                StreamTopic::GroupTasks { group_id } => group_id
-                    .as_ref()
-                    .is_none_or(|g| crate::v3::id(g.as_str())),
+                StreamTopic::GroupTasks { group_id } => {
+                    group_id.as_ref().is_none_or(|g| crate::v3::id(g.as_str()))
+                }
                 StreamTopic::UsageMicroCard
                 | StreamTopic::BackendStatus
                 | StreamTopic::CuaGlobalStatus
                 | StreamTopic::KeepAwake
-                | StreamTopic::ServiceEvents => true,
+                | StreamTopic::ServiceEvents
+                | StreamTopic::AppUpdate => true,
             }
         {
             return Err(invalid());
@@ -582,6 +583,9 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
             },
         ) => backend_id == b && crate::v3::quotas(b, windows),
         (StreamTopic::KeepAwake, StreamPayload::KeepAwakeChanged { .. }) => true,
+        (StreamTopic::AppUpdate, StreamPayload::AppUpdateProgress { event }) => event
+            .total_bytes
+            .is_none_or(|total| event.downloaded_bytes <= total),
         (
             StreamTopic::BackendUpdate { plan_id },
             StreamPayload::BackendUpdateProgress { event },
@@ -592,10 +596,7 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
                 && seq == event.seq
                 && event.done == matches!(event.stage, Completed | RolledBack | Failed)
         }
-        (
-            StreamTopic::GroupTasks { group_id },
-            StreamPayload::GroupTaskChanged { event },
-        ) => {
+        (StreamTopic::GroupTasks { group_id }, StreamPayload::GroupTaskChanged { event }) => {
             crate::v3::id(event.task_id.as_str())
                 && crate::v3::id(event.group_id.as_str())
                 && group_id.as_ref().is_none_or(|id| id == &event.group_id)

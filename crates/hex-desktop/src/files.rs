@@ -101,12 +101,29 @@ pub fn safe(name: &str) -> bool {
             | "target"
             | "__pycache__"
     );
-    let blocked_prefix = [".env", ".hex-write-", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
-        .iter()
-        .any(|p| s.starts_with(p));
+    let blocked_prefix = [
+        ".env",
+        ".hex-write-",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p));
     let blocked_suffix = [
-        ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn", ".ppk", ".age",
-        ".gpg", ".asc",
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".kdbx",
+        ".ovpn",
+        ".ppk",
+        ".age",
+        ".gpg",
+        ".asc",
     ]
     .iter()
     .any(|ext| s.ends_with(ext));
@@ -317,6 +334,14 @@ impl Resolver for Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    Reveal,
+    OpenFile,
+    OpenEditor,
+    OpenTerminal,
+}
+
 fn allowed(path: &str, edit: bool) -> bool {
     path.len() <= 1024
         && path.split('/').all(|s| {
@@ -328,21 +353,42 @@ fn allowed(path: &str, edit: bool) -> bool {
                         .any(|ext| s.to_lowercase().ends_with(ext)))
         })
 }
-async fn check(resolver: &impl Resolver, target: &Target, edit: bool) -> Result<(Proof, File)> {
-    if !allowed(&target.rel_path, edit)
+
+fn allowed_for_mode(path: &str, mode: OpenMode) -> bool {
+    match mode {
+        OpenMode::Reveal => allowed(path, false),
+        OpenMode::OpenFile => allowed(path, true),
+        OpenMode::OpenEditor | OpenMode::OpenTerminal => {
+            path.is_empty() || path == "." || allowed(path, true)
+        }
+    }
+}
+
+async fn check_mode(
+    resolver: &impl Resolver,
+    target: &Target,
+    mode: OpenMode,
+) -> Result<(Proof, File)> {
+    if !allowed_for_mode(&target.rel_path, mode)
         || !crate::approval::v7(target.session_id.as_str())
         || !matches!(target.scope_id.as_str().split_once('-'),Some(("dir"|"git",hash)) if pair::sha256_hex(hash))
     {
         return Err(denied());
     }
     let p = resolver.resolve(target).await?;
-    if !p.canonical_path.ends_with(&target.rel_path) || edit && p.is_dir {
+    let is_root = target.rel_path.is_empty() || target.rel_path == ".";
+    if (!is_root && !p.canonical_path.ends_with(&target.rel_path))
+        || (mode == OpenMode::OpenFile && p.is_dir)
+        || (mode == OpenMode::OpenTerminal && !p.is_dir)
+        || (is_root && !p.is_dir)
+    {
         return Err(denied());
     }
+    let forbid_exec = matches!(mode, OpenMode::OpenFile | OpenMode::OpenEditor) && !p.is_dir;
     blocking(move || {
         let f = open(&p.canonical_path, p.is_dir)?;
         let m = f.metadata().map_err(|_| denied())?;
-        if m.dev() != p.dev || m.ino() != p.ino || edit && m.mode() & 0o111 != 0 {
+        if m.dev() != p.dev || m.ino() != p.ino || (forbid_exec && m.mode() & 0o111 != 0) {
             return Err(denied());
         }
         Ok((p, f))
@@ -350,30 +396,64 @@ async fn check(resolver: &impl Resolver, target: &Target, edit: bool) -> Result<
     .await?
 }
 
-async fn application(peer: &Peer) -> Result<&'static str> {
+#[cfg(test)]
+async fn check(resolver: &impl Resolver, target: &Target, edit: bool) -> Result<(Proof, File)> {
+    check_mode(
+        resolver,
+        target,
+        if edit {
+            OpenMode::OpenFile
+        } else {
+            OpenMode::Reveal
+        },
+    )
+    .await
+}
+
+async fn resolve_app(peer: &Peer, mode: OpenMode, is_dir: bool) -> Result<Option<&'static str>> {
+    if mode == OpenMode::Reveal {
+        return Ok(None);
+    }
     let hex_protocol::QueryResponse::AppSettings { settings } =
         crate::bridge::query(peer, hex_protocol::QueryRequest::GetAppSettings).await?
     else {
         return Err(denied());
     };
-    match settings.preferred_editor.as_deref() {
-        None => Ok("com.apple.TextEdit"),
-        Some(name) => crate::settings::editor(name).ok_or_else(denied),
+    match mode {
+        OpenMode::Reveal => Ok(None),
+        OpenMode::OpenFile | OpenMode::OpenEditor => match settings.preferred_editor.as_deref() {
+            None if !is_dir => Ok(Some("com.apple.TextEdit")),
+            None => Err(denied()),
+            Some(name) => crate::settings::editor(name).map(Some).ok_or_else(denied),
+        },
+        OpenMode::OpenTerminal => match settings.preferred_terminal.as_deref() {
+            None => Ok(Some("com.apple.Terminal")),
+            Some(name) => crate::settings::terminal(name).map(Some).ok_or_else(denied),
+        },
     }
 }
 
-pub async fn show(view: WebviewWindow, page: u64, target: Target, edit: bool) -> Result<()> {
+pub async fn open_target(
+    view: WebviewWindow,
+    page: u64,
+    target: Target,
+    mode: OpenMode,
+) -> Result<()> {
     let state = view.state::<Desktop>();
     let _permit = state.selection.try_acquire().map_err(|_| busy())?;
     let peer = state.host.current()?;
     let epoch = native::epoch();
-    let (proof, file) = check(peer.as_ref(), &target, edit).await?;
-    let application = if edit {
-        let app = application(&peer).await?;
-        let body =
-            native::text::current().editor_file((&app, &format!("{:?}", target.rel_path)))?;
+    let (proof, file) = check_mode(peer.as_ref(), &target, mode).await?;
+    let launch_app = mode != OpenMode::Reveal;
+    let application = if let Some(app) = resolve_app(&peer, mode, proof.is_dir).await? {
+        let display = if target.rel_path.is_empty() {
+            "."
+        } else {
+            target.rel_path.as_str()
+        };
+        let body = native::text::current().editor_file((&app, &format!("{display:?}")))?;
         native::confirm(&view, page, body).await?;
-        if application(&peer).await? != app {
+        if resolve_app(&peer, mode, proof.is_dir).await? != Some(app) {
             return Err(denied());
         }
         Some(native::buffer(app).ok_or_else(denied)?)
@@ -403,7 +483,7 @@ pub async fn show(view: WebviewWindow, page: u64, target: Target, edit: bool) ->
         {
             return Err(denied());
         }
-        Ok((target, edit.then_some(app)))
+        Ok((target, launch_app.then_some(app)))
     })
     .await??;
     let window = view.clone();
@@ -636,7 +716,10 @@ mod tests {
         assert!(!parsed.entries.iter().any(|e| e.path.starts_with(".docker")));
 
         // Oversized (> 4 KiB) .hexignore fails closed.
-        std::fs::write(root.join(".hexignore"), "a".repeat(MAX_SNAPSHOT_HEXIGNORE_BYTES + 1))?;
+        std::fs::write(
+            root.join(".hexignore"),
+            "a".repeat(MAX_SNAPSHOT_HEXIGNORE_BYTES + 1),
+        )?;
         assert!(snapshot(&root).is_err());
 
         // Symlink .hexignore fails closed.
@@ -644,6 +727,154 @@ mod tests {
         std::fs::write(root.join("rules.txt"), "*.tmp\n")?;
         std::os::unix::fs::symlink(root.join("rules.txt"), root.join(".hexignore"))?;
         assert!(snapshot(&root).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w34a_directory_editor_and_terminal_pinning_preserves_exec_ban() -> std::io::Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let subdir = root.join("src");
+        std::fs::create_dir(&subdir)?;
+        let exec_file = subdir.join("run.txt");
+        std::fs::write(&exec_file, "hi")?;
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o700))?;
+
+        let dir_target = Target {
+            session_id: uuid::Uuid::now_v7().to_string().into(),
+            scope_id: format!("dir-{}", "b".repeat(64)).into(),
+            rel_path: "src".into(),
+        };
+        let file_target = Target {
+            session_id: uuid::Uuid::now_v7().to_string().into(),
+            scope_id: format!("dir-{}", "b".repeat(64)).into(),
+            rel_path: "src/run.txt".into(),
+        };
+
+        // Directory allowed for OpenEditor and OpenTerminal, rejected for single-file OpenFile.
+        assert!(
+            check_mode(
+                &Local(root.clone(), false),
+                &dir_target,
+                OpenMode::OpenEditor
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_mode(
+                &Local(root.clone(), false),
+                &dir_target,
+                OpenMode::OpenTerminal
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            check_mode(&Local(root.clone(), false), &dir_target, OpenMode::OpenFile)
+                .await
+                .is_err()
+        );
+
+        // Single file rejected for OpenTerminal; executable file still rejected for OpenEditor!
+        assert!(
+            check_mode(
+                &Local(root.clone(), false),
+                &file_target,
+                OpenMode::OpenTerminal
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            check_mode(
+                &Local(root.clone(), false),
+                &file_target,
+                OpenMode::OpenEditor
+            )
+            .await
+            .is_err()
+        );
+
+        // Bundle/installer directory suffixes (.app/.pkg/.dmg) MUST be rejected for both OpenTerminal and OpenEditor.
+        for bad_dir in ["evil.app", "installer.pkg", "image.dmg"] {
+            std::fs::create_dir(root.join(bad_dir))?;
+            let bad_target = Target {
+                session_id: uuid::Uuid::now_v7().to_string().into(),
+                scope_id: format!("dir-{}", "b".repeat(64)).into(),
+                rel_path: bad_dir.into(),
+            };
+            assert!(
+                check_mode(
+                    &Local(root.clone(), false),
+                    &bad_target,
+                    OpenMode::OpenTerminal
+                )
+                .await
+                .is_err()
+            );
+            assert!(
+                check_mode(
+                    &Local(root.clone(), false),
+                    &bad_target,
+                    OpenMode::OpenEditor
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // Native Obj-C prepare pins com.apple.Terminal only for directories, refuses TextEdit on dirs.
+        let dir_path = subdir
+            .to_str()
+            .and_then(native::buffer)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let dir_meta = subdir.metadata()?;
+        assert_eq!(
+            mac::HexagonFiles::prepare(
+                &dir_path,
+                dir_meta.dev(),
+                dir_meta.ino(),
+                1,
+                native::buffer("com.apple.Terminal").as_ref(),
+                &mut [0; 4096],
+                &mut [0; 4096],
+            ),
+            1
+        );
+        assert_eq!(
+            mac::HexagonFiles::prepare(
+                &dir_path,
+                dir_meta.dev(),
+                dir_meta.ino(),
+                1,
+                native::buffer("com.apple.TextEdit").as_ref(),
+                &mut [0; 4096],
+                &mut [0; 4096],
+            ),
+            0
+        );
+        let plain_file = subdir.join("plain.txt");
+        std::fs::write(&plain_file, "ok")?;
+        let file_path = plain_file
+            .to_str()
+            .and_then(native::buffer)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let file_meta = plain_file.metadata()?;
+        assert_eq!(
+            mac::HexagonFiles::prepare(
+                &file_path,
+                file_meta.dev(),
+                file_meta.ino(),
+                0,
+                native::buffer("com.apple.Terminal").as_ref(),
+                &mut [0; 4096],
+                &mut [0; 4096],
+            ),
+            0
+        );
         Ok(())
     }
 }

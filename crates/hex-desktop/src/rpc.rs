@@ -147,10 +147,9 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .as_ref()
                     .is_none_or(|sid| t.session_id.as_ref() == Some(sid))
         }),
-        (
-            Q::GetGroupTask { task_id, .. },
-            S::GroupTaskDetail { task, comments, .. },
-        ) => task_id == &task.task_id && comments.iter().all(|c| task_id == &c.task_id),
+        (Q::GetGroupTask { task_id, .. }, S::GroupTaskDetail { task, comments, .. }) => {
+            task_id == &task.task_id && comments.iter().all(|c| task_id == &c.task_id)
+        }
         (
             Q::SearchHistory {
                 session_id,
@@ -217,7 +216,10 @@ pub fn query(q: &Q, s: &S) -> bool {
                     && d.attachments.iter().all(|att| {
                         sha256_hex(&att.attachment_id)
                             && crate::files::safe(&att.display_name)
-                            && att.preview_hash.as_ref().is_none_or(|h| sha256_hex(h.as_str()))
+                            && att
+                                .preview_hash
+                                .as_ref()
+                                .is_none_or(|h| sha256_hex(h.as_str()))
                             && (!att.missing || att.resend_token.is_none())
                             && att.resend_token.as_ref().is_none_or(|t| {
                                 id(t.as_str()) && t.as_str().len() <= MAX_SESSION_DRAFT_TOKEN_BYTES
@@ -225,6 +227,60 @@ pub fn query(q: &Q, s: &S) -> bool {
                     })
             })
         }
+        (Q::CheckAppUpdate, S::AppUpdateInfo { info }) => {
+            id(&info.current_version)
+                && id(&info.channel)
+                && info
+                    .payload_sha256
+                    .as_ref()
+                    .is_none_or(|h| sha256_hex(h.as_str()))
+        }
+        (Q::GetUiResumeState, S::UiResumeState { state }) => {
+            state.open_session_ids.len() <= MAX_UI_RESUME_OPEN_SESSIONS
+                && serde_json::to_vec(state).is_ok_and(|b| b.len() <= MAX_UI_RESUME_STATE_BYTES)
+        }
+        (
+            Q::RefreshQuotaWindows { backend_id },
+            S::QuotaWindows {
+                backend_id: b,
+                windows,
+                ..
+            },
+        ) => backend_id == b && crate::v3::quotas(b, windows),
+        (Q::GetStorageSummary, S::StorageSummary { summary }) => {
+            summary.reclaimable_bytes.get() <= summary.total_bytes.get()
+                && summary
+                    .buckets
+                    .iter()
+                    .all(|b| b.reclaimable_bytes.get() <= b.bytes.get())
+        }
+        (Q::QueryAuditLog { filter, limit, .. }, S::AuditLogPage { entries, .. }) => {
+            entries.len() <= usize::from(*limit)
+                && entries.iter().all(|e| {
+                    id(&e.entry_id)
+                        && e.title.len() <= MAX_AUDIT_LOG_TITLE_BYTES
+                        && e.detail.len() <= MAX_AUDIT_LOG_DETAIL_BYTES
+                        && filter.category.is_none_or(|c| c == e.category)
+                        && filter
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|sid| e.session_id.as_ref() == Some(sid))
+                })
+                && serde_json::to_vec(entries).is_ok_and(|b| b.len() <= MAX_AUDIT_LOG_PAGE_BYTES)
+        }
+        (Q::ExportConfigBackup, S::ConfigBackupExported { backup }) => {
+            backup.redacted
+                && backup.secret_fields_omitted
+                && sha256_hex(backup.checksum_sha256.as_str())
+                && backup.payload_json.len() <= MAX_CONFIG_BACKUP_PAYLOAD_BYTES
+        }
+        (Q::PreviewConfigBackupImport { .. }, S::ConfigBackupPreview { .. }) => true,
+        (Q::ScanEcosystemConfigs { .. }, S::EcosystemScanResult { items, .. }) => items
+            .iter()
+            .all(|i| id(&i.item_id) && id(&i.name) && workspace::public_text(&i.name)),
+        (Q::ListSlashCommands { .. }, S::SlashCommandCatalog { commands }) => commands
+            .iter()
+            .all(|c| id(&c.command) && sha256_hex(c.content_digest.as_str())),
         _ => false,
     }
 }
@@ -454,7 +510,11 @@ pub fn command(c: &C, a: &A) -> bool {
                 ..
             },
             A::GroupTaskSaved { task },
-        ) => id(task.task_id.as_str()) && group_id == &task.group_id && session_id == &task.session_id,
+        ) => {
+            id(task.task_id.as_str())
+                && group_id == &task.group_id
+                && session_id == &task.session_id
+        }
         (
             C::UpdateGroupTask {
                 task_id,
@@ -463,10 +523,9 @@ pub fn command(c: &C, a: &A) -> bool {
             },
             A::GroupTaskSaved { task },
         ) => task_id == &task.task_id && task.rev > *expected_rev,
-        (
-            C::AddGroupTaskComment { task_id, .. },
-            A::GroupTaskCommentAdded { comment, .. },
-        ) => task_id == &comment.task_id && id(comment.comment_id.as_str()),
+        (C::AddGroupTaskComment { task_id, .. }, A::GroupTaskCommentAdded { comment, .. }) => {
+            task_id == &comment.task_id && id(comment.comment_id.as_str())
+        }
         (C::DeleteGroupTask { task_id, .. }, A::GroupTaskDeleted { task_id: tid }) => {
             task_id == tid
         }
@@ -509,7 +568,12 @@ pub fn command(c: &C, a: &A) -> bool {
                 && branched_before_seq.get() == target_user_seq.get() - 1
                 && summary(branch_session, &branch_session.session_id)
         }
-        (C::RetryLastTurn { session_id, .. }, A::LastTurnRetried { session_id: sid, .. })
+        (
+            C::RetryLastTurn { session_id, .. },
+            A::LastTurnRetried {
+                session_id: sid, ..
+            },
+        )
         | (C::DeleteSession { session_id }, A::SessionDeleted { session_id: sid }) => {
             session_id == sid
         }
@@ -550,11 +614,22 @@ pub fn command(c: &C, a: &A) -> bool {
         }
         (
             C::SaveSessionDraft {
-                session_id, text, attachment_tokens, retained_attachment_ids, stashed_text,
+                session_id,
+                text,
+                attachment_tokens,
+                retained_attachment_ids,
+                stashed_text,
             },
-            A::SessionDraftSaved { session_id: sid, attachment_count, cleared, .. },
+            A::SessionDraftSaved {
+                session_id: sid,
+                attachment_count,
+                cleared,
+                ..
+            },
         ) => {
-            let expected = attachment_tokens.len().saturating_add(retained_attachment_ids.len());
+            let expected = attachment_tokens
+                .len()
+                .saturating_add(retained_attachment_ids.len());
             let cleared_ok = text.is_empty()
                 && stashed_text.as_deref().is_none_or(str::is_empty)
                 && expected == 0;
@@ -563,6 +638,51 @@ pub fn command(c: &C, a: &A) -> bool {
                 && (*attachment_count as usize) <= expected
                 && (!*cleared || *attachment_count == 0)
                 && (*cleared == cleared_ok)
+        }
+        (C::SaveUiResumeState { .. }, A::UiResumeStateSaved { .. }) => true,
+        (
+            C::StartAppUpdateDownload { target_version, .. },
+            A::AppUpdateDownloadStarted {
+                target_version: actual,
+            },
+        ) => target_version == actual,
+        (C::CancelAppUpdate, A::AppUpdateCancelled { .. }) => true,
+        (
+            C::PrepareAppUpdateRestart {
+                target_version,
+                expected_sha256,
+                ..
+            },
+            A::AppUpdateRestartPrepared {
+                target_version: actual,
+                binary_digest,
+                ..
+            },
+        ) => {
+            target_version == actual
+                && expected_sha256 == binary_digest
+                && sha256_hex(binary_digest.as_str())
+        }
+        (C::CleanStorage { .. }, A::StorageCleaned { summary, .. }) => {
+            summary.reclaimable_bytes.get() <= summary.total_bytes.get()
+                && summary
+                    .buckets
+                    .iter()
+                    .all(|b| b.reclaimable_bytes.get() <= b.bytes.get())
+        }
+        (C::ApplyConfigBackupImport { .. }, A::ConfigBackupImported { .. }) => true,
+        (C::ApplyEcosystemImport { .. }, A::EcosystemImported { .. }) => true,
+        (
+            C::ExpandSlashCommand { command, .. },
+            A::SlashCommandExpanded {
+                expanded_prompt,
+                command: actual,
+                content_digest,
+            },
+        ) => {
+            command == actual
+                && expanded_prompt.len() <= MAX_SLASH_COMMAND_EXPANDED_BYTES
+                && sha256_hex(content_digest.as_str())
         }
         _ => false,
     }

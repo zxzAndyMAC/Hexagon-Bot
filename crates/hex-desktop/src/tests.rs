@@ -1,6 +1,7 @@
 mod attestation;
 mod offline_sample;
 mod scope;
+mod w34a;
 mod wire_contract;
 use super::*;
 use std::{path::PathBuf, time::Instant};

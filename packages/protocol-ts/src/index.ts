@@ -2,10 +2,13 @@ export type * from "./bindings";
 
 import type {
   AttachmentToken,
+  AuditLogFilter,
+  BackendId,
   BotId,
   ClientFrame,
   CommandId,
   CommandRequest,
+  ConfigImportMode,
   ContextUsage,
   DiffAnnotationRef,
   GroupId,
@@ -17,11 +20,13 @@ import type {
   ServerFrame,
   SessionId,
   Sha256Hex,
+  StorageCleanupTarget,
   StreamDeliveryMode,
   StreamTopic,
   SubscriptionId,
   TextHighlightRange,
   TurnId,
+  UiResumeState,
   WorkspaceScopeId,
 } from "./bindings";
 
@@ -108,6 +113,18 @@ export const MAX_SESSION_DRAFT_COMBINED_BYTES = 49_152 as const;
 export const MAX_SESSION_DRAFT_ATTACHMENTS = 8 as const;
 export const MAX_SESSION_DRAFT_TOKEN_BYTES = 128 as const;
 
+// Wave 3.4A operational bounds
+export const MAX_UI_RESUME_OPEN_SESSIONS = 32 as const;
+export const MAX_UI_RESUME_STATE_BYTES = 8_192 as const;
+export const MAX_AUDIT_LOG_TITLE_BYTES = 128 as const;
+export const MAX_AUDIT_LOG_DETAIL_BYTES = 384 as const;
+export const MAX_AUDIT_LOG_PAGE_LIMIT = 100 as const;
+export const MAX_AUDIT_LOG_PAGE_BYTES = 49_152 as const;
+export const MAX_CONFIG_BACKUP_PAYLOAD_BYTES = 45_056 as const;
+export const MAX_SLASH_COMMAND_EXPANDED_BYTES = 24_576 as const;
+export const MAX_ECOSYSTEM_SELECTED_ITEMS = 128 as const;
+export const MAX_STORAGE_CLEANUP_TARGETS = 16 as const;
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -143,6 +160,7 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "model_selection":
     case "quota_windows":
     case "keep_awake":
+    case "app_update":
       return "snapshot";
   }
 }
@@ -598,6 +616,82 @@ export function createSaveSessionDraftFrame(
   });
 }
 
+/** Builds an `app_update` snapshot stream subscription frame. */
+export function createAppUpdateSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(subscriptionId, { kind: "app_update" }, sinceSeq);
+}
+
+/** Builds a bounded `query_audit_log` query frame with `SafeU64` validation on `before_ms`. */
+export function createQueryAuditLogFrame(
+  requestId: RequestId,
+  options?: {
+    filter?: AuditLogFilter;
+    beforeMs?: SafeU64 | null;
+    limit?: number;
+  },
+): Extract<ClientFrame, { type: "query" }> {
+  const beforeMs =
+    options?.beforeMs === undefined || options.beforeMs === null
+      ? null
+      : assertSafeU64(options.beforeMs, "before_ms");
+  return createQueryFrame(requestId, {
+    op: "query_audit_log",
+    filter: options?.filter ?? {},
+    before_ms: beforeMs,
+    limit: options?.limit ?? 50,
+  });
+}
+
+/** Builds a `save_ui_resume_state` command frame with `SafeU64` validation on `updated_at_ms`. */
+export function createSaveUiResumeStateFrame(
+  requestId: RequestId,
+  state: UiResumeState,
+): Extract<ClientFrame, { type: "command" }> {
+  assertSafeU64(state.updated_at_ms, "state.updated_at_ms");
+  return createCommandFrame(requestId, {
+    op: "save_ui_resume_state",
+    state,
+  });
+}
+
+/** Builds a `clean_storage` command frame. */
+export function createCleanStorageFrame(
+  requestId: RequestId,
+  targets: StorageCleanupTarget[],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "clean_storage",
+    targets,
+  });
+}
+
+/** Builds a `refresh_quota_windows` query frame. */
+export function createRefreshQuotaWindowsFrame(
+  requestId: RequestId,
+  backendId?: BackendId | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "refresh_quota_windows",
+    ...(backendId !== undefined && backendId !== null ? { backend_id: backendId } : {}),
+  });
+}
+
+/** Builds a `preview_config_backup_import` query frame. */
+export function createPreviewConfigBackupImportFrame(
+  requestId: RequestId,
+  payloadJson: string,
+  mode: ConfigImportMode,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "preview_config_backup_import",
+    payload_json: payloadJson,
+    mode,
+  });
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -672,6 +766,66 @@ export function encodeClientFrame(frame: ClientFrame): string {
       }
     } else if (frame.query.op === "get_session_draft") {
       assertValidSessionIdField(frame.query.session_id, "get_session_draft.session_id");
+    } else if (frame.query.op === "refresh_quota_windows") {
+      if (frame.query.backend_id !== undefined && frame.query.backend_id !== null) {
+        assertValidSessionIdField(frame.query.backend_id, "refresh_quota_windows.backend_id");
+      }
+    } else if (frame.query.op === "query_audit_log") {
+      if (frame.query.before_ms !== undefined && frame.query.before_ms !== null) {
+        assertSafeU64(frame.query.before_ms, "query_audit_log.before_ms");
+      }
+      if (
+        !Number.isInteger(frame.query.limit) ||
+        frame.query.limit < 1 ||
+        frame.query.limit > MAX_AUDIT_LOG_PAGE_LIMIT
+      ) {
+        throw new RangeError(
+          `Invalid query_audit_log.limit: expected integer in [1, ${MAX_AUDIT_LOG_PAGE_LIMIT}]`,
+        );
+      }
+      const filter = frame.query.filter;
+      if (filter !== undefined && filter !== null) {
+        if (filter.session_id !== undefined && filter.session_id !== null) {
+          assertValidSessionIdField(filter.session_id, "query_audit_log.filter.session_id");
+        }
+        if (filter.search !== undefined && filter.search !== null) {
+          if (utf8ByteLength(filter.search) > 256 || hasAnyControlChar(filter.search)) {
+            throw new RangeError("Invalid query_audit_log.filter.search");
+          }
+        }
+      }
+    } else if (frame.query.op === "preview_config_backup_import") {
+      if (
+        frame.query.payload_json.trim().length === 0 ||
+        utf8ByteLength(frame.query.payload_json) > MAX_CONFIG_BACKUP_PAYLOAD_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid preview_config_backup_import.payload_json (max ${MAX_CONFIG_BACKUP_PAYLOAD_BYTES} B)`,
+        );
+      }
+    } else if (frame.query.op === "scan_ecosystem_configs") {
+      if (
+        frame.query.workspace_scope_id !== undefined &&
+        frame.query.workspace_scope_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.query.workspace_scope_id,
+          "scan_ecosystem_configs.workspace_scope_id",
+        );
+      }
+    } else if (frame.query.op === "list_slash_commands") {
+      if (
+        frame.query.workspace_scope_id !== undefined &&
+        frame.query.workspace_scope_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.query.workspace_scope_id,
+          "list_slash_commands.workspace_scope_id",
+        );
+      }
+      if (frame.query.bot_id !== undefined && frame.query.bot_id !== null) {
+        assertValidSessionIdField(frame.query.bot_id, "list_slash_commands.bot_id");
+      }
     }
   }
   if (frame.type === "command") {
@@ -883,6 +1037,114 @@ export function encodeClientFrame(frame: ClientFrame): string {
           guardrails.monthly_hard_cap_micro_usd,
           "patch.spend_guardrails.monthly_hard_cap_micro_usd",
         );
+      }
+    } else if (frame.command.op === "save_ui_resume_state") {
+      const state = frame.command.state;
+      assertSafeU64(state.updated_at_ms, "save_ui_resume_state.state.updated_at_ms");
+      const openIds = state.open_session_ids ?? [];
+      if (openIds.length > MAX_UI_RESUME_OPEN_SESSIONS) {
+        throw new RangeError(
+          `save_ui_resume_state.state.open_session_ids exceeds max ${MAX_UI_RESUME_OPEN_SESSIONS}`,
+        );
+      }
+      if (state.active_session_id !== undefined && state.active_session_id !== null) {
+        assertValidSessionIdField(
+          state.active_session_id,
+          "save_ui_resume_state.state.active_session_id",
+        );
+      }
+      if (state.split_session_id !== undefined && state.split_session_id !== null) {
+        assertValidSessionIdField(
+          state.split_session_id,
+          "save_ui_resume_state.state.split_session_id",
+        );
+      }
+      for (const sid of openIds) {
+        assertValidSessionIdField(sid, "save_ui_resume_state.state.open_session_ids[]");
+      }
+      if (utf8ByteLength(JSON.stringify(state)) > MAX_UI_RESUME_STATE_BYTES) {
+        throw new RangeError(
+          `save_ui_resume_state.state exceeds max serialized size ${MAX_UI_RESUME_STATE_BYTES} B`,
+        );
+      }
+    } else if (
+      frame.command.op === "start_app_update_download" ||
+      frame.command.op === "prepare_app_update_restart"
+    ) {
+      if (
+        frame.command.target_version.trim().length === 0 ||
+        utf8ByteLength(frame.command.target_version) > 64 ||
+        hasAnyControlChar(frame.command.target_version) ||
+        frame.command.target_version.includes("/") ||
+        frame.command.target_version.includes("\\") ||
+        frame.command.target_version.includes("..")
+      ) {
+        throw new RangeError(`Invalid ${frame.command.op}.target_version`);
+      }
+      if (!isValidSha256Hex(frame.command.expected_sha256)) {
+        throw new RangeError(`Invalid ${frame.command.op}.expected_sha256`);
+      }
+    } else if (frame.command.op === "clean_storage") {
+      if (
+        frame.command.targets.length === 0 ||
+        frame.command.targets.length > MAX_STORAGE_CLEANUP_TARGETS
+      ) {
+        throw new RangeError(
+          `Invalid clean_storage.targets: expected 1..=${MAX_STORAGE_CLEANUP_TARGETS} targets`,
+        );
+      }
+    } else if (frame.command.op === "apply_config_backup_import") {
+      if (
+        frame.command.payload_json.trim().length === 0 ||
+        utf8ByteLength(frame.command.payload_json) > MAX_CONFIG_BACKUP_PAYLOAD_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid apply_config_backup_import.payload_json (max ${MAX_CONFIG_BACKUP_PAYLOAD_BYTES} B)`,
+        );
+      }
+    } else if (frame.command.op === "apply_ecosystem_import") {
+      if (
+        frame.command.workspace_scope_id !== undefined &&
+        frame.command.workspace_scope_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.command.workspace_scope_id,
+          "apply_ecosystem_import.workspace_scope_id",
+        );
+      }
+      if (
+        frame.command.selected_item_ids.length === 0 ||
+        frame.command.selected_item_ids.length > MAX_ECOSYSTEM_SELECTED_ITEMS
+      ) {
+        throw new RangeError(
+          `Invalid apply_ecosystem_import.selected_item_ids: expected 1..=${MAX_ECOSYSTEM_SELECTED_ITEMS}`,
+        );
+      }
+      for (const itemId of frame.command.selected_item_ids) {
+        assertValidSessionIdField(itemId, "apply_ecosystem_import.selected_item_ids[]");
+      }
+      if (new Set(frame.command.selected_item_ids).size !== frame.command.selected_item_ids.length) {
+        throw new RangeError(
+          "Invalid apply_ecosystem_import.selected_item_ids: duplicate item IDs are not permitted",
+        );
+      }
+    } else if (frame.command.op === "expand_slash_command") {
+      if (
+        frame.command.workspace_scope_id !== undefined &&
+        frame.command.workspace_scope_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.command.workspace_scope_id,
+          "expand_slash_command.workspace_scope_id",
+        );
+      }
+      if (frame.command.bot_id !== undefined && frame.command.bot_id !== null) {
+        assertValidSessionIdField(frame.command.bot_id, "expand_slash_command.bot_id");
+      }
+      assertValidSessionIdField(frame.command.command, "expand_slash_command.command");
+      const rawArgs = frame.command.raw_arguments ?? "";
+      if (utf8ByteLength(rawArgs) > 16_384 || hasIllegalDraftControlChar(rawArgs)) {
+        throw new RangeError("Invalid expand_slash_command.raw_arguments");
       }
     }
   }

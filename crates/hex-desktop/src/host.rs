@@ -38,6 +38,7 @@ pub struct Host {
     binary: PathBuf,
     managed: Mutex<Option<Managed>>,
     closing: watch::Sender<bool>,
+    suspended: AtomicBool,
     initialized: AtomicBool,
     // Published after mutual proof, version/epoch checks and the first global event.
     pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
@@ -150,6 +151,7 @@ impl Host {
             binary,
             managed: Mutex::new(None),
             closing: watch::channel(false).0,
+            suspended: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             ready: tokio::sync::watch::channel(None).0,
         }
@@ -282,7 +284,7 @@ impl Host {
     // Only creation/reaping is serialized. No RPC or stream holds this lock.
     pub async fn peer(&self) -> Result<Arc<Peer>> {
         let mut slot = self.managed.lock().await;
-        if *self.closing.borrow() {
+        if *self.closing.borrow() || self.suspended.load(Ordering::Acquire) {
             return Err(unavailable());
         }
         let feed = if let Some(m) = slot.as_mut()
@@ -309,7 +311,8 @@ impl Host {
             *slot = Some(managed);
             feed
         };
-        if *self.closing.borrow() {
+        if *self.closing.borrow() || self.suspended.load(Ordering::Acquire) {
+            *slot = None;
             return Err(unavailable());
         }
         let peer = slot.as_ref().ok_or_else(unavailable)?.peer.clone();
@@ -328,6 +331,10 @@ impl Host {
             None if !self.initialized.load(Ordering::Acquire) => self.peer().await,
             _ => Err(unavailable()),
         }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     pub fn current(&self) -> Result<Arc<Peer>> {
@@ -411,6 +418,81 @@ impl Host {
             peer.end(wire::End::Shutdown);
         }
     }
+    /// Non-terminal graceful daemon restart: shuts down the old daemon (`wire::shutdown`),
+    /// re-verifies `HEX_BUNDLED_DAEMON_SHA256`, mints a fresh 256-bit RAM session key,
+    /// launches a new daemon, and attaches a new `Feed` without closing the desktop window.
+    pub async fn restart(&self) -> Result<Arc<Peer>> {
+        let mut slot = self.managed.lock().await;
+        if *self.closing.borrow() {
+            return Err(unavailable());
+        }
+        self.suspended.store(false, Ordering::Release);
+        self.ready.send_replace(None);
+        if let Some(mut old) = slot.take() {
+            old.peer.end(wire::End::Shutdown);
+            if matches!(old.child.try_wait(), Ok(None)) {
+                let _ = timeout(wire::LIMIT, async {
+                    let _ = wire::shutdown(&old.peer).await;
+                    while matches!(old.child.try_wait(), Ok(None)) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            // Drop guarantees child kill+wait if graceful shutdown timed out.
+            drop(old);
+        }
+        if *self.closing.borrow() {
+            return Err(unavailable());
+        }
+        let (managed, feed) = timeout(COLD_START, self.bootstrap())
+            .await
+            .map_err(|_| unavailable())??;
+        if *self.closing.borrow() {
+            return Err(unavailable());
+        }
+        let peer = managed.peer.clone();
+        *slot = Some(managed);
+        self.initialized.store(true, Ordering::Release);
+        self.ready.send_replace(Some(peer.clone()));
+        drop(tokio::spawn(feed.follow(peer.clone(), self.driver.clone())));
+        Ok(peer)
+    }
+
+    #[cfg(test)]
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    /// Non-terminal graceful daemon suspension for hot-upgrade bundle swap: marks `suspended`
+    /// before shutting down the managed daemon to block `reconnect_loop()` from respawning the
+    /// old binary during swap/TrialBoot, without setting `closing = true`.
+    pub async fn suspend_for_upgrade(&self) -> Result<()> {
+        if *self.closing.borrow() {
+            return Err(unavailable());
+        }
+        self.suspended.store(true, Ordering::Release);
+        let mut slot = self.managed.lock().await;
+        if *self.closing.borrow() {
+            return Err(unavailable());
+        }
+        self.ready.send_replace(None);
+        if let Some(mut old) = slot.take() {
+            old.peer.end(wire::End::Shutdown);
+            if matches!(old.child.try_wait(), Ok(None)) {
+                let _ = timeout(wire::LIMIT, async {
+                    let _ = wire::shutdown(&old.peer).await;
+                    while matches!(old.child.try_wait(), Ok(None)) {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            }
+            drop(old);
+        }
+        Ok(())
+    }
+
     pub async fn stop(&self) -> Result<()> {
         self.begin_close();
         let managed = self.managed.lock().await.take();
