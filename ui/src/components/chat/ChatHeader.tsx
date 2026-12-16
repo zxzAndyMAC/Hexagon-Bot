@@ -4,18 +4,22 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
   Check,
+  Code2,
   Columns2,
   Columns3,
   Download,
+  ExternalLink,
   GitBranch,
   LayoutGrid,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
   RectangleHorizontal,
+  Terminal,
 } from 'lucide-react'
 import type { Bot, BotId, Group, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import type { SplitLayoutMode } from '@/stores/splitPaneSlice'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { bindingFor, formatBinding } from '@/keymap'
@@ -92,8 +96,16 @@ export function ChatHeader({
   const toggleSidebar = useAppStore((s) => s.toggleSidebar)
   const splitLayout = useAppStore((s) => s.splitLayout)
   const setSplitLayout = useAppStore((s) => s.setSplitLayout)
+  const preferredEditor = useAppStore((s) => s.appSettings.preferred_editor)
+  const openProjectInBuiltinIde = useAppStore((s) => s.openProjectInBuiltinIde)
+  const openProjectInExternalEditor = useAppStore((s) => s.openProjectInExternalEditor)
+  const openProjectInTerminal = useAppStore((s) => s.openProjectInTerminal)
   const macDesktop = isMacDesktopTauri(macOverride)
   const showCollapsedTitlebarControls = sidebarCollapsed && macDesktop
+  const editorName = formatPreferredEditorName(preferredEditor)
+  const externalEditorLabel = editorName
+    ? t('projects.openInExternalEditorNamed', { editor: editorName })
+    : t('projects.openInExternalEditor')
 
   const avatarHashes = [
     ...(activeBot?.avatar?.hash ? [activeBot.avatar.hash] : []),
@@ -258,6 +270,45 @@ export function ChatHeader({
           }
           onCloseAutoFocus={onPopoverCloseAutoFocus}
         />
+
+        {workspace.kind !== 'unbound' && (
+          <div
+            data-slot="chat-header-ide-controls"
+            className="inline-flex h-[26px] shrink-0 items-center gap-0.5 rounded-full bg-inset p-0.5 ring-1 ring-line-soft"
+          >
+            <button
+              type="button"
+              data-header-open-builtin-ide
+              aria-label={t('projects.openInBuiltinIde')}
+              title={t('projects.openInBuiltinIde')}
+              onClick={() => void openProjectInBuiltinIde(workspace.scope_id)}
+              className="hx-focus inline-flex h-[22px] max-w-[96px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            >
+              <Code2 className="size-3 shrink-0" />
+              <span className="min-w-0 truncate">{t('projects.ideShortBtn')}</span>
+            </button>
+            <button
+              type="button"
+              data-header-open-external-editor
+              aria-label={externalEditorLabel}
+              title={externalEditorLabel}
+              onClick={() => void openProjectInExternalEditor(workspace.scope_id)}
+              className="hx-focus inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            >
+              <ExternalLink className="size-3" />
+            </button>
+            <button
+              type="button"
+              data-header-open-terminal
+              aria-label={t('projects.openInTerminal')}
+              title={t('projects.openInTerminal')}
+              onClick={() => void openProjectInTerminal(workspace.scope_id)}
+              className="hx-focus inline-flex size-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+            >
+              <Terminal className="size-3" />
+            </button>
+          </div>
+        )}
 
         {parentSessionId && (
           parentSession ? (

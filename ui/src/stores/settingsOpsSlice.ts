@@ -9,12 +9,14 @@ import type {
   EcosystemImportItem,
   SafeU64,
   SessionId,
+  SessionSummary,
   StorageCleanupTarget,
   StorageSummary,
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatBytes } from '@/lib/formatBytes'
+import { createProjectIdeActionController } from '@/lib/projectIdeActions'
 import {
   normalizeProtocolError,
   requireNativeCommand,
@@ -60,6 +62,8 @@ export interface SettingsOpsSlice {
   thirdPartyNotices: ThirdPartyNotices | null
   thirdPartyNoticesLoading: boolean
   thirdPartyNoticesError: string | null
+  archivedSessions: SessionSummary[]
+  archivedSessionsLoading: boolean
 
   refreshStorageSummary: () => Promise<StorageSummary | null>
   cleanStorage: (targets: StorageCleanupTarget[]) => Promise<boolean>
@@ -79,6 +83,12 @@ export interface SettingsOpsSlice {
   loadThirdPartyNotices: () => Promise<ThirdPartyNotices | null>
   openWorkspaceInEditor: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath?: string) => Promise<boolean>
   openWorkspaceInTerminal: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath?: string) => Promise<boolean>
+  refreshArchivedSessions: () => Promise<SessionSummary[]>
+  unarchiveSession: (sessionId: SessionId) => Promise<SessionSummary | null>
+  ensureBoundSessionForScope: (scopeId: WorkspaceScopeId) => Promise<SessionId | null>
+  openProjectInBuiltinIde: (scopeId: WorkspaceScopeId) => Promise<boolean>
+  openProjectInExternalEditor: (scopeId: WorkspaceScopeId) => Promise<boolean>
+  openProjectInTerminal: (scopeId: WorkspaceScopeId) => Promise<boolean>
   resetSettingsOpsTransient: () => void
 }
 
@@ -90,9 +100,11 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
   let auditSeq = 0
   let ecoScanSeq = 0
   let noticesSeq = 0
+  let archivedSessionsSeq = 0
   let backupPreviewSeq = 0
   let backupPreviewInFlight = false
   let configBackupPreviewMeta: { payloadJson: string; mode: ConfigImportMode } | null = null
+  const ideActions = createProjectIdeActionController(set, get)
 
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
@@ -122,6 +134,8 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
     thirdPartyNotices: null,
     thirdPartyNoticesLoading: false,
     thirdPartyNoticesError: null,
+    archivedSessions: [],
+    archivedSessionsLoading: false,
 
     refreshStorageSummary: async () => {
       const client = get().client
@@ -325,7 +339,13 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
     },
 
     setEcosystemImportOpen: (open) => {
-      set({ ecosystemImportOpen: open, ...(open ? { ecosystemLastResult: null } : {}) } as Partial<T>)
+      if (!open) {
+        ecoScanSeq += 1
+      }
+      set({
+        ecosystemImportOpen: open,
+        ...(open ? { ecosystemLastResult: null } : { ecosystemScanning: false }),
+      } as Partial<T>)
     },
 
     scanEcosystemConfigs: async (workspaceScopeId = null) => {
@@ -458,14 +478,63 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
+    refreshArchivedSessions: async () => {
+      const client = get().client
+      const seq = ++archivedSessionsSeq
+      set({ archivedSessionsLoading: true } as Partial<T>)
+      try {
+        const res = await client.query({
+          op: 'list_sessions',
+          search: null,
+          limit: null,
+          include_archived: true,
+        })
+        if (get().client !== client || seq !== archivedSessionsSeq) return []
+        if (res.op === 'session_list') {
+          const archived = res.sessions
+            .filter((s) => Boolean(s.archived))
+            .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+          set({ archivedSessions: archived, archivedSessionsLoading: false } as Partial<T>)
+          return archived
+        }
+        set({ archivedSessionsLoading: false } as Partial<T>)
+        return []
+      } catch (err) {
+        if (get().client !== client || seq !== archivedSessionsSeq) return []
+        set({ archivedSessionsLoading: false } as Partial<T>)
+        notifyErr(err)
+        return []
+      }
+    },
+
+    unarchiveSession: async (sessionId) => {
+      const client = get().client
+      const updated = await get().updateSessionMeta(sessionId, { archived: false })
+      if (!updated || get().client !== client) return null
+      await get().refreshArchivedSessions()
+      if (get().client !== client) return updated
+      get().pushToast({
+        tone: 'ok',
+        text: i18n.t('sessions.restoredToast', { title: updated.title }),
+      })
+      return updated
+    },
+
+    ensureBoundSessionForScope: (scopeId) => ideActions.ensureBoundSessionForScope(scopeId),
+    openProjectInBuiltinIde: (scopeId) => ideActions.openProjectInBuiltinIde(scopeId),
+    openProjectInExternalEditor: (scopeId) => ideActions.openProjectInExternalEditor(scopeId),
+    openProjectInTerminal: (scopeId) => ideActions.openProjectInTerminal(scopeId),
+
     resetSettingsOpsTransient: () => {
       storageSeq += 1
       auditSeq += 1
       ecoScanSeq += 1
       noticesSeq += 1
+      archivedSessionsSeq += 1
       backupPreviewSeq += 1
       backupPreviewInFlight = false
       configBackupPreviewMeta = null
+      ideActions.resetTransient()
       set({
         storageSummary: null,
         storageLoading: false,
@@ -487,6 +556,8 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
         thirdPartyNotices: null,
         thirdPartyNoticesLoading: false,
         thirdPartyNoticesError: null,
+        archivedSessions: [],
+        archivedSessionsLoading: false,
       } as unknown as Partial<T>)
     },
   }

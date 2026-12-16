@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Move up (Alt+↑)",
     "fallbackMoveDown": "Move down (Alt+↓)",
     "fallbackAddSlot": "Add slot",
+    "fallbackDuplicateSlot": "This engine and model pair is already in the fallback chain.",
     "fallbackRemoveSlot": "Remove slot",
     "fallbackEnable": "Enable slot",
     "fallbackDisable": "Disable slot",
@@ -380,7 +381,13 @@
     "tabChain": "Engine Chain",
     "tabCapabilities": "Capabilities",
     "tabPatrol": "Patrol & Auto",
-    "tabMemory": "Memory"
+    "tabMemory": "Memory",
+    "primaryRouteLabel": "Primary Engine & Reasoning",
+    "groupMemberRoutesTitle": "Member Engine & Reasoning Routes",
+    "createGroupBotTitle": "Create Bot & Add to Group",
+    "createGroupBotDesc": "Configure a new Bot with its engine, model, and reasoning effort, then add it to {{group}}.",
+    "createGroupBotSoulPlaceholder": "Describe this Bot's role and collaboration guidelines…",
+    "createGroupBotConfirm": "Create & Add"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -1185,7 +1192,18 @@
     "pinned": "Pinned",
     "openInEditor": "Open in Editor",
     "openInTerminal": "Open in Terminal",
-    "openTerminalDemoToast": "Demo mode: opened workspace in preferred terminal"
+    "openTerminalDemoToast": "Demo mode: opened workspace in preferred terminal",
+    "openInBuiltinIde": "Open in Built-in IDE",
+    "openInExternalEditor": "Open in External Editor",
+    "openInExternalEditorNamed": "Open in External Editor ({{editor}})",
+    "openInExternalTerminal": "Open in External Terminal",
+    "newProjectSession": "New Project Session",
+    "builtinIdeBtn": "Built-in IDE",
+    "externalEditorBtn": "External Editor",
+    "terminalBtn": "Terminal",
+    "ideShortBtn": "IDE",
+    "ideWorkspaceUnavailable": "Workspace binding is unavailable for this project.",
+    "ideWorkspaceBindFailed": "Failed to bind a session for this project workspace."
   },
   "providers": {
     "configuredTitle": "Configured Services ({{count}})",
@@ -1288,7 +1306,8 @@
     "deleteDialogTitle": "Delete session permanently?",
     "deleteDialogDesc": "Permanently delete \"{{title}}\"? This action cannot be undone. Conversation history and search index entries will be deleted immediately.",
     "deleteDialogLedgerNote": "Spend and usage ledger records remain preserved for guardrail accounting.",
-    "deleteSuccess": "Session permanently deleted"
+    "deleteSuccess": "Session permanently deleted",
+    "restoredToast": "Restored \"{{title}}\""
   },
   "voice": {
     "honestStatusTitle": "Speech-to-Text Preferences",
@@ -1507,7 +1526,12 @@
     "backupPreviewSettings": "Settings: {{count}}",
     "backupPreviewBots": "Bots: {{count}}",
     "backupPreviewGroups": "Groups: {{count}}",
-    "backupPreviewServices": "Services: {{count}}"
+    "backupPreviewServices": "Services: {{count}}",
+    "archivedSessionsTitle": "Archived Sessions",
+    "archivedSessionsSearchPlaceholder": "Search archived sessions…",
+    "archivedSessionsEmpty": "No archived sessions",
+    "archivedSessionsNoMatches": "No archived sessions match your search.",
+    "archivedSessionRestoreBtn": "Restore"
   },
   "diagnostics": {
     "subTabUpdatesLogs": "Updates & Logs",
@@ -1593,5 +1617,17 @@
     "skillsSectionTitle": "Custom Slash Commands",
     "skillsSectionHint": "Type / in chat composer to expand",
     "skillsSectionEmpty": "No custom slash commands discovered yet."
+  },
+  "cascader": {
+    "dialogAria": "Select engine, model, and reasoning effort",
+    "colAgents": "Agents & Providers",
+    "colModels": "Models",
+    "sectionAgents": "Agents",
+    "sectionDirect": "Direct Providers",
+    "sectionUnavailable": "Unavailable",
+    "configureBtn": "Configure",
+    "tiersCount": "{{count}} tiers",
+    "unsupportedShort": "Fixed",
+    "applyModelBtn": "Apply model"
   }
 }

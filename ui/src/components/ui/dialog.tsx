@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils"
 import { blockBackgroundDecision } from "@/modalDecisionGuard"
 import { guardBusy } from "@/lib/inert"
 import { InModalLayer } from "@/components/ui/layer"
+import { modalClass, overlayClass } from "@/components/ui/dialogStyles"
 
 const Dialog = DialogPrimitive.Root
 const DialogTrigger = DialogPrimitive.Trigger
@@ -26,13 +27,13 @@ function GuardedModalLayer({ children }: { children: React.ReactNode }) {
   return <InModalLayer>{children}</InModalLayer>
 }
 
-const overlayClass = "fixed inset-0 z-[15] bg-scrim data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0"
-const modalClass =
-  "fixed top-1/2 left-1/2 z-30 flex w-[min(440px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 flex-col gap-3 rounded-[16px] border border-line-strong bg-surface p-5 text-ink opacity-100 shadow-[var(--shadow-overlay)] outline-none data-open:animate-hx-jumpin"
-
-function isInsideStyledSelectMenu(e: Event & { detail?: { originalEvent?: Event } }): boolean {
+function isInsideFloatingMenu(e: Event & { detail?: { originalEvent?: Event } }): boolean {
   const raw = (e.detail?.originalEvent?.target ?? e.target) as Element | null
-  return Boolean(raw && typeof raw.closest === 'function' && raw.closest('[data-slot="styled-select-menu"]'))
+  return Boolean(
+    raw &&
+      typeof raw.closest === 'function' &&
+      raw.closest('[data-slot="styled-select-menu"], [data-route-cascader-portal="true"]'),
+  )
 }
 
 function DialogContent({
@@ -61,14 +62,14 @@ function DialogContent({
         className={cn(modalClass, className)}
         onEscapeKeyDown={guardBusy(busy, onEscapeKeyDown)}
         onPointerDownOutside={(e) => {
-          if (isInsideStyledSelectMenu(e as Event & { detail?: { originalEvent?: Event } })) {
+          if (isInsideFloatingMenu(e as Event & { detail?: { originalEvent?: Event } })) {
             e.preventDefault()
             return
           }
           guardedPointerDownOutside?.(e)
         }}
         onInteractOutside={(e) => {
-          if (isInsideStyledSelectMenu(e as Event & { detail?: { originalEvent?: Event } })) {
+          if (isInsideFloatingMenu(e as Event & { detail?: { originalEvent?: Event } })) {
             e.preventDefault()
             return
           }
@@ -136,7 +137,5 @@ export {
   DialogIcon,
   DialogTitle,
   DialogTrigger,
-  modalClass,
-  overlayClass,
   GuardedModalLayer,
 }

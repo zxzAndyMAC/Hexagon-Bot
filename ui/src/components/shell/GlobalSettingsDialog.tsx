@@ -55,6 +55,14 @@ export function GlobalSettingsDialog() {
       <DialogContent
         data-slot="global-settings-dialog"
         className="flex max-h-[86vh] w-[min(860px,calc(100vw-32px))] flex-col overflow-hidden p-0"
+        onEscapeKeyDown={(e) => {
+          const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null
+          const inlineGuard = target?.closest?.('[data-inline-edit-active="true"]') as HTMLElement | null
+          if (inlineGuard) {
+            e.preventDefault()
+            inlineGuard.dispatchEvent(new CustomEvent('hex:cancel-inline-edit', { bubbles: true }))
+          }
+        }}
       >
         <div className="border-b border-line-soft px-5 py-3.5">
           <DialogHeader>

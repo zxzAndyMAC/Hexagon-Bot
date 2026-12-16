@@ -1,9 +1,12 @@
 // Wave 3.4A DemoTransport deterministic seed datasets for storage, audit, ecosystem, slash commands, and notices.
 import type {
   AuditLogEntry,
+  BotId,
+  CanonicalSessionSnapshot,
   EcosystemImportItem,
   SlashCommandEntry,
   StorageBucketUsage,
+  WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import type { ThirdPartyNotices } from '../client'
 import { demoSha256Hex } from '../demoW3Seed'
@@ -213,5 +216,63 @@ export function buildDemoThirdPartyNotices(): ThirdPartyNotices {
       { name: 'i18next', version: '24.2.0', license: 'MIT', repository: 'https://github.com/i18next/i18next' },
       { name: 'lucide-react', version: '0.475.0', license: 'ISC', repository: 'https://github.com/lucide-icons/lucide' },
     ],
+  }
+}
+
+export function buildDemoArchivedSession(
+  nowMs: number,
+  workspace: WorkspaceScope,
+  botId: BotId = 'bot-architect',
+): CanonicalSessionSnapshot {
+  const archivedAt = nowMs - 86_400_000
+  return {
+    summary: {
+      session_id: 'sess-demo-archived-1',
+      host_id: { kind: 'local_host' },
+      title: 'v3.3 Release Notes Draft',
+      target: { kind: 'direct_bot', bot_id: botId },
+      workspace,
+      last_seq: 2,
+      is_running: false,
+      active_cua_state: null,
+      created_at_ms: archivedAt - 7_200_000,
+      updated_at_ms: archivedAt,
+      pinned: false,
+      archived: true,
+      permission_mode: 'controlled_approval',
+    },
+    from_seq: 0,
+    head_seq: 2,
+    truncated: false,
+    entries: [
+      {
+        seq: 1,
+        session_id: 'sess-demo-archived-1',
+        timestamp_ms: archivedAt - 7_100_000,
+        kind: {
+          kind: 'user_message',
+          text: 'Draft concise release notes for v3.3 workspace governance updates.',
+          mentions: [],
+          attachments: [],
+        },
+      },
+      {
+        seq: 2,
+        session_id: 'sess-demo-archived-1',
+        timestamp_ms: archivedAt,
+        kind: {
+          kind: 'assistant_message',
+          bot_id: botId,
+          turn_id: 'turn-archived-1',
+          attempt_epoch: 1,
+          text: 'Drafted v3.3 release highlights covering workspace pinning, audit redaction, and safe storage cleanup.',
+          backend_id: 'claude-code',
+          model_id: 'claude-sonnet-4',
+          tool_receipts: [],
+        },
+      },
+    ],
+    active_turns: [],
+    active_cua: null,
   }
 }

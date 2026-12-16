@@ -48,7 +48,12 @@ export interface ChatComposerProps {
   textareaRef: React.RefObject<HTMLTextAreaElement | null>
   onOpenFilePicker: (folder: boolean) => void
   onSend: (explicitText?: string, mentions?: BotId[]) => Promise<void>
-  onBackendSelect: (backendId: string, modelId: string, policy: MidTurnSwitchPolicy) => void
+  onBackendSelect: (
+    backendId: string,
+    modelId: string,
+    policy: MidTurnSwitchPolicy,
+    effort?: string | null,
+  ) => void
   onIngestCandidates: (candidates: IncomingAttachmentCandidate[]) => Promise<void>
   onOpenFileInIde?: (path: string) => void
 }

@@ -154,7 +154,7 @@ export function BrowserCuaSidecar() {
     ? (snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const })
     : { kind: 'unbound' as const }
   const isGitRepo = workspace.kind === 'git_repo'
-  const effectiveTab: 'browser' | 'git' = isGitRepo ? sidecarTab : 'browser'
+  const effectiveTab: 'browser' | 'git' = isGitRepo && sidecarTab === 'git' ? 'git' : 'browser'
   const isReady = Boolean(activeSessionId) && browserLifecycle === 'ready'
   const isReopenBusy = browserLifecycle === 'opening' || browserLifecycle === 'closing' || browserClosingPending
   const isDemoMode = clientMode === 'demo'
@@ -191,12 +191,15 @@ export function BrowserCuaSidecar() {
 
   // Clear local overlay pins & pending annotation drafts whenever navigation, reopen, close,
   // or session switch invalidates the previous frame surface.
-  useEffect(() => {
+  const frameResetKey = `${browserFrameResetSeq}:${activeSessionId ?? ''}`
+  const [syncedFrameResetKey, setSyncedFrameResetKey] = useState(frameResetKey)
+  if (frameResetKey !== syncedFrameResetKey) {
+    setSyncedFrameResetKey(frameResetKey)
     setPins([])
     setPendingDraft(null)
     setSelectedEl(null)
     setNote('')
-  }, [browserFrameResetSeq, activeSessionId])
+  }
 
   useEffect(() => {
     if (devToolsOpen && activeSessionId && browserLifecycle === 'ready') {

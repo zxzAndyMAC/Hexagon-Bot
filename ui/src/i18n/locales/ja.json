@@ -291,6 +291,7 @@
     "fallbackMoveUp": "上へ移動 (Alt+↑)",
     "fallbackMoveDown": "下へ移動 (Alt+↓)",
     "fallbackAddSlot": "スロット追加",
+    "fallbackDuplicateSlot": "このエンジンとモデルの組み合わせは既にフォールバックチェーンに存在します。",
     "fallbackRemoveSlot": "スロット削除",
     "fallbackEnable": "有効化",
     "fallbackDisable": "無効化",
@@ -380,7 +381,13 @@
     "tabChain": "エンジンチェーン",
     "tabCapabilities": "能力マウント",
     "tabPatrol": "巡回と自動化",
-    "tabMemory": "メモリ管理"
+    "tabMemory": "メモリ管理",
+    "primaryRouteLabel": "プライマリエンジンと推論強度",
+    "groupMemberRoutesTitle": "メンバーのエンジン・推論ルート",
+    "createGroupBotTitle": "Bot を作成してグループに追加",
+    "createGroupBotDesc": "新しい Bot のエンジン・モデル・推論強度を設定し、{{group}} に追加します。",
+    "createGroupBotSoulPlaceholder": "この Bot の役割と協働ルールを入力…",
+    "createGroupBotConfirm": "作成して追加"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -1185,7 +1192,18 @@
     "pinned": "ピン留め",
     "openInEditor": "エディタで開く",
     "openInTerminal": "ターミナルで開く",
-    "openTerminalDemoToast": "デモモード：優先ターミナルでワークスペースを開きました"
+    "openTerminalDemoToast": "デモモード：優先ターミナルでワークスペースを開きました",
+    "openInBuiltinIde": "内蔵 IDE で開く",
+    "openInExternalEditor": "外部エディタで開く",
+    "openInExternalEditorNamed": "外部エディタで開く ({{editor}})",
+    "openInExternalTerminal": "外部ターミナルで開く",
+    "newProjectSession": "新しいプロジェクトセッション",
+    "builtinIdeBtn": "内蔵 IDE",
+    "externalEditorBtn": "外部エディタ",
+    "terminalBtn": "ターミナル",
+    "ideShortBtn": "IDE",
+    "ideWorkspaceUnavailable": "このプロジェクトのワークスペース紐付けが利用できません。",
+    "ideWorkspaceBindFailed": "このプロジェクト用のセッション紐付けに失敗しました。"
   },
   "providers": {
     "configuredTitle": "設定済みサービス（{{count}}）",
@@ -1288,7 +1306,8 @@
     "deleteDialogTitle": "セッションを完全に削除しますか？",
     "deleteDialogDesc": "「{{title}}」を完全に削除しますか？この操作は元に戻せません。会話履歴と検索インデックスは直ちに削除されます。",
     "deleteDialogLedgerNote": "コスト・使用量台帳は上限管理のため引き続き保持されます。",
-    "deleteSuccess": "セッションを完全に削除しました"
+    "deleteSuccess": "セッションを完全に削除しました",
+    "restoredToast": "「{{title}}」を復元しました"
   },
   "voice": {
     "honestStatusTitle": "音声入力設定",
@@ -1507,7 +1526,12 @@
     "backupPreviewSettings": "設定変更: {{count}}",
     "backupPreviewBots": "Bot: {{count}}",
     "backupPreviewGroups": "グループ: {{count}}",
-    "backupPreviewServices": "サービス: {{count}}"
+    "backupPreviewServices": "サービス: {{count}}",
+    "archivedSessionsTitle": "アーカイブ済みセッション",
+    "archivedSessionsSearchPlaceholder": "アーカイブ済みセッションを検索…",
+    "archivedSessionsEmpty": "アーカイブ済みのセッションはありません",
+    "archivedSessionsNoMatches": "検索に一致するアーカイブ済みセッションがありません。",
+    "archivedSessionRestoreBtn": "復元"
   },
   "diagnostics": {
     "subTabUpdatesLogs": "更新とログ",
@@ -1593,5 +1617,17 @@
     "skillsSectionTitle": "カスタム Slash コマンド",
     "skillsSectionHint": "入力欄で / を入力して展開",
     "skillsSectionEmpty": "カスタム Slash コマンドはまだありません。"
+  },
+  "cascader": {
+    "dialogAria": "エンジン・モデル・推論強度を選択",
+    "colAgents": "エージェント / プロバイダ",
+    "colModels": "モデル",
+    "sectionAgents": "エージェント",
+    "sectionDirect": "直接プロバイダ",
+    "sectionUnavailable": "利用不可",
+    "configureBtn": "設定",
+    "tiersCount": "{{count}} 段階",
+    "unsupportedShort": "固定",
+    "applyModelBtn": "モデルを適用"
   }
 }

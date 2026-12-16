@@ -7,7 +7,8 @@ import { AlertDialog as AlertPrimitive } from "radix-ui"
 import { cn } from "@/lib/utils"
 import { Button, type ButtonProps } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
-import { modalClass, overlayClass, GuardedModalLayer } from "@/components/ui/dialog"
+import { GuardedModalLayer } from "@/components/ui/dialog"
+import { modalClass, overlayClass } from "@/components/ui/dialogStyles"
 import { guardBusy } from "@/lib/inert"
 
 // 提交中：所有按钮禁用（A17），主按钮另行由调用方给 loading

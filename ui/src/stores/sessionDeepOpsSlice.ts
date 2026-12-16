@@ -261,6 +261,7 @@ export function createSessionDeepOpsSlice<T extends W3Slice & W3SliceHost>(
 
             return {
               sessions: remaining,
+              archivedSessions: s.archivedSessions.filter((x) => x.session_id !== sessionId),
               activeSessionId: nextActiveId,
               snapshots,
               liveTurns,

@@ -525,18 +525,23 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     },
 
     selectTurnModel: async (sessionId, botId, backendId, modelId, effort, policy) => {
+      const state = get()
+      const client = state.client
       try {
-        const prev = get().activeModelSelectionBySession[sessionId]
-        const res = await get().client.command({
+        const bot = state.bots.find((b) => b.bot_id === botId)
+        const botChain = bot ? state.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) : undefined
+        const prev = state.activeModelSelectionBySession[sessionId]
+        const res = await client.command({
           op: 'select_turn_model',
           session_id: sessionId,
           bot_id: botId,
           backend_id: backendId,
           model_id: modelId,
           effort,
-          expected_rev: prev?.rev ?? 0,
+          expected_rev: botChain?.updated_at_ms ?? prev?.rev ?? 0,
           policy,
         })
+        if (get().client !== client) return null
         if (res.op === 'turn_model_selected') {
           set((s) => ({
             activeModelSelectionBySession: { ...s.activeModelSelectionBySession, [sessionId]: res.resolution },
@@ -545,7 +550,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        notifyErr(err)
+        if (get().client === client) notifyErr(err)
         return null
       }
     },

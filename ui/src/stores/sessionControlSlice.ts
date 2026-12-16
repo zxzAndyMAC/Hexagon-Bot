@@ -8,6 +8,8 @@ import type {
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { dedupeBoundWorkspaces, isTrustedDaemonWorkspace } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
@@ -158,11 +160,39 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         })
         if (res.op === 'session_created') {
           const session = res.session
-          set((s) => ({
-            sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
-            activeView: 'chat',
-            composerFocusSeq: s.composerFocusSeq + 1,
-          }) as unknown as Partial<T>)
+          const directBotId = session.target.kind === 'direct_bot' ? session.target.bot_id : null
+          set((s) => {
+            let initialEffort: string | null = null
+            if (directBotId) {
+              const targetBot = s.bots.find((b) => b.bot_id === directBotId)
+              if (targetBot) {
+                if (client.mode === 'tauri') {
+                  const chain = s.fallbackChains.find((c) => c.chain_id === targetBot.fallback_chain_id)
+                  const slot0 = chain?.slots[0]
+                  if (slot0 && slot0.effort != null) {
+                    const backend = s.backends.find((b) => b.backend_id === slot0.backend_id)
+                    const desc = backend?.model_descriptors?.find((m) => m.id === slot0.model_id) ?? null
+                    initialEffort = toDaemonWireEffort(desc, slot0.effort)
+                  }
+                } else {
+                  initialEffort = resolveEffectiveBotRoute(targetBot, s.fallbackChains, s.backends).effort
+                }
+              }
+            }
+            return {
+              sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
+              activeView: 'chat',
+              composerFocusSeq: s.composerFocusSeq + 1,
+              ...(initialEffort != null
+                ? {
+                    reasoningEffortBySession: {
+                      ...s.reasoningEffortBySession,
+                      [session.session_id]: initialEffort,
+                    },
+                  }
+                : {}),
+            } as unknown as Partial<T>
+          })
           await get().selectSession(session.session_id)
           return session
         }
@@ -188,13 +218,22 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         if (res.op === 'session_meta_updated') {
           const updated = res.summary
           set((s) => {
+            const existsInSessions = s.sessions.some((x) => x.session_id === sessionId)
             const nextSessions =
               updated.archived && !s.includeArchivedSessions
                 ? s.sessions.filter((x) => x.session_id !== sessionId)
-                : s.sessions.map((x) => (x.session_id === sessionId ? updated : x))
+                : existsInSessions
+                  ? s.sessions.map((x) => (x.session_id === sessionId ? updated : x))
+                  : [updated, ...s.sessions].sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+            const nextArchivedSessions = updated.archived
+              ? [updated, ...s.archivedSessions.filter((x) => x.session_id !== sessionId)].sort(
+                  (a, b) => b.updated_at_ms - a.updated_at_ms,
+                )
+              : s.archivedSessions.filter((x) => x.session_id !== sessionId)
             const prevSnap = s.snapshots[sessionId]
             return {
               sessions: nextSessions,
+              archivedSessions: nextArchivedSessions,
               snapshots: prevSnap
                 ? { ...s.snapshots, [sessionId]: { ...prevSnap, summary: updated } }
                 : s.snapshots,

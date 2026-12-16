@@ -1,8 +1,11 @@
-// Group Detail Panel: Members Editor, Routing Policy (`SelectableOptionCard` + `StyledSelect` lead bot), Shared Memory.
-import { useMemo } from 'react'
+// Group Detail Panel: Members Editor, Routing Policy (`SelectableOptionCard` + `StyledSelect` lead bot),
+// D47-4 Member Routes (`RouteTargetCascader`) + "+ Create Bot & Add to Group" Dialog, Shared Memory.
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Bot, BotId, Group, GroupPolicy, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Avatar } from '@/components/ui/avatar'
@@ -10,7 +13,9 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
+import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 import { GroupMembersEditorCard } from '@/components/views/GroupMembersEditorCard'
+import { CreateBotForGroupDialog } from './CreateBotForGroupDialog'
 import { MemoryListPanel } from './MemoryListPanel'
 
 export function GroupDetailPanel({
@@ -26,9 +31,26 @@ export function GroupDetailPanel({
 }) {
   const { t } = useTranslation()
   const memories = useAppStore((s) => s.memories)
+  const backends = useAppStore((s) => s.backends)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
   const saveGroup = useAppStore((s) => s.saveGroup)
-  const createManualBot = useAppStore((s) => s.createManualBot)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const [createBotOpen, setCreateBotOpen] = useState(false)
+
+  const memberBots = useMemo(
+    () =>
+      group.member_bot_ids
+        .map((id) => bots.find((b) => b.bot_id === id))
+        .filter((b): b is Bot => Boolean(b)),
+    [group.member_bot_ids, bots],
+  )
+
+  const handleMemberRouteChange = async (
+    member: Bot,
+    next: { backendId: string; modelId: string; effort: string | null },
+  ) => {
+    await saveBotPrimaryRoute(member, next)
+  }
 
   const groupMemories = useMemo(
     () => memories.filter((m) => m.scope.kind === 'group_convention' && m.scope.group_id === group.group_id),
@@ -57,17 +79,7 @@ export function GroupDetailPanel({
         onUpdateMembers={async (nextMembers) => {
           await saveGroup(group.group_id, group.display_name, nextMembers, group.policy)
         }}
-        onQuickCreateBot={async () => {
-          const created = await createManualBot(t('bots.newBotDefaultName', { index: bots.length + 1 }))
-          if (created) {
-            await saveGroup(
-              group.group_id,
-              group.display_name,
-              [...group.member_bot_ids, created.bot_id],
-              group.policy,
-            )
-          }
-        }}
+        onQuickCreateBot={() => setCreateBotOpen(true)}
       />
 
       <Card>
@@ -112,6 +124,43 @@ export function GroupDetailPanel({
               })}
             </div>
           </div>
+
+          {memberBots.length > 0 && (
+            <div className="flex flex-col gap-2" data-slot="group-member-routes">
+              <div className="text-[12.5px] font-medium text-ink">{t('bots.groupMemberRoutesTitle')}</div>
+              <div className="flex flex-col gap-1.5">
+                {memberBots.map((member) => {
+                  const route = resolveEffectiveBotRoute(member, fallbackChains, backends)
+                  return (
+                    <div
+                      key={member.bot_id}
+                      data-group-member-route-row={member.bot_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 ring-1 ring-line-soft"
+                    >
+                      <div className="flex min-w-[120px] items-center gap-2">
+                        <Avatar agentId={member.bot_id} name={member.display_name} size={20} />
+                        <span className="truncate text-[12px] font-medium text-ink" title={member.display_name}>
+                          {member.display_name}
+                        </span>
+                      </div>
+                      <div className="min-w-[230px] flex-1 max-w-[360px]">
+                        <RouteTargetCascader
+                          variant="field"
+                          backends={backends}
+                          backendId={route.backendId}
+                          modelId={route.modelId}
+                          effort={route.effort}
+                          ariaLabel={`${member.display_name} · ${t('bots.primaryRouteLabel')}`}
+                          triggerDataAttrs={{ 'data-group-member-route': member.bot_id }}
+                          onChange={(next) => void handleMemberRouteChange(member, next)}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
 
           <div>
             <div className="mb-2 flex items-center justify-between">
@@ -201,6 +250,7 @@ export function GroupDetailPanel({
           />
         </CardContent>
       </Card>
+      <CreateBotForGroupDialog open={createBotOpen} group={group} onOpenChange={setCreateBotOpen} />
     </div>
   )
 }

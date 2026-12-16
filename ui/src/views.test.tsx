@@ -1257,6 +1257,10 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
       el.querySelector<HTMLButtonElement>('[data-backend-capsule]')!.click()
     })
     await flush()
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-slot="backend-popover"] [data-cascader-agent="codex-acp"]')!.click()
+    })
+    await flush()
     expect(document.querySelector('[data-slot="backend-popover"] [data-switch-now="codex-acp:gpt-5-codex"]')).not.toBeNull()
     expect(document.querySelector('[data-slot="backend-popover"] [data-switch-next="codex-acp:gpt-5-codex"]')).not.toBeNull()
   })
@@ -1471,17 +1475,23 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     const slot0 = el.querySelector('[data-fallback-slot="0"]')!
     expect(slot0.querySelector('[data-slot-engine-name]')!.textContent).toBe('Claude Code CLI')
     expect(slot0.querySelector('[data-drag-handle]')).not.toBeNull()
-    const modelSelect = el.querySelector<HTMLSelectElement>('[data-fallback-model-select]')!
-    expect(modelSelect).not.toBeNull()
+    const newSlotTrigger = el.querySelector<HTMLButtonElement>('[data-fallback-new-slot-cascader]')!
+    expect(newSlotTrigger).not.toBeNull()
     await act(async () => {
-      modelSelect.value = 'claude-opus-4-1'
-      modelSelect.dispatchEvent(new Event('change', { bubbles: true }))
+      newSlotTrigger.click()
     })
+    await flush()
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-select-model="claude-code:claude-opus-4-1"]')!.click()
+    })
+    await flush()
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-fallback-add-slot-btn]')!.click()
     })
     await flush()
-    const primaryChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === 'chain-primary')!
+    const selectedBotId = useAppStore.getState().selectedBotId ?? useAppStore.getState().bots[0].bot_id
+    const activeBotAfter = useAppStore.getState().bots.find((b) => b.bot_id === selectedBotId)!
+    const primaryChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === activeBotAfter.fallback_chain_id)!
     expect(primaryChain.slots[primaryChain.slots.length - 1].model_id).toBe('claude-opus-4-1')
 
     // P1-1: AI Group Compose Draft renders ALL generated member chips, edits member 2 name/Soul & routing mode

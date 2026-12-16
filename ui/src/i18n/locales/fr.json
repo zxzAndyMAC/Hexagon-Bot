@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Monter (Alt+↑)",
     "fallbackMoveDown": "Descendre (Alt+↓)",
     "fallbackAddSlot": "Ajouter un emplacement",
+    "fallbackDuplicateSlot": "Cette paire moteur/modèle figure déjà dans la chaîne de secours.",
     "fallbackRemoveSlot": "Supprimer l'emplacement",
     "fallbackEnable": "Activer l'emplacement",
     "fallbackDisable": "Désactiver l'emplacement",
@@ -380,7 +381,13 @@
     "tabChain": "Chaîne de moteurs",
     "tabCapabilities": "Capacités",
     "tabPatrol": "Veille et auto",
-    "tabMemory": "Mémoire"
+    "tabMemory": "Mémoire",
+    "primaryRouteLabel": "Moteur principal et raisonnement",
+    "groupMemberRoutesTitle": "Routes moteur et raisonnement des membres",
+    "createGroupBotTitle": "Créer un Bot et ajouter au groupe",
+    "createGroupBotDesc": "Configurez un nouveau Bot (moteur, modèle, raisonnement) puis ajoutez-le à {{group}}.",
+    "createGroupBotSoulPlaceholder": "Décrivez le rôle et les règles de collaboration de ce Bot…",
+    "createGroupBotConfirm": "Créer et ajouter"
   },
   "engines": {
     "sectionBackends": "Détection et configuration des moteurs",
@@ -1185,7 +1192,18 @@
     "pinned": "Épinglé",
     "openInEditor": "Ouvrir éditeur",
     "openInTerminal": "Ouvrir terminal",
-    "openTerminalDemoToast": "Mode démo : espace ouvert dans le terminal"
+    "openTerminalDemoToast": "Mode démo : espace ouvert dans le terminal",
+    "openInBuiltinIde": "Ouvrir dans l'IDE intégré",
+    "openInExternalEditor": "Ouvrir dans l'éditeur externe",
+    "openInExternalEditorNamed": "Ouvrir dans l'éditeur externe ({{editor}})",
+    "openInExternalTerminal": "Ouvrir dans le terminal externe",
+    "newProjectSession": "Nouvelle session du projet",
+    "builtinIdeBtn": "IDE intégré",
+    "externalEditorBtn": "Éditeur externe",
+    "terminalBtn": "Terminal",
+    "ideShortBtn": "IDE",
+    "ideWorkspaceUnavailable": "L'espace de travail n'est pas disponible pour ce projet.",
+    "ideWorkspaceBindFailed": "Impossible de lier une session à cet espace de travail."
   },
   "providers": {
     "configuredTitle": "Services configurés ({{count}})",
@@ -1288,7 +1306,8 @@
     "deleteDialogTitle": "Supprimer définitivement la session ?",
     "deleteDialogDesc": "Supprimer définitivement « {{title}} » ? Cette action est irréversible. L'historique et l'index de recherche seront effacés immédiatement.",
     "deleteDialogLedgerNote": "Les journaux de dépenses et d'utilisation restent conservés pour les plafonds.",
-    "deleteSuccess": "Session supprimée définitivement"
+    "deleteSuccess": "Session supprimée définitivement",
+    "restoredToast": "« {{title}} » restaurée"
   },
   "voice": {
     "honestStatusTitle": "Préférences vocales",
@@ -1507,7 +1526,12 @@
     "backupPreviewSettings": "Réglages : {{count}}",
     "backupPreviewBots": "Bots : {{count}}",
     "backupPreviewGroups": "Groupes : {{count}}",
-    "backupPreviewServices": "Services : {{count}}"
+    "backupPreviewServices": "Services : {{count}}",
+    "archivedSessionsTitle": "Sessions archivées",
+    "archivedSessionsSearchPlaceholder": "Rechercher dans les sessions archivées…",
+    "archivedSessionsEmpty": "Aucune session archivée",
+    "archivedSessionsNoMatches": "Aucune session archivée ne correspond.",
+    "archivedSessionRestoreBtn": "Restaurer"
   },
   "diagnostics": {
     "subTabUpdatesLogs": "Mises à jour & Logs",
@@ -1593,5 +1617,17 @@
     "skillsSectionTitle": "Commandes Slash personnalisées",
     "skillsSectionHint": "Tapez / dans le chat pour développer",
     "skillsSectionEmpty": "Aucune commande personnalisée détectée."
+  },
+  "cascader": {
+    "dialogAria": "Choisir un moteur, un modèle et un niveau de raisonnement",
+    "colAgents": "Agents et fournisseurs",
+    "colModels": "Modèles",
+    "sectionAgents": "Agents",
+    "sectionDirect": "Fournisseurs directs",
+    "sectionUnavailable": "Indisponibles",
+    "configureBtn": "Configurer",
+    "tiersCount": "{{count}} niveaux",
+    "unsupportedShort": "Fixe",
+    "applyModelBtn": "Appliquer"
   }
 }
