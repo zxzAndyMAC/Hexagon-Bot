@@ -236,6 +236,11 @@ pub async fn settings(
 pub fn login(value: bool) -> bool {
     mac::HexagonPermissions::login(value.into()) == 1
 }
+
+/// Checks macOS microphone permission without prompting; MUST be called off the main thread.
+pub(crate) fn microphone_granted() -> bool {
+    probe(Kind::Microphone, false).status == Status::Granted
+}
 #[cfg(test)]
 mod tests {
     use super::*;

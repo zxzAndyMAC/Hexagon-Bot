@@ -66,6 +66,7 @@ use crate::w34_ops::{
     ConfigBackupExport, ConfigImportMode, ConfigImportPreview, EcosystemImportItem,
     SlashCommandEntry, StorageCleanupTarget, StorageSummary, UiResumeState,
 };
+use crate::w34b_ops::{ActiveRunEntry, SttEngineId, SttModelStatus, VoiceTranscriptionResult};
 use crate::workspace_ops::{
     ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
     NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry, WorkspaceFileContent,
@@ -351,6 +352,10 @@ pub enum QueryRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_id: Option<BotId>,
     },
+
+    // Wave 3.4B: Dual-track voice STT model catalog & unified Active Runs projection
+    ListSttModels,
+    ListActiveRuns,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -585,6 +590,15 @@ pub enum QueryResponse {
     },
     SlashCommandCatalog {
         commands: Vec<SlashCommandEntry>,
+    },
+
+    // Wave 3.4B Query Responses
+    SttModelList {
+        models: Vec<SttModelStatus>,
+    },
+    ActiveRunList {
+        runs: Vec<ActiveRunEntry>,
+        snapshot_at_ms: SafeU64,
     },
 }
 
@@ -1383,6 +1397,32 @@ pub enum CommandRequest {
         #[serde(default)]
         raw_arguments: String,
     },
+
+    // Wave 3.4B: Dual-track voice STT model lifecycle & volatile VoiceAudio transcription
+    StartSttModelDownload {
+        engine_id: SttEngineId,
+    },
+    CancelSttModelDownload {
+        engine_id: SttEngineId,
+    },
+    DeleteSttModel {
+        engine_id: SttEngineId,
+    },
+    TranscribeVoice {
+        audio_token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        engine_id: SttEngineId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language_hint: Option<String>,
+        #[serde(default)]
+        ai_polish: bool,
+    },
+    CancelVoiceTranscription {
+        audio_token: String,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -1805,6 +1845,22 @@ pub enum CommandResponse {
         command: String,
         content_digest: Sha256Hex,
     },
+
+    // Wave 3.4B Command Responses
+    SttModelDownloadStarted {
+        engine_id: SttEngineId,
+    },
+    SttModelDownloadCancelled {
+        engine_id: SttEngineId,
+    },
+    SttModelDeleted {
+        engine_id: SttEngineId,
+        freed_bytes: SafeU64,
+    },
+    VoiceTranscribed {
+        result: VoiceTranscriptionResult,
+    },
+    VoiceTranscriptionCancelled,
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -1860,6 +1916,8 @@ pub enum StreamTopic {
         group_id: Option<GroupId>,
     },
     AppUpdate,
+    SttModelDownload,
+    ActiveRuns,
 }
 
 impl StreamTopic {
@@ -1882,7 +1940,9 @@ impl StreamTopic {
             | Self::ModelSelection { .. }
             | Self::QuotaWindows { .. }
             | Self::KeepAwake
-            | Self::AppUpdate => StreamDeliveryMode::Snapshot,
+            | Self::AppUpdate
+            | Self::SttModelDownload
+            | Self::ActiveRuns => StreamDeliveryMode::Snapshot,
         }
     }
 }
@@ -1938,6 +1998,13 @@ pub enum StreamPayload {
     },
     AppUpdateProgress {
         event: AppUpdateProgressEvent,
+    },
+    SttModelProgress {
+        status: SttModelStatus,
+    },
+    ActiveRunsChanged {
+        runs: Vec<ActiveRunEntry>,
+        snapshot_at_ms: SafeU64,
     },
 }
 

@@ -96,3 +96,27 @@ pub fn matches_hash(pin: &str, hash: &[u8]) -> bool {
             .enumerate()
             .all(|(i, b)| u8::from_str_radix(&pin[2 * i..2 * i + 2], 16) == Ok(*b))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_top_level_navigation_is_always_hard_rejected() {
+        // W34B §1.3: `tauri.conf.json` widens only `frame-src` to `blob:` for sandboxed
+        // artifact iframes; top-level navigation to any `blob:` URL MUST stay hard-rejected.
+        for raw in [
+            "blob:tauri://localhost/01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+            "blob:http://localhost:1420/01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "blob:null/01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+            "blob:https://example.com/01960c1a-7b2e-7a11-8f30-aa2b3c4d5e04",
+        ] {
+            let parsed = Url::parse(raw);
+            assert!(parsed.is_ok(), "failed to parse test URL {raw}");
+            if let Ok(url) = parsed {
+                assert!(!allowed("main", "main", &url, true));
+                assert!(!allowed("main", "main", &url, false));
+            }
+        }
+    }
+}

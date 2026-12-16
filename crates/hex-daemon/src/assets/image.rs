@@ -153,6 +153,7 @@ impl Decoded {
         let max_side = match purpose {
             AttachmentPurpose::AvatarUpload => 8000,
             AttachmentPurpose::ComposerAttachment => 16384,
+            AttachmentPurpose::VoiceAudio => return Err(Error::Invalid),
         };
         if w == 0 || h == 0 || w.max(h) > max_side || w * h > 24_000_000 {
             return Err(Error::Invalid);

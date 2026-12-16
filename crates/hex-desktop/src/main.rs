@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+mod audio;
 mod bridge;
 mod composer;
 mod enrollment;
@@ -28,6 +29,7 @@ mod tray;
 mod trust;
 mod upgrade_launcher;
 mod v3;
+mod voice;
 mod wire;
 mod workspace;
 
@@ -80,6 +82,7 @@ struct Desktop {
     pending: invoke::Pending,
     notifications: native::Notifications,
     tray: tray::Tray,
+    voice: voice::VoiceState,
     cancellations: Arc<Semaphore>,
     execution: Arc<Semaphore>,
     queries: Arc<Semaphore>,
@@ -106,6 +109,7 @@ impl Desktop {
             pending: Default::default(),
             notifications: Default::default(),
             tray: Default::default(),
+            voice: Default::default(),
             cancellations: Arc::new(Semaphore::new(1)),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
@@ -357,6 +361,13 @@ async fn hex_query(
             ..
         }
     );
+    let active_runs = matches!(
+        &frame,
+        ClientFrame::Query {
+            query: hex_protocol::QueryRequest::ListActiveRuns,
+            ..
+        }
+    );
     let result = state
         .admitted_request(started, page, Lane::Query, frame)
         .await?;
@@ -371,7 +382,7 @@ async fn hex_query(
     if inbox && page == state.page() {
         state.notifications.post(app, &result, page);
     }
-    if (inbox || sessions) && page == state.page() {
+    if (inbox || sessions || active_runs) && page == state.page() {
         state.tray.update(&result);
     }
     Ok(result)
@@ -404,6 +415,15 @@ fn submit(
         state.listeners.emit(&window, page, &audience, frame)?;
         if stream_page == Some(page) {
             state.notifications.post(app, frame, page);
+            if matches!(
+                frame,
+                ServerFrame::StreamEvent {
+                    payload: hex_protocol::StreamPayload::ActiveRunsChanged { .. },
+                    ..
+                }
+            ) {
+                state.tray.update(frame);
+            }
         }
         Ok(None)
     }
@@ -545,6 +565,8 @@ fn main() -> tauri::Result<()> {
                     && trust::navigation(view, payload.url());
                 state.loaded.store(ready, Ordering::Release);
                 if !ready {
+                    audio::stop_all();
+                    state.voice.clear_inflight();
                     state.clear_prepared_upgrade();
                     if state.navigate() {
                         #[cfg(target_os = "macos")]
@@ -571,6 +593,8 @@ fn main() -> tauri::Result<()> {
         }
         if let RunEvent::Exit = event {
             let state = app.state::<Desktop>();
+            audio::stop_all();
+            state.voice.clear_inflight();
             state.host.begin_close();
             state.shortcut.release(app);
             tauri::async_runtime::block_on(async {

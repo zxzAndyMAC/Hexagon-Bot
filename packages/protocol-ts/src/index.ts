@@ -23,10 +23,12 @@ import type {
   StorageCleanupTarget,
   StreamDeliveryMode,
   StreamTopic,
+  SttEngineId,
   SubscriptionId,
   TextHighlightRange,
   TurnId,
   UiResumeState,
+  VoiceSettings,
   WorkspaceScopeId,
 } from "./bindings";
 
@@ -125,6 +127,66 @@ export const MAX_SLASH_COMMAND_EXPANDED_BYTES = 24_576 as const;
 export const MAX_ECOSYSTEM_SELECTED_ITEMS = 128 as const;
 export const MAX_STORAGE_CLEANUP_TARGETS = 16 as const;
 
+// Wave 3.4B voice STT & Active Runs bounds
+export const MAX_VOICE_AUDIO_BYTES = 10_485_760 as const;
+export const MAX_VOICE_DURATION_MS = 300_000 as const;
+export const MAX_VOICE_CUSTOM_HOTWORDS = 50 as const;
+export const MAX_VOICE_HOTWORD_BYTES = 64 as const;
+export const MAX_VOICE_TRANSCRIPT_BYTES = 16_384 as const;
+export const MAX_VOICE_LANGUAGE_HINT_BYTES = 16 as const;
+export const MAX_ACTIVE_RUNS = 64 as const;
+export const MAX_ACTIVE_RUNS_FRAME_BYTES = 16_384 as const;
+export const VOICE_LANGUAGE_HINTS = [
+  "auto",
+  "zh",
+  "zh-CN",
+  "zh-TW",
+  "en",
+  "ja",
+  "es",
+  "pt",
+  "fr",
+  "ko",
+  "de",
+] as const;
+
+const VOICE_LANGUAGE_HINT_SET: ReadonlySet<string> = new Set(VOICE_LANGUAGE_HINTS);
+const VOICE_AUDIO_TOKEN_RE = /^[A-Za-z0-9_-]{1,256}$/;
+
+export function isValidVoiceLanguageHint(hint: string): boolean {
+  return (
+    utf8ByteLength(hint) <= MAX_VOICE_LANGUAGE_HINT_BYTES &&
+    VOICE_LANGUAGE_HINT_SET.has(hint)
+  );
+}
+
+function assertValidVoiceSettings(voice: VoiceSettings, fieldPrefix: string): void {
+  if (voice.language_hint !== undefined && !isValidVoiceLanguageHint(voice.language_hint)) {
+    throw new RangeError(`Invalid ${fieldPrefix}.language_hint: ${voice.language_hint}`);
+  }
+  const hotwords = voice.custom_hotwords ?? [];
+  if (hotwords.length > MAX_VOICE_CUSTOM_HOTWORDS) {
+    throw new RangeError(
+      `${fieldPrefix}.custom_hotwords exceeds max count ${MAX_VOICE_CUSTOM_HOTWORDS}`,
+    );
+  }
+  for (const word of hotwords) {
+    if (
+      word.trim().length === 0 ||
+      utf8ByteLength(word) > MAX_VOICE_HOTWORD_BYTES ||
+      hasAnyControlChar(word)
+    ) {
+      throw new RangeError(`Invalid ${fieldPrefix}.custom_hotwords entry`);
+    }
+  }
+}
+
+function assertValidAudioToken(token: string, fieldName: string): void {
+  if (!VOICE_AUDIO_TOKEN_RE.test(token)) {
+    throw new RangeError(`Invalid ${fieldName}: expected 1..=256 ASCII token characters`);
+  }
+}
+
 const CLIENT_FRAME_TYPES = new Set<ClientFrame["type"]>([
   "ping",
   "query",
@@ -161,6 +223,8 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "quota_windows":
     case "keep_awake":
     case "app_update":
+    case "stt_model_download":
+    case "active_runs":
       return "snapshot";
   }
 }
@@ -692,6 +756,109 @@ export function createPreviewConfigBackupImportFrame(
   });
 }
 
+/** Builds a `list_stt_models` query frame. */
+export function createListSttModelsFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "list_stt_models" });
+}
+
+/** Builds a `list_active_runs` query frame. */
+export function createListActiveRunsFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "list_active_runs" });
+}
+
+/** Builds a `start_stt_model_download` command frame. */
+export function createStartSttModelDownloadFrame(
+  requestId: RequestId,
+  engineId: SttEngineId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "start_stt_model_download",
+    engine_id: engineId,
+  });
+}
+
+/** Builds a `cancel_stt_model_download` command frame. */
+export function createCancelSttModelDownloadFrame(
+  requestId: RequestId,
+  engineId: SttEngineId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "cancel_stt_model_download",
+    engine_id: engineId,
+  });
+}
+
+/** Builds a `delete_stt_model` command frame. */
+export function createDeleteSttModelFrame(
+  requestId: RequestId,
+  engineId: SttEngineId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "delete_stt_model",
+    engine_id: engineId,
+  });
+}
+
+/** Builds a `transcribe_voice` command frame referencing a host-staged `audio_token`. */
+export function createTranscribeVoiceFrame(
+  requestId: RequestId,
+  audioToken: string,
+  engineId: SttEngineId,
+  options?: {
+    sessionId?: SessionId | null;
+    workspaceScopeId?: WorkspaceScopeId | null;
+    languageHint?: string | null;
+    aiPolish?: boolean;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "transcribe_voice",
+    audio_token: audioToken,
+    engine_id: engineId,
+    ...(options?.sessionId !== undefined && options.sessionId !== null
+      ? { session_id: options.sessionId }
+      : {}),
+    ...(options?.workspaceScopeId !== undefined && options.workspaceScopeId !== null
+      ? { workspace_scope_id: options.workspaceScopeId }
+      : {}),
+    ...(options?.languageHint !== undefined && options.languageHint !== null
+      ? { language_hint: options.languageHint }
+      : {}),
+    ...(options?.aiPolish !== undefined ? { ai_polish: options.aiPolish } : {}),
+  });
+}
+
+/** Builds a `cancel_voice_transcription` command frame. */
+export function createCancelVoiceTranscriptionFrame(
+  requestId: RequestId,
+  audioToken: string,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "cancel_voice_transcription",
+    audio_token: audioToken,
+  });
+}
+
+/** Builds a `stt_model_download` snapshot stream subscription frame. */
+export function createSttModelDownloadSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(subscriptionId, { kind: "stt_model_download" }, sinceSeq);
+}
+
+/** Builds an `active_runs` snapshot stream subscription frame. */
+export function createActiveRunsSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(subscriptionId, { kind: "active_runs" }, sinceSeq);
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -1005,38 +1172,42 @@ export function encodeClientFrame(frame: ClientFrame): string {
       frame.command.lifecycle_hook !== null
     ) {
       assertSafeU64(frame.command.lifecycle_hook.timeout_ms, "lifecycle_hook.timeout_ms");
-    } else if (
-      frame.command.op === "update_app_settings" &&
-      frame.command.patch.spend_guardrails !== undefined &&
-      frame.command.patch.spend_guardrails !== null
-    ) {
-      const guardrails = frame.command.patch.spend_guardrails;
+    } else if (frame.command.op === "update_app_settings") {
       if (
-        guardrails.daily_warn_micro_usd !== undefined &&
-        guardrails.daily_warn_micro_usd !== null
+        frame.command.patch.spend_guardrails !== undefined &&
+        frame.command.patch.spend_guardrails !== null
       ) {
-        assertSafeU64(
-          guardrails.daily_warn_micro_usd,
-          "patch.spend_guardrails.daily_warn_micro_usd",
-        );
+        const guardrails = frame.command.patch.spend_guardrails;
+        if (
+          guardrails.daily_warn_micro_usd !== undefined &&
+          guardrails.daily_warn_micro_usd !== null
+        ) {
+          assertSafeU64(
+            guardrails.daily_warn_micro_usd,
+            "patch.spend_guardrails.daily_warn_micro_usd",
+          );
+        }
+        if (
+          guardrails.daily_hard_cap_micro_usd !== undefined &&
+          guardrails.daily_hard_cap_micro_usd !== null
+        ) {
+          assertSafeU64(
+            guardrails.daily_hard_cap_micro_usd,
+            "patch.spend_guardrails.daily_hard_cap_micro_usd",
+          );
+        }
+        if (
+          guardrails.monthly_hard_cap_micro_usd !== undefined &&
+          guardrails.monthly_hard_cap_micro_usd !== null
+        ) {
+          assertSafeU64(
+            guardrails.monthly_hard_cap_micro_usd,
+            "patch.spend_guardrails.monthly_hard_cap_micro_usd",
+          );
+        }
       }
-      if (
-        guardrails.daily_hard_cap_micro_usd !== undefined &&
-        guardrails.daily_hard_cap_micro_usd !== null
-      ) {
-        assertSafeU64(
-          guardrails.daily_hard_cap_micro_usd,
-          "patch.spend_guardrails.daily_hard_cap_micro_usd",
-        );
-      }
-      if (
-        guardrails.monthly_hard_cap_micro_usd !== undefined &&
-        guardrails.monthly_hard_cap_micro_usd !== null
-      ) {
-        assertSafeU64(
-          guardrails.monthly_hard_cap_micro_usd,
-          "patch.spend_guardrails.monthly_hard_cap_micro_usd",
-        );
+      if (frame.command.patch.voice !== undefined && frame.command.patch.voice !== null) {
+        assertValidVoiceSettings(frame.command.patch.voice, "patch.voice");
       }
     } else if (frame.command.op === "save_ui_resume_state") {
       const state = frame.command.state;
@@ -1146,6 +1317,32 @@ export function encodeClientFrame(frame: ClientFrame): string {
       if (utf8ByteLength(rawArgs) > 16_384 || hasIllegalDraftControlChar(rawArgs)) {
         throw new RangeError("Invalid expand_slash_command.raw_arguments");
       }
+    } else if (frame.command.op === "transcribe_voice") {
+      assertValidAudioToken(frame.command.audio_token, "transcribe_voice.audio_token");
+      if (frame.command.session_id !== undefined && frame.command.session_id !== null) {
+        assertValidSessionIdField(frame.command.session_id, "transcribe_voice.session_id");
+      }
+      if (
+        frame.command.workspace_scope_id !== undefined &&
+        frame.command.workspace_scope_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.command.workspace_scope_id,
+          "transcribe_voice.workspace_scope_id",
+        );
+      }
+      if (frame.command.language_hint !== undefined && frame.command.language_hint !== null) {
+        if (!isValidVoiceLanguageHint(frame.command.language_hint)) {
+          throw new RangeError(
+            `Invalid transcribe_voice.language_hint: ${frame.command.language_hint}`,
+          );
+        }
+      }
+    } else if (frame.command.op === "cancel_voice_transcription") {
+      assertValidAudioToken(
+        frame.command.audio_token,
+        "cancel_voice_transcription.audio_token",
+      );
     }
   }
   return JSON.stringify(frame);

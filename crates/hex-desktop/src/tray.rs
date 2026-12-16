@@ -5,10 +5,12 @@ use crate::{
     native::text,
     reveal, shortcut,
 };
-use hex_protocol::{QueryRequest as Q, QueryResponse as S, ServerFrame};
+use hex_protocol::{
+    ActiveRunEntry, QueryRequest as Q, QueryResponse as S, ServerFrame, StreamPayload,
+};
 use std::{
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
@@ -23,6 +25,7 @@ use tauri::{
 pub struct Tray {
     summary: OnceLock<MenuItem<tauri::Wry>>,
     active: AtomicUsize,
+    active_tool: Mutex<Option<String>>,
     pub close: AtomicBool,
     refreshing: AtomicBool,
     pending: AtomicBool,
@@ -56,16 +59,62 @@ impl Tray {
             needs.load(Ordering::Acquire),
         )
     }
+    fn current_tool(&self) -> Option<String> {
+        let guard = match self.active_tool.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clone()
+    }
+    fn set_active_runs(&self, runs: &[ActiveRunEntry]) {
+        self.active.store(runs.len(), Ordering::Release);
+        let tool = runs.iter().find_map(|run| {
+            run.current_tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                .map(|name| name.chars().take(48).collect::<String>())
+        });
+        let mut guard = match self.active_tool.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = tool;
+    }
+    pub(crate) fn format_summary(&self, active: usize, needs: usize) -> Option<String> {
+        let base = text::current().tray((&active, &needs)).ok()?;
+        if active > 0
+            && let Some(tool) = self.current_tool()
+        {
+            return Some(format!("{base} · {tool}"));
+        }
+        Some(base)
+    }
     pub fn update(&self, frame: &ServerFrame) {
         match frame {
             ServerFrame::QueryResult {
                 result: S::SessionList { sessions },
                 ..
             } => {
-                self.active.store(
-                    sessions.iter().filter(|s| s.is_running).count(),
-                    Ordering::Release,
-                );
+                let running = sessions.iter().filter(|s| s.is_running).count();
+                self.active.store(running, Ordering::Release);
+                if running == 0 {
+                    let mut guard = match self.active_tool.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *guard = None;
+                }
+            }
+            ServerFrame::QueryResult {
+                result: S::ActiveRunList { runs, .. },
+                ..
+            }
+            | ServerFrame::StreamEvent {
+                payload: StreamPayload::ActiveRunsChanged { runs, .. },
+                ..
+            } => {
+                self.set_active_runs(runs);
             }
             ServerFrame::QueryResult {
                 result: S::NeedsYouList { .. },
@@ -89,7 +138,7 @@ impl Tray {
                 #[cfg(target_os = "macos")]
                 crate::native::Native::badge(count);
                 if let Some(item) = state.tray.summary.get()
-                    && let Ok(label) = text::current().tray((&active, &count))
+                    && let Some(label) = state.tray.format_summary(active, count)
                 {
                     let _ = item.set_text(label);
                 }
@@ -119,6 +168,7 @@ pub fn refresh(app: &AppHandle) {
                 limit: None,
                 include_archived: false,
             },
+            Q::ListActiveRuns,
             Q::ListNeedsYou {
                 workspace_scope_id: None,
                 include_resolved: false,

@@ -38,6 +38,7 @@ pub(crate) struct Pending {
     permissions: Gate,
     cli: Gate,
     connector: Gate,
+    voice: Gate,
     subscribe: Gate,
     unsubscribe: Gate,
 }
@@ -49,6 +50,7 @@ impl Default for Pending {
             permissions: Gate::default(),
             cli: Gate::default(),
             connector: Gate::default(),
+            voice: Gate::new(4),
             subscribe: Gate::new(streams::MAX_STREAMS),
             unsubscribe: Gate::new(streams::MAX_STREAMS),
         }
@@ -173,6 +175,346 @@ fn empty(body: &tauri::ipc::InvokeBody) -> Result<()> {
     invoke_args::<Empty>(body).map(|_| ())
 }
 
+pub(crate) const MAX_EXPORT_ARTIFACT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_EXPORT_BASE64_BYTES: usize = 14 * 1024 * 1024;
+const MAX_EXTERNAL_HTTPS_URL_BYTES: usize = 2_048;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ArtifactExportKind {
+    Html,
+    Svg,
+    Png,
+    Md,
+    Csv,
+    Json,
+}
+
+impl ArtifactExportKind {
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Html => "html",
+            Self::Svg => "svg",
+            Self::Png => "png",
+            Self::Md => "md",
+            Self::Csv => "csv",
+            Self::Json => "json",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Html => "HTML",
+            Self::Svg => "SVG",
+            Self::Png => "PNG Image",
+            Self::Md => "Markdown",
+            Self::Csv => "CSV",
+            Self::Json => "JSON",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ArtifactExportEncoding {
+    #[default]
+    Utf8,
+    Base64,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExportArtifactArgs {
+    pub kind: ArtifactExportKind,
+    #[serde(alias = "filename_suggested")]
+    pub filename_suggested: String,
+    pub content: String,
+    #[serde(default)]
+    pub encoding: ArtifactExportEncoding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ExportArtifactResult {
+    pub saved: bool,
+    pub byte_len: SafeU64,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OpenExternalHttpsArgs {
+    pub href: String,
+}
+
+pub(crate) fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
+    if input.is_empty() || input.len() > MAX_EXPORT_BASE64_BYTES || !input.len().is_multiple_of(4) {
+        return Err(invalid());
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == bytes.len();
+        let a = val(chunk[0]).ok_or_else(invalid)?;
+        let b = val(chunk[1]).ok_or_else(invalid)?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if (b & 0x0f) != 0 {
+                    return Err(invalid());
+                }
+                out.push((a << 2) | (b >> 4));
+            }
+            (c_raw, b'=') if is_last => {
+                let c = val(c_raw).ok_or_else(invalid)?;
+                if (c & 0x03) != 0 {
+                    return Err(invalid());
+                }
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+            }
+            (c_raw, d_raw) => {
+                let c = val(c_raw).ok_or_else(invalid)?;
+                let d = val(d_raw).ok_or_else(invalid)?;
+                out.push((a << 2) | (b >> 4));
+                out.push((b << 4) | (c >> 2));
+                out.push((c << 6) | d);
+            }
+        }
+        if out.len() > MAX_EXPORT_ARTIFACT_BYTES {
+            return Err(invalid());
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn sanitize_export_filename(suggested: &str, kind: ArtifactExportKind) -> String {
+    let ext = kind.extension();
+    let raw_base = suggested.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if raw_base.starts_with('.') && !files::safe(raw_base) {
+        return format!("artifact.{ext}");
+    }
+    let cleaned: String = raw_base
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '\0'))
+        .take(120)
+        .collect();
+    if cleaned.is_empty() || !files::safe(&cleaned) {
+        return format!("artifact.{ext}");
+    }
+    let candidate = if cleaned
+        .rsplit_once('.')
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext))
+    {
+        cleaned
+    } else {
+        format!("{cleaned}.{ext}")
+    };
+    if files::safe(&candidate) {
+        candidate
+    } else {
+        format!("artifact.{ext}")
+    }
+}
+
+pub(crate) fn prepare_export_payload(args: &ExportArtifactArgs) -> Result<(String, Vec<u8>)> {
+    let bytes = match (args.kind, args.encoding) {
+        (ArtifactExportKind::Png, ArtifactExportEncoding::Utf8) => return Err(invalid()),
+        (_, ArtifactExportEncoding::Utf8) => {
+            if args.content.is_empty() || args.content.len() > MAX_EXPORT_ARTIFACT_BYTES {
+                return Err(invalid());
+            }
+            args.content.as_bytes().to_vec()
+        }
+        (_, ArtifactExportEncoding::Base64) => decode_base64_strict(&args.content)?,
+    };
+    if bytes.is_empty() || bytes.len() > MAX_EXPORT_ARTIFACT_BYTES {
+        return Err(invalid());
+    }
+    if args.kind == ArtifactExportKind::Png
+        && !bytes.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10])
+    {
+        return Err(invalid());
+    }
+    Ok((
+        sanitize_export_filename(&args.filename_suggested, args.kind),
+        bytes,
+    ))
+}
+
+pub(crate) fn write_artifact_atomic_0600(dest: &std::path::Path, bytes: &[u8]) -> Result<SafeU64> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+    };
+    if !dest.is_absolute() || bytes.is_empty() || bytes.len() > MAX_EXPORT_ARTIFACT_BYTES {
+        return Err(denied());
+    }
+    let Some(parent) = dest.parent() else {
+        return Err(denied());
+    };
+    let parent_meta = fs::symlink_metadata(parent).map_err(|_| denied())?;
+    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
+        return Err(denied());
+    }
+    if let Ok(existing) = fs::symlink_metadata(dest)
+        && (existing.file_type().is_symlink() || existing.is_dir())
+    {
+        return Err(denied());
+    }
+    let tmp_name = format!(".hex-artifact-{}.tmp", uuid::Uuid::now_v7());
+    let tmp_path = parent.join(&tmp_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(&tmp_path)
+        .map_err(|_| denied())?;
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(unavailable());
+    }
+    drop(file);
+    if fs::rename(&tmp_path, dest).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(unavailable());
+    }
+    SafeU64::new(bytes.len() as u64).map_err(|_| invalid())
+}
+
+#[cfg(target_os = "macos")]
+async fn save_artifact_panel(
+    view: &tauri::WebviewWindow,
+    page: u64,
+    file_name: String,
+    kind: ArtifactExportKind,
+) -> Result<Option<std::path::PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let parent = view.clone();
+    view.run_on_main_thread(move || {
+        let state = parent.state::<Desktop>();
+        if workspace::valid_document(&parent, &state, page) {
+            let panel = rfd::AsyncFileDialog::new()
+                .set_parent(&parent)
+                .set_file_name(&file_name)
+                .add_filter(kind.label(), &[kind.extension()])
+                .save_file();
+            drop(tauri::async_runtime::spawn(async move {
+                let _ = tx.send(panel.await.map(|f| f.path().to_owned()));
+            }));
+        }
+    })
+    .map_err(|_| unavailable())?;
+    rx.await.map_err(|_| unavailable())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn save_artifact_panel(
+    _: &tauri::WebviewWindow,
+    _: u64,
+    _: String,
+    _: ArtifactExportKind,
+) -> Result<Option<std::path::PathBuf>> {
+    Err(ProtocolError::new(
+        ErrorCode::Unsupported,
+        "Native save dialog unavailable",
+    ))
+}
+
+async fn export_artifact(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: ExportArtifactArgs,
+) -> Result<ExportArtifactResult> {
+    let (safe_name, bytes) = prepare_export_payload(&args)?;
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let _permit = state.selection.try_acquire().map_err(|_| busy())?;
+    let Some(dest) = save_artifact_panel(&view, page, safe_name, args.kind).await? else {
+        return Ok(ExportArtifactResult {
+            saved: false,
+            byte_len: SafeU64::ZERO,
+        });
+    };
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let byte_len = files::blocking(move || write_artifact_atomic_0600(&dest, &bytes)).await??;
+    Ok(ExportArtifactResult {
+        saved: true,
+        byte_len,
+    })
+}
+
+pub(crate) fn validate_external_https_url(raw: &str) -> Result<tauri::Url> {
+    if raw.is_empty()
+        || raw.len() > MAX_EXTERNAL_HTTPS_URL_BYTES
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(denied());
+    }
+    let url = tauri::Url::parse(raw).map_err(|_| denied())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url
+            .host_str()
+            .is_some_and(|h| !h.is_empty() && !h.ends_with('.'))
+    {
+        return Err(denied());
+    }
+    Ok(url)
+}
+
+async fn open_external_https(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: OpenExternalHttpsArgs,
+) -> Result<()> {
+    let url = validate_external_https_url(&args.href)?;
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let target = url.to_string();
+        let ok = files::blocking(move || {
+            std::process::Command::new("/usr/bin/open")
+                .arg("--")
+                .arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .await?;
+        ok.then_some(()).ok_or_else(unavailable)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err(ProtocolError::new(
+            ErrorCode::Unsupported,
+            "External HTTPS open is supported on macOS only",
+        ))
+    }
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
         tauri::generate_handler![protocol_version];
@@ -273,6 +615,66 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                     }
                     upgrade_launcher::apply_restart(window.app_handle().clone(), &state, page, req)
                         .await
+                })
+            }
+            "hex_voice_start_capture" => {
+                if empty(body).is_err() {
+                    invoke.resolver.reject(invalid());
+                    return true;
+                }
+                respond(
+                    invoke.resolver,
+                    state.pending.voice.enter(),
+                    |_| async move { voice::start_capture(window, page).await },
+                )
+            }
+            "hex_voice_stop_and_transcribe" => {
+                let args: voice::StopAndTranscribeArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(
+                    invoke.resolver,
+                    state.pending.voice.enter(),
+                    |_| async move { voice::stop_and_transcribe(window, page, args).await },
+                )
+            }
+            "hex_voice_cancel_capture" => {
+                if empty(body).is_err() {
+                    invoke.resolver.reject(invalid());
+                    return true;
+                }
+                respond(
+                    invoke.resolver,
+                    state.pending.voice.enter(),
+                    |_| async move { voice::cancel_capture(window, page).await },
+                )
+            }
+            "hex_export_artifact" => {
+                let args: ExportArtifactArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    export_artifact(window, page, args).await
+                })
+            }
+            "hex_open_external_https" => {
+                let args: OpenExternalHttpsArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    open_external_https(window, page, args).await
                 })
             }
             "hex_read_third_party_notices" => {

@@ -16,6 +16,7 @@ use specta::Type;
 use crate::harness_mcp::AutonomyTier;
 use crate::model_services::ModelRoute;
 use crate::primitives::SafeU64;
+use crate::w34b_ops::VoiceSettings;
 
 /// Update check frequency policy stored in global [`AppSettings`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -141,6 +142,9 @@ pub struct AppSettings {
     pub preferred_editor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<String>,
+    /// Global dual-track voice STT preferences (Wave 3.4B, additive default).
+    #[serde(default)]
+    pub voice: VoiceSettings,
 }
 
 const fn default_true() -> bool {
@@ -173,6 +177,7 @@ impl Default for AppSettings {
             launch_at_login: false,
             preferred_editor: None,
             preferred_terminal: None,
+            voice: VoiceSettings::default(),
         }
     }
 }
@@ -216,4 +221,6 @@ pub struct AppSettingsPatch {
     pub preferred_editor: Option<OptionalStringPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<OptionalStringPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceSettings>,
 }

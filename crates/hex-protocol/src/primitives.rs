@@ -362,6 +362,7 @@ define_string_id!(
 pub enum AttachmentPurpose {
     ComposerAttachment,
     AvatarUpload,
+    VoiceAudio,
 }
 
 /// Logical execution host identity (Phase 2 seam; always `LocalHost` in Phase 1).
