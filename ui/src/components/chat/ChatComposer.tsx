@@ -137,9 +137,11 @@ export function ChatComposer(props: ChatComposerProps) {
   const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
   const expandSlashCommand = useAppStore((s) => s.expandSlashCommand)
   const createNewSession = useAppStore((s) => s.createNewSession)
-  const activeSessionTarget = useAppStore((s) =>
-    sessionId ? (s.sessions.find((item) => item.session_id === sessionId)?.target ?? null) : null,
-  )
+  const directBotId = useAppStore((s) => {
+    if (!sessionId) return null
+    const target = s.sessions.find((item) => item.session_id === sessionId)?.target
+    return target?.kind === 'direct_bot' ? target.bot_id : null
+  })
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
@@ -186,8 +188,7 @@ export function ChatComposer(props: ChatComposerProps) {
   }, [sessionId])
 
   const workspaceScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
-  const activeBotId: BotId | null =
-    !activeGroup && activeSessionTarget?.kind === 'direct_bot' ? activeSessionTarget.bot_id : null
+  const activeBotId: BotId | null = activeGroup ? null : directBotId
   useEffect(() => {
     void refreshSlashCommands(workspaceScopeId, activeBotId)
   }, [workspaceScopeId, activeBotId, refreshSlashCommands])

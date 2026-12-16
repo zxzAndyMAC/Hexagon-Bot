@@ -69,6 +69,8 @@ import type {
   TurnDiffSnapshot,
   TurnId,
   UpgradeStatusSnapshot,
+  UsageAttributionDimension,
+  UsageReport,
   WorkspaceFileEntry,
   WorkspaceScope,
   WorkspaceScopeId,
@@ -213,6 +215,7 @@ export interface ServicesSlice {
   quotaWindows: QuotaWindow[]
   quotaObservedAtMs: SafeU64 | null
   quotaRefreshing: boolean
+  lastBackendModelUsageReport: UsageReport | null
   keepAwakeState: KeepAwakeState | null
   backendUpdates: BackendUpdateInfo[]
   backendUpdatePlans: Record<BackendId, BackendUpdatePlan | null>
@@ -238,6 +241,7 @@ export interface ServicesSlice {
   connectConnector: (kind: ConnectorKind, scopes: string[], connectorId?: ConnectorId | null) => Promise<ConnectorView | null>
   disconnectConnector: (connectorId: ConnectorId, expectedRev: SafeU64) => Promise<boolean>
   refreshQuotaWindows: (backendId?: BackendId | null, opts?: { forceRefresh?: boolean }) => Promise<void>
+  cacheBackendModelUsageReport: (report: UsageReport | null, dimension?: UsageAttributionDimension) => void
   refreshKeepAwake: () => Promise<void>
   setKeepAwakeMode: (mode: KeepAwakeMode, ttlMs?: SafeU64 | null, reason?: string | null) => Promise<boolean>
   refreshBackendUpdates: (backendId?: BackendId | null) => Promise<void>

@@ -1,5 +1,5 @@
 // Pure Wave 3.4A upgrade error classification & recovery checkpoint helpers (keeps upgradeOpsSlice <= 460L).
-import type { RecoveryQueueSnapshot, UpgradeRollbackReason } from '@hexagon/protocol-ts'
+import type { RecoveryQueueSnapshot, UpgradeRollbackReason, UpgradeStatusSnapshot } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { normalizeProtocolError } from '@/transport'
 
@@ -84,6 +84,27 @@ export function mapRollbackReasonToUiError(
     restoredVersion,
     technicalDetail,
   }
+}
+
+export function projectIdleStageFromStatus(
+  status: UpgradeStatusSnapshot | null,
+  downloadSuppressed = false,
+): { stage: AppUpdateUiStage; error: AppUpdateUiError | null } | null {
+  if (!status) return null
+  const phase = status.phase
+  if (phase.kind === 'staged_verified') {
+    return { stage: 'ready_manual', error: null }
+  }
+  if (phase.kind === 'downloading' && !downloadSuppressed) {
+    return { stage: 'downloading', error: null }
+  }
+  if (phase.kind === 'rolled_back') {
+    return {
+      stage: 'error',
+      error: mapRollbackReasonToUiError(phase.restored_version, phase.reason),
+    }
+  }
+  return null
 }
 
 export function countFailClosedRecoveryEntries(queue: RecoveryQueueSnapshot | null): number {

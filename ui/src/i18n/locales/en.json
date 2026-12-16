@@ -1236,6 +1236,7 @@
     "windowsHeading": "Provider Quota & Pricing",
     "paygBadge": "Pay-as-you-go",
     "paygTodaySpend": "Pay-as-you-go · Today {{amount}}",
+    "paygWindowSpend": "Pay-as-you-go · {{window}} {{amount}}",
     "priceUnknownTokensOnly": "Price unknown · Tokens only",
     "signedOutHint": "Signed out — sign in to view quota",
     "apiUnavailableHint": "Quota API unavailable",

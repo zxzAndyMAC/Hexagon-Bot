@@ -3,11 +3,13 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { QueryResponse } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { useAppStore } from './store'
 import { DemoTransport } from './transport/demoTransport'
 import { TooltipProvider } from './components/ui/tooltip'
 import { StorageMemoryPanel } from './components/settings/StorageMemoryPanel'
+import { ConfigBackupPanel } from './components/settings/ConfigBackupPanel'
 import { AuditLogPanel } from './components/settings/AuditLogPanel'
 import { AboutLicensesPanel } from './components/settings/AboutLicensesPanel'
 import { EcosystemImportPanel } from './components/settings/EcosystemImportPanel'
@@ -136,6 +138,75 @@ describe('W34A Pillar 3: Storage, Dual-Layer Memory & Keyless Config Backup', ()
     })
     await flush()
     expect(useAppStore.getState().configBackupPreview).toBeNull()
+  })
+
+  it('discards stale slow preview after payload edit and routes mismatched applyConfigBackupImport fail-closed via nativeCommand', async () => {
+    const origQuery = demo.query.bind(demo)
+    let resolveSlowPreview!: (val: QueryResponse) => void
+    vi.spyOn(demo, 'query').mockImplementation((req) => {
+      if (req.op === 'preview_config_backup_import') {
+        return new Promise<QueryResponse>((resolve) => {
+          resolveSlowPreview = resolve
+        })
+      }
+      return origQuery(req)
+    })
+    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
+
+    await renderNode(<ConfigBackupPanel />)
+    await flush()
+
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-backup-toggle-import-btn]')!.click()
+    })
+    const payloadTa = container!.querySelector<HTMLTextAreaElement>('[data-backup-payload-input]')!
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+    await act(async () => {
+      setter.call(payloadTa, '{"version":1,"bots":[]}')
+      payloadTa.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+
+    // Start slow preview, then edit payload before slow preview resolves
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-backup-preview-btn]')!.click()
+    })
+    await act(async () => {
+      setter.call(payloadTa, '{"version":1,"bots":[{"id":"tampered"}]}')
+      payloadTa.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => {
+      resolveSlowPreview({
+        op: 'config_backup_preview',
+        preview: {
+          valid: true,
+          settings_changes: 0,
+          bots_added: 0,
+          groups_added: 0,
+          chains_added: 0,
+          services_added: 0,
+          requires_host_approval: false,
+          warnings: [],
+        },
+      })
+      await Promise.resolve()
+    })
+    await flush()
+
+    expect(useAppStore.getState().configBackupPreview).toBeNull()
+    const confirmBtn = container!.querySelector<HTMLButtonElement>('[data-backup-confirm-import-btn]')!
+    expect(confirmBtn.getAttribute('aria-disabled')).toBe('true')
+    await act(async () => {
+      confirmBtn.click()
+    })
+    expect(nativeSpy).not.toHaveBeenCalled()
+
+    // Calling applyConfigBackupImport with mismatched payload must fail-closed through nativeCommand
+    await act(async () => {
+      await useAppStore.getState().applyConfigBackupImport('{"version":1,"bots":[{"id":"tampered"}]}', 'merge')
+    })
+    expect(nativeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ op: 'apply_config_backup_import', mode: 'merge' }),
+    )
   })
 })
 

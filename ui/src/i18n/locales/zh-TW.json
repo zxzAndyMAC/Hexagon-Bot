@@ -1236,6 +1236,7 @@
     "windowsHeading": "供應商配額與費率",
     "paygBadge": "按量計費",
     "paygTodaySpend": "按量計費 · 今日實耗 {{amount}}",
+    "paygWindowSpend": "按量計費 · 近 {{window}} 實耗 {{amount}}",
     "priceUnknownTokensOnly": "價格未知 · 僅計 Token",
     "signedOutHint": "未登入 — 登入後顯示額度",
     "apiUnavailableHint": "供應商未開放額度介面",

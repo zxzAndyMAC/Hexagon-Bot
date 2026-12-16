@@ -1236,6 +1236,7 @@
     "windowsHeading": "プロバイダー枠と料金",
     "paygBadge": "従量課金",
     "paygTodaySpend": "従量課金 · 本日 {{amount}}",
+    "paygWindowSpend": "従量課金 · {{window}} {{amount}}",
     "priceUnknownTokensOnly": "価格不明 · トークンのみ",
     "signedOutHint": "未ログイン — ログインで枠を表示",
     "apiUnavailableHint": "枠 API 未公開",

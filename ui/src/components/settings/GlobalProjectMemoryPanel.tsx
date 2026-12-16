@@ -185,6 +185,16 @@ export function GlobalProjectMemoryPanel() {
                     <Input
                       value={editDraft}
                       onChange={(e) => setEditDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleSaveEdit(entry)
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault()
+                          e.stopPropagation()
+                          setEditingId(null)
+                        }
+                      }}
                       data-memory-edit-input={entry.memory_id}
                       className="h-7 flex-1 text-[12px]"
                     />

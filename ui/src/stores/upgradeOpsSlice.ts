@@ -13,6 +13,7 @@ import {
   classifyUpgradeError,
   countFailClosedRecoveryEntries,
   mapRollbackReasonToUiError,
+  projectIdleStageFromStatus,
   type AppUpdateChannel,
   type AppUpdateUiError,
   type AppUpdateUiStage,
@@ -50,6 +51,7 @@ export interface UpgradeOpsSlice {
   startAppUpdateDownload: () => Promise<boolean>
   cancelAppUpdateDownload: () => Promise<void>
   onAppUpdateProgressEvent: (event: AppUpdateProgressEvent) => void
+  syncUpgradeStageFromStatus: (status: UpgradeStatusSnapshot | null) => void
   cancelAppUpdateCountdown: () => void
   executeAppUpdateRestart: () => Promise<boolean>
   hydratePostRestartResume: (opts?: { userNavigated?: boolean; restoredVersion?: string }) => Promise<void>
@@ -71,6 +73,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
   let restartStageTimer: ReturnType<typeof setTimeout> | null = null
   let lastProgressSample: { bytes: number; ts: number } | null = null
   let countdownCancelled = false
+  let downloadSuppressed = false
 
   const clearUpgradeTimers = () => {
     if (verifiedTimer) {
@@ -177,6 +180,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
 
       clearUpgradeTimers()
       countdownCancelled = false
+      downloadSuppressed = false
       lastProgressSample = { bytes: 0, ts: Date.now() }
       set({
         appUpdateStage: 'downloading',
@@ -204,6 +208,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
       const client = get().client
       clearUpgradeTimers()
       countdownCancelled = true
+      downloadSuppressed = true
       lastProgressSample = null
       try {
         const res = await client.command({ op: 'cancel_app_update' })
@@ -234,6 +239,9 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
       lastProgressSample = { bytes: event.downloaded_bytes, ts: now }
 
       const phase = event.status.phase
+      if (downloadSuppressed && (phase.kind === 'downloading' || phase.kind === 'staged_verified')) {
+        return
+      }
       if (phase.kind === 'downloading') {
         set({
           upgradeStatus: event.status,
@@ -246,6 +254,17 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
       }
       if (phase.kind === 'staged_verified') {
         const curStage = get().appUpdateStage
+        if (countdownCancelled) {
+          set({
+            upgradeStatus: event.status,
+            appUpdateProgress: event,
+            appUpdateSpeedBps: speedBps,
+            appUpdateError: null,
+            appUpdateCountdownSec: null,
+            appUpdateStage: curStage === 'restarting' ? 'restarting' : 'ready_manual',
+          } as Partial<T>)
+          return
+        }
         const preserveStage =
           curStage === 'countdown' || curStage === 'ready_manual' || curStage === 'restarting'
         set({
@@ -255,7 +274,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
           appUpdateError: null,
           appUpdateStage: preserveStage ? curStage : 'verified',
         } as Partial<T>)
-        if (!preserveStage && !countdownCancelled) {
+        if (!preserveStage) {
           clearUpgradeTimers()
           verifiedTimer = setTimeout(() => {
             verifiedTimer = null
@@ -276,6 +295,17 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         return
       }
       set({ upgradeStatus: event.status, appUpdateProgress: event } as Partial<T>)
+    },
+
+    syncUpgradeStageFromStatus: (status) => {
+      if (get().appUpdateStage !== 'idle') return
+      const projected = projectIdleStageFromStatus(status, downloadSuppressed)
+      if (!projected) return
+      set({
+        appUpdateStage: projected.stage,
+        appUpdateCountdownSec: null,
+        appUpdateError: projected.error,
+      } as Partial<T>)
     },
 
     cancelAppUpdateCountdown: () => {
@@ -421,7 +451,10 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         const committedVersion =
           opts?.restoredVersion ?? (upgStatus?.phase.kind === 'committed' ? upgStatus.phase.active_version : null)
 
-        if (upgStatus) set({ upgradeStatus: upgStatus } as Partial<T>)
+        if (upgStatus) {
+          set({ upgradeStatus: upgStatus } as Partial<T>)
+          get().syncUpgradeStageFromStatus(upgStatus)
+        }
         if (queue) set({ recoveryQueue: queue } as Partial<T>)
 
         if (committedVersion || failClosedCount > 0) {
@@ -501,6 +534,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
       checkSeq += 1
       resumeSeq += 1
       countdownCancelled = false
+      downloadSuppressed = false
       lastProgressSample = null
       clearUpgradeTimers()
       clearRestartStageTimer()

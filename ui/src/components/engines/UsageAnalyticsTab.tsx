@@ -8,6 +8,7 @@ import { useAppStore } from '@/store'
 import { readableWorkspaceDisplayName } from '@/lib/workspaceScope'
 import {
   buildHonestQuotaCards,
+  formatHonestPaygText,
   formatQuotaResetCountdown,
   partitionQuotaWindows,
 } from '@/lib/quotaWindows'
@@ -46,6 +47,7 @@ export function UsageAnalyticsTab() {
   const usageWindow = useAppStore((s) => s.usageWindow)
   const usageDimension = useAppStore((s) => s.usageDimension)
   const usageReport = useAppStore((s) => s.usageReport)
+  const lastBackendModelUsageReport = useAppStore((s) => s.lastBackendModelUsageReport)
   const setUsageWindow = useAppStore((s) => s.setUsageWindow)
   const setUsageDimension = useAppStore((s) => s.setUsageDimension)
   const exportUsageReport = useAppStore((s) => s.exportUsageReport)
@@ -55,8 +57,15 @@ export function UsageAnalyticsTab() {
   const { vendorWindows } = useMemo(() => partitionQuotaWindows(quotaWindows), [quotaWindows])
 
   const honestQuotaCards = useMemo(
-    () => buildHonestQuotaCards(backends, vendorWindows, usageReport),
-    [backends, vendorWindows, usageReport],
+    () =>
+      buildHonestQuotaCards(
+        backends,
+        vendorWindows,
+        usageReport,
+        lastBackendModelUsageReport,
+        usageDimension,
+      ),
+    [backends, vendorWindows, usageReport, lastBackendModelUsageReport, usageDimension],
   )
 
   const handleExport = async (format: 'csv' | 'json') => {
@@ -185,13 +194,17 @@ export function UsageAnalyticsTab() {
 
                 {card.state === 'payg' && (
                   <div data-quota-payg-line className="flex flex-col gap-1 text-[11.5px] text-ink-2">
-                    {card.pricingKnown && card.todaySpendUsd != null ? (
+                    {card.pricingState === 'known' ? (
                       <span className="font-mono tabular-nums text-ink">
-                        {t('quota.paygTodaySpend', { amount: `$${card.todaySpendUsd.toFixed(2)}` })}
+                        {formatHonestPaygText(card, t)}
+                      </span>
+                    ) : card.pricingState === 'unavailable_for_dimension' ? (
+                      <span data-quota-payg-neutral className="text-ink-3">
+                        {formatHonestPaygText(card, t)}
                       </span>
                     ) : (
                       <span data-quota-unknown-pricing className="text-ink-3">
-                        {t('quota.priceUnknownTokensOnly')}
+                        {formatHonestPaygText(card, t)}
                       </span>
                     )}
                   </div>

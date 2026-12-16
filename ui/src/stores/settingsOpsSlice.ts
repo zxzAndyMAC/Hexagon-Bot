@@ -90,6 +90,9 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
   let auditSeq = 0
   let ecoScanSeq = 0
   let noticesSeq = 0
+  let backupPreviewSeq = 0
+  let backupPreviewInFlight = false
+  let configBackupPreviewMeta: { payloadJson: string; mode: ConfigImportMode } | null = null
 
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
@@ -228,6 +231,9 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
 
     previewConfigBackupImport: async (payloadJson, mode) => {
       const client = get().client
+      const seq = ++backupPreviewSeq
+      backupPreviewInFlight = true
+      configBackupPreviewMeta = null
       set({ configBackupBusy: true, configBackupPreview: null } as Partial<T>)
       try {
         const res = await client.query({
@@ -235,15 +241,18 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
           payload_json: payloadJson,
           mode,
         })
-        if (get().client !== client) return null
+        if (get().client !== client || seq !== backupPreviewSeq) return null
+        backupPreviewInFlight = false
         set({ configBackupBusy: false } as Partial<T>)
         if (res.op === 'config_backup_preview') {
+          configBackupPreviewMeta = { payloadJson, mode }
           set({ configBackupPreview: res.preview } as Partial<T>)
           return res.preview
         }
         return null
       } catch (err) {
-        if (get().client !== client) return null
+        if (get().client !== client || seq !== backupPreviewSeq) return null
+        backupPreviewInFlight = false
         set({ configBackupBusy: false } as Partial<T>)
         notifyErr(err)
         return null
@@ -254,7 +263,14 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       const state = get()
       const client = state.client
       const preview = state.configBackupPreview
-      const needsNative = shouldRouteConfigBackupImportNative(mode, preview?.requires_host_approval)
+      const previewMatches =
+        preview != null &&
+        configBackupPreviewMeta?.payloadJson === payloadJson &&
+        configBackupPreviewMeta?.mode === mode
+      const needsNative = shouldRouteConfigBackupImportNative(
+        mode,
+        previewMatches ? preview.requires_host_approval : undefined,
+      )
       set({ configBackupBusy: true } as Partial<T>)
       if (needsNative) get().beginNativePrompt()
       try {
@@ -270,6 +286,9 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
         if (get().client !== client) return false
         set({ configBackupBusy: false } as Partial<T>)
         if (res.op === 'config_backup_imported') {
+          backupPreviewSeq += 1
+          backupPreviewInFlight = false
+          configBackupPreviewMeta = null
           set({ configBackupPreview: null } as Partial<T>)
           void get().refreshAppSettings()
           void get().refreshW3Core()
@@ -294,7 +313,16 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
-    clearConfigBackupPreview: () => set({ configBackupPreview: null } as Partial<T>),
+    clearConfigBackupPreview: () => {
+      backupPreviewSeq += 1
+      configBackupPreviewMeta = null
+      const wasPreviewing = backupPreviewInFlight
+      backupPreviewInFlight = false
+      set({
+        configBackupPreview: null,
+        ...(wasPreviewing ? { configBackupBusy: false } : {}),
+      } as Partial<T>)
+    },
 
     setEcosystemImportOpen: (open) => {
       set({ ecosystemImportOpen: open, ...(open ? { ecosystemLastResult: null } : {}) } as Partial<T>)
@@ -435,6 +463,9 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
       auditSeq += 1
       ecoScanSeq += 1
       noticesSeq += 1
+      backupPreviewSeq += 1
+      backupPreviewInFlight = false
+      configBackupPreviewMeta = null
       set({
         storageSummary: null,
         storageLoading: false,

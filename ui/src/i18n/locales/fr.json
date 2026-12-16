@@ -1236,6 +1236,7 @@
     "windowsHeading": "Quotas et tarifs",
     "paygBadge": "À l’usage",
     "paygTodaySpend": "À l’usage · Aujourd’hui {{amount}}",
+    "paygWindowSpend": "À l’usage · {{window}} {{amount}}",
     "priceUnknownTokensOnly": "Prix inconnu · Tokens seuls",
     "signedOutHint": "Déconnecté — connectez-vous",
     "apiUnavailableHint": "API de quota indisponible",

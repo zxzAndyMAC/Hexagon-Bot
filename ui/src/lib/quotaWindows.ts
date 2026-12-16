@@ -1,8 +1,15 @@
 // Honest 3-State Quota Classification, Reset Countdown Formatting & §9.3 local_spend_guard Isolation.
-import type { AgentBackendStatus, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
+import type {
+  AgentBackendStatus,
+  QuotaWindow,
+  UsageAttributionDimension,
+  UsageReport,
+  UsageWindow,
+} from '@hexagon/protocol-ts'
 
 export type LocalSpendStage = 'reserved' | 'settled' | 'unknown'
 export type HonestQuotaState = 'verified_live' | 'payg' | 'unknown'
+export type HonestPricingState = 'known' | 'unknown' | 'unavailable_for_dimension'
 
 export const GLOBAL_LOCAL_SPEND_POOL_REF = 'local_spend_guard'
 export const GLOBAL_LOCAL_SPEND_SOURCE = 'local_turn_spend'
@@ -77,21 +84,70 @@ export interface HonestBackendQuotaCard {
   state: HonestQuotaState
   windows: QuotaWindow[]
   todaySpendUsd: number | null
+  spendWindow: UsageWindow | null
+  pricingState: HonestPricingState
   pricingKnown: boolean
   signedOut: boolean
+}
+
+export function usageWindowLabelKey(window: UsageWindow): string {
+  switch (window) {
+    case 'one_hour':
+      return 'engines.window1h'
+    case 'twenty_four_hours':
+      return 'engines.window24h'
+    case 'seven_days':
+      return 'engines.window7d'
+    case 'thirty_days':
+      return 'engines.window30d'
+  }
+}
+
+export function formatHonestPaygText(
+  card: HonestBackendQuotaCard,
+  t: (key: string, opts?: Record<string, string>) => string,
+): string {
+  if (card.pricingState === 'known' && card.todaySpendUsd != null) {
+    const amount = `$${card.todaySpendUsd.toFixed(2)}`
+    if (card.spendWindow === 'twenty_four_hours') {
+      return t('quota.paygTodaySpend', { amount })
+    }
+    return t('quota.paygWindowSpend', {
+      window: t(usageWindowLabelKey(card.spendWindow ?? 'twenty_four_hours')),
+      amount,
+    })
+  }
+  if (card.pricingState === 'unavailable_for_dimension') {
+    return t('quota.paygBadge')
+  }
+  return t('quota.priceUnknownTokensOnly')
+}
+
+function hasBackendModelAttribution(report: UsageReport | null | undefined): boolean {
+  return Boolean(report && report.attribution.some((row) => row.dimension === 'backend_model'))
+}
+
+function isNonBackendModelAttribution(report: UsageReport | null | undefined): boolean {
+  return Boolean(
+    report &&
+      report.attribution.length > 0 &&
+      report.attribution.every((row) => row.dimension !== 'backend_model'),
+  )
 }
 
 /**
  * Projects backends + vendor windows + usage report into identical 3-state honest cards
  * for both `UsageAnalyticsTab` and `SidebarFooterPopovers`:
  * - `verified_live`: real remaining `%` windows (`remaining_bps != null`)
- * - `payg`: direct API backends (NEVER renders 5h/7d progress bars; honest pricing or UnknownPricing)
+ * - `payg`: direct API backends (NEVER renders 5h/7d progress bars; honest window-accurate spend or UnknownPricing)
  * - `unknown`: signed-out or unavailable quota API (NEVER renders 0%/100% progress bars)
  */
 export function buildHonestQuotaCards(
   backends: readonly AgentBackendStatus[],
   vendorWindows: readonly QuotaWindow[],
   usageReport: UsageReport | null,
+  fallbackBackendModelReport: UsageReport | null = null,
+  currentDimension?: UsageAttributionDimension,
 ): HonestBackendQuotaCard[] {
   const windowsByBackend = new Map<string, QuotaWindow[]>()
   for (const w of vendorWindows) {
@@ -101,9 +157,34 @@ export function buildHonestQuotaCards(
     windowsByBackend.set(w.backend_id, list)
   }
 
+  const nonBackendDimActive =
+    (currentDimension != null && currentDimension !== 'backend_model') ||
+    isNonBackendModelAttribution(usageReport)
+
+  let effectiveReport: UsageReport | null = null
+  let hasBackendModelSource = false
+  if (hasBackendModelAttribution(usageReport)) {
+    effectiveReport = usageReport
+    hasBackendModelSource = true
+  } else if (nonBackendDimActive) {
+    if (fallbackBackendModelReport && !isNonBackendModelAttribution(fallbackBackendModelReport)) {
+      effectiveReport = fallbackBackendModelReport
+      hasBackendModelSource = true
+    } else {
+      effectiveReport = null
+      hasBackendModelSource = false
+    }
+  } else if (fallbackBackendModelReport && hasBackendModelAttribution(fallbackBackendModelReport)) {
+    effectiveReport = fallbackBackendModelReport
+    hasBackendModelSource = true
+  } else if (usageReport) {
+    effectiveReport = usageReport
+    hasBackendModelSource = true
+  }
+
   const spendByBackend = new Map<string, { usd: number | null; pricingKnown: boolean }>()
-  for (const row of usageReport?.attribution ?? []) {
-    if (!row.backend_id) continue
+  for (const row of effectiveReport?.attribution ?? []) {
+    if (row.dimension !== 'backend_model' || !row.backend_id) continue
     if (row.billing.kind === 'api_metered_usd') {
       const cur = spendByBackend.get(row.backend_id)
       if (row.billing.usd != null) {
@@ -117,6 +198,39 @@ export function buildHonestQuotaCards(
     }
   }
 
+  const resolvePricing = (
+    backendId: string,
+  ): {
+    todaySpendUsd: number | null
+    spendWindow: UsageWindow | null
+    pricingState: HonestPricingState
+    pricingKnown: boolean
+  } => {
+    const spend = spendByBackend.get(backendId)
+    if (spend?.pricingKnown && spend.usd != null) {
+      return {
+        todaySpendUsd: spend.usd,
+        spendWindow: effectiveReport?.window ?? null,
+        pricingState: 'known',
+        pricingKnown: true,
+      }
+    }
+    if (!hasBackendModelSource && nonBackendDimActive) {
+      return {
+        todaySpendUsd: null,
+        spendWindow: null,
+        pricingState: 'unavailable_for_dimension',
+        pricingKnown: false,
+      }
+    }
+    return {
+      todaySpendUsd: null,
+      spendWindow: effectiveReport?.window ?? null,
+      pricingState: 'unknown',
+      pricingKnown: false,
+    }
+  }
+
   const seen = new Set<string>()
   const cards: HonestBackendQuotaCard[] = []
 
@@ -125,7 +239,7 @@ export function buildHonestQuotaCards(
     seen.add(backendId)
     const backend = backends.find((b) => b.backend_id === backendId)
     const liveWindows = windows.filter((w) => w.remaining_bps != null)
-    const spend = spendByBackend.get(backendId)
+    const pricing = resolvePricing(backendId)
     const signedOut =
       backend?.ui_status.primary === 'unauthenticated' ||
       backend?.orthogonal.auth === 'signed_out' ||
@@ -138,8 +252,7 @@ export function buildHonestQuotaCards(
         backend,
         state: signedOut ? 'unknown' : 'payg',
         windows: [],
-        todaySpendUsd: spend?.usd ?? null,
-        pricingKnown: spend?.pricingKnown ?? false,
+        ...pricing,
         signedOut,
       })
     } else if (liveWindows.length > 0) {
@@ -149,8 +262,7 @@ export function buildHonestQuotaCards(
         backend,
         state: 'verified_live',
         windows: liveWindows.slice(0, 3),
-        todaySpendUsd: spend?.usd ?? null,
-        pricingKnown: spend?.pricingKnown ?? false,
+        ...pricing,
         signedOut,
       })
     } else {
@@ -160,8 +272,7 @@ export function buildHonestQuotaCards(
         backend,
         state: 'unknown',
         windows: [],
-        todaySpendUsd: spend?.usd ?? null,
-        pricingKnown: spend?.pricingKnown ?? false,
+        ...pricing,
         signedOut,
       })
     }
@@ -174,7 +285,7 @@ export function buildHonestQuotaCards(
       backend.ui_status.primary === 'unauthenticated' ||
       backend.orthogonal.auth === 'signed_out' ||
       backend.orthogonal.auth === 'expired'
-    const spend = spendByBackend.get(backend.backend_id)
+    const pricing = resolvePricing(backend.backend_id)
 
     if (backend.kind === 'direct_llm') {
       cards.push({
@@ -183,8 +294,7 @@ export function buildHonestQuotaCards(
         backend,
         state: signedOut ? 'unknown' : 'payg',
         windows: [],
-        todaySpendUsd: spend?.usd ?? null,
-        pricingKnown: spend?.pricingKnown ?? false,
+        ...pricing,
         signedOut,
       })
     } else if (signedOut || backend.quota?.status.kind === 'unknown') {
@@ -194,8 +304,7 @@ export function buildHonestQuotaCards(
         backend,
         state: 'unknown',
         windows: [],
-        todaySpendUsd: spend?.usd ?? null,
-        pricingKnown: spend?.pricingKnown ?? false,
+        ...pricing,
         signedOut,
       })
     }

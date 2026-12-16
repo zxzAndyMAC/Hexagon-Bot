@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowDownToLine, Check, ChevronDown, ChevronUp, Loader2, X } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { projectIdleStageFromStatus } from '@/stores/upgradeOpsHelpers'
 import { formatBytes } from '@/lib/formatBytes'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -51,9 +52,13 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
   const anchorRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
 
+  const projectedIdle = appUpdateStage === 'idle' ? projectIdleStageFromStatus(upgradeStatus) : null
+  const effectiveStage = projectedIdle?.stage ?? appUpdateStage
+  const effectiveError = effectiveStage === 'error' ? (appUpdateError ?? projectedIdle?.error ?? null) : appUpdateError
+
   // Announced ONCE when entering the countdown state (text remains stable across 3s -> 2s -> 1s).
   const countdownAnnouncement =
-    appUpdateStage === 'countdown' ? t('updates.countdownMessage', { seconds: 3 }) : ''
+    effectiveStage === 'countdown' ? t('updates.countdownMessage', { seconds: 3 }) : ''
 
   const pendingBackendUpdates = useMemo(
     () => backendUpdates.filter((u) => u.status === 'update_available'),
@@ -66,10 +71,11 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
   )
   const hasAppUpdate =
     isAvailableUndismissed ||
-    appUpdateStage === 'downloading' ||
-    appUpdateStage === 'verified' ||
-    appUpdateStage === 'countdown' ||
-    appUpdateStage === 'ready_manual' ||
+    effectiveStage === 'downloading' ||
+    effectiveStage === 'verified' ||
+    effectiveStage === 'countdown' ||
+    effectiveStage === 'ready_manual' ||
+    effectiveStage === 'restarting' ||
     upgradeStatus?.phase.kind === 'downloading' ||
     upgradeStatus?.phase.kind === 'staged_verified' ||
     upgradeStatus?.phase.kind === 'trial_boot'
@@ -177,15 +183,15 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
 
             <div className="flex flex-col gap-3">
               {/* State 7: Error / Offline / Signature Invalid / Auto Rollback */}
-              {appUpdateStage === 'error' && appUpdateError ? (
+              {effectiveStage === 'error' && effectiveError ? (
                 <div
                   data-slot="upgrade-error-card"
-                  data-upgrade-error-kind={appUpdateError.kind}
+                  data-upgrade-error-kind={effectiveError.kind}
                   className="flex flex-col gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset p-2.5 text-[12px]"
                 >
-                  <p className="leading-snug text-ink">{appUpdateError.message}</p>
+                  <p className="leading-snug text-ink">{effectiveError.message}</p>
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    {appUpdateError.kind === 'rollback' ? (
+                    {effectiveError.kind === 'rollback' ? (
                       <Button
                         size="xs"
                         variant="default"
@@ -194,7 +200,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                       >
                         {t('updates.exportDiagnostics')}
                       </Button>
-                    ) : appUpdateError.kind === 'signature_invalid' ? (
+                    ) : effectiveError.kind === 'signature_invalid' ? (
                       <Button
                         size="xs"
                         variant="ink"
@@ -214,7 +220,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                       </Button>
                     )}
 
-                    {appUpdateError.technicalDetail && (
+                    {effectiveError.technicalDetail && (
                       <button
                         type="button"
                         data-upgrade-tech-details-toggle
@@ -226,16 +232,16 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                       </button>
                     )}
                   </div>
-                  {detailsOpen && appUpdateError.technicalDetail && (
+                  {detailsOpen && effectiveError.technicalDetail && (
                     <pre
                       data-upgrade-tech-details
                       className="m-0 max-h-20 overflow-auto rounded bg-surface px-2 py-1.5 font-mono text-[10.5px] whitespace-pre-wrap text-ink-3"
                     >
-                      {appUpdateError.technicalDetail}
+                      {effectiveError.technicalDetail}
                     </pre>
                   )}
                 </div>
-              ) : appUpdateStage === 'downloading' ? (
+              ) : effectiveStage === 'downloading' ? (
                 /* State 3: Streaming Download */
                 <div
                   data-slot="upgrade-state-downloading"
@@ -243,7 +249,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                 >
                   <div className="flex items-center justify-between gap-2 text-[12px]">
                     <span className="truncate font-medium text-ink">
-                      Hexagon v{appUpdateInfo?.latest_version ?? ''}
+                      Hexagon v{appUpdateInfo?.latest_version ?? (upgradeStatus?.phase.kind === 'downloading' ? upgradeStatus.phase.target_version : '')}
                     </span>
                     <Button
                       size="xs"
@@ -267,7 +273,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                     />
                   </div>
                 </div>
-              ) : appUpdateStage === 'verified' ? (
+              ) : effectiveStage === 'verified' ? (
                 /* State 4: Ed25519 Verified & Snapshot Ready */
                 <div
                   data-slot="upgrade-state-verified"
@@ -282,7 +288,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                     <span className="truncate">{t('updates.verifiedSnapshotRow')}</span>
                   </div>
                 </div>
-              ) : appUpdateStage === 'countdown' ? (
+              ) : effectiveStage === 'countdown' ? (
                 /* State 5: 3-Second Auto Countdown with Explicit Escape Hatch */
                 <div
                   data-slot="upgrade-state-countdown"
@@ -313,8 +319,8 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                     </Button>
                   </div>
                 </div>
-              ) : appUpdateStage === 'ready_manual' || appUpdateStage === 'restarting' ? (
-                /* Safe Resting State after Countdown Cancel */
+              ) : effectiveStage === 'ready_manual' || effectiveStage === 'restarting' ? (
+                /* Safe Resting State after Countdown Cancel or Cold-Start Staged Release */
                 <div
                   data-slot="upgrade-state-ready-manual"
                   className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset p-2.5"
@@ -325,7 +331,7 @@ export function UpdateCenterPopover({ compact = false }: { compact?: boolean } =
                   <Button
                     size="xs"
                     variant="ink"
-                    loading={appUpdateStage === 'restarting'}
+                    loading={effectiveStage === 'restarting'}
                     data-upgrade-restart-now-btn
                     onClick={() => void executeAppUpdateRestart()}
                   >

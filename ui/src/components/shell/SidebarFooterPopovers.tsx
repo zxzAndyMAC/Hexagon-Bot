@@ -3,7 +3,13 @@ import type { CSSProperties, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Check, Globe, Languages, Pin, PinOff, RefreshCw, Settings, ShieldAlert, Terminal } from 'lucide-react'
-import type { AgentBackendStatus, KeepAwakeMode, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
+import type {
+  AgentBackendStatus,
+  KeepAwakeMode,
+  QuotaWindow,
+  UsageAttributionDimension,
+  UsageReport,
+} from '@hexagon/protocol-ts'
 import { bindingFor } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { iconKeyForBackendStatus } from '@/providerIcons'
@@ -13,6 +19,7 @@ import { ShortcutKbd } from '@/components/ui/kbd'
 import {
   buildHonestQuotaCards,
   classifyLocalSpendStage,
+  formatHonestPaygText,
   formatQuotaResetCountdown,
   formatQuotaResetUtc,
   localSpendStageLabelKey,
@@ -27,6 +34,8 @@ export function QuotaHoverCardPortal({
   clientMode,
   backends,
   usageReport,
+  lastBackendModelUsageReport,
+  usageDimension,
   vendorWindows,
   globalSpendWarn,
   quotaRefreshing,
@@ -46,6 +55,8 @@ export function QuotaHoverCardPortal({
   clientMode: string
   backends: AgentBackendStatus[]
   usageReport?: UsageReport | null
+  lastBackendModelUsageReport?: UsageReport | null
+  usageDimension?: UsageAttributionDimension
   vendorWindows: QuotaWindow[]
   globalSpendWarn: QuotaWindow | null
   quotaRefreshing?: boolean
@@ -64,7 +75,13 @@ export function QuotaHoverCardPortal({
   const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
   const globalSpendReset =
     globalSpendWarn?.reset_at_ms != null ? formatQuotaResetUtc(globalSpendWarn.reset_at_ms) : ''
-  const honestCards = buildHonestQuotaCards(backends, vendorWindows, usageReport ?? null)
+  const honestCards = buildHonestQuotaCards(
+    backends,
+    vendorWindows,
+    usageReport ?? null,
+    lastBackendModelUsageReport ?? null,
+    usageDimension,
+  )
 
   return createPortal(
     <div
@@ -186,11 +203,7 @@ export function QuotaHoverCardPortal({
                 })}
 
               {card.state === 'payg' && (
-                <div className="text-[11px] text-ink-2">
-                  {card.pricingKnown && card.todaySpendUsd != null
-                    ? t('quota.paygTodaySpend', { amount: `$${card.todaySpendUsd.toFixed(2)}` })
-                    : t('quota.priceUnknownTokensOnly')}
-                </div>
+                <div className="text-[11px] text-ink-2">{formatHonestPaygText(card, t)}</div>
               )}
 
               {card.state === 'unknown' && (

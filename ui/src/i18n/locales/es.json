@@ -1236,6 +1236,7 @@
     "windowsHeading": "Cuotas y tarifas",
     "paygBadge": "Pago por uso",
     "paygTodaySpend": "Pago por uso · Hoy {{amount}}",
+    "paygWindowSpend": "Pago por uso · {{window}} {{amount}}",
     "priceUnknownTokensOnly": "Precio desconocido · Solo tokens",
     "signedOutHint": "Sin sesión — inicia sesión para ver cuota",
     "apiUnavailableHint": "API de cuota no disponible",

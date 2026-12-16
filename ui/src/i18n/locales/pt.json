@@ -1236,6 +1236,7 @@
     "windowsHeading": "Cotas e tarifas",
     "paygBadge": "Sob demanda",
     "paygTodaySpend": "Sob demanda · Hoje {{amount}}",
+    "paygWindowSpend": "Sob demanda · {{window}} {{amount}}",
     "priceUnknownTokensOnly": "Preço desconhecido · Só tokens",
     "signedOutHint": "Desconectado — entre para ver cota",
     "apiUnavailableHint": "API de cota indisponível",

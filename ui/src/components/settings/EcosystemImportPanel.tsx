@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Download, Lock, RefreshCw, Sparkles, X } from 'lucide-react'
-import type { EcosystemItemKind, EcosystemSourceKind } from '@hexagon/protocol-ts'
+import type { EcosystemImportItem, EcosystemItemKind, EcosystemSourceKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -26,6 +26,16 @@ const SOURCE_META: { kind: EcosystemSourceKind; label: string; iconKey: string }
 ]
 
 const ITEM_GROUP_ORDER: EcosystemItemKind[] = ['mcp_server', 'skill', 'rule_file', 'slash_command']
+
+function buildDefaultSelectedIds(discovered: readonly EcosystemImportItem[]): Record<string, boolean> {
+  const defaults: Record<string, boolean> = {}
+  for (const item of discovered) {
+    if (item.diff_status !== 'already_exists') {
+      defaults[item.item_id] = true
+    }
+  }
+  return defaults
+}
 
 function itemGroupLabelKey(kind: EcosystemItemKind): string {
   switch (kind) {
@@ -89,18 +99,17 @@ export function EcosystemImportPanel() {
     let active = true
     void scanEcosystemConfigs(activeWorkspaceScopeId).then((discovered) => {
       if (!active) return
-      const defaults: Record<string, boolean> = {}
-      for (const item of discovered) {
-        if (item.diff_status !== 'already_exists') {
-          defaults[item.item_id] = true
-        }
-      }
-      setSelectedIds(defaults)
+      setSelectedIds(buildDefaultSelectedIds(discovered))
     })
     return () => {
       active = false
     }
   }, [open, activeWorkspaceScopeId, scanEcosystemConfigs])
+
+  const handleRescan = async () => {
+    const discovered = await scanEcosystemConfigs(activeWorkspaceScopeId)
+    setSelectedIds(buildDefaultSelectedIds(discovered))
+  }
 
   const countsBySource = useMemo(() => {
     const map = new Map<EcosystemSourceKind, number>()
@@ -169,7 +178,7 @@ export function EcosystemImportPanel() {
                   variant="ghost"
                   loading={scanning}
                   data-ecosystem-rescan-btn
-                  onClick={() => void scanEcosystemConfigs(activeWorkspaceScopeId)}
+                  onClick={() => void handleRescan()}
                 >
                   <RefreshCw className="size-3" />
                   {t('common.refresh')}

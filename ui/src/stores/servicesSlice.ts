@@ -23,6 +23,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     quotaWindows: [],
     quotaObservedAtMs: null,
     quotaRefreshing: false,
+    lastBackendModelUsageReport: null,
     keepAwakeState: null,
     backendUpdates: [],
     backendUpdatePlans: {},
@@ -323,6 +324,16 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         set({ quotaRefreshing: false } as Partial<T>)
       } catch {
         if (get().client === client) set({ quotaRefreshing: false } as Partial<T>)
+      }
+    },
+
+    cacheBackendModelUsageReport: (report, dimension) => {
+      if (!report) return
+      const isBackendModel =
+        dimension === 'backend_model' ||
+        report.attribution.some((row) => row.dimension === 'backend_model')
+      if (isBackendModel) {
+        set({ lastBackendModelUsageReport: report } as Partial<T>)
       }
     },
 

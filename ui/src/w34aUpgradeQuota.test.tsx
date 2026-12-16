@@ -3,7 +3,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentBackendStatus, CommandResponse, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, CommandResponse, QuotaWindow, UsageReport, UsageWindow } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { useAppStore } from './store'
 import { DemoTransport } from './transport/demoTransport'
@@ -62,6 +62,29 @@ function makeBackend(overrides: Partial<AgentBackendStatus> & { backend_id: stri
     ui_status: overrides.ui_status ?? { primary: 'ready', sub_badges: [] },
     quota: overrides.quota ?? null,
     steer_capability: 'unsupported',
+  }
+}
+
+function makeUsageReport(window: UsageWindow, attribution: UsageReport['attribution']): UsageReport {
+  return {
+    window,
+    generated_at_ms: Date.now(),
+    kpi: {
+      live_tok_per_sec: 42,
+      live_tok_per_sec_sparkline: [30, 42],
+      total_input_tokens: 1_000,
+      total_output_tokens: 500,
+      total_cache_read_tokens: 0,
+      total_cache_write_tokens: 0,
+      total_active_generation_ms: 1_200,
+      estimated_cost_usd: null,
+      cost_source: 'exact',
+      primary_quota: null,
+      cache_hit_ratio: null,
+      avg_ttft_ms: 210,
+    },
+    series: [],
+    attribution,
   }
 }
 
@@ -323,6 +346,73 @@ describe('W34A Pillar 1: 7-State Hot Upgrade & Post-Restart Recovery Banner', ()
     expect(progressCard.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0')
     expect(progressCard.textContent).not.toContain('66%')
   })
+
+  it('drops late downloading/staged_verified events after cancel, maps countdownCancelled staged_verified to ready_manual, and projects cold-start staged_verified in UpdateCenterPopover', async () => {
+    const now = Date.now()
+    const dlStatus = {
+      current_version: '0.2.0',
+      phase: { kind: 'downloading' as const, target_version: '0.3.5', started_at_ms: now },
+      trial_timeout_ms: 30_000,
+      updated_at_ms: now,
+      snapshot_precheck: null,
+    }
+    const stagedStatus = {
+      current_version: '0.2.0',
+      phase: { kind: 'staged_verified' as const, target_version: '0.3.5', binary_digest: 'b'.repeat(64) },
+      trial_timeout_ms: 30_000,
+      updated_at_ms: now,
+      snapshot_precheck: null,
+    }
+
+    // 1. Cancel download -> late downloading & staged_verified events must be suppressed (no resurrection / no verified deadlock)
+    await act(async () => {
+      await useAppStore.getState().checkAppUpdate()
+      await useAppStore.getState().startAppUpdateDownload()
+      await useAppStore.getState().cancelAppUpdateDownload()
+      useAppStore.getState().onAppUpdateProgressEvent({
+        status: dlStatus,
+        downloaded_bytes: 512,
+        total_bytes: 1_000,
+        timestamp_ms: now + 10,
+      })
+      useAppStore.getState().onAppUpdateProgressEvent({
+        status: stagedStatus,
+        downloaded_bytes: 1_000,
+        total_bytes: 1_000,
+        timestamp_ms: now + 20,
+      })
+    })
+    expect(useAppStore.getState().appUpdateStage).toBe('available')
+
+    // 2. When countdownCancelled is true (not downloadSuppressed), staged_verified must enter ready_manual (never verified deadlock)
+    await act(async () => {
+      await useAppStore.getState().startAppUpdateDownload()
+      useAppStore.getState().cancelAppUpdateCountdown()
+      useAppStore.setState({ appUpdateStage: 'downloading' })
+      useAppStore.getState().onAppUpdateProgressEvent({
+        status: stagedStatus,
+        downloaded_bytes: 1_000,
+        total_bytes: 1_000,
+        timestamp_ms: now + 30,
+      })
+    })
+    expect(useAppStore.getState().appUpdateStage).toBe('ready_manual')
+
+    // 3. Cold start with only upgradeStatus.phase = staged_verified and appUpdateStage = 'idle'
+    await act(async () => {
+      useAppStore.setState({
+        appUpdateStage: 'idle',
+        appUpdateInfo: null,
+        upgradeStatus: stagedStatus,
+      })
+    })
+    await renderNode(<UpdateCenterPopover />)
+    await act(async () => {
+      container!.querySelector<HTMLButtonElement>('[data-updates-badge-btn]')!.click()
+    })
+    expect(document.querySelector('[data-slot="upgrade-state-ready-manual"]')).not.toBeNull()
+    expect(document.querySelector('[data-upgrade-restart-now-btn]')).not.toBeNull()
+  })
 })
 
 describe('W34A Pillar 2: Honest 3-State Quotas, Pricing & HexCliStatusCard', () => {
@@ -374,42 +464,23 @@ describe('W34A Pillar 2: Honest 3-State Quotas, Pricing & HexCliStatusCard', () 
         enforcement: 'soft_warn',
       },
     ]
-    const usageReport: UsageReport = {
-      window: 'twenty_four_hours',
-      generated_at_ms: now,
-      kpi: {
-        live_tok_per_sec: 42,
-        live_tok_per_sec_sparkline: [30, 42],
-        total_input_tokens: 1_000,
-        total_output_tokens: 500,
-        total_cache_read_tokens: 0,
-        total_cache_write_tokens: 0,
-        total_active_generation_ms: 1_200,
-        estimated_cost_usd: null,
-        cost_source: 'exact',
-        primary_quota: null,
+    const usageReport = makeUsageReport('twenty_four_hours', [
+      {
+        dimension: 'backend_model',
+        row_key: 'openai_direct:custom-relay',
+        label: 'custom-relay',
+        backend_id: 'openai_direct',
+        model_id: 'custom-relay',
+        input_tokens: 1_000,
+        output_tokens: 500,
+        cache_read_tokens: 0,
+        active_generation_ms: 1_200,
         cache_hit_ratio: null,
-        avg_ttft_ms: 210,
+        avg_tok_per_sec: 40,
+        billing: { kind: 'api_metered_usd', usd: null },
+        source: 'exact',
       },
-      series: [],
-      attribution: [
-        {
-          dimension: 'backend_model',
-          row_key: 'openai_direct:custom-relay',
-          label: 'custom-relay',
-          backend_id: 'openai_direct',
-          model_id: 'custom-relay',
-          input_tokens: 1_000,
-          output_tokens: 500,
-          cache_read_tokens: 0,
-          active_generation_ms: 1_200,
-          cache_hit_ratio: null,
-          avg_tok_per_sec: 40,
-          billing: { kind: 'api_metered_usd', usd: null },
-          source: 'exact',
-        },
-      ],
-    }
+    ])
 
     await act(async () => {
       useAppStore.setState({ backends, quotaWindows, usageReport })
@@ -438,6 +509,80 @@ describe('W34A Pillar 2: Honest 3-State Quotas, Pricing & HexCliStatusCard', () 
     expect(unknownCard.getAttribute('data-quota-state')).toBe('unknown')
     expect(unknownCard.querySelector('[role="progressbar"]')).toBeNull()
     expect(unknownCard.querySelector('[data-quota-sign-in-link]')).not.toBeNull()
+  })
+
+  it('labels 7d/30d PAYG spend with exact window (never Today) and preserves known pricing when attribution switches to bot_or_group', async () => {
+    const backends: AgentBackendStatus[] = [
+      makeBackend({ backend_id: 'openai_direct', display_name: 'OpenAI Direct', kind: 'direct_llm' }),
+    ]
+    const meteredRow = {
+      dimension: 'backend_model' as const,
+      row_key: 'openai_direct:gpt-5',
+      label: 'gpt-5',
+      backend_id: 'openai_direct',
+      model_id: 'gpt-5',
+      input_tokens: 10_000,
+      output_tokens: 4_000,
+      cache_read_tokens: 0,
+      active_generation_ms: 3_000,
+      cache_hit_ratio: null,
+      avg_tok_per_sec: 55,
+      billing: { kind: 'api_metered_usd' as const, usd: 12.34 },
+      source: 'exact' as const,
+    }
+    const report7d = makeUsageReport('seven_days', [meteredRow])
+    const report30d = makeUsageReport('thirty_days', [{ ...meteredRow, billing: { kind: 'api_metered_usd', usd: 45.67 } }])
+    const botGroupReport = makeUsageReport('seven_days', [
+      {
+        ...meteredRow,
+        dimension: 'bot_or_group',
+        row_key: 'bot:architect',
+        label: 'Architect',
+        backend_id: null,
+        model_id: null,
+      },
+    ])
+
+    await act(async () => {
+      useAppStore.setState({
+        backends,
+        quotaWindows: [],
+        usageDimension: 'backend_model',
+        usageReport: report7d,
+        lastBackendModelUsageReport: report7d,
+      })
+    })
+    await renderNode(<UsageAnalyticsTab />)
+    await flush()
+
+    const payg7d = container!.querySelector('[data-subscription-quota-card="openai_direct"]')!
+    expect(payg7d.textContent).toContain('7d')
+    expect(payg7d.textContent).toContain('$12.34')
+    expect(payg7d.textContent).not.toContain('Today')
+
+    await act(async () => {
+      useAppStore.setState({ usageReport: report30d, lastBackendModelUsageReport: report30d })
+    })
+    const payg30d = container!.querySelector('[data-subscription-quota-card="openai_direct"]')!
+    expect(payg30d.textContent).toContain('30d')
+    expect(payg30d.textContent).toContain('$45.67')
+    expect(payg30d.textContent).not.toContain('Today')
+
+    // Switch to bot_or_group attribution (backend_id: null) with cached backend_model report -> keeps known spend
+    await act(async () => {
+      useAppStore.setState({ usageDimension: 'bot_or_group', usageReport: botGroupReport })
+    })
+    const paygBotDim = container!.querySelector('[data-subscription-quota-card="openai_direct"]')!
+    expect(paygBotDim.textContent).toContain('$45.67')
+    expect(paygBotDim.textContent).not.toContain('Price unknown · Tokens only')
+
+    // Even with NO cached backend_model report on bot_or_group dimension -> shows neutral PAYG, NEVER Price unknown
+    await act(async () => {
+      useAppStore.setState({ lastBackendModelUsageReport: null })
+    })
+    const paygNoCache = container!.querySelector('[data-subscription-quota-card="openai_direct"]')!
+    expect(paygNoCache.textContent).not.toContain('Price unknown · Tokens only')
+    expect(paygNoCache.querySelector('[data-quota-payg-neutral]')).not.toBeNull()
   })
 
   it('HexCliStatusCard renders installed, update_available, not_installed, and expands manual bar on permission failure', async () => {

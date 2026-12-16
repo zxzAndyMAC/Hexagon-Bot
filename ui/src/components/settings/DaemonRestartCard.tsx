@@ -1,5 +1,5 @@
 // Wave 3.4A Safe Restart Background Engine Card with active-turn confirmation dialog (initial focus on Cancel).
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { RotateCw, Server } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -28,14 +28,6 @@ export function DaemonRestartCard() {
 
   const activeTurnCount = Object.keys(liveTurns).length
   const busy = daemonRestartStage === 'draining' || daemonRestartStage === 'restarting'
-
-  useEffect(() => {
-    if (!confirmOpen) return
-    const timer = setTimeout(() => {
-      cancelBtnRef.current?.focus()
-    }, 0)
-    return () => clearTimeout(timer)
-  }, [confirmOpen])
 
   const handleRestartClick = () => {
     if (activeTurnCount > 0) {
@@ -103,6 +95,10 @@ export function DaemonRestartCard() {
         <DialogContent
           data-slot="restart-daemon-confirm-dialog"
           className="w-[min(420px,calc(100vw-32px))]"
+          onOpenAutoFocus={(e) => {
+            e.preventDefault()
+            cancelBtnRef.current?.focus()
+          }}
         >
           <DialogHeader>
             <div className="min-w-0 flex-1">
