@@ -17,7 +17,13 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const clientMode = useAppStore((s) => s.client.mode)
   const backends = useAppStore((s) => s.backends)
   const usageMicroCard = useAppStore((s) => s.usageMicroCard)
+  const usageReport = useAppStore((s) => s.usageReport)
+  const lastBackendModelUsageReport = useAppStore((s) => s.lastBackendModelUsageReport)
+  const usageDimension = useAppStore((s) => s.usageDimension)
   const quotaWindows = useAppStore((s) => s.quotaWindows)
+  const quotaRefreshing = useAppStore((s) => s.quotaRefreshing)
+  const refreshQuotaWindows = useAppStore((s) => s.refreshQuotaWindows)
+  const setEnginesActiveTab = useAppStore((s) => s.setEnginesActiveTab)
   const keepAwakeState = useAppStore((s) => s.keepAwakeState)
   const setKeepAwakeMode = useAppStore((s) => s.setKeepAwakeMode)
   const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
@@ -307,8 +313,19 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
         quotaPinned={quotaPinned}
         clientMode={clientMode}
         backends={backends}
+        usageReport={usageReport}
+        lastBackendModelUsageReport={lastBackendModelUsageReport}
+        usageDimension={usageDimension}
         vendorWindows={vendorWindows}
         globalSpendWarn={globalSpendWarn}
+        quotaRefreshing={quotaRefreshing}
+        onRefreshQuota={() => void refreshQuotaWindows(null, { forceRefresh: true })}
+        onOpenEngines={() => {
+          setQuotaPinned(false)
+          setQuotaHoverOpen(false)
+          setEnginesActiveTab('engines')
+          setActiveView('usage')
+        }}
         onEnter={handleQuotaEnter}
         onLeave={handleQuotaLeave}
         onTogglePin={() => setQuotaPinned((p) => !p)}

@@ -21,6 +21,7 @@ import {
   type NeedsYouEntry,
   type QueryRequest,
   type QueryResponse,
+  type QuotaWindow,
   type ServiceView,
   type SessionId,
   type SessionSummary,
@@ -31,10 +32,12 @@ import {
   type StreamPayload,
   type StreamTopic,
   type TurnDiffSnapshot,
+  type UpgradeStatusSnapshot,
 } from '@hexagon/protocol-ts'
 import { applyDemoPromptCacheDefaults, applyDemoSteerCapabilityDefaults, demoSha256Hex } from './demoW3Seed'
 import { DemoW33aController } from './demoW33a'
 import { DemoW33bController } from './demoW33b'
+import { DemoW34aController } from './demo/w34aHandlers'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -48,13 +51,17 @@ import {
 } from './demoW3Shell'
 import {
   ProtocolErrorException,
+  type ApplyAppUpdateRestartArgs,
+  type ApplyAppUpdateRestartOutcome,
   type DesktopAttachmentBatch,
   type DesktopFileActionArgs,
   type DesktopNotificationContext,
   type DesktopPickedAttachment,
+  type RestartDaemonResult,
   type ShellPathStatus,
   type SystemPermissionKind,
   type SystemPermissionRow,
+  type ThirdPartyNotices,
 } from './client'
 
 export interface DemoW3HostContext {
@@ -75,6 +82,10 @@ export interface DemoW3HostContext {
   nextStreamSeq: () => number
   bytesToBase64: (bytes: Uint8Array) => string
   demoPngBytes: Uint8Array
+  getQuotaWindows?: () => QuotaWindow[]
+  getUpgradeStatus?: () => UpgradeStatusSnapshot
+  setUpgradeStatus?: (status: UpgradeStatusSnapshot) => void
+  bumpDaemonEpoch?: () => number
 }
 
 export class DemoW3Controller {
@@ -91,6 +102,7 @@ export class DemoW3Controller {
   private readonly host: DemoW3HostContext
   public readonly w33a: DemoW33aController
   public readonly w33b: DemoW33bController
+  public readonly w34a: DemoW34aController
 
   constructor(host: DemoW3HostContext) {
     this.host = host
@@ -111,6 +123,21 @@ export class DemoW3Controller {
       nextId: host.nextId,
       nowMs: host.nowMs,
       requireSession: host.requireSession,
+    })
+    this.w34a = new DemoW34aController({
+      nowMs: host.nowMs,
+      nextId: host.nextId,
+      emit: host.emit,
+      bots: host.bots,
+      groups: host.groups,
+      services: host.services,
+      mcpServers: host.mcpServers,
+      skillManifests: host.skillManifests,
+      getAppSettings: () => this.appSettings,
+      getQuotaWindows: host.getQuotaWindows,
+      getUpgradeStatus: host.getUpgradeStatus,
+      setUpgradeStatus: host.setUpgradeStatus,
+      bumpDaemonEpoch: host.bumpDaemonEpoch,
     })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
@@ -224,7 +251,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33b.handleQuery(req)
+        return this.w33b.handleQuery(req) ?? this.w34a.handleQuery(req)
     }
   }
 
@@ -589,7 +616,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33b.handleCommand(req) ?? this.w33a.handleCommand(req)
+        return this.w33b.handleCommand(req) ?? this.w33a.handleCommand(req) ?? this.w34a.handleCommand(req)
     }
   }
 
@@ -637,5 +664,29 @@ export class DemoW3Controller {
 
   getShellPathStatus(): ShellPathStatus {
     return { ...this.shellPathStatus }
+  }
+
+  openInEditor(args: DesktopFileActionArgs): void {
+    this.w34a.openInEditor(args)
+  }
+
+  openInTerminal(args: DesktopFileActionArgs): void {
+    this.w34a.openInTerminal(args)
+  }
+
+  restartDaemon(): RestartDaemonResult {
+    return this.w34a.restartDaemon()
+  }
+
+  applyAppUpdateRestart(args: ApplyAppUpdateRestartArgs): ApplyAppUpdateRestartOutcome {
+    return this.w34a.applyAppUpdateRestart(args)
+  }
+
+  readThirdPartyNotices(): ThirdPartyNotices {
+    return this.w34a.readThirdPartyNotices()
+  }
+
+  dispose(): void {
+    this.w34a.dispose()
   }
 }

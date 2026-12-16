@@ -189,8 +189,18 @@ describe('§9.3 UI pairing in SidebarFooterDock & EnginesToolbarAndUpdates', () 
     expect(sidebarWarn?.textContent).not.toContain('%')
     expect(sidebarWarn?.querySelector('.rounded-full.bg-hover-2')).toBeNull()
     assertNoRawTechnicalIds(hoverCard?.textContent ?? '')
-    // Honest empty vendor state stays visible when vendorWindows.length === 0.
-    expect(hoverCard?.querySelector('[data-quota-empty-honest]')).not.toBeNull()
+    // When honest PAYG/unknown cards exist with zero vendor windows, generic empty placeholder stays hidden
+    // and zero progress bars are rendered; when no backends/cards exist, generic empty placeholder is shown.
+    expect(hoverCard?.querySelector('[data-quota-empty-honest]')).toBeNull()
+    expect(hoverCard?.querySelector('[role="progressbar"]')).toBeNull()
+    const savedBackends = useAppStore.getState().backends
+    await act(async () => {
+      useAppStore.setState({ backends: [] })
+    })
+    expect(document.querySelector('[data-slot="quota-hover-card"] [data-quota-empty-honest]')).not.toBeNull()
+    await act(async () => {
+      useAppStore.setState({ backends: savedBackends })
+    })
 
     // Stream quota_windows_changed transitioning to utc_day_settled + 2 vendor dual-window quotas.
     const vendor1 = makeVendorWindow('claude_code', '5h', 7_800)

@@ -1292,6 +1292,10 @@ export class DemoTransport implements HexClient {
       nextStreamSeq: () => ++this.streamSeq,
       bytesToBase64,
       demoPngBytes: DEMO_FRAME_PNG_BYTES,
+      getQuotaWindows: () => this.quotaWindows,
+      getUpgradeStatus: () => this.upgradeStatus,
+      setUpgradeStatus: (s) => { this.upgradeStatus = s },
+      bumpDaemonEpoch: () => ++this.daemonInstanceEpoch,
     })
     this.w32b = new DemoW32bController(
       {
@@ -1444,9 +1448,13 @@ export class DemoTransport implements HexClient {
     this.w3.revealInFinder(args)
   }
 
-  async openWith(args: DesktopFileActionArgs): Promise<void> {
-    this.w3.openWith(args)
-  }
+  async openWith(args: DesktopFileActionArgs): Promise<void> { this.w3.openWith(args) }
+  async openInEditor(args: DesktopFileActionArgs): Promise<void> { this.w3.openInEditor(args) }
+  async openInTerminal(args: DesktopFileActionArgs): Promise<void> { this.w3.openInTerminal(args) }
+  async restartDaemon() { return this.w3.restartDaemon() }
+  async applyAppUpdateRestart(args: { targetVersion: string; binaryDigest: string }) { return this.w3.applyAppUpdateRestart(args) }
+  async readThirdPartyNotices() { return this.w3.readThirdPartyNotices() }
+  public get w34a() { return this.w3.w34a }
 
   async setNotificationContext(ctx: DesktopNotificationContext): Promise<void> {
     this.w3.setNotificationContext(ctx)
@@ -4064,6 +4072,7 @@ export class DemoTransport implements HexClient {
   }
 
   async dispose(): Promise<void> {
+    this.w3.dispose()
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
     for (const [id, sub] of this.subs.entries()) {

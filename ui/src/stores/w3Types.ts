@@ -43,6 +43,7 @@ import type {
   ProposedPlanId,
   ProviderPresetView,
   QuotaWindow,
+  RecoveryQueueSnapshot,
   ReplyReference,
   ResolvedModelSelection,
   SafeU64,
@@ -67,6 +68,9 @@ import type {
   ToolApprovalResolution,
   TurnDiffSnapshot,
   TurnId,
+  UpgradeStatusSnapshot,
+  UsageAttributionDimension,
+  UsageReport,
   WorkspaceFileEntry,
   WorkspaceScope,
   WorkspaceScopeId,
@@ -94,7 +98,16 @@ export type EnginesSubTab = 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
 export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
-export type SettingsTab = 'providers' | 'voice' | 'connectors' | 'mcp' | 'skills' | 'permissions' | 'general' | 'diagnostics'
+export type SettingsTab =
+  | 'providers'
+  | 'voice'
+  | 'connectors'
+  | 'mcp'
+  | 'skills'
+  | 'permissions'
+  | 'storage'
+  | 'general'
+  | 'diagnostics'
 export type PermissionMode = SessionPermissionMode
 export type GroupReplyTarget = { mode: 'smart' } | { mode: 'all' } | { mode: 'bot'; botId: BotId }
 
@@ -170,7 +183,11 @@ export interface W3SliceHost {
   pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
   attachmentsBySession: Record<SessionId, MessageAttachment[]>
   activeSessionId: SessionId | null
+  activeView: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects'
   sidecarOpen: boolean
+  upgradeStatus: UpgradeStatusSnapshot | null
+  recoveryQueue: RecoveryQueueSnapshot | null
+  daemonInstanceEpoch: SafeU64 | null
   setActiveView: (view: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects') => void
   setSidecarOpen: (open: boolean) => void
   setSettingsOpen: (open: boolean) => void
@@ -197,6 +214,8 @@ export interface ServicesSlice {
   connectors: ConnectorView[]
   quotaWindows: QuotaWindow[]
   quotaObservedAtMs: SafeU64 | null
+  quotaRefreshing: boolean
+  lastBackendModelUsageReport: UsageReport | null
   keepAwakeState: KeepAwakeState | null
   backendUpdates: BackendUpdateInfo[]
   backendUpdatePlans: Record<BackendId, BackendUpdatePlan | null>
@@ -221,7 +240,8 @@ export interface ServicesSlice {
   refreshConnectors: () => Promise<void>
   connectConnector: (kind: ConnectorKind, scopes: string[], connectorId?: ConnectorId | null) => Promise<ConnectorView | null>
   disconnectConnector: (connectorId: ConnectorId, expectedRev: SafeU64) => Promise<boolean>
-  refreshQuotaWindows: (backendId?: BackendId | null) => Promise<void>
+  refreshQuotaWindows: (backendId?: BackendId | null, opts?: { forceRefresh?: boolean }) => Promise<void>
+  cacheBackendModelUsageReport: (report: UsageReport | null, dimension?: UsageAttributionDimension) => void
   refreshKeepAwake: () => Promise<void>
   setKeepAwakeMode: (mode: KeepAwakeMode, ttlMs?: SafeU64 | null, reason?: string | null) => Promise<boolean>
   refreshBackendUpdates: (backendId?: BackendId | null) => Promise<void>
@@ -508,6 +528,9 @@ import type { GroupTasksSlice } from './groupTasksSlice'
 import type { HistorySearchSlice } from './historySearchSlice'
 import type { SessionDeepOpsSlice } from './sessionDeepOpsSlice'
 import type { WorkspacePolicySlice } from './workspacePolicySlice'
+import type { UpgradeOpsSlice } from './upgradeOpsSlice'
+import type { SettingsOpsSlice } from './settingsOpsSlice'
+import type { SlashCommandsSlice } from './slashCommandsSlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
@@ -521,6 +544,9 @@ export type W3Slice = ServicesSlice &
   GroupTasksSlice &
   HistorySearchSlice &
   SessionDeepOpsSlice &
-  WorkspacePolicySlice & {
+  WorkspacePolicySlice &
+  UpgradeOpsSlice &
+  SettingsOpsSlice &
+  SlashCommandsSlice & {
     refreshW3Core: () => Promise<void>
   }

@@ -8,6 +8,8 @@ import type { SessionId } from '@hexagon/protocol-ts'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
+  type ApplyAppUpdateRestartArgs,
+  type ApplyAppUpdateRestartOutcome,
   type CliInstallStatus,
   type CliStatusResult,
   type DesktopAttachmentBatch,
@@ -19,9 +21,11 @@ import {
   type DesktopNavigateHandler,
   type DesktopNotificationContext,
   type DesktopPickedAttachment,
+  type RestartDaemonResult,
   type ShellPathStatus,
   type SystemPermissionKind,
   type SystemPermissionRow,
+  type ThirdPartyNotices,
 } from './client'
 import type { TauriBridge, TauriUnlistenFn } from './tauriTransport'
 
@@ -278,6 +282,113 @@ export class TauriDesktopBridge {
         scopeId: args.scopeId,
         relPath: args.relPath,
       })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async openInEditor(args: DesktopFileActionArgs): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('open_in_editor', {
+        sessionId: args.sessionId,
+        scopeId: args.scopeId,
+        relPath: args.relPath,
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async openInTerminal(args: DesktopFileActionArgs): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('open_in_terminal', {
+        sessionId: args.sessionId,
+        scopeId: args.scopeId,
+        relPath: args.relPath,
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async restartDaemon(): Promise<RestartDaemonResult> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_restart_daemon', {})
+      if (
+        !isRecord(res) ||
+        typeof res.restarted !== 'boolean' ||
+        typeof res.daemon_pid !== 'number' ||
+        typeof res.daemon_instance_epoch !== 'number'
+      ) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_restart_daemon',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        restarted: res.restarted,
+        daemon_pid: res.daemon_pid,
+        daemon_instance_epoch: res.daemon_instance_epoch,
+      }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async applyAppUpdateRestart(args: ApplyAppUpdateRestartArgs): Promise<ApplyAppUpdateRestartOutcome> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_apply_app_update_restart', {
+        targetVersion: args.targetVersion,
+        binaryDigest: args.binaryDigest,
+      })
+      if (isRecord(res) && res.outcome === 'committed' && typeof res.active_version === 'string') {
+        return { outcome: 'committed', active_version: res.active_version }
+      }
+      if (isRecord(res) && res.outcome === 'rolled_back' && typeof res.reason === 'string') {
+        return { outcome: 'rolled_back', reason: res.reason }
+      }
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: 'Malformed outcome returned from hex_apply_app_update_restart',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async readThirdPartyNotices(): Promise<ThirdPartyNotices> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_read_third_party_notices', {})
+      if (
+        !isRecord(res) ||
+        typeof res.schema_version !== 'number' ||
+        !Array.isArray(res.rust_crates) ||
+        !Array.isArray(res.npm_packages)
+      ) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed notices returned from hex_read_third_party_notices',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        schema_version: res.schema_version,
+        generated_from_lock_sha256:
+          typeof res.generated_from_lock_sha256 === 'string' ? res.generated_from_lock_sha256 : '',
+        source: typeof res.source === 'string' ? res.source : 'bundled',
+        rust_crates: res.rust_crates as ThirdPartyNotices['rust_crates'],
+        npm_packages: res.npm_packages as ThirdPartyNotices['npm_packages'],
+      }
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

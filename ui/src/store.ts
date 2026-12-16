@@ -1309,6 +1309,9 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetHistorySearchTransient()
       get().resetSessionDeepOpsTransient()
       get().resetWorkspacePolicyTransient()
+      get().resetUpgradeOpsTransient()
+      get().resetSettingsOpsTransient()
+      get().resetSlashCommandsTransient()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1345,6 +1348,7 @@ export const useAppStore = create<AppState>((set, get) => {
         memories: [],
         backends: [],
         usageReport: null,
+        lastBackendModelUsageReport: null,
         usageMicroCard: null,
         cuaGlobalSnapshot: null,
         cuaSnapshot: null,
@@ -1515,6 +1519,19 @@ export const useAppStore = create<AppState>((set, get) => {
               { sinceSeq: null },
             )
             .catch(() => null),
+          client
+            .subscribe(
+              { kind: 'app_update' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'app_update_progress') {
+                    get().onAppUpdateProgressEvent(payload.event)
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
         ])
         for (const sub of w3Subs) {
           if (sub) subRegistry.global.push(sub)
@@ -1605,6 +1622,8 @@ export const useAppStore = create<AppState>((set, get) => {
         })
 
         void get().refreshW3Core()
+        get().cacheBackendModelUsageReport(usageReport, get().usageDimension)
+        void get().hydratePostRestartResume()
 
         const initialSessionId = sessions[0]?.session_id
         if (initialSessionId) {
@@ -2874,6 +2893,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const res = await get().client.query({ op: 'get_upgrade_status' })
       if (res.op === 'upgrade_status') {
         set({ upgradeStatus: res.status })
+        get().syncUpgradeStageFromStatus(res.status)
         return res.status
       }
       return null
@@ -4503,6 +4523,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const res = await get().client.query({ op: 'get_usage_report', window, dimension })
       if (res.op === 'usage_report') {
         set({ usageReport: res.report })
+        get().cacheBackendModelUsageReport(res.report, dimension)
       }
     } catch (err) {
       const error = normalizeProtocolError(err)

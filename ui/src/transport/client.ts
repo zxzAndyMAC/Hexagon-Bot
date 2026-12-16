@@ -177,6 +177,41 @@ export interface DesktopFileActionArgs {
   relPath: string
 }
 
+/** Wave 3.4A `hex_restart_daemon({})` result matching `crates/hex-desktop/src/invoke.rs::RestartDaemonResult`. */
+export interface RestartDaemonResult {
+  restarted: boolean
+  daemon_pid: number
+  daemon_instance_epoch: SafeU64
+}
+
+/** Wave 3.4A `hex_apply_app_update_restart` camelCase request matching `upgrade_launcher.rs::ApplyUpgradeRequest`. */
+export interface ApplyAppUpdateRestartArgs {
+  targetVersion: string
+  binaryDigest: Sha256Hex
+}
+
+/** Wave 3.4A `hex_apply_app_update_restart` tagged union matching `upgrade_launcher.rs::ApplyUpgradeOutcome`. */
+export type ApplyAppUpdateRestartOutcome =
+  | { outcome: 'committed'; active_version: string }
+  | { outcome: 'rolled_back'; reason: string }
+
+/** Wave 3.4A third-party notice package entry matching `notices.rs::NoticePackage`. */
+export interface NoticePackage {
+  name: string
+  version: string
+  license: string
+  repository?: string | null
+}
+
+/** Wave 3.4A lazy-loaded notices payload matching `notices.rs::ThirdPartyNotices`. */
+export interface ThirdPartyNotices {
+  schema_version: number
+  generated_from_lock_sha256: string
+  source: string
+  rust_crates: NoticePackage[]
+  npm_packages: NoticePackage[]
+}
+
 export type SystemPermissionKind =
   | 'accessibility'
   | 'screen_recording'
@@ -237,6 +272,11 @@ export interface HexClient {
   cancelMediaBatch?(batchId: string): Promise<void>
   revealInFinder?(args: DesktopFileActionArgs): Promise<void>
   openWith?(args: DesktopFileActionArgs): Promise<void>
+  openInEditor?(args: DesktopFileActionArgs): Promise<void>
+  openInTerminal?(args: DesktopFileActionArgs): Promise<void>
+  restartDaemon?(): Promise<RestartDaemonResult>
+  applyAppUpdateRestart?(args: ApplyAppUpdateRestartArgs): Promise<ApplyAppUpdateRestartOutcome>
+  readThirdPartyNotices?(): Promise<ThirdPartyNotices>
   setNotificationContext?(ctx: DesktopNotificationContext): Promise<void>
   getSystemPermissionsStatus?(): Promise<SystemPermissionRow[]>
   requestSystemPermission?(kind: SystemPermissionKind): Promise<SystemPermissionRow>

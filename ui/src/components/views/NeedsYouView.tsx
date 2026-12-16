@@ -24,6 +24,7 @@ export function NeedsYouView() {
   const resolveToolApproval = useAppStore((s) => s.resolveToolApproval)
   const refreshNeedsYou = useAppStore((s) => s.refreshNeedsYou)
   const bots = useAppStore((s) => s.bots)
+  const highlightedNeedsYouId = useAppStore((s) => s.highlightedNeedsYouId)
 
   const [notesById, setNotesById] = useState<Record<string, string>>({})
   const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
@@ -134,12 +135,16 @@ export function NeedsYouView() {
               const noteVal = notesById[entry.item_id] ?? ''
               const selectedOpts = selectedOptionsById[entry.item_id] ?? []
 
+              const isHighlighted = highlightedNeedsYouId === entry.item_id
+
               return (
                 <Card
                   key={entry.item_id}
                   data-needs-you-card={entry.item_id}
+                  data-needs-you-highlighted={isHighlighted ? 'true' : undefined}
                   className={[
                     'flex flex-col gap-3 p-4',
+                    isHighlighted ? 'ring-2 ring-[var(--orange)]' : '',
                     entry.severity === 'high'
                       ? 'border-l-2 border-l-[var(--red)]'
                       : entry.severity === 'medium'
