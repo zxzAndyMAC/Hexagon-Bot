@@ -16,6 +16,7 @@ import { Badge } from '@/components/ui/badge'
 export default function IdeEditorPane() {
   const { t } = useTranslation()
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessions = useAppStore((s) => s.sessions)
   const snapshots = useAppStore((s) => s.snapshots)
   const workspaceFilesByKey = useAppStore((s) => s.workspaceFilesByKey)
   const workspaceFilesErrorByKey = useAppStore((s) => s.workspaceFilesErrorByKey)
@@ -62,8 +63,10 @@ export default function IdeEditorPane() {
   }, [])
 
   const workspace = activeSessionId
-    ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
-    : { kind: 'unbound' as const }
+    ? (snapshots[activeSessionId]?.summary.workspace ??
+        sessions.find((s) => s.session_id === activeSessionId)?.workspace ??
+        ({ kind: 'unbound' as const }))
+    : ({ kind: 'unbound' as const })
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
 
   useEffect(() => {
@@ -169,6 +172,7 @@ export default function IdeEditorPane() {
       const cur = useAppStore.getState()
       if (cur.client !== startClient || cur.activeSessionId !== targetSessionId) return
       if (result && result.status === 'bound' && result.scope.kind !== 'unbound') {
+        setExpandedDirs({})
         await loadWorkspaceFiles(targetSessionId, result.scope.scope_id, null)
       }
     } finally {
@@ -280,19 +284,23 @@ export default function IdeEditorPane() {
                 size="xs"
                 variant="ghost"
                 data-ide-open-dir-editor-btn
+                aria-label={t('projects.openInEditor')}
+                title={t('projects.openInEditor')}
                 onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}
               >
-                <ExternalLink className="size-3" />
-                {t('projects.openInEditor')}
+                <ExternalLink className="size-3 shrink-0" />
+                <span className="hidden @[560px]:inline">{t('projects.openInEditor')}</span>
               </Button>
               <Button
                 size="xs"
                 variant="ghost"
                 data-ide-open-terminal-btn
+                aria-label={t('projects.openInTerminal')}
+                title={t('projects.openInTerminal')}
                 onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}
               >
-                <Terminal className="size-3" />
-                {t('projects.openInTerminal')}
+                <Terminal className="size-3 shrink-0" />
+                <span className="hidden @[560px]:inline">{t('projects.openInTerminal')}</span>
               </Button>
             </>
           )}
@@ -302,19 +310,23 @@ export default function IdeEditorPane() {
                 size="xs"
                 variant="ghost"
                 data-ide-reveal-finder-btn
+                aria-label={t('ide.revealInFinder')}
+                title={t('ide.revealInFinder')}
                 onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, ideActivePath)}
               >
-                <FolderOpen className="size-3" />
-                {t('ide.revealInFinder')}
+                <FolderOpen className="size-3 shrink-0" />
+                <span className="hidden @[560px]:inline">{t('ide.revealInFinder')}</span>
               </Button>
               <Button
                 size="xs"
                 variant="ghost"
                 data-ide-open-with-btn
+                aria-label={t('ide.openWith')}
+                title={t('ide.openWith')}
                 onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, ideActivePath)}
               >
-                <ExternalLink className="size-3" />
-                {t('ide.openWith')}
+                <ExternalLink className="size-3 shrink-0" />
+                <span className="hidden @[560px]:inline">{t('ide.openWith')}</span>
               </Button>
             </>
           )}

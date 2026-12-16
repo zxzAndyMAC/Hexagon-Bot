@@ -272,26 +272,182 @@ describe('Defect 2 (W351-UI-IDE-REBIND-UX): IdeEditorPane friendly re-authorize 
       resolvePick = resolve
     })
     const loadSpy = vi.fn().mockResolvedValue([])
-    await act(async () => {
-      useAppStore.setState({
-        pickAndBindWorkspace: vi.fn(() => deferredPick),
-        loadWorkspaceFiles: loadSpy,
+    const origPick = useAppStore.getState().pickAndBindWorkspace
+    const origLoad = useAppStore.getState().loadWorkspaceFiles
+    try {
+      await act(async () => {
+        useAppStore.setState({
+          pickAndBindWorkspace: vi.fn(() => deferredPick),
+          loadWorkspaceFiles: loadSpy,
+        })
       })
-    })
-    loadSpy.mockClear()
+      loadSpy.mockClear()
+
+      await act(async () => {
+        el.querySelector<HTMLButtonElement>('[data-ide-reauthorize-btn]')!.click()
+      })
+
+      // User switches to another session before the native picker resolves
+      await act(async () => {
+        useAppStore.setState({ activeSessionId: 'sess-switched-away' })
+        resolvePick({ status: 'bound', scope })
+        await deferredPick
+      })
+
+      expect(loadSpy).not.toHaveBeenCalled()
+    } finally {
+      await act(async () => {
+        useAppStore.setState({
+          pickAndBindWorkspace: origPick,
+          loadWorkspaceFiles: origLoad,
+        })
+      })
+    }
+  })
+
+  it('propagates subdirectory unauthorized to root re-auth card with 0 toasts and clears all scope unauthorized errors on recovery', async () => {
+    await setupDemoStore('en')
+    const st = useAppStore.getState()
+    const boundSession = st.sessions.find((s) => !s.archived && s.workspace.kind !== 'unbound')!
+    const scope = boundSession.workspace
+    expect(scope.kind).not.toBe('unbound')
+    const scopeId = scope.kind !== 'unbound' ? scope.scope_id : ''
 
     await act(async () => {
-      el.querySelector<HTMLButtonElement>('[data-ide-reauthorize-btn]')!.click()
+      await useAppStore.getState().selectSession(boundSession.session_id)
+      useAppStore.setState({ toasts: [], workspaceFilesByKey: {}, workspaceFilesErrorByKey: {} })
     })
 
-    // User switches to another session before the native picker resolves
+    let failSubdir = true
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req) => {
+      if (req.op === 'list_workspace_files' && req.rel_dir === 'src' && failSubdir) {
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Unauthorized',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origQuery(req)
+    })
+
+    const el = await mountNode(<IdeEditorPane />)
+    expect(el.querySelector('[data-slot="ide-reauthorize-card"]')).toBeNull()
+
     await act(async () => {
-      useAppStore.setState({ activeSessionId: 'sess-switched-away' })
-      resolvePick({ status: 'bound', scope })
-      await deferredPick
+      await useAppStore.getState().loadWorkspaceFiles(boundSession.session_id, scopeId, 'src')
     })
 
-    expect(loadSpy).not.toHaveBeenCalled()
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:src`]?.code).toBe('unauthorized')
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:`]?.code).toBe('unauthorized')
+    expect(useAppStore.getState().toasts.length).toBe(0)
+    expect(el.querySelector('[data-slot="ide-reauthorize-card"]')).not.toBeNull()
+
+    // Subsequent successful reload clears BOTH root and subdirectory unauthorized errors for this scope
+    failSubdir = false
+    await act(async () => {
+      await useAppStore.getState().loadWorkspaceFiles(boundSession.session_id, scopeId, null)
+    })
+
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:`]).toBeNull()
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:src`]).toBeNull()
+    expect(el.querySelector('[data-slot="ide-reauthorize-card"]')).toBeNull()
+  })
+
+  it('prevents an older slow unauthorized loadWorkspaceFiles response from overwriting a newer successful load', async () => {
+    await setupDemoStore('en')
+    const st = useAppStore.getState()
+    const boundSession = st.sessions.find((s) => !s.archived && s.workspace.kind !== 'unbound')!
+    const scope = boundSession.workspace
+    expect(scope.kind).not.toBe('unbound')
+    const scopeId = scope.kind !== 'unbound' ? scope.scope_id : ''
+
+    await act(async () => {
+      await useAppStore.getState().selectSession(boundSession.session_id)
+      useAppStore.setState({ toasts: [], workspaceFilesByKey: {}, workspaceFilesErrorByKey: {} })
+    })
+
+    let rejectSlow!: (err: unknown) => void
+    const slowDeferred = new Promise<never>((_, reject) => {
+      rejectSlow = reject
+    })
+    let callCount = 0
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req) => {
+      if (req.op === 'list_workspace_files' && req.rel_dir === null) {
+        callCount += 1
+        if (callCount === 1) {
+          return slowDeferred
+        }
+      }
+      return origQuery(req)
+    })
+
+    let slowPromise!: Promise<unknown>
+    await act(async () => {
+      slowPromise = useAppStore.getState().loadWorkspaceFiles(boundSession.session_id, scopeId, null)
+      const fastEntries = await useAppStore.getState().loadWorkspaceFiles(boundSession.session_id, scopeId, null)
+      expect(fastEntries.length).toBeGreaterThan(0)
+    })
+
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:`]).toBeNull()
+
+    await act(async () => {
+      rejectSlow(
+        new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Unauthorized',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        }),
+      )
+      await slowPromise
+    })
+
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:`]).toBeNull()
+    expect(useAppStore.getState().toasts.length).toBe(0)
+  })
+
+  it('suppresses raw toast on openWorkspaceFile unauthorized, resets ideLoadingPath, and wakes IdeEditorPane re-auth card', async () => {
+    await setupDemoStore('en')
+    const st = useAppStore.getState()
+    const boundSession = st.sessions.find((s) => !s.archived && s.workspace.kind !== 'unbound')!
+    const scope = boundSession.workspace
+    expect(scope.kind).not.toBe('unbound')
+    const scopeId = scope.kind !== 'unbound' ? scope.scope_id : ''
+
+    await act(async () => {
+      await useAppStore.getState().selectSession(boundSession.session_id)
+      useAppStore.setState({ toasts: [], workspaceFilesByKey: {}, workspaceFilesErrorByKey: {} })
+    })
+
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation(async (req) => {
+      if (req.op === 'read_workspace_file') {
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Unauthorized',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return origQuery(req)
+    })
+
+    const el = await mountNode(<IdeEditorPane />)
+    expect(el.querySelector('[data-slot="ide-reauthorize-card"]')).toBeNull()
+
+    let opened = true
+    await act(async () => {
+      opened = await useAppStore.getState().openWorkspaceFile(boundSession.session_id, scopeId, 'README.md')
+    })
+
+    expect(opened).toBe(false)
+    expect(useAppStore.getState().toasts.length).toBe(0)
+    expect(useAppStore.getState().ideLoadingPath).toBeNull()
+    expect(useAppStore.getState().workspaceFilesErrorByKey[`${scopeId}:`]?.code).toBe('unauthorized')
+    expect(el.querySelector('[data-slot="ide-reauthorize-card"]')).not.toBeNull()
   })
 })
 

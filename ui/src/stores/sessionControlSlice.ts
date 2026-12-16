@@ -395,9 +395,34 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
       try {
         const res = await client.command({ op, session_id: sessionId, workspace })
         if (res.op === 'workspace_updated') {
+          const nextScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+          const scopePrefix = nextScopeId ? `${nextScopeId}:` : null
+          const wasUnauthorized = Boolean(
+            scopePrefix && get().workspaceFilesErrorByKey[scopePrefix]?.code === 'unauthorized',
+          )
+          const clearScopeErrors = (
+            errors: W3Slice['workspaceFilesErrorByKey'],
+          ): W3Slice['workspaceFilesErrorByKey'] => {
+            if (!scopePrefix) return errors
+            let changed = false
+            for (const errKey of Object.keys(errors)) {
+              if (errKey.startsWith(scopePrefix) && errors[errKey] != null) {
+                changed = true
+                break
+              }
+            }
+            if (!changed) return errors
+            const nextErrors: W3Slice['workspaceFilesErrorByKey'] = { ...errors }
+            for (const errKey of Object.keys(nextErrors)) {
+              if (errKey.startsWith(scopePrefix)) {
+                nextErrors[errKey] = null
+              }
+            }
+            return nextErrors
+          }
+
           const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
           if (loadRes.op === 'session_loaded') {
-            const nextScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
             set((s) => ({
               boundWorkspaces:
                 workspace.kind !== 'unbound'
@@ -409,7 +434,18 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
                 s.worktreeReclaimNotice && s.worktreeReclaimNotice.workspaceScopeId === nextScopeId
                   ? s.worktreeReclaimNotice
                   : null,
+              workspaceFilesErrorByKey: clearScopeErrors(s.workspaceFilesErrorByKey),
             }) as Partial<T>)
+          } else if (scopePrefix) {
+            set((s) => {
+              const nextErrors = clearScopeErrors(s.workspaceFilesErrorByKey)
+              return nextErrors === s.workspaceFilesErrorByKey
+                ? ({} as Partial<T>)
+                : ({ workspaceFilesErrorByKey: nextErrors } as Partial<T>)
+            })
+          }
+          if (wasUnauthorized && nextScopeId && get().client === client) {
+            void get().loadWorkspaceFiles(sessionId, nextScopeId, null)
           }
           if (workspace.kind === 'git_repo') {
             await get().refreshWorktrees(workspace.scope_id)
