@@ -282,7 +282,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
       {!(sidecarOpen && sidecarFullWidth) && (
         <main
           data-slot="main-workspace"
-          className="relative flex h-full min-w-[480px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
+          className="relative flex h-full min-w-[260px] flex-1 flex-col overflow-hidden bg-[var(--app-main)]"
           style={{ ['--col-w' as string]: sidecarOpen ? '560px' : '720px' }}
         >
           {/* Non-floating 44px bar for non-chat views (Chat view owns its unified 44px ChatHeader) */}
@@ -291,11 +291,15 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
               data-slot="view-header-bar"
               data-tauri-drag-region=""
               className={[
-                'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page',
+                '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line bg-page',
                 sidebarCollapsed && macDesktop ? 'pr-4 pl-0' : 'px-4',
               ].join(' ')}
             >
-              <div data-tauri-drag-region="" className="flex h-full min-w-0 flex-1 items-center gap-2">
+              <div
+                data-slot="view-header-leading"
+                data-tauri-drag-region=""
+                className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"
+              >
                 {sidebarCollapsed && macDesktop && (
                   <div
                     data-slot="sidebar-brand-row"
@@ -308,25 +312,27 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                     <UpdateCenterPopover compact />
                   </div>
                 )}
-                <span data-tauri-drag-region="" className="truncate text-[13px] font-medium text-ink-2">
+                <span data-tauri-drag-region="" className="min-w-0 truncate text-[13px] font-medium text-ink-2">
                   {activeNavMeta ? t(activeNavMeta.labelKey) : t('app.name')}
                 </span>
               </div>
-              <button
-                type="button"
-                data-workbench-toggle-btn
-                aria-label={t('workbench.toggleRight')}
-                title={`${t('workbench.toggleRight')} · ${formatBinding(bindingFor('toggleBrowserSidecar'))}`}
-                onClick={toggleBrowserSidecar}
-                className={[
-                  'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
-                  sidecarOpen
-                    ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
-                    : 'text-ink-2 hover:bg-hover hover:text-ink',
-                ].join(' ')}
-              >
-                {sidecarOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-              </button>
+              <div data-slot="view-header-actions" className="ml-2 flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  data-workbench-toggle-btn
+                  aria-label={t('workbench.toggleRight')}
+                  title={`${t('workbench.toggleRight')} · ${formatBinding(bindingFor('toggleBrowserSidecar'))}`}
+                  onClick={toggleBrowserSidecar}
+                  className={[
+                    'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+                    sidecarOpen
+                      ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                      : 'text-ink-2 hover:bg-hover hover:text-ink',
+                  ].join(' ')}
+                >
+                  {sidecarOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+                </button>
+              </div>
             </div>
           )}
 
@@ -414,7 +420,15 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
               onToggle={toggleBrowserSidecar}
             />
           )}
-          <div style={sidecarFullWidth ? undefined : { width: sidecarWidth }} className={sidecarFullWidth ? 'h-full min-w-0 flex-1' : 'h-full shrink-0'}>
+          <div
+            data-slot="right-workbench-pane"
+            style={sidecarFullWidth ? undefined : { flexBasis: sidecarWidth, width: sidecarWidth }}
+            className={
+              sidecarFullWidth
+                ? 'h-full min-w-0 flex-1 overflow-hidden'
+                : 'h-full min-w-[200px] max-w-full shrink overflow-hidden'
+            }
+          >
             <RightWorkbench clearMacTrafficLights={sidebarCollapsed && macDesktop && sidecarFullWidth} />
           </div>
         </>

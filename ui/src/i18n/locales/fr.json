@@ -1105,7 +1105,10 @@
     "openWith": "Ouvrir avec",
     "openWithDemoToast": "Mode démo : ouvrirait {{path}} dans l'éditeur externe configuré",
     "revealDemoToast": "Mode démo : afficherait {{path}} dans le Finder",
-    "revealInFinder": "Afficher dans le Finder"
+    "revealInFinder": "Afficher dans le Finder",
+    "reauthTitle": "Réautorisation de l'espace de travail requise",
+    "reauthDesc": "L'autorisation de l'espace de travail doit être reconfirmée ou le dossier a été déplacé. Resélectionnez le dossier pour parcourir et modifier les fichiers.",
+    "reauthBtn": "Réautoriser l'espace de travail"
   },
   "keepAwake": {
     "title": "Empêcher la veille",

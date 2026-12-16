@@ -1105,7 +1105,10 @@
     "openWith": "以外部編輯器開啟",
     "openWithDemoToast": "展示模式：將以設定的外部編輯器開啟 {{path}}",
     "revealDemoToast": "展示模式：將在 Finder 中顯示 {{path}}",
-    "revealInFinder": "在 Finder 中顯示"
+    "revealInFinder": "在 Finder 中顯示",
+    "reauthTitle": "需要重新確認工作區授權",
+    "reauthDesc": "工作區授權需重新確認或目錄已移動。請重新選擇工作區目錄以瀏覽與編輯檔案。",
+    "reauthBtn": "重新授權工作區"
   },
   "keepAwake": {
     "title": "防休眠守護",

@@ -4,6 +4,7 @@ import {
   MAX_DIFF_ANNOTATION_COMMENT_BYTES,
   MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
   type DiffAnnotationRef,
+  type ProtocolError,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { normalizeProtocolError } from '@/transport'
@@ -85,6 +86,8 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
   get: () => T,
 ): WorkbenchSlice {
   let diffAnnSeq = 0
+  const loadFilesSeqByKey = new Map<string, number>()
+  let workbenchEpoch = 0
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
@@ -97,6 +100,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     replyToBySession: {},
     richAttachmentsBySession: {},
     workspaceFilesByKey: {},
+    workspaceFilesErrorByKey: {},
     ideOpenTabs: [],
     ideActivePath: null,
     ideContentByPath: {},
@@ -146,36 +150,90 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     },
 
     loadWorkspaceFiles: async (sessionId, scopeId, relDir = null) => {
+      const client = get().client
+      const key = `${scopeId}:${relDir ?? ''}`
+      const rootKey = `${scopeId}:`
+      const reqEpoch = workbenchEpoch
+      const nextSeq = (loadFilesSeqByKey.get(key) ?? 0) + 1
+      loadFilesSeqByKey.set(key, nextSeq)
       try {
-        const res = await get().client.query({
+        const res = await client.query({
           op: 'list_workspace_files',
           session_id: sessionId,
           scope_id: scopeId,
           rel_dir: relDir,
           max_entries: 500,
         })
+        if (
+          get().client !== client ||
+          reqEpoch !== workbenchEpoch ||
+          loadFilesSeqByKey.get(key) !== nextSeq
+        ) {
+          return []
+        }
         if (res.op === 'workspace_files') {
-          const key = `${scopeId}:${relDir ?? ''}`
-          set((s) => ({ workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries } }) as Partial<T>)
+          set((s) => {
+            const nextErrors: Record<string, ProtocolError | null> = {
+              ...s.workspaceFilesErrorByKey,
+              [key]: null,
+              [rootKey]: null,
+            }
+            for (const [errKey, errVal] of Object.entries(s.workspaceFilesErrorByKey)) {
+              if (errKey.startsWith(rootKey) && errVal?.code === 'unauthorized') {
+                nextErrors[errKey] = null
+              }
+            }
+            return {
+              workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries },
+              workspaceFilesErrorByKey: nextErrors,
+            } as Partial<T>
+          })
           return res.entries
         }
         return []
       } catch (err) {
-        notifyErr(err)
+        if (
+          get().client !== client ||
+          reqEpoch !== workbenchEpoch ||
+          loadFilesSeqByKey.get(key) !== nextSeq
+        ) {
+          return []
+        }
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'unauthorized') {
+          set((s) => ({
+            workspaceFilesErrorByKey: {
+              ...s.workspaceFilesErrorByKey,
+              [key]: pe,
+              [rootKey]: pe,
+            },
+          }) as Partial<T>)
+          // Handled inline in IdeEditorPane with friendly 7-locale re-authorization guidance.
+          return []
+        }
+        set((s) => ({
+          workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe },
+        }) as Partial<T>)
+        notifyErr(pe)
         return []
       }
     },
 
     openWorkspaceFile: async (sessionId, scopeId, relPath, line) => {
+      const client = get().client
+      const reqEpoch = workbenchEpoch
       set({ ideLoadingPath: relPath } as Partial<T>)
       try {
-        const res = await get().client.query({
+        const res = await client.query({
           op: 'read_workspace_file',
           session_id: sessionId,
           scope_id: scopeId,
           rel_path: relPath,
           max_bytes: 48 * 1024,
         })
+        if (get().client !== client || reqEpoch !== workbenchEpoch) {
+          return false
+        }
         if (res.op === 'workspace_file_content') {
           const file = res.file
           set((s) => ({
@@ -196,8 +254,22 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         set({ ideLoadingPath: null } as Partial<T>)
         return false
       } catch (err) {
+        if (get().client !== client || reqEpoch !== workbenchEpoch) {
+          return false
+        }
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'unauthorized') {
+          set((s) => ({
+            ideLoadingPath: null,
+            workspaceFilesErrorByKey: {
+              ...s.workspaceFilesErrorByKey,
+              [`${scopeId}:`]: pe,
+            },
+          }) as Partial<T>)
+          return false
+        }
         set({ ideLoadingPath: null } as Partial<T>)
-        notifyErr(err)
+        notifyErr(pe)
         return false
       }
     },
@@ -430,7 +502,10 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     },
 
     resetWorkbenchTransient: () => {
+      workbenchEpoch += 1
+      loadFilesSeqByKey.clear()
       set({
+        workspaceFilesErrorByKey: {},
         revertingHunkBySession: {},
         pendingDiffAnnotationsBySession: {},
         turnDiffBySession: {},

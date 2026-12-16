@@ -1105,7 +1105,10 @@
     "openWith": "Open With",
     "openWithDemoToast": "Demo mode: would open {{path}} in configured external editor",
     "revealDemoToast": "Demo mode: would reveal {{path}} in Finder",
-    "revealInFinder": "Reveal in Finder"
+    "revealInFinder": "Reveal in Finder",
+    "reauthTitle": "Workspace authorization needed",
+    "reauthDesc": "Workspace authorization needs to be re-confirmed or the folder moved. Re-select the folder to browse and edit files.",
+    "reauthBtn": "Re-authorize workspace"
   },
   "keepAwake": {
     "title": "Keep Awake",

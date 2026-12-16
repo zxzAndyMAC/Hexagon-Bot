@@ -17,12 +17,7 @@ export function ChatWelcomeState({
 
   return (
     <div data-slot="cold-start" className="my-auto flex flex-col items-center py-8 text-center">
-      <span
-        aria-hidden="true"
-        className="mb-4 grid size-9 place-items-center rounded-[10px] bg-ink text-page shadow-[var(--shadow-sm)]"
-      >
-        <HexagonLogo size={18} />
-      </span>
+      <HexagonLogo size={36} className="mb-4 shrink-0" />
       <h1 className="text-[21px] font-semibold tracking-[-0.02em] text-ink">
         {t('chat.greetingTitle')}
       </h1>

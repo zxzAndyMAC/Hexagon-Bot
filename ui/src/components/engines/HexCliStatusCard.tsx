@@ -90,9 +90,7 @@ export function HexCliStatusCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-1 items-center gap-3">
-          <div className="grid size-7 shrink-0 place-items-center rounded-[7px] bg-ink text-page">
-            <HexagonLogo size={18} />
-          </div>
+          <HexagonLogo size={28} className="shrink-0" />
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <span className="truncate text-[13px] font-semibold text-ink">{t('hexCli.title')}</span>

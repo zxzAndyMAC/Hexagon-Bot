@@ -3167,6 +3167,10 @@ export const useAppStore = create<AppState>((set, get) => {
     set({ pickingWorkspace: true })
     try {
       const result = await client.pickAndBindWorkspace()
+      if (get().client !== client) {
+        set({ pickingWorkspace: false })
+        return null
+      }
       if (result.status === 'cancelled') {
         // User dismissed the native folder picker -> silent no-op, NEVER flash red error or error toast!
         set({ pickingWorkspace: false })
@@ -3181,11 +3185,19 @@ export const useAppStore = create<AppState>((set, get) => {
         const targetSessionId = sessionId ?? get().activeSessionId
         if (targetSessionId) {
           await get().bindWorkspace(targetSessionId, scope)
+          if (get().client !== client) {
+            set({ pickingWorkspace: false })
+            return null
+          }
         }
         const [boundWsRes, debugRes] = await Promise.all([
           client.query({ op: 'list_bound_workspaces' }).catch(() => null),
           client.query({ op: 'debug_log_status' }).catch(() => null),
         ])
+        if (get().client !== client) {
+          set({ pickingWorkspace: false })
+          return null
+        }
         set((s) => ({
           boundWorkspaces:
             boundWsRes && boundWsRes.op === 'bound_workspaces'
@@ -3198,7 +3210,11 @@ export const useAppStore = create<AppState>((set, get) => {
       return result
     } catch (err) {
       set({ pickingWorkspace: false })
+      if (get().client !== client) return null
       const error = normalizeProtocolError(err)
+      if (error.code === 'user_cancelled') {
+        return { status: 'cancelled' }
+      }
       pushErrorToast(error)
       return null
     }

@@ -81,8 +81,11 @@ export function SplitChatPane({
       ].join(' ')}
     >
       {/* Compact Split Pane Header with StyledSelect Session Switcher */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-page px-3">
-        <div className="min-w-0 flex-1 max-w-[240px]">
+      <div
+        data-slot="split-pane-header"
+        className="@container flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line-soft bg-page px-3"
+      >
+        <div className="min-w-0 max-w-[240px] flex-1 overflow-hidden">
           <StyledSelect
             size="xs"
             variant="surface"
@@ -96,7 +99,7 @@ export function SplitChatPane({
             }}
           />
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div data-slot="split-pane-actions" className="ml-2 flex shrink-0 items-center gap-1">
           {sessionId && (
             <button
               type="button"

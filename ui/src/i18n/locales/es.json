@@ -1105,7 +1105,10 @@
     "openWith": "Abrir con",
     "openWithDemoToast": "Modo demo: abriría {{path}} en el editor externo configurado",
     "revealDemoToast": "Modo demo: mostraría {{path}} en Finder",
-    "revealInFinder": "Mostrar en Finder"
+    "revealInFinder": "Mostrar en Finder",
+    "reauthTitle": "Se requiere reautorizar el espacio de trabajo",
+    "reauthDesc": "Es necesario volver a confirmar la autorización del espacio de trabajo o la carpeta se movió. Vuelve a seleccionar la carpeta para explorar y editar archivos.",
+    "reauthBtn": "Reautorizar espacio de trabajo"
   },
   "keepAwake": {
     "title": "Mantener despierto",

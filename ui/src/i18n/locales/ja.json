@@ -1105,7 +1105,10 @@
     "openWith": "外部エディタで開く",
     "openWithDemoToast": "デモモード：設定済み外部エディタで {{path}} を開きます",
     "revealDemoToast": "デモモード：Finder で {{path}} を表示します",
-    "revealInFinder": "Finder で表示"
+    "revealInFinder": "Finder で表示",
+    "reauthTitle": "ワークスペースの再認可が必要です",
+    "reauthDesc": "ワークスペースの認可を再確認する必要があるか、フォルダが移動されました。フォルダを再選択してファイルの閲覧と編集を再開してください。",
+    "reauthBtn": "ワークスペースを再認可"
   },
   "keepAwake": {
     "title": "スリープ防止",

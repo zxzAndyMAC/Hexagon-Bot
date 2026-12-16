@@ -1105,7 +1105,10 @@
     "openWith": "外部编辑器打开",
     "openWithDemoToast": "演示模式：将使用配置的外部编辑器打开 {{path}}",
     "revealDemoToast": "演示模式：将在访达中定位 {{path}}",
-    "revealInFinder": "在访达中显示"
+    "revealInFinder": "在访达中显示",
+    "reauthTitle": "需要重新确认工作区授权",
+    "reauthDesc": "工作区授权需重新确认或目录已移动。请重新选择工作区目录以浏览和编辑文件。",
+    "reauthBtn": "重新授权工作区"
   },
   "keepAwake": {
     "title": "防休眠守护",
