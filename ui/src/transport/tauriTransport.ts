@@ -38,6 +38,8 @@ import {
   ProtocolErrorException,
   type ApplyAppUpdateRestartArgs,
   type ApplyAppUpdateRestartOutcome,
+  type BackendLoginEventHandlers,
+  type BackendLoginSession,
   type CliStatusResult,
   type ConfirmBackendUpdateArgs,
   type DesktopAttachmentBatch,
@@ -804,6 +806,26 @@ export class TauriTransport implements HexClient {
 
   getShellPathStatus(): Promise<ShellPathStatus> {
     return this.desktop.getShellPathStatus()
+  }
+
+  startBackendLogin(backendId: string): Promise<BackendLoginSession> {
+    return this.desktop.startBackendLogin(backendId)
+  }
+
+  writeBackendLogin(sessionId: string, input: string): Promise<void> {
+    return this.desktop.writeBackendLogin(sessionId, input)
+  }
+
+  closeBackendLogin(sessionId: string): Promise<void> {
+    return this.desktop.closeBackendLogin(sessionId)
+  }
+
+  subscribeBackendLoginEvents(handlers: BackendLoginEventHandlers): Promise<() => void> {
+    return this.desktop.subscribeBackendLoginEvents(handlers)
+  }
+
+  openExternalHttps(url: string): Promise<void> {
+    return this.desktop.openExternalHttps(url)
   }
 
   async subscribe(

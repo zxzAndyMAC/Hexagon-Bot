@@ -247,6 +247,31 @@ export interface ShellPathStatus {
   directory_count: number
 }
 
+export interface BackendLoginSession {
+  session_id: string
+  backend_id: string
+}
+
+export interface BackendLoginOutputEvent {
+  session_id: string
+  backend_id: string
+  chunk: string
+  urls: string[]
+}
+
+export type BackendLoginExitReason = 'eof' | 'closed' | 'timeout' | 'error'
+
+export interface BackendLoginExitEvent {
+  session_id: string
+  backend_id: string
+  reason: BackendLoginExitReason
+}
+
+export interface BackendLoginEventHandlers {
+  onOutput: (ev: BackendLoginOutputEvent) => void
+  onExit: (ev: BackendLoginExitEvent) => void
+}
+
 export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
 export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
 export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
@@ -282,6 +307,13 @@ export interface HexClient {
   requestSystemPermission?(kind: SystemPermissionKind): Promise<SystemPermissionRow>
   openSystemPermissionSettings?(kind: SystemPermissionKind): Promise<void>
   getShellPathStatus?(): Promise<ShellPathStatus>
+  /** W351 interactive CLI/ACP native login PTY bridge (`hex_backend_login_*` + `hex://backend-login-*`). */
+  startBackendLogin?(backendId: string): Promise<BackendLoginSession>
+  writeBackendLogin?(sessionId: string, input: string): Promise<void>
+  closeBackendLogin?(sessionId: string): Promise<void>
+  subscribeBackendLoginEvents?(handlers: BackendLoginEventHandlers): Promise<() => void>
+  /** Stage 1 validated HTTPS external browser open (`hex_open_external_https({ href })`). */
+  openExternalHttps?(url: string): Promise<void>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,

@@ -842,15 +842,20 @@ describe('W1W-SCOPE & W1W-RECHECK Regressions: CancelComposerDraft, Zero-Slot Ra
     const dialog = document.querySelector('[data-slot="engine-guide-dialog"]')!
     expect(dialog).not.toBeNull()
 
-    // 1. StartOAuthLogin failure -> MUST NOT emit success toast or close dialog, MUST render InlineError
+    // 1. Expand advanced options (CLI/ACP hides Keychain credential inputs behind advanced disclosure by default),
+    //    then verify guideBackend failure MUST NOT emit success toast or close dialog, MUST render InlineError.
+    expect(dialog.querySelector('[data-guide-credential-handle]')).toBeNull()
+    await act(async () => {
+      dialog.querySelector<HTMLButtonElement>('[data-guide-advanced-toggle]')!.click()
+    })
     demo.rejectGuideBackend = {
       code: 'unsupported',
-      message: 'StartOAuthLogin is unsupported on this daemon',
+      message: 'OpenKeychainPrompt is unsupported on this daemon',
       retryable: false,
       recovery_action: { kind: 'none' },
     }
     await act(async () => {
-      dialog.querySelector<HTMLButtonElement>('[data-guide-oauth-btn]')!.click()
+      dialog.querySelector<HTMLButtonElement>('[data-guide-keychain-btn]')!.click()
     })
     await flush()
     expect(document.querySelector('[data-slot="engine-guide-dialog"]')).not.toBeNull()
@@ -859,12 +864,6 @@ describe('W1W-SCOPE & W1W-RECHECK Regressions: CancelComposerDraft, Zero-Slot Ra
 
     // 2. BindBackendCredential failure -> submits exact user-entered opaque handle & fingerprint (zero forged kc_*),
     //    preserves inputs on failure, keeps dialog open, NEVER emits success toast!
-    //    Behavior change from W1-UX-POLISH P0-2: for CLI/ACP engines, Keychain credential inputs are
-    //    tucked behind the advanced options disclosure until explicitly expanded.
-    expect(dialog.querySelector('[data-guide-credential-handle]')).toBeNull()
-    await act(async () => {
-      dialog.querySelector<HTMLButtonElement>('[data-guide-advanced-toggle]')!.click()
-    })
     demo.rejectBindCredential = {
       code: 'validation_failed',
       message: 'Enrollment reference mismatch',

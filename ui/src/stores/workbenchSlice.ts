@@ -301,9 +301,11 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         return 'failed'
       }
       const content = state.ideDraftsByPath[relPath] ?? state.ideContentByPath[relPath] ?? ''
+      const client = state.client
+      const reqEpoch = workbenchEpoch
       set({ ideSavingPath: relPath } as Partial<T>)
       try {
-        const res = await state.client.command({
+        const res = await client.command({
           op: 'write_workspace_file',
           session_id: sessionId,
           scope_id: scopeId,
@@ -311,6 +313,9 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           content_utf8: content,
           expected_sha256: expectedSha,
         })
+        if (get().client !== client || reqEpoch !== workbenchEpoch) {
+          return 'failed'
+        }
         if (res.op === 'workspace_file_written') {
           set((s) => {
             const nextDrafts = { ...s.ideDraftsByPath }
@@ -329,7 +334,20 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         set({ ideSavingPath: null } as Partial<T>)
         return 'failed'
       } catch (err) {
+        if (get().client !== client || reqEpoch !== workbenchEpoch) {
+          return 'failed'
+        }
         const pe = normalizeProtocolError(err)
+        if (pe.code === 'unauthorized') {
+          set((s) => ({
+            ideSavingPath: null,
+            workspaceFilesErrorByKey: {
+              ...s.workspaceFilesErrorByKey,
+              [`${scopeId}:`]: pe,
+            },
+          }) as Partial<T>)
+          return 'failed'
+        }
         if (pe.code === 'conflict') {
           set((s) => ({
             ideSavingPath: null,

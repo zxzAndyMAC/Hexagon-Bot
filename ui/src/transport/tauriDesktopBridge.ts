@@ -10,6 +10,11 @@ import {
   ProtocolErrorException,
   type ApplyAppUpdateRestartArgs,
   type ApplyAppUpdateRestartOutcome,
+  type BackendLoginEventHandlers,
+  type BackendLoginExitEvent,
+  type BackendLoginExitReason,
+  type BackendLoginOutputEvent,
+  type BackendLoginSession,
   type CliInstallStatus,
   type CliStatusResult,
   type DesktopAttachmentBatch,
@@ -30,9 +35,41 @@ import {
 import type { TauriBridge, TauriUnlistenFn } from './tauriTransport'
 
 const VALID_CLI_STATUSES = new Set<CliInstallStatus>(['installed', 'available', 'blocked', 'unavailable'])
+const VALID_LOGIN_EXIT_REASONS = new Set<BackendLoginExitReason>(['eof', 'closed', 'timeout', 'error'])
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null
+}
+
+function isBackendLoginSession(v: unknown): v is BackendLoginSession {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.session_id === 'string' &&
+    v.session_id.length > 0 &&
+    typeof v.backend_id === 'string' &&
+    v.backend_id.length > 0
+  )
+}
+
+function isBackendLoginOutputEvent(v: unknown): v is BackendLoginOutputEvent {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.session_id === 'string' &&
+    typeof v.backend_id === 'string' &&
+    typeof v.chunk === 'string' &&
+    Array.isArray(v.urls) &&
+    v.urls.every((u) => typeof u === 'string')
+  )
+}
+
+function isBackendLoginExitEvent(v: unknown): v is BackendLoginExitEvent {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.session_id === 'string' &&
+    typeof v.backend_id === 'string' &&
+    typeof v.reason === 'string' &&
+    VALID_LOGIN_EXIT_REASONS.has(v.reason as BackendLoginExitReason)
+  )
 }
 
 function isPickedAttachment(v: unknown): v is DesktopPickedAttachment {
@@ -77,6 +114,7 @@ export class TauriDesktopBridge {
   private readyPromise: Promise<void> | null = null
   private eventsReadyInvoked = false
   private disposed = false
+  private readonly activeLoginUnsubscribers = new Set<() => void>()
 
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
@@ -474,9 +512,124 @@ export class TauriDesktopBridge {
     }
   }
 
+  async startBackendLogin(backendId: string): Promise<BackendLoginSession> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_backend_login_start', { backendId })
+      if (!isBackendLoginSession(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed session returned from hex_backend_login_start',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return { session_id: res.session_id, backend_id: res.backend_id }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async writeBackendLogin(sessionId: string, input: string): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('hex_backend_login_write', { sessionId, input })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async closeBackendLogin(sessionId: string): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('hex_backend_login_close', { sessionId })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async subscribeBackendLoginEvents(handlers: BackendLoginEventHandlers): Promise<() => void> {
+    const bridge = await this.getBridge()
+    let active = true
+    let unlistenOutput: TauriUnlistenFn | null = null
+    let unlistenExit: TauriUnlistenFn | null = null
+
+    const cleanup = () => {
+      active = false
+      if (unlistenOutput) {
+        const fn = unlistenOutput
+        unlistenOutput = null
+        fn()
+      }
+      if (unlistenExit) {
+        const fn = unlistenExit
+        unlistenExit = null
+        fn()
+      }
+    }
+
+    const [outRes, exitRes] = await Promise.allSettled([
+      bridge.listen<BackendLoginOutputEvent>('hex://backend-login-output', (ev) => {
+        if (!active || this.disposed) return
+        if (isBackendLoginOutputEvent(ev?.payload)) {
+          handlers.onOutput({
+            session_id: ev.payload.session_id,
+            backend_id: ev.payload.backend_id,
+            chunk: ev.payload.chunk,
+            urls: ev.payload.urls,
+          })
+        }
+      }),
+      bridge.listen<BackendLoginExitEvent>('hex://backend-login-exit', (ev) => {
+        if (!active || this.disposed) return
+        if (isBackendLoginExitEvent(ev?.payload)) {
+          handlers.onExit({
+            session_id: ev.payload.session_id,
+            backend_id: ev.payload.backend_id,
+            reason: ev.payload.reason,
+          })
+        }
+      }),
+    ])
+
+    if (outRes.status === 'fulfilled') unlistenOutput = outRes.value
+    if (exitRes.status === 'fulfilled') unlistenExit = exitRes.value
+
+    if (outRes.status === 'rejected' || exitRes.status === 'rejected') {
+      cleanup()
+      const firstErr = outRes.status === 'rejected' ? outRes.reason : exitRes.status === 'rejected' ? exitRes.reason : null
+      throw new ProtocolErrorException(normalizeProtocolError(firstErr))
+    }
+
+    if (!active || this.disposed) {
+      cleanup()
+      return () => {}
+    }
+
+    this.activeLoginUnsubscribers.add(cleanup)
+    return () => {
+      this.activeLoginUnsubscribers.delete(cleanup)
+      cleanup()
+    }
+  }
+
+  async openExternalHttps(url: string): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      // Exact camelCase contract with crates/hex-desktop/src/invoke.rs::OpenExternalHttpsArgs ({ href }).
+      await bridge.invoke<void>('hex_open_external_https', { href: url })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
   dispose(): void {
     this.disposed = true
     this.eventsReadyInvoked = false
+    for (const unsub of this.activeLoginUnsubscribers) {
+      unsub()
+    }
+    this.activeLoginUnsubscribers.clear()
     if (this.navigateUnlisten) {
       this.navigateUnlisten()
       this.navigateUnlisten = null
