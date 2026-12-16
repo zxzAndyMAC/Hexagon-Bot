@@ -390,7 +390,9 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
         return
       }
-      const current = snapshots[sessionId]?.summary.workspace
+      const current =
+        snapshots[sessionId]?.summary.workspace ??
+        sessions.find((s) => s.session_id === sessionId)?.workspace
       const op = current && current.kind !== 'unbound' ? 'switch_workspace' : 'bind_workspace'
       try {
         const res = await client.command({ op, session_id: sessionId, workspace })

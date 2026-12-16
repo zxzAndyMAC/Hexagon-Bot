@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { guideSummaryCopy, primaryBadgeMeta } from './enginesHelpers'
+import { BackendLoginTerminal } from './BackendLoginTerminal'
 
 export function EngineGuideDialog({
   target,
@@ -52,6 +53,7 @@ export function EngineGuideDialog({
   const [guideNotice, setGuideNotice] = useState<string | null>(null)
   const [guideBusy, setGuideBusy] = useState(() => shouldAutoRequestInstallPlan)
   const [guideAdvancedOpen, setGuideAdvancedOpen] = useState(false)
+  const [interactiveLoginOpen, setInteractiveLoginOpen] = useState(false)
 
   if (prevTargetId !== targetId) {
     setPrevTargetId(targetId)
@@ -62,6 +64,7 @@ export function EngineGuideDialog({
     setGuideError(null)
     setGuideNotice(null)
     setGuideAdvancedOpen(false)
+    setInteractiveLoginOpen(false)
     setGuideBusy(shouldAutoRequestInstallPlan)
   }
 
@@ -141,43 +144,6 @@ export function EngineGuideDialog({
       }
       toastOk(t('common.saved'))
       onClose()
-    } finally {
-      setGuideBusy(false)
-    }
-  }
-
-  const handleStartOAuth = async () => {
-    if (!target) return
-    setGuideBusy(true)
-    setGuideError(null)
-    setGuideNotice(null)
-    try {
-      const res = await guideBackend(target.backend_id, { kind: 'start_oauth_login' })
-      if (!res.ok) {
-        setGuideError(res.error)
-        return
-      }
-      toastOk(t('engines.guideOAuthLaunched'))
-      onClose()
-    } finally {
-      setGuideBusy(false)
-    }
-  }
-
-  const handleStartPtyLogin = async () => {
-    if (!target) return
-    setGuideBusy(true)
-    setGuideError(null)
-    setGuideNotice(null)
-    try {
-      const res = await guideBackend(target.backend_id, { kind: 'start_pty_login' })
-      if (!res.ok) {
-        setGuideError(res.error)
-        return
-      }
-      if (res.result.kind === 'pty_login_opened') {
-        setGuideNotice(t('engines.guidePtyOpened', { sessionId: res.result.pty_session_id }))
-      }
     } finally {
       setGuideBusy(false)
     }
@@ -290,8 +256,13 @@ export function EngineGuideDialog({
     </form>
   )
 
+  const handleDialogClose = () => {
+    setInteractiveLoginOpen(false)
+    onClose()
+  }
+
   return (
-    <Dialog open={target !== null} onOpenChange={(o) => { if (!o) onClose() }}>
+    <Dialog open={target !== null} onOpenChange={(o) => { if (!o) handleDialogClose() }}>
       <DialogContent className="w-[min(520px,calc(100vw-32px))]" data-slot="engine-guide-dialog">
         {target && (() => {
           const isNotInstalled = target.ui_status.primary === 'not_installed'
@@ -418,28 +389,31 @@ export function EngineGuideDialog({
                 </div>
               ) : (
                 <div className="flex flex-col gap-3" data-guide-primary-flow="cli_acp">
-                  <div className="flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      loading={guideBusy}
-                      data-guide-oauth-btn
-                      onClick={() => void handleStartOAuth()}
-                    >
-                      <Icon name="web" size={13} />
-                      {t('engines.guideOAuth')}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="default"
-                      loading={guideBusy}
-                      data-guide-pty-btn
-                      onClick={() => void handleStartPtyLogin()}
-                    >
-                      <Icon name="terminal" size={13} />
-                      {t('engines.guidePtyLogin')}
-                    </Button>
-                  </div>
+                  {interactiveLoginOpen ? (
+                    <BackendLoginTerminal
+                      key={target.backend_id}
+                      backendId={target.backend_id}
+                      displayName={target.display_name}
+                      onClose={() => setInteractiveLoginOpen(false)}
+                    />
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        loading={guideBusy}
+                        data-guide-interactive-login-btn
+                        onClick={() => {
+                          setGuideError(null)
+                          setGuideNotice(null)
+                          setInteractiveLoginOpen(true)
+                        }}
+                      >
+                        <Icon name="terminal" size={13} />
+                        {t('engines.guideInteractiveLogin')}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -472,28 +446,6 @@ export function EngineGuideDialog({
                         {t('engines.actionInstall')}
                       </Button>
                     )}
-                    {(isNotInstalled || isApiEngine) && (
-                      <>
-                        <Button
-                          size="xs"
-                          loading={guideBusy}
-                          data-guide-oauth-btn
-                          onClick={() => void handleStartOAuth()}
-                        >
-                          <Icon name="web" size={12} />
-                          {t('engines.guideOAuth')}
-                        </Button>
-                        <Button
-                          size="xs"
-                          loading={guideBusy}
-                          data-guide-pty-btn
-                          onClick={() => void handleStartPtyLogin()}
-                        >
-                          <Icon name="terminal" size={12} />
-                          {t('engines.guidePtyLogin')}
-                        </Button>
-                      </>
-                    )}
                     {!isApiEngine && (
                       <Button
                         size="xs"
@@ -511,7 +463,7 @@ export function EngineGuideDialog({
               </Collapsible>
 
               <DialogFooter>
-                <Button size="sm" variant="ghost" onClick={onClose}>
+                <Button size="sm" variant="ghost" onClick={handleDialogClose}>
                   {t('common.close')}
                 </Button>
               </DialogFooter>
