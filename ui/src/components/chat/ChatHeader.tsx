@@ -168,11 +168,15 @@ export function ChatHeader({
       data-slot="chat-header"
       data-tauri-drag-region=""
       className={[
-        'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page select-none',
+        '@container flex h-11 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-line bg-page select-none',
         showCollapsedTitlebarControls ? 'pr-4 pl-0' : 'px-4',
       ].join(' ')}
     >
-      <div data-tauri-drag-region="" className="flex h-full min-w-0 flex-1 items-center gap-2">
+      <div
+        data-slot="chat-header-leading"
+        data-tauri-drag-region=""
+        className="flex h-full min-w-0 flex-1 items-center gap-2 overflow-hidden"
+      >
         {showCollapsedTitlebarControls && (
           <div
             data-slot="sidebar-brand-row"
@@ -186,29 +190,33 @@ export function ChatHeader({
           </div>
         )}
         {activeGroup ? (
-          <GroupAvatar
-            name={activeGroup.display_name}
-            members={activeGroupMembers.map((m) => ({
-              id: m.bot_id,
-              name: m.display_name,
-              colorToken: m.color_token,
-              customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
-            }))}
-            customAvatar={resolveAvatar('group', activeGroup.group_id, activeGroup.avatar?.hash)}
-            variant="list"
-            cutoutBg="page"
-            isStreaming={isStreaming}
-          />
+          <div className="shrink-0">
+            <GroupAvatar
+              name={activeGroup.display_name}
+              members={activeGroupMembers.map((m) => ({
+                id: m.bot_id,
+                name: m.display_name,
+                colorToken: m.color_token,
+                customAvatar: resolveAvatar('bot', m.bot_id, m.avatar?.hash),
+              }))}
+              customAvatar={resolveAvatar('group', activeGroup.group_id, activeGroup.avatar?.hash)}
+              variant="list"
+              cutoutBg="page"
+              isStreaming={isStreaming}
+            />
+          </div>
         ) : activeBot ? (
-          <BotAvatarWithPresence
-            id={activeBot.bot_id}
-            name={activeBot.display_name}
-            colorToken={activeBot.color_token}
-            customAvatar={resolveAvatar('bot', activeBot.bot_id, activeBot.avatar?.hash)}
-            status={isStreaming ? 'working' : 'idle'}
-            variant="list"
-            cutoutBg="page"
-          />
+          <div className="shrink-0">
+            <BotAvatarWithPresence
+              id={activeBot.bot_id}
+              name={activeBot.display_name}
+              colorToken={activeBot.color_token}
+              customAvatar={resolveAvatar('bot', activeBot.bot_id, activeBot.avatar?.hash)}
+              status={isStreaming ? 'working' : 'idle'}
+              variant="list"
+              cutoutBg="page"
+            />
+          </div>
         ) : null}
 
         {sessionId &&
@@ -218,7 +226,7 @@ export function ChatHeader({
                 e.preventDefault()
                 void commitRename()
               }}
-              className="flex items-center"
+              className="flex min-w-0 shrink items-center"
             >
               <Input
                 autoFocus
@@ -230,7 +238,7 @@ export function ChatHeader({
                   if (e.key === 'Escape') setRenaming(false)
                 }}
                 aria-label={t('chat.renameSession')}
-                className="h-6 w-44 text-[12.5px]"
+                className="h-6 w-32 text-[12.5px] @md:w-44"
               />
             </form>
           ) : (
@@ -242,9 +250,9 @@ export function ChatHeader({
                 setTitleDraft(sessionTitle)
                 setRenaming(true)
               }}
-              className="group/title hx-focus inline-flex max-w-[200px] cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+              className="group/title hx-focus inline-flex min-w-0 max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
-              <span className="truncate">{sessionTitle}</span>
+              <span className="min-w-0 truncate">{sessionTitle}</span>
               <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
             </button>
           ))}
@@ -274,7 +282,7 @@ export function ChatHeader({
         {workspace.kind !== 'unbound' && (
           <div
             data-slot="chat-header-ide-controls"
-            className="inline-flex h-[26px] shrink-0 items-center gap-0.5 rounded-full bg-inset p-0.5 ring-1 ring-line-soft"
+            className="hidden h-[26px] shrink-0 items-center gap-0.5 rounded-full bg-inset p-0.5 ring-1 ring-line-soft @sm:inline-flex"
           >
             <button
               type="button"
@@ -282,10 +290,10 @@ export function ChatHeader({
               aria-label={t('projects.openInBuiltinIde')}
               title={t('projects.openInBuiltinIde')}
               onClick={() => void openProjectInBuiltinIde(workspace.scope_id)}
-              className="hx-focus inline-flex h-[22px] max-w-[96px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              className="hx-focus inline-flex h-[22px] max-w-[96px] cursor-pointer items-center gap-1 rounded-full px-1.5 text-[11px] font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink @xl:px-2"
             >
               <Code2 className="size-3 shrink-0" />
-              <span className="min-w-0 truncate">{t('projects.ideShortBtn')}</span>
+              <span className="hidden min-w-0 truncate @xl:inline">{t('projects.ideShortBtn')}</span>
             </button>
             <button
               type="button"
@@ -318,10 +326,10 @@ export function ChatHeader({
               data-parent-session-id={parentSessionId}
               title={t('sessions.branchJumpParent', { title: parentSession.title })}
               onClick={() => void selectSession(parentSessionId)}
-              className="hx-focus inline-flex h-6 max-w-[180px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+              className="hx-focus hidden h-6 max-w-[160px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @lg:inline-flex"
             >
               <GitBranch className="size-3 shrink-0 text-ink-3" />
-              <span className="truncate">
+              <span className="min-w-0 truncate">
                 {forkedFromSeq != null
                   ? t('sessions.branchFromSeq', { seq: forkedFromSeq })
                   : t('sessions.branchParentLabel')}
@@ -331,10 +339,10 @@ export function ChatHeader({
             <span
               data-branch-lineage-pill
               data-parent-session-id={parentSessionId}
-              className="inline-flex h-6 max-w-[180px] shrink-0 items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-3 ring-1 ring-line-soft"
+              className="hidden h-6 max-w-[160px] shrink-0 items-center gap-1 rounded-full bg-inset px-2 text-[11px] text-ink-3 ring-1 ring-line-soft @lg:inline-flex"
             >
               <GitBranch className="size-3 shrink-0" />
-              <span className="truncate">
+              <span className="min-w-0 truncate">
                 {forkedFromSeq != null
                   ? t('sessions.branchFromSeq', { seq: forkedFromSeq })
                   : t('sessions.branchParentLabel')}
@@ -344,7 +352,7 @@ export function ChatHeader({
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div data-slot="chat-header-actions" className="ml-2 flex shrink-0 items-center gap-1.5 bg-page">
         {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
 
         {sessionId && !isColdStart && (

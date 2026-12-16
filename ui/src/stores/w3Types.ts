@@ -43,6 +43,7 @@ import type {
   ProjectEntry,
   ProjectId,
   ProposedPlanId,
+  ProtocolError,
   ProviderPresetView,
   QuotaWindow,
   RecoveryQueueSnapshot,
@@ -302,6 +303,7 @@ export interface WorkbenchSlice {
   replyToBySession: Record<SessionId, ReplyReference | null>
   richAttachmentsBySession: Record<SessionId, RichComposerAttachment[]>
   workspaceFilesByKey: Record<string, WorkspaceFileEntry[]>
+  workspaceFilesErrorByKey: Record<string, ProtocolError | null>
   ideOpenTabs: string[]
   ideActivePath: string | null
   ideContentByPath: Record<string, string>

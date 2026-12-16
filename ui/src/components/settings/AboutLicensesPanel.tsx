@@ -2,10 +2,11 @@
 // Strictly zero mount/startup fetch: `loadThirdPartyNotices` is invoked ONLY when the user clicks "Open Source Notices".
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, Copy, FileText, Info } from 'lucide-react'
+import { Check, Copy, FileText } from 'lucide-react'
 import { useAppStore } from '@/store'
 import type { AppUpdateChannel } from '@/storeW3'
 import { toastOk } from '@/toast'
+import { HexagonLogo } from '@/components/ui/HexagonLogo'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { StyledSelect } from '@/components/ui/native-select'
@@ -68,7 +69,7 @@ export function AboutLicensesPanel() {
         className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
       >
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-[12.5px]">
-          <Info className="size-4 shrink-0 text-ink-2" aria-hidden="true" />
+          <HexagonLogo size={20} className="shrink-0" />
           <span className="font-semibold text-ink">Hexagon v{version}</span>
           <span className="inline-flex items-center gap-1 rounded-full bg-inset px-2 py-0.5 font-mono text-[11px] tabular-nums text-ink-2 ring-1 ring-line-soft">
             <span data-about-build-sha>{BUILD_SHA_SHORT}</span>

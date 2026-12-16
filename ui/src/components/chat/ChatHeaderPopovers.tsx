@@ -43,11 +43,13 @@ export function ChatTargetPopover({
         <button
           type="button"
           data-target-capsule
-          className="hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+          aria-label={targetName}
+          title={targetName}
+          className="hx-focus inline-flex h-[26px] min-w-0 max-w-[150px] shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
         >
-          <Icon name={target?.kind === 'group_chat' ? 'users' : 'bot'} size={12} />
-          <span className="max-w-[120px] truncate">{targetName}</span>
-          <Icon name="chevron-down" size={11} className="text-ink-3" />
+          <Icon name={target?.kind === 'group_chat' ? 'users' : 'bot'} size={12} className="shrink-0" />
+          <span className="hidden min-w-0 max-w-[110px] truncate @md:inline">{targetName}</span>
+          <Icon name="chevron-down" size={11} className="shrink-0 text-ink-3" />
         </button>
       </PopoverTrigger>
       <PopoverContent
@@ -163,10 +165,12 @@ export function ChatWorkspacePopover({
           <button
             type="button"
             data-workspace-capsule
-            className="hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+            aria-label={t('chat.workspaceUnbound')}
+            title={t('chat.workspaceUnbound')}
+            className="hx-focus inline-flex h-[26px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
           >
-            <Icon name="folder" size={12} />
-            <span>{t('chat.workspaceUnbound')}</span>
+            <Icon name="folder" size={12} className="shrink-0" />
+            <span className="hidden min-w-0 truncate @lg:inline">{t('chat.workspaceUnbound')}</span>
           </button>
         </PopoverTrigger>
       ) : (
@@ -176,20 +180,20 @@ export function ChatWorkspacePopover({
               <button
                 type="button"
                 data-workspace-capsule
-                className="hx-focus inline-flex h-[26px] max-w-[260px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+                className="hx-focus inline-flex h-[26px] min-w-0 max-w-[130px] shrink cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @lg:max-w-[220px] @lg:px-2.5 @xl:max-w-[260px]"
               >
                 <Icon name="folder" size={12} className="shrink-0" />
-                <span className="truncate font-mono" data-workspace-display-name>
+                <span className="min-w-0 truncate font-mono" data-workspace-display-name>
                   {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
                 </span>
                 {workspace.kind === 'git_repo' && workspace.branch && (
-                  <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-ink-3">
+                  <span className="hidden shrink-0 items-center gap-0.5 font-mono text-[11px] text-ink-3 @xl:inline-flex">
                     <Icon name="branch" size={11} />
                     {workspace.branch}
                   </span>
                 )}
                 {workspace.kind === 'git_repo' && workspace.dirty_count > 0 && (
-                  <span className="shrink-0 font-mono text-[10.5px] text-ink-3">
+                  <span className="hidden shrink-0 font-mono text-[10.5px] text-ink-3 @2xl:inline">
                     {workspace.dirty_count === 1
                       ? t('chat.workspaceDirtyOne', { count: workspace.dirty_count })
                       : t('chat.workspaceDirty', { count: workspace.dirty_count })}

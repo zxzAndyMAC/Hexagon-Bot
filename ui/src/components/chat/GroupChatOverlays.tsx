@@ -56,7 +56,7 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
   }
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-1.5">
+    <div ref={containerRef} className="relative flex shrink-0 items-center gap-1.5">
       {/* Inline Group Name Edit Trigger (D39-3) */}
       {renaming ? (
         <form
@@ -130,17 +130,19 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
       <button
         type="button"
         data-group-tasks-trigger
+        aria-label={t('group.tasksTitle')}
+        title={t('group.tasksTitle')}
         onClick={() => {
           setMembersOpen(false)
           setTasksOpen((v) => !v)
         }}
         className={[
-          'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] ring-1 ring-line transition-colors',
+          'inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[11.5px] ring-1 ring-line transition-colors',
           tasksOpen ? 'bg-hover-2 text-ink' : 'bg-inset text-ink-2 hover:bg-hover hover:text-ink',
         ].join(' ')}
       >
-        <CheckSquare className="size-3.5" />
-        <span>{t('group.tasksTitle')}</span>
+        <CheckSquare className="size-3.5 shrink-0" />
+        <span className="hidden @lg:inline">{t('group.tasksTitle')}</span>
         {taskTotalCount > 0 && (
           <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{taskTotalCount}</span>
         )}

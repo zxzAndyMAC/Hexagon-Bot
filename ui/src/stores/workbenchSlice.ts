@@ -97,6 +97,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     replyToBySession: {},
     richAttachmentsBySession: {},
     workspaceFilesByKey: {},
+    workspaceFilesErrorByKey: {},
     ideOpenTabs: [],
     ideActivePath: null,
     ideContentByPath: {},
@@ -146,22 +147,36 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     },
 
     loadWorkspaceFiles: async (sessionId, scopeId, relDir = null) => {
+      const client = get().client
+      const key = `${scopeId}:${relDir ?? ''}`
       try {
-        const res = await get().client.query({
+        const res = await client.query({
           op: 'list_workspace_files',
           session_id: sessionId,
           scope_id: scopeId,
           rel_dir: relDir,
           max_entries: 500,
         })
+        if (get().client !== client) return []
         if (res.op === 'workspace_files') {
-          const key = `${scopeId}:${relDir ?? ''}`
-          set((s) => ({ workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries } }) as Partial<T>)
+          set((s) => ({
+            workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries },
+            workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: null },
+          }) as Partial<T>)
           return res.entries
         }
         return []
       } catch (err) {
-        notifyErr(err)
+        if (get().client !== client) return []
+        const pe = normalizeProtocolError(err)
+        set((s) => ({
+          workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe },
+        }) as Partial<T>)
+        if (pe.code === 'unauthorized') {
+          // Handled inline in IdeEditorPane with friendly 7-locale re-authorization guidance.
+          return []
+        }
+        notifyErr(pe)
         return []
       }
     },
@@ -431,6 +446,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
 
     resetWorkbenchTransient: () => {
       set({
+        workspaceFilesErrorByKey: {},
         revertingHunkBySession: {},
         pendingDiffAnnotationsBySession: {},
         turnDiffBySession: {},

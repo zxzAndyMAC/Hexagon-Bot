@@ -5,7 +5,7 @@
 // Real selectable textarea (`user-select: text`, `var(--accent)` 34% selection) + Quote Selection to Chat.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, Folder, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Terminal, X } from 'lucide-react'
+import { ExternalLink, Folder, FolderKey, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Terminal, X } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Button } from '@/components/ui/button'
@@ -18,6 +18,8 @@ export default function IdeEditorPane() {
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
   const workspaceFilesByKey = useAppStore((s) => s.workspaceFilesByKey)
+  const workspaceFilesErrorByKey = useAppStore((s) => s.workspaceFilesErrorByKey)
+  const pickingWorkspace = useAppStore((s) => s.pickingWorkspace)
   const ideOpenTabs = useAppStore((s) => s.ideOpenTabs)
   const ideActivePath = useAppStore((s) => s.ideActivePath)
   const ideContentByPath = useAppStore((s) => s.ideContentByPath)
@@ -30,6 +32,7 @@ export default function IdeEditorPane() {
   const ideJumpTarget = useAppStore((s) => s.ideJumpTarget)
 
   const loadWorkspaceFiles = useAppStore((s) => s.loadWorkspaceFiles)
+  const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const updateIdeDraft = useAppStore((s) => s.updateIdeDraft)
   const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
@@ -46,8 +49,17 @@ export default function IdeEditorPane() {
   const [filterText, setFilterText] = useState('')
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [selectedSnippet, setSelectedSnippet] = useState<{ startLine: number; endLine: number; text: string } | null>(null)
+  const [reauthorizing, setReauthorizing] = useState(false)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const lastConsumedJumpNonceRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const workspace = activeSessionId
     ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
@@ -62,6 +74,8 @@ export default function IdeEditorPane() {
 
   const rootKey = scopeId ? `${scopeId}:` : ''
   const rootEntries = useMemo(() => workspaceFilesByKey[rootKey] ?? [], [workspaceFilesByKey, rootKey])
+  const rootError = rootKey ? (workspaceFilesErrorByKey[rootKey] ?? null) : null
+  const isWorkspaceUnauthorized = rootError?.code === 'unauthorized'
   const filteredRootEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
     if (!q) return rootEntries
@@ -144,6 +158,26 @@ export default function IdeEditorPane() {
     }
   }
 
+  const handleReauthorizeWorkspace = async () => {
+    if (!activeSessionId || reauthorizing || pickingWorkspace) return
+    const startClient = useAppStore.getState().client
+    const targetSessionId = activeSessionId
+    setReauthorizing(true)
+    try {
+      const result = await pickAndBindWorkspace(targetSessionId)
+      if (!mountedRef.current) return
+      const cur = useAppStore.getState()
+      if (cur.client !== startClient || cur.activeSessionId !== targetSessionId) return
+      if (result && result.status === 'bound' && result.scope.kind !== 'unbound') {
+        await loadWorkspaceFiles(targetSessionId, result.scope.scope_id, null)
+      }
+    } finally {
+      if (mountedRef.current) {
+        setReauthorizing(false)
+      }
+    }
+  }
+
   const renderDirChildren = (relDir: string, depth: number) => {
     if (!scopeId || !expandedDirs[relDir]) return null
     const items = workspaceFilesByKey[`${scopeId}:${relDir}`] ?? []
@@ -188,8 +222,8 @@ export default function IdeEditorPane() {
   return (
     <div data-slot="ide-editor-pane" className="flex h-full min-h-0 w-full flex-col bg-page text-ink">
       {/* Top IDE Bar */}
-      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-surface px-2">
-        <div className="flex min-w-0 items-center gap-1 overflow-x-auto">
+      <div className="@container flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line-soft bg-surface px-2">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
           <IconButton
             label={treeCollapsed ? t('ide.showTree') : t('ide.hideTree')}
             size="sm"
@@ -233,7 +267,7 @@ export default function IdeEditorPane() {
           })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="ml-2 flex shrink-0 items-center gap-1.5">
           {selectedSnippet && (
             <Button size="xs" variant="default" data-ide-quote-btn onClick={handleQuoteSelection}>
               <MessageSquareQuote className="size-3" />
@@ -300,6 +334,28 @@ export default function IdeEditorPane() {
         </div>
       </div>
 
+      {/* Workspace Re-Authorization Banner when an editor tab is already open */}
+      {isWorkspaceUnauthorized && ideActivePath && (
+        <div
+          role="status"
+          data-slot="ide-reauthorize-card"
+          data-ide-error-code="unauthorized"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-[12px] text-ink"
+        >
+          <span className="min-w-0 flex-1 text-ink-2">{t('ide.reauthDesc')}</span>
+          <Button
+            size="xs"
+            variant="primary"
+            loading={reauthorizing || pickingWorkspace}
+            data-ide-reauthorize-btn
+            onClick={() => void handleReauthorizeWorkspace()}
+          >
+            <FolderKey className="size-3 shrink-0" />
+            {t('ide.reauthBtn')}
+          </Button>
+        </div>
+      )}
+
       {/* Conflict Banner — NEVER overwrites user's edited buffer */}
       {conflictMsg && (
         <div
@@ -330,6 +386,23 @@ export default function IdeEditorPane() {
             <div className="min-h-0 flex-1 overflow-y-auto">
               {!scopeId ? (
                 <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.unboundHint')}</p>
+              ) : isWorkspaceUnauthorized ? (
+                <div
+                  data-slot="ide-tree-reauth-notice"
+                  className="flex flex-col items-start gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
+                >
+                  <p className="leading-snug">{t('ide.reauthTitle')}</p>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    loading={reauthorizing || pickingWorkspace}
+                    data-ide-tree-reauthorize-btn
+                    onClick={() => void handleReauthorizeWorkspace()}
+                  >
+                    <FolderKey className="size-3 shrink-0" />
+                    <span className="truncate">{t('ide.reauthBtn')}</span>
+                  </Button>
+                </div>
               ) : filteredRootEntries.length === 0 ? (
                 <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.emptyDir')}</p>
               ) : (
@@ -341,9 +414,41 @@ export default function IdeEditorPane() {
 
         <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
           {!ideActivePath ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[12.5px] text-ink-3">
-              <span>{t('ide.selectFileHint')}</span>
-            </div>
+            isWorkspaceUnauthorized ? (
+              <div className="flex flex-1 flex-col items-center justify-center p-6">
+                <div
+                  role="status"
+                  data-slot="ide-reauthorize-card"
+                  data-ide-error-code="unauthorized"
+                  className="flex w-full max-w-[380px] flex-col items-center gap-3 rounded-[var(--r-card)] bg-inset p-5 text-center shadow-[var(--shadow-card)] ring-1 ring-line-soft"
+                >
+                  <span
+                    aria-hidden="true"
+                    className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-surface text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft"
+                  >
+                    <FolderKey className="size-4" />
+                  </span>
+                  <div className="flex flex-col gap-1">
+                    <h3 className="text-[13.5px] font-semibold text-ink">{t('ide.reauthTitle')}</h3>
+                    <p className="text-[12px] leading-relaxed text-ink-2">{t('ide.reauthDesc')}</p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={reauthorizing || pickingWorkspace}
+                    data-ide-reauthorize-btn
+                    onClick={() => void handleReauthorizeWorkspace()}
+                  >
+                    <FolderKey className="size-3.5 shrink-0" />
+                    {t('ide.reauthBtn')}
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-[12.5px] text-ink-3">
+                <span>{t('ide.selectFileHint')}</span>
+              </div>
+            )
           ) : (
             <>
               <div className="flex h-7 shrink-0 items-center justify-between border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">

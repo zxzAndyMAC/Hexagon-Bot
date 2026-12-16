@@ -48,17 +48,21 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
   }
 
   return (
-    <div data-slot="right-workbench" className="flex h-full min-h-0 flex-col bg-surface text-ink">
+    <div data-slot="right-workbench" className="flex h-full min-h-0 min-w-0 w-full flex-col overflow-hidden bg-surface text-ink">
       {/* Dynamic Closable Tab Bar (44px / h-11 aligned with ChatHeader & macOS safe-zone baseline) */}
       <div
         data-slot="right-workbench-header"
         data-tauri-drag-region=""
         className={[
-          'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page',
-          clearMacTrafficLights ? 'pr-2.5 pl-[24px]' : 'px-2.5',
+          'flex h-11 min-w-0 shrink-0 items-center gap-1 overflow-hidden border-b border-line bg-page',
+          clearMacTrafficLights ? 'pr-2 pl-[24px]' : 'px-2',
         ].join(' ')}
       >
-        <div data-tauri-drag-region="" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div
+          data-slot="right-workbench-tabs"
+          data-tauri-drag-region=""
+          className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto"
+        >
           {workbenchTabs.map((tab) => {
             const isActive = activeTab?.id === tab.id
             const meta = tab.kind !== 'launcher' ? TAB_META[tab.kind] : null
@@ -95,7 +99,12 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
               </div>
             )
           })}
+        </div>
 
+        <div
+          data-slot="right-workbench-actions"
+          className="flex shrink-0 items-center gap-0.5 border-l border-line-soft bg-page pl-1.5"
+        >
           <button
             type="button"
             data-workbench-add-tab
@@ -106,18 +115,18 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
           >
             <Plus className="size-3.5" />
           </button>
-        </div>
 
-        <button
-          type="button"
-          data-workbench-close-btn
-          aria-label={t('workbench.toggleRight')}
-          title={t('workbench.toggleRight')}
-          onClick={() => setSidecarOpen(false)}
-          className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
-        >
-          <X className="size-3.5" />
-        </button>
+          <button
+            type="button"
+            data-workbench-close-btn
+            aria-label={t('workbench.toggleRight')}
+            title={t('workbench.toggleRight')}
+            onClick={() => setSidecarOpen(false)}
+            className="hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <X className="size-3.5" />
+          </button>
+        </div>
       </div>
 
       {/* Active Workbench Body */}
