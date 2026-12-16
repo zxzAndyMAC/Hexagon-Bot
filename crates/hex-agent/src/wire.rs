@@ -2,6 +2,47 @@ use super::*;
 use AgentError::InvalidFrame;
 use serde_json::json;
 
+/// Maximum number of allowlisted HTTP rate-limit headers retained per response.
+pub const MAX_RATE_LIMIT_HEADERS: usize = 32;
+/// Maximum byte length of a single captured rate-limit header value.
+pub const MAX_RATE_LIMIT_HEADER_VALUE_BYTES: usize = 128;
+
+/// Returns `true` ONLY for strictly allowlisted provider rate-limit headers.
+/// Never matches credential/session headers (`authorization`, `set-cookie`, `cookie`, `x-api-key`).
+#[must_use]
+pub fn is_allowlisted_rate_limit_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "retry-after"
+        || lower.starts_with("anthropic-ratelimit-")
+        || lower.starts_with("x-ratelimit-")
+}
+
+/// Filters raw `(name, value)` HTTP headers down to bounded allowlisted rate-limit pairs.
+#[must_use]
+pub fn filter_rate_limit_headers<K: AsRef<str>, V: AsRef<str>>(
+    headers: impl IntoIterator<Item = (K, V)>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (raw_name, raw_value) in headers {
+        if out.len() >= MAX_RATE_LIMIT_HEADERS {
+            break;
+        }
+        let name = raw_name.as_ref().trim().to_ascii_lowercase();
+        if !is_allowlisted_rate_limit_header(&name) {
+            continue;
+        }
+        let value = raw_value.as_ref().trim();
+        if value.is_empty()
+            || value.len() > MAX_RATE_LIMIT_HEADER_VALUE_BYTES
+            || value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            continue;
+        }
+        out.push((name, value.to_owned()));
+    }
+    out
+}
+
 pub(crate) fn string(v: &Value) -> Result<String> {
     v.as_str().map(String::from).ok_or(InvalidFrame)
 }

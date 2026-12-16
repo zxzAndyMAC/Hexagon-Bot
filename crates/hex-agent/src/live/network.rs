@@ -20,7 +20,7 @@ fn env_proxy() -> bool {
 pub(super) async fn http_client(url: &Url) -> Result<Client> {
     configured(url).await?.build().map_err(|_| Unavailable)
 }
-async fn configured(url: &Url) -> Result<reqwest::ClientBuilder> {
+pub(super) async fn configured(url: &Url) -> Result<reqwest::ClientBuilder> {
     let mut builder = builder();
     if provider_loopback::is_loopback(url.as_str()) {
         builder = builder.no_proxy();
@@ -135,7 +135,7 @@ pub(super) async fn download_client(url: &Url) -> Result<Client> {
         .map_err(|_| Unavailable)
 }
 
-fn public_ip(ip: std::net::IpAddr) -> bool {
+pub(super) fn public_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr::*;
     match ip {
         V4(a) => {

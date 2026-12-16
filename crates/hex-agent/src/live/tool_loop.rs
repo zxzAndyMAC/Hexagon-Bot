@@ -98,6 +98,13 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             let mut response = request.send().await.map_err(|_| Unavailable)?;
             let status = response.status().as_u16();
             observed.status = Some(status);
+            let rl_headers = extract_rate_limit_headers(response.headers());
+            if !rl_headers.is_empty() {
+                observed.rate_limit_headers = rl_headers;
+                let fence = self.session.dispatch().clone();
+                self.host
+                    .observe_rate_limit_headers(&fence, &observed.rate_limit_headers);
+            }
             let retry = response
                 .headers()
                 .get(RETRY_AFTER)

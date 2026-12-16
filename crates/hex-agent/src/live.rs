@@ -18,6 +18,7 @@ mod network;
 pub use image_gen::ImageGenBinding;
 mod probe;
 mod tool_loop;
+mod transfer;
 use crate::attachments::Media;
 pub use composer::*;
 pub use discovery::*;
@@ -26,6 +27,7 @@ pub use probe::*;
 pub use tool_loop::{
     SteerDisposition, SteerPayload, ToolCallExecution, ToolCallIntent, ToolExecutionOutcome,
 };
+pub use transfer::*;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
@@ -263,6 +265,9 @@ pub trait LiveHost: RuntimeHost {
     fn acp_steer_grace_ms(&self) -> u64 {
         ACP_STEER_GRACE_MS
     }
+    /// Passively reports allowlisted HTTP rate-limit headers observed on a DirectLlm response.
+    fn observe_rate_limit_headers(&mut self, _fence: &TurnDispatch, _headers: &[(String, String)]) {
+    }
 }
 #[derive(Default)]
 pub struct Observation {
@@ -272,6 +277,18 @@ pub struct Observation {
     pub status: Option<u16>,
     /// Native prompt bytes accepted by the pipe.
     pub prompted: bool,
+    /// Passively captured allowlisted HTTP rate-limit headers from the latest DirectLlm response.
+    pub rate_limit_headers: Vec<(String, String)>,
+}
+
+/// Extracts strictly allowlisted, bounded rate-limit headers from a `reqwest::header::HeaderMap`.
+#[must_use]
+pub fn extract_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    filter_rate_limit_headers(
+        headers
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s))),
+    )
 }
 pub struct LiveTurn<'a, H: LiveHost> {
     lane: &'a mut TurnRuntime,

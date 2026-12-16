@@ -98,58 +98,108 @@
 //! ```
 
 pub mod auth;
+pub mod autonomy_hooks;
 pub mod backend;
+pub mod capability_resolver;
+pub mod condenser;
+pub mod context_budget;
 pub mod cua;
+pub mod ecosystem_import;
+pub mod effort_policy;
 pub mod fallback;
+pub mod fts_query;
 pub mod group;
+pub mod group_tasks;
+pub mod guardian_triage;
+pub mod harness_primitives;
 pub mod hash;
 pub mod id;
+pub mod keep_awake;
+pub(crate) mod lite_format;
+pub mod lock_hierarchy;
+pub mod look_around;
+pub mod markdown_export;
+pub mod mcp_compaction;
 pub mod memory;
+pub mod patch_engine;
+pub mod privacy_shield;
+pub mod prompt_trigger;
+pub mod scm_worktree;
+mod semver;
 pub mod session;
+pub mod slash_commands;
+pub mod spend_guard;
+pub mod steer_policy;
 pub mod switchover;
 pub mod telemetry;
 pub mod time;
-pub mod autonomy_hooks;
-pub mod capability_resolver;
-pub mod context_budget;
-pub mod effort_policy;
-pub mod harness_primitives;
-pub mod keep_awake;
-pub mod look_around;
-pub mod prompt_trigger;
-pub mod scm_worktree;
-pub mod spend_guard;
+pub mod upgrade_manifest;
 pub mod upgrade_recovery;
-pub mod fts_query;
-pub mod group_tasks;
-pub mod markdown_export;
-pub mod privacy_shield;
-pub mod condenser;
-pub mod guardian_triage;
-pub mod lock_hierarchy;
-pub mod mcp_compaction;
-pub mod patch_engine;
-pub mod steer_policy;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
     ConsumedPermit, CredentialRef, FencingToken, PlatformHandleIssuer, PlatformHandlePair,
     PlatformHandleVerifier, RunRef, SecretHandle,
 };
+pub use autonomy_hooks::{
+    AgentPrincipal, ApproveOp, AutonomyError, AutonomyLevel, AutonomyPolicy, ConsumedHumanApproval,
+    DISABLED_HOOKS_GIT_ARG, FileIdentity, HookGateDecision, HookGateError, HookInventory, HookKind,
+    HookSnapshot, HookVerifyError, HumanApprovalAuthority, HumanApprovalPair, HumanApprovalRequest,
+    HumanApprovalVerifier, HumanApprovalVerifyCtx, HumanOnlyPrincipal, HumanPrincipal,
+    McpPrincipal, PushHookApproval, PushHookGate, SessionPermissionMode, SessionPermissionPolicy,
+    ToolPermissionVerdict, ToolRiskClass, TrustSuggestion,
+};
 pub use backend::{
     AbnormalBadge, AgentBackend, AuthAxis, BackendObservation, BackendTransport, BackendUiStatus,
     CapabilityMask, ExecutionMode, InstallationAxis, ProbeBinding, ProtocolAxis, SessionReadyAxis,
     View3BackendState,
 };
+pub use capability_resolver::{
+    CachedMcpToolSchema, CapabilityOverride, CapabilityResolver, CapabilityTarget,
+    GlobalCapabilityEntry, LazyLoadRecommendation, MCP_LAZY_LOAD_THRESHOLD_TOKENS,
+    MCP_TOOL_ENVELOPE_BASE_TOKENS, MCP_TOOL_NESTING_OVERHEAD_TOKENS,
+    MCP_TOOL_PARAM_OVERHEAD_TOKENS, McpTokenBudgetReport, ResolutionOrigin, ResolvedCapability,
+    ServerTokenContribution, ToolTokenContribution, estimate_mcp_token_budget,
+    estimate_tool_tokens,
+};
+pub use condenser::{
+    KEEP_RECENT_TOOL_OUTPUTS, MASK_MIN_BYTES, MIN_CACHEABLE_PREFIX_TOKENS, MaskCandidate,
+    MaskReport, MaskedEntry, ObservationMasker, SPOOL_HALF_MAX_BYTES, SPOOL_HEAD_LINES,
+    SPOOL_SUMMARY_MAX_BYTES, SPOOL_TAIL_LINES, SPOOL_THRESHOLD_BYTES, STAGE1_MASK_THRESHOLD_PCT,
+    SpoolDecision, SpoolSummary, compute_cache_hit_rate_bps, evaluate_cache_regression, mask_batch,
+    summarize_for_spool,
+};
+pub use context_budget::{
+    AutoCompactThresholdPct, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,
+    ContextBudgetReport, ContextSegmentSharesBps, ContextSegments,
+    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT,
+    MIN_AUTO_COMPACT_THRESHOLD_PCT, resolve_model_context_window,
+};
 pub use cua::{
     ContentTrust, CssBoundingBox, CuaRun, CuaState, CuaTarget, ElementAnnotation,
     ElementAnnotationInput, FocusError, FocusGuard, FocusTicket,
+};
+pub use ecosystem_import::{
+    EcosystemCandidate, EcosystemDiffItem, EcosystemDiffStatus, EcosystemImportError,
+    EcosystemItemKind, EcosystemSourceKind, ExistingEcosystemItem, MAX_ECOSYSTEM_CONFIG_BYTES,
+    SanitizedMcpServer, SecretPlaceholder, compute_ecosystem_diff, normalize_ecosystem_item,
+    parse_claude_mcp_json, parse_codex_config_toml, parse_cursor_mcp_json,
+};
+pub use effort_policy::{
+    CapabilityProvenance, CapabilityProvenanceSource, EffortCapability, EffortCapabilityError,
+    EffortLevel, EffortPolicy, EffortSelection, EffortValidationError, ModelCapabilitySpec,
+    ModelDescriptor, ModelSwitchEffortDecision, ReasoningEffort, ResolvedEffort, TurnEffortView,
 };
 pub use fallback::{
     CandidateRequirements, CandidateSelection, ChainConfigState, ChainError, DataEgressScope,
     FailureClassification, FailureGate, FailureKind, FailureSignal, FallbackChain, FallbackSlot,
     ProviderErrorCode, ProviderFamily, RateLimitDimension, SignalOrigin, SlotHealth,
     SlotSkipReason, SpendLimitScope, SwitchoverMode, SwitchoverPolicy, classify_failure,
+};
+pub use fts_query::{
+    DEFAULT_SNIPPET_MAX_CHARS, FtsQueryError, MAX_FTS_QUERY_CHARS, MAX_FTS_QUERY_TOKENS,
+    SanitizedFtsQuery, TextHighlightRange, build_highlight_snippet, normalize_for_fts_index,
+    sanitize_fts5_query,
 };
 pub use group::{
     AiRouteDecisionInput, AiRouteValidationError, AssemblyDraft, BotHandoffDecision,
@@ -158,6 +208,27 @@ pub use group::{
     ReplyUnroutedReason, RouteDecision, RoutingMode, UnroutedReason, UserWave,
     ValidatedAiRouteDecision, WaveControl, validate_ai_route_decision,
 };
+pub use group_tasks::{
+    GroupTaskCommentAuthorKind, GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory,
+    GroupTaskPriority, GroupTaskStatus, MAX_ACTIVE_TASKS_PER_GROUP, MAX_COMMENTS_PER_TASK,
+    MAX_TASK_COMMENT_BYTES, MAX_TASK_DONE_MEANS_BYTES, MAX_TASK_LINKED_REL_PATH_BYTES,
+    MAX_TASK_LINKED_REL_PATHS, MAX_TASK_PAGE_BYTES, MAX_TASK_PAGE_LIMIT, MAX_TASK_TITLE_BYTES,
+    MAX_TOTAL_TASKS_PER_GROUP, TaskPageBudget, check_comment_quota, check_create_quota,
+    check_optimistic_rev, check_transition, validate_comment_body, validate_done_means,
+    validate_linked_rel_paths, validate_task_title,
+};
+pub use guardian_triage::{
+    GuardianPermissionMode, GuardianRiskClass, GuardianTriageDecision, GuardianVerdict,
+    MAX_GUARDIAN_SUMMARY_BYTES, triage_tool_action,
+};
+pub use harness_primitives::{
+    DEFAULT_MCP_IDLE_TIMEOUT_MS, EffectiveSkill, HarnessSpecError, HookExitPolicy, HookExitVerdict,
+    HookSpec, LifecycleHookEvent, McpEffect, McpEvent, McpMultiplexKey, McpRejectReason,
+    McpServerFsm, McpServerSpec, McpServerState, McpToolSummary, McpTripReason, ResolvedSecretSlot,
+    SecretRef, SecretRefError, SecretRefIssuer, SecretRefPair, SecretRefResolverGate,
+    SecretRefScheme, SkillBinding, SkillBindingTarget, SkillManifest, SkillResolutionContext,
+    SkillScope, SlashCommandSpec, SlashCommandTarget, evaluate_hook_exit, resolve_effective_skills,
+};
 pub use hash::{ContentDigest, DigestParseError, Sha256, sha256};
 pub use id::{
     ActionId, AttemptEpoch, AttemptId, BackendId, BasisPoints, BotId, CapsuleId, CuaRunId,
@@ -165,64 +236,49 @@ pub use id::{
     MemberVersion, MemoryId, MonotonicUuidGen, PoolId, RequestId, Revision, SampleId, Seq,
     SessionId, SoulRev, TurnId, UsageRecordId, UuidParseError, UuidV7, WindowId, WorkspaceScopeId,
 };
+pub use keep_awake::{
+    DEFAULT_KEEP_AWAKE_MAX_LEASES, DEFAULT_KEEP_AWAKE_MAX_TTL_MS, KeepAwakeConfig, KeepAwakeEffect,
+    KeepAwakeError, KeepAwakeLeaseId, KeepAwakeLeaseRecord, KeepAwakeLeaseScope, KeepAwakeMode,
+    KeepAwakeTracker,
+};
+pub use lock_hierarchy::{
+    AssertAscending, CheckoutMutex, CommonDirMutex, DeletionMutex, LOCK_LEVEL_CHECKOUT,
+    LOCK_LEVEL_COMMON_DIR, LOCK_LEVEL_DELETION, LOCK_LEVEL_TURN_START, LOCK_LEVEL_WORKTREE_LEASE,
+    LockOrderError, LockToken, OrderedGuard, OrderedMutex, OrderedMutexGuard, OrderedRwLock,
+    OrderedRwLockReadGuard, OrderedRwLockWriteGuard, TurnStartMutex, WorktreeLeaseMutex,
+    held_lock_levels,
+};
+pub use look_around::{
+    LOOK_AROUND_REFUSAL_MESSAGE, LookAroundAction, LookAroundBudget, LookAroundCommandRequest,
+    LookAroundConfigError, LookAroundDecision, LookAroundDenyReason, LookAroundPolicy,
+    LookAroundRunDecision, LookAroundRunRequest, LookAroundScheduleGuard, LookAroundSkipReason,
+    LookAroundToolKind, MINUTES_PER_DAY, QuietHours,
+};
+pub use markdown_export::{
+    ExportAttachmentSummary, ExportMessage, ExportMessageSpeaker, ExportToolSummary,
+    MAX_EXPORT_CHUNK_BYTES, MAX_SUGGESTED_FILENAME_LEN, MIN_EXPORT_CHUNK_BYTES, MarkdownChunkSlice,
+    MarkdownExportError, MarkdownExportInput, RenderedMarkdown, render_sanitized_markdown,
+    slice_markdown_chunk, strip_host_home_prefixes, suggested_export_filename,
+};
+pub use mcp_compaction::{
+    CompactedMcpToolSpec, MAX_MCP_TOOL_SPEC_BYTES, MAX_MCP_TOTAL_EXPOSURE_BYTES,
+    MAX_SESSION_ANCHORED_MCP_TOOLS, MCP_TOOL_SEARCH_DEFAULT_LIMIT, RawMcpToolSpec,
+    compact_mcp_tool_spec, rank_mcp_tools, requires_mcp_lazy_search,
+};
 pub use memory::{
     Bot, ContextPriorityLayer, MEMORY_UNDO_WINDOW_MS, MemoryEntry, MemoryError, MemoryKind,
     MemoryLedger, MemoryProvenance, MemoryQuery, MemoryScope, MemorySource, ProvenanceTrust,
     SecretFinding, SecretRedactor, Soul, WorkspaceScope, compare_memory_priority,
 };
-pub use session::{
-    ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
-    CapsuleIdentityHeader, CapsuleManifest, CapsulePendingEffect, CapsuleToolReceipt,
-    CapsuleVerifyError, EntryAuthor, EntryRole, FinalizedTurn, HandoffCapsule, HandoffCapsuleInput,
-    HandoffSanitizeError, RebuildReason, ResumeDecision, SessionError, SessionSnapshot,
-    SessionTarget, StructuredHandoffRequest, StructuredHandoffSummary, SupersededPartial,
-    SupersededPartialPolicy, TimelineEntry, TurnTerminalOutcome, WorkspaceSnapshot, verify_capsule,
+pub use patch_engine::{
+    AppliedHunk, MatchLevel, PatchApplyResult, PatchError, PatchHunk, apply_hunks, format_hashline,
+    line_hash4, normalize_unicode_ascii, revert_single_hunk, seek_sequence,
 };
-pub use switchover::{
-    ActionFingerprint, ActionKey, ActionLedger, ActionLedgerError, ActionOwner,
-    ActionProposalOutcome, ActionState, DecisionInput, DomainEffect, EffectReceipt,
-    GroupTurnCoordinator, NotAppliedProof, RunState, StagedSwitchTx, SwitchTxError, SwitchoverFsm,
-    SwitchoverOutcome, SwitchoverPauseReason, SwitchoverState,
-};
-pub use telemetry::{
-    BillingMode, BillingScope, CounterBasis, CounterScope, IdentityConfidence, LOW_QUOTA_CLEAR_BPS,
-    LOW_QUOTA_ENTER_BPS, MeasurementSource, NormalizedTokenBuckets, PauseReason, PoolBudget,
-    ProbeGateDecision, ProbeRejectReason, QuotaBudgetError, QuotaEvaluation, QuotaFreshness,
-    QuotaSnapshot, QuotaTracker, RateLimitEnforcement, RateLimitWindow, SpeedMeter,
-    TimedOutputRateEstimator, TokenCounts, UsageDedupeKey, UsageDelta, UsageEventOrigin,
-    UsageIngestOutcome, UsageLedger, UsageRecord, evaluate_probe_request,
-};
-pub use time::{Clock, Entropy, LogicalTime, SeededEntropy, TimestampMs, VirtualClock};
-pub use autonomy_hooks::{
-    AgentPrincipal, ApproveOp, AutonomyError, AutonomyLevel, AutonomyPolicy,
-    ConsumedHumanApproval, DISABLED_HOOKS_GIT_ARG, FileIdentity, HookGateDecision, HookGateError,
-    HookInventory, HookKind, HookSnapshot, HookVerifyError, HumanApprovalAuthority,
-    HumanApprovalPair, HumanApprovalRequest, HumanApprovalVerifier, HumanApprovalVerifyCtx,
-    HumanOnlyPrincipal, HumanPrincipal, McpPrincipal, PushHookApproval, PushHookGate,
-    SessionPermissionMode, SessionPermissionPolicy, ToolPermissionVerdict, ToolRiskClass,
-    TrustSuggestion,
-};
-pub use context_budget::{
-    AutoCompactThresholdPct, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,
-    ContextBudgetReport, ContextSegmentSharesBps, ContextSegments,
-    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT, MAX_AUTO_COMPACT_THRESHOLD_PCT,
-    MIN_AUTO_COMPACT_THRESHOLD_PCT, resolve_model_context_window,
-};
-pub use spend_guard::{
-    CircuitBreakerVerdict, CircuitHaltReason, CircuitWarnReason, DEFAULT_MAX_GROUP_HOPS,
-    DEFAULT_MAX_PING_PONG_CYCLES, DEFAULT_MAX_TOOL_STEPS_PER_TURN, ExecutionCircuitBreaker,
-    GroupLoopGuard, LoopBreakReason, LoopGuardDecision, MICRO_USD_PER_USD, SpendGuardDecision,
-    SpendGuardError, SpendGuardScope, SpendLedgerSnapshot, SpendLimitBand, SpendPolicy,
-    ToolStepDecision, ToolStepGuard,
-};
-pub use harness_primitives::{
-    DEFAULT_MCP_IDLE_TIMEOUT_MS, EffectiveSkill, HarnessSpecError, HookExitPolicy, HookExitVerdict,
-    HookSpec, LifecycleHookEvent, McpEffect, McpEvent, McpMultiplexKey, McpRejectReason,
-    McpServerFsm, McpServerSpec, McpServerState, McpToolSummary, McpTripReason,
-    ResolvedSecretSlot, SecretRef, SecretRefError, SecretRefIssuer, SecretRefPair,
-    SecretRefResolverGate, SecretRefScheme, SkillBinding, SkillBindingTarget, SkillManifest,
-    SkillResolutionContext, SkillScope, SlashCommandSpec, SlashCommandTarget, evaluate_hook_exit,
-    resolve_effective_skills,
+pub use privacy_shield::{
+    HexignoreError, HexignoreState, MAX_GLOBSTAR_PER_RULE, MAX_HEXIGNORE_BYTES,
+    MAX_HEXIGNORE_LINE_BYTES, MAX_HEXIGNORE_RULES, MAX_PATH_SEGMENT_BYTES, MAX_REL_PATH_BYTES,
+    PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_builtin_high_risk_segment,
+    is_index_noise_dir,
 };
 pub use prompt_trigger::{
     AppendOnlyEntry, CacheRegressionSignal, CitationError, CompactionAnchor, ComposerCitation,
@@ -242,91 +298,54 @@ pub use scm_worktree::{
     WorktreeLeaseSlot, WorktreeLifecycle, WorktreeSpec, WorktreeStateMachine,
     dedupe_superseded_check_runs,
 };
-pub use upgrade_recovery::{
-    CheckpointPhase, DEFAULT_MAX_RECOVERY_ATTEMPTS, HumanReviewReason, RecoveryAction,
-    RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
-    SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
-    UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
+pub use session::{
+    ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
+    CapsuleIdentityHeader, CapsuleManifest, CapsulePendingEffect, CapsuleToolReceipt,
+    CapsuleVerifyError, EntryAuthor, EntryRole, FinalizedTurn, HandoffCapsule, HandoffCapsuleInput,
+    HandoffSanitizeError, RebuildReason, ResumeDecision, SessionError, SessionSnapshot,
+    SessionTarget, StructuredHandoffRequest, StructuredHandoffSummary, SupersededPartial,
+    SupersededPartialPolicy, TimelineEntry, TurnTerminalOutcome, WorkspaceSnapshot, verify_capsule,
 };
-pub use capability_resolver::{
-    CachedMcpToolSchema, CapabilityOverride, CapabilityResolver, CapabilityTarget,
-    GlobalCapabilityEntry, LazyLoadRecommendation, MCP_LAZY_LOAD_THRESHOLD_TOKENS,
-    MCP_TOOL_ENVELOPE_BASE_TOKENS, MCP_TOOL_NESTING_OVERHEAD_TOKENS,
-    MCP_TOOL_PARAM_OVERHEAD_TOKENS, McpTokenBudgetReport, ResolutionOrigin, ResolvedCapability,
-    ServerTokenContribution, ToolTokenContribution, estimate_mcp_token_budget,
-    estimate_tool_tokens,
+pub use slash_commands::{
+    ExpandedSlashPrompt, MAX_EXPANDED_SLASH_PROMPT_BYTES, MAX_SLASH_TEMPLATE_BYTES,
+    ParsedSlashCommand, SlashCommandError, SlashCommandFrontmatter, expand_slash_command,
+    expand_slash_markdown, parse_slash_command_markdown, tokenize_slash_arguments,
 };
-pub use effort_policy::{
-    CapabilityProvenance, CapabilityProvenanceSource, EffortCapability, EffortCapabilityError,
-    EffortLevel, EffortPolicy, EffortSelection, EffortValidationError, ModelCapabilitySpec,
-    ModelDescriptor, ModelSwitchEffortDecision, ReasoningEffort, ResolvedEffort, TurnEffortView,
-};
-pub use keep_awake::{
-    DEFAULT_KEEP_AWAKE_MAX_LEASES, DEFAULT_KEEP_AWAKE_MAX_TTL_MS, KeepAwakeConfig,
-    KeepAwakeEffect, KeepAwakeError, KeepAwakeLeaseId, KeepAwakeLeaseRecord, KeepAwakeLeaseScope,
-    KeepAwakeMode, KeepAwakeTracker,
-};
-pub use look_around::{
-    LOOK_AROUND_REFUSAL_MESSAGE, LookAroundAction, LookAroundBudget, LookAroundCommandRequest,
-    LookAroundConfigError, LookAroundDecision, LookAroundDenyReason, LookAroundPolicy,
-    LookAroundRunDecision, LookAroundRunRequest, LookAroundScheduleGuard, LookAroundSkipReason,
-    LookAroundToolKind, MINUTES_PER_DAY, QuietHours,
-};
-pub use fts_query::{
-    DEFAULT_SNIPPET_MAX_CHARS, FtsQueryError, MAX_FTS_QUERY_CHARS, MAX_FTS_QUERY_TOKENS,
-    SanitizedFtsQuery, TextHighlightRange, build_highlight_snippet, normalize_for_fts_index,
-    sanitize_fts5_query,
-};
-pub use group_tasks::{
-    GroupTaskCommentAuthorKind, GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory,
-    GroupTaskPriority, GroupTaskStatus, MAX_ACTIVE_TASKS_PER_GROUP, MAX_COMMENTS_PER_TASK,
-    MAX_TASK_COMMENT_BYTES, MAX_TASK_DONE_MEANS_BYTES, MAX_TASK_LINKED_REL_PATH_BYTES,
-    MAX_TASK_LINKED_REL_PATHS, MAX_TASK_PAGE_BYTES, MAX_TASK_PAGE_LIMIT, MAX_TASK_TITLE_BYTES,
-    MAX_TOTAL_TASKS_PER_GROUP, TaskPageBudget, check_comment_quota, check_create_quota,
-    check_optimistic_rev, check_transition, validate_comment_body, validate_done_means,
-    validate_linked_rel_paths, validate_task_title,
-};
-pub use markdown_export::{
-    ExportAttachmentSummary, ExportMessage, ExportMessageSpeaker, ExportToolSummary,
-    MAX_EXPORT_CHUNK_BYTES, MAX_SUGGESTED_FILENAME_LEN, MIN_EXPORT_CHUNK_BYTES,
-    MarkdownChunkSlice, MarkdownExportError, MarkdownExportInput, RenderedMarkdown,
-    render_sanitized_markdown, slice_markdown_chunk, strip_host_home_prefixes,
-    suggested_export_filename,
-};
-pub use privacy_shield::{
-    HexignoreError, HexignoreState, MAX_GLOBSTAR_PER_RULE, MAX_HEXIGNORE_BYTES,
-    MAX_HEXIGNORE_LINE_BYTES, MAX_HEXIGNORE_RULES, MAX_PATH_SEGMENT_BYTES, MAX_REL_PATH_BYTES,
-    PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_builtin_high_risk_segment,
-    is_index_noise_dir,
-};
-pub use condenser::{
-    KEEP_RECENT_TOOL_OUTPUTS, MASK_MIN_BYTES, MIN_CACHEABLE_PREFIX_TOKENS, MaskCandidate,
-    MaskReport, MaskedEntry, ObservationMasker, SPOOL_HALF_MAX_BYTES, SPOOL_HEAD_LINES,
-    SPOOL_SUMMARY_MAX_BYTES, SPOOL_TAIL_LINES, SPOOL_THRESHOLD_BYTES, STAGE1_MASK_THRESHOLD_PCT,
-    SpoolDecision, SpoolSummary, compute_cache_hit_rate_bps, evaluate_cache_regression, mask_batch,
-    summarize_for_spool,
-};
-pub use patch_engine::{
-    AppliedHunk, MatchLevel, PatchApplyResult, PatchError, PatchHunk, apply_hunks,
-    format_hashline, line_hash4, normalize_unicode_ascii, revert_single_hunk, seek_sequence,
+pub use spend_guard::{
+    CircuitBreakerVerdict, CircuitHaltReason, CircuitWarnReason, DEFAULT_MAX_GROUP_HOPS,
+    DEFAULT_MAX_PING_PONG_CYCLES, DEFAULT_MAX_TOOL_STEPS_PER_TURN, ExecutionCircuitBreaker,
+    GroupLoopGuard, LoopBreakReason, LoopGuardDecision, MICRO_USD_PER_USD, SpendGuardDecision,
+    SpendGuardError, SpendGuardScope, SpendLedgerSnapshot, SpendLimitBand, SpendPolicy,
+    ToolStepDecision, ToolStepGuard,
 };
 pub use steer_policy::{
     ACP_STEER_GRACE_MS, MAX_AUTO_STEER_DEPTH, SteerAction, SteerCapability, SteerEvalInput,
     SteerRejectReason, TurnSteerPhase, UnattendedGuardInput, evaluate_steer,
 };
-pub use guardian_triage::{
-    GuardianPermissionMode, GuardianRiskClass, GuardianTriageDecision, GuardianVerdict,
-    MAX_GUARDIAN_SUMMARY_BYTES, triage_tool_action,
+pub use switchover::{
+    ActionFingerprint, ActionKey, ActionLedger, ActionLedgerError, ActionOwner,
+    ActionProposalOutcome, ActionState, DecisionInput, DomainEffect, EffectReceipt,
+    GroupTurnCoordinator, NotAppliedProof, RunState, StagedSwitchTx, SwitchTxError, SwitchoverFsm,
+    SwitchoverOutcome, SwitchoverPauseReason, SwitchoverState,
 };
-pub use lock_hierarchy::{
-    AssertAscending, CheckoutMutex, CommonDirMutex, DeletionMutex, LOCK_LEVEL_CHECKOUT,
-    LOCK_LEVEL_COMMON_DIR, LOCK_LEVEL_DELETION, LOCK_LEVEL_TURN_START, LOCK_LEVEL_WORKTREE_LEASE,
-    LockOrderError, LockToken, OrderedGuard, OrderedMutex, OrderedMutexGuard, OrderedRwLock,
-    OrderedRwLockReadGuard, OrderedRwLockWriteGuard, TurnStartMutex, WorktreeLeaseMutex,
-    held_lock_levels,
+pub use telemetry::{
+    BillingMode, BillingScope, CounterBasis, CounterScope, IdentityConfidence, LOW_QUOTA_CLEAR_BPS,
+    LOW_QUOTA_ENTER_BPS, MeasurementSource, NormalizedTokenBuckets, PauseReason, PoolBudget,
+    ProbeGateDecision, ProbeRejectReason, QuotaBudgetError, QuotaEvaluation, QuotaFreshness,
+    QuotaSnapshot, QuotaTracker, RateLimitEnforcement, RateLimitWindow, SpeedMeter,
+    TimedOutputRateEstimator, TokenCounts, UsageDedupeKey, UsageDelta, UsageEventOrigin,
+    UsageIngestOutcome, UsageLedger, UsageRecord, evaluate_probe_request,
 };
-pub use mcp_compaction::{
-    CompactedMcpToolSpec, MAX_MCP_TOOL_SPEC_BYTES, MAX_MCP_TOTAL_EXPOSURE_BYTES,
-    MAX_SESSION_ANCHORED_MCP_TOOLS, MCP_TOOL_SEARCH_DEFAULT_LIMIT, RawMcpToolSpec,
-    compact_mcp_tool_spec, rank_mcp_tools, requires_mcp_lazy_search,
+pub use time::{Clock, Entropy, LogicalTime, SeededEntropy, TimestampMs, VirtualClock};
+pub use upgrade_manifest::{
+    MANIFEST_SCHEMA_VERSION, ManifestError, ManifestPayload, ManifestSignature, PreReleaseId,
+    ReleaseManifest, SIGNING_DOMAIN, SemVer, UpgradeEligibility, UpgradeEligibilityError,
+    canonical_signing_bytes, canonical_signing_bytes_from_json, parse_semver,
+    validate_upgrade_eligibility,
+};
+pub use upgrade_recovery::{
+    CheckpointPhase, DEFAULT_MAX_RECOVERY_ATTEMPTS, HumanReviewReason, RecoveryAction,
+    RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
+    SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
+    UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
 };
