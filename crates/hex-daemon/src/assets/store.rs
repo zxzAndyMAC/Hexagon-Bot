@@ -89,11 +89,19 @@ struct Upload {
     written: SafeU64,
     expires: Instant,
 }
+pub(super) enum TicketSource {
+    Staged {
+        part: Arc<Part>,
+        manifest: Option<super::FolderContextManifest>,
+    },
+    Persisted {
+        asset: MessageAttachment,
+    },
+}
 struct Ticket {
-    manifest: Option<super::FolderContextManifest>,
     owner: Owner,
     source: BeginMedia,
-    part: Arc<Part>,
+    backing: TicketSource,
     expires: Instant,
 }
 #[derive(Default)]
@@ -264,9 +272,8 @@ impl AssetStore {
             token,
             Ticket {
                 owner: c.owner,
-                part,
-                manifest,
                 source: src,
+                backing: TicketSource::Staged { part, manifest },
                 expires: Instant::now() + ttl,
             },
         );
@@ -337,7 +344,111 @@ impl AssetStore {
         Ok(t.source.asset_kind)
     }
     pub fn cancel(&self, owner: Owner, token: &AttachmentToken) -> Result<()> {
-        self.take(owner, token)?.part.unlink()
+        match self.take(owner, token)?.backing {
+            TicketSource::Staged { part, .. } => part.unlink(),
+            TicketSource::Persisted { .. } => Ok(()),
+        }
+    }
+    /// Mints an ephemeral session-bound `resend_token` backed by an already-persisted blob
+    /// (zero disk copy). Replaces any prior persisted ticket for `(owner, session, attachment_id)`.
+    pub fn mint_persisted_ticket(
+        &self,
+        owner: Owner,
+        session: &SessionId,
+        asset: &MessageAttachment,
+    ) -> Result<AttachmentToken> {
+        let MessageAttachment::StagedAsset {
+            attachment_id,
+            asset_kind,
+            display_name,
+            mime_type,
+            byte_len,
+            ..
+        } = asset
+        else {
+            return Err(Error::Invalid);
+        };
+        if !files::valid_hash(attachment_id) || *byte_len == SafeU64::ZERO {
+            return Err(Error::Invalid);
+        }
+        let mut b = self.book()?;
+        b.tickets.retain(|_, t| {
+            !(t.owner == owner
+                && t.source.session_id.as_ref() == Some(session)
+                && matches!(
+                    &t.backing,
+                    TicketSource::Persisted {
+                        asset: MessageAttachment::StagedAsset { attachment_id: id, .. }
+                    } if id == attachment_id
+                ))
+        });
+        if b.tickets
+            .values()
+            .filter(|t| t.owner.app == owner.app)
+            .count()
+            >= 64
+        {
+            return Err(Error::Denied);
+        }
+        let mut nonce = [0; 32];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| Error::Denied)?;
+        let token = AttachmentToken::new(files::digest(&nonce));
+        let source = BeginMedia {
+            purpose: AttachmentPurpose::ComposerAttachment,
+            session_id: Some(session.clone()),
+            asset_kind: *asset_kind,
+            display_name: display_name.clone(),
+            mime_type: mime_type.clone(),
+            byte_len: *byte_len,
+            sha256: Sha256Hex::new(attachment_id.clone()),
+        };
+        b.tickets.insert(
+            token.clone(),
+            Ticket {
+                owner,
+                source,
+                backing: TicketSource::Persisted {
+                    asset: asset.clone(),
+                },
+                expires: Instant::now() + LIFETIME,
+            },
+        );
+        Ok(token)
+    }
+    /// Returns `true` if any active staged or persisted ticket references `sha256`.
+    pub fn has_active_ticket_for_hash(&self, sha256: &str) -> Result<bool> {
+        if !files::valid_hash(sha256) {
+            return Ok(false);
+        }
+        let b = self.book()?;
+        Ok(book_references_hash(&b, sha256))
+    }
+    /// Atomically verifies zero active tickets reference `hash` and unlinks the persisted
+    /// attachment blob while holding `self.book()` (eliminates GC TOCTOU races).
+    /// Returns `Ok(None)` when retained in use, or `Ok(Some(unlinked))` otherwise.
+    pub fn unlink_persisted_attachment_if_unused(&self, hash: &str) -> Result<Option<bool>> {
+        if !files::valid_hash(hash) {
+            return Err(Error::Invalid);
+        }
+        let b = self.book()?;
+        if book_references_hash(&b, hash) {
+            return Ok(None);
+        }
+        super::attachments::unlink_checked(self.attachments.as_ref(), hash).map(Some)
+    }
+    /// Atomically verifies zero active tickets reference `hash` and unlinks the persisted
+    /// preview blob while holding `self.book()` (eliminates GC TOCTOU races).
+    pub fn unlink_persisted_preview_if_unused(&self, hash: &str) -> Result<Option<bool>> {
+        if !files::valid_hash(hash) {
+            return Err(Error::Invalid);
+        }
+        let b = self.book()?;
+        if book_references_hash(&b, hash) {
+            return Ok(None);
+        }
+        super::attachments::unlink_checked(self.previews.as_ref(), hash).map(Some)
     }
     pub(super) fn consume(
         &self,
@@ -351,9 +462,26 @@ impl AssetStore {
         if src.purpose != purpose || src.session_id.as_ref() != sid {
             return Err(Error::Denied);
         }
-        let bytes = t.part.verified(src.byte_len.get(), src.sha256.as_str())?;
-        t.part.unlink()?;
-        Ok((src, bytes, t.manifest))
+        let TicketSource::Staged { part, manifest } = t.backing else {
+            return Err(Error::Denied);
+        };
+        let bytes = part.verified(src.byte_len.get(), src.sha256.as_str())?;
+        part.unlink()?;
+        Ok((src, bytes, manifest))
+    }
+    pub(super) fn take_composer_ticket(
+        &self,
+        owner: Owner,
+        token: &AttachmentToken,
+        sid: &SessionId,
+    ) -> Result<(BeginMedia, TicketSource)> {
+        let t = self.take(owner, token)?;
+        if t.source.purpose != AttachmentPurpose::ComposerAttachment
+            || t.source.session_id.as_ref() != Some(sid)
+        {
+            return Err(Error::Denied);
+        }
+        Ok((t.source, t.backing))
     }
     pub fn sweep_expired(&self, now: Instant) -> Result<()> {
         self.book()?.sweep(now);
@@ -363,4 +491,21 @@ impl AssetStore {
         files::sweep(&self.previews, LIFETIME)?;
         files::sweep(&self.attachments, LIFETIME)
     }
+}
+
+fn book_references_hash(b: &StageBook, sha256: &str) -> bool {
+    b.tickets.values().any(|t| {
+        t.source.sha256.as_str() == sha256
+            || matches!(
+                &t.backing,
+                TicketSource::Persisted {
+                    asset: MessageAttachment::StagedAsset {
+                        attachment_id,
+                        preview_hash,
+                        ..
+                    }
+                } if attachment_id == sha256
+                    || preview_hash.as_ref().is_some_and(|p| p.as_str() == sha256)
+            )
+    })
 }

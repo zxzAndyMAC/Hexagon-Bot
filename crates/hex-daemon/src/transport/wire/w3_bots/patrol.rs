@@ -68,6 +68,13 @@ pub(in crate::transport::wire) fn trigger(
     bot_id: BotId,
     scope: Option<WorkspaceScopeId>,
 ) -> Result<A> {
+    trigger_with_suggestions(db, bot_id, scope).map(|(ack, _)| ack)
+}
+pub(super) fn trigger_with_suggestions(
+    db: &Connection,
+    bot_id: BotId,
+    scope: Option<WorkspaceScopeId>,
+) -> Result<(A, Vec<LookAroundSuggestion>)> {
     let mut bot = Bot::get(db, &bot_id)?;
     let config = &mut bot.look_around;
     validate(config)?;
@@ -113,6 +120,7 @@ pub(in crate::transport::wire) fn trigger(
         ));
     }
     let pending = list(db, Some(&bot_id), false)?;
+    let mut created = Vec::new();
     for (title, evidence) in findings
         .into_iter()
         .take(usize::from(config.max_suggestions_per_run))
@@ -123,7 +131,7 @@ pub(in crate::transport::wire) fn trigger(
         {
             continue;
         }
-        LookAroundSuggestion {
+        let suggestion = LookAroundSuggestion {
             suggestion_id: fresh().into(),
             bot_id: bot_id.clone(),
             workspace_scope_id: scope.clone(),
@@ -131,18 +139,22 @@ pub(in crate::transport::wire) fn trigger(
             evidence_summary: evidence.into(),
             status: Status::Pending,
             created_at_ms: ts,
-        }
-        .save(db)?;
+        };
+        suggestion.save(db)?;
+        created.push(suggestion);
     }
     frame(&list(db, None, false)?)?;
     config.last_run_at_ms = Some(ts);
     bot.updated_at_ms = ts;
     bot.save(db)?;
-    Ok(A::LookAroundTriggered {
-        bot_id,
-        run_ref_id: fresh(),
-        started_at_ms: ts,
-    })
+    Ok((
+        A::LookAroundTriggered {
+            bot_id,
+            run_ref_id: fresh(),
+            started_at_ms: ts,
+        },
+        created,
+    ))
 }
 
 pub(super) fn dispatch(
@@ -195,4 +207,22 @@ pub(super) fn dispatch(
         session_id: session.session_id,
         turn_id: None,
     })
+}
+
+/// Integrates LookAround patrol suggestions into the timer-free `2s FYI Coalesce` burst folder.
+pub fn record_patrol_fyi(
+    coalescer: &mut coalesce::FyiCoalescer,
+    suggestion: &LookAroundSuggestion,
+    now_ms: u64,
+) -> coalesce::CoalesceOutcome {
+    coalescer.push(
+        coalesce::FyiNotice {
+            bot_id: suggestion.bot_id.to_string(),
+            title: suggestion.title.clone(),
+            detail: suggestion.evidence_summary.clone(),
+            kind: coalesce::GroupNoticeKind::LookAroundSuggestion,
+            timestamp_ms: suggestion.created_at_ms.get(),
+        },
+        now_ms,
+    )
 }

@@ -185,6 +185,14 @@ impl Transcript {
         self.bytes += text.len() + role.len() + 2;
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
     pub(super) fn conversation(&self, goal: Option<&str>) -> (u64, usize) {
         let count = self.units + goal.map_or(0, |text| units(text) + 6);
         (count.div_ceil(4), self.bytes)
@@ -349,7 +357,7 @@ pub(super) fn digest(
 }
 
 impl Digest {
-    fn checked(&self) -> Result<String> {
+    pub(super) fn checked(&self) -> Result<String> {
         for value in [&self.goal, &self.outcome, &self.focus] {
             if !value.is_empty() {
                 clean(value)?;
@@ -360,10 +368,22 @@ impl Digest {
         Ok(body)
     }
 
-    fn shrinks(&self, size: u64) -> bool {
+    pub(super) fn shrinks(&self, size: u64) -> bool {
         self.checked()
             .is_ok_and(|s| (s.chars().count() as u64) < size)
     }
+}
+
+pub(super) fn derive_offline_digest(
+    db: &Connection,
+    s: &SessionSummary,
+    t: &Transcript,
+) -> Result<Digest> {
+    let addresses = match &s.target {
+        SessionTarget::GroupChat { group_id } => Group::get(db, group_id)?.member_bot_ids,
+        SessionTarget::DirectBot { .. } => vec![],
+    };
+    Ok(t.offline(None, &addresses))
 }
 
 pub(super) fn save(
@@ -392,11 +412,10 @@ pub(super) fn automatic(
     if t.lines.is_empty() {
         return Ok(false);
     }
-    let addresses = match &s.target {
-        SessionTarget::GroupChat { group_id } => Group::get(db, group_id)?.member_bot_ids,
-        SessionTarget::DirectBot { .. } => vec![],
-    };
-    let d = t.offline(None, &addresses);
+    if through == s.last_seq.get() && speculative::try_activate(db, s, b, t, None)? {
+        return Ok(true);
+    }
+    let d = derive_offline_digest(db, s, t)?;
     // A rejected derived summary must never roll back an already generated reply.
     if d.shrinks(t.size) {
         save(db, s, b, through, &d)?;
@@ -429,6 +448,81 @@ pub(in crate::transport::wire) fn compact(
         }
         Ok((s, group, inputs))
     })?;
+    // Zero-LLM `< 5ms` speculative pre-compaction activation when `focus_hint.is_none()`.
+    // Pre-validates ALL bots read-only first and wraps `context_summaries` writes in a
+    // SQLite SAVEPOINT so partial hits or non-shrinkage NEVER leave partial commits.
+    if !inputs.is_empty() {
+        let fast_sid = s.session_id.clone();
+        let fast_hint = hint.map(str::to_owned);
+        let fast_bots: Vec<BotId> = inputs.iter().map(|(b, _)| b.clone()).collect();
+        if let Some(ack) = k.store.db.write(move |db| {
+            let cur = w3_work::idle(db, &fast_sid)?;
+            if fast_hint.is_some() {
+                speculative::invalidate_session(db, &fast_sid)?;
+                return Ok(None);
+            }
+            let before = usage(db, &fast_sid)?;
+            let mut validated = Vec::with_capacity(fast_bots.len());
+            let mut stale = Vec::new();
+            for bot in &fast_bots {
+                let t = read(db, &cur, bot, cur.last_seq.get(), false)?;
+                let (existed, digest) = speculative::validate_candidate(db, &cur, bot, &t, None)?;
+                if let Some(d) = digest {
+                    validated.push((bot.clone(), d));
+                } else if existed {
+                    stale.push(bot.clone());
+                }
+            }
+            if validated.len() != fast_bots.len() {
+                for bot in &stale {
+                    speculative::delete_bot_row(db, &fast_sid, bot)?;
+                }
+                return Ok(None);
+            }
+            db.execute_batch("SAVEPOINT speculative_fast_path;")?;
+            let applied = (|| -> Result<Option<A>> {
+                for (bot, digest) in &validated {
+                    save(db, &cur, bot, cur.last_seq.get(), digest)?;
+                    speculative::delete_bot_row(db, &fast_sid, bot)?;
+                }
+                let after = usage(db, &fast_sid)?;
+                if after.used_tokens < before.used_tokens {
+                    Ok(Some(A::SessionContextCompacted {
+                        session_id: fast_sid.clone(),
+                        before,
+                        after,
+                        compacted_at_ms: now()?,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })();
+            match applied {
+                Ok(Some(ack)) => {
+                    db.execute_batch("RELEASE SAVEPOINT speculative_fast_path;")?;
+                    Ok(Some(ack))
+                }
+                Ok(None) => {
+                    db.execute_batch(
+                        "ROLLBACK TO SAVEPOINT speculative_fast_path; \
+                         RELEASE SAVEPOINT speculative_fast_path;",
+                    )?;
+                    speculative::invalidate_session(db, &fast_sid)?;
+                    Ok(None)
+                }
+                Err(err) => {
+                    let _ = db.execute_batch(
+                        "ROLLBACK TO SAVEPOINT speculative_fast_path; \
+                         RELEASE SAVEPOINT speculative_fast_path;",
+                    );
+                    Err(err)
+                }
+            }
+        })? {
+            k.store.db.mark_reclaim_pending();
+            return Ok(ack);
+        }
+    }
     let mut summaries = vec![];
     for (bot, t) in inputs {
         k.turn_host.running()?;
@@ -468,6 +562,7 @@ pub(in crate::transport::wire) fn compact(
         }
         let after = usage(db, &session_id)?;
         require(after.used_tokens < before.used_tokens)?;
+        speculative::invalidate_session(db, &session_id)?;
         Ok(A::SessionContextCompacted {
             session_id,
             before,

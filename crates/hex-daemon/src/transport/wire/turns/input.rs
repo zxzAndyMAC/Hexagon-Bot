@@ -26,6 +26,7 @@ pub(super) struct Resources {
     pub items: Vec<Attachment>,
     pub workspace_instructions: Option<String>,
     pub diff_annotations_l3: Option<String>,
+    pub(super) piggybacked_fyi: Option<w3_bots::coalesce::FlushedFyiBatch>,
     images: usize,
 }
 
@@ -122,6 +123,10 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         ..
     } = &c
     else {
+        let _ = k.turns.on_urgent_fyi(
+            w3_bots::coalesce::GroupNoticeKind::ToolApproval,
+            now()?.get(),
+        );
         if let Some(ack) = k.turns.resolve_live_tool_approval(k, s, &c)? {
             return Ok(ack);
         }
@@ -219,6 +224,10 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
             resources.root = Root::load(k, s, session_id, scope).ok();
         }
     }
+    resources.piggybacked_fyi = k.turns.on_urgent_fyi(
+        w3_bots::coalesce::GroupNoticeKind::UserMessage,
+        now()?.get(),
+    );
     k.turns.submit(
         c,
         Some(Box::new(InputData {
@@ -435,6 +444,20 @@ pub(super) fn dispatch(
     }
     s.is_running = true;
     let reply_to = w3_work::reply(db, &s, reply_to)?;
+    drafts::retire_draft(db, &session_id, &attachments, now()?.get())?;
+    if matches!(s.target, SessionTarget::GroupChat { .. })
+        && let Some(fyi) = &data.resources.piggybacked_fyi
+    {
+        sessions::append(
+            db,
+            &mut s,
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                message: format!("[FYI] {}", fyi.merged_summary),
+                severity: NoticeSeverity::Info,
+            },
+        )?;
+    }
     let user_entry_seq = sessions::append(
         db,
         &mut s,

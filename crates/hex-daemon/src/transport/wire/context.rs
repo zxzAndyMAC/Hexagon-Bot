@@ -14,6 +14,7 @@ mod handoff;
 mod host;
 pub(in crate::transport) use host::TurnHost;
 pub(super) mod routing;
+pub mod speculative;
 pub(super) use compact::{compact, history};
 pub(super) use handoff::seal;
 
@@ -34,6 +35,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.prepare("SELECT threshold,budget FROM session_context_policy WHERE session=?")?;
     db.prepare("SELECT bot,through_seq,body FROM context_summaries WHERE session=?")?;
     db.prepare("SELECT parent,digest,response FROM session_handoffs WHERE command=?")?;
+    speculative::init(db)?;
     Ok(())
 }
 
@@ -602,6 +604,16 @@ pub(super) fn completed(db: &Connection, s: &SessionSummary, t: &TurnSummary) ->
     }
     if status != Pressure::Healthy {
         compact::automatic(db, s, id, s.last_seq.get(), &history)?;
+    } else {
+        let used_pct = u0
+            .used_tokens
+            .get()
+            .saturating_mul(100)
+            .checked_div(u64::from(working.max(1)))
+            .unwrap_or(0)
+            .min(100) as u8;
+        let threshold_pct = u0.auto_compact_threshold_pct.unwrap_or(80);
+        let _ = speculative::maybe_enqueue(db, s, id, used_pct, threshold_pct, now()?.get())?;
     }
     Ok(())
 }

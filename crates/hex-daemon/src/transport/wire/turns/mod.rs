@@ -15,9 +15,11 @@ pub(super) mod approval;
 mod driver;
 pub(in crate::transport::wire) mod input;
 pub(in crate::transport::wire) mod ops;
+pub mod outbox;
 mod relay;
 pub(super) mod spend;
 mod start;
+pub mod teardown;
 pub(super) use approval::clear_permissions;
 pub(super) use input::command;
 pub(super) use live::steer::handle_steer_turn as steer;
@@ -46,14 +48,71 @@ enum Job {
         mpsc::SyncSender<Result<A>>,
     ),
     Revoke(Vec<TurnId>),
+    DrainOutbox,
 }
+struct ActiveSessionTree {
+    root: teardown::AgentTreeTeardownGuard,
+    turns: HashMap<TurnId, teardown::AgentTreeTeardownGuard>,
+}
+type SessionGuardMap = std::sync::Arc<std::sync::Mutex<HashMap<SessionId, ActiveSessionTree>>>;
 pub(in crate::transport) struct Engine {
     decisions: std::sync::Mutex<()>,
+    turn_start: hex_core::lock_hierarchy::TurnStartMutex<()>,
+    session_guards: SessionGuardMap,
+    fyi_coalescer: std::sync::Mutex<w3_bots::coalesce::FyiCoalescer>,
     cancel_table: live::CancelTable,
     approvals: live::tools::LiveApprovalBroker,
     acp_capabilities: live::steer::AcpCapabilityRegistry,
     queue: Option<std::sync::Arc<mpsc::SyncSender<Job>>>,
     worker: Option<thread::JoinHandle<()>>,
+}
+fn register_lane_guard(guards: &SessionGuardMap, cancels: &live::CancelTable, lane: &Lane) {
+    let Ok(mut map) = guards.lock() else { return };
+    let sid = lane.active.session_id.clone();
+    let tid = lane.active.turn_id.clone();
+    let tree = map.entry(sid.clone()).or_insert_with(|| ActiveSessionTree {
+        root: teardown::AgentTreeTeardownGuard::new(teardown::TeardownScope::Session, None),
+        turns: HashMap::new(),
+    });
+    if tree.turns.contains_key(&tid) {
+        return;
+    }
+    let child = tree.root.spawn_child(teardown::TeardownScope::Turn);
+    let cancel_ref = cancels.clone();
+    let (cancel_sid, cancel_tid) = (sid, tid.clone());
+    child.register_revoker(Box::new(move || {
+        cancel_ref.signal_cancel(&cancel_sid, &cancel_tid);
+    }));
+    tree.turns.insert(tid, child);
+}
+fn finish_lane_guard(guards: &SessionGuardMap, session_id: &SessionId, turn_id: &TurnId) {
+    let Ok(mut map) = guards.lock() else { return };
+    if let Some(tree) = map.get_mut(session_id) {
+        tree.turns.remove(turn_id);
+        if tree.turns.is_empty() {
+            map.remove(session_id);
+        }
+    }
+}
+fn finish_revoked_guard(guards: &SessionGuardMap, turn_id: &TurnId) {
+    let Ok(mut map) = guards.lock() else { return };
+    map.retain(|_, tree| {
+        tree.turns.remove(turn_id);
+        !tree.turns.is_empty()
+    });
+}
+fn drain_speculative_outbox(store: &Store, worker_id: &str, max_jobs: usize) {
+    for _ in 0..max_jobs {
+        let Ok(ts) = now() else { break };
+        let wid = worker_id.to_owned();
+        let drained = store
+            .db
+            .write(move |db| context::speculative::drain_next_in_tx(db, &wid, ts.get(), 4))
+            .unwrap_or(false);
+        if !drained {
+            break;
+        }
+    }
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -78,8 +137,20 @@ impl Engine {
         store
             .db
             .write(move |db| prune_choices(db, Some(&available)))?;
+        // Bounded startup orphan blob GC (<= 32 candidates, non-fatal).
+        if let Ok(data_root) = crate::upgrade::data_root(&store.root).canonicalize()
+            && let Ok(startup_assets) = crate::assets::AssetStore::open(&data_root)
+        {
+            let _ = store.db.write(move |db| {
+                let _ = drafts::gc_orphan_blobs(db, &startup_assets);
+                Ok(())
+            });
+        }
+        let session_guards: SessionGuardMap = Default::default();
+        let worker_guards = std::sync::Arc::clone(&session_guards);
         let cancel_table = live::CancelTable::default();
         let worker_cancels = cancel_table.clone();
+        let worker_cancel_ref = cancel_table.clone();
         let approvals = live::tools::LiveApprovalBroker::default();
         let acp_capabilities = live::steer::AcpCapabilityRegistry::default();
         let services = live::LiveServices {
@@ -102,6 +173,7 @@ impl Engine {
                     providers,
                     spool,
                 };
+                drain_speculative_outbox(&store, "offline-driver", 2);
                 loop {
                     let deadline = lanes.values().map(|l| l.due).min();
                     let msg = match deadline {
@@ -110,10 +182,22 @@ impl Engine {
                     };
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(Job::DrainOutbox) => {
+                            running.collect();
+                            if lanes.is_empty()
+                                && !worker_cancel_ref.has_active()
+                                && let Ok(mut map) = worker_guards.lock()
+                            {
+                                map.clear();
+                            }
+                            drain_speculative_outbox(&store, "offline-driver", 2);
+                            continue;
+                        }
                         Ok(Job::Relay(mut lane)) => {
                             running.collect();
                             lane.power =
                                 Some(runtime_state.turn(lane.state.turn_id(), changes.clone()));
+                            register_lane_guard(&worker_guards, &worker_cancel_ref, &lane);
                             if lane.online {
                                 running.start(runtime.clone(), *lane, relay.clone());
                             } else {
@@ -124,6 +208,7 @@ impl Engine {
                             for id in ids {
                                 running.interrupt(&id);
                                 lanes.remove(&id);
+                                finish_revoked_guard(&worker_guards, &id);
                             }
                             continue;
                         }
@@ -131,12 +216,14 @@ impl Engine {
                             let cmd = *cmd;
                             // Acquire outside the SQLite actor. A checkout mutation
                             // may itself be waiting on a read from that actor.
+                            // Fast-Path #2: unbound/pure-chat sessions bypass SCM locks.
                             let _admission = if matches!(
                                 cmd,
                                 C::SendMessage { .. }
                                     | C::EditAndRegenerate { .. }
                                     | C::RetryLastTurn { .. }
-                            ) {
+                            ) && data.as_ref().is_none_or(|d| d.scope.is_some())
+                            {
                                 let Ok(guard) = store.scm.admission.try_read() else {
                                     let _ = response.send(Err(Error::Denied));
                                     continue;
@@ -180,6 +267,11 @@ impl Engine {
                                             runtime_state
                                                 .turn(lane.state.turn_id(), changes.clone())
                                         });
+                                        register_lane_guard(
+                                            &worker_guards,
+                                            &worker_cancel_ref,
+                                            lane,
+                                        );
                                         if lane.online {
                                             running.start(
                                                 runtime.clone(),
@@ -242,7 +334,10 @@ impl Engine {
                                     || lane.active.summary.state
                                         == TurnState::PausedUnknownSideEffect
                                 {
+                                    let finished_sid = lane.active.session_id.clone();
                                     lanes.remove(&id);
+                                    finish_lane_guard(&worker_guards, &finished_sid, &id);
+                                    drain_speculative_outbox(&store, "offline-driver", 2);
                                 } else {
                                     lanes.insert(id, lane);
                                 }
@@ -252,6 +347,8 @@ impl Engine {
                                 // Never repeat a driver step after a failed commit. If even
                                 // the failure cannot be recorded, restart recovery owns it.
                                 if let Some(mut lane) = lanes.remove(&id) {
+                                    let failed_sid = lane.active.session_id.clone();
+                                    finish_lane_guard(&worker_guards, &failed_sid, &id);
                                     let failed = store.db.write(move |db| {
                                         let saved = Active::get(db, &id)?;
                                         require(
@@ -271,12 +368,83 @@ impl Engine {
             })?;
         Ok(Self {
             decisions: Default::default(),
+            turn_start: hex_core::lock_hierarchy::TurnStartMutex::new(()),
+            session_guards,
+            fyi_coalescer: Default::default(),
             cancel_table,
             approvals,
             acp_capabilities,
             queue: Some(tx),
             worker: Some(worker),
         })
+    }
+    pub(super) fn wake_outbox(&self) {
+        if let Some(q) = &self.queue {
+            let _ = q.try_send(Job::DrainOutbox);
+        }
+    }
+    pub(super) fn push_patrol_fyi(
+        &self,
+        suggestion: &LookAroundSuggestion,
+        now_ms: u64,
+    ) -> Option<w3_bots::coalesce::FlushedFyiBatch> {
+        let mut coalescer = self.fyi_coalescer.lock().ok()?;
+        match w3_bots::record_patrol_fyi(&mut coalescer, suggestion, now_ms) {
+            w3_bots::coalesce::CoalesceOutcome::Flushed(batch) => Some(batch),
+            _ => None,
+        }
+    }
+    pub(super) fn on_urgent_fyi(
+        &self,
+        kind: w3_bots::coalesce::GroupNoticeKind,
+        now_ms: u64,
+    ) -> Option<w3_bots::coalesce::FlushedFyiBatch> {
+        let mut coalescer = self.fyi_coalescer.lock().ok()?;
+        match coalescer.push(
+            w3_bots::coalesce::FyiNotice {
+                bot_id: String::new(),
+                title: String::new(),
+                detail: String::new(),
+                kind,
+                timestamp_ms: now_ms,
+            },
+            now_ms,
+        ) {
+            w3_bots::coalesce::CoalesceOutcome::UrgentImmediate {
+                piggybacked_fyi, ..
+            } => piggybacked_fyi,
+            _ => None,
+        }
+    }
+    pub(super) fn preempt_turn(&self, session: &SessionId, turn: &TurnId) {
+        if let Ok(mut guards) = self.session_guards.lock()
+            && let Some(tree) = guards.get_mut(session)
+        {
+            if let Some(guard) = tree.turns.remove(turn) {
+                guard.trigger();
+            }
+            if tree.turns.is_empty() {
+                guards.remove(session);
+            }
+        }
+    }
+    pub(super) fn preempt_session(&self, session: &SessionId) {
+        if let Ok(mut guards) = self.session_guards.lock()
+            && let Some(tree) = guards.remove(session)
+        {
+            tree.root.trigger();
+        }
+    }
+    pub(super) fn acquire_turn_start(
+        &self,
+    ) -> Result<
+        hex_core::lock_hierarchy::OrderedMutexGuard<
+            '_,
+            { hex_core::lock_hierarchy::LOCK_LEVEL_TURN_START },
+            (),
+        >,
+    > {
+        self.turn_start.lock().map_err(|_| Error::Denied)
     }
     pub(super) fn signal_cancel(&self, session: &SessionId, turn: &TurnId) {
         self.cancel_table.signal_cancel(session, turn);
@@ -319,12 +487,22 @@ impl Engine {
         self.submit(c, None)
     }
     fn submit(&self, c: C, data: Option<Box<input::InputData>>) -> Result<A> {
+        let _turn_start = if matches!(
+            c,
+            C::SendMessage { .. } | C::EditAndRegenerate { .. } | C::RetryLastTurn { .. }
+        ) && data.as_ref().is_some_and(|d| d.scope.is_some())
+        {
+            Some(self.acquire_turn_start()?)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         self.queue
             .as_ref()
             .ok_or(Error::Stopped)?
             .send(Job::Command(Box::new(c), data, tx))
             .map_err(|_| Error::Stopped)?;
+        drop(_turn_start);
         rx.recv().map_err(|_| Error::Stopped)?
     }
 }
@@ -499,6 +677,7 @@ pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnI
 pub(super) fn prepare(db: &Connection) -> Result<()> {
     approval::init(db)?;
     spend::init(db)?;
+    outbox::init(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS live_grants(
             request TEXT PRIMARY KEY,run TEXT UNIQUE NOT NULL,turn TEXT NOT NULL,
@@ -612,6 +791,7 @@ fn apply(
             session_id,
             turn_id,
         } => {
+            let _ = outbox::cancel_session_jobs(db, session_id.as_str(), now()?.get());
             let mut lane = lanes.remove(&turn_id).ok_or(Error::Stale)?;
             require(lane.active.session_id == session_id)?;
             lane.step(Input::Cancel);
@@ -682,6 +862,7 @@ fn apply(
                     None
                 }
                 MidTurnSwitchPolicy::AbortAndHandoff => {
+                    let _ = outbox::cancel_session_jobs(db, session_id.as_str(), now()?.get());
                     let lane = lane.ok_or(Error::Stale)?;
                     let target_slot_index = lane
                         .state

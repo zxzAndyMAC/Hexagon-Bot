@@ -110,6 +110,7 @@ pub(in crate::transport::wire) fn fork_in_tx(
     };
     workspace::attach(db, &child)?;
     child.save(db)?;
+    context::speculative::invalidate_session(db, source_session_id)?;
     history_search::upsert_title(db, &child)?;
 
     let mut stmt = db.prepare(

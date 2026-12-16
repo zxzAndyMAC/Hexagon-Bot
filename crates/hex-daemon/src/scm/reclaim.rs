@@ -451,7 +451,7 @@ impl Store {
         self.reap_selected(limit, None)
     }
     pub(crate) fn reap_selected(&self, limit: usize, only: Option<String>) -> Result<usize> {
-        let _guard = self.scm.reaper.lock().map_err(|_| Error::Stopped)?;
+        let reaper_guard = self.scm.reaper.lock().map_err(|_| Error::Stopped)?;
         let mut count = 0;
         for job in self.jobs(true, limit.min(16) as i64, only)? {
             if !missing(&job.trash)? {
@@ -469,7 +469,11 @@ impl Store {
             let wt = job.id.parse::<WorktreeId>().map_err(|_| Error::Invalid)?;
             // Process-local plans vanish on restart. In that case the
             // durable tombstone is the only proof, never mint a new grant.
-            let mut state = self.scm.state.lock().map_err(|_| Error::Stopped)?;
+            let mut state = self
+                .scm
+                .state
+                .lock_after(reaper_guard.token())
+                .map_err(|_| Error::Stopped)?;
             if let Some(mut plan) = state.retired.remove(&wt) {
                 plan.complete_reap(LogicalTime::new(now))
                     .map_err(|_| Error::Stale)?;

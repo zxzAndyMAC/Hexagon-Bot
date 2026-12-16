@@ -347,7 +347,26 @@ fn apply(k: &Kernel, s: &Session, c: C) -> Result<A> {
         host_approval_receipt_id,
     } = c
     {
+        let _ = k
+            .turns
+            .on_urgent_fyi(coalesce::GroupNoticeKind::NeedsYou, now()?.get());
         return inbox::resolve(k, s, item_id, decision, note, host_approval_receipt_id);
+    }
+    if let C::TriggerLookAround {
+        bot_id,
+        workspace_scope_id,
+    } = c
+    {
+        let (ack, created) = k
+            .store
+            .db
+            .write(move |db| patrol::trigger_with_suggestions(db, bot_id, workspace_scope_id))?;
+        for suggestion in &created {
+            let _ = k
+                .turns
+                .push_patrol_fyi(suggestion, suggestion.created_at_ms.get());
+        }
+        return Ok(ack);
     }
     if let C::PrepareConnectorAuth {
         connector_id,
@@ -383,10 +402,6 @@ fn apply(k: &Kernel, s: &Session, c: C) -> Result<A> {
     }
     k.store.db.write(move |db| match c {
         C::UpdateLookAroundConfig { bot_id, config } => patrol::update(db, bot_id, config),
-        C::TriggerLookAround {
-            bot_id,
-            workspace_scope_id,
-        } => patrol::trigger(db, bot_id, workspace_scope_id),
         C::DispatchLookAroundSuggestion {
             suggestion_id,
             target_session_id,
@@ -475,8 +490,9 @@ pub(super) use capabilities::{
     check_host, check_turn, project_bot, project_bots, skill_enabled, validate_bot,
 };
 
+pub mod coalesce;
 mod patrol;
-pub(super) use patrol::trigger as run_patrol;
+pub(super) use patrol::{record_patrol_fyi, trigger as run_patrol};
 
 mod overflow;
 pub(super) use overflow::{check_halt_capacity, hide_questions, queue_halt, seal_questions};
