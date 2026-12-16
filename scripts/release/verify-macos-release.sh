@@ -9,6 +9,7 @@ readonly SCRIPT_DIR
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 readonly REPO_ROOT
 readonly TCC_PLIST_HELPER="$SCRIPT_DIR/tcc-plist.py"
+readonly NOTICES_HELPER="$SCRIPT_DIR/generate-notices.py"
 
 APP_PATH=""
 DMG_PATH=""
@@ -27,6 +28,7 @@ DMG_ATTACH_PENDING=0
 DMG_ATTACH_PARSED=0
 DMG_CLEANUP_FAILED=0
 SMOKE_STARTED=0
+CLI_SMOKE_STATUS="SKIPPED"
 FAILURES=0
 
 usage() {
@@ -77,6 +79,111 @@ verify_tcc_info_plist() {
     --source "$TCC_SOURCE_PLIST" \
     --target "$target_plist" \
     --label "$label"
+}
+
+verify_third_party_notices() {
+  local target_notices="$1"
+  local expected_sha="${2:-}"
+  if [[ -n "$expected_sha" ]]; then
+    python3 "$NOTICES_HELPER" --verify "$target_notices" --expected-sha256 "$expected_sha"
+  else
+    python3 "$NOTICES_HELPER" --verify "$target_notices"
+  fi
+}
+
+verify_embedded_binaries_and_hygiene() {
+  local target_app="$1"
+  python3 - "$target_app" <<'PY'
+import os, stat, subprocess, sys
+from pathlib import Path
+
+app = Path(sys.argv[1])
+daemon = app / "Contents/MacOS/hex-daemon"
+if not daemon.exists() or daemon.is_symlink() or not daemon.is_file():
+    raise SystemExit("Embedded Contents/MacOS/hex-daemon missing or symlink")
+st_daemon = daemon.lstat()
+if st_daemon.st_nlink != 1:
+    raise SystemExit(f"Embedded hex-daemon must have nlink==1 (got {st_daemon.st_nlink})")
+daemon_mode = stat.S_IMODE(st_daemon.st_mode)
+if daemon_mode & 0o111 == 0:
+    raise SystemExit(f"Embedded hex-daemon is not executable (mode={oct(daemon_mode)})")
+if daemon_mode & 0o6022 != 0:
+    raise SystemExit(f"Embedded hex-daemon has unsafe permissions for trusted_binary (mode={oct(daemon_mode)})")
+
+cli = app / "Contents/MacOS/hex"
+if not cli.exists() or cli.is_symlink() or not cli.is_file():
+    raise SystemExit("Embedded Contents/MacOS/hex missing or symlink")
+st_cli = cli.lstat()
+if st_cli.st_nlink != 1:
+    raise SystemExit(f"Embedded hex CLI must have nlink==1 (got {st_cli.st_nlink})")
+cli_mode = stat.S_IMODE(st_cli.st_mode)
+if cli_mode & 0o111 == 0 or cli_mode & 0o400 == 0:
+    raise SystemExit(f"Embedded hex CLI must be executable and readable (mode={oct(cli_mode)})")
+if cli_mode & 0o6222 != 0:
+    raise SystemExit(f"Embedded hex CLI must not be writable or setuid/setgid (mode={oct(cli_mode)})")
+
+allowed_prefixes = (
+    "/System/Library/",
+    "/usr/lib/",
+    "@executable_path/",
+    "@loader_path/",
+    "@rpath/",
+)
+magics = {
+    b"\xcf\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xce",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+}
+audited_paths = set()
+leaks = []
+arch_errors = []
+wasm_files = []
+for root, dirs, files in os.walk(app):
+    dirs.sort()
+    files.sort()
+    for name in files:
+        p = Path(root) / name
+        rel = p.relative_to(app).as_posix()
+        if name.endswith(".wasm"):
+            wasm_files.append(rel)
+        if p.is_symlink() or not p.is_file():
+            continue
+        with p.open("rb") as fh:
+            head = fh.read(4)
+        if head not in magics:
+            continue
+        audited_paths.add(rel)
+        archs = subprocess.check_output(["lipo", "-archs", str(p)], text=True).strip().split()
+        if "arm64" not in archs:
+            arch_errors.append(f"{rel} lacks arm64 ({archs})")
+        out = subprocess.check_output(["otool", "-L", str(p)], text=True)
+        for line in out.splitlines()[1:]:
+            dep = line.strip().split(" (", 1)[0].strip()
+            if dep and not dep.startswith(allowed_prefixes):
+                leaks.append(f"{rel} -> {dep}")
+
+required_macho = {
+    "Contents/MacOS/hex",
+    "Contents/MacOS/hex-daemon",
+    "Contents/MacOS/hex-desktop",
+}
+missing_macho = sorted(required_macho - audited_paths)
+if missing_macho:
+    raise SystemExit(f"Required arm64 Mach-O binaries missing or not Mach-O: {missing_macho}")
+if arch_errors:
+    raise SystemExit(f"Mach-O arm64 check failed: {arch_errors}")
+if leaks:
+    raise SystemExit(f"Non-system dylib leaks found: {leaks}")
+if wasm_files:
+    raise SystemExit(f"Forbidden .wasm files found in bundle: {wasm_files}")
+print(
+    f"hex-daemon mode={oct(daemon_mode)}, hex mode={oct(cli_mode)}, "
+    f"audited_macho={len(audited_paths)}, non_system_dylibs=0, wasm_files=0"
+)
+PY
 }
 
 # Single shared ownership query for this run's DMG attachment(s).
@@ -471,6 +578,7 @@ for cmd in python3 plutil lipo otool codesign shasum hdiutil; do
   command -v "$cmd" >/dev/null 2>&1 || die "Required tool not found: $cmd"
 done
 [[ -f "$TCC_PLIST_HELPER" ]] || die "TCC plist helper not found: $TCC_PLIST_HELPER"
+[[ -f "$NOTICES_HELPER" ]] || die "Third-party notices helper not found: $NOTICES_HELPER"
 
 APP_PATH="$(cd "$APP_PATH" && pwd -P)"
 if [[ -n "$DMG_PATH" ]]; then
@@ -494,9 +602,11 @@ echo "TCC_SOURCE_PLIST=$TCC_SOURCE_PLIST"
 PLIST_PATH="$APP_PATH/Contents/Info.plist"
 DESKTOP_BIN="$APP_PATH/Contents/MacOS/hex-desktop"
 DAEMON_BIN="$APP_PATH/Contents/MacOS/hex-daemon"
+CLI_BIN="$APP_PATH/Contents/MacOS/hex"
+NOTICES_JSON="$APP_PATH/Contents/Resources/THIRD-PARTY-NOTICES.json"
 APP_PLIST_LINTED=0
 
-if [[ -f "$PLIST_PATH" && -f "$DESKTOP_BIN" && -f "$DAEMON_BIN" && -d "$APP_PATH/Contents/Resources" ]]; then
+if [[ -f "$PLIST_PATH" && ! -L "$PLIST_PATH" && -f "$DESKTOP_BIN" && ! -L "$DESKTOP_BIN" && -f "$DAEMON_BIN" && ! -L "$DAEMON_BIN" && -f "$CLI_BIN" && ! -L "$CLI_BIN" && -d "$APP_PATH/Contents/Resources" ]]; then
   if plutil -lint "$PLIST_PATH" >/dev/null 2>&1; then
     APP_PLIST_LINTED=1
     if PLIST_SUMMARY="$(python3 - "$PLIST_PATH" <<'PY'
@@ -566,6 +676,7 @@ magics = {
     b"\xbe\xba\xfe\xca",
 }
 found = []
+found_paths = set()
 errors = []
 for root, dirs, files in os.walk(app):
     dirs.sort()
@@ -583,10 +694,14 @@ for root, dirs, files in os.walk(app):
             rel = p.relative_to(app).as_posix()
             archs = subprocess.check_output(["lipo", "-archs", str(p)], text=True).strip().split()
             found.append(f"{rel}:{'+'.join(archs)}")
+            found_paths.add(rel)
             if "arm64" not in archs:
                 errors.append(f"{rel} lacks arm64 ({archs})")
 if not found:
     raise SystemExit("No Mach-O binaries found inside app bundle")
+missing_req = sorted({"Contents/MacOS/hex", "Contents/MacOS/hex-daemon", "Contents/MacOS/hex-desktop"} - found_paths)
+if missing_req:
+    errors.append(f"missing required Mach-O binaries: {missing_req}")
 if errors:
     raise SystemExit("; ".join(errors))
 print(", ".join(found))
@@ -631,79 +746,41 @@ else:
 print(f"mode={mode} identifier={ident} team={team} cdhash={cdhash}")
 PY
 )"
-  pass "3. codesign --verify --deep --strict OK ($CS_SUMMARY)"
+  if ! CS_DAEMON_OUT="$(codesign --verify --strict --verbose=2 "$DAEMON_BIN" 2>&1)"; then
+    fail "3. Nested hex-daemon codesign --verify --strict FAILED: $CS_DAEMON_OUT"
+  elif ! CS_CLI_OUT="$(codesign --verify --strict --verbose=2 "$CLI_BIN" 2>&1)"; then
+    fail "3. Nested hex CLI codesign --verify --strict FAILED: $CS_CLI_OUT"
+  else
+    pass "3. codesign --verify --deep --strict OK (nested hex-daemon + hex verified; $CS_SUMMARY)"
+  fi
 else
   fail "3. codesign --verify --deep --strict FAILED: $CS_VERIFY_OUT"
 fi
 
 # ---------------------------------------------------------------------------
-# 4. Embedded hex-daemon checks & otool -L system-only dylib audit
+# 4. Embedded hex-daemon & hex CLI checks, otool -L audit, and 0 .wasm check
 # ---------------------------------------------------------------------------
-if DYLIB_REPORT="$(python3 - "$APP_PATH" <<'PY'
-import os, stat, subprocess, sys
-from pathlib import Path
-
-app = Path(sys.argv[1])
-daemon = app / "Contents/MacOS/hex-daemon"
-if not daemon.exists() or daemon.is_symlink() or not daemon.is_file():
-    raise SystemExit("Embedded Contents/MacOS/hex-daemon missing or symlink")
-st = daemon.lstat()
-mode = stat.S_IMODE(st.st_mode)
-if mode & 0o111 == 0:
-    raise SystemExit(f"Embedded hex-daemon is not executable (mode={oct(mode)})")
-if mode & 0o6022 != 0:
-    raise SystemExit(f"Embedded hex-daemon has unsafe permissions for trusted_binary (mode={oct(mode)})")
-
-allowed_prefixes = (
-    "/System/Library/",
-    "/usr/lib/",
-    "@executable_path/",
-    "@loader_path/",
-    "@rpath/",
-)
-magics = {
-    b"\xcf\xfa\xed\xfe",
-    b"\xfe\xed\xfa\xcf",
-    b"\xce\xfa\xed\xfe",
-    b"\xfe\xed\xfa\xce",
-    b"\xca\xfe\xba\xbe",
-    b"\xbe\xba\xfe\xca",
-}
-audited = 0
-leaks = []
-for root, dirs, files in os.walk(app):
-    dirs.sort()
-    files.sort()
-    for name in files:
-        p = Path(root) / name
-        if p.is_symlink() or not p.is_file():
-            continue
-        with p.open("rb") as fh:
-            head = fh.read(4)
-        if head not in magics:
-            continue
-        audited += 1
-        out = subprocess.check_output(["otool", "-L", str(p)], text=True)
-        for line in out.splitlines()[1:]:
-            dep = line.strip().split(" (", 1)[0].strip()
-            if dep and not dep.startswith(allowed_prefixes):
-                leaks.append(f"{p.relative_to(app).as_posix()} -> {dep}")
-if leaks:
-    raise SystemExit(f"Non-system dylib leaks found: {leaks}")
-print(f"hex-daemon mode={oct(mode)}, audited_macho={audited}, non_system_dylibs=0")
-PY
-)"; then
-  pass "4. Embedded hex-daemon & otool -L audit CLEAN ($DYLIB_REPORT)"
+if DYLIB_REPORT="$(verify_embedded_binaries_and_hygiene "$APP_PATH" 2>&1)"; then
+  pass "4. Embedded hex-daemon & hex CLI + otool -L audit CLEAN ($DYLIB_REPORT)"
 else
-  fail "4. Embedded hex-daemon / otool -L audit failed"
+  fail "4. Embedded hex-daemon / hex CLI / otool -L audit failed: $DYLIB_REPORT"
+fi
+
+# ---------------------------------------------------------------------------
+# 4b. Contents/Resources/THIRD-PARTY-NOTICES.json verification
+# ---------------------------------------------------------------------------
+if NOTICES_APP_OUT="$(verify_third_party_notices "$NOTICES_JSON" 2>&1)"; then
+  pass "4b. App THIRD-PARTY-NOTICES.json verified ($NOTICES_APP_OUT)"
+else
+  fail "4b. App THIRD-PARTY-NOTICES.json verification failed: $NOTICES_APP_OUT"
 fi
 
 # ---------------------------------------------------------------------------
 # 5. Optional manifest.json parity check
 # ---------------------------------------------------------------------------
 if [[ -n "$MANIFEST_PATH" ]]; then
-  if MANIFEST_REPORT="$(python3 - "$APP_PATH" "$MANIFEST_PATH" <<'PY'
-import hashlib, json, plistlib, sys
+  if MANIFEST_REPORT="$(python3 - "$APP_PATH" "$MANIFEST_PATH" 2>&1 <<'PY'
+import hashlib, hmac, json, plistlib, sys
 from pathlib import Path
 
 app = Path(sys.argv[1])
@@ -714,22 +791,43 @@ if manifest.get("version") != plist.get("CFBundleShortVersionString"):
     raise SystemExit("manifest version does not match Info.plist")
 if manifest.get("bundle_identifier") != plist.get("CFBundleIdentifier"):
     raise SystemExit("manifest bundle_identifier does not match Info.plist")
-for entry in manifest.get("macho_binaries", []):
-    p = app / entry["path"]
-    if not p.is_file():
-        raise SystemExit(f"manifest Mach-O missing: {entry['path']}")
+macho_entries = manifest.get("macho_binaries", [])
+if not isinstance(macho_entries, list) or not macho_entries:
+    raise SystemExit("manifest macho_binaries missing or empty")
+seen_paths = set()
+for entry in macho_entries:
+    rel = entry["path"]
+    seen_paths.add(rel)
+    p = app / rel
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"manifest Mach-O missing or symlink: {rel}")
     digest = hashlib.sha256(p.read_bytes()).hexdigest()
-    if digest != entry["sha256"] or p.stat().st_size != entry["size_bytes"]:
-        raise SystemExit(f"manifest digest/size mismatch for {entry['path']}")
-daemon_sha = hashlib.sha256((app / "Contents/MacOS/hex-daemon").read_bytes()).hexdigest()
-if manifest.get("bundled_daemon_sha256") != daemon_sha:
-    raise SystemExit("manifest bundled_daemon_sha256 mismatch")
-print(f"version={manifest['version']} macho_checked={len(manifest.get('macho_binaries', []))}")
+    if not hmac.compare_digest(digest, str(entry["sha256"]).lower()) or p.stat().st_size != entry["size_bytes"]:
+        raise SystemExit(f"manifest digest/size mismatch for {rel}")
+for req in ("Contents/MacOS/hex", "Contents/MacOS/hex-daemon", "Contents/MacOS/hex-desktop"):
+    if req not in seen_paths:
+        raise SystemExit(f"manifest macho_binaries missing required entry: {req}")
+
+def check_pin(rel: str, field: str) -> None:
+    p = app / rel
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"missing or symlink {rel} for manifest.{field}")
+    expected = manifest.get(field)
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise SystemExit(f"manifest missing valid 64-hex {field}")
+    actual = hashlib.sha256(p.read_bytes()).hexdigest()
+    if not hmac.compare_digest(actual, expected.lower()):
+        raise SystemExit(f"manifest {field} mismatch (expected={expected} actual={actual})")
+
+check_pin("Contents/MacOS/hex-daemon", "bundled_daemon_sha256")
+check_pin("Contents/MacOS/hex", "bundled_cli_sha256")
+check_pin("Contents/Resources/THIRD-PARTY-NOTICES.json", "third_party_notices_sha256")
+print(f"version={manifest['version']} macho_checked={len(macho_entries)} daemon+cli+notices_sha256=OK")
 PY
 )"; then
     pass "5. Manifest parity verified ($MANIFEST_REPORT)"
   else
-    fail "5. Manifest parity check failed"
+    fail "5. Manifest parity check failed: $MANIFEST_REPORT"
   fi
 fi
 
@@ -847,23 +945,77 @@ PY
           DMG_OK=0
         fi
       fi
-      # Verify codesign on mounted .app
+      # Verify codesign on mounted .app and nested hex CLI
       if [[ "$DMG_OK" -eq 1 ]]; then
         if ! MNT_CS="$(codesign --verify --deep --strict --verbose=2 "$DMG_APP_DIR" 2>&1)"; then
           fail "6. Mounted DMG Hexagon.app codesign verification failed: $MNT_CS"
           DMG_OK=0
+        elif ! MNT_CLI_CS="$(codesign --verify --strict --verbose=2 "$DMG_APP_DIR/Contents/MacOS/hex" 2>&1)"; then
+          fail "6. Mounted DMG Hexagon.app/Contents/MacOS/hex codesign verification failed: $MNT_CLI_CS"
+          DMG_OK=0
         fi
       fi
-      # Verify SHA-256 parity for hex-desktop & hex-daemon
-      if [[ "$DMG_OK" -eq 1 ]]; then
-        for bin in "Contents/MacOS/hex-desktop" "Contents/MacOS/hex-daemon"; do
-          src_sha="$(shasum -a 256 "$APP_PATH/$bin" | awk '{print $1}')"
-          mnt_sha="$(shasum -a 256 "$DMG_APP_DIR/$bin" | awk '{print $1}')"
+      # Verify mounted DMG embedded hex-daemon & hex CLI hygiene + 0 .wasm
+      if [[ -n "$DMG_APP_DIR" ]]; then
+        if ! MNT_HYGIENE="$(verify_embedded_binaries_and_hygiene "$DMG_APP_DIR" 2>&1)"; then
+          fail "6. Mounted DMG embedded hex-daemon/hex CLI hygiene check failed: $MNT_HYGIENE"
+          DMG_OK=0
+        fi
+      fi
+      # Verify mounted DMG THIRD-PARTY-NOTICES.json
+      if [[ -n "$DMG_APP_DIR" ]]; then
+        if ! MNT_NOTICES_OUT="$(verify_third_party_notices "$DMG_APP_DIR/Contents/Resources/THIRD-PARTY-NOTICES.json" 2>&1)"; then
+          fail "6. Mounted DMG THIRD-PARTY-NOTICES.json verification failed: $MNT_NOTICES_OUT"
+          DMG_OK=0
+        fi
+      fi
+      # Verify SHA-256 parity for hex-desktop, hex-daemon, hex CLI, and THIRD-PARTY-NOTICES.json
+      if [[ -n "$DMG_APP_DIR" ]]; then
+        for rel in \
+          "Contents/MacOS/hex-desktop" \
+          "Contents/MacOS/hex-daemon" \
+          "Contents/MacOS/hex" \
+          "Contents/Resources/THIRD-PARTY-NOTICES.json"; do
+          if [[ ! -f "$APP_PATH/$rel" || -L "$APP_PATH/$rel" || ! -f "$DMG_APP_DIR/$rel" || -L "$DMG_APP_DIR/$rel" ]]; then
+            fail "6. DMG parity artifact missing or symlink for $rel"
+            DMG_OK=0
+            continue
+          fi
+          src_sha="$(shasum -a 256 "$APP_PATH/$rel" | awk '{print $1}')"
+          mnt_sha="$(shasum -a 256 "$DMG_APP_DIR/$rel" | awk '{print $1}')"
           if [[ "$src_sha" != "$mnt_sha" ]]; then
-            fail "6. DMG binary parity mismatch for $bin ($mnt_sha != $src_sha)"
+            fail "6. DMG artifact parity mismatch for $rel ($mnt_sha != $src_sha)"
             DMG_OK=0
           fi
         done
+      fi
+      # Cross-check mounted DMG digests against manifest.json when supplied
+      if [[ -n "$DMG_APP_DIR" && -n "$MANIFEST_PATH" ]]; then
+        if ! MNT_MAN_OUT="$(python3 - "$DMG_APP_DIR" "$MANIFEST_PATH" 2>&1 <<'PY'
+import hashlib, hmac, json, sys
+from pathlib import Path
+
+dmg_app = Path(sys.argv[1])
+manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+for rel, field in (
+    ("Contents/MacOS/hex-daemon", "bundled_daemon_sha256"),
+    ("Contents/MacOS/hex", "bundled_cli_sha256"),
+    ("Contents/Resources/THIRD-PARTY-NOTICES.json", "third_party_notices_sha256"),
+):
+    p = dmg_app / rel
+    if p.is_symlink() or not p.is_file():
+        raise SystemExit(f"mounted DMG missing or symlink {rel}")
+    expected = manifest.get(field)
+    if not isinstance(expected, str) or len(expected) != 64:
+        raise SystemExit(f"manifest missing valid 64-hex {field}")
+    actual = hashlib.sha256(p.read_bytes()).hexdigest()
+    if not hmac.compare_digest(actual, expected.lower()):
+        raise SystemExit(f"mounted DMG {rel} != manifest.{field} (expected={expected} actual={actual})")
+PY
+)"; then
+          fail "6. Mounted DMG manifest digest parity failed: $MNT_MAN_OUT"
+          DMG_OK=0
+        fi
       fi
       # Unified teardown: re-verifies strict ownership before detach & retry and confirms residual_mounts=0.
       if ! finalize_dmg_mount; then
@@ -871,7 +1023,7 @@ PY
         DMG_OK=0
       fi
       if [[ "$DMG_OK" -eq 1 ]]; then
-        pass "6. DMG verified (hdiutil verify, Applications symlink, clean root, mounted Info.plist TCC exact match, mounted codesign, binary SHA-256 parity, residual_mounts=0)"
+        pass "6. DMG verified (hdiutil verify, Applications symlink, clean root, mounted Info.plist TCC exact match, mounted codesign, hex CLI + notices + binary SHA-256 parity, residual_mounts=0)"
       fi
     else
       fail "6. Failed to attach DMG read-only: $DMG_PATH"
@@ -883,7 +1035,8 @@ fi
 # 7. Isolated runtime launch smoke test (real hex-daemon UDS auth Ping + Shutdown)
 # ---------------------------------------------------------------------------
 if [[ "$SKIP_RUNTIME_SMOKE" -eq 1 ]]; then
-  echo "[SKIP] 7. Isolated hex-daemon runtime smoke test skipped (--skip-runtime-smoke)"
+  CLI_SMOKE_STATUS="SKIPPED"
+  echo "[SKIP] 7. Isolated hex-daemon & hex CLI runtime smoke test skipped (--skip-runtime-smoke)"
 else
 SMOKE_STARTED=1
 SMOKE_HOME="$SANDBOX_DIR/h"
@@ -1021,12 +1174,26 @@ PY
 else
   fail "7. Isolated hex-daemon runtime smoke test failed: $RUNTIME_OUT"
 fi
+
+if CLI_VER_OUT="$(env -i HOME="$SMOKE_HOME" HEX_HOME="$SMOKE_HOME/.hexagon/v2" TMPDIR="$SMOKE_TMP" PATH="/usr/bin:/bin" "$CLI_BIN" --version 2>&1)"; then
+  CLI_VER_TRIM="$(printf '%s' "$CLI_VER_OUT" | tr -d '\r\n')"
+  if [[ -n "$CLI_VER_TRIM" ]]; then
+    CLI_SMOKE_STATUS="PASS"
+    pass "7b. Isolated hex CLI --version smoke OK ($CLI_VER_TRIM)"
+  else
+    CLI_SMOKE_STATUS="FAIL"
+    fail "7b. Isolated hex CLI --version returned empty output"
+  fi
+else
+  CLI_SMOKE_STATUS="FAIL"
+  fail "7b. Isolated hex CLI --version smoke failed: $CLI_VER_OUT"
+fi
 fi
 
 if [[ "$SKIP_RUNTIME_SMOKE" -eq 1 ]]; then
-  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=SKIPPED (offline mode; NOT full release verification) ==="
+  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=SKIPPED cli_smoke=$CLI_SMOKE_STATUS (offline mode; NOT full release verification) ==="
 else
-  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=EXECUTED ==="
+  echo "=== Verification Summary: failures=$FAILURES runtime_smoke=EXECUTED cli_smoke=$CLI_SMOKE_STATUS ==="
 fi
 if [[ "$FAILURES" -ne 0 ]]; then
   exit 1
