@@ -98,13 +98,11 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
   if (prevScope.backendId !== backendId || prevScope.client !== client) {
     setPrevScope({ backendId, client })
     setTerm(hasDriver ? INIT : { ...INIT, phase: 'error', error: makeErr('unsupported', i18n.t('engines.loginTerminalBridgeMissing')) })
-    setInputValue('')
-    setPendingUrl(null)
-    setUrlNotice(null)
+    setInputValue(''); setSending(false); setOpeningUrl(false); setPendingUrl(null); setUrlNotice(null)
   }
 
-  const rtRef = useRef<{ driver: DemoBackendLoginDriver | null; sid: string | null; unlisten: (() => void) | null; exited: boolean; userClosed: boolean }>({
-    driver: null, sid: null, unlisten: null, exited: false, userClosed: false,
+  const rtRef = useRef<{ driver: DemoBackendLoginDriver | null; sid: string | null; unlisten: (() => void) | null; exited: boolean; userClosed: boolean; gen: number }>({
+    driver: null, sid: null, unlisten: null, exited: false, userClosed: false, gen: 0,
   })
   const outputRef = useRef<HTMLPreElement | null>(null)
   const cancelUrlBtnRef = useRef<HTMLButtonElement | null>(null)
@@ -129,6 +127,9 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
     let cancelled = false
     let activeSid: string | null = null
     const rt = rtRef.current
+    rt.gen += 1
+    const effectGen = rt.gen
+    const isStale = () => cancelled || rt.userClosed || rt.gen !== effectGen
     rt.exited = false; rt.userClosed = false; rt.sid = null
 
     const driver = resolveLoginDriver(client)
@@ -147,14 +148,14 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
       if (!shouldProbe) return
       void useAppStore.getState().probeAllBackends()
         .then((list) => {
-          if (cancelled) return
+          if (isStale()) return
           const verified = (list ?? useAppStore.getState().backends).find((b) => b.backend_id === backendId)?.orthogonal.auth === 'authenticated'
           setTerm((s) => ({ ...s, probing: false, authVerified: verified }))
         })
-        .catch(() => { if (!cancelled) setTerm((s) => ({ ...s, probing: false })) })
+        .catch(() => { if (!isStale()) setTerm((s) => ({ ...s, probing: false })) })
     }
     const route = (item: EarlyEv) => {
-      if (cancelled || item.ev.backend_id !== backendId) return
+      if (isStale() || item.ev.backend_id !== backendId) return
       if (activeSid === null) { if (earlyQueue.length < MAX_EARLY_QUEUE) earlyQueue.push(item); return }
       if (item.ev.session_id !== activeSid) return
       if (item.kind === 'output') applyOutput(item.ev)
@@ -164,10 +165,10 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
     void (async () => {
       try {
         const subUnlisten = await driver.subscribe({ onOutput: (ev) => route({ kind: 'output', ev }), onExit: (ev) => route({ kind: 'exit', ev }) })
-        if (cancelled) return subUnlisten()
+        if (isStale()) return subUnlisten()
         rt.unlisten = subUnlisten
         const session = await driver.start(backendId)
-        if (cancelled) { void driver.close(session.session_id).catch(() => {}); rt.unlisten?.(); rt.unlisten = null; return }
+        if (isStale()) { void driver.close(session.session_id).catch(() => {}); rt.unlisten?.(); rt.unlisten = null; return }
         activeSid = session.session_id; rt.sid = session.session_id
         setTerm((s) => ({ ...s, phase: 'running' }))
         for (const item of earlyQueue.splice(0)) {
@@ -176,14 +177,14 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
           else applyExit(item.ev)
         }
       } catch (err) {
-        if (cancelled) return
+        if (isStale()) return
         rt.unlisten?.(); rt.unlisten = null
         setTerm((s) => ({ ...s, phase: 'error', error: normalizeProtocolError(err) }))
       }
     })()
 
     return () => {
-      cancelled = true
+      cancelled = true; rt.gen += 1
       const sid = activeSid ?? rt.sid
       activeSid = null; rt.sid = null
       if (sid && !rt.exited) void driver.close(sid).catch(() => {})
@@ -193,7 +194,7 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
 
   const handleSend = async (e: FormEvent) => {
     e.preventDefault()
-    const { sid, driver } = rtRef.current
+    const { sid, driver, gen } = rtRef.current
     if (!sid || !driver || term.phase !== 'running' || sending) return
     const payload = inputValue.length === 0 ? '\n' : `${inputValue}\n`
     const byteLen = utf8Encoder.encode(payload).length
@@ -204,11 +205,13 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
     setTerm((s) => (s.error ? { ...s, error: null } : s))
     try {
       await driver.write(sid, payload)
+      if (rtRef.current.gen !== gen) return
       setInputValue('')
     } catch (err) {
+      if (rtRef.current.gen !== gen) return
       setTerm((s) => ({ ...s, error: normalizeProtocolError(err) }))
     } finally {
-      setSending(false)
+      if (rtRef.current.gen === gen) setSending(false)
     }
   }
 
@@ -224,20 +227,21 @@ export function BackendLoginTerminal({ backendId, displayName, onClose }: { back
       setTerm((s) => ({ ...s, error: makeErr('unsupported', t('engines.loginTerminalBridgeMissing')) }))
       return setPendingUrl(null)
     }
+    const gen = rtRef.current.gen
     setOpeningUrl(true)
     setTerm((s) => (s.error ? { ...s, error: null } : s))
     try { await client.openExternalHttps(safe) }
-    catch (err) { setTerm((s) => ({ ...s, error: normalizeProtocolError(err) })) }
-    finally { setOpeningUrl(false); setPendingUrl(null) }
+    catch (err) { if (rtRef.current.gen === gen) setTerm((s) => ({ ...s, error: normalizeProtocolError(err) })) }
+    finally { if (rtRef.current.gen === gen) { setOpeningUrl(false); setPendingUrl(null) } }
   }
 
   const handleCancelAndClose = () => {
     const rt = rtRef.current
-    rt.userClosed = true
+    rt.userClosed = true; rt.gen += 1
     const sid = rt.sid; rt.sid = null
     if (sid && rt.driver && !rt.exited) { rt.exited = true; void rt.driver.close(sid).catch(() => {}) }
     rt.unlisten?.(); rt.unlisten = null
-    setTerm(INIT); setInputValue(''); setPendingUrl(null); setUrlNotice(null)
+    setTerm(INIT); setInputValue(''); setSending(false); setOpeningUrl(false); setPendingUrl(null); setUrlNotice(null)
     onClose()
   }
 

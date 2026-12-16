@@ -430,6 +430,49 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
     expect(document.querySelector('[data-slot="backend-login-error"]')).not.toBeNull()
     expect(document.querySelector('[data-slot="backend-login-output"]')!.textContent).not.toContain('[demo]')
   })
+
+  it('closes late-resolving start session without entering running state when Cancel is clicked while start is in-flight', async () => {
+    const unlistenOut = vi.fn()
+    const unlistenExit = vi.fn()
+    let resolveStart!: (val: { session_id: string; backend_id: string }) => void
+    const startGate = new Promise<{ session_id: string; backend_id: string }>((resolve) => {
+      resolveStart = resolve
+    })
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'hex_backend_login_start') return startGate
+      return undefined
+    })
+    const listen = vi.fn(async (event: string) =>
+      event === 'hex://backend-login-output' ? unlistenOut : unlistenExit,
+    )
+    const transport = new TauriTransport({
+      invoke: invoke as TauriBridge['invoke'],
+      listen: listen as TauriBridge['listen'],
+    })
+    await useAppStore.getState().setClient(transport)
+
+    // Keep component mounted when onClose fires to verify generation guard independent of unmount.
+    const onClose = vi.fn()
+    await mountNode(<BackendLoginTerminal backendId="claude-code" displayName="Claude Code" onClose={onClose} />)
+    await flush()
+
+    // Click Cancel & Close while hex_backend_login_start is still pending.
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-login-cancel-close]')!.click()
+    })
+    expect(onClose).toHaveBeenCalledTimes(1)
+
+    // Now resolve start late -> MUST immediately close the leaked session and NEVER enter running state.
+    await act(async () => {
+      resolveStart({ session_id: 'sess-late-3', backend_id: 'claude-code' })
+    })
+    await flush()
+
+    expect(invoke).toHaveBeenCalledWith('hex_backend_login_close', { sessionId: 'sess-late-3' })
+    expect(unlistenOut).toHaveBeenCalledTimes(1)
+    expect(unlistenExit).toHaveBeenCalledTimes(1)
+    expect(document.querySelector('[data-login-input]')?.hasAttribute('disabled')).toBe(true)
+  })
 })
 
 describe('W351 Test 3: Demo mode offline interactive login via demoBackendLogin.ts', () => {
