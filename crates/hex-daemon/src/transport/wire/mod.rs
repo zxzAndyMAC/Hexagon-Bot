@@ -49,6 +49,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         history_search::init(db)?;
         session_ops::init(db)?;
         drafts::init(db)?;
+        upgrade_ops::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -131,6 +132,9 @@ impl Kernel {
                 command:
                     C::PrepareBackendUpdate { .. }
                     | C::ConfirmBackendUpdate { .. }
+                    | C::StartAppUpdateDownload { .. }
+                    | C::CancelAppUpdate
+                    | C::PrepareAppUpdateRestart { .. }
                     | C::GuideBackend {
                         action: GuideAction::ConfirmInstall { .. } | GuideAction::RequestInstallPlan,
                         ..
@@ -269,6 +273,10 @@ impl Kernel {
                         | C::ResolveNeedsYou {
                             host_approval_receipt_id: Some(id),
                             ..
+                        }
+                        | C::PrepareAppUpdateRestart {
+                            host_approval_receipt_id: Some(id),
+                            ..
                         } => Some(id.clone()),
                         _ => None,
                     };
@@ -326,6 +334,7 @@ impl Kernel {
     }
 }
 mod browser;
+pub(in crate::transport) mod cli_sock;
 pub(crate) mod context;
 pub mod drafts;
 mod group_tasks;
@@ -334,6 +343,7 @@ mod media;
 mod resources;
 mod session_ops;
 mod settings;
+mod upgrade_ops;
 mod workspace_policy;
 mod worktrees;
 pub use resources::{HostServices, HumanReview};
@@ -451,8 +461,17 @@ impl Kernel {
             } => self.list_skills(s, workspace_scope_id, bot_id),
             Q::ListWorktrees { workspace_scope_id } => self.worktree_list(s, workspace_scope_id),
             Q::GetUpgradeStatus => Ok(R::UpgradeStatus {
-                status: crate::upgrade::status(&self.store)?,
+                status: self.app_update_status()?,
             }),
+            Q::CheckAppUpdate => self.check_app_update(),
+            Q::GetUiResumeState => upgrade_ops::get_ui_resume_state(&self.store),
+            Q::RefreshQuotaWindows { backend_id } => self.refresh_quota_windows(backend_id),
+            Q::GetStorageSummary
+            | Q::QueryAuditLog { .. }
+            | Q::ExportConfigBackup
+            | Q::PreviewConfigBackupImport { .. }
+            | Q::ScanEcosystemConfigs { .. }
+            | Q::ListSlashCommands { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
             Q::ListRecoveryCheckpoints { include_terminal } => self
                 .store
                 .db
@@ -546,6 +565,30 @@ impl Kernel {
             | C::RetryLastTurn { .. }
             | C::DeleteSession { .. } => return session_ops::command(self, s, c),
             C::SaveSessionDraft { .. } => return drafts::save(self, s, c),
+            C::SaveUiResumeState { state } => {
+                return upgrade_ops::save_ui_resume_state(&self.store, state);
+            }
+            C::StartAppUpdateDownload {
+                target_version,
+                expected_sha256,
+            } => return self.start_app_update_download(target_version, expected_sha256),
+            C::CancelAppUpdate => return self.cancel_app_update(),
+            C::PrepareAppUpdateRestart {
+                target_version,
+                expected_sha256,
+                host_approval_receipt_id,
+            } => {
+                return self.prepare_app_update_restart(
+                    s,
+                    target_version,
+                    expected_sha256,
+                    host_approval_receipt_id,
+                );
+            }
+            C::CleanStorage { .. }
+            | C::ApplyConfigBackupImport { .. }
+            | C::ApplyEcosystemImport { .. }
+            | C::ExpandSlashCommand { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }

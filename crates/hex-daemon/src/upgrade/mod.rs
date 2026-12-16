@@ -1,6 +1,9 @@
 //! Local schema activation. Binary download and signature verification belong
 //! to the launcher. Never fabricate a DownloadVerified event for a DB change.
+pub mod extract;
+pub mod fetch;
 pub(crate) mod resume;
+mod verify;
 use crate::{Error, Result, store::Store};
 use hex_core::{ContentDigest, sha256, upgrade_recovery::*};
 pub use resume::RecoveryStatus;
@@ -16,6 +19,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const TRIAL_TIMEOUT_MS: u64 = 30_000;
 const FILES: [&str; 3] = ["main.sqlite", "main.sqlite-wal", "main.sqlite-shm"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +51,9 @@ struct State {
     #[serde(flatten)]
     phase: Phase,
 }
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "phase")]
 enum Phase {
@@ -55,10 +62,14 @@ enum Phase {
         from_ver: String,
         snapshot_dir: String,
         manifest_sha256: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        handoff_pending: bool,
     },
     Committed {
         active_ver: String,
         committed_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_rolled_back_ver: Option<String>,
     },
     Idle {
         last_outcome: Option<Outcome>,
@@ -224,6 +235,16 @@ fn scratch(parent: &Path) -> Result<tempfile::TempDir> {
         .tempdir_in(parent)?)
 }
 fn prepare(db: &Path, snaps: &Path, cap: u64, source: &str) -> Result<Phase> {
+    prepare_for_candidate(db, snaps, cap, source, VERSION, false).map(|(phase, _)| phase)
+}
+fn prepare_for_candidate(
+    db: &Path,
+    snaps: &Path,
+    cap: u64,
+    source: &str,
+    candidate_ver: &str,
+    handoff_pending: bool,
+) -> Result<(Phase, hex_protocol::UpgradeSnapshotPrecheckSummary)> {
     private(snaps)?;
     let mut size = 0_u64;
     for name in FILES {
@@ -237,7 +258,8 @@ fn prepare(db: &Path, snaps: &Path, cap: u64, source: &str) -> Result<Phase> {
     let free = (disk.blocks_available() as u64)
         .saturating_mul(disk.fragment_size() as u64)
         .min(cap);
-    if SnapshotPrecheck::required_disk_bytes(size) > u128::from(free) {
+    let required_u128 = SnapshotPrecheck::required_disk_bytes(size);
+    if required_u128 > u128::from(free) {
         return Err(Error::Exhausted);
     }
     let tmp = scratch(snaps)?;
@@ -270,12 +292,27 @@ fn prepare(db: &Path, snaps: &Path, cap: u64, source: &str) -> Result<Phase> {
     }
     fs::rename(tmp.path(), path)?;
     File::open(snaps)?.sync_all()?;
-    Ok(Phase::TrialPrepared {
-        candidate_ver: VERSION.into(),
-        from_ver: source.into(),
-        snapshot_dir,
-        manifest_sha256: sha256(&bytes).to_hex(),
-    })
+    let safe_u64 = |n: u64| hex_protocol::SafeU64::new(n).map_err(|_| Error::Invalid);
+    let required_u64 = u64::try_from(required_u128).map_err(|_| Error::Invalid)?;
+    let summary = hex_protocol::UpgradeSnapshotPrecheckSummary {
+        verified: true,
+        main_db_bytes: safe_u64(m.main_db_bytes)?,
+        required_disk_bytes: safe_u64(required_u64)?,
+        available_disk_bytes: safe_u64(free)?,
+        main_sha256: Some(hex_protocol::Sha256Hex::new(m.main_sha256.to_hex())),
+        has_wal_digest: m.wal_sha256.is_some(),
+        has_shm_digest: m.shm_sha256.is_some(),
+    };
+    Ok((
+        Phase::TrialPrepared {
+            candidate_ver: candidate_ver.into(),
+            from_ver: source.into(),
+            snapshot_dir,
+            manifest_sha256: sha256(&bytes).to_hex(),
+            handoff_pending,
+        },
+        summary,
+    ))
 }
 fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Result<()> {
     let Phase::TrialPrepared {
@@ -283,6 +320,7 @@ fn restore(run: &Path, db: &Path, phase: &Phase, observer: &dyn Observer) -> Res
         manifest_sha256,
         candidate_ver,
         from_ver,
+        ..
     } = phase
     else {
         return Err(Error::Invalid);
@@ -409,6 +447,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "speculative_compactions",
         "session_drafts",
         "draft_blob_gc_candidates",
+        "ui_resume_state",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);
@@ -423,6 +462,9 @@ fn needs_schema(db: &Connection) -> Result<bool> {
     )?)
 }
 fn inspect(db: &Connection) -> Result<bool> {
+    inspect_for_version(db, VERSION)
+}
+fn inspect_for_version(db: &Connection, active_ver: &str) -> Result<bool> {
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let app: i32 = db.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     if !(0..=2).contains(&v) || !(app == i32::from_be_bytes(*b"HXDB") || (app == 0 && v == 0)) {
@@ -435,7 +477,11 @@ fn inspect(db: &Connection) -> Result<bool> {
         "SELECT count(*),max(protocol_version),max(min_daemon_semver),max(app_format_epoch) FROM schema_meta",
         [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
     )?;
-    if n != 1 || p > hex_protocol::PROTOCOL_VERSION || version(&min)? > version(VERSION)? || e > 1 {
+    if n != 1
+        || p > hex_protocol::PROTOCOL_VERSION
+        || version(&min)? > version(active_ver)?
+        || e > 1
+    {
         return Err(Error::Denied);
     }
     Ok(v < 2)
@@ -467,6 +513,9 @@ fn validate_run(run: &Path) -> Result<()> {
     Ok(())
 }
 pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
+    open_for_version(run, observer, VERSION)
+}
+pub fn open_for_version(run: &Path, observer: &dyn Observer, active_ver: &str) -> Result<Store> {
     validate_run(run)?;
     let lock = File::options()
         .write(true)
@@ -476,7 +525,7 @@ pub fn open(run: &Path, observer: &dyn Observer) -> Result<Store> {
         .custom_flags(nix::libc::O_NOFOLLOW)
         .open(run.join("daemon.lock"))?;
     lock.try_lock().map_err(|_| Error::Denied)?;
-    locked(run, lock, observer).map(|boot| boot.store)
+    locked_for_version(run, lock, observer, active_ver).map(|boot| boot.store)
 }
 // Release the advisory lock explicitly after the last writer has joined.
 // Waiting for the last descriptor close can couple immediate reopen to a
@@ -535,6 +584,14 @@ pub(crate) fn database_dir(run: &Path) -> Result<std::path::PathBuf> {
     }
 }
 pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<Boot> {
+    locked_for_version(run, lock, observer, VERSION)
+}
+pub(crate) fn locked_for_version(
+    run: &Path,
+    lock: File,
+    observer: &dyn Observer,
+    active_ver: &str,
+) -> Result<Boot> {
     let lock = Arc::new(Lease(lock));
     let state = run.join("upgrade-state.json");
     let root = data_root(run);
@@ -543,6 +600,8 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     // A previous rollback still requires the original DB to exist, but
     // only a matching committed candidate authorizes business recovery.
     let mut committed = false;
+    let mut prior_rolled_back: Option<String> = None;
+    let mut handed_off_trial: Option<Phase> = None;
     let mut initialized = checked(&state)?.is_some();
     if initialized {
         let previous: State = serde_json::from_slice(&read(&state)?).map_err(|_| Error::Invalid)?;
@@ -550,6 +609,25 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
             return Err(Error::Invalid);
         }
         match previous.phase {
+            Phase::TrialPrepared {
+                candidate_ver,
+                from_ver,
+                snapshot_dir,
+                manifest_sha256,
+                handoff_pending: true,
+            } if candidate_ver == active_ver => {
+                let active_trial = Phase::TrialPrepared {
+                    candidate_ver,
+                    from_ver,
+                    snapshot_dir,
+                    manifest_sha256,
+                    handoff_pending: false,
+                };
+                // Flip handoff_pending -> false durably before running trial boot so
+                // any mid-trial crash forces automatic restore() on the next boot.
+                save(run, active_trial.clone())?;
+                handed_off_trial = Some(active_trial);
+            }
             p @ Phase::TrialPrepared { .. } => {
                 restore(run, db, &p, observer)?;
                 return Err(Error::Stopped);
@@ -559,13 +637,32 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
                     Some(Outcome::RolledBack {
                         failed_target_ver, ..
                     }),
-            } if failed_target_ver == VERSION => return Err(Error::Stopped),
+            } if failed_target_ver == active_ver => return Err(Error::Stopped),
+            Phase::Idle {
+                last_outcome:
+                    Some(Outcome::RolledBack {
+                        failed_target_ver, ..
+                    }),
+            } => {
+                prior_rolled_back = Some(failed_target_ver);
+            }
             Phase::Idle { last_outcome: None } => initialized = false,
-            Phase::Committed { active_ver, .. } if version(&active_ver)? > version(VERSION)? => {
+            Phase::Committed {
+                active_ver: prev_ver,
+                ..
+            } if version(&prev_ver)? > version(active_ver)? => {
                 return Err(Error::Denied);
             }
-            Phase::Committed { active_ver, .. } => committed = active_ver == VERSION,
-            Phase::Idle { .. } => (),
+            Phase::Committed {
+                active_ver: prev_ver,
+                last_rolled_back_ver,
+                ..
+            } => {
+                committed = prev_ver == active_ver;
+                if committed {
+                    prior_rolled_back = last_rolled_back_ver;
+                }
+            }
         }
     }
     let path = db.join(FILES[0]);
@@ -602,7 +699,7 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
             )?
         };
-        let needs_migration = inspect(&conn)? || needs_schema(&conn)?;
+        let needs_migration = inspect_for_version(&conn, active_ver)? || needs_schema(&conn)?;
         let empty: bool =
             conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM sqlite_master)", [], |r| {
                 r.get(0)
@@ -627,15 +724,17 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     } else {
         None
     };
-    let trial = source.is_some();
-    let phase = if let Some(source) = source {
+    let (trial, phase) = if let Some(p) = handed_off_trial {
+        (true, Some(p))
+    } else if let Some(source) = source {
         let p = prepare(db, &root.join("snapshots"), observer.capacity(), &source)?;
         observer.reached(Window::Published)?;
         save(run, p.clone())?;
-        Some(p)
+        (true, Some(p))
     } else {
-        None
+        (false, None)
     };
+    let active_ver_owned = active_ver.to_owned();
     let result = (|| {
         if trial {
             observer.reached(Window::Prepared)?
@@ -643,9 +742,10 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
         let store = Store::start(run, db, lock.clone())?;
         if trial {
             observer.reached(Window::Migrated)?;
-            store.db.call(|db| {
+            let check_ver = active_ver_owned.clone();
+            store.db.call(move |db| {
                 let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-                if ok != "ok" || inspect(db)? {
+                if ok != "ok" || inspect_for_version(db, &check_ver)? {
                     return Err(Error::Invalid);
                 }
                 Ok(())
@@ -701,8 +801,9 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
                 save(
                     run,
                     Phase::Committed {
-                        active_ver: VERSION.into(),
+                        active_ver: active_ver_owned,
                         committed_at_ms: now()?,
+                        last_rolled_back_ver: prior_rolled_back,
                     },
                 )?;
                 observer.reached(Window::Committed)?
@@ -730,31 +831,171 @@ pub(crate) fn locked(run: &Path, lock: File, observer: &dyn Observer) -> Result<
     }
 }
 
-pub(crate) fn status(store: &Store) -> Result<hex_protocol::UpgradeStatusSnapshot> {
-    let state: State = serde_json::from_slice(&read(&store.root.join("upgrade-state.json"))?)
-        .map_err(|_| Error::Invalid)?;
-    // The socket is published only after commit. The launcher does not
-    // persist a trial timeout or disk precheck on a committed activation.
-    let Phase::Committed {
-        active_ver,
-        committed_at_ms,
-    } = state.phase
-    else {
-        return Err(Error::Stale);
-    };
-    if state.schema_version != 1 || active_ver != VERSION {
-        return Err(Error::Stale);
+pub(crate) fn last_rolled_back_version(run: &Path) -> Option<String> {
+    let bytes = read(&run.join("upgrade-state.json")).ok()?;
+    let state: State = serde_json::from_slice(&bytes).ok()?;
+    if state.schema_version != 1 {
+        return None;
     }
-    let committed_at_ms =
-        hex_protocol::SafeU64::new(committed_at_ms).map_err(|_| Error::Invalid)?;
-    Ok(hex_protocol::UpgradeStatusSnapshot {
-        current_version: VERSION.into(),
-        phase: hex_protocol::UpgradePhase::Committed {
-            active_version: active_ver,
+    match state.phase {
+        Phase::Idle {
+            last_outcome:
+                Some(Outcome::RolledBack {
+                    failed_target_ver, ..
+                }),
+        } => Some(failed_target_ver),
+        Phase::Committed {
+            last_rolled_back_ver,
+            ..
+        } => last_rolled_back_ver,
+        _ => None,
+    }
+}
+
+pub(crate) fn prepare_app_update_restart(
+    store: &Store,
+    target_version: &str,
+    cap: u64,
+) -> Result<hex_protocol::UpgradeSnapshotPrecheckSummary> {
+    let db_dir = database_dir(&store.root)?;
+    let snaps = data_root(&store.root).join("snapshots");
+    let (phase, summary) = prepare_for_candidate(&db_dir, &snaps, cap, "v2", target_version, true)?;
+    save(&store.root, phase)?;
+    Ok(summary)
+}
+
+pub fn status(store: &Store) -> Result<hex_protocol::UpgradeStatusSnapshot> {
+    status_with_runtime(store, None, None)
+}
+
+pub(crate) fn status_with_runtime(
+    store: &Store,
+    overlay: Option<&fetch::RuntimeOverlay>,
+    current_ver_override: Option<&str>,
+) -> Result<hex_protocol::UpgradeStatusSnapshot> {
+    let safe_u64 = |n: u64| hex_protocol::SafeU64::new(n).map_err(|_| Error::Invalid);
+    let current_version = current_ver_override.unwrap_or(VERSION).to_owned();
+    let now_ms = safe_u64(now()?)?;
+    if let Some(ov) = overlay {
+        let (phase, updated_at_ms) = match ov {
+            fetch::RuntimeOverlay::Downloading {
+                target_version,
+                started_at_ms,
+                updated_at_ms,
+                ..
+            } => (
+                hex_protocol::UpgradePhase::Downloading {
+                    target_version: target_version.clone(),
+                    started_at_ms: safe_u64(*started_at_ms)?,
+                },
+                safe_u64(*updated_at_ms)?,
+            ),
+            fetch::RuntimeOverlay::StagedVerified {
+                target_version,
+                binary_digest,
+                updated_at_ms,
+                ..
+            } => (
+                hex_protocol::UpgradePhase::StagedVerified {
+                    target_version: target_version.clone(),
+                    binary_digest: binary_digest.clone(),
+                },
+                safe_u64(*updated_at_ms)?,
+            ),
+            fetch::RuntimeOverlay::RolledBack {
+                reason,
+                rolled_back_at_ms,
+                ..
+            } => (
+                hex_protocol::UpgradePhase::RolledBack {
+                    restored_version: current_version.clone(),
+                    reason: reason.clone(),
+                    rolled_back_at_ms: safe_u64(*rolled_back_at_ms)?,
+                },
+                safe_u64(*rolled_back_at_ms)?,
+            ),
+        };
+        return Ok(hex_protocol::UpgradeStatusSnapshot {
+            current_version,
+            phase,
+            trial_timeout_ms: safe_u64(TRIAL_TIMEOUT_MS)?,
+            snapshot_precheck: None,
+            updated_at_ms,
+        });
+    }
+    let path = store.root.join("upgrade-state.json");
+    let Some(bytes) = checked(&path)?.map(|_| read(&path)).transpose()? else {
+        return Ok(hex_protocol::UpgradeStatusSnapshot {
+            current_version,
+            phase: hex_protocol::UpgradePhase::Idle,
+            trial_timeout_ms: safe_u64(TRIAL_TIMEOUT_MS)?,
+            snapshot_precheck: None,
+            updated_at_ms: now_ms,
+        });
+    };
+    let state: State = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    if state.schema_version != 1 {
+        return Err(Error::Invalid);
+    }
+    let (phase, trial_timeout_ms, updated_at_ms) = match state.phase {
+        Phase::Committed {
+            active_ver,
             committed_at_ms,
-        },
-        trial_timeout_ms: hex_protocol::SafeU64::ZERO,
+            ..
+        } => {
+            let ts = safe_u64(committed_at_ms)?;
+            (
+                hex_protocol::UpgradePhase::Committed {
+                    active_version: active_ver,
+                    committed_at_ms: ts,
+                },
+                hex_protocol::SafeU64::ZERO,
+                ts,
+            )
+        }
+        Phase::TrialPrepared {
+            candidate_ver,
+            snapshot_dir,
+            ..
+        } => {
+            let ts = snapshot_dir
+                .rsplit_once('-')
+                .and_then(|(_, n)| n.parse::<u64>().ok())
+                .map(safe_u64)
+                .transpose()?
+                .unwrap_or(now_ms);
+            (
+                hex_protocol::UpgradePhase::TrialBoot {
+                    target_version: candidate_ver,
+                    trial_started_at_ms: ts,
+                    activation_gate_ready: false,
+                },
+                safe_u64(TRIAL_TIMEOUT_MS)?,
+                ts,
+            )
+        }
+        Phase::Idle {
+            last_outcome: Some(Outcome::RolledBack { reason, .. }),
+        } => (
+            hex_protocol::UpgradePhase::RolledBack {
+                restored_version: current_version.clone(),
+                reason: hex_protocol::UpgradeRollbackReason::TrialFailed { detail: reason },
+                rolled_back_at_ms: now_ms,
+            },
+            safe_u64(TRIAL_TIMEOUT_MS)?,
+            now_ms,
+        ),
+        Phase::Idle { last_outcome: None } => (
+            hex_protocol::UpgradePhase::Idle,
+            safe_u64(TRIAL_TIMEOUT_MS)?,
+            now_ms,
+        ),
+    };
+    Ok(hex_protocol::UpgradeStatusSnapshot {
+        current_version,
+        phase,
+        trial_timeout_ms,
         snapshot_precheck: None,
-        updated_at_ms: committed_at_ms,
+        updated_at_ms,
     })
 }

@@ -112,6 +112,32 @@ impl Kernel {
                 }
                 (None, inner, None)
             }
+            "PrepareAppUpdateRestart" => {
+                let status = self.app_update_status()?;
+                let UpgradePhase::StagedVerified {
+                    target_version: staged_ver,
+                    binary_digest,
+                } = &status.phase
+                else {
+                    return Err(Error::Denied);
+                };
+                let want_resource = digest(&(
+                    "PrepareAppUpdateRestart",
+                    &status.current_version,
+                    staged_ver,
+                    binary_digest,
+                ))?;
+                let want_decision =
+                    digest(&("PrepareAppUpdateRestart", staged_ver, binary_digest))?;
+                if target != *staged_ver
+                    || expected != binary_digest.as_str()
+                    || resource != want_resource
+                    || decision != want_decision
+                {
+                    return Err(Error::Denied);
+                }
+                (None, want_resource, None)
+            }
             "BackendUpdateConfirm" => {
                 let plan = w3_runtime::approval_plan(self, s, &BackendUpdatePlanId::new(&target))?;
                 if !plan.runnable

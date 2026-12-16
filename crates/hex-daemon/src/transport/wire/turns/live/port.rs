@@ -966,6 +966,15 @@ impl LiveHost for Host {
         );
         Ok(())
     }
+    fn observe_rate_limit_headers(
+        &mut self,
+        f: &agent::TurnDispatch,
+        headers: &[(String, String)],
+    ) {
+        if self.bound.as_ref() == Some(f) && !headers.is_empty() {
+            self.ingest_rate_limit_headers(headers);
+        }
+    }
 }
 impl agent::RuntimeHost for Host {
     fn accepts_rich_tools(&self) -> bool {

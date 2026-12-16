@@ -209,7 +209,7 @@ fn debounce_coalescing_caps_redaction_and_timeout_killpg() -> Test {
             outputs,
             delay: Duration::ZERO,
         }),
-        Duration::from_millis(120),
+        Duration::from_millis(350),
         Duration::from_secs(2),
         10 * 1024 * 1024,
     )
@@ -217,6 +217,8 @@ fn debounce_coalescing_caps_redaction_and_timeout_killpg() -> Test {
 
     let c1 = coord.clone();
     let r1 = root.clone();
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready1 = ready.clone();
     let t1 = thread::spawn(move || {
         let cancel = TurnCancel::default();
         let req = DiagEditRequest {
@@ -227,9 +229,14 @@ fn debounce_coalescing_caps_redaction_and_timeout_killpg() -> Test {
             patched_rel_path: "src/lib.rs",
             turn_cancel: &cancel,
         };
+        ready1.store(true, Ordering::Release);
         c1.run_post_edit(&req, &SecretRedactor::new())
     });
-    thread::sleep(Duration::from_millis(30));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !ready.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(40));
     let cancel2 = TurnCancel::default();
     let req2 = DiagEditRequest {
         session_id: &SessionId::new("s-db"),

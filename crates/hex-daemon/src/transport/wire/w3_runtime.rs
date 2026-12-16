@@ -199,7 +199,10 @@ fn set_mode(k: &Kernel, mode: KeepAwakeMode, ttl: Option<SafeU64>) -> Result<Kee
     Ok(p.state())
 }
 
-fn quota(k: &Kernel, backend: &Option<BackendId>) -> Result<(Vec<QuotaWindow>, SafeU64)> {
+pub(super) fn quota(
+    k: &Kernel,
+    backend: &Option<BackendId>,
+) -> Result<(Vec<QuotaWindow>, SafeU64)> {
     let mut windows = Vec::new();
     for route in k
         .providers

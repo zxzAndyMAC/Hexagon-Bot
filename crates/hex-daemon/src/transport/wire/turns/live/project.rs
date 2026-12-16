@@ -63,6 +63,31 @@ impl Lane {
     }
 }
 impl Host {
+    pub(super) fn ingest_rate_limit_headers(&self, headers: &[(String, String)]) {
+        if headers.is_empty() {
+            return;
+        }
+        let Some(route) = self
+            .rt
+            .providers
+            .route(&self.lane.active.summary.backend_id)
+        else {
+            return;
+        };
+        let Ok(pool) = route.pool.parse::<Uuid>() else {
+            return;
+        };
+        let provider = match route.api {
+            agent::Api::AnthropicMessages => "anthropic",
+            agent::Api::OpenAiChat | agent::Api::OpenAiResponses => "openai",
+        };
+        let changes = self.rt.changes.clone();
+        self.rt
+            .ledger
+            .observe_http_rate_limit_headers_async(pool, provider, headers, move || {
+                changes.notify();
+            });
+    }
     pub(super) fn guard(&self, text: &str) -> Result<()> {
         require(text.len() <= 65536 && !text.contains(['\0', '\x1b']))?;
         self.redactor.inspect(text).map_err(|_| Error::Denied)?;

@@ -257,8 +257,27 @@ pub struct HostServices {
     pub(super) github: Option<super::github::Fetch>,
     pub(super) servers: Vec<super::multiplexer::Registration>,
     pub(super) review: Option<Review>,
+    pub(super) app_update: Option<crate::upgrade::fetch::AppUpdateHostConfig>,
+    pub(in crate::transport) quota_source_factory:
+        Option<crate::telemetry_store::collectors::QuotaSourceFactory>,
 }
 impl HostServices {
+    /// Test/dev host injection for Ed25519 app-update verification & loopback feed.
+    pub fn with_app_update_config(
+        mut self,
+        config: crate::upgrade::fetch::AppUpdateHostConfig,
+    ) -> Self {
+        self.app_update = Some(config);
+        self
+    }
+    /// Host injection for read-only on-demand `QuotaSource` collection.
+    pub fn with_quota_source_factory(
+        mut self,
+        factory: crate::telemetry_store::collectors::QuotaSourceFactory,
+    ) -> Self {
+        self.quota_source_factory = Some(factory);
+        self
+    }
     /// Only the trusted collector can attest that exact models share a billing identity.
     pub fn with_service_pool(
         mut self,

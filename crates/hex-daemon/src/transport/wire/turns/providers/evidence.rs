@@ -1,5 +1,26 @@
 //! Resolve capabilities and prices against the exact trusted route, never catalog priors.
 use super::*;
+use std::sync::LazyLock;
+
+static OFFICIAL_PRICING: LazyLock<hex_telemetry::PricingCatalog> =
+    LazyLock::new(hex_telemetry::PricingCatalog::builtin_official);
+
+/// Resolves built-in official pricing ONLY on exact canonical official HTTPS domains
+/// and exact model IDs. Third-party relays/proxies or unknown models strictly return `None`
+/// (`UnknownPricing`, never `$0.00`).
+pub(in crate::transport::wire) fn lookup_official_price(
+    endpoint_display: &str,
+    model_id: &str,
+    observed_at_ms: u64,
+) -> Option<hex_telemetry::ModelPriceEntry> {
+    OFFICIAL_PRICING
+        .lookup_official(
+            endpoint_display,
+            model_id,
+            core::TimestampMs::new(observed_at_ms),
+        )
+        .cloned()
+}
 impl Providers {
     pub(in crate::transport::wire::turns) fn vision(&self, id: &BackendId) -> Result<bool> {
         let Some(route) = self.route(id) else {
@@ -47,11 +68,20 @@ impl Route {
                 return Ok((Cost::Local, None));
             }
             Binding::Native(..) if subscription => return Ok((Cost::Subscription, None)),
-            Binding::Service(v, _, key, _) => providers
-                .evidence()
-                .ok_or(Error::Denied)?
-                .price(v, &self.model, *key, now()?.get())
-                .cloned(),
+            Binding::Service(v, _, key, _) => {
+                let ts = now()?.get();
+                providers
+                    .evidence()
+                    .ok_or(Error::Denied)?
+                    .price(v, &self.model, *key, ts)
+                    .cloned()
+                    .or_else(|| {
+                        v.enabled
+                            .then(|| lookup_official_price(&v.endpoint_display, &self.model, ts))
+                            .flatten()
+                    })
+            }
+            Binding::Https(url, _, _) => lookup_official_price(url, &self.model, now()?.get()),
             Binding::Loopback(_, _, rate) => rate.map(|rate| hex_telemetry::ModelPriceEntry {
                 provider_id: self.id.to_string(),
                 model_id: self.model.clone(),
