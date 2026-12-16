@@ -7321,3 +7321,325 @@ fn w34a_additive_protocol_roundtrip_bounds_and_zero_proxy() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn w34b_voice_stt_and_active_runs_contracts_compat_and_bounds() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_VOICE_AUDIO_BYTES, 10 * 1024 * 1024);
+    assert_eq!(MAX_VOICE_DURATION_MS, 300_000);
+    assert_eq!(MAX_VOICE_CUSTOM_HOTWORDS, 50);
+    assert_eq!(MAX_VOICE_HOTWORD_BYTES, 64);
+    assert_eq!(MAX_VOICE_TRANSCRIPT_BYTES, 16 * 1024);
+    assert_eq!(MAX_ACTIVE_RUNS, 64);
+    assert_eq!(MAX_ACTIVE_RUNS_FRAME_BYTES, 16 * 1024);
+
+    // 1. Legacy JSON & `{}` backward compatibility for AppSettings / AppSettingsPatch / VoiceSettings.
+    let empty_settings: AppSettings = from_str("{}")?;
+    assert_eq!(empty_settings, AppSettings::default());
+    assert_eq!(empty_settings.voice, VoiceSettings::default());
+    assert_eq!(empty_settings.voice.language_hint, "auto");
+    assert_eq!(empty_settings.voice.enabled_track, None);
+    assert_eq!(empty_settings.voice.active_engine, None);
+    assert!(empty_settings.voice.custom_hotwords.is_empty());
+    assert!(!empty_settings.voice.ai_polish_enabled);
+
+    let legacy_settings_without_voice = r#"{"default_autonomy_tier":"l1","close_to_tray":true}"#;
+    let decoded_legacy: AppSettings = from_str(legacy_settings_without_voice)?;
+    assert_eq!(decoded_legacy.voice, VoiceSettings::default());
+
+    let empty_patch: AppSettingsPatch = from_str("{}")?;
+    assert_eq!(empty_patch.voice, None);
+
+    let empty_voice: VoiceSettings = from_str("{}")?;
+    assert_eq!(empty_voice, VoiceSettings::default());
+
+    let populated_voice = VoiceSettings {
+        enabled_track: Some(VoiceTrack::Local),
+        active_engine: Some(SttEngineId::SenseVoiceSmallLocal),
+        language_hint: "zh-CN".to_owned(),
+        custom_hotwords: vec!["Hexagon".to_owned(), "Tauri".to_owned()],
+        ai_polish_enabled: true,
+    };
+    let voice_wire = roundtrip(&populated_voice)?;
+    assert!(voice_wire.contains(r#""enabled_track":"local""#));
+    assert!(voice_wire.contains(r#""active_engine":"sense_voice_small_local""#));
+    let _ = roundtrip(&AppSettings {
+        voice: populated_voice.clone(),
+        ..AppSettings::default()
+    })?;
+    let _ = roundtrip(&AppSettingsPatch {
+        voice: Some(populated_voice),
+        ..AppSettingsPatch::default()
+    })?;
+
+    // 2. AttachmentPurpose::VoiceAudio + all SttEngineId & VoiceTrack variants.
+    let purpose_wire = roundtrip(&AttachmentPurpose::VoiceAudio)?;
+    assert_eq!(purpose_wire, r#""voice_audio""#);
+    for (engine, track) in [
+        (SttEngineId::SenseVoiceSmallLocal, VoiceTrack::Local),
+        (SttEngineId::WhisperLargeV3TurboLocal, VoiceTrack::Local),
+        (SttEngineId::AppleSpeechAnalyzer, VoiceTrack::Local),
+        (SttEngineId::GroqWhisperTurbo, VoiceTrack::Cloud),
+        (SttEngineId::BailianAsr, VoiceTrack::Cloud),
+        (SttEngineId::OpenAiTranscribe, VoiceTrack::Cloud),
+    ] {
+        assert_eq!(engine.track(), track);
+        let _ = roundtrip(&engine)?;
+    }
+
+    let phases = [
+        SttModelDownloadPhase::NotInstalled,
+        SttModelDownloadPhase::Downloading {
+            downloaded_bytes: SafeU64::new(12_000_000)?,
+            total_bytes: Some(SafeU64::new(240_000_000)?),
+        },
+        SttModelDownloadPhase::Verifying,
+        SttModelDownloadPhase::Ready {
+            installed_bytes: SafeU64::new(240_000_000)?,
+        },
+        SttModelDownloadPhase::Failed {
+            reason: "checksum mismatch".to_owned(),
+        },
+    ];
+    for phase in &phases {
+        let _ = roundtrip(phase)?;
+    }
+
+    let model_status = SttModelStatus {
+        engine_id: SttEngineId::SenseVoiceSmallLocal,
+        display_name: "SenseVoice Small (Local)".to_owned(),
+        approx_bytes: SafeU64::new(240_000_000)?,
+        phase: SttModelDownloadPhase::Ready {
+            installed_bytes: SafeU64::new(240_000_000)?,
+        },
+        worker_warm: true,
+        idle_unload_in_secs: Some(60),
+        available_on_host: true,
+    };
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01");
+    let scope_id = WorkspaceScopeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e04");
+    let group_id = GroupId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e05");
+    let task_id = GroupTaskId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e06");
+
+    let active_run = ActiveRunEntry {
+        session_id: session_id.clone(),
+        turn_id,
+        bot_id,
+        group_id: Some(group_id),
+        group_task_id: Some(task_id),
+        session_title: "Voice & Active Runs".to_owned(),
+        current_tool_name: Some("run_shell".to_owned()),
+        phase: ActiveRunPhase::ToolExecuting,
+        started_at_ms: SafeU64::new(1_700_000_100_000)?,
+        updated_at_ms: SafeU64::new(1_700_000_105_000)?,
+    };
+    for phase in [
+        ActiveRunPhase::Thinking,
+        ActiveRunPhase::Streaming,
+        ActiveRunPhase::ToolExecuting,
+        ActiveRunPhase::WaitingApproval,
+        ActiveRunPhase::Compacting,
+    ] {
+        let _ = roundtrip(&phase)?;
+    }
+
+    // 3. Full Query/Command/Stream frame roundtrips (< 64 KiB).
+    for q in [QueryRequest::ListSttModels, QueryRequest::ListActiveRuns] {
+        let wire = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("req-w34b-q"),
+            query: q,
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+    for qr in [
+        QueryResponse::SttModelList {
+            models: vec![model_status.clone()],
+        },
+        QueryResponse::ActiveRunList {
+            runs: vec![active_run.clone()],
+            snapshot_at_ms: SafeU64::new(1_700_000_105_100)?,
+        },
+    ] {
+        let wire = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("req-w34b-qr"),
+            result: qr,
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let commands = [
+        CommandRequest::StartSttModelDownload {
+            engine_id: SttEngineId::SenseVoiceSmallLocal,
+        },
+        CommandRequest::CancelSttModelDownload {
+            engine_id: SttEngineId::SenseVoiceSmallLocal,
+        },
+        CommandRequest::DeleteSttModel {
+            engine_id: SttEngineId::WhisperLargeV3TurboLocal,
+        },
+        CommandRequest::TranscribeVoice {
+            audio_token: "voice_tok_01".to_owned(),
+            session_id: Some(session_id),
+            workspace_scope_id: Some(scope_id),
+            engine_id: SttEngineId::SenseVoiceSmallLocal,
+            language_hint: Some("zh-CN".to_owned()),
+            ai_polish: true,
+        },
+        CommandRequest::CancelVoiceTranscription {
+            audio_token: "voice_tok_01".to_owned(),
+        },
+    ];
+    for c in &commands {
+        let wire = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("req-w34b-c"),
+            command: c.clone(),
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let transcription = VoiceTranscriptionResult {
+        raw_text: "hello hexagon".to_owned(),
+        polished_text: Some("Hello, Hexagon.".to_owned()),
+        used_polish: true,
+        fallback_reason: None,
+        engine_id: SttEngineId::SenseVoiceSmallLocal,
+        duration_ms: SafeU64::new(3_400)?,
+        latency_ms: SafeU64::new(420)?,
+    };
+    let command_responses = [
+        CommandResponse::SttModelDownloadStarted {
+            engine_id: SttEngineId::SenseVoiceSmallLocal,
+        },
+        CommandResponse::SttModelDownloadCancelled {
+            engine_id: SttEngineId::SenseVoiceSmallLocal,
+        },
+        CommandResponse::SttModelDeleted {
+            engine_id: SttEngineId::WhisperLargeV3TurboLocal,
+            freed_bytes: SafeU64::new(800_000_000)?,
+        },
+        CommandResponse::VoiceTranscribed {
+            result: transcription,
+        },
+        CommandResponse::VoiceTranscriptionCancelled,
+    ];
+    for cr in &command_responses {
+        let wire = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("req-w34b-cr"),
+            result: cr.clone(),
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    assert_eq!(
+        StreamTopic::SttModelDownload.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    assert_eq!(
+        StreamTopic::ActiveRuns.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    for topic in [StreamTopic::SttModelDownload, StreamTopic::ActiveRuns] {
+        let _ = roundtrip(&ClientFrame::Subscribe {
+            subscription_id: SubscriptionId::new("sub-w34b"),
+            topic,
+            since_seq: None,
+        })?;
+    }
+    for payload in [
+        StreamPayload::SttModelProgress {
+            status: model_status,
+        },
+        StreamPayload::ActiveRunsChanged {
+            runs: vec![active_run],
+            snapshot_at_ms: SafeU64::new(1_700_000_105_200)?,
+        },
+    ] {
+        let wire = roundtrip(&ServerFrame::StreamEvent {
+            subscription_id: SubscriptionId::new("sub-w34b"),
+            daemon_instance_epoch: SafeU64::from_u32(1),
+            seq: SafeU64::from_u32(1),
+            payload,
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    // 4. Max-bound transcript wire size (< 64 KiB) & SafeU64 overflow rejection.
+    let max_transcript_frame = ServerFrame::CommandAck {
+        request_id: RequestId::new("req-voice-max"),
+        result: CommandResponse::VoiceTranscribed {
+            result: VoiceTranscriptionResult {
+                raw_text: "a".repeat(MAX_VOICE_TRANSCRIPT_BYTES),
+                polished_text: Some("b".repeat(MAX_VOICE_TRANSCRIPT_BYTES)),
+                used_polish: true,
+                fallback_reason: None,
+                engine_id: SttEngineId::GroqWhisperTurbo,
+                duration_ms: SafeU64::new(MAX_VOICE_DURATION_MS)?,
+                latency_ms: SafeU64::from_u32(1_200),
+            },
+        },
+    };
+    let max_transcript_wire = roundtrip(&max_transcript_frame)?;
+    assert!(
+        max_transcript_wire.len() < 65_536,
+        "max VoiceTranscribed frame must stay < 64 KiB, got {} B",
+        max_transcript_wire.len()
+    );
+
+    assert!(
+        from_str::<SttModelDownloadPhase>(r#"{"kind":"ready","installed_bytes":9007199254740992}"#)
+            .is_err()
+    );
+    assert!(
+        from_str::<QueryResponse>(
+            r#"{"op":"active_run_list","runs":[],"snapshot_at_ms":9007199254740992}"#
+        )
+        .is_err()
+    );
+
+    // 5. TypeScript bindings contain all W34B symbols and zero `proxy`.
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy fields"
+    );
+    for symbol in [
+        "export type VoiceTrack =",
+        "export type SttEngineId =",
+        "export type SttModelDownloadPhase =",
+        "export type SttModelStatus =",
+        "export type VoiceSettings =",
+        "export type VoiceTranscriptionResult =",
+        "export type ActiveRunPhase =",
+        "export type ActiveRunEntry =",
+        r#""voice_audio""#,
+        r#"op: "list_stt_models""#,
+        r#"op: "list_active_runs""#,
+        r#"op: "stt_model_list""#,
+        r#"op: "active_run_list""#,
+        r#"op: "start_stt_model_download""#,
+        r#"op: "cancel_stt_model_download""#,
+        r#"op: "delete_stt_model""#,
+        r#"op: "transcribe_voice""#,
+        r#"op: "cancel_voice_transcription""#,
+        r#"op: "stt_model_download_started""#,
+        r#"op: "stt_model_download_cancelled""#,
+        r#"op: "stt_model_deleted""#,
+        r#"op: "voice_transcribed""#,
+        r#"op: "voice_transcription_cancelled""#,
+        r#"kind: "stt_model_download""#,
+        r#"kind: "active_runs""#,
+        r#"channel: "stt_model_progress""#,
+        r#"channel: "active_runs_changed""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing W34B symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}

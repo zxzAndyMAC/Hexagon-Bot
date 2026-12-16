@@ -45,6 +45,9 @@ pub fn probe(frame: &ClientFrame) -> bool {
 // W34A §1.2: GetUiResumeState, SaveUiResumeState, StartAppUpdateDownload, CancelAppUpdate,
 // GetStorageSummary, QueryAuditLog, ExportConfigBackup, ListSlashCommands, ExpandSlashCommand
 // stay on the 10s zero-blocking read/control bucket (`wire::LIMIT`).
+// W34B §1.1–§1.2: ListSttModels, StartSttModelDownload, CancelSttModelDownload, DeleteSttModel,
+// CancelVoiceTranscription, ListActiveRuns MUST NOT enter execution(); ONLY TranscribeVoice
+// enters the 30s execution() bucket.
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
@@ -77,7 +80,8 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | PrepareAppUpdateRestart { .. }
                     | CleanStorage { .. }
                     | ApplyConfigBackupImport { .. }
-                    | ApplyEcosystemImport { .. },
+                    | ApplyEcosystemImport { .. }
+                    | TranscribeVoice { .. },
                 ..
             }
         )
@@ -117,7 +121,7 @@ pub enum Lane {
 }
 
 mod validation;
-pub use validation::renderer_command;
+pub use validation::{renderer_command, valid_voice_settings};
 
 pub async fn active_session(peer: &Peer, sid: &hex_protocol::SessionId, limit: u32) -> bool {
     crate::approval::v7(sid.as_str())

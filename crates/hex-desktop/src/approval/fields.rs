@@ -107,7 +107,11 @@ fn nullable(op: &str, path: &str, key: &str) -> bool {
                 | "launch_at_login"
                 | "preferred_editor"
                 | "preferred_terminal"
+                | "voice"
         ),
+        ("/frame/command/patch/voice", "update_app_settings") => {
+            matches!(key, "enabled_track" | "active_engine")
+        }
         ("/frame/command/patch/spend_guardrails", "update_app_settings") => matches!(
             key,
             "daily_warn_micro_usd" | "daily_hard_cap_micro_usd" | "monthly_hard_cap_micro_usd"

@@ -14,6 +14,7 @@ pub const MEDIA_START: &str = "hex://media-batch-started";
 pub const ATTACHMENTS: &str = "hex://attachments";
 pub const NAVIGATE: &str = "hex://navigate";
 pub const BOUND: &str = "hex://workspace-bound";
+pub const VOICE_LEVEL: &str = "hex://voice-level";
 
 pub const MAX_LISTENERS: usize = 64;
 type Document = [u32; 4];
@@ -331,10 +332,12 @@ pub(crate) fn feedback(
 }
 
 fn allowed(event: &str, target: &EventTarget) -> bool {
-    matches!(event, SERVER | BOUND | NAVIGATE | ATTACHMENTS | MEDIA_START)
-        && (target == &EventTarget::Any
-            || target == &EventTarget::webview_window("main")
-            || target == &EventTarget::labeled("main"))
+    matches!(
+        event,
+        SERVER | BOUND | NAVIGATE | ATTACHMENTS | MEDIA_START | VOICE_LEVEL
+    ) && (target == &EventTarget::Any
+        || target == &EventTarget::webview_window("main")
+        || target == &EventTarget::labeled("main"))
 }
 
 // Never queue an assignment of a native page number into WK. Even the

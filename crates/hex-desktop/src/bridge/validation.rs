@@ -49,7 +49,9 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | ApplyEcosystemImport {
             host_approval_receipt_id: Some(_),
             ..
-        } => Err(crate::denied()),
+        }
+        | TranscribeVoice { .. }
+        | CancelVoiceTranscription { .. } => Err(crate::denied()),
         _ => wire_command(command),
     }
 }
@@ -160,6 +162,24 @@ fn valid_ui_resume_state(state: &hex_protocol::UiResumeState) -> bool {
 fn valid_config_backup_json(payload_json: &str) -> bool {
     !payload_json.trim().is_empty()
         && payload_json.len() <= hex_protocol::MAX_CONFIG_BACKUP_PAYLOAD_BYTES
+}
+
+pub fn valid_voice_settings(voice: &hex_protocol::VoiceSettings) -> bool {
+    hex_protocol::is_valid_voice_language_hint(&voice.language_hint)
+        && voice.custom_hotwords.len() <= hex_protocol::MAX_VOICE_CUSTOM_HOTWORDS
+        && voice.custom_hotwords.iter().all(|word| {
+            !word.trim().is_empty()
+                && word.len() <= hex_protocol::MAX_VOICE_HOTWORD_BYTES
+                && !word.chars().any(char::is_control)
+        })
+}
+
+fn valid_audio_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
 fn validate_save_session_draft(
@@ -291,11 +311,16 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::DeleteAvatar { .. }
         | C::SetImageGenerationRoute { .. }
         | C::GenerateAvatar { .. }
-        | C::UpdateAppSettings { .. }
         | C::AddMcpServer { .. }
         | C::RemoveMcpServer { .. }
         | C::CreateSkill { .. }
         | C::DedupeMemories { .. } => Ok(()),
+        C::UpdateAppSettings { patch, .. } => patch
+            .voice
+            .as_ref()
+            .is_none_or(valid_voice_settings)
+            .then_some(())
+            .ok_or_else(invalid),
         C::CreateGroupTask {
             group_id,
             session_id,
@@ -492,6 +517,30 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && valid_draft_text(raw_arguments, 16_384))
         .then_some(())
         .ok_or_else(invalid),
+        C::StartSttModelDownload { .. }
+        | C::CancelSttModelDownload { .. }
+        | C::DeleteSttModel { .. } => Ok(()),
+        C::TranscribeVoice {
+            audio_token,
+            session_id,
+            workspace_scope_id,
+            language_hint,
+            ..
+        } => (valid_audio_token(audio_token)
+            && session_id
+                .as_ref()
+                .is_none_or(|s| valid_bounded_id(s.as_str()))
+            && workspace_scope_id
+                .as_ref()
+                .is_none_or(|w| valid_bounded_id(w.as_str()))
+            && language_hint
+                .as_deref()
+                .is_none_or(hex_protocol::is_valid_voice_language_hint))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CancelVoiceTranscription { audio_token } => valid_audio_token(audio_token)
+            .then_some(())
+            .ok_or_else(invalid),
     }
 }
 
@@ -651,7 +700,9 @@ impl Lane {
                 Q::CheckAppUpdate
                 | Q::GetUiResumeState
                 | Q::GetStorageSummary
-                | Q::ExportConfigBackup => (Self::Query, request_id),
+                | Q::ExportConfigBackup
+                | Q::ListSttModels
+                | Q::ListActiveRuns => (Self::Query, request_id),
                 Q::RefreshQuotaWindows { backend_id } => {
                     if !backend_id
                         .as_ref()

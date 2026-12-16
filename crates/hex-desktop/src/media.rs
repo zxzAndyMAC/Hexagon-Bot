@@ -35,6 +35,8 @@ fn limit(purpose: Purpose, kind: Kind) -> u64 {
     match (purpose, kind) {
         (Purpose::AvatarUpload, Kind::Image) => MAX_AVATAR_TOTAL_BYTES,
         (Purpose::AvatarUpload, _) => 0,
+        (Purpose::VoiceAudio, Kind::Document) => MAX_VOICE_AUDIO_BYTES,
+        (Purpose::VoiceAudio, _) => 0,
         (_, Kind::Image) => IMAGE_BYTES as u64,
         (_, Kind::Document) => 10 * 1024 * 1024,
         (_, Kind::Folder) => MAX_MEDIA_CHUNK_BYTES,
@@ -79,6 +81,9 @@ impl Source {
     }
     pub fn file(path: &Path, purpose: Purpose) -> std::result::Result<Self, Reason> {
         use Reason::*;
+        if purpose == Purpose::VoiceAudio {
+            return Err(Unsupported);
+        }
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -402,6 +407,119 @@ pub async fn stage(
             display_name: name,
             mime_type: mime.into(),
         })
+    }
+    .await;
+    if transfer.is_err() {
+        let _: Result<Reply> = link
+            .private(&Request::Abort { upload_id: &id }, &|| peer.live())
+            .await;
+    } else {
+        link.park();
+    }
+    transfer
+}
+
+/// Streams a native WAV capture directly to `hex-daemon` over the authenticated private UDS
+/// media channel (`AttachmentPurpose::VoiceAudio`, `<= 32 KiB` chunks, `<= 10 MiB` total)
+/// without ever exposing raw audio bytes to WebView JS. Returns the single-use `audio_token`.
+pub async fn stage_voice_audio(
+    peer: &Peer,
+    sid: Option<&SessionId>,
+    wav: zeroize::Zeroizing<Vec<u8>>,
+    valid: &(dyn Fn() -> bool + Sync),
+) -> Result<String> {
+    let data = wav.as_slice();
+    if data.len() < 44
+        || !data.starts_with(b"RIFF")
+        || data.get(8..12) != Some(b"WAVE")
+        || !valid()
+        || !peer.live()
+    {
+        return Err(denied());
+    }
+    let byte_len = SafeU64::new(data.len() as u64).map_err(|_| invalid())?;
+    if byte_len.get() > MAX_VOICE_AUDIO_BYTES {
+        return Err(denied());
+    }
+    let hash = Sha256Hex::new(crate::approval::hex(&Sha256::digest(data)));
+    let mut link = peer.private_link().await?;
+    let Reply::MediaStarted { upload_id: id } = link
+        .private(
+            &Request::Begin {
+                purpose: Purpose::VoiceAudio,
+                session_id: sid,
+                asset_kind: Kind::Document,
+                display_name: "voice-capture.wav",
+                mime_type: "audio/wav",
+                byte_len,
+                sha256: &hash,
+            },
+            valid,
+        )
+        .await?
+    else {
+        return Err(denied());
+    };
+    if !uuid::Uuid::parse_str(&id).is_ok_and(|v| !v.is_nil() && v.to_string() == id) {
+        return Err(denied());
+    }
+    let transfer = async {
+        let mut offset = SafeU64::ZERO;
+        for chunk in data.chunks(MAX_MEDIA_CHUNK_BYTES as usize) {
+            if !valid() {
+                return Err(denied());
+            }
+            let request = Request::Append {
+                upload_id: &id,
+                offset,
+                data_base64: base64(chunk),
+            };
+            let Reply::MediaProgress {
+                upload_id,
+                next_offset,
+            } = link.private(&request, valid).await?
+            else {
+                return Err(denied());
+            };
+            if upload_id != id || next_offset.get() != offset.get() + chunk.len() as u64 {
+                return Err(denied());
+            }
+            offset = next_offset;
+        }
+        if !valid() {
+            return Err(denied());
+        }
+        let Reply::MediaStaged {
+            attachment_token,
+            purpose: p,
+            asset_kind,
+            sha256,
+            byte_len: n,
+            ttl_secs,
+        } = link
+            .private(&Request::Finish { upload_id: &id }, valid)
+            .await?
+        else {
+            return Err(denied());
+        };
+        let token = attachment_token.as_str();
+        let token_ok = !token.is_empty()
+            && token.len() <= 256
+            && token
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c));
+        if p != Purpose::VoiceAudio
+            || asset_kind != Kind::Document
+            || hash != sha256
+            || byte_len != n
+            || !(1..=300).contains(&ttl_secs)
+            || !token_ok
+            || !valid()
+            || !peer.live()
+        {
+            return Err(denied());
+        }
+        Ok(attachment_token.into_inner())
     }
     .await;
     if transfer.is_err() {

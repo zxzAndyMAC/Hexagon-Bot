@@ -196,7 +196,9 @@ impl Streams {
                 | StreamTopic::CuaGlobalStatus
                 | StreamTopic::KeepAwake
                 | StreamTopic::ServiceEvents
-                | StreamTopic::AppUpdate => true,
+                | StreamTopic::AppUpdate
+                | StreamTopic::SttModelDownload
+                | StreamTopic::ActiveRuns => true,
             }
         {
             return Err(invalid());
@@ -586,6 +588,12 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
         (StreamTopic::AppUpdate, StreamPayload::AppUpdateProgress { event }) => event
             .total_bytes
             .is_none_or(|total| event.downloaded_bytes <= total),
+        (StreamTopic::SttModelDownload, StreamPayload::SttModelProgress { status }) => {
+            crate::rpc::valid_stt_model_status(status)
+        }
+        (StreamTopic::ActiveRuns, StreamPayload::ActiveRunsChanged { runs, .. }) => {
+            crate::rpc::valid_active_runs(runs)
+        }
         (
             StreamTopic::BackendUpdate { plan_id },
             StreamPayload::BackendUpdateProgress { event },

@@ -31,6 +31,7 @@ pub fn valid(s: &AppSettings) -> bool {
         && s.preferred_terminal
             .as_deref()
             .is_none_or(|key| terminal(key).is_some())
+        && crate::bridge::valid_voice_settings(&s.voice)
 }
 
 fn raised(old: Option<SafeU64>, new: Option<SafeU64>) -> bool {
@@ -80,6 +81,9 @@ pub fn patched(mut s: AppSettings, p: &AppSettingsPatch) -> AppSettings {
             Some(OptionalStringPatch::Set { value }) => *field = Some(value.clone()),
             Some(OptionalStringPatch::Clear) => *field = None,
         }
+    }
+    if let Some(voice) = &p.voice {
+        s.voice = voice.clone();
     }
     s
 }

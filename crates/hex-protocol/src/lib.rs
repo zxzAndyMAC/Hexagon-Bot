@@ -25,6 +25,7 @@ pub mod session;
 pub mod settings;
 pub mod upgrade_recovery;
 pub mod w34_ops;
+pub mod w34b_ops;
 pub mod workspace_ops;
 
 pub use backend_telemetry::*;
@@ -42,6 +43,7 @@ pub use session::*;
 pub use settings::*;
 pub use upgrade_recovery::*;
 pub use w34_ops::*;
+pub use w34b_ops::*;
 pub use workspace_ops::*;
 
 /// Deterministic header prepended to generated `@hexagon/protocol-ts` bindings.
@@ -97,6 +99,14 @@ pub fn protocol_types() -> specta::Types {
         .register::<EcosystemImportItem>()
         .register::<SlashCommandSource>()
         .register::<SlashCommandEntry>()
+        .register::<VoiceTrack>()
+        .register::<SttEngineId>()
+        .register::<SttModelDownloadPhase>()
+        .register::<SttModelStatus>()
+        .register::<VoiceSettings>()
+        .register::<VoiceTranscriptionResult>()
+        .register::<ActiveRunPhase>()
+        .register::<ActiveRunEntry>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

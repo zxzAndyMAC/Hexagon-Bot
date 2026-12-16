@@ -81,9 +81,64 @@ fn image(mime: &str) -> bool {
         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
     )
 }
+pub fn valid_stt_model_status(status: &SttModelStatus) -> bool {
+    !status.display_name.trim().is_empty()
+        && status.display_name.len() <= 128
+        && !status.display_name.chars().any(char::is_control)
+        && match &status.phase {
+            SttModelDownloadPhase::Downloading {
+                downloaded_bytes,
+                total_bytes,
+            } => total_bytes.is_none_or(|total| *downloaded_bytes <= total),
+            SttModelDownloadPhase::Failed { reason } => {
+                !reason.trim().is_empty()
+                    && reason.len() <= 512
+                    && !reason.chars().any(char::is_control)
+            }
+            SttModelDownloadPhase::NotInstalled
+            | SttModelDownloadPhase::Verifying
+            | SttModelDownloadPhase::Ready { .. } => true,
+        }
+}
+
+pub fn valid_active_runs(runs: &[ActiveRunEntry]) -> bool {
+    runs.len() <= MAX_ACTIVE_RUNS
+        && runs.iter().all(|run| {
+            id(run.session_id.as_str())
+                && id(run.turn_id.as_str())
+                && id(run.bot_id.as_str())
+                && run.group_id.as_ref().is_none_or(|g| id(g.as_str()))
+                && run.group_task_id.as_ref().is_none_or(|t| id(t.as_str()))
+                && run.session_title.len() <= 256
+                && !run.session_title.chars().any(char::is_control)
+                && run.current_tool_name.as_deref().is_none_or(|name| {
+                    !name.trim().is_empty()
+                        && name.len() <= 128
+                        && !name.chars().any(char::is_control)
+                })
+                && run.updated_at_ms >= run.started_at_ms
+        })
+        && serde_json::to_vec(runs).is_ok_and(|b| b.len() <= MAX_ACTIVE_RUNS_FRAME_BYTES)
+}
+
+fn valid_voice_transcription(result: &VoiceTranscriptionResult) -> bool {
+    result.raw_text.len() <= MAX_VOICE_TRANSCRIPT_BYTES
+        && result
+            .polished_text
+            .as_deref()
+            .is_none_or(|text| text.len() <= MAX_VOICE_TRANSCRIPT_BYTES)
+        && (!result.used_polish || result.polished_text.is_some())
+        && result.fallback_reason.as_deref().is_none_or(|r| {
+            !r.trim().is_empty() && r.len() <= 256 && !r.chars().any(char::is_control)
+        })
+        && result.duration_ms.get() <= MAX_VOICE_DURATION_MS
+}
+
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
-        (Q::GetAppSettings, S::AppSettings { settings }) => crate::settings::valid(settings),
+        (Q::GetAppSettings, S::AppSettings { settings }) => {
+            crate::settings::valid(settings) && crate::bridge::valid_voice_settings(&settings.voice)
+        }
         (
             Q::ReadAttachmentPreview {
                 preview_hash: h,
@@ -281,6 +336,10 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::ListSlashCommands { .. }, S::SlashCommandCatalog { commands }) => commands
             .iter()
             .all(|c| id(&c.command) && sha256_hex(c.content_digest.as_str())),
+        (Q::ListSttModels, S::SttModelList { models }) => {
+            models.len() <= 16 && models.iter().all(valid_stt_model_status)
+        }
+        (Q::ListActiveRuns, S::ActiveRunList { runs, .. }) => valid_active_runs(runs),
         _ => false,
     }
 }
@@ -326,6 +385,10 @@ pub fn valid(c: &C) -> bool {
         C::DeleteAvatar { target } | C::GenerateAvatar { target, .. } => avatar(target),
         C::UpdateAppSettings { patch, .. } => {
             crate::settings::valid(&crate::settings::patched(AppSettings::default(), patch))
+                && patch
+                    .voice
+                    .as_ref()
+                    .is_none_or(crate::bridge::valid_voice_settings)
         }
         C::RemoveMcpServer { server_id } => id(server_id.as_str()),
         C::AddMcpServer {
@@ -460,7 +523,9 @@ pub fn command(c: &C, a: &A) -> bool {
         }
         (C::UpdateAppSettings { patch, .. }, A::AppSettingsUpdated { settings }) => {
             crate::settings::valid(settings)
+                && crate::bridge::valid_voice_settings(&settings.voice)
                 && crate::settings::patched(settings.clone(), patch) == *settings
+                && patch.voice.as_ref().is_none_or(|v| v == &settings.voice)
         }
         (
             C::AddMcpServer {
@@ -684,6 +749,24 @@ pub fn command(c: &C, a: &A) -> bool {
                 && expanded_prompt.len() <= MAX_SLASH_COMMAND_EXPANDED_BYTES
                 && sha256_hex(content_digest.as_str())
         }
+        (
+            C::StartSttModelDownload { engine_id },
+            A::SttModelDownloadStarted { engine_id: actual },
+        )
+        | (
+            C::CancelSttModelDownload { engine_id },
+            A::SttModelDownloadCancelled { engine_id: actual },
+        )
+        | (
+            C::DeleteSttModel { engine_id },
+            A::SttModelDeleted {
+                engine_id: actual, ..
+            },
+        ) => engine_id == actual,
+        (C::TranscribeVoice { .. }, A::VoiceTranscribed { result }) => {
+            valid_voice_transcription(result)
+        }
+        (C::CancelVoiceTranscription { .. }, A::VoiceTranscriptionCancelled) => true,
         _ => false,
     }
 }
