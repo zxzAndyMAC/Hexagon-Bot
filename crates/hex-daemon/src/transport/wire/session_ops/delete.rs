@@ -25,7 +25,8 @@ pub(super) fn delete_session(k: &Kernel, session_id: SessionId) -> Result<A> {
         })?;
 
         // Clean wire records, timeline, stream log, work state, and search index.
-        // NEVER touch `turn_spend`, `hex-telemetry`, `canonical_events`, or `sessions`.
+        // NEVER touch `turn_spend`, `guardian_reviews`, `app_audit_events`,
+        // `hex-telemetry`, `canonical_events`, or `sessions`.
         db.execute(
             "DELETE FROM wire_records WHERE kind='SessionSummary' AND id=?",
             [id_str],

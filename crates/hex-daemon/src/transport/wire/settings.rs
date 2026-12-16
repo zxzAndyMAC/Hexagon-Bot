@@ -32,7 +32,7 @@ pub(super) fn save(db: &Connection, settings: &AppSettings) -> Result<()> {
     )
 }
 
-fn validate(a: &AppSettings) -> Result<()> {
+pub(in crate::transport::wire) fn validate(a: &AppSettings) -> Result<()> {
     let g = a.spend_guardrails;
     valid(
         (50..=90).contains(&a.default_auto_compact_threshold_pct)
@@ -59,7 +59,7 @@ fn validate(a: &AppSettings) -> Result<()> {
 }
 
 mod commands;
-pub(super) use commands::{command, query};
+pub(super) use commands::{command, query, sensitive};
 
 mod capabilities_crud;
 pub(super) mod manifests;

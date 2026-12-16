@@ -6,11 +6,11 @@ use serde::{Deserialize, Serialize};
 
 // The type name is also the existing wire_records key.
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Registration {
+pub(in crate::transport::wire) struct Registration {
     id: McpServerId,
     pub(super) generation: Option<String>,
-    transport: McpServerTransportSpec,
-    pub(super) summary: McpServerSummary,
+    pub(in crate::transport::wire) transport: McpServerTransportSpec,
+    pub(in crate::transport::wire) summary: McpServerSummary,
 }
 record!(Registration, McpServerId, id);
 
@@ -45,7 +45,7 @@ pub(in crate::transport::wire) fn insert(
     Ok(A::McpServerAdded { server })
 }
 
-pub(super) fn registered(
+pub(in crate::transport::wire) fn registered(
     db: &Connection,
     scope: &Option<WorkspaceScopeId>,
 ) -> Result<Vec<Registration>> {
@@ -84,7 +84,7 @@ impl Registration {
         Ok(item)
     }
 
-    pub(super) fn delete(self, db: &Connection) -> Result<A> {
+    pub(in crate::transport::wire) fn delete(self, db: &Connection) -> Result<A> {
         require(Self::current(db, &self.id)? == self)?;
         Self::remove(db, &self.id)?;
         Ok(A::McpServerRemoved { server_id: self.id })

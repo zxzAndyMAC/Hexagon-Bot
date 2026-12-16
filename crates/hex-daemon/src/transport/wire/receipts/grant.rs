@@ -7,6 +7,8 @@ const MODE: &str = "SetSessionPermissionMode";
 const SETTINGS: &str = "UpdateAppSettings";
 const MCP: &str = "AddMcpServer";
 const SKILL: &str = "CreateSkill";
+const CONFIG_BACKUP: &str = "ApplyConfigBackupImport";
+const ECOSYSTEM_IMPORT: &str = "ApplyEcosystemImport";
 
 fn hex(value: Digest) -> String {
     hex_core::ContentDigest::from_bytes(value).to_hex()
@@ -84,6 +86,21 @@ fn authority(
                         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
             )?;
             (skill_scope(db, target)?, resource)
+        }
+        CONFIG_BACKUP => {
+            check(
+                target.len() == 64
+                    && target
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    && expected == target,
+            )?;
+            (None, resource)
+        }
+        ECOSYSTEM_IMPORT => {
+            check(target == hex(resource))?;
+            let scope = (expected != "global").then(|| WorkspaceScopeId::new(expected));
+            (scope, resource)
         }
         _ => return Err(Error::Denied),
     };

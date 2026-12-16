@@ -1,5 +1,6 @@
 //! Trusted host supplies mount points and resolution context. Discovery
 //! yields untrusted summaries only, never executable instructions or permits.
+pub mod commands;
 use crate::{
     Error, Result,
     auth::{AuthGate, Session, workspace},

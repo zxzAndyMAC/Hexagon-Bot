@@ -260,8 +260,19 @@ pub struct HostServices {
     pub(super) app_update: Option<crate::upgrade::fetch::AppUpdateHostConfig>,
     pub(in crate::transport) quota_source_factory:
         Option<crate::telemetry_store::collectors::QuotaSourceFactory>,
+    pub(super) home_dir_override: Option<PathBuf>,
 }
 impl HostServices {
+    /// Test/dev host injection for read-only home directory discovery (`ecosystem_import`, `slash_commands`).
+    pub fn with_home_dir(mut self, home_dir: PathBuf) -> Self {
+        self.home_dir_override = Some(home_dir);
+        self
+    }
+    pub(super) fn home_dir(&self) -> Option<PathBuf> {
+        self.home_dir_override
+            .clone()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    }
     /// Test/dev host injection for Ed25519 app-update verification & loopback feed.
     pub fn with_app_update_config(
         mut self,

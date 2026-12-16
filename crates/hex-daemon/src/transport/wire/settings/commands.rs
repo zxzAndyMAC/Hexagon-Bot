@@ -1,5 +1,5 @@
 use super::*;
-fn sensitive(old: &AppSettings, new: &AppSettings) -> bool {
+pub(in crate::transport::wire) fn sensitive(old: &AppSettings, new: &AppSettings) -> bool {
     let relaxed =
         |a: Option<SafeU64>, b: Option<SafeU64>| a.is_some_and(|cap| b.is_none_or(|n| n > cap));
     let (a, b) = (old.spend_guardrails, new.spend_guardrails);

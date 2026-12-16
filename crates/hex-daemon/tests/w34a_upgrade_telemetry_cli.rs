@@ -1426,8 +1426,8 @@ fn hex_cli_and_readonly_cli_sock_allowlist_enforcement() -> TestResult {
             },
         )?;
         assert!(
-            matches!(resp, ServerFrame::Error { error, .. } if error.code == ErrorCode::Unsupported),
-            "allowlisted stub {id} must return Unsupported (not Unauthorized)"
+            matches!(resp, ServerFrame::QueryResult { .. }),
+            "allowlisted {id} must succeed"
         );
     }
 
