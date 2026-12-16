@@ -35,6 +35,37 @@ impl Host {
                 self.guard(&json(args)?)?;
                 Ok(None)
             }
+            Some(agent::Payload::Intent { name, args, .. })
+                if crate::mcp::exposure::is_mcp_meta_tool(name) =>
+            {
+                require(self.lane.draft.is_none() && self.lane.utility.is_none() && self.mcp_lazy)?;
+                if name == crate::mcp::exposure::MCP_INVOKE_NAME
+                    && let Some(obj) = args.as_object()
+                {
+                    if let Some(sid) = obj.get("server_id").and_then(serde_json::Value::as_str) {
+                        require(
+                            sid.len() <= 128
+                                && sid
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+                        )?;
+                        if !self.secret.is_empty()
+                            && sid
+                                .as_bytes()
+                                .windows(self.secret.len())
+                                .any(|w| w == self.secret.as_slice())
+                        {
+                            return Err(Error::Denied);
+                        }
+                    }
+                    let mut rest = obj.clone();
+                    rest.remove("server_id");
+                    self.guard(&json(&rest)?)?;
+                } else {
+                    self.guard(&json(args)?)?;
+                }
+                Ok(None)
+            }
             Some(agent::Payload::Intent { name, args, .. }) => {
                 require(
                     self.lane.draft.is_none() && name == "count" && args == &serde_json::json!({}),

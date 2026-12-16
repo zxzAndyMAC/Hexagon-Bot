@@ -15,6 +15,8 @@ struct LiveTicket {
     args: [u8; 32],
     subject: [u8; 32],
     call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp_min_autonomy: Option<AutonomyTier>,
 }
 
 struct PendingWaiter {
@@ -25,6 +27,7 @@ struct PendingWaiter {
     call_id: String,
     tier: AutonomyTier,
     requires_host_approval_receipt: bool,
+    guardian: Option<guardian::GuardianAnnotation>,
     tx: Option<mpsc::SyncSender<ToolApprovalResolution>>,
 }
 
@@ -33,20 +36,22 @@ pub(in crate::transport::wire::turns) struct ApprovalBroker {
     pending: Arc<Mutex<HashMap<ToolApprovalId, PendingWaiter>>>,
 }
 
-pub(super) struct ApprovalRequestSpec<'a> {
+pub(in crate::transport::wire::turns::live) struct ApprovalRequestSpec<'a> {
     pub active: &'a Active,
-    pub scope_id: &'a WorkspaceScopeId,
-    pub generation: &'a str,
+    pub scope_id: Option<&'a WorkspaceScopeId>,
+    pub generation: Option<&'a str>,
     pub call_id: &'a str,
     pub tool_name: &'a str,
     pub target: &'a str,
     pub tier: AutonomyTier,
     pub requires_host_approval_receipt: bool,
     pub high_severity: bool,
+    pub guardian: Option<guardian::GuardianAnnotation>,
+    pub mcp_min_autonomy: Option<AutonomyTier>,
 }
 
 impl ApprovalBroker {
-    pub(super) fn register(
+    pub(in crate::transport::wire::turns::live) fn register(
         &self,
         rt: &Runtime,
         spec: ApprovalRequestSpec<'_>,
@@ -63,7 +68,7 @@ impl ApprovalBroker {
             } else {
                 NeedsYouSeverity::Medium
             },
-            workspace_scope_id: Some(spec.scope_id.clone()),
+            workspace_scope_id: spec.scope_id.cloned(),
             bot_id: Some(spec.active.summary.bot_id.clone()),
             detail: NeedsYouDetail::ToolApproval {
                 session_id: spec.active.session_id.clone(),
@@ -93,9 +98,9 @@ impl ApprovalBroker {
                 tier: spec.tier,
                 requires_host_approval_receipt: spec.requires_host_approval_receipt,
                 resolution: None,
-                guardian_verdict: None,
-                guardian_source: None,
-                guardian_risk_note: None,
+                guardian_verdict: spec.guardian.as_ref().map(|g| g.verdict),
+                guardian_source: spec.guardian.as_ref().map(|g| g.source),
+                guardian_risk_note: spec.guardian.as_ref().map(|g| g.risk_note.clone()),
             }),
         };
         let (tx, rx) = mpsc::sync_channel(1);
@@ -111,17 +116,19 @@ impl ApprovalBroker {
                     call_id: spec.call_id.to_owned(),
                     tier: spec.tier,
                     requires_host_approval_receipt: spec.requires_host_approval_receipt,
+                    guardian: spec.guardian,
                     tx: Some(tx),
                 },
             );
         }
         let aid = approval_id.clone();
         let active = spec.active.clone();
-        let scope_str = spec.scope_id.as_str().to_owned();
-        let generation = spec.generation.to_owned();
+        let scope_str = spec.scope_id.map(|s| s.as_str().to_owned());
+        let generation = spec.generation.map(str::to_owned);
         let tool_name = spec.tool_name.to_owned();
         let call_id = spec.call_id.to_owned();
         let tier = spec.tier;
+        let mcp_min_autonomy = spec.mcp_min_autonomy;
         let db_res = rt.store.db.write(move |db| {
             let (args, subject) = approval::live_tool_digests(
                 db,
@@ -130,21 +137,23 @@ impl ApprovalBroker {
                 &tool_name,
                 &target_bounded,
                 tier,
+                mcp_min_autonomy,
             )?;
             let ticket = LiveTicket {
                 entry,
-                generation: Some(generation),
+                generation,
                 turn: active.summary.clone(),
                 args,
                 subject,
                 call: call_id,
+                mcp_min_autonomy,
             };
             db.execute(
                 "INSERT INTO tool_approvals(id,session,scope,body) VALUES(?,?,?,?)",
                 params![
                     aid.as_str(),
                     active.session_id.as_str(),
-                    scope_str,
+                    scope_str.as_deref(),
                     json(&ticket)?
                 ],
             )?;
@@ -182,7 +191,7 @@ impl ApprovalBroker {
             return Ok(None);
         };
         let _decision = k.turns.decisions.lock().map_err(|_| Error::Stopped)?;
-        let (tid, tool_name, target, call_id, tier, req_host_receipt) = {
+        let (tid, tool_name, target, call_id, tier, req_host_receipt, guardian) = {
             let map = self.pending.lock().map_err(|_| Error::Stopped)?;
             let Some(entry) = map.get(approval_id) else {
                 return Ok(None);
@@ -197,6 +206,7 @@ impl ApprovalBroker {
                 entry.call_id.clone(),
                 entry.tier,
                 entry.requires_host_approval_receipt,
+                entry.guardian.clone(),
             )
         };
         if let Some(n) = note.as_ref().filter(|v| !v.trim().is_empty()) {
@@ -260,9 +270,9 @@ impl ApprovalBroker {
                         tier,
                         requires_host_approval_receipt: db_req_host,
                         resolution: Some(res),
-                        guardian_verdict: None,
-                        guardian_source: None,
-                        guardian_risk_note: None,
+                        guardian_verdict: guardian.as_ref().map(|g| g.verdict),
+                        guardian_source: guardian.as_ref().map(|g| g.source),
+                        guardian_risk_note: guardian.as_ref().map(|g| g.risk_note.clone()),
                     }),
                 };
                 let _ = active.publish_tool(db, receipt, None);

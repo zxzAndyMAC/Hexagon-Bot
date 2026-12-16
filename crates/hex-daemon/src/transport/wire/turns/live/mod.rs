@@ -17,6 +17,11 @@ use background::background_host;
 pub(in crate::transport::wire) use background::generate;
 mod coalesce;
 mod grant;
+#[path = "../guardian.rs"]
+pub(in crate::transport::wire::turns) mod guardian;
+mod guardian_http;
+#[cfg(test)]
+mod guardian_tests;
 mod manual;
 mod native;
 mod observed;
@@ -356,6 +361,7 @@ struct Host {
     projector: UsageProjector,
     cwd: Option<NativeDirectory>,
     work_root: Option<w3_work::files::Root>,
+    mcp_lazy: bool,
     shadow: tools::patch_tool::TurnShadowTracker,
     round_index: u32,
     images: Option<port::StagedImages>,
@@ -406,6 +412,7 @@ impl Host {
         Self {
             cwd: None,
             work_root: None,
+            mcp_lazy: false,
             shadow: Default::default(),
             round_index: 0,
             images: None,
@@ -460,6 +467,7 @@ impl Host {
             self.control.steer().reset_for_new_attempt();
             self.cwd = None;
             self.work_root = None;
+            self.mcp_lazy = false;
             self.round_index = 0;
             self.images = None;
             self.bound = None;
@@ -636,6 +644,7 @@ impl Host {
         let native_agent = route.native();
         self.cache_meta = None;
         self.has_exact_usage = false;
+        self.mcp_lazy = false;
         let mut structured_bytes = None;
         let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match native_agent {
             Some(agent) => {
@@ -656,14 +665,23 @@ impl Host {
                 } else {
                     None
                 };
-                let driver = direct_for_turn(
+                let mut driver = direct_for_turn(
                     &route,
                     self.max_tokens()?,
                     regular,
                     self.work_root.is_some(),
                 );
+                let mcp_lazy = regular
+                    && self
+                        .rt
+                        .store
+                        .mcp_session_is_lazy(self.lane.active.session_id.as_str());
+                self.mcp_lazy = mcp_lazy;
+                if mcp_lazy {
+                    driver.tools.extend(crate::mcp::exposure::lazy_meta_tools());
+                }
                 let full_decl = context::declarations(&driver)?;
-                declarations = if self.work_root.is_some() {
+                declarations = if self.work_root.is_some() || mcp_lazy {
                     let base = context::declarations(&direct(&route, self.max_tokens()?, regular))?;
                     extra_tool_bytes = full_decl.saturating_sub(base) as usize * 4;
                     base
