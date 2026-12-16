@@ -135,6 +135,7 @@ pub mod telemetry;
 pub mod time;
 pub mod upgrade_manifest;
 pub mod upgrade_recovery;
+pub mod voice_policy;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -348,4 +349,14 @@ pub use upgrade_recovery::{
     RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
     SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
     UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
+};
+pub use voice_policy::{
+    PinnedSttModel, PolishAttempt, PolishFallbackReason, PolishResolution, SttEngineKind,
+    VOICE_BITS_PER_SAMPLE, VOICE_BYTES_PER_SECOND, VOICE_CHANNELS, VOICE_MAX_DURATION_MS,
+    VOICE_MAX_HOTWORD_BYTES, VOICE_MAX_HOTWORDS, VOICE_MAX_PAYLOAD_BYTES, VOICE_MAX_PCM_DATA_BYTES,
+    VOICE_MAX_TRANSCRIPT_BYTES, VOICE_POLISH_TIMEOUT_MS, VOICE_SAMPLE_RATE_HZ,
+    VOICE_STT_IDLE_TTL_SECS, ValidatedWav, VoicePolicyError, VoiceTrackKind, encode_pcm16_mono_wav,
+    estimate_pcm_duration_ms, is_fallback_allowed, is_valid_sha256_hex, merge_hotword_sources,
+    pinned_local_model, pinned_local_models, resolve_polish_outcome, sanitize_hotwords,
+    validate_language_hint, validate_track_engine, validate_wav_16k_mono_pcm, verify_model_sha256,
 };
