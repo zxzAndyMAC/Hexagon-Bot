@@ -306,10 +306,11 @@ describe('W34A Pillar 3: Ecosystem Import & Composer Slash Command Popover', () 
     expect(document.querySelector('[data-ecosystem-step="3"]')).toBeNull()
   })
 
-  it('hides ProjectsView open-in-editor and open-in-terminal buttons when no non-archived session matches scopeId', async () => {
-    const scopeA = 'ws-scope-orphan'
-    const scopeB = 'ws-scope-other'
+  it('renders ProjectsView 1-click IDE/editor/terminal buttons even with 0 active sessions and auto-binds a fresh session without passing unrelated activeSessionId', async () => {
+    const scopeA = `dir-${'a'.repeat(64)}`
+    const scopeB = `dir-${'b'.repeat(64)}`
     const now = Date.now()
+    const editorSpy = vi.spyOn(demo, 'openInEditor')
     await act(async () => {
       useAppStore.setState({
         activeSessionId: 'sess-other',
@@ -367,8 +368,21 @@ describe('W34A Pillar 3: Ecosystem Import & Composer Slash Command Popover', () 
     await flush()
 
     expect(container!.querySelector('[data-project-card="proj-orphan"]')).not.toBeNull()
-    expect(container!.querySelector('[data-project-open-editor="proj-orphan"]')).toBeNull()
-    expect(container!.querySelector('[data-project-open-terminal="proj-orphan"]')).toBeNull()
+    expect(container!.querySelector('[data-project-open-builtin-ide="proj-orphan"]')).not.toBeNull()
+    const editorBtn = container!.querySelector<HTMLButtonElement>('[data-project-open-editor="proj-orphan"]')!
+    expect(editorBtn).not.toBeNull()
+    expect(container!.querySelector('[data-project-open-terminal="proj-orphan"]')).not.toBeNull()
+
+    await act(async () => {
+      editorBtn.click()
+    })
+    await flush()
+
+    expect(editorSpy).toHaveBeenCalledTimes(1)
+    const callArg = editorSpy.mock.calls[0][0]
+    expect(callArg.scopeId).toBe(scopeA)
+    expect(callArg.sessionId).not.toBe('sess-other')
+    expect(callArg.sessionId).not.toBe('sess-archived-match')
   })
 
   it('opens ComposerSlashPopover on /, groups Built-in vs Custom, navigates via keyboard, and preserves existing body text on expand', async () => {

@@ -380,7 +380,13 @@
     "tabChain": "引擎链",
     "tabCapabilities": "独立能力挂载",
     "tabPatrol": "巡视与自动化",
-    "tabMemory": "记忆维护"
+    "tabMemory": "记忆维护",
+    "primaryRouteLabel": "主引擎与推理强度",
+    "groupMemberRoutesTitle": "成员引擎与推理路由",
+    "createGroupBotTitle": "新建 Bot 并加入群组",
+    "createGroupBotDesc": "配置新 Bot 的引擎、模型与推理强度，并立即加入「{{group}}」。",
+    "createGroupBotSoulPlaceholder": "描述该 Bot 的职责与协作规范…",
+    "createGroupBotConfirm": "创建并加入"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -1185,7 +1191,18 @@
     "pinned": "已置顶",
     "openInEditor": "在编辑器打开",
     "openInTerminal": "在终端打开",
-    "openTerminalDemoToast": "演示模式：已在首选终端打开工作区"
+    "openTerminalDemoToast": "演示模式：已在首选终端打开工作区",
+    "openInBuiltinIde": "在内置 IDE 中打开",
+    "openInExternalEditor": "在外部编辑器中打开",
+    "openInExternalEditorNamed": "在外部编辑器中打开 ({{editor}})",
+    "openInExternalTerminal": "在外部终端中打开",
+    "newProjectSession": "新建项目会话",
+    "builtinIdeBtn": "内置 IDE",
+    "externalEditorBtn": "外部编辑器",
+    "terminalBtn": "终端",
+    "ideShortBtn": "IDE",
+    "ideWorkspaceUnavailable": "当前项目缺少可用的工作区绑定。",
+    "ideWorkspaceBindFailed": "为该项目工作区创建绑定会话失败。"
   },
   "providers": {
     "configuredTitle": "已配置模型服务（{{count}}）",
@@ -1288,7 +1305,8 @@
     "deleteDialogTitle": "确认永久删除该会话？",
     "deleteDialogDesc": "永久删除「{{title}}」？此操作不可撤销，会话历史与全局搜索索引将立即删除。",
     "deleteDialogLedgerNote": "费用与用量账本记录将继续保留，用于限额核验。",
-    "deleteSuccess": "会话已永久删除"
+    "deleteSuccess": "会话已永久删除",
+    "restoredToast": "已恢复「{{title}}」"
   },
   "voice": {
     "honestStatusTitle": "语音转文字偏好设置",
@@ -1507,7 +1525,12 @@
     "backupPreviewSettings": "设置变更：{{count}}",
     "backupPreviewBots": "Bot：{{count}}",
     "backupPreviewGroups": "群组：{{count}}",
-    "backupPreviewServices": "服务：{{count}}"
+    "backupPreviewServices": "服务：{{count}}",
+    "archivedSessionsTitle": "已归档会话",
+    "archivedSessionsSearchPlaceholder": "搜索已归档会话…",
+    "archivedSessionsEmpty": "暂无已归档会话",
+    "archivedSessionsNoMatches": "没有匹配的已归档会话。",
+    "archivedSessionRestoreBtn": "恢复"
   },
   "diagnostics": {
     "subTabUpdatesLogs": "更新与日志",
@@ -1593,5 +1616,17 @@
     "skillsSectionTitle": "自定义 Slash 命令",
     "skillsSectionHint": "在聊天输入框输入 / 即可展开",
     "skillsSectionEmpty": "暂未发现自定义 Slash 命令。"
+  },
+  "cascader": {
+    "dialogAria": "选择引擎、模型与推理强度",
+    "colAgents": "智能体 / 服务商",
+    "colModels": "模型",
+    "sectionAgents": "智能体",
+    "sectionDirect": "直连服务商",
+    "sectionUnavailable": "暂不可用",
+    "configureBtn": "去配置",
+    "tiersCount": "{{count}} 档",
+    "unsupportedShort": "固定",
+    "applyModelBtn": "应用此模型"
   }
 }

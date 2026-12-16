@@ -1,5 +1,5 @@
 // Persistent Top AI One-Sentence Describe-to-Assemble Bar (mod+G) + Editable Draft Card.
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotDraft, ComposeDraftKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -14,6 +14,7 @@ import { Field, Input, Textarea } from '@/components/ui/input'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
+import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 
 export function ComposeAssembleBar() {
   const { t } = useTranslation()
@@ -35,11 +36,13 @@ export function ComposeAssembleBar() {
   const [composeMode, setComposeMode] = useState<'auto' | ComposeDraftKind>('auto')
   const [composeGroupSize, setComposeGroupSize] = useState<2 | 3>(2)
   const [selectedDraftBotIdx, setSelectedDraftBotIdx] = useState(0)
+  const [syncedDraftId, setSyncedDraftId] = useState<string | undefined>(composeDraft?.draft_id)
   const composeInputRef = useRef<HTMLInputElement>(null)
 
-  useEffect(() => {
+  if (composeDraft?.draft_id !== syncedDraftId) {
+    setSyncedDraftId(composeDraft?.draft_id)
     setSelectedDraftBotIdx(0)
-  }, [composeDraft?.draft_id])
+  }
 
   const backendDisplayName = (backendId: string) =>
     backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
@@ -418,10 +421,44 @@ export function ComposeAssembleBar() {
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-ink-2">
-              {(activeDraftBot?.recommended_slots ?? []).map((s, idx) => (
-                <Badge key={`${s.backend_id}-${idx}`} variant="line">
-                  #{idx + 1} {backendDisplayName(s.backend_id)} · {s.model_id}
+            <div className="flex min-w-[240px] flex-1 flex-wrap items-center gap-2 text-[12px] text-ink-2">
+              {activeDraftBot && (
+                <div className="w-full max-w-[340px]">
+                  <RouteTargetCascader
+                    variant="field"
+                    backends={backends}
+                    backendId={activeDraftBot.recommended_slots[0]?.backend_id ?? backends[0]?.backend_id ?? 'claude-code'}
+                    modelId={
+                      activeDraftBot.recommended_slots[0]?.model_id ??
+                      backends[0]?.available_models[0] ??
+                      'default'
+                    }
+                    effort={activeDraftBot.recommended_slots[0]?.effort ?? null}
+                    ariaLabel={t('bots.primaryRouteLabel')}
+                    triggerDataAttrs={{ 'data-compose-draft-route-trigger': activeDraftBot.temp_id }}
+                    onChange={({ backendId, modelId, effort }) => {
+                      const nextBots = [...composeDraft.bots]
+                      const cur = nextBots[activeDraftBotIdx]
+                      const rest = cur.recommended_slots.slice(1)
+                      const nextSlot0 = {
+                        backend_id: backendId,
+                        model_id: modelId,
+                        effort,
+                        permission_profile: cur.recommended_slots[0]?.permission_profile ?? 'standard_workspace',
+                        health: cur.recommended_slots[0]?.health ?? { kind: 'ready' as const },
+                      }
+                      nextBots[activeDraftBotIdx] = {
+                        ...cur,
+                        recommended_slots: [nextSlot0, ...rest],
+                      }
+                      updateComposeDraft({ ...composeDraft, bots: nextBots })
+                    }}
+                  />
+                </div>
+              )}
+              {(activeDraftBot?.recommended_slots ?? []).slice(1).map((s, idx) => (
+                <Badge key={`${s.backend_id}-${idx + 1}`} variant="line">
+                  #{idx + 2} {backendDisplayName(s.backend_id)} · {s.model_id}
                 </Badge>
               ))}
             </div>

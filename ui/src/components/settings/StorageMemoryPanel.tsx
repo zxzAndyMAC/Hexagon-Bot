@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { GlobalProjectMemoryPanel } from './GlobalProjectMemoryPanel'
+import { ArchivedSessionsPanel } from './ArchivedSessionsPanel'
 import { ConfigBackupPanel } from './ConfigBackupPanel'
 
 const BUCKET_ORDER: StorageBucketKind[] = [
@@ -179,6 +180,7 @@ export function StorageMemoryPanel() {
       </section>
 
       <GlobalProjectMemoryPanel />
+      <ArchivedSessionsPanel />
       <ConfigBackupPanel />
     </div>
   )

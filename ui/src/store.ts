@@ -294,7 +294,7 @@ export interface AppState extends ThemeSlice, W3Slice {
   composerFocusSeq: number
 
   // View 4 transient UI state + Wave 2A Built-in Browser state
-  sidecarTab: 'browser' | 'git'
+  sidecarTab: 'browser' | 'git' | 'ide'
   browserAnnotateMode: boolean
   browserDevToolsOpen: boolean
   browserUrl: string
@@ -427,7 +427,7 @@ export interface AppState extends ThemeSlice, W3Slice {
   setBrowserAnnotateMode: (on: boolean) => void
   toggleBrowserDevTools: () => void
   setBrowserUrl: (url: string) => void
-  setSidecarTab: (tab: 'browser' | 'git') => void
+  setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
   openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
   closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
   navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>

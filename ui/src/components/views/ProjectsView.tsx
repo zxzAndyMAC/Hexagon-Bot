@@ -3,9 +3,10 @@
 // without ever auto-unbinding workspaces (#232).
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BookmarkPlus, ExternalLink, Pin, PinOff, Search, Terminal, Unlink } from 'lucide-react'
+import { BookmarkPlus, Code2, ExternalLink, Pin, PinOff, Search, Terminal, Unlink } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import { readableWorkspaceDisplayName, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { toastInfo } from '@/toast'
 import { Icon } from '@/components/Icon'
@@ -35,9 +36,15 @@ export function ProjectsView() {
   const unbindWorkspace = useAppStore((s) => s.unbindWorkspace)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
-  const activeSessionId = useAppStore((s) => s.activeSessionId)
-  const openWorkspaceInEditor = useAppStore((s) => s.openWorkspaceInEditor)
-  const openWorkspaceInTerminal = useAppStore((s) => s.openWorkspaceInTerminal)
+  const preferredEditor = useAppStore((s) => s.appSettings.preferred_editor)
+  const openProjectInBuiltinIde = useAppStore((s) => s.openProjectInBuiltinIde)
+  const openProjectInExternalEditor = useAppStore((s) => s.openProjectInExternalEditor)
+  const openProjectInTerminal = useAppStore((s) => s.openProjectInTerminal)
+
+  const editorName = formatPreferredEditorName(preferredEditor)
+  const externalEditorLabel = editorName
+    ? t('projects.openInExternalEditorNamed', { editor: editorName })
+    : t('projects.openInExternalEditor')
 
   const [searchQuery, setSearchQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -260,19 +267,6 @@ export function ProjectsView() {
               const linkedSessionCount = scopeId
                 ? sessions.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId).length
                 : 0
-              const boundSessionId = scopeId
-                ? (sessions.find(
-                    (s) =>
-                      !s.archived &&
-                      s.session_id === activeSessionId &&
-                      s.workspace.kind !== 'unbound' &&
-                      s.workspace.scope_id === scopeId,
-                  )?.session_id ??
-                  sessions.find(
-                    (s) => !s.archived && s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId,
-                  )?.session_id ??
-                  null)
-                : null
               const worktreeCount = scopeId ? (worktreesByScope[scopeId]?.length ?? 0) : 0
 
               return (
@@ -385,35 +379,50 @@ export function ProjectsView() {
                             </span>
                           )}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {scopeId && boundSessionId && (
+                        <div className="flex flex-wrap items-center justify-end gap-1">
+                          {scopeId && (
                             <>
-                              <IconButton
-                                label={t('projects.openInEditor')}
-                                size="sm"
+                              <Button
+                                size="xs"
+                                variant="default"
+                                data-project-open-builtin-ide={proj.project_id}
+                                title={t('projects.openInBuiltinIde')}
+                                onClick={() => void openProjectInBuiltinIde(scopeId)}
+                              >
+                                <Code2 className="size-3 shrink-0" />
+                                <span className="min-w-0 truncate">{t('projects.builtinIdeBtn')}</span>
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
                                 data-project-open-editor={proj.project_id}
-                                onClick={() => void openWorkspaceInEditor(boundSessionId, scopeId, '.')}
+                                title={externalEditorLabel}
+                                onClick={() => void openProjectInExternalEditor(scopeId)}
                               >
-                                <ExternalLink className="size-3" />
-                              </IconButton>
-                              <IconButton
-                                label={t('projects.openInTerminal')}
-                                size="sm"
+                                <ExternalLink className="size-3 shrink-0" />
+                                <span className="min-w-0 truncate">{t('projects.externalEditorBtn')}</span>
+                              </Button>
+                              <Button
+                                size="xs"
+                                variant="ghost"
                                 data-project-open-terminal={proj.project_id}
-                                onClick={() => void openWorkspaceInTerminal(boundSessionId, scopeId, '.')}
+                                title={t('projects.openInTerminal')}
+                                onClick={() => void openProjectInTerminal(scopeId)}
                               >
-                                <Terminal className="size-3" />
-                              </IconButton>
+                                <Terminal className="size-3 shrink-0" />
+                                <span className="min-w-0 truncate">{t('projects.terminalBtn')}</span>
+                              </Button>
                             </>
                           )}
                           <Button
                             size="xs"
                             variant="default"
                             data-project-open-chat={proj.project_id}
+                            title={t('projects.openChat')}
                             onClick={() => void openChatForProject(proj)}
                           >
                             <Icon name="message" size={12} />
-                            {t('projects.openChat')}
+                            <span className="min-w-0 truncate">{t('projects.openChat')}</span>
                           </Button>
                         </div>
                       </div>
@@ -479,11 +488,42 @@ export function ProjectsView() {
                       <Button
                         size="xs"
                         variant="default"
+                        data-project-open-builtin-ide={ws.scope_id}
+                        title={t('projects.openInBuiltinIde')}
+                        onClick={() => void openProjectInBuiltinIde(ws.scope_id)}
+                      >
+                        <Code2 className="size-3 shrink-0" />
+                        <span className="min-w-0 truncate">{t('projects.builtinIdeBtn')}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        data-project-open-editor={ws.scope_id}
+                        title={externalEditorLabel}
+                        onClick={() => void openProjectInExternalEditor(ws.scope_id)}
+                      >
+                        <ExternalLink className="size-3 shrink-0" />
+                        <span className="min-w-0 truncate">{t('projects.externalEditorBtn')}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        data-project-open-terminal={ws.scope_id}
+                        title={t('projects.openInTerminal')}
+                        onClick={() => void openProjectInTerminal(ws.scope_id)}
+                      >
+                        <Terminal className="size-3 shrink-0" />
+                        <span className="min-w-0 truncate">{t('projects.terminalBtn')}</span>
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="default"
                         data-bound-workspace-open-chat={ws.scope_id}
+                        title={t('projects.openChat')}
                         onClick={() => void openChatForWorkspace(ws)}
                       >
                         <Icon name="message" size={12} />
-                        {t('projects.openChat')}
+                        <span className="min-w-0 truncate">{t('projects.openChat')}</span>
                       </Button>
                       <Button
                         size="xs"

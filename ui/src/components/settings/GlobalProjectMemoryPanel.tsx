@@ -1,5 +1,5 @@
 // Wave 3.4A Dual-Layer Global / Project Memory Editor Card for Settings -> Storage & Memory.
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Brain, Check, Edit3, Pin, PinOff, Plus, Search, Trash2, X } from 'lucide-react'
 import type { MemoryEntry, MemoryScope, WorkspaceScopeId } from '@hexagon/protocol-ts'
@@ -31,10 +31,23 @@ export function GlobalProjectMemoryPanel() {
   const [newText, setNewText] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
+  const sectionRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     void refreshMemories(null)
   }, [refreshMemories])
+
+  useEffect(() => {
+    const node = sectionRef.current
+    if (!node) return
+    const onCancelInline = () => {
+      setEditingId(null)
+    }
+    node.addEventListener('hex:cancel-inline-edit', onCancelInline)
+    return () => {
+      node.removeEventListener('hex:cancel-inline-edit', onCancelInline)
+    }
+  }, [])
 
   const effectiveScopeId = boundWorkspaces.some((ws) => ws.scope_id === selectedScopeId)
     ? selectedScopeId
@@ -87,6 +100,7 @@ export function GlobalProjectMemoryPanel() {
 
   return (
     <section
+      ref={sectionRef}
       data-slot="global-project-memory-panel"
       aria-label={t('storage.memoryTitle')}
       className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
@@ -143,7 +157,10 @@ export function GlobalProjectMemoryPanel() {
           value={newText}
           onChange={(e) => setNewText(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') void handleAdd()
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              void handleAdd()
+            }
           }}
           placeholder={t('storage.memoryAddPlaceholder')}
           aria-label={t('storage.memoryAddPlaceholder')}
@@ -181,12 +198,15 @@ export function GlobalProjectMemoryPanel() {
                 className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
               >
                 {isEditing ? (
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <div
+                    data-inline-edit-active="true"
+                    className="flex min-w-0 flex-1 items-center gap-1.5"
+                  >
                     <Input
                       value={editDraft}
                       onChange={(e) => setEditDraft(e.target.value)}
                       onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
+                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                           e.preventDefault()
                           void handleSaveEdit(entry)
                         } else if (e.key === 'Escape') {

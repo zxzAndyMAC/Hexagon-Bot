@@ -1,5 +1,5 @@
 // Wave 3.4A External Ecosystem Read-Only Import Modal (540px Dialog, W34A-UX §3.2.3).
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Download, Lock, RefreshCw, Sparkles, X } from 'lucide-react'
 import type { EcosystemImportItem, EcosystemItemKind, EcosystemSourceKind } from '@hexagon/protocol-ts'
@@ -77,6 +77,17 @@ export function EcosystemImportPanel() {
   const [step, setStep] = useState<1 | 2 | 3>(1)
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
   const [overwriteConflicts, setOverwriteConflicts] = useState(false)
+  const mountedRef = useRef(true)
+  const openRef = useRef(open)
+  const scanSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      scanSeqRef.current += 1
+    }
+  }, [])
 
   if (open !== prevOpen) {
     setPrevOpen(open)
@@ -88,27 +99,35 @@ export function EcosystemImportPanel() {
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
+      openRef.current = false
+      scanSeqRef.current += 1
       setStep(1)
       setOverwriteConflicts(false)
     }
     setOpen(next)
   }
 
+  const runScan = useCallback(async () => {
+    const seq = ++scanSeqRef.current
+    const discovered = await scanEcosystemConfigs(activeWorkspaceScopeId)
+    if (!mountedRef.current || !openRef.current || seq !== scanSeqRef.current) return
+    setSelectedIds(buildDefaultSelectedIds(discovered))
+  }, [activeWorkspaceScopeId, scanEcosystemConfigs])
+
   useEffect(() => {
-    if (!open) return
-    let active = true
-    void scanEcosystemConfigs(activeWorkspaceScopeId).then((discovered) => {
-      if (!active) return
-      setSelectedIds(buildDefaultSelectedIds(discovered))
-    })
-    return () => {
-      active = false
+    openRef.current = open
+    if (!open) {
+      scanSeqRef.current += 1
+      return
     }
-  }, [open, activeWorkspaceScopeId, scanEcosystemConfigs])
+    void runScan()
+    return () => {
+      scanSeqRef.current += 1
+    }
+  }, [open, runScan])
 
   const handleRescan = async () => {
-    const discovered = await scanEcosystemConfigs(activeWorkspaceScopeId)
-    setSelectedIds(buildDefaultSelectedIds(discovered))
+    await runScan()
   }
 
   const countsBySource = useMemo(() => {

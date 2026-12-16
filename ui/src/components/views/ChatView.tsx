@@ -61,7 +61,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const createNewSession = useAppStore((s) => s.createNewSession)
   const switchEmptySessionTarget = useAppStore((s) => s.switchEmptySessionTarget)
   const switchTurnBackend = useAppStore((s) => s.switchTurnBackend)
+  const selectTurnModel = useAppStore((s) => s.selectTurnModel)
   const setSessionBackendOverride = useAppStore((s) => s.setSessionBackendOverride)
+  const setReasoningEffort = useAppStore((s) => s.setReasoningEffort)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const selectSession = useAppStore((s) => s.selectSession)
   const workspacePopoverRequestSeq = useAppStore((s) => s.workspacePopoverRequestSeq)
@@ -350,11 +352,36 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     else void createNewSession(nextTarget, workspace, title)
   }
 
-  const handleBackendSelect = async (backendId: string, modelId: string, policy: MidTurnSwitchPolicy) => {
-    if (!activeSessionId) return
+  const handleBackendSelect = async (
+    backendId: string,
+    modelId: string,
+    policy: MidTurnSwitchPolicy,
+    effort?: string | null,
+  ) => {
+    const targetSessionId = activeSessionId
+    if (!targetSessionId) return
+    const targetSummary =
+      sessions.find((s) => s.session_id === targetSessionId) ??
+      snapshots[targetSessionId]?.summary
+    if (targetSummary?.archived) return
     setComposerPopover(null)
-    if (liveTurn) await switchTurnBackend(activeSessionId, liveTurn.bot_id, backendId, modelId, policy)
-    else setSessionBackendOverride(activeSessionId, { backend_id: backendId, model_id: modelId })
+    setReasoningEffort(targetSessionId, effort ?? '')
+    const targetBotId =
+      liveTurn?.bot_id ??
+      (targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
+      activeBot?.bot_id ??
+      activeGroupMembers[0]?.bot_id ??
+      bots[0]?.bot_id ??
+      'bot-architect'
+    if (liveTurn) {
+      await Promise.all([
+        switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy),
+        selectTurnModel(targetSessionId, targetBotId, backendId, modelId, effort ?? null, policy),
+      ])
+    } else {
+      setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
+      await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, effort ?? null, policy)
+    }
   }
 
   const starters =

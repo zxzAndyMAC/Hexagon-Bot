@@ -1,23 +1,13 @@
-// D28-2 + D39-4 Left Sidebar Projects & Bound Workspaces section (zero ceremony, real backend actions only).
+// D28-2 + D39-4 + W34A-v3.4.1 Left Sidebar Projects & Bound Workspaces section (zero ceremony, real backend actions only).
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import {
-  BookmarkPlus,
-  ChevronDown,
-  ChevronRight,
-  Folder,
-  FolderGit2,
-  GitBranch,
-  MessageSquarePlus,
-  Pencil,
-  Plus,
-  Trash2,
-  Unlink,
-} from 'lucide-react'
+import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { buildUnifiedProjectItems, type UnifiedProjectItem } from '@/lib/projectsModel'
+import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import { readableWorkspaceDisplayName, readableWorkspaceName } from '@/lib/workspaceScope'
 import { toastInfo } from '@/toast'
+import { SidebarProjectRow } from './SidebarProjectRow'
 
 export function SidebarProjectsSection() {
   const { t } = useTranslation()
@@ -26,15 +16,20 @@ export function SidebarProjectsSection() {
   const sessions = useAppStore((s) => s.sessions)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const bots = useAppStore((s) => s.bots)
+  const preferredEditor = useAppStore((s) => s.appSettings.preferred_editor)
   const sidebarProjectFilterScopeId = useAppStore((s) => s.sidebarProjectFilterScopeId)
   const setSidebarProjectFilterScopeId = useAppStore((s) => s.setSidebarProjectFilterScopeId)
   const setEditingProjectId = useAppStore((s) => s.setEditingProjectId)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const addProject = useAppStore((s) => s.addProject)
+  const updateProject = useAppStore((s) => s.updateProject)
   const removeProject = useAppStore((s) => s.removeProject)
   const unbindWorkspace = useAppStore((s) => s.unbindWorkspace)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const openProjectInBuiltinIde = useAppStore((s) => s.openProjectInBuiltinIde)
+  const openProjectInExternalEditor = useAppStore((s) => s.openProjectInExternalEditor)
+  const openProjectInTerminal = useAppStore((s) => s.openProjectInTerminal)
 
   const [collapsed, setCollapsed] = useState(false)
   const [adding, setAdding] = useState(false)
@@ -52,6 +47,10 @@ export function SidebarProjectsSection() {
   )
 
   const defaultBotId = bots[0]?.bot_id ?? 'bot-architect'
+  const editorName = formatPreferredEditorName(preferredEditor)
+  const externalEditorLabel = editorName
+    ? t('projects.openInExternalEditorNamed', { editor: editorName })
+    : t('projects.openInExternalEditor')
 
   const handleAddProject = async () => {
     if (adding) return
@@ -84,6 +83,11 @@ export function SidebarProjectsSection() {
     const botId = item.defaultBotId ?? defaultBotId
     await createNewSession({ kind: 'direct_bot', bot_id: botId }, item.workspace)
     setActiveView('chat')
+  }
+
+  const handleTogglePin = async (item: UnifiedProjectItem) => {
+    if (!item.project) return
+    await updateProject(item.project.project_id, item.project.rev, { pinned: !item.project.pinned })
   }
 
   const handleRemoveProject = async (item: UnifiedProjectItem) => {
@@ -157,135 +161,26 @@ export function SidebarProjectsSection() {
           {items.map((item) => {
             const selected = sidebarProjectFilterScopeId === item.scopeId
             return (
-              <div
+              <SidebarProjectRow
                 key={item.scopeId}
-                data-sidebar-project-row={item.scopeId}
-                data-project-source={item.source}
-                data-project-selected={selected ? 'true' : undefined}
-                className={[
-                  'group/projrow relative flex items-center gap-1 rounded-[var(--r-sm)] px-1.5 py-1 transition-colors',
-                  selected
-                    ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
-                    : 'text-ink-2 hover:bg-hover hover:text-ink',
-                ].join(' ')}
-              >
-                <button
-                  type="button"
-                  aria-pressed={selected}
-                  data-sidebar-project-select={item.scopeId}
-                  onClick={() => setSidebarProjectFilterScopeId(selected ? null : item.scopeId)}
-                  className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                >
-                  {item.kind === 'git_repo' ? (
-                    <FolderGit2 className="size-3.5 shrink-0 text-ink-3" />
-                  ) : (
-                    <Folder className="size-3.5 shrink-0 text-ink-3" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">
-                        {item.displayName}
-                      </span>
-                      {item.linkedSessionCount > 0 && (
-                        <span className="shrink-0 font-mono text-[10px] text-ink-3 tabular-nums">
-                          {item.linkedSessionCount}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 truncate text-[10.5px] text-ink-3">
-                      {item.kind === 'git_repo' && item.branch ? (
-                        <span className="inline-flex min-w-0 items-center gap-0.5 truncate font-mono">
-                          <GitBranch className="size-2.5 shrink-0" />
-                          <span className="truncate">{item.branch}</span>
-                        </span>
-                      ) : (
-                        <span className="truncate">{t('projects.kindFolder')}</span>
-                      )}
-                      {item.worktreeCount > 0 && (
-                        <span className="shrink-0 font-mono tabular-nums">
-                          · {item.worktreeCount} wt
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </button>
-
-                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/projrow:opacity-100 group-hover/projrow:opacity-100">
-                  <button
-                    type="button"
-                    data-sidebar-project-new-chat={item.scopeId}
-                    aria-label={t('projects.newChatInProject')}
-                    title={t('projects.newChatInProject')}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void handleNewProjectChat(item)
-                    }}
-                    className="hx-focus cursor-pointer rounded p-1 text-ink-3 hover:bg-hover-2 hover:text-ink"
-                  >
-                    <MessageSquarePlus className="size-3" />
-                  </button>
-                  {item.source === 'project' && item.project ? (
-                    <>
-                      <button
-                        type="button"
-                        data-sidebar-project-edit={item.project.project_id}
-                        aria-label={t('projects.editBtn')}
-                        title={t('projects.editBtn')}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setEditingProjectId(item.project!.project_id)
-                          setActiveView('projects')
-                        }}
-                        className="hx-focus cursor-pointer rounded p-1 text-ink-3 hover:bg-hover-2 hover:text-ink"
-                      >
-                        <Pencil className="size-3" />
-                      </button>
-                      <button
-                        type="button"
-                        data-sidebar-project-remove={item.project.project_id}
-                        aria-label={t('projects.removeBtn')}
-                        title={t('projects.removeBtn')}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleRemoveProject(item)
-                        }}
-                        className="hx-focus cursor-pointer rounded p-1 text-ink-3 hover:bg-hover-2 hover:text-red-ink"
-                      >
-                        <Trash2 className="size-3" />
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        data-sidebar-project-save={item.scopeId}
-                        aria-label={t('projects.saveAsProject')}
-                        title={t('projects.saveAsProject')}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleSaveWorkspace(item)
-                        }}
-                        className="hx-focus cursor-pointer rounded p-1 text-ink-3 hover:bg-hover-2 hover:text-ink"
-                      >
-                        <BookmarkPlus className="size-3" />
-                      </button>
-                      <button
-                        type="button"
-                        data-sidebar-project-unbind={item.scopeId}
-                        aria-label={t('projects.unbindWorkspace')}
-                        title={t('projects.unbindWorkspace')}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleUnbindWorkspace(item)
-                        }}
-                        className="hx-focus cursor-pointer rounded p-1 text-ink-3 hover:bg-hover-2 hover:text-red-ink"
-                      >
-                        <Unlink className="size-3" />
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
+                item={item}
+                selected={selected}
+                externalEditorLabel={externalEditorLabel}
+                onSelect={(scopeId) => setSidebarProjectFilterScopeId(selected ? null : scopeId)}
+                onOpenBuiltinIde={(scopeId) => void openProjectInBuiltinIde(scopeId)}
+                onOpenExternalEditor={(scopeId) => void openProjectInExternalEditor(scopeId)}
+                onOpenExternalTerminal={(scopeId) => void openProjectInTerminal(scopeId)}
+                onNewChat={(it) => void handleNewProjectChat(it)}
+                onTogglePin={(it) => void handleTogglePin(it)}
+                onEdit={(it) => {
+                  if (!it.project) return
+                  setEditingProjectId(it.project.project_id)
+                  setActiveView('projects')
+                }}
+                onRemove={(it) => void handleRemoveProject(it)}
+                onSaveWorkspace={(it) => void handleSaveWorkspace(it)}
+                onUnbindWorkspace={(it) => void handleUnbindWorkspace(it)}
+              />
             )
           })}
         </div>

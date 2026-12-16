@@ -380,7 +380,13 @@
     "tabChain": "Cadeia de motores",
     "tabCapabilities": "Capacidades",
     "tabPatrol": "Patrulha e auto",
-    "tabMemory": "Memória"
+    "tabMemory": "Memória",
+    "primaryRouteLabel": "Motor principal e raciocínio",
+    "groupMemberRoutesTitle": "Rotas de motor e raciocínio dos membros",
+    "createGroupBotTitle": "Criar Bot e adicionar ao grupo",
+    "createGroupBotDesc": "Configure um novo Bot com motor, modelo e esforço de raciocínio e adicione a {{group}}.",
+    "createGroupBotSoulPlaceholder": "Descreva o papel e as diretrizes deste Bot…",
+    "createGroupBotConfirm": "Criar e adicionar"
   },
   "engines": {
     "sectionBackends": "Detecção e integração de motores",
@@ -1185,7 +1191,18 @@
     "pinned": "Fixado",
     "openInEditor": "Abrir no editor",
     "openInTerminal": "Abrir no terminal",
-    "openTerminalDemoToast": "Modo demo: espaço aberto no terminal preferido"
+    "openTerminalDemoToast": "Modo demo: espaço aberto no terminal preferido",
+    "openInBuiltinIde": "Abrir no IDE integrado",
+    "openInExternalEditor": "Abrir no editor externo",
+    "openInExternalEditorNamed": "Abrir no editor externo ({{editor}})",
+    "openInExternalTerminal": "Abrir no terminal externo",
+    "newProjectSession": "Nova sessão do projeto",
+    "builtinIdeBtn": "IDE integrado",
+    "externalEditorBtn": "Editor externo",
+    "terminalBtn": "Terminal",
+    "ideShortBtn": "IDE",
+    "ideWorkspaceUnavailable": "O vínculo de workspace não está disponível para este projeto.",
+    "ideWorkspaceBindFailed": "Falha ao vincular uma sessão para este workspace."
   },
   "providers": {
     "configuredTitle": "Serviços configurados ({{count}})",
@@ -1288,7 +1305,8 @@
     "deleteDialogTitle": "Excluir sessão permanentemente?",
     "deleteDialogDesc": "Excluir permanentemente \"{{title}}\"? Esta ação não pode ser desfeita. O histórico e o índice de pesquisa serão removidos imediatamente.",
     "deleteDialogLedgerNote": "Os registros de gastos e uso permanecem preservados para os limites.",
-    "deleteSuccess": "Sessão excluída permanentemente"
+    "deleteSuccess": "Sessão excluída permanentemente",
+    "restoredToast": "\"{{title}}\" restaurada"
   },
   "voice": {
     "honestStatusTitle": "Preferências de voz",
@@ -1507,7 +1525,12 @@
     "backupPreviewSettings": "Ajustes: {{count}}",
     "backupPreviewBots": "Bots: {{count}}",
     "backupPreviewGroups": "Grupos: {{count}}",
-    "backupPreviewServices": "Serviços: {{count}}"
+    "backupPreviewServices": "Serviços: {{count}}",
+    "archivedSessionsTitle": "Sessões arquivadas",
+    "archivedSessionsSearchPlaceholder": "Pesquisar sessões arquivadas…",
+    "archivedSessionsEmpty": "Nenhuma sessão arquivada",
+    "archivedSessionsNoMatches": "Nenhuma sessão arquivada corresponde à busca.",
+    "archivedSessionRestoreBtn": "Restaurar"
   },
   "diagnostics": {
     "subTabUpdatesLogs": "Atualizações e Logs",
@@ -1593,5 +1616,17 @@
     "skillsSectionTitle": "Comandos Slash personalizados",
     "skillsSectionHint": "Digite / no chat para expandir",
     "skillsSectionEmpty": "Nenhum comando personalizado encontrado."
+  },
+  "cascader": {
+    "dialogAria": "Selecionar motor, modelo e esforço de raciocínio",
+    "colAgents": "Agentes e provedores",
+    "colModels": "Modelos",
+    "sectionAgents": "Agentes",
+    "sectionDirect": "Provedores diretos",
+    "sectionUnavailable": "Indisponíveis",
+    "configureBtn": "Configurar",
+    "tiersCount": "{{count}} níveis",
+    "unsupportedShort": "Fixo",
+    "applyModelBtn": "Aplicar modelo"
   }
 }

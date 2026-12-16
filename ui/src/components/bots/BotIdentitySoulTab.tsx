@@ -1,18 +1,23 @@
 // Bot Detail Tab 1: Identity & Soul Markdown Editor + AI Polish preview.
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Bot } from '@hexagon/protocol-ts'
+import type { Bot, FallbackSlot } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
+import { resolveEffectiveBotRoute, setBotReasoningPref } from '@/lib/botReasoningPrefs'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field, Input, Textarea } from '@/components/ui/input'
+import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 
 export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
   const { t } = useTranslation()
+  const backends = useAppStore((s) => s.backends)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const saveFallbackChain = useAppStore((s) => s.saveFallbackChain)
   const soulPolishPreview = useAppStore((s) => s.soulPolishPreview)
   const saveBotIdentityAndSoul = useAppStore((s) => s.saveBotIdentityAndSoul)
   const polishBotSoul = useAppStore((s) => s.polishBotSoul)
@@ -20,11 +25,44 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
 
   const [nameDraft, setNameDraft] = useState(bot.display_name)
   const [soulDraft, setSoulDraft] = useState(bot.soul.markdown)
-
-  useEffect(() => {
+  const [syncedBotKey, setSyncedBotKey] = useState(`${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}`)
+  const botSyncKey = `${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}`
+  if (botSyncKey !== syncedBotKey) {
+    setSyncedBotKey(botSyncKey)
     setNameDraft(bot.display_name)
     setSoulDraft(bot.soul.markdown)
-  }, [bot.bot_id, bot.soul.soul_rev, bot.display_name, bot.soul.markdown])
+  }
+
+  const currentChain = useMemo(
+    () => fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) ?? fallbackChains[0] ?? null,
+    [bot.fallback_chain_id, fallbackChains],
+  )
+  const primaryRoute = useMemo(
+    () => resolveEffectiveBotRoute(bot, fallbackChains, backends),
+    [bot, fallbackChains, backends],
+  )
+
+  const handlePrimaryRouteChange = async (next: { backendId: string; modelId: string; effort: string | null }) => {
+    setBotReasoningPref(bot.bot_id, next)
+    if (!currentChain) return
+    const nextSlot0: FallbackSlot = currentChain.slots[0]
+      ? {
+          ...currentChain.slots[0],
+          backend_id: next.backendId,
+          model_id: next.modelId,
+          effort: next.effort,
+        }
+      : {
+          backend_id: next.backendId,
+          model_id: next.modelId,
+          effort: next.effort,
+          permission_profile: 'standard_workspace',
+          health: { kind: 'ready' },
+        }
+    const nextSlots: FallbackSlot[] = [nextSlot0, ...currentChain.slots.slice(1)]
+    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, nextSlots)
+    toastOk(t('common.saved'))
+  }
 
   const soulDirty = nameDraft !== bot.display_name || soulDraft !== bot.soul.markdown
   const estimatedSoulTokens = Math.max(1, Math.ceil(soulDraft.trim().length / 4))
@@ -65,6 +103,18 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
       <CardContent className="flex flex-col gap-3">
         <Field label={t('bots.displayName')}>
           <Input value={nameDraft} onChange={(e) => setNameDraft(e.target.value)} />
+        </Field>
+        <Field label={t('bots.primaryRouteLabel')}>
+          <RouteTargetCascader
+            variant="field"
+            backends={backends}
+            backendId={primaryRoute.backendId}
+            modelId={primaryRoute.modelId}
+            effort={primaryRoute.effort}
+            ariaLabel={t('bots.primaryRouteLabel')}
+            triggerDataAttrs={{ 'data-bot-primary-route-trigger': bot.bot_id }}
+            onChange={(next) => void handlePrimaryRouteChange(next)}
+          />
         </Field>
         <Field label={t('bots.soulLabel')}>
           <Textarea

@@ -128,6 +128,7 @@ export class DemoW3Controller {
       nowMs: host.nowMs,
       nextId: host.nextId,
       emit: host.emit,
+      sessions: host.sessions,
       bots: host.bots,
       groups: host.groups,
       services: host.services,

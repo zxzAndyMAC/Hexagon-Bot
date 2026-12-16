@@ -190,6 +190,7 @@ export interface W3SliceHost {
   daemonInstanceEpoch: SafeU64 | null
   setActiveView: (view: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects') => void
   setSidecarOpen: (open: boolean) => void
+  setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
   setSettingsOpen: (open: boolean) => void
   setSessionDraft: (sessionId: SessionId, text: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>

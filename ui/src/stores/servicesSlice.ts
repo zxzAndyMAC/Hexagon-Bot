@@ -525,9 +525,10 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     },
 
     selectTurnModel: async (sessionId, botId, backendId, modelId, effort, policy) => {
+      const client = get().client
       try {
         const prev = get().activeModelSelectionBySession[sessionId]
-        const res = await get().client.command({
+        const res = await client.command({
           op: 'select_turn_model',
           session_id: sessionId,
           bot_id: botId,
@@ -537,6 +538,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
           expected_rev: prev?.rev ?? 0,
           policy,
         })
+        if (get().client !== client) return null
         if (res.op === 'turn_model_selected') {
           set((s) => ({
             activeModelSelectionBySession: { ...s.activeModelSelectionBySession, [sessionId]: res.resolution },
@@ -545,7 +547,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         }
         return null
       } catch (err) {
-        notifyErr(err)
+        if (get().client === client) notifyErr(err)
         return null
       }
     },

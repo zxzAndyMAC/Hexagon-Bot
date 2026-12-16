@@ -5,6 +5,7 @@ import type {
   AuditEventCategory,
   AuditLogEntry,
   Bot,
+  CanonicalSessionSnapshot,
   CommandRequest,
   CommandResponse,
   ConfigBackupExport,
@@ -16,6 +17,7 @@ import type {
   QueryResponse,
   QuotaWindow,
   ServiceView,
+  SessionId,
   SkillManifestSummary,
   SlashCommandEntry,
   StorageBucketUsage,
@@ -35,6 +37,7 @@ import {
 } from '../client'
 import { demoSha256Hex } from '../demoW3Seed'
 import {
+  buildDemoArchivedSession,
   buildDemoThirdPartyNotices,
   buildInitialAuditLog,
   buildInitialBuckets,
@@ -47,6 +50,7 @@ export interface W34aDemoHost {
   nowMs: () => number
   nextId: (prefix: string) => string
   emit: (predicate: (topic: StreamTopic) => boolean, payload: StreamPayload) => void
+  sessions?: Map<SessionId, CanonicalSessionSnapshot>
   bots: Bot[]
   groups: Group[]
   services: ServiceView[]
@@ -77,6 +81,16 @@ export class DemoW34aController {
   constructor(host: W34aDemoHost) {
     this.host = host
     this.auditEntries = buildInitialAuditLog(host.nowMs())
+    if (host.sessions && !host.sessions.has('sess-demo-archived-1')) {
+      const boundSnap = [...host.sessions.values()].find((s) => s.summary.workspace.kind !== 'unbound')
+      const seededWorkspace = boundSnap?.summary.workspace ?? { kind: 'unbound' as const }
+      const archivedSnap = buildDemoArchivedSession(
+        host.nowMs(),
+        seededWorkspace,
+        host.bots[0]?.bot_id ?? 'bot-architect',
+      )
+      host.sessions.set(archivedSnap.summary.session_id, archivedSnap)
+    }
     this.upgrade = new W34aUpgradeSim({
       nowMs: host.nowMs,
       emit: host.emit,
