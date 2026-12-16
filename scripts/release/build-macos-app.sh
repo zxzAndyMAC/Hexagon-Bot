@@ -8,6 +8,7 @@ readonly CACHE_ROOT="/Volumes/HexagonBuildCache"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 readonly TCC_PLIST_HELPER="$SCRIPT_DIR/tcc-plist.py"
+readonly NOTICES_HELPER="$SCRIPT_DIR/generate-notices.py"
 
 OUTPUT_DIR=""
 VERSION=""
@@ -18,6 +19,7 @@ DRY_RUN=0
 PREBUILT_APP=""
 PREBUILT_DESKTOP=""
 PREBUILT_DAEMON=""
+PREBUILT_CLI=""
 ICON_PATH=""
 DO_NOTARIZE=0
 ALLOW_NON_CACHE_OUTPUT=0
@@ -39,6 +41,7 @@ Options:
   --prebuilt-app <dir>         Assembly-only mode reusing binaries/resources from an existing Hexagon.app (read-only)
   --prebuilt-desktop <path>    Assembly-only mode specifying prebuilt hex-desktop Mach-O binary
   --prebuilt-daemon <path>     Assembly-only mode specifying prebuilt hex-daemon Mach-O binary
+  --prebuilt-cli <path>        Assembly-only mode specifying prebuilt hex CLI Mach-O binary
   --icon <path>                Override .icns icon file path
   --notarize                   Submit signed bundle to Apple notarytool & staple (requires APPLE_SIGNING_IDENTITY + notary creds)
   --allow-non-cache-output     Permit --output-dir outside /Volumes/HexagonBuildCache/
@@ -117,6 +120,11 @@ while [[ $# -gt 0 ]]; do
       PREBUILT_DAEMON="$2"
       shift 2
       ;;
+    --prebuilt-cli)
+      [[ $# -ge 2 ]] || die "--prebuilt-cli requires a value"
+      PREBUILT_CLI="$2"
+      shift 2
+      ;;
     --icon)
       [[ $# -ge 2 ]] || die "--icon requires a value"
       ICON_PATH="$2"
@@ -175,21 +183,24 @@ require_cmd ditto
 require_cmd shasum
 require_cmd git
 [[ -f "$TCC_PLIST_HELPER" ]] || die "TCC plist helper not found: $TCC_PLIST_HELPER"
+[[ -f "$NOTICES_HELPER" ]] || die "Third-party notices helper not found: $NOTICES_HELPER"
 
 # Determine build mode.
 BUILD_MODE="workspace"
-if [[ -n "$PREBUILT_APP" || -n "$PREBUILT_DESKTOP" || -n "$PREBUILT_DAEMON" ]]; then
+if [[ -n "$PREBUILT_APP" || -n "$PREBUILT_DESKTOP" || -n "$PREBUILT_DAEMON" || -n "$PREBUILT_CLI" ]]; then
   BUILD_MODE="prebuilt"
   if [[ -n "$PREBUILT_APP" ]]; then
     [[ -d "$PREBUILT_APP" ]] || die "Prebuilt app not found: $PREBUILT_APP"
     [[ -z "$PREBUILT_DESKTOP" ]] && PREBUILT_DESKTOP="$PREBUILT_APP/Contents/MacOS/hex-desktop"
     [[ -z "$PREBUILT_DAEMON" ]] && PREBUILT_DAEMON="$PREBUILT_APP/Contents/MacOS/hex-daemon"
+    [[ -z "$PREBUILT_CLI" ]] && PREBUILT_CLI="$PREBUILT_APP/Contents/MacOS/hex"
     if [[ -z "$ICON_PATH" && -f "$PREBUILT_APP/Contents/Resources/icon.icns" ]]; then
       ICON_PATH="$PREBUILT_APP/Contents/Resources/icon.icns"
     fi
   fi
   [[ -n "$PREBUILT_DESKTOP" && -f "$PREBUILT_DESKTOP" ]] || die "Prebuilt hex-desktop binary not found: ${PREBUILT_DESKTOP:-<unset>}"
   [[ -n "$PREBUILT_DAEMON" && -f "$PREBUILT_DAEMON" ]] || die "Prebuilt hex-daemon binary not found: ${PREBUILT_DAEMON:-<unset>}"
+  [[ -n "$PREBUILT_CLI" && -f "$PREBUILT_CLI" ]] || die "Prebuilt hex CLI binary not found: ${PREBUILT_CLI:-<unset>}"
 else
   require_cmd cargo
   require_cmd npm
@@ -342,9 +353,12 @@ log "Icon:              ${ICON_PATH:-<none>}"
 if [[ "$BUILD_MODE" == "prebuilt" ]]; then
   log "Prebuilt desktop:  $PREBUILT_DESKTOP"
   log "Prebuilt daemon:   $PREBUILT_DAEMON"
+  log "Prebuilt CLI:      $PREBUILT_CLI"
 fi
 
-# Fail-closed validation of the single-source TCC Info.plist (runs in --dry-run too).
+# Fail-closed validation of lockfiles and single-source TCC Info.plist (runs in --dry-run too).
+[[ -f "$REPO_ROOT/Cargo.lock" && ! -L "$REPO_ROOT/Cargo.lock" ]] || die "Missing or symlinked Cargo.lock: $REPO_ROOT/Cargo.lock"
+[[ -f "$REPO_ROOT/ui/package-lock.json" && ! -L "$REPO_ROOT/ui/package-lock.json" ]] || die "Missing or symlinked ui/package-lock.json: $REPO_ROOT/ui/package-lock.json"
 python3 "$TCC_PLIST_HELPER" validate-source --source "$TCC_SOURCE_PLIST"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -399,7 +413,7 @@ sign_macho_binary() {
   codesign "${args[@]}" "$target"
 }
 
-# Helper: sign outer .app bundle WITHOUT --deep so nested hex-daemon stays byte-identical.
+# Helper: sign outer .app bundle WITHOUT --deep so nested hex-daemon and hex CLI stay byte-identical.
 sign_app_bundle() {
   local app_path="$1"
   local args=(--force)
@@ -457,8 +471,11 @@ python3 "$TCC_PLIST_HELPER" merge --source "$TCC_SOURCE_PLIST" --target "$INFO_P
 plutil -lint "$INFO_PLIST" >/dev/null
 python3 "$TCC_PLIST_HELPER" verify --source "$TCC_SOURCE_PLIST" --target "$INFO_PLIST" --label "staged-info-plist"
 
+APP_RESOURCES_DIR="$STAGED_APP/Contents/Resources"
 STAGED_DAEMON="$STAGED_APP/Contents/MacOS/hex-daemon"
+STAGED_CLI="$STAGED_APP/Contents/MacOS/hex"
 STAGED_DESKTOP="$STAGED_APP/Contents/MacOS/hex-desktop"
+STAGED_NOTICES="$APP_RESOURCES_DIR/THIRD-PARTY-NOTICES.json"
 
 if [[ "$BUILD_MODE" == "workspace" ]]; then
   log "Building embedded production frontend (ui/dist)..."
@@ -468,29 +485,41 @@ if [[ "$BUILD_MODE" == "workspace" ]]; then
   )
   [[ -f "$REPO_ROOT/ui/dist/index.html" ]] || die "Frontend build did not produce ui/dist/index.html"
 
-  log "Building release hex-daemon (arm64)..."
+  log "Building release hex-daemon & hex CLI binaries (arm64)..."
   (
     cd "$REPO_ROOT"
-    nice -n 15 cargo build -p hex-daemon --release --locked ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
+    nice -n 15 cargo build -p hex-daemon --bins --release --locked ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
   )
   BUILT_DAEMON="$RESOLVED_CARGO_TARGET_DIR/$CARGO_RELEASE_SUBDIR/hex-daemon"
+  BUILT_CLI="$RESOLVED_CARGO_TARGET_DIR/$CARGO_RELEASE_SUBDIR/hex"
   [[ -f "$BUILT_DAEMON" ]] || die "Built hex-daemon not found at: $BUILT_DAEMON"
+  [[ -f "$BUILT_CLI" ]] || die "Built hex CLI not found at: $BUILT_CLI"
 
   cp -f "$BUILT_DAEMON" "$STAGED_DAEMON"
   chmod 0755 "$STAGED_DAEMON"
   check_macho_hygiene "$STAGED_DAEMON"
 
-  log "Inside-out step 1: signing nested hex-daemon before pinning HEX_BUNDLED_DAEMON_SHA256..."
+  cp -f "$BUILT_CLI" "$STAGED_CLI"
+  chmod 0755 "$STAGED_CLI"
+  check_macho_hygiene "$STAGED_CLI"
+
+  log "Inside-out step 1: signing nested hex-daemon and hex CLI before pinning compile-time SHA-256..."
   sign_macho_binary "$STAGED_DAEMON" "${BUNDLE_ID}.daemon"
   chmod 0500 "$STAGED_DAEMON"
+  sign_macho_binary "$STAGED_CLI" "${BUNDLE_ID}.cli"
+  chmod 0555 "$STAGED_CLI"
 
   DAEMON_SHA256="$(shasum -a 256 "$STAGED_DAEMON" | awk '{print $1}')"
+  CLI_SHA256="$(shasum -a 256 "$STAGED_CLI" | awk '{print $1}')"
   log "Pinned HEX_BUNDLED_DAEMON_SHA256=$DAEMON_SHA256"
+  log "Pinned HEX_BUNDLED_CLI_SHA256=$CLI_SHA256"
 
   log "Building release hex-desktop (arm64, --features custom-protocol)..."
   (
     cd "$REPO_ROOT"
-    nice -n 15 env HEX_BUNDLED_DAEMON_SHA256="$DAEMON_SHA256" \
+    nice -n 15 env \
+      HEX_BUNDLED_DAEMON_SHA256="$DAEMON_SHA256" \
+      HEX_BUNDLED_CLI_SHA256="$CLI_SHA256" \
       cargo build -p hex-desktop --release --features custom-protocol --locked ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"}
   )
   BUILT_DESKTOP="$RESOLVED_CARGO_TARGET_DIR/$CARGO_RELEASE_SUBDIR/hex-desktop"
@@ -505,22 +534,44 @@ else
   chmod 0755 "$STAGED_DAEMON"
   check_macho_hygiene "$STAGED_DAEMON"
 
+  cp -f "$PREBUILT_CLI" "$STAGED_CLI"
+  chmod 0755 "$STAGED_CLI"
+  check_macho_hygiene "$STAGED_CLI"
+
   cp -f "$PREBUILT_DESKTOP" "$STAGED_DESKTOP"
   chmod 0755 "$STAGED_DESKTOP"
   check_macho_hygiene "$STAGED_DESKTOP"
 
-  log "Inside-out step 1: signing nested hex-daemon..."
+  log "Inside-out step 1: signing nested hex-daemon and hex CLI..."
   sign_macho_binary "$STAGED_DAEMON" "${BUNDLE_ID}.daemon"
   chmod 0500 "$STAGED_DAEMON"
+  sign_macho_binary "$STAGED_CLI" "${BUNDLE_ID}.cli"
+  chmod 0555 "$STAGED_CLI"
   DAEMON_SHA256="$(shasum -a 256 "$STAGED_DAEMON" | awk '{print $1}')"
+  CLI_SHA256="$(shasum -a 256 "$STAGED_CLI" | awk '{print $1}')"
 fi
+
+log "Generating deterministic THIRD-PARTY-NOTICES.json before outer bundle signing..."
+python3 "$NOTICES_HELPER" --repo-root "$REPO_ROOT" --output "$STAGED_NOTICES"
+chmod 0444 "$STAGED_NOTICES"
+python3 "$NOTICES_HELPER" --verify "$STAGED_NOTICES"
+THIRD_PARTY_NOTICES_SHA256="$(shasum -a 256 "$STAGED_NOTICES" | awk '{print $1}')"
+log "Sealed THIRD_PARTY_NOTICES_SHA256=$THIRD_PARTY_NOTICES_SHA256"
+
+# Enforce zero .wasm artifacts inside the staged app bundle before outer signing.
+WASM_FOUND="$(find "$STAGED_APP" -type f -name '*.wasm' 2>/dev/null || true)"
+[[ -z "$WASM_FOUND" ]] || die "Forbidden .wasm file(s) found inside staged app bundle: $WASM_FOUND"
 
 log "Inside-out step 2: signing outer Hexagon.app bundle ($SIGNING_MODE)..."
 sign_app_bundle "$STAGED_APP"
 
-# Verify nested hex-daemon was not mutated by outer bundle signing.
+# Verify nested hex-daemon, hex CLI, and THIRD-PARTY-NOTICES.json were not mutated by outer bundle signing.
 POST_DAEMON_SHA256="$(shasum -a 256 "$STAGED_DAEMON" | awk '{print $1}')"
 [[ "$POST_DAEMON_SHA256" == "$DAEMON_SHA256" ]] || die "hex-daemon digest changed during outer bundle signing!"
+POST_CLI_SHA256="$(shasum -a 256 "$STAGED_CLI" | awk '{print $1}')"
+[[ "$POST_CLI_SHA256" == "$CLI_SHA256" ]] || die "hex CLI digest changed during outer bundle signing!"
+POST_NOTICES_SHA256="$(shasum -a 256 "$STAGED_NOTICES" | awk '{print $1}')"
+[[ "$POST_NOTICES_SHA256" == "$THIRD_PARTY_NOTICES_SHA256" ]] || die "THIRD-PARTY-NOTICES.json digest changed during outer bundle signing!"
 
 log "Verifying bundle signature (codesign --verify --deep --strict)..."
 codesign --verify --deep --strict --verbose=2 "$STAGED_APP"
@@ -555,7 +606,7 @@ mv "$STAGED_APP" "$FINAL_APP"
 
 # Emit deterministic manifest.json (sorted keys, relative paths, zero volatile timestamps).
 MANIFEST_PATH="$OUTPUT_DIR/manifest.json"
-python3 - "$FINAL_APP" "$MANIFEST_PATH" "$VERSION" "$GIT_SHA" "$GIT_SHORT_SHA" "$GIT_DIRTY" "$BUNDLE_ID" "$BUILD_MODE" "$SIGNING_MODE" "${SIGNING_IDENTITY:--}" "$NOTARIZED" "$DAEMON_SHA256" <<'PY'
+python3 - "$FINAL_APP" "$MANIFEST_PATH" "$VERSION" "$GIT_SHA" "$GIT_SHORT_SHA" "$GIT_DIRTY" "$BUNDLE_ID" "$BUILD_MODE" "$SIGNING_MODE" "${SIGNING_IDENTITY:--}" "$NOTARIZED" "$DAEMON_SHA256" "$CLI_SHA256" "$THIRD_PARTY_NOTICES_SHA256" <<'PY'
 import hashlib, json, os, subprocess, sys
 from pathlib import Path
 
@@ -572,7 +623,9 @@ from pathlib import Path
     signing_identity,
     notarized_str,
     daemon_sha256,
-) = sys.argv[1:13]
+    cli_sha256,
+    notices_sha256,
+) = sys.argv[1:15]
 
 app_dir = Path(app_dir_str)
 allowed_prefixes = (
@@ -636,6 +689,15 @@ for root, dirs, files in os.walk(app_dir):
             })
 
 macho_binaries.sort(key=lambda item: item["path"])
+required_macho = {
+    "Contents/MacOS/hex",
+    "Contents/MacOS/hex-daemon",
+    "Contents/MacOS/hex-desktop",
+}
+present_macho = {item["path"] for item in macho_binaries}
+missing_macho = sorted(required_macho - present_macho)
+if missing_macho:
+    raise SystemExit(f"Required Mach-O binaries missing from manifest: {missing_macho}")
 
 cs_proc = subprocess.run(
     ["codesign", "-dvvv", str(app_dir)],
@@ -661,6 +723,7 @@ manifest = {
     "build_mode": build_mode,
     "bundle_identifier": bundle_id,
     "bundle_path": "Hexagon.app",
+    "bundled_cli_sha256": cli_sha256,
     "bundled_daemon_sha256": daemon_sha256,
     "git_dirty": git_dirty_str == "true",
     "git_sha": git_sha,
@@ -676,6 +739,7 @@ manifest = {
         "notarized": notarized_str == "true",
         "team_identifier": team_id,
     },
+    "third_party_notices_sha256": notices_sha256,
     "total_size_bytes": total_size_bytes,
     "version": version,
 }

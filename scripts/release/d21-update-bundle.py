@@ -58,6 +58,7 @@ DEFAULT_MAX_RECOVERY_ATTEMPTS = 3
 MANIFEST_SCHEMA_VERSION = 1
 UPGRADE_STATE_SCHEMA_VERSION = 1
 SIGNING_DOMAIN = "hexagon-d21-release-manifest-v1"
+ROOT_APP_DIR = "Hexagon.app"
 CACHE_ROOT = Path("/Volumes/HexagonBuildCache")
 
 # ---------------------------------------------------------------------------
@@ -259,6 +260,120 @@ def verify_rfc8032_vectors() -> None:
         flipped[0] ^= 0x01
         if ed25519_verify(expected_pub, msg, bytes(flipped)):
             raise AssertionError(f"RFC 8032 vector {idx} accepted tampered signature")
+        # Canonical S < L check: adding L (or setting S = L) must be rejected.
+        s_val = int.from_bytes(sig[32:], "little")
+        non_canon_s = s_val + _L
+        if non_canon_s < (1 << 256):
+            malleated = sig[:32] + non_canon_s.to_bytes(32, "little")
+            if ed25519_verify(expected_pub, msg, malleated):
+                raise AssertionError(f"RFC 8032 vector {idx} accepted non-canonical S >= L")
+        at_l_sig = sig[:32] + _L.to_bytes(32, "little")
+        if ed25519_verify(expected_pub, msg, at_l_sig):
+            raise AssertionError(f"RFC 8032 vector {idx} accepted S == L")
+
+
+# ---------------------------------------------------------------------------
+# Strict SemVer 2.0.0 & Upgrade Eligibility (aligned with hex-core/src/semver.rs)
+# ---------------------------------------------------------------------------
+
+
+def _parse_semver_num(part: str) -> int | None:
+    if not part or (len(part) > 1 and part.startswith("0")):
+        return None
+    if not all("0" <= ch <= "9" for ch in part):
+        return None
+    val = int(part)
+    if val >= (1 << 64):
+        return None
+    return val
+
+
+def _valid_semver_id(part: str) -> bool:
+    return bool(part) and all(
+        ("0" <= ch <= "9") or ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "-"
+        for ch in part
+    )
+
+
+def parse_semver(raw: str) -> tuple[int, int, int, bool, tuple[tuple[int, int | str], ...]]:
+    """Strict SemVer 2.0.0 parser returning total-order comparison key matching hex-core."""
+    if "+" in raw:
+        no_build, build = raw.split("+", 1)
+        if not all(_valid_semver_id(p) for p in build.split(".")):
+            raise ValueError(f"InvalidSemVer: {raw!r}")
+    else:
+        no_build = raw
+
+    if "-" in no_build:
+        core_str, pre_raw = no_build.split("-", 1)
+        if not pre_raw:
+            raise ValueError(f"InvalidSemVer: {raw!r}")
+    else:
+        core_str, pre_raw = no_build, None
+
+    core_parts = core_str.split(".")
+    if len(core_parts) != 3:
+        raise ValueError(f"InvalidSemVer: {raw!r}")
+    nums = [_parse_semver_num(p) for p in core_parts]
+    if any(n is None for n in nums):
+        raise ValueError(f"InvalidSemVer: {raw!r}")
+    major, minor, patch = nums[0], nums[1], nums[2]
+    assert major is not None and minor is not None and patch is not None
+
+    pre_ids: list[tuple[int, int | str]] = []
+    if pre_raw is not None:
+        for seg in pre_raw.split("."):
+            if not _valid_semver_id(seg):
+                raise ValueError(f"InvalidSemVer: {raw!r}")
+            if all("0" <= ch <= "9" for ch in seg):
+                n = _parse_semver_num(seg)
+                if n is None:
+                    raise ValueError(f"InvalidSemVer: {raw!r}")
+                pre_ids.append((0, n))
+            else:
+                pre_ids.append((1, seg))
+
+    return (major, minor, patch, len(pre_ids) == 0, tuple(pre_ids))
+
+
+def validate_upgrade_eligibility(
+    current_ver: str,
+    target_ver: str,
+    min_protocol_version: int,
+    current_protocol_version: int = PROTOCOL_VERSION,
+    last_rolled_back_ver: str | None = None,
+) -> tuple[bool, str]:
+    """Mirror crates/hex-core/src/upgrade_manifest.rs::validate_upgrade_eligibility."""
+    cur, tgt = current_ver.strip(), target_ver.strip()
+    try:
+        parsed_cur = parse_semver(cur)
+    except ValueError:
+        return False, f"InvalidCurrentVersion: {cur}"
+    try:
+        parsed_tgt = parse_semver(tgt)
+    except ValueError:
+        return False, f"InvalidTargetVersion: {tgt}"
+    if parsed_tgt <= parsed_cur:
+        return False, f"DowngradeOrSameVersion: current={cur} target={tgt}"
+    if not isinstance(min_protocol_version, int) or isinstance(min_protocol_version, bool) or min_protocol_version <= 0:
+        return False, f"InvalidMinProtocolVersion: {min_protocol_version}"
+    if min_protocol_version > current_protocol_version:
+        return (
+            False,
+            f"ProtocolVersionIncompatible: current={current_protocol_version} < min_required={min_protocol_version}",
+        )
+    if last_rolled_back_ver is not None:
+        rb = last_rolled_back_ver.strip()
+        if rb:
+            same = rb == tgt
+            if not same:
+                try:
+                    same = parse_semver(rb) == parsed_tgt
+                except ValueError:
+                    same = False
+            if same:
+                return False, f"TargetPreviouslyRolledBack: {tgt}"
+    return True, "OK"
 
 
 # ---------------------------------------------------------------------------
@@ -420,10 +535,32 @@ def load_public_key(path: Path) -> bytes:
 # ---------------------------------------------------------------------------
 
 
+def _parse_json_no_duplicate_keys(raw_text: str) -> Any:
+    """Strict JSON loader rejecting duplicate object keys (mirrors hex-core/src/lite_format.rs)."""
+
+    def _reject_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON object key: {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(raw_text, object_pairs_hook=_reject_dups)
+
+
 def canonical_signing_bytes(manifest_without_sig: dict[str, Any]) -> bytes:
     body = {k: v for k, v in manifest_without_sig.items() if k != "signature"}
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return SIGNING_DOMAIN.encode("ascii") + b"\n" + canonical
+
+
+def canonical_signing_bytes_from_json(raw_json: str) -> bytes:
+    """Canonicalize raw JSON manifest (rejecting duplicate keys, excluding `signature`)."""
+    doc = _parse_json_no_duplicate_keys(raw_json)
+    if not isinstance(doc, dict):
+        raise ValueError("Manifest JSON root must be an object")
+    return canonical_signing_bytes(doc)
 
 
 def sign_manifest(manifest_body: dict[str, Any], seed: bytes, pub: bytes) -> dict[str, Any]:
@@ -443,10 +580,14 @@ def verify_manifest_and_payload(
     payload_path: Path,
     trusted_public_key: bytes,
     current_protocol_version: int = PROTOCOL_VERSION,
+    current_version: str | None = None,
+    last_rolled_back_version: str | None = None,
+    validate_app_archive: bool = False,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Fail-closed verification returning (ok, reason_code_or_ok, parsed_manifest)."""
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw_text = manifest_path.read_text(encoding="utf-8")
+        manifest = _parse_json_no_duplicate_keys(raw_text)
     except Exception as exc:
         return False, f"InvalidManifestJson: {exc}", None
 
@@ -459,6 +600,10 @@ def verify_manifest_and_payload(
     version = manifest.get("version")
     if not isinstance(version, str) or not version.strip():
         return False, "InvalidVersion: version must be non-empty string", None
+    try:
+        parse_semver(version.strip())
+    except ValueError as exc:
+        return False, f"InvalidVersion: {exc}", None
 
     min_proto = manifest.get("min_protocol_version")
     if not isinstance(min_proto, int) or isinstance(min_proto, bool) or min_proto < 1:
@@ -469,6 +614,17 @@ def verify_manifest_and_payload(
             f"ProtocolVersionIncompatible: current={current_protocol_version} < min_required={min_proto}",
             None,
         )
+
+    if current_version is not None:
+        elig_ok, elig_msg = validate_upgrade_eligibility(
+            current_ver=current_version,
+            target_ver=version,
+            min_protocol_version=min_proto,
+            current_protocol_version=current_protocol_version,
+            last_rolled_back_ver=last_rolled_back_version,
+        )
+        if not elig_ok:
+            return False, elig_msg, None
 
     pub_hex = manifest.get("public_key_hex")
     if not isinstance(pub_hex, str) or not hmac.compare_digest(pub_hex.lower(), trusted_public_key.hex()):
@@ -517,6 +673,14 @@ def verify_manifest_and_payload(
             None,
         )
 
+    if validate_app_archive:
+        comp = payload_meta.get("compression")
+        if comp not in ("zst", "gz"):
+            return False, f"InvalidArchiveLayout: unsupported compression {comp!r}", None
+        arc_ok, arc_msg = validate_archive_safety(payload_path, comp, required_root=ROOT_APP_DIR)
+        if not arc_ok:
+            return False, f"InvalidArchiveLayout: {arc_msg}", None
+
     return True, "OK", manifest
 
 
@@ -525,7 +689,101 @@ def verify_manifest_and_payload(
 # ---------------------------------------------------------------------------
 
 
+def validate_archive_path(
+    raw: str,
+    *,
+    is_dir: bool,
+    required_root: str | None = ROOT_APP_DIR,
+) -> list[str]:
+    """Mirror crates/hex-daemon/src/upgrade/verify.rs::validate_archive_path."""
+    if not raw or "\x00" in raw or "\\" in raw or raw.startswith("/") or (not is_dir and raw.endswith("/")):
+        raise ValueError(f"Unsafe archive entry path: {raw!r}")
+    trimmed = raw.rstrip("/") if is_dir else raw
+    comps = trimmed.split("/")
+    if not comps or any(seg in ("", ".", "..") for seg in comps):
+        raise ValueError(f"Path traversal or empty segment in archive entry: {raw!r}")
+    if required_root is not None:
+        if comps[0] != required_root or (not is_dir and len(comps) < 2):
+            raise ValueError(
+                f"Archive entry must live under single root {required_root}/: {raw!r}"
+            )
+    return comps
+
+
+def validate_archive_symlink(entry_comps: list[str], target: str) -> None:
+    """Mirror crates/hex-daemon/src/upgrade/verify.rs::validate_archive_symlink."""
+    if len(entry_comps) < 2 or not target or "\x00" in target or "\\" in target or target.startswith("/"):
+        raise ValueError(f"Unsafe symlink target {target!r} for {'/'.join(entry_comps)!r}")
+    depth = len(entry_comps) - 1
+    seen_normal = False
+    for seg in target.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not seen_normal and depth > 1:
+                depth -= 1
+            else:
+                raise ValueError(f"Symlink escapes root ({target!r}) for {'/'.join(entry_comps)!r}")
+        else:
+            seen_normal = True
+    if depth < 1:
+        raise ValueError(f"Symlink escapes root ({target!r}) for {'/'.join(entry_comps)!r}")
+
+
+def validate_archive_safety(
+    archive_path: Path,
+    compression: str,
+    *,
+    required_root: str | None = ROOT_APP_DIR,
+) -> tuple[bool, str]:
+    """Validate `.tar.zst` / `.tar.gz` member layout against hex-daemon extract.rs invariants."""
+    try:
+        if compression == "zst":
+            zstd_bin = shutil.which("zstd")
+            if not zstd_bin:
+                return False, "zstd binary missing for archive inspection"
+            raw_tar = subprocess.check_output([zstd_bin, "-dc", str(archive_path)])
+            tf_ctx = tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:")
+        elif compression == "gz":
+            tf_ctx = tarfile.open(archive_path, mode="r:gz")
+        else:
+            return False, f"Unsupported compression: {compression}"
+
+        entries = 0
+        with tf_ctx as tf:
+            for member in tf.getmembers():
+                entries += 1
+                if member.islnk():
+                    return False, f"Forbidden hardlink entry: {member.name!r}"
+                if member.isfifo() or member.ischr() or member.isblk() or member.isdev():
+                    return False, f"Forbidden device/FIFO entry: {member.name!r}"
+                if member.isdir():
+                    if member.size != 0:
+                        return False, f"Directory entry has non-zero size: {member.name!r}"
+                    validate_archive_path(member.name, is_dir=True, required_root=required_root)
+                elif member.isfile():
+                    validate_archive_path(member.name, is_dir=False, required_root=required_root)
+                elif member.issym():
+                    if member.size != 0:
+                        return False, f"Symlink entry has non-zero size: {member.name!r}"
+                    comps = validate_archive_path(member.name, is_dir=False, required_root=required_root)
+                    validate_archive_symlink(comps, member.linkname)
+                else:
+                    return False, f"Unsupported tar member type ({member.type!r}): {member.name!r}"
+        if entries == 0:
+            return False, "Archive is empty"
+    except Exception as exc:
+        return False, str(exc)
+    return True, "OK"
+
+
 def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
+    if info.islnk():
+        raise ValueError(f"Refusing to pack hardlink into update archive: {info.name!r}")
+    if info.isfifo() or info.ischr() or info.isblk() or info.isdev():
+        raise ValueError(f"Refusing to pack device/FIFO into update archive: {info.name!r}")
+    if not (info.isfile() or info.isdir() or info.issym()):
+        raise ValueError(f"Refusing unsupported file type ({info.type!r}) in update archive: {info.name!r}")
     info.uid = 0
     info.gid = 0
     info.uname = ""
@@ -539,10 +797,19 @@ def build_deterministic_archive(
     output_dir: Path,
     version: str,
     compression: str = "auto",
+    *,
+    require_app_root: bool = False,
 ) -> tuple[Path, str, str, int, str]:
     """Create deterministic .tar.zst or .tar.gz archive from source file or directory."""
     if not source.exists():
         raise SystemExit(f"Source path not found: {source}")
+    if source.is_symlink():
+        raise SystemExit(f"Refusing symlink archive root source: {source}")
+    enforce_root = require_app_root or (source.is_dir() and source.name.endswith(".app"))
+    if enforce_root and (not source.is_dir() or source.name != ROOT_APP_DIR):
+        raise SystemExit(
+            f"App update bundle source must be a directory named {ROOT_APP_DIR!r}, got: {source.name!r}"
+        )
 
     zstd_bin = shutil.which("zstd")
     if compression == "auto":
@@ -566,19 +833,32 @@ def build_deterministic_archive(
     tmp_tar = Path(tmp_tar_str)
     tmp_out = output_dir / f".{archive_name}.{os.getpid()}.tmp"
     try:
-        with tarfile.open(tmp_tar, mode="w", format=tarfile.PAX_FORMAT) as tf:
-            if source.is_file() or source.is_symlink():
+        with tarfile.open(tmp_tar, mode="w", format=tarfile.PAX_FORMAT, dereference=False) as tf:
+            if source.is_file():
                 tf.add(source, arcname=source.name, recursive=False, filter=_tar_filter)
             else:
                 root_name = source.name
                 tf.add(source, arcname=root_name, recursive=False, filter=_tar_filter)
-                for walk_root, dirs, files in os.walk(source):
+                for walk_root, dirs, files in os.walk(source, followlinks=False):
                     dirs.sort()
                     files.sort()
                     for entry in dirs + files:
                         full = Path(walk_root) / entry
                         rel = Path(root_name) / full.relative_to(source)
-                        tf.add(full, arcname=rel.as_posix(), recursive=False, filter=_tar_filter)
+                        arcname = rel.as_posix()
+                        st = full.lstat()
+                        is_dir = stat.S_ISDIR(st.st_mode)
+                        is_sym = stat.S_ISLNK(st.st_mode)
+                        if not (is_dir or is_sym or stat.S_ISREG(st.st_mode)):
+                            raise ValueError(f"Refusing special file in archive source: {arcname!r}")
+                        comps = validate_archive_path(
+                            arcname,
+                            is_dir=is_dir,
+                            required_root=ROOT_APP_DIR if enforce_root else None,
+                        )
+                        if is_sym:
+                            validate_archive_symlink(comps, os.readlink(full))
+                        tf.add(full, arcname=arcname, recursive=False, filter=_tar_filter)
 
         uncompressed_sha, _ = sha256_file(tmp_tar)
 
@@ -596,6 +876,14 @@ def build_deterministic_archive(
 
         os.replace(tmp_out, archive_path)
         fsync_dir(output_dir)
+        arc_ok, arc_msg = validate_archive_safety(
+            archive_path,
+            chosen,
+            required_root=ROOT_APP_DIR if enforce_root else None,
+        )
+        if not arc_ok:
+            archive_path.unlink(missing_ok=True)
+            raise ValueError(f"Packed archive failed safety audit: {arc_msg}")
         payload_sha, payload_size = sha256_file(archive_path)
         return archive_path, chosen, payload_sha, payload_size, uncompressed_sha
     finally:
@@ -1219,6 +1507,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         output_dir=output_dir,
         version=args.version,
         compression=args.compression,
+        require_app_root=source.is_dir(),
     )
     manifest_body = {
         "arch": "arm64",
@@ -1318,11 +1607,292 @@ def cmd_smoke(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_self_test(_args: argparse.Namespace) -> int:
+def _write_synthetic_tar(archive_path: Path, compression: str, members: list[tuple[tarfile.TarInfo, bytes | None]]) -> None:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tf:
+        for info, data in members:
+            if data is not None:
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            else:
+                tf.addfile(info)
+    raw_tar = buf.getvalue()
+    if compression == "zst":
+        zstd_bin = shutil.which("zstd")
+        assert zstd_bin is not None
+        raw_tar_path = archive_path.with_suffix(".raw.tar")
+        try:
+            raw_tar_path.write_bytes(raw_tar)
+            subprocess.run(
+                [zstd_bin, "-q", "-f", "-3", "-T1", "--no-check", "-o", str(archive_path), str(raw_tar_path)],
+                check=True,
+            )
+        finally:
+            raw_tar_path.unlink(missing_ok=True)
+    else:
+        with gzip.open(archive_path, "wb") as gz:
+            gz.write(raw_tar)
+
+
+def run_self_test() -> None:
+    """Comprehensive pure-local self-test (in-memory + TMPDIR only, 0 network, 0 external cache)."""
+    # 1. RFC 8032 Section 7.1 vectors 1-3 + canonical S < L enforcement.
     verify_rfc8032_vectors()
     assert required_snapshot_disk_bytes(3) == 8
     assert required_snapshot_disk_bytes(1000) == 2500
-    print("SELF_TEST_OK: RFC 8032 vectors 1-3 + SnapshotPrecheck 2.5x ceiling verified")
+
+    # 2. Cross-language canonical signing bytes matching crates/hex-core/tests/w34a_core_invariants.rs verbatim.
+    expected_v1 = (
+        "hexagon-d21-release-manifest-v1\n"
+        '{"arch":"arm64","channel":"stable","max_protocol_version":1,"min_protocol_version":1,'
+        '"os":"macos","payload":{"compression":"zst","filename":"hexagon-2.0.0-macos-arm64.tar.zst",'
+        '"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size_bytes":123456,'
+        '"uncompressed_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},'
+        '"public_key_hex":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",'
+        '"schema_version":1,"version":"2.0.0"}'
+    ).encode("utf-8")
+    v1_doc = {
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "version": "2.0.0",
+        "channel": "stable",
+        "os": "macos",
+        "arch": "arm64",
+        "min_protocol_version": 1,
+        "max_protocol_version": 1,
+        "public_key_hex": "c" * 64,
+        "payload": {
+            "compression": "zst",
+            "filename": "hexagon-2.0.0-macos-arm64.tar.zst",
+            "sha256": "a" * 64,
+            "size_bytes": 123456,
+            "uncompressed_sha256": "b" * 64,
+        },
+        "signature": {
+            "algorithm": "ed25519-rfc8032",
+            "domain": SIGNING_DOMAIN,
+            "signature_hex": "d" * 128,
+        },
+    }
+    got_v1 = canonical_signing_bytes(v1_doc)
+    assert got_v1 == expected_v1, f"V1 canonical bytes mismatch: {got_v1!r} != {expected_v1!r}"
+
+    expected_v2 = (
+        "hexagon-d21-release-manifest-v1\n"
+        '{"arch":"arm64","channel":"beta","min_protocol_version":1,"os":"macos",'
+        '"payload":{"format":"tar.zst",'
+        '"sha256":"1111111111111111111111111111111111111111111111111111111111111111",'
+        '"size_bytes":42,"url":"https://releases.hexagon.dev/v2.1.0.tar.zst"},'
+        '"published_at_ms":1765800000000,'
+        '"release_notes":["Fix \\"quote\\" & \\\\slash","\\u70ed\\u5347\\u7ea7 \\ud83d\\ude80"],'
+        '"schema_version":1,"version":"2.1.0-rc.1"}'
+    ).encode("utf-8")
+    v2_doc = {
+        "schema_version": 1,
+        "version": "2.1.0-rc.1",
+        "channel": "beta",
+        "os": "macos",
+        "arch": "arm64",
+        "min_protocol_version": 1,
+        "published_at_ms": 1765800000000,
+        "release_notes": ['Fix "quote" & \\slash', "\u70ed\u5347\u7ea7 \U0001f680"],
+        "payload": {
+            "format": "tar.zst",
+            "sha256": "1" * 64,
+            "size_bytes": 42,
+            "url": "https://releases.hexagon.dev/v2.1.0.tar.zst",
+        },
+    }
+    got_v2 = canonical_signing_bytes(v2_doc)
+    assert got_v2 == expected_v2, f"V2 canonical bytes mismatch: {got_v2!r} != {expected_v2!r}"
+
+    # Permuted key order + extra whitespace + mutated signature must match V1 byte-for-byte.
+    permuted_json = (
+        '{\n'
+        '  "version": "2.0.0",\n'
+        '  "signature": {"algorithm": "tampered", "domain": "x", "signature_hex": "00"},\n'
+        '  "schema_version": 1,\n'
+        '  "public_key_hex": "' + ("c" * 64) + '",\n'
+        '  "payload": {\n'
+        '    "uncompressed_sha256": "' + ("b" * 64) + '",\n'
+        '    "size_bytes": 123456,\n'
+        '    "sha256": "' + ("a" * 64) + '",\n'
+        '    "filename": "hexagon-2.0.0-macos-arm64.tar.zst",\n'
+        '    "compression": "zst"\n'
+        '  },\n'
+        '  "os": "macos",\n'
+        '  "min_protocol_version": 1,\n'
+        '  "max_protocol_version": 1,\n'
+        '  "channel": "stable",\n'
+        '  "arch": "arm64"\n'
+        '}'
+    )
+    assert canonical_signing_bytes_from_json(permuted_json) == got_v1
+
+    # Deterministic Ed25519 signature over cross-language golden vector V1 using RFC 8032 seed 1.
+    det_seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    det_pub = ed25519_public_from_seed(det_seed)
+    v1_sig = ed25519_sign(det_seed, got_v1)
+    assert ed25519_verify(det_pub, got_v1, v1_sig), "Golden V1 Ed25519 signature verify failed"
+    assert not ed25519_verify(det_pub, got_v1 + b" ", v1_sig), "Golden V1 accepted mutated bytes"
+
+    # Duplicate JSON keys must fail closed (mirrors r2_upgrade_manifest_rejects_duplicate_json_keys_fail_closed).
+    dup_json = '{"schema_version":1,"version":"2.0.0","version":"2.0.1"}'
+    try:
+        canonical_signing_bytes_from_json(dup_json)
+        raise AssertionError("Duplicate JSON key was not rejected")
+    except ValueError:
+        pass
+
+    # 3. Upgrade eligibility (anti-downgrade, rollback refusal, protocol compatibility).
+    assert validate_upgrade_eligibility("1.0.0", "2.0.0", 1, 1, None)[0]
+    assert not validate_upgrade_eligibility("2.0.0", "1.9.9", 1, 1, None)[0]
+    assert not validate_upgrade_eligibility("2.0.0", "2.0.0", 1, 1, None)[0]
+    assert not validate_upgrade_eligibility("1.0.0", "2.0.0", 2, 1, None)[0]
+    assert not validate_upgrade_eligibility("1.0.0", "2.0.0", 1, 1, "2.0.0")[0]
+
+    # 4. Pack/verify + tamper fail-closed + single-root Hexagon.app/ & malicious archive rejection in TMPDIR.
+    tmp_root = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+    sandbox = Path(tempfile.mkdtemp(prefix=f"d21-selftest-{os.getpid()}-", dir=str(tmp_root)))
+    try:
+        app_src = sandbox / ROOT_APP_DIR
+        (app_src / "Contents" / "MacOS").mkdir(parents=True, mode=0o755)
+        (app_src / "Contents" / "Resources").mkdir(parents=True, mode=0o755)
+        (app_src / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        (app_src / "Contents" / "MacOS" / "hex-desktop").write_bytes(b"mock-desktop-binary")
+        (app_src / "Contents" / "MacOS" / "hex-daemon").write_bytes(b"mock-daemon-binary")
+        (app_src / "Contents" / "MacOS" / "hex").write_bytes(b"mock-cli-binary")
+        os.symlink("../Info.plist", app_src / "Contents" / "Resources" / "info-link.plist")
+
+        out_dir = sandbox / "out"
+        arc_path, chosen_comp, p_sha, p_size, uncomp_sha = build_deterministic_archive(
+            source=app_src,
+            output_dir=out_dir,
+            version="2.0.0",
+            compression="auto",
+            require_app_root=True,
+        )
+        signed = sign_manifest(
+            {
+                "arch": "arm64",
+                "channel": "stable",
+                "max_protocol_version": PROTOCOL_VERSION,
+                "min_protocol_version": MIN_SUPPORTED_PROTOCOL_VERSION,
+                "os": "macos",
+                "payload": {
+                    "compression": chosen_comp,
+                    "filename": arc_path.name,
+                    "sha256": p_sha,
+                    "size_bytes": p_size,
+                    "uncompressed_sha256": uncomp_sha,
+                },
+                "schema_version": MANIFEST_SCHEMA_VERSION,
+                "version": "2.0.0",
+            },
+            det_seed,
+            det_pub,
+        )
+        m_path = out_dir / "release-manifest.json"
+        atomic_write_bytes(m_path, (json.dumps(signed, indent=2, sort_keys=True) + "\n").encode("utf-8"), mode=0o644)
+
+        # Positive full verification (including single-root Hexagon.app/ archive layout).
+        ok, msg, _ = verify_manifest_and_payload(
+            m_path,
+            arc_path,
+            det_pub,
+            current_protocol_version=PROTOCOL_VERSION,
+            current_version="1.0.0",
+            validate_app_archive=True,
+        )
+        assert ok, f"Valid Hexagon.app archive failed verification: {msg}"
+
+        # 1-byte payload flip -> DigestMismatch.
+        bad_payload = sandbox / f"tampered.tar.{chosen_comp}"
+        p_mut = bytearray(arc_path.read_bytes())
+        p_mut[len(p_mut) // 2] ^= 0x01
+        bad_payload.write_bytes(bytes(p_mut))
+        ok_p, msg_p, _ = verify_manifest_and_payload(m_path, bad_payload, det_pub)
+        assert not ok_p and "DigestMismatch" in msg_p, f"Payload flip not rejected: {msg_p}"
+
+        # 1-byte manifest flip -> SignatureInvalid.
+        bad_man = sandbox / "tampered-manifest.json"
+        m_mut = bytearray(m_path.read_bytes())
+        idx = m_mut.find(b'"2.0.0"')
+        assert idx != -1
+        m_mut[idx + 5] ^= 0x01
+        bad_man.write_bytes(bytes(m_mut))
+        ok_m, msg_m, _ = verify_manifest_and_payload(bad_man, arc_path, det_pub)
+        assert not ok_m and "SignatureInvalid" in msg_m, f"Manifest flip not rejected: {msg_m}"
+
+        # Bad signature / wrong pubkey -> SignatureInvalid.
+        wrong_pub = ed25519_public_from_seed(bytes([0x42] * 32))
+        ok_k, msg_k, _ = verify_manifest_and_payload(m_path, arc_path, wrong_pub)
+        assert not ok_k and "SignatureInvalid" in msg_k, f"Wrong pubkey not rejected: {msg_k}"
+
+        # Downgrade & protocol rejection.
+        ok_dg, msg_dg, _ = verify_manifest_and_payload(
+            m_path, arc_path, det_pub, current_version="2.0.0"
+        )
+        assert not ok_dg and "DowngradeOrSameVersion" in msg_dg, f"Downgrade not rejected: {msg_dg}"
+
+        ok_pr, msg_pr, _ = verify_manifest_and_payload(
+            m_path, arc_path, det_pub, current_protocol_version=0
+        )
+        assert not ok_pr and "ProtocolVersionIncompatible" in msg_pr, f"Protocol mismatch not rejected: {msg_pr}"
+
+        # Malicious archive layout rejection suite.
+        bad_cases: list[tuple[str, list[tuple[tarfile.TarInfo, bytes | None]]]] = []
+        ti_trav = tarfile.TarInfo("Hexagon.app/../../evil")
+        bad_cases.append(("path-traversal", [(ti_trav, b"evil")]))
+
+        ti_abs = tarfile.TarInfo("/etc/passwd")
+        bad_cases.append(("absolute-path", [(ti_abs, b"evil")]))
+
+        ti_root = tarfile.TarInfo("Other.app/Contents/Info.plist")
+        bad_cases.append(("wrong-root", [(ti_root, b"<plist/>")]))
+
+        ti_lnk = tarfile.TarInfo("Hexagon.app/Contents/hardlink")
+        ti_lnk.type = tarfile.LNKTYPE
+        ti_lnk.linkname = "Hexagon.app/Contents/Info.plist"
+        bad_cases.append(("hardlink", [(ti_lnk, None)]))
+
+        ti_fifo = tarfile.TarInfo("Hexagon.app/Contents/pipe")
+        ti_fifo.type = tarfile.FIFOTYPE
+        bad_cases.append(("fifo", [(ti_fifo, None)]))
+
+        ti_dev = tarfile.TarInfo("Hexagon.app/Contents/dev")
+        ti_dev.type = tarfile.CHRTYPE
+        bad_cases.append(("char-device", [(ti_dev, None)]))
+
+        ti_sym = tarfile.TarInfo("Hexagon.app/Contents/escape")
+        ti_sym.type = tarfile.SYMTYPE
+        ti_sym.linkname = "../../outside"
+        bad_cases.append(("escaping-symlink", [(ti_sym, None)]))
+
+        for case_name, members in bad_cases:
+            mal_arc = sandbox / f"mal-{case_name}.tar.{chosen_comp}"
+            _write_synthetic_tar(mal_arc, chosen_comp, members)
+            arc_ok, arc_reason = validate_archive_safety(mal_arc, chosen_comp, required_root=ROOT_APP_DIR)
+            assert not arc_ok, f"Malicious archive case {case_name!r} was not rejected!"
+            assert arc_reason
+
+        print(
+            "SELF_TEST_OK: "
+            f"schema_version={MANIFEST_SCHEMA_VERSION} "
+            f"domain={SIGNING_DOMAIN} "
+            f"compression={chosen_comp} "
+            f"rfc8032_vectors=3+canonical_S<L "
+            f"rust_cross_vectors=V1+V2+permuted+dup_key_reject "
+            f"v1_golden_sig_prefix={v1_sig.hex()[:16]} "
+            f"tamper_reject=payload+manifest+pubkey+downgrade+protocol "
+            f"archive_reject={len(bad_cases)}/{len(bad_cases)} "
+            f"snapshot_2_5x=OK"
+        )
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def cmd_self_test(_args: argparse.Namespace) -> int:
+    run_self_test()
     return 0
 
 
@@ -1330,7 +1900,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="D21 Ed25519-signed update bundler, offline verifier, and atomic-swap smoke tool."
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run pure-local RFC 8032, Rust cross-vector, tamper, and archive-safety self-test in TMPDIR",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_kg = sub.add_parser("keygen", help="Generate ephemeral Ed25519 keypair strictly outside any Git repo")
     p_kg.add_argument("--private-key", required=True, help="Output path for private key JSON (mode 0600)")
@@ -1369,6 +1944,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "self_test", False):
+        return cmd_self_test(args)
+    if not args.command:
+        parser.error("the following arguments are required: command (or --self-test)")
     return args.func(args)
 
 
