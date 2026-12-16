@@ -50,6 +50,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         session_ops::init(db)?;
         drafts::init(db)?;
         upgrade_ops::init(db)?;
+        audit::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -277,6 +278,14 @@ impl Kernel {
                         | C::PrepareAppUpdateRestart {
                             host_approval_receipt_id: Some(id),
                             ..
+                        }
+                        | C::ApplyConfigBackupImport {
+                            host_approval_receipt_id: Some(id),
+                            ..
+                        }
+                        | C::ApplyEcosystemImport {
+                            host_approval_receipt_id: Some(id),
+                            ..
                         } => Some(id.clone()),
                         _ => None,
                     };
@@ -333,16 +342,21 @@ impl Kernel {
         io.transmit(&encoded)
     }
 }
+mod audit;
 mod browser;
 pub(in crate::transport) mod cli_sock;
+mod config_backup;
 pub(crate) mod context;
 pub mod drafts;
+mod ecosystem_import;
 mod group_tasks;
 mod history_search;
 mod media;
 mod resources;
 mod session_ops;
 mod settings;
+mod slash_commands;
+mod storage;
 mod upgrade_ops;
 mod workspace_policy;
 mod worktrees;
@@ -466,12 +480,23 @@ impl Kernel {
             Q::CheckAppUpdate => self.check_app_update(),
             Q::GetUiResumeState => upgrade_ops::get_ui_resume_state(&self.store),
             Q::RefreshQuotaWindows { backend_id } => self.refresh_quota_windows(backend_id),
-            Q::GetStorageSummary
-            | Q::QueryAuditLog { .. }
-            | Q::ExportConfigBackup
-            | Q::PreviewConfigBackupImport { .. }
-            | Q::ScanEcosystemConfigs { .. }
-            | Q::ListSlashCommands { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
+            Q::GetStorageSummary => self.storage_summary(),
+            Q::QueryAuditLog {
+                filter,
+                before_ms,
+                limit,
+            } => self.query_audit_log(filter, before_ms, limit),
+            Q::ExportConfigBackup => self.export_config_backup(),
+            Q::PreviewConfigBackupImport { payload_json, mode } => {
+                self.preview_config_backup_import(payload_json, mode)
+            }
+            Q::ScanEcosystemConfigs { workspace_scope_id } => {
+                self.scan_ecosystem_configs(s, workspace_scope_id)
+            }
+            Q::ListSlashCommands {
+                workspace_scope_id,
+                bot_id,
+            } => self.list_slash_commands(s, workspace_scope_id, bot_id),
             Q::ListRecoveryCheckpoints { include_terminal } => self
                 .store
                 .db
@@ -585,10 +610,47 @@ impl Kernel {
                     host_approval_receipt_id,
                 );
             }
-            C::CleanStorage { .. }
-            | C::ApplyConfigBackupImport { .. }
-            | C::ApplyEcosystemImport { .. }
-            | C::ExpandSlashCommand { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            C::CleanStorage { targets } => return self.clean_storage(targets),
+            C::ApplyConfigBackupImport {
+                payload_json,
+                mode,
+                host_approval_receipt_id,
+            } => {
+                return self.apply_config_backup_import(
+                    s,
+                    payload_json,
+                    mode,
+                    host_approval_receipt_id,
+                );
+            }
+            C::ApplyEcosystemImport {
+                workspace_scope_id,
+                selected_item_ids,
+                overwrite_conflicts,
+                host_approval_receipt_id,
+            } => {
+                return self.apply_ecosystem_import(
+                    s,
+                    workspace_scope_id,
+                    selected_item_ids,
+                    overwrite_conflicts,
+                    host_approval_receipt_id,
+                );
+            }
+            C::ExpandSlashCommand {
+                workspace_scope_id,
+                bot_id,
+                command,
+                raw_arguments,
+            } => {
+                return self.expand_slash_command(
+                    s,
+                    workspace_scope_id,
+                    bot_id,
+                    command,
+                    raw_arguments,
+                );
+            }
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }

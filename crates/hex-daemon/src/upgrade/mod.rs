@@ -448,6 +448,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "session_drafts",
         "draft_blob_gc_candidates",
         "ui_resume_state",
+        "app_audit_events",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);
@@ -848,6 +849,22 @@ pub(crate) fn last_rolled_back_version(run: &Path) -> Option<String> {
             last_rolled_back_ver,
             ..
         } => last_rolled_back_ver,
+        _ => None,
+    }
+}
+
+/// Returns the snapshot directory name referenced by `upgrade-state.json` when active or awaiting rollback.
+pub(crate) fn active_snapshot_dir(run: &Path) -> Option<String> {
+    let bytes = read(&run.join("upgrade-state.json")).ok()?;
+    let state: State = serde_json::from_slice(&bytes).ok()?;
+    if state.schema_version != 1 {
+        return None;
+    }
+    match state.phase {
+        Phase::TrialPrepared { snapshot_dir, .. } => Some(snapshot_dir),
+        Phase::Idle {
+            last_outcome: Some(Outcome::RolledBack { snapshot_dir, .. }),
+        } => Some(snapshot_dir),
         _ => None,
     }
 }

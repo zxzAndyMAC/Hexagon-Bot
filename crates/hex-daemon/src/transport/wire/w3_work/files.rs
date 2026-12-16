@@ -166,6 +166,21 @@ impl Kernel {
         if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
             return Err(Error::Denied);
         }
+        if matches!(path, "" | ".") {
+            let dir = root.dir(None)?;
+            let meta = dir.metadata()?;
+            if !meta.is_dir() {
+                return Err(Error::Denied);
+            }
+            let canonical_path = root.path.clone();
+            self.store.db.call(move |db| root.check(db))?;
+            return Ok(crate::transport::Reply::WorkspaceTargetResolved {
+                canonical_path,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                is_dir: true,
+            });
+        }
         check_shield(&hex_core::PrivacyShield::absent(), path, false)?;
         let mut ancestor = String::new();
         if let Some((parent_rel, _)) = path.rsplit_once('/') {

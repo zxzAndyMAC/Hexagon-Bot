@@ -196,9 +196,12 @@ impl Kernel {
             Q::GetUsageReport { window, dimension } => Ok(R::UsageReport {
                 report: Box::new(self.usage(window, dimension)?),
             }),
-            Q::GetStorageSummary | Q::QueryAuditLog { .. } => {
-                Err(Error::Rpc(ErrorCode::Unsupported))
-            }
+            Q::GetStorageSummary => self.storage_summary(),
+            Q::QueryAuditLog {
+                filter,
+                before_ms,
+                limit,
+            } => self.query_audit_log(filter, before_ms, limit),
             _ => Err(Error::Denied),
         }
     }

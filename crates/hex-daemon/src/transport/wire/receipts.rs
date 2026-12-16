@@ -129,6 +129,61 @@ impl Kernel {
         }
         Ok(())
     }
+    pub(super) fn approve_config_backup_import(
+        &self,
+        s: &Session,
+        receipt: &ApprovalReceiptId,
+        payload_json: &str,
+        mode: ConfigImportMode,
+        preview: &ConfigImportPreview,
+    ) -> Result<()> {
+        let a = self.consume_approval(s, receipt, None)?;
+        let payload_sha = hex_core::sha256(payload_json.as_bytes()).to_hex();
+        let want_resource = digest(preview)?;
+        let want_decision = digest(&("ApplyConfigBackupImport", &payload_sha, mode))?;
+        if a.kind != "ApplyConfigBackupImport"
+            || a.target != payload_sha
+            || a.expected != payload_sha
+            || a.resource != want_resource
+            || a.inner != want_resource
+            || a.decision != want_decision
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+    pub(super) fn approve_ecosystem_import(
+        &self,
+        s: &Session,
+        receipt: &ApprovalReceiptId,
+        workspace_scope_id: &Option<WorkspaceScopeId>,
+        selected_item_ids: &[String],
+        overwrite_conflicts: bool,
+        selected_items: &[EcosystemImportItem],
+    ) -> Result<()> {
+        let a = self.consume_approval(s, receipt, workspace_scope_id.clone())?;
+        let want_resource = digest(&selected_items)?;
+        let want_target = hex_core::ContentDigest::from_bytes(want_resource).to_hex();
+        let want_expected = workspace_scope_id
+            .as_ref()
+            .map_or("global", |id| id.as_str());
+        let want_decision = digest(&(
+            "ApplyEcosystemImport",
+            workspace_scope_id,
+            selected_item_ids,
+            overwrite_conflicts,
+        ))?;
+        if a.kind != "ApplyEcosystemImport"
+            || a.target != want_target
+            || a.expected != want_expected
+            || a.resource != want_resource
+            || a.inner != want_resource
+            || a.decision != want_decision
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
     pub(super) fn approve_update(
         &self,
         s: &Session,

@@ -286,19 +286,27 @@ impl Logs {
         self.enabled.store(enabled, Ordering::Release);
         Ok(CommandResponse::DebugLoggingUpdated { enabled })
     }
-    pub(in crate::transport) fn clear(
+    pub(in crate::transport) fn clear_stats(
         &self,
         filter: Option<WorkspaceScopeId>,
-    ) -> Result<CommandResponse> {
+    ) -> Result<(u64, u32)> {
         let _guard = self.lock.lock().map_err(|_| Error::Stopped)?;
         if let Some(id) = filter.clone() {
             self.store.db.call(move |db| workspace::current(db, &id))?;
         }
-        let mut freed = 0;
+        let (mut freed, mut removed) = (0u64, 0u32);
         for seg in self.list()?.iter().filter(|s| s.selected(&filter)) {
             seg.unlink()?;
-            freed += seg.len;
+            freed = freed.saturating_add(seg.len);
+            removed = removed.saturating_add(1);
         }
+        Ok((freed, removed))
+    }
+    pub(in crate::transport) fn clear(
+        &self,
+        filter: Option<WorkspaceScopeId>,
+    ) -> Result<CommandResponse> {
+        let (freed, _) = self.clear_stats(filter)?;
         Ok(CommandResponse::DebugLogsCleared {
             freed_bytes: safe(freed)?,
         })
