@@ -137,6 +137,9 @@ export function ChatComposer(props: ChatComposerProps) {
   const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
   const expandSlashCommand = useAppStore((s) => s.expandSlashCommand)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const activeSessionTarget = useAppStore((s) =>
+    sessionId ? (s.sessions.find((item) => item.session_id === sessionId)?.target ?? null) : null,
+  )
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
@@ -183,9 +186,11 @@ export function ChatComposer(props: ChatComposerProps) {
   }, [sessionId])
 
   const workspaceScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+  const activeBotId: BotId | null =
+    !activeGroup && activeSessionTarget?.kind === 'direct_bot' ? activeSessionTarget.bot_id : null
   useEffect(() => {
-    void refreshSlashCommands(workspaceScopeId, null)
-  }, [workspaceScopeId, refreshSlashCommands])
+    void refreshSlashCommands(workspaceScopeId, activeBotId)
+  }, [workspaceScopeId, activeBotId, refreshSlashCommands])
 
   useLayoutEffect(() => {
     const el = textareaRef.current
@@ -277,7 +282,8 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const pickSlashCommand = async (entry: SlashCommandEntry) => {
     if (!sessionId) return
-    const currentDraft = useAppStore.getState().draftsBySession[sessionId] ?? draft
+    const targetSessionId = sessionId
+    const currentDraft = useAppStore.getState().draftsBySession[targetSessionId] ?? draft
     const triggerRe = /(^|\s)\/([^\s]*)$/
     const match = triggerRe.exec(currentDraft)
     const preservedPrefix = match
@@ -305,7 +311,7 @@ export function ChatComposer(props: ChatComposerProps) {
       }
       if (entry.command === '/compact') {
         updateDraft(preservedPrefix.trimEnd())
-        await compactSessionContext(sessionId, null)
+        await compactSessionContext(targetSessionId, null)
         textareaRef.current?.focus()
         return
       }
@@ -313,17 +319,34 @@ export function ChatComposer(props: ChatComposerProps) {
 
     const expanded = await expandSlashCommand({
       workspaceScopeId,
-      botId: null,
+      botId: activeBotId,
       command: entry.command,
       rawArguments: '',
     })
-    if (expanded != null) {
-      // Never silently clobber already-entered non-command body text!
-      const prefix = preservedPrefix.trimEnd()
-      const nextValue = prefix.length > 0 ? `${prefix}\n\n${expanded}` : expanded
-      updateDraft(nextValue)
-      textareaRef.current?.focus()
+    if (expanded == null) return
+    // Discard stale expansion if the user switched sessions while awaiting.
+    if (useAppStore.getState().activeSessionId !== targetSessionId) return
+
+    // Never silently clobber already-entered body text or text typed while awaiting.
+    const liveDraft = useAppStore.getState().draftsBySession[targetSessionId] ?? ''
+    const prefix = preservedPrefix.trimEnd()
+    let nextValue: string
+    if (liveDraft === currentDraft) {
+      nextValue = prefix.length > 0 ? `${prefix}\n\n${expanded}` : expanded
+    } else if (liveDraft.startsWith(currentDraft)) {
+      const typedWhileWaiting = liveDraft.slice(currentDraft.length)
+      const base = prefix.length > 0 ? `${prefix}\n\n${expanded}` : expanded
+      nextValue =
+        typedWhileWaiting.trim().length > 0
+          ? `${base}${typedWhileWaiting.startsWith(' ') || typedWhileWaiting.startsWith('\n') ? typedWhileWaiting : ` ${typedWhileWaiting}`}`
+          : base
+    } else {
+      const liveTrimmed = liveDraft.trimEnd()
+      nextValue = liveTrimmed.length > 0 ? `${liveTrimmed}\n\n${expanded}` : expanded
     }
+    resetPromptHistoryCursor(targetSessionId)
+    setSessionDraft(targetSessionId, nextValue)
+    textareaRef.current?.focus()
   }
 
   const insertMention = (botId: BotId, name: string) => {

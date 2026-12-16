@@ -1,6 +1,6 @@
 // Wave 3.4A About & Lazy-Loaded Open Source Notices Panel for Settings -> Diagnostics & Updates.
 // Strictly zero mount/startup fetch: `loadThirdPartyNotices` is invoked ONLY when the user clicks "Open Source Notices".
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, FileText, Info } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -19,7 +19,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
-const BUILD_SHA_SHORT = '405bc94'
+const BUILD_SHA_SHORT = (import.meta.env.VITE_BUILD_SHA as string | undefined)?.slice(0, 7) || 'dev'
 
 export function AboutLicensesPanel() {
   const { t } = useTranslation()
@@ -33,6 +33,14 @@ export function AboutLicensesPanel() {
 
   const [noticesOpen, setNoticesOpen] = useState(false)
   const [copiedSha, setCopiedSha] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
 
   const version = upgradeStatus?.current_version ?? '0.2.0'
 
@@ -40,7 +48,11 @@ export function AboutLicensesPanel() {
     void navigator.clipboard?.writeText(BUILD_SHA_SHORT).catch(() => {})
     setCopiedSha(true)
     toastOk(t('about.shaCopied'))
-    setTimeout(() => setCopiedSha(false), 1_500)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      setCopiedSha(false)
+    }, 1_500)
   }
 
   const handleOpenNotices = () => {

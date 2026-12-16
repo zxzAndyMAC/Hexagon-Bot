@@ -114,7 +114,7 @@ export function QuotaHoverCardPortal({
         </div>
       </div>
 
-      {vendorWindows.length === 0 && (
+      {vendorWindows.length === 0 && honestCards.length === 0 && (
         <div
           data-quota-empty-honest
           className="mb-2 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
@@ -153,13 +153,16 @@ export function QuotaHoverCardPortal({
 
               {card.state === 'verified_live' &&
                 card.windows.map((w) => {
-                  const pct = w.remaining_bps != null ? Math.round(w.remaining_bps / 100) : null
+                  const pct =
+                    w.remaining_bps != null ? Math.max(0, Math.min(100, Math.round(w.remaining_bps / 100))) : null
                   if (pct == null) return null
+                  const prefix = w.trust_tier === 'estimated' ? '~' : ''
                   return (
                     <div key={`${card.backendId}:${w.window_id}`} className="mt-1.5 first:mt-0">
                       <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-2">
                         <span className="font-mono text-ink-3">{w.window_id}</span>
                         <span className="font-mono tabular-nums text-ink">
+                          {prefix}
                           {pct}%
                           {w.reset_at_ms != null && (
                             <span className="ml-1 text-[10px] text-ink-3">
@@ -168,7 +171,14 @@ export function QuotaHoverCardPortal({
                           )}
                         </span>
                       </div>
-                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2">
+                      <div
+                        role="progressbar"
+                        aria-valuenow={pct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label={`${card.displayName} ${w.window_id}`}
+                        className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2"
+                      >
                         <div className={`h-full rounded-full ${quotaBarTone(pct)}`} style={{ width: `${pct}%` }} />
                       </div>
                     </div>

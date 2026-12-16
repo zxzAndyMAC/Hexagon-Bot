@@ -142,6 +142,7 @@ export function createSettingsOpsSlice<T extends W3Slice & W3SliceHost>(
     },
 
     cleanStorage: async (targets) => {
+      if (get().storageCleaning) return false
       const safeTargets = Array.from(new Set(targets.filter((t) => ALLOWED_CLEANUP_TARGETS.has(t))))
       if (safeTargets.length === 0) return false
       const client = get().client

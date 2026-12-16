@@ -11,6 +11,7 @@ import { StorageMemoryPanel } from './components/settings/StorageMemoryPanel'
 import { AuditLogPanel } from './components/settings/AuditLogPanel'
 import { AboutLicensesPanel } from './components/settings/AboutLicensesPanel'
 import { EcosystemImportPanel } from './components/settings/EcosystemImportPanel'
+import { ProjectsView } from './components/views/ProjectsView'
 import { ChatComposer } from './components/chat/ChatComposer'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -218,6 +219,85 @@ describe('W34A Pillar 3: Ecosystem Import & Composer Slash Command Popover', () 
     expect(document.querySelector('[data-ecosystem-step="3"]')).not.toBeNull()
     expect(document.querySelector('[data-ecosystem-summary-text]')?.textContent).toContain('Imported')
     expect(document.querySelector('[data-ecosystem-pending-keychain]')?.textContent).toContain('LINEAR_API_KEY')
+
+    // Closing via Step 3 Done and reopening MUST reset cleanly back to Step 1
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[data-ecosystem-done-btn]')!.click()
+    })
+    await flush()
+    expect(useAppStore.getState().ecosystemImportOpen).toBe(false)
+
+    await act(async () => {
+      useAppStore.getState().setEcosystemImportOpen(true)
+    })
+    await flush()
+    expect(document.querySelector('[data-ecosystem-step="1"]')).not.toBeNull()
+    expect(document.querySelector('[data-ecosystem-step="3"]')).toBeNull()
+  })
+
+  it('hides ProjectsView open-in-editor and open-in-terminal buttons when no non-archived session matches scopeId', async () => {
+    const scopeA = 'ws-scope-orphan'
+    const scopeB = 'ws-scope-other'
+    const now = Date.now()
+    await act(async () => {
+      useAppStore.setState({
+        activeSessionId: 'sess-other',
+        boundWorkspaces: [
+          { kind: 'directory', scope_id: scopeA, dir_hash: 'a'.repeat(64), display_name: 'OrphanRepo' },
+        ],
+        projects: [
+          {
+            project_id: 'proj-orphan',
+            display_name: 'OrphanRepo',
+            kind: 'plain_folder',
+            workspace: { kind: 'directory', scope_id: scopeA, dir_hash: 'a'.repeat(64), display_name: 'OrphanRepo' },
+            default_bot_id: null,
+            rules_markdown: '',
+            pinned: false,
+            archived: false,
+            rev: 1,
+            created_at_ms: now,
+            updated_at_ms: now,
+          },
+        ],
+        sessions: [
+          {
+            session_id: 'sess-other',
+            host_id: { kind: 'local_host' },
+            title: 'Other workspace chat',
+            target: { kind: 'direct_bot', bot_id: 'bot-architect' },
+            workspace: { kind: 'directory', scope_id: scopeB, dir_hash: 'b'.repeat(64), display_name: 'OtherRepo' },
+            last_seq: 1,
+            is_running: false,
+            permission_mode: 'controlled_approval',
+            pinned: false,
+            archived: false,
+            updated_at_ms: now,
+            created_at_ms: now,
+          },
+          {
+            session_id: 'sess-archived-match',
+            host_id: { kind: 'local_host' },
+            title: 'Archived matching chat',
+            target: { kind: 'direct_bot', bot_id: 'bot-architect' },
+            workspace: { kind: 'directory', scope_id: scopeA, dir_hash: 'a'.repeat(64), display_name: 'OrphanRepo' },
+            last_seq: 1,
+            is_running: false,
+            permission_mode: 'controlled_approval',
+            pinned: false,
+            archived: true,
+            updated_at_ms: now,
+            created_at_ms: now,
+          },
+        ],
+      })
+    })
+    await renderNode(<ProjectsView />)
+    await flush()
+
+    expect(container!.querySelector('[data-project-card="proj-orphan"]')).not.toBeNull()
+    expect(container!.querySelector('[data-project-open-editor="proj-orphan"]')).toBeNull()
+    expect(container!.querySelector('[data-project-open-terminal="proj-orphan"]')).toBeNull()
   })
 
   it('opens ComposerSlashPopover on /, groups Built-in vs Custom, navigates via keyboard, and preserves existing body text on expand', async () => {
@@ -279,5 +359,73 @@ describe('W34A Pillar 3: Ecosystem Import & Composer Slash Command Popover', () 
     const updatedDraft = useAppStore.getState().draftsBySession[sid] ?? ''
     expect(updatedDraft).toContain('Keep my existing body note')
     expect(updatedDraft).toContain('[/review]')
+  })
+
+  it('discards stale expandSlashCommand result when switching sessions while awaiting', async () => {
+    const sid1 = useAppStore.getState().activeSessionId!
+    const sid2 = 'sess-switched-target'
+    const taRef = { current: null as HTMLTextAreaElement | null }
+
+    let resolveExpand!: (text: string | null) => void
+    const expandSpy = vi.fn(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolveExpand = resolve
+        }),
+    )
+    await act(async () => {
+      useAppStore.setState({
+        expandSlashCommand: expandSpy,
+        draftsBySession: { ...useAppStore.getState().draftsBySession, [sid1]: '', [sid2]: 'Target session draft' },
+      })
+    })
+
+    await renderNode(
+      <ChatComposer
+        sessionId={sid1}
+        mac={true}
+        isTauriMode={false}
+        liveTurnActive={false}
+        workspace={{ kind: 'unbound' }}
+        observedWorkspacePaths={[]}
+        activeGroup={null}
+        activeGroupMembers={[]}
+        activeBackend={null}
+        activeModel="claude-sonnet-4"
+        backendPopoverOpen={false}
+        onBackendPopoverOpenChange={() => {}}
+        onPopoverCloseAutoFocus={() => {}}
+        textareaRef={taRef}
+        onOpenFilePicker={() => {}}
+        onSend={async () => {}}
+        onBackendSelect={() => {}}
+        onIngestCandidates={async () => {}}
+      />,
+    )
+    await flush()
+
+    const ta = container!.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+      setter.call(ta, '/rev')
+      ta.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await flush()
+
+    // Trigger slash command expansion, then switch activeSessionId before expansion resolves
+    await act(async () => {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      useAppStore.setState({ activeSessionId: sid2 })
+    })
+    expect(expandSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveExpand('STALE EXPANDED PAYLOAD')
+      await Promise.resolve()
+    })
+    await flush()
+
+    expect(useAppStore.getState().draftsBySession[sid2]).toBe('Target session draft')
+    expect(useAppStore.getState().draftsBySession[sid1]).toBe('/rev')
   })
 })

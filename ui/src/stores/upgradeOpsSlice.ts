@@ -246,14 +246,16 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
       }
       if (phase.kind === 'staged_verified') {
         const curStage = get().appUpdateStage
+        const preserveStage =
+          curStage === 'countdown' || curStage === 'ready_manual' || curStage === 'restarting'
         set({
           upgradeStatus: event.status,
           appUpdateProgress: event,
           appUpdateSpeedBps: speedBps,
           appUpdateError: null,
-          appUpdateStage: curStage === 'ready_manual' || curStage === 'restarting' ? curStage : 'verified',
+          appUpdateStage: preserveStage ? curStage : 'verified',
         } as Partial<T>)
-        if (curStage !== 'countdown' && curStage !== 'ready_manual' && curStage !== 'restarting' && !countdownCancelled) {
+        if (!preserveStage && !countdownCancelled) {
           clearUpgradeTimers()
           verifiedTimer = setTimeout(() => {
             verifiedTimer = null
@@ -284,6 +286,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
 
     executeAppUpdateRestart: async () => {
       const state = get()
+      if (state.appUpdateStage === 'restarting') return false
       const client = state.client
       const phase = state.upgradeStatus?.phase
       const targetVersion =
@@ -326,39 +329,42 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
           set({ appUpdateStage: 'ready_manual' } as Partial<T>)
           return false
         }
-        if (client.applyAppUpdateRestart) {
-          const outcome = await client.applyAppUpdateRestart({
-            targetVersion: prepared.target_version,
-            binaryDigest: prepared.binary_digest,
-          })
-          if (get().client !== client) return false
-          if (outcome.outcome === 'rolled_back') {
-            const restoredVer = get().upgradeStatus?.current_version ?? '0.2.0'
-            set({
-              appUpdateStage: 'error',
-              appUpdateError: {
-                kind: 'rollback',
-                message: i18n.t('updates.errorRollback', { version: restoredVer }),
-                restoredVersion: restoredVer,
-                technicalDetail: outcome.reason,
-              },
-            } as Partial<T>)
-            return false
-          }
-          set({
-            appUpdateStage: 'idle',
-            appUpdateProgress: null,
-            appUpdateInfo: get().appUpdateInfo
-              ? {
-                  ...get().appUpdateInfo!,
-                  current_version: outcome.active_version,
-                  latest_version: outcome.active_version,
-                  update_available: false,
-                }
-              : null,
-          } as Partial<T>)
-          await get().hydratePostRestartResume({ restoredVersion: outcome.active_version })
+        if (!client.applyAppUpdateRestart) {
+          set({ appUpdateStage: 'ready_manual', appUpdateCountdownSec: null } as Partial<T>)
+          get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') })
+          return false
         }
+        const outcome = await client.applyAppUpdateRestart({
+          targetVersion: prepared.target_version,
+          binaryDigest: prepared.binary_digest,
+        })
+        if (get().client !== client) return false
+        if (outcome.outcome === 'rolled_back') {
+          const restoredVer = get().upgradeStatus?.current_version ?? '0.2.0'
+          set({
+            appUpdateStage: 'error',
+            appUpdateError: {
+              kind: 'rollback',
+              message: i18n.t('updates.errorRollback', { version: restoredVer }),
+              restoredVersion: restoredVer,
+              technicalDetail: outcome.reason,
+            },
+          } as Partial<T>)
+          return false
+        }
+        set({
+          appUpdateStage: 'idle',
+          appUpdateProgress: null,
+          appUpdateInfo: get().appUpdateInfo
+            ? {
+                ...get().appUpdateInfo!,
+                current_version: outcome.active_version,
+                latest_version: outcome.active_version,
+                update_available: false,
+              }
+            : null,
+        } as Partial<T>)
+        await get().hydratePostRestartResume({ restoredVersion: outcome.active_version })
         return true
       } catch (err) {
         if (get().client !== client) return false
@@ -452,10 +458,17 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
     clearHighlightedNeedsYou: () => set({ highlightedNeedsYouId: null } as Partial<T>),
 
     restartDaemonSafely: async () => {
+      const curStage = get().daemonRestartStage
+      if (curStage === 'draining' || curStage === 'restarting') return false
       const client = get().client
       if (!client.restartDaemon) return false
       clearRestartStageTimer()
-      set({ daemonRestartStage: 'draining' } as Partial<T>)
+      const hasActiveTurns = Object.keys(get().liveTurns).length > 0
+      if (hasActiveTurns) {
+        set({ daemonRestartStage: 'draining' } as Partial<T>)
+        await Promise.resolve()
+        if (get().client !== client) return false
+      }
       get().beginNativePrompt()
       try {
         set({ daemonRestartStage: 'restarting' } as Partial<T>)

@@ -1,5 +1,5 @@
 // Wave 3.4A Built-in `hex` CLI Status & 1-Click PATH Installer Card (W34A-UX §2.2).
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Check, Copy, Terminal } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -33,10 +33,18 @@ export function HexCliStatusCard({
   const [busy, setBusy] = useState(false)
   const [showManualFallback, setShowManualFallback] = useState(false)
   const [copiedCmd, setCopiedCmd] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     void refreshCliStatus()
   }, [refreshCliStatus])
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    },
+    [],
+  )
 
   const appVer = bundledVersion ?? upgradeStatus?.current_version ?? '0.3.5'
   const effectiveMode: HexCliCardMode =
@@ -51,7 +59,11 @@ export function HexCliStatusCard({
     void navigator.clipboard?.writeText(text).catch(() => {})
     setCopiedCmd(true)
     toastOk(toastMsg)
-    setTimeout(() => setCopiedCmd(false), 1_600)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null
+      setCopiedCmd(false)
+    }, 1_600)
   }
 
   const handleInstall = async () => {

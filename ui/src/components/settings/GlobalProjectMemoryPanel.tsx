@@ -36,7 +36,9 @@ export function GlobalProjectMemoryPanel() {
     void refreshMemories(null)
   }, [refreshMemories])
 
-  const effectiveScopeId = selectedScopeId || boundWorkspaces[0]?.scope_id || ''
+  const effectiveScopeId = boundWorkspaces.some((ws) => ws.scope_id === selectedScopeId)
+    ? selectedScopeId
+    : (boundWorkspaces[0]?.scope_id ?? '')
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()

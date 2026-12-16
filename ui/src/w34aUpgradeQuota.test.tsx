@@ -3,7 +3,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AgentBackendStatus, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, CommandResponse, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { useAppStore } from './store'
 import { DemoTransport } from './transport/demoTransport'
@@ -12,6 +12,7 @@ import { UpdateCenterPopover } from './components/shell/UpdateCenterPopover'
 import { UpdateResumeBanner } from './components/shell/UpdateResumeBanner'
 import { UsageAnalyticsTab } from './components/engines/UsageAnalyticsTab'
 import { HexCliStatusCard } from './components/engines/HexCliStatusCard'
+import { DiagnosticsUpdatesTab } from './components/settings/DiagnosticsUpdatesTab'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -234,6 +235,93 @@ describe('W34A Pillar 1: 7-State Hot Upgrade & Post-Restart Recovery Banner', ()
     })
     expect(useAppStore.getState().activeView).toBe('needs-you')
     expect(useAppStore.getState().highlightedNeedsYouId).toBe('ny-rec-1')
+  })
+
+  it('keeps countdown stage on duplicate staged_verified events and blocks reentrant executeAppUpdateRestart calls', async () => {
+    const stagedStatus = {
+      current_version: '0.2.0',
+      phase: { kind: 'staged_verified' as const, target_version: '0.3.5', binary_digest: 'a'.repeat(64) },
+      trial_timeout_ms: 30_000,
+      updated_at_ms: Date.now(),
+      snapshot_precheck: null,
+    }
+    await act(async () => {
+      useAppStore.setState({
+        appUpdateStage: 'countdown',
+        appUpdateCountdownSec: 2,
+        upgradeStatus: stagedStatus,
+      })
+      useAppStore.getState().onAppUpdateProgressEvent({
+        status: stagedStatus,
+        downloaded_bytes: 1_000,
+        total_bytes: 1_000,
+        timestamp_ms: Date.now(),
+      })
+    })
+    expect(useAppStore.getState().appUpdateStage).toBe('countdown')
+    expect(useAppStore.getState().appUpdateCountdownSec).toBe(2)
+
+    const client = useAppStore.getState().client
+    let resolveNative!: (v: CommandResponse) => void
+    const nativeSpy = vi.spyOn(client, 'nativeCommand').mockImplementation(
+      () => new Promise<CommandResponse>((resolve) => { resolveNative = resolve }),
+    )
+
+    let firstPromise!: Promise<boolean>
+    let secondResult!: boolean
+    await act(async () => {
+      firstPromise = useAppStore.getState().executeAppUpdateRestart()
+      secondResult = await useAppStore.getState().executeAppUpdateRestart()
+    })
+    expect(secondResult).toBe(false)
+    expect(nativeSpy).toHaveBeenCalledTimes(1)
+
+    await act(async () => {
+      resolveNative({
+        op: 'app_update_restart_prepared',
+        target_version: '0.3.5',
+        binary_digest: 'a'.repeat(64),
+        snapshot_precheck: {
+          verified: true,
+          main_db_bytes: 1_024,
+          required_disk_bytes: 4_096,
+          available_disk_bytes: 1_000_000,
+          has_wal_digest: true,
+          has_shm_digest: true,
+        },
+      })
+      await firstPromise
+    })
+  })
+
+  it('renders 0% (never fabricated 66%) in DiagnosticsUpdatesTab when download total_bytes is missing', async () => {
+    const downloadingStatus = {
+      current_version: '0.2.0',
+      phase: { kind: 'downloading' as const, target_version: '0.3.5', started_at_ms: Date.now() },
+      trial_timeout_ms: 30_000,
+      updated_at_ms: Date.now(),
+      snapshot_precheck: null,
+    }
+    await act(async () => {
+      useAppStore.setState({
+        upgradeStatus: downloadingStatus,
+        appUpdateStage: 'downloading',
+        appUpdateProgress: {
+          status: downloadingStatus,
+          downloaded_bytes: 4096,
+          total_bytes: null,
+          timestamp_ms: Date.now(),
+        },
+      })
+    })
+    await renderNode(<DiagnosticsUpdatesTab onCloseDialog={() => {}} />)
+    await flush()
+
+    const progressCard = container!.querySelector('[data-slot="upgrade-download-progress"]')!
+    expect(progressCard).not.toBeNull()
+    expect(progressCard.querySelector('[data-upgrade-download-pct]')?.textContent).toBe('0%')
+    expect(progressCard.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('0')
+    expect(progressCard.textContent).not.toContain('66%')
   })
 })
 

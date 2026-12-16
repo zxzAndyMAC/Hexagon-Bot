@@ -260,6 +260,19 @@ export function ProjectsView() {
               const linkedSessionCount = scopeId
                 ? sessions.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId).length
                 : 0
+              const boundSessionId = scopeId
+                ? (sessions.find(
+                    (s) =>
+                      !s.archived &&
+                      s.session_id === activeSessionId &&
+                      s.workspace.kind !== 'unbound' &&
+                      s.workspace.scope_id === scopeId,
+                  )?.session_id ??
+                  sessions.find(
+                    (s) => !s.archived && s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId,
+                  )?.session_id ??
+                  null)
+                : null
               const worktreeCount = scopeId ? (worktreesByScope[scopeId]?.length ?? 0) : 0
 
               return (
@@ -373,18 +386,13 @@ export function ProjectsView() {
                           )}
                         </div>
                         <div className="flex shrink-0 items-center gap-1">
-                          {scopeId && (activeSessionId ?? sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id) && (
+                          {scopeId && boundSessionId && (
                             <>
                               <IconButton
                                 label={t('projects.openInEditor')}
                                 size="sm"
                                 data-project-open-editor={proj.project_id}
-                                onClick={() => {
-                                  const sid =
-                                    sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id ??
-                                    activeSessionId
-                                  if (sid) void openWorkspaceInEditor(sid, scopeId, '.')
-                                }}
+                                onClick={() => void openWorkspaceInEditor(boundSessionId, scopeId, '.')}
                               >
                                 <ExternalLink className="size-3" />
                               </IconButton>
@@ -392,12 +400,7 @@ export function ProjectsView() {
                                 label={t('projects.openInTerminal')}
                                 size="sm"
                                 data-project-open-terminal={proj.project_id}
-                                onClick={() => {
-                                  const sid =
-                                    sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id ??
-                                    activeSessionId
-                                  if (sid) void openWorkspaceInTerminal(sid, scopeId, '.')
-                                }}
+                                onClick={() => void openWorkspaceInTerminal(boundSessionId, scopeId, '.')}
                               >
                                 <Terminal className="size-3" />
                               </IconButton>

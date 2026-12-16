@@ -44,6 +44,8 @@ export function EcosystemImportPanel() {
   const { t } = useTranslation()
   const open = useAppStore((s) => s.ecosystemImportOpen)
   const setOpen = useAppStore((s) => s.setEcosystemImportOpen)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessions = useAppStore((s) => s.sessions)
   const items = useAppStore((s) => s.ecosystemItems)
   const aiHint = useAppStore((s) => s.ecosystemAiHint)
   const scanning = useAppStore((s) => s.ecosystemScanning)
@@ -52,9 +54,27 @@ export function EcosystemImportPanel() {
   const scanEcosystemConfigs = useAppStore((s) => s.scanEcosystemConfigs)
   const applyEcosystemImport = useAppStore((s) => s.applyEcosystemImport)
 
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.session_id === activeSessionId) ?? null,
+    [sessions, activeSessionId],
+  )
+  const activeWorkspaceScopeId =
+    activeSession && activeSession.workspace.kind !== 'unbound'
+      ? activeSession.workspace.scope_id
+      : null
+
+  const [prevOpen, setPrevOpen] = useState(open)
   const [step, setStep] = useState<1 | 2 | 3>(1)
   const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({})
   const [overwriteConflicts, setOverwriteConflicts] = useState(false)
+
+  if (open !== prevOpen) {
+    setPrevOpen(open)
+    if (open) {
+      setStep(1)
+      setOverwriteConflicts(false)
+    }
+  }
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
@@ -67,7 +87,7 @@ export function EcosystemImportPanel() {
   useEffect(() => {
     if (!open) return
     let active = true
-    void scanEcosystemConfigs(null).then((discovered) => {
+    void scanEcosystemConfigs(activeWorkspaceScopeId).then((discovered) => {
       if (!active) return
       const defaults: Record<string, boolean> = {}
       for (const item of discovered) {
@@ -80,7 +100,7 @@ export function EcosystemImportPanel() {
     return () => {
       active = false
     }
-  }, [open, scanEcosystemConfigs])
+  }, [open, activeWorkspaceScopeId, scanEcosystemConfigs])
 
   const countsBySource = useMemo(() => {
     const map = new Map<EcosystemSourceKind, number>()
@@ -109,7 +129,7 @@ export function EcosystemImportPanel() {
 
   const handleImport = async () => {
     const summary = await applyEcosystemImport({
-      workspaceScopeId: null,
+      workspaceScopeId: activeWorkspaceScopeId,
       selectedItemIds,
       overwriteConflicts,
     })
@@ -133,7 +153,7 @@ export function EcosystemImportPanel() {
               <DialogTitle>{t('ecosystem.title')}</DialogTitle>
               <DialogDescription>{t('ecosystem.subtitle')}</DialogDescription>
             </div>
-            <IconButton label={t('common.close')} size="sm" onClick={() => setOpen(false)}>
+            <IconButton label={t('common.close')} size="sm" onClick={() => handleOpenChange(false)}>
               <X className="size-3.5" />
             </IconButton>
           </DialogHeader>
@@ -149,7 +169,7 @@ export function EcosystemImportPanel() {
                   variant="ghost"
                   loading={scanning}
                   data-ecosystem-rescan-btn
-                  onClick={() => void scanEcosystemConfigs(null)}
+                  onClick={() => void scanEcosystemConfigs(activeWorkspaceScopeId)}
                 >
                   <RefreshCw className="size-3" />
                   {t('common.refresh')}
@@ -293,7 +313,7 @@ export function EcosystemImportPanel() {
           <DialogFooter>
             {step === 1 && (
               <>
-                <Button size="sm" variant="default" onClick={() => setOpen(false)}>
+                <Button size="sm" variant="default" onClick={() => handleOpenChange(false)}>
                   {t('common.cancel')}
                 </Button>
                 <Button
@@ -325,7 +345,7 @@ export function EcosystemImportPanel() {
               </>
             )}
             {step === 3 && (
-              <Button size="sm" variant="ink" data-ecosystem-done-btn onClick={() => setOpen(false)}>
+              <Button size="sm" variant="ink" data-ecosystem-done-btn onClick={() => handleOpenChange(false)}>
                 {t('common.done')}
               </Button>
             )}
