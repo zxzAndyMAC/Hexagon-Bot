@@ -214,6 +214,65 @@ impl Telemetry {
         })
     }
 
+    /// Passively ingests allowlisted HTTP rate-limit headers from a DirectLlm response
+    /// as `Authoritative` quota windows (`source = "provider_http_headers"`).
+    pub fn observe_http_rate_limit_headers(
+        &self,
+        pool: Uuid,
+        _provider: &str,
+        headers: &[(String, String)],
+    ) -> Result<bool> {
+        let Some((scope, view)) = parse_http_headers_view(pool, headers)? else {
+            return Ok(false);
+        };
+        self.update_subscription(pool, move |db| {
+            write_quota_view(db, &scope, pool, "provider_http_headers", &view)
+        })
+    }
+
+    /// Non-blocking ingestion of passive HTTP rate-limit headers via `Actor::try_post`
+    /// so single-threaded Tokio HTTP hot paths never block on SQLite before TTFT.
+    pub fn observe_http_rate_limit_headers_async(
+        &self,
+        pool: Uuid,
+        _provider: &str,
+        headers: &[(String, String)],
+        on_changed: impl FnOnce() + Send + 'static,
+    ) {
+        let Ok(Some((scope, view))) = parse_http_headers_view(pool, headers) else {
+            return;
+        };
+        self.update_subscription_async(
+            pool,
+            move |db| write_quota_view(db, &scope, pool, "provider_http_headers", &view),
+            on_changed,
+        );
+    }
+
+    /// Persists authoritative quota snapshots emitted by a read-only `QuotaSource`
+    /// or passive HTTP rate-limit header parser.
+    pub(crate) fn observe_quota_snapshots(
+        &self,
+        pool: Uuid,
+        source_label: &str,
+        snapshots: Vec<(Metric, quota::QuotaSnapshot)>,
+    ) -> Result<bool> {
+        if !matches!(
+            source_label,
+            "claude_status_line" | "codex_app_server" | "provider_http_headers"
+        ) || snapshots.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let received = clock()?;
+        let scope = quota_scope(pool);
+        let view = build_quota_view(&scope, received, snapshots);
+        let source = source_label.to_owned();
+        self.update_subscription(pool, move |db| {
+            write_quota_view(db, &scope, pool, &source, &view)
+        })
+    }
+
     pub fn subscription(
         &self,
         gate: &AuthGate,
@@ -225,6 +284,131 @@ impl Telemetry {
         self.refresh_subscription(pool)?;
         self.fresh_subscription(pool)
     }
+}
+
+fn quota_scope(pool: Uuid) -> quota::BillingScope {
+    quota::BillingScope {
+        host_id: ExecutionHostId::local_host(),
+        provider: "subscription".into(),
+        account_key: pool.to_string(),
+        pool_id: PoolId::new(pool.to_string()),
+    }
+}
+
+fn build_quota_view(
+    scope: &quota::BillingScope,
+    received: u64,
+    snapshots: Vec<(Metric, quota::QuotaSnapshot)>,
+) -> quota::MultiWindowQuotaView {
+    let mut book = QuotaBook::default();
+    for (metric, mut snap) in snapshots {
+        snap.scope = scope.clone();
+        book.ingest_tiered(metric, Tier::Authoritative, snap);
+    }
+    book.multi_window_view(scope, LogicalTime::new(received))
+}
+
+fn parse_http_headers_view(
+    pool: Uuid,
+    headers: &[(String, String)],
+) -> Result<Option<(quota::BillingScope, quota::MultiWindowQuotaView)>> {
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let received = clock()?;
+    let scope = quota_scope(pool);
+    let parsed = hex_telemetry::quota_headers::parse_rate_limit_headers_for_scope(
+        &scope,
+        headers,
+        received,
+        TTL,
+        Revision::initial(),
+    );
+    if parsed.is_empty() {
+        return Ok(None);
+    }
+    let view = build_quota_view(&scope, received, parsed);
+    Ok(Some((scope, view)))
+}
+
+fn write_quota_view(
+    db: &Connection,
+    scope: &quota::BillingScope,
+    pool: Uuid,
+    source: &str,
+    view: &quota::MultiWindowQuotaView,
+) -> Result<bool> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS subscription_windows(
+        host_id TEXT NOT NULL, provider TEXT NOT NULL,
+        account_key TEXT NOT NULL, pool_id BLOB NOT NULL,
+        metric TEXT NOT NULL, window_id TEXT NOT NULL, trust_tier TEXT NOT NULL,
+        source TEXT NOT NULL, observed INTEGER NOT NULL, remaining INTEGER NOT NULL,
+        duration INTEGER, reset INTEGER,
+        PRIMARY KEY(host_id,provider,account_key,pool_id,metric,
+                    window_id,trust_tier,source,observed)) WITHOUT ROWID;",
+    )?;
+    let windows = view.fresh_windows();
+    if windows.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for w in windows {
+        if !allowed_window_id(&w.key.window_id) {
+            continue;
+        }
+        let trust = match w.key.trust_tier {
+            Tier::Authoritative => "authoritative",
+            Tier::LocalLedger => "local_ledger",
+            Tier::Estimated => "estimated",
+        };
+        let remaining = w.remaining_bps.ok_or(Error::Invalid)?.as_u16();
+        let reset = w.reset_at.map(LogicalTime::as_u64);
+        reset.map(safe).transpose()?;
+        w.duration_secs.map(safe).transpose()?;
+        let duration = w.duration_secs.map(|s| s as i64);
+        let reset = reset.map(|s| s as i64);
+        let at = w.observed_at.as_u64();
+        changed |= db.execute(
+            "INSERT INTO subscription_windows
+             SELECT ?1,?2,?3,?4,'usage_pct',?5,?6,?7,?8,?9,?10,?11
+             WHERE NOT coalesce((
+                SELECT observed>=?8
+                FROM subscription_windows WHERE host_id=?1 AND provider=?2
+                    AND account_key=?3 AND pool_id=?4 AND metric='usage_pct'
+                    AND window_id=?5 AND trust_tier=?6 AND source=?7
+                ORDER BY observed DESC LIMIT 1),0)",
+            params![
+                scope.host_id.as_str(),
+                scope.provider,
+                scope.account_key,
+                pool,
+                w.key.window_id,
+                trust,
+                source,
+                at as i64,
+                remaining,
+                duration,
+                reset,
+            ],
+        )? == 1;
+    }
+    Ok(changed)
+}
+
+fn allowed_window_id(id: &str) -> bool {
+    matches!(
+        id,
+        "five_hour"
+            | "seven_day"
+            | "primary"
+            | "secondary"
+            | "rpm"
+            | "tpm"
+            | "input_tpm"
+            | "output_tpm"
+            | "retry_after"
+    )
 }
 
 fn current(w: &QuotaWindow, at: u64) -> bool {
@@ -259,11 +443,10 @@ fn read_windows(db: &Connection, pool: Uuid, at: u64) -> Result<Vec<QuotaWindow>
         while let Some(r) = rows.next()? {
             let window_id: String = r.get(0)?;
             let source: String = r.get(1)?;
-            if !matches!(source.as_str(), "claude_status_line" | "codex_app_server")
-                || !matches!(
-                    window_id.as_str(),
-                    "five_hour" | "seven_day" | "primary" | "secondary"
-                )
+            if !matches!(
+                source.as_str(),
+                "claude_status_line" | "codex_app_server" | "provider_http_headers"
+            ) || !allowed_window_id(&window_id)
             {
                 return Err(Error::Invalid);
             }

@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "hex-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "hex"
+path = "src/bin/hex.rs"
+
 [dependencies]
 hex-core = { path = "../hex-core" }
 hex-protocol = { path = "../hex-protocol" }

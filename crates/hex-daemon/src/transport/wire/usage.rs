@@ -247,6 +247,40 @@ struct Unpriced {
     usd: Option<f64>,
 }
 impl Kernel {
+    pub(super) fn refresh_quota_windows(
+        &self,
+        backend_id: Option<BackendId>,
+    ) -> Result<QueryResponse> {
+        let mut updated_any = false;
+        for route in self
+            .providers
+            .all()
+            .iter()
+            .filter(|r| backend_id.as_ref().is_none_or(|id| id == &r.id))
+        {
+            if let Ok(pool) = route.pool.parse::<uuid::Uuid>() {
+                let provider = match route.api {
+                    hex_agent::Api::AnthropicMessages => "anthropic",
+                    hex_agent::Api::OpenAiChat | hex_agent::Api::OpenAiResponses => "openai",
+                };
+                if let Ok(crate::telemetry_store::collectors::RefreshOutcome::Updated { .. }) = self
+                    .quota_collector
+                    .refresh_pool(&self.telemetry, pool, provider)
+                {
+                    updated_any = true;
+                }
+            }
+        }
+        if updated_any {
+            self.changes.notify();
+        }
+        let (windows, observed_at_ms) = w3_runtime::quota(self, &backend_id)?;
+        Ok(QueryResponse::QuotaWindows {
+            backend_id,
+            windows,
+            observed_at_ms,
+        })
+    }
     pub(super) fn live_meter(&self) -> Result<(UsageMicroCardTick, Option<QuotaSnapshot>)> {
         // Read each actor separately. Never wait on telemetry from a main DB transaction.
         let mut current = self.store.db.call(|db| tick(db))?;

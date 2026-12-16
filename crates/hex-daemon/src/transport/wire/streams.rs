@@ -509,6 +509,12 @@ impl Sub {
             StreamTopic::KeepAwake | StreamTopic::QuotaWindows { .. } => {
                 (None, vec![w3_runtime::snapshot(k, &self.topic)?])
             }
+            StreamTopic::AppUpdate => (
+                None,
+                vec![StreamPayload::AppUpdateProgress {
+                    event: k.app_update_progress()?,
+                }],
+            ),
             StreamTopic::BrowserStatus { session_id } => {
                 let (rev, event) = k.browser_status(s, session_id)?;
                 (Some(rev), vec![StreamPayload::BrowserStatus { event }])

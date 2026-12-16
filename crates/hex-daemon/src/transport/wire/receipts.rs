@@ -93,6 +93,42 @@ impl Kernel {
         }
         Ok(a)
     }
+    pub(super) fn approve_app_update_restart(
+        &self,
+        s: &Session,
+        receipt: &ApprovalReceiptId,
+        target_version: &str,
+        expected_sha256: &Sha256Hex,
+    ) -> Result<()> {
+        let a = self.consume_approval(s, receipt, None)?;
+        let status = self.app_update_status()?;
+        let UpgradePhase::StagedVerified {
+            target_version: staged_ver,
+            binary_digest,
+        } = &status.phase
+        else {
+            return Err(Error::Denied);
+        };
+        let want_resource = digest(&(
+            "PrepareAppUpdateRestart",
+            &status.current_version,
+            target_version,
+            expected_sha256,
+        ))?;
+        let want_decision = digest(&("PrepareAppUpdateRestart", target_version, expected_sha256))?;
+        if a.kind != "PrepareAppUpdateRestart"
+            || staged_ver != target_version
+            || binary_digest != expected_sha256
+            || a.target != target_version
+            || a.expected != expected_sha256.as_str()
+            || a.resource != want_resource
+            || a.inner != want_resource
+            || a.decision != want_decision
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
     pub(super) fn approve_update(
         &self,
         s: &Session,

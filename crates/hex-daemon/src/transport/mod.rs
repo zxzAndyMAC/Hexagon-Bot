@@ -352,6 +352,8 @@ struct Kernel {
     drafts: wire::services::Drafts,
     runtime_state: wire::w3_runtime::State,
     resources: wire::Resources,
+    app_update: crate::upgrade::fetch::AppUpdateManager,
+    quota_collector: crate::telemetry_store::collectors::ReadOnlyQuotaCollector,
     host: HostServices,
     online: Option<wire::Online>,
     providers: wire::Providers,
@@ -796,12 +798,17 @@ fn serve_configured(
     let resources = wire::Resources::default();
     resources.browser.prepare(root)?;
     let runtime_state = wire::w3_runtime::State::load(&main)?;
+    let quota_collector = crate::telemetry_store::collectors::ReadOnlyQuotaCollector::new(
+        host.quota_source_factory.clone(),
+    );
     let kernel = Arc::new(Kernel {
         turn_host: Default::default(),
         assets,
         receipts: Default::default(),
         drafts: Default::default(),
         resources,
+        app_update: Default::default(),
+        quota_collector,
         host,
         epoch,
         backends: Default::default(),
@@ -841,14 +848,17 @@ fn serve_configured(
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let cli_endpoint = wire::cli_sock::bind(root)?;
     let (stop, wake) = UnixStream::pair()?;
     let mut last_sweep = Instant::now();
     let mut maintenance = crate::store::maintenance::MaintenanceState::default();
     let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
+    let mut cli_workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
     loop {
         let mut fds = [
             PollFd::new(listener.as_fd(), PollFlags::POLLIN),
             PollFd::new(stop.as_fd(), PollFlags::POLLIN),
+            PollFd::new(cli_endpoint.listener.as_fd(), PollFlags::POLLIN),
         ];
         if nix::unistd::getppid() != launcher {
             break;
@@ -875,6 +885,23 @@ fn serve_configured(
         if fds[1].any().unwrap_or(false) {
             break;
         }
+        if fds[2].any().unwrap_or(false) {
+            let (mut cli_sock, _) = cli_endpoint.listener.accept()?;
+            cli_workers.retain(|(_, h)| !h.is_finished());
+            if cli_workers.len() < wire::cli_sock::MAX_CLI_CONNECTIONS {
+                let kernel = kernel.clone();
+                cli_workers.push((
+                    cli_sock.try_clone()?,
+                    thread::Builder::new().spawn(move || {
+                        let _ = kernel.handle_cli_connection(&mut cli_sock);
+                        let _ = cli_sock.shutdown(Shutdown::Both);
+                    })?,
+                ));
+            }
+        }
+        if !fds[0].any().unwrap_or(false) {
+            continue;
+        }
         let (mut socket, _) = listener.accept()?;
         workers.retain(|(_, h)| !h.is_finished());
         if workers.len() >= 32 {
@@ -893,6 +920,10 @@ fn serve_configured(
     drop(turn_host);
     kernel.resources.browser.stop_opening();
     for (socket, h) in workers {
+        let _ = socket.shutdown(Shutdown::Both);
+        let _ = h.join();
+    }
+    for (socket, h) in cli_workers {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();
     }

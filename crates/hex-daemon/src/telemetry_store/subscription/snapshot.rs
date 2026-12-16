@@ -156,6 +156,29 @@ impl Telemetry {
         })
     }
 
+    pub(super) fn update_subscription_async(
+        &self,
+        pool: Uuid,
+        write: impl FnOnce(&Connection) -> Result<bool> + Send + 'static,
+        on_changed: impl FnOnce() + Send + 'static,
+    ) {
+        let shared = self.0.clone();
+        self.actor().try_post(move |db| {
+            let res = (|| -> Result<bool> {
+                shared.invalidate(pool)?;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let changed = write(&tx)?;
+                let windows = read_windows(&tx, pool, clock()?)?;
+                tx.commit()?;
+                shared.publish(pool, windows)?;
+                Ok(changed)
+            })();
+            if matches!(res, Ok(true)) {
+                on_changed();
+            }
+        });
+    }
+
     pub(crate) fn refresh_subscription(&self, pool: Uuid) -> Result<()> {
         self.subscription_windows(pool).map(drop)
     }
