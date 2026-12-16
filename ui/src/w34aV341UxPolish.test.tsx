@@ -1,4 +1,4 @@
-// W34A-v3.4.1 UX Polish Regression Tests (<= 450L, 0 React act warnings):
+// W34A-v3.4.1 UX Polish Regression Tests (<= 600L, 0 React act warnings):
 // - ArchivedSessionsPanel in Settings -> Storage & Memory (filter, restore, Delete confirmation Dialog + Escape isolation)
 // - <= 1-Click Project IDE Openers across SidebarProjectsSection, ProjectsView (0 prior sessions!), and ChatHeader
 // - R2 Micro-Fixes: GlobalProjectMemoryPanel IME Enter guard & Escape inside GlobalSettingsDialog, EcosystemImportPanel rescan close guard.

@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Monter (Alt+↑)",
     "fallbackMoveDown": "Descendre (Alt+↓)",
     "fallbackAddSlot": "Ajouter un emplacement",
+    "fallbackDuplicateSlot": "Cette paire moteur/modèle figure déjà dans la chaîne de secours.",
     "fallbackRemoveSlot": "Supprimer l'emplacement",
     "fallbackEnable": "Activer l'emplacement",
     "fallbackDisable": "Désactiver l'emplacement",

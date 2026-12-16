@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Subir (Alt+↑)",
     "fallbackMoveDown": "Bajar (Alt+↓)",
     "fallbackAddSlot": "Añadir ranura",
+    "fallbackDuplicateSlot": "Esta combinación de motor y modelo ya está en la cadena de respaldo.",
     "fallbackRemoveSlot": "Quitar ranura",
     "fallbackEnable": "Activar ranura",
     "fallbackDisable": "Desactivar ranura",

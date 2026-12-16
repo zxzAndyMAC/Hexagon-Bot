@@ -291,6 +291,7 @@
     "fallbackMoveUp": "上移 (Alt+↑)",
     "fallbackMoveDown": "下移 (Alt+↓)",
     "fallbackAddSlot": "新增槽位",
+    "fallbackDuplicateSlot": "該引擎與模型組合已存在於備援鏈中。",
     "fallbackRemoveSlot": "移除槽位",
     "fallbackEnable": "啟用槽位",
     "fallbackDisable": "停用槽位",

@@ -1,16 +1,25 @@
-// D47-4 Copy-on-Write Bot Primary Route Persistence (<= 120L).
+// D47-4 Copy-on-Write Bot Route & Fallback Chain Persistence.
 // Isolates shared FallbackChains by forking a dedicated chain before rebinding the target Bot,
+// enforces (backend_id, model_id) uniqueness + daemon wire-safe effort sanitization,
 // verifies authoritative wire acks & client identity, prunes invalidated session route caches,
 // and ONLY writes local `botReasoningPrefs` after persistence succeeds.
 import type { BackendId, Bot, FallbackChain, FallbackSlot } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { dedupeFallbackSlots, sanitizeSlotsForWire } from '@/lib/fallbackSlotHelpers'
 import { normalizeProtocolError } from '@/transport'
 
 export interface BotPrimaryRouteInput {
   backendId: BackendId
   modelId: string
   effort: string | null
+}
+
+export interface SaveBotFallbackSlotsOptions {
+  /** Explicit UI effort to record in `botReasoningPrefs` for slot 0 after wire persistence succeeds. */
+  primaryUiEffort?: string | null
+  /** Whether to update `botReasoningPrefs` from slot 0 even when `primaryUiEffort` is omitted. */
+  syncPrimaryPref?: boolean
 }
 
 function pruneSessionRouteCaches(botId: string, nextChain: FallbackChain) {
@@ -41,17 +50,29 @@ function pruneSessionRouteCaches(botId: string, nextChain: FallbackChain) {
   }
 }
 
-export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput): Promise<boolean> {
+export async function saveBotFallbackSlots(
+  bot: Bot,
+  rawNextSlots: readonly FallbackSlot[],
+  opts?: SaveBotFallbackSlotsOptions,
+): Promise<boolean> {
   const state = useAppStore.getState()
   const client = state.client
   // Strictly resolve by bot.fallback_chain_id — NEVER fall back to fallbackChains[0].
   const chain = state.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)
   const sharedByOthers = Boolean(chain && state.bots.filter((b) => b.fallback_chain_id === chain.chain_id).length > 1)
   const isSharedOrMissing = !chain || chain.shared || sharedByOthers
-  const slot0: FallbackSlot = chain?.slots[0]
-    ? { ...chain.slots[0], backend_id: next.backendId, model_id: next.modelId, effort: next.effort }
-    : { backend_id: next.backendId, model_id: next.modelId, effort: next.effort, permission_profile: 'standard_workspace', health: { kind: 'ready' } }
-  const nextSlots: FallbackSlot[] = [slot0, ...(chain ? chain.slots.slice(1) : [])]
+
+  const dedupedUi = dedupeFallbackSlots(rawNextSlots)
+  const wireSlots = sanitizeSlotsForWire(client.mode, state.backends, dedupedUi)
+  if (wireSlots.length === 0 || dedupedUi.length === 0) return false
+
+  const slot0Ui = dedupedUi[0]
+  const prevSlot0 = chain?.slots[0]
+  const slot0RouteChanged =
+    !prevSlot0 || prevSlot0.backend_id !== slot0Ui.backend_id || prevSlot0.model_id !== slot0Ui.model_id
+  const shouldSyncPref =
+    opts?.primaryUiEffort !== undefined || Boolean(opts?.syncPrimaryPref) || slot0RouteChanged
+  const nextPrefEffort = opts?.primaryUiEffort !== undefined ? opts.primaryUiEffort : (slot0Ui.effort ?? null)
 
   try {
     if (isSharedOrMissing) {
@@ -60,7 +81,7 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
         chain_id: null,
         name: `${bot.display_name} Chain`,
         shared: false,
-        slots: nextSlots,
+        slots: wireSlots,
       })
       if (useAppStore.getState().client !== client || chainRes.op !== 'fallback_chain_saved') return false
       const savedChain = chainRes.chain
@@ -81,7 +102,13 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
         bots: s.bots.map((b) => (b.bot_id === bot.bot_id ? botRes.bot : b)),
         ...pruned,
       }))
-      setBotReasoningPref(bot.bot_id, next)
+      if (shouldSyncPref) {
+        setBotReasoningPref(bot.bot_id, {
+          backendId: slot0Ui.backend_id,
+          modelId: slot0Ui.model_id,
+          effort: nextPrefEffort,
+        })
+      }
       return true
     }
 
@@ -90,7 +117,7 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
       chain_id: chain.chain_id,
       name: chain.name,
       shared: false,
-      slots: nextSlots,
+      slots: wireSlots,
     })
     if (useAppStore.getState().client !== client || chainRes.op !== 'fallback_chain_saved') return false
     const savedChain = chainRes.chain
@@ -99,7 +126,13 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
       fallbackChains: s.fallbackChains.map((c) => (c.chain_id === savedChain.chain_id ? savedChain : c)),
       ...pruned,
     }))
-    setBotReasoningPref(bot.bot_id, next)
+    if (shouldSyncPref) {
+      setBotReasoningPref(bot.bot_id, {
+        backendId: slot0Ui.backend_id,
+        modelId: slot0Ui.model_id,
+        effort: nextPrefEffort,
+      })
+    }
     return true
   } catch (err) {
     if (useAppStore.getState().client === client) {
@@ -110,4 +143,20 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
     }
     return false
   }
+}
+
+export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput): Promise<boolean> {
+  const state = useAppStore.getState()
+  const chain = state.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)
+  const slot0: FallbackSlot = chain?.slots[0]
+    ? { ...chain.slots[0], backend_id: next.backendId, model_id: next.modelId, effort: next.effort }
+    : {
+        backend_id: next.backendId,
+        model_id: next.modelId,
+        effort: next.effort,
+        permission_profile: 'standard_workspace',
+        health: { kind: 'ready' },
+      }
+  const nextSlots: FallbackSlot[] = [slot0, ...(chain ? chain.slots.slice(1) : [])]
+  return saveBotFallbackSlots(bot, nextSlots, { primaryUiEffort: next.effort })
 }

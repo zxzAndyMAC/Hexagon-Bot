@@ -4,8 +4,9 @@ import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Bot, FallbackSlot } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { normalizeReasoningEffort, resolveVendorReasoning } from '@/lib/vendorReasoning'
+import { toastInfo } from '@/toast'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -18,7 +19,6 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
-  const saveFallbackChain = useAppStore((s) => s.saveFallbackChain)
 
   const slotListRef = useRef<HTMLOListElement>(null)
   const pointerDragRef = useRef<{
@@ -99,20 +99,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     setFallbackAnnouncement(
       t('bots.fallbackReordered', { name: label, pos: toIdx + 1, total: next.length }),
     )
-    const prevUpdatedAt = currentChain.updated_at_ms
-    try {
-      await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
-      const saved = useAppStore.getState().fallbackChains.find((c) => c.chain_id === currentChain.chain_id)
-      if (saved && saved.updated_at_ms !== prevUpdatedAt && saved.slots[0]) {
-        setBotReasoningPref(bot.bot_id, {
-          backendId: saved.slots[0].backend_id,
-          modelId: saved.slots[0].model_id,
-          effort: saved.slots[0].effort ?? null,
-        })
-      }
-    } catch {
-      // saveFallbackChain surfaces protocol error toast
-    }
+    await saveBotFallbackSlots(bot, next, { syncPrimaryPref: fromIdx === 0 || toIdx === 0 })
   }
 
   const updateSlotRoute = async (
@@ -120,32 +107,28 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     selection: { backendId: string; modelId: string; effort: string | null },
   ) => {
     if (!currentChain) return
-    const next: FallbackSlot[] = currentChain.slots.map((s, i) =>
-      i === idx
-        ? {
-            ...s,
-            backend_id: selection.backendId,
-            model_id: selection.modelId,
-            effort: selection.effort,
-          }
-        : s,
-    )
-    const prevUpdatedAt = currentChain.updated_at_ms
-    try {
-      await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
-      const saved = useAppStore.getState().fallbackChains.find((c) => c.chain_id === currentChain.chain_id)
-      if (
-        idx === 0 &&
-        saved &&
-        saved.updated_at_ms !== prevUpdatedAt &&
-        saved.slots[0]?.backend_id === selection.backendId &&
-        saved.slots[0]?.model_id === selection.modelId
-      ) {
-        setBotReasoningPref(bot.bot_id, selection)
-      }
-    } catch {
-      // saveFallbackChain surfaces protocol error toast
+    const updated: FallbackSlot = {
+      ...currentChain.slots[idx],
+      backend_id: selection.backendId,
+      model_id: selection.modelId,
+      effort: selection.effort,
     }
+    // B2: keep the edited slot at `idx` and remove any other duplicate (backend_id, model_id).
+    const next: FallbackSlot[] = []
+    let editedFinalIdx = -1
+    currentChain.slots.forEach((s, i) => {
+      if (i === idx) {
+        editedFinalIdx = next.length
+        next.push(updated)
+      } else if (s.backend_id !== selection.backendId || s.model_id !== selection.modelId) {
+        next.push(s)
+      }
+    })
+    await saveBotFallbackSlots(
+      bot,
+      next,
+      editedFinalIdx === 0 ? { primaryUiEffort: selection.effort } : undefined,
+    )
   }
 
   const toggleSlotEnabled = async (idx: number) => {
@@ -155,13 +138,13 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
         ? { ...s, health: s.health.kind === 'disabled' ? { kind: 'ready' } : { kind: 'disabled' } }
         : s,
     )
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+    await saveBotFallbackSlots(bot, next)
   }
 
   const removeSlot = async (idx: number) => {
     if (!currentChain || currentChain.slots.length <= 1) return
     const next = currentChain.slots.filter((_, i) => i !== idx)
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+    await saveBotFallbackSlots(bot, next, { syncPrimaryPref: idx === 0 })
   }
 
   const addSlot = async () => {
@@ -169,6 +152,11 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     const targetBackend = selectedNewSlotBackend ?? backends[0]
     if (!targetBackend) return
     const chosenModel = effectiveModelId || targetBackend.available_models[0] || 'default'
+    // B2: reject duplicate (backend_id, model_id) pair before invoking wire command.
+    if (currentChain.slots.some((s) => s.backend_id === targetBackend.backend_id && s.model_id === chosenModel)) {
+      toastInfo(t('bots.fallbackDuplicateSlot'))
+      return
+    }
     const next: FallbackSlot[] = [
       ...currentChain.slots,
       {
@@ -179,7 +167,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
         health: { kind: 'ready' },
       },
     ]
-    await saveFallbackChain(currentChain.chain_id, currentChain.name, currentChain.shared, next)
+    await saveBotFallbackSlots(bot, next)
   }
 
   return (

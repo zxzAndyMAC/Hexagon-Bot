@@ -291,6 +291,7 @@
     "fallbackMoveUp": "上へ移動 (Alt+↑)",
     "fallbackMoveDown": "下へ移動 (Alt+↓)",
     "fallbackAddSlot": "スロット追加",
+    "fallbackDuplicateSlot": "このエンジンとモデルの組み合わせは既にフォールバックチェーンに存在します。",
     "fallbackRemoveSlot": "スロット削除",
     "fallbackEnable": "有効化",
     "fallbackDisable": "無効化",

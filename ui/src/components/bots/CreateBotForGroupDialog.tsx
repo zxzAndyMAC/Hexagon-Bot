@@ -7,6 +7,7 @@ import { Bot as BotIcon, X } from 'lucide-react'
 import type { FallbackSlot, Group } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { resolveWireSlotEffort } from '@/lib/fallbackSlotHelpers'
 import { normalizeReasoningEffort, resolveVendorReasoning } from '@/lib/vendorReasoning'
 import { normalizeProtocolError } from '@/transport'
 import { Button } from '@/components/ui/button'
@@ -118,7 +119,7 @@ export function CreateBotForGroupDialog({
       const slot: FallbackSlot = {
         backend_id: effectiveBackendId,
         model_id: effectiveModelId,
-        effort: effectiveEffort,
+        effort: resolveWireSlotEffort(client.mode, backends, effectiveBackendId, effectiveModelId, effectiveEffort),
         permission_profile: 'standard_workspace',
         health: { kind: 'ready' },
       }

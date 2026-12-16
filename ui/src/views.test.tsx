@@ -1489,7 +1489,9 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
       el.querySelector<HTMLButtonElement>('[data-fallback-add-slot-btn]')!.click()
     })
     await flush()
-    const primaryChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === 'chain-primary')!
+    const selectedBotId = useAppStore.getState().selectedBotId ?? useAppStore.getState().bots[0].bot_id
+    const activeBotAfter = useAppStore.getState().bots.find((b) => b.bot_id === selectedBotId)!
+    const primaryChain = useAppStore.getState().fallbackChains.find((c) => c.chain_id === activeBotAfter.fallback_chain_id)!
     expect(primaryChain.slots[primaryChain.slots.length - 1].model_id).toBe('claude-opus-4-1')
 
     // P1-1: AI Group Compose Draft renders ALL generated member chips, edits member 2 name/Soul & routing mode

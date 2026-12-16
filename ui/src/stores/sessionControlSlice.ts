@@ -8,7 +8,8 @@ import type {
   WorkspaceScope,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { getBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { dedupeBoundWorkspaces, isTrustedDaemonWorkspace } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
@@ -159,21 +160,39 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         })
         if (res.op === 'session_created') {
           const session = res.session
-          const botPref =
-            session.target.kind === 'direct_bot' ? getBotReasoningPref(session.target.bot_id) : null
-          set((s) => ({
-            sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
-            activeView: 'chat',
-            composerFocusSeq: s.composerFocusSeq + 1,
-            ...(botPref
-              ? {
-                  reasoningEffortBySession: {
-                    ...s.reasoningEffortBySession,
-                    [session.session_id]: botPref.effort ?? '',
-                  },
+          const directBotId = session.target.kind === 'direct_bot' ? session.target.bot_id : null
+          set((s) => {
+            let initialEffort: string | null = null
+            if (directBotId) {
+              const targetBot = s.bots.find((b) => b.bot_id === directBotId)
+              if (targetBot) {
+                if (client.mode === 'tauri') {
+                  const chain = s.fallbackChains.find((c) => c.chain_id === targetBot.fallback_chain_id)
+                  const slot0 = chain?.slots[0]
+                  if (slot0 && slot0.effort != null) {
+                    const backend = s.backends.find((b) => b.backend_id === slot0.backend_id)
+                    const desc = backend?.model_descriptors?.find((m) => m.id === slot0.model_id) ?? null
+                    initialEffort = toDaemonWireEffort(desc, slot0.effort)
+                  }
+                } else {
+                  initialEffort = resolveEffectiveBotRoute(targetBot, s.fallbackChains, s.backends).effort
                 }
-              : {}),
-          }) as unknown as Partial<T>)
+              }
+            }
+            return {
+              sessions: [session, ...s.sessions.filter((x) => x.session_id !== session.session_id)],
+              activeView: 'chat',
+              composerFocusSeq: s.composerFocusSeq + 1,
+              ...(initialEffort != null
+                ? {
+                    reasoningEffortBySession: {
+                      ...s.reasoningEffortBySession,
+                      [session.session_id]: initialEffort,
+                    },
+                  }
+                : {}),
+            } as unknown as Partial<T>
+          })
           await get().selectSession(session.session_id)
           return session
         }

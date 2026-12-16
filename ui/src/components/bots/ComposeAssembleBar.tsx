@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import type { BotDraft, ComposeDraftKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { bindingFor } from '@/keymap'
+import { sanitizeSlotsForWire } from '@/lib/fallbackSlotHelpers'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -19,6 +20,7 @@ import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 export function ComposeAssembleBar() {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
+  const clientMode = useAppStore((s) => s.client.mode)
   const composeDraft = useAppStore((s) => s.composeDraft)
   const composeDraftId = useAppStore((s) => s.composeDraftId)
   const composeLoading = useAppStore((s) => s.composeLoading)
@@ -449,7 +451,7 @@ export function ComposeAssembleBar() {
                       }
                       nextBots[activeDraftBotIdx] = {
                         ...cur,
-                        recommended_slots: [nextSlot0, ...rest],
+                        recommended_slots: sanitizeSlotsForWire(clientMode, backends, [nextSlot0, ...rest]),
                       }
                       updateComposeDraft({ ...composeDraft, bots: nextBots })
                     }}
@@ -477,7 +479,30 @@ export function ComposeAssembleBar() {
                 variant="primary"
                 data-compose-confirm
                 disabled={!composeDraft.complete || composeCancelling}
-                onClick={() => void confirmComposeDraft(true)}
+                onClick={() => {
+                  const mode = useAppStore.getState().client.mode
+                  let changed = false
+                  const sanitizedBots = composeDraft.bots.map((b) => {
+                    const clean = sanitizeSlotsForWire(mode, backends, b.recommended_slots)
+                    if (
+                      clean.length !== b.recommended_slots.length ||
+                      clean.some(
+                        (s, i) =>
+                          s.backend_id !== b.recommended_slots[i]?.backend_id ||
+                          s.model_id !== b.recommended_slots[i]?.model_id ||
+                          (s.effort ?? null) !== (b.recommended_slots[i]?.effort ?? null),
+                      )
+                    ) {
+                      changed = true
+                      return { ...b, recommended_slots: clean }
+                    }
+                    return b
+                  })
+                  if (changed) {
+                    updateComposeDraft({ ...composeDraft, bots: sanitizedBots })
+                  }
+                  void confirmComposeDraft(true)
+                }}
               >
                 <Icon name="check" size={13} />
                 {t('bots.composeConfirmStart')}

@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Move up (Alt+↑)",
     "fallbackMoveDown": "Move down (Alt+↓)",
     "fallbackAddSlot": "Add slot",
+    "fallbackDuplicateSlot": "This engine and model pair is already in the fallback chain.",
     "fallbackRemoveSlot": "Remove slot",
     "fallbackEnable": "Enable slot",
     "fallbackDisable": "Disable slot",

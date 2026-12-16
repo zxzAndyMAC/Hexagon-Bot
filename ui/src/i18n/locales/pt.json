@@ -291,6 +291,7 @@
     "fallbackMoveUp": "Mover para cima (Alt+↑)",
     "fallbackMoveDown": "Mover para baixo (Alt+↓)",
     "fallbackAddSlot": "Adicionar slot",
+    "fallbackDuplicateSlot": "Esta combinação de motor e modelo já está na cadeia de fallback.",
     "fallbackRemoveSlot": "Remover slot",
     "fallbackEnable": "Ativar slot",
     "fallbackDisable": "Desativar slot",

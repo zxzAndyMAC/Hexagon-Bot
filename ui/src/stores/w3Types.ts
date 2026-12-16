@@ -1,5 +1,6 @@
 // Shared Wave 3 / 3.2A / D41 / D42 state, preference, and host slice types (strictly typed against `@hexagon/protocol-ts`).
 import type {
+  AgentBackendStatus,
   AppSettings,
   AppSettingsPatch,
   AttachmentToken,
@@ -167,6 +168,7 @@ export interface DraftSaveWarning {
 
 export interface W3SliceHost {
   client: HexClient
+  backends: AgentBackendStatus[]
   bots: Bot[]
   groups: Group[]
   fallbackChains: FallbackChain[]

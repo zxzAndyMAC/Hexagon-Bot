@@ -133,7 +133,7 @@ export function resolveEffectiveBotRoute(
     backend?.model_descriptors?.find((m) => m.id === modelId) ?? { id: modelId }
   const spec = resolveVendorReasoning(descriptor, backendId, backend?.brand_key)
   const rawEffort =
-    slot0 && slot0.effort !== undefined
+    slot0?.effort != null
       ? slot0.effort
       : localPref && localPref.backendId === backendId && localPref.modelId === modelId
         ? localPref.effort

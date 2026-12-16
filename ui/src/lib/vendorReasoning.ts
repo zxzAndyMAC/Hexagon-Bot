@@ -203,8 +203,13 @@ export function normalizeReasoningEffort(spec: VendorReasoningSpec, requestedEff
   return spec.defaultValue ?? spec.tiers[0]?.value ?? null
 }
 
-export function formatEffortCapsuleLabel(spec: VendorReasoningSpec, effort: string | null | undefined): string | null {
+export function formatEffortCapsuleLabel(
+  spec: VendorReasoningSpec,
+  effort: string | null | undefined,
+  fallbackToDefault = true,
+): string | null {
   if (!spec.supported || spec.tiers.length === 0) return null
+  if (!fallbackToDefault && !effort) return null
   const normalized = normalizeReasoningEffort(spec, effort)
   return normalized ? (spec.tiers.find((t) => t.value === normalized)?.shortLabel ?? null) : null
 }

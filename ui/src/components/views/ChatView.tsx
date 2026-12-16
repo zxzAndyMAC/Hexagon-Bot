@@ -366,10 +366,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       snapshots[targetSessionId]?.summary
     if (targetSummary?.archived) return
     setComposerPopover(null)
-    setReasoningEffort(targetSessionId, effort ?? '')
 
     const stateNow = useAppStore.getState()
     const client = stateNow.client
+    const prevEffort = stateNow.reasoningEffortBySession[targetSessionId] ?? ''
     const targetBotId =
       liveTurn?.bot_id ??
       (targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
@@ -395,20 +395,36 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (liveTurn) {
       if (client.mode === 'tauri') {
         if (inBotChainReady) {
-          await selectTurnModel(targetSessionId, liveTurn.bot_id, backendId, modelId, wireEffort, policy)
+          const res = await selectTurnModel(targetSessionId, liveTurn.bot_id, backendId, modelId, wireEffort, policy)
+          if (useAppStore.getState().client !== client) return
+          setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
         } else {
           await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
+          if (useAppStore.getState().client !== client) return
+          setReasoningEffort(targetSessionId, '')
         }
       } else {
         await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
         const after = useAppStore.getState()
         if (after.client !== client || after.activeSessionId !== targetSessionId) return
-        await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+        const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+        if (useAppStore.getState().client !== client) return
+        setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
       }
     } else {
       setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
-      if (client.mode !== 'tauri' || inBotChainReady) {
-        await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+      if (client.mode === 'tauri') {
+        if (inBotChainReady) {
+          const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+          if (useAppStore.getState().client !== client) return
+          setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
+        } else {
+          setReasoningEffort(targetSessionId, '')
+        }
+      } else {
+        const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+        if (useAppStore.getState().client !== client) return
+        setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
       }
     }
   }
@@ -606,7 +622,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 else fileInputRef.current?.click()
               }}
               onSend={handleSend}
-              onBackendSelect={(backendId, modelId, policy) => void handleBackendSelect(backendId, modelId, policy)}
+              onBackendSelect={(backendId, modelId, policy, effort) => void handleBackendSelect(backendId, modelId, policy, effort)}
               onIngestCandidates={ingestCandidates}
               onOpenFileInIde={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
             />

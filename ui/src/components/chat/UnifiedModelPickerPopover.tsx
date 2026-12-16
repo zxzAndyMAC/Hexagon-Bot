@@ -1,10 +1,12 @@
 // D47-3 Chat Composer Bottom Multi-Level Cascader (thin adapter over shared RouteTargetCascader).
 // Preserves W1/W2 selectors (`data-backend-capsule`, `data-slot="backend-popover"`, `data-select-model`,
-// `data-switch-next`, `data-switch-now`, `data-midturn-switch-actions`) with 26px compact capsule.
+// `data-switch-next`, `data-switch-now`, `data-midturn-switch-actions`) with 26px compact capsule
+// and enforces B3 honest effort display in `tauri` mode.
 import { useMemo } from 'react'
 import type { AgentBackendStatus, MidTurnSwitchPolicy } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 
 export function UnifiedModelPickerPopover({
@@ -35,8 +37,8 @@ export function UnifiedModelPickerPopover({
     effort?: string | null,
   ) => void
 }) {
+  const clientMode = useAppStore((s) => s.client.mode)
   const reasoningBySession = useAppStore((s) => s.reasoningEffortBySession)
-  const setReasoningEffort = useAppStore((s) => s.setReasoningEffort)
   const activeModelSelectionBySession = useAppStore((s) => s.activeModelSelectionBySession)
   const sessions = useAppStore((s) => s.sessions)
   const archivedSessions = useAppStore((s) => s.archivedSessions)
@@ -68,23 +70,69 @@ export function UnifiedModelPickerPopover({
   )
 
   const activeBackendId = activeBackend?.backend_id ?? defaultBotRoute.backendId
+  const activeModelDesc = useMemo(() => {
+    const backend = activeBackend ?? backends.find((b) => b.backend_id === activeBackendId) ?? null
+    return backend?.model_descriptors?.find((m) => m.id === activeModel) ?? null
+  }, [activeBackend, backends, activeBackendId, activeModel])
+
   const sessionSelection = sessionId ? activeModelSelectionBySession[sessionId] : null
   const sessionEffortRaw = sessionId ? reasoningBySession[sessionId] : undefined
 
-  const currentEffort: string | null =
-    sessionEffortRaw !== undefined
-      ? sessionEffortRaw || null
-      : sessionSelection &&
-          sessionSelection.next_turn_backend_id === activeBackendId &&
-          sessionSelection.next_turn_model_id === activeModel
-        ? (sessionSelection.next_turn_effort ?? null)
-        : defaultBotRoute.backendId === activeBackendId && defaultBotRoute.modelId === activeModel
-          ? defaultBotRoute.effort
-          : null
+  const currentEffort: string | null = useMemo(() => {
+    if (clientMode === 'tauri') {
+      // B3 strict honest contract: ONLY reflect daemon-acknowledged / wire-validated effort.
+      if (
+        sessionSelection &&
+        sessionSelection.next_turn_backend_id === activeBackendId &&
+        sessionSelection.next_turn_model_id === activeModel
+      ) {
+        return sessionSelection.next_turn_effort ?? null
+      }
+      if (sessionEffortRaw) {
+        return toDaemonWireEffort(activeModelDesc, sessionEffortRaw)
+      }
+      if (directBot) {
+        const chain = fallbackChains.find((c) => c.chain_id === directBot.fallback_chain_id)
+        const slot0 = chain?.slots[0]
+        if (
+          slot0 &&
+          slot0.backend_id === activeBackendId &&
+          slot0.model_id === activeModel &&
+          slot0.effort != null
+        ) {
+          return toDaemonWireEffort(activeModelDesc, slot0.effort)
+        }
+      }
+      return null
+    }
+
+    if (sessionEffortRaw !== undefined) return sessionEffortRaw || null
+    if (
+      sessionSelection &&
+      sessionSelection.next_turn_backend_id === activeBackendId &&
+      sessionSelection.next_turn_model_id === activeModel
+    ) {
+      return sessionSelection.next_turn_effort ?? null
+    }
+    return defaultBotRoute.backendId === activeBackendId && defaultBotRoute.modelId === activeModel
+      ? defaultBotRoute.effort
+      : null
+  }, [
+    clientMode,
+    sessionSelection,
+    activeBackendId,
+    activeModel,
+    sessionEffortRaw,
+    activeModelDesc,
+    directBot,
+    fallbackChains,
+    defaultBotRoute,
+  ])
 
   return (
     <RouteTargetCascader
       variant="capsule"
+      strictAppliedEffort={clientMode === 'tauri'}
       backends={backends}
       backendId={activeBackendId}
       modelId={activeModel}
@@ -99,7 +147,6 @@ export function UnifiedModelPickerPopover({
       triggerDataAttrs={{ 'data-backend-capsule': '' }}
       onChange={({ backendId, modelId, effort, policy }) => {
         if (!sessionId || isArchived) return
-        setReasoningEffort(sessionId, effort ?? '')
         onSelect(backendId, modelId, policy ?? 'next_turn_only', effort)
       }}
     />

@@ -35,6 +35,7 @@ export interface RouteTargetCascaderProps {
   effort: string | null
   onChange: (selection: RouteTargetSelection) => void
   variant?: 'capsule' | 'field'
+  strictAppliedEffort?: boolean
   disabled?: boolean
   liveTurnActive?: boolean
   open?: boolean
@@ -55,6 +56,7 @@ export function RouteTargetCascader({
   effort,
   onChange,
   variant = 'field',
+  strictAppliedEffort = false,
   disabled = false,
   liveTurnActive = false,
   open: controlledOpen,
@@ -118,8 +120,8 @@ export function RouteTargetCascader({
     [activeModelDesc, activeBackend, backendId],
   )
   const activeEffortLabel = useMemo(
-    () => formatEffortCapsuleLabel(activeReasoningSpec, effort),
-    [activeReasoningSpec, effort],
+    () => formatEffortCapsuleLabel(activeReasoningSpec, effort, !strictAppliedEffort),
+    [activeReasoningSpec, effort, strictAppliedEffort],
   )
 
   const [previewAgentId, setPreviewAgentId] = useState<string>(activeBackend?.backend_id ?? backendId)
@@ -157,10 +159,13 @@ export function RouteTargetCascader({
     (agent: AgentBackendStatus, mod: ModelDescriptor): string | null => {
       const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key)
       if (!spec.supported) return null
-      const preferred = agent.backend_id === backendId && mod.id === modelId ? effort : null
-      return normalizeReasoningEffort(spec, preferred)
+      if (agent.backend_id === backendId && mod.id === modelId) {
+        if (strictAppliedEffort && !effort) return null
+        return normalizeReasoningEffort(spec, effort)
+      }
+      return normalizeReasoningEffort(spec, null)
     },
-    [backendId, modelId, effort],
+    [backendId, modelId, effort, strictAppliedEffort],
   )
 
   const previewKey = open && previewAgent && previewModel ? `${previewAgent.backend_id}:${previewModel.id}:${effort ?? ''}` : ''
