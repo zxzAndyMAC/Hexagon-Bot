@@ -40,6 +40,8 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     }),
     recentMentionIds: readW3Storage<string[]>('recentMentionIds', []),
     nativePromptPendingCount: 0,
+    sidebarProjectFilterScopeId: null,
+    editingProjectId: null,
 
     setSessionSortMode: (mode) => {
       writeW3Storage('sessionSortMode', mode)
@@ -124,6 +126,14 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
 
     endNativePrompt: () => {
       set((s) => ({ nativePromptPendingCount: Math.max(0, s.nativePromptPendingCount - 1) }) as Partial<T>)
+    },
+
+    setSidebarProjectFilterScopeId: (scopeId) => {
+      set({ sidebarProjectFilterScopeId: scopeId } as Partial<T>)
+    },
+
+    setEditingProjectId: (projectId) => {
+      set({ editingProjectId: projectId } as Partial<T>)
     },
   }
 }

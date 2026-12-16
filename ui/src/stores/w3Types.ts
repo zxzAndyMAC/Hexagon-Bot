@@ -346,6 +346,8 @@ export interface UiPrefsSlice {
   voiceConfig: VoiceConfig
   recentMentionIds: string[]
   nativePromptPendingCount: number
+  sidebarProjectFilterScopeId: WorkspaceScopeId | null
+  editingProjectId: ProjectId | null
 
   setSessionSortMode: (mode: SessionSortMode) => void
   togglePinSession: (sessionId: string) => void
@@ -363,6 +365,8 @@ export interface UiPrefsSlice {
   recordMentionUse: (id: string) => void
   beginNativePrompt: () => void
   endNativePrompt: () => void
+  setSidebarProjectFilterScopeId: (scopeId: WorkspaceScopeId | null) => void
+  setEditingProjectId: (projectId: ProjectId | null) => void
 }
 
 export interface AppSettingsSlice {

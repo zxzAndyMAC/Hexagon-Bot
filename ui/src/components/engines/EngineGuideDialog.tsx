@@ -5,7 +5,7 @@ import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus, InstallGuidePlan, ProtocolError } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -35,6 +35,12 @@ export function EngineGuideDialog({
   const guideBackend = useAppStore((s) => s.guideBackend)
   const bindBackendCredential = useAppStore((s) => s.bindBackendCredential)
 
+  const targetId = target?.backend_id ?? null
+  const shouldAutoRequestInstallPlan = Boolean(
+    target && target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing',
+  )
+
+  const [prevTargetId, setPrevTargetId] = useState<string | null>(targetId)
   const [installPlan, setInstallPlan] = useState<InstallGuidePlan | null>(null)
   const [keychainEnrollment, setKeychainEnrollment] = useState<{
     keychain_service: string
@@ -44,10 +50,11 @@ export function EngineGuideDialog({
   const [redactedFingerprintInput, setRedactedFingerprintInput] = useState('')
   const [guideError, setGuideError] = useState<ProtocolError | null>(null)
   const [guideNotice, setGuideNotice] = useState<string | null>(null)
-  const [guideBusy, setGuideBusy] = useState(false)
+  const [guideBusy, setGuideBusy] = useState(() => shouldAutoRequestInstallPlan)
   const [guideAdvancedOpen, setGuideAdvancedOpen] = useState(false)
 
-  useEffect(() => {
+  if (prevTargetId !== targetId) {
+    setPrevTargetId(targetId)
     setInstallPlan(null)
     setKeychainEnrollment(null)
     setCredentialHandleInput('')
@@ -55,27 +62,28 @@ export function EngineGuideDialog({
     setGuideError(null)
     setGuideNotice(null)
     setGuideAdvancedOpen(false)
-    if (!target) return
-    if (target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing') {
-      let cancelled = false
-      setGuideBusy(true)
-      void guideBackend(target.backend_id, { kind: 'request_install_plan' })
-        .then((res) => {
-          if (cancelled) return
-          if (!res.ok) {
-            setGuideError(res.error)
-          } else if (res.result.kind === 'install_plan_ready') {
-            setInstallPlan(res.result.plan)
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setGuideBusy(false)
-        })
-      return () => {
-        cancelled = true
-      }
+    setGuideBusy(shouldAutoRequestInstallPlan)
+  }
+
+  useEffect(() => {
+    if (!targetId || !shouldAutoRequestInstallPlan) return
+    let cancelled = false
+    void guideBackend(targetId, { kind: 'request_install_plan' })
+      .then((res) => {
+        if (cancelled) return
+        if (!res.ok) {
+          setGuideError(res.error)
+        } else if (res.result.kind === 'install_plan_ready') {
+          setInstallPlan(res.result.plan)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGuideBusy(false)
+      })
+    return () => {
+      cancelled = true
     }
-  }, [target, guideBackend])
+  }, [targetId, shouldAutoRequestInstallPlan, guideBackend])
 
   const handleRequestInstallPlan = async () => {
     if (!target) return
@@ -293,7 +301,7 @@ export function EngineGuideDialog({
           return (
             <>
               <DialogHeader>
-                <ProviderIcon iconKey={iconKeyForBackend(target.backend_id)} size={28} />
+                <ProviderIcon iconKey={iconKeyForBackendStatus(target)} size={28} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <DialogTitle>{t('engines.guideTitle', { name: target.display_name })}</DialogTitle>

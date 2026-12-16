@@ -1,12 +1,13 @@
 // D28-2 Projects Manager View (view/add/edit/pin/remove projects without forcing Instant Chat ceremony).
 // Strictly binds projects via host-native `pickAndBindWorkspace()` and removes bookmarks via `RemoveProject`
 // without ever auto-unbinding workspaces (#232).
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Pin, PinOff, Search } from 'lucide-react'
+import { BookmarkPlus, Pin, PinOff, Search, Unlink } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { readableWorkspaceDisplayName, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
+import { toastInfo } from '@/toast'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -19,48 +20,146 @@ import { Empty } from '@/components/ui/empty'
 export function ProjectsView() {
   const { t } = useTranslation()
   const projects = useAppStore((s) => s.projects)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const bots = useAppStore((s) => s.bots)
   const sessions = useAppStore((s) => s.sessions)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const editingProjectId = useAppStore((s) => s.editingProjectId)
+  const setEditingProjectId = useAppStore((s) => s.setEditingProjectId)
+  const sidebarProjectFilterScopeId = useAppStore((s) => s.sidebarProjectFilterScopeId)
+  const setSidebarProjectFilterScopeId = useAppStore((s) => s.setSidebarProjectFilterScopeId)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const addProject = useAppStore((s) => s.addProject)
   const updateProject = useAppStore((s) => s.updateProject)
   const removeProject = useAppStore((s) => s.removeProject)
+  const unbindWorkspace = useAppStore((s) => s.unbindWorkspace)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
 
   const [searchQuery, setSearchQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
+  const [consumedEditId, setConsumedEditId] = useState<string | null>(null)
   const [nameDraft, setNameDraft] = useState('')
   const [rulesDraft, setRulesDraft] = useState('')
   const [botDraft, setBotDraft] = useState('')
   const [adding, setAdding] = useState(false)
 
+  const boundByScope = useMemo(() => {
+    const map = new Map<string, BoundWorkspaceScope>()
+    for (const ws of boundWorkspaces) {
+      map.set(ws.scope_id, ws)
+    }
+    return map
+  }, [boundWorkspaces])
+
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    const sorted = [...projects].sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    const sorted = projects
+      .filter((p) => !p.archived)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned))
     if (!q) return sorted
-    return sorted.filter(
-      (p) =>
-        p.display_name.toLowerCase().includes(q) ||
+    return sorted.filter((p) => {
+      const liveWs = p.workspace.kind !== 'unbound' ? (boundByScope.get(p.workspace.scope_id) ?? p.workspace) : p.workspace
+      const fallbackName =
+        liveWs.kind !== 'unbound' ? readableWorkspaceName(liveWs, t('chat.workspaceBoundLabel')) : t('chat.workspaceBoundLabel')
+      const displayTitle = readableWorkspaceDisplayName(p.display_name, fallbackName)
+      return (
+        displayTitle.toLowerCase().includes(q) ||
         p.rules_markdown.toLowerCase().includes(q) ||
-        (p.workspace.kind === 'git_repo' && (p.workspace.branch ?? '').toLowerCase().includes(q)),
+        (liveWs.kind === 'git_repo' && (liveWs.branch ?? '').toLowerCase().includes(q))
+      )
+    })
+  }, [projects, boundByScope, searchQuery, t])
+
+  const savedScopeIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const p of projects) {
+      if (!p.archived && p.workspace.kind !== 'unbound') {
+        ids.add(p.workspace.scope_id)
+      }
+    }
+    return ids
+  }, [projects])
+
+  const unsavedBoundWorkspaces = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    const unsaved = boundWorkspaces.filter((ws) => !savedScopeIds.has(ws.scope_id))
+    if (!q) return unsaved
+    return unsaved.filter(
+      (ws) =>
+        readableWorkspaceName(ws, t('chat.workspaceBoundLabel')).toLowerCase().includes(q) ||
+        (ws.kind === 'git_repo' && (ws.branch ?? '').toLowerCase().includes(q)),
     )
-  }, [projects, searchQuery])
+  }, [boundWorkspaces, savedScopeIds, searchQuery, t])
+
+  if (!editingProjectId && consumedEditId !== null) {
+    setConsumedEditId(null)
+  } else if (editingProjectId && editingProjectId !== consumedEditId) {
+    setConsumedEditId(editingProjectId)
+    const target = projects.find((p) => !p.archived && p.project_id === editingProjectId)
+    if (target) {
+      setEditingId(target.project_id)
+      setNameDraft(target.display_name)
+      setRulesDraft(target.rules_markdown)
+      setBotDraft(target.default_bot_id ?? '')
+    }
+  }
+
+  useEffect(() => {
+    if (editingProjectId) {
+      setEditingProjectId(null)
+    }
+  }, [editingProjectId, setEditingProjectId])
 
   const handleAddProject = async () => {
     setAdding(true)
     try {
       const picked = await pickAndBindWorkspace()
       if (picked && picked.status === 'bound' && picked.scope.kind !== 'unbound') {
-        await addProject(picked.scope, {
-          display_name: readableWorkspaceName(picked.scope, t('chat.workspaceBoundLabel')),
-          default_bot_id: bots[0]?.bot_id ?? null,
-          pinned: false,
-        })
+        const pickedScope = picked.scope
+        const existing = useAppStore
+          .getState()
+          .projects.find((p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === pickedScope.scope_id)
+        if (existing) {
+          toastInfo(
+            t('projects.alreadyExistsHint', {
+              name: readableWorkspaceDisplayName(
+                existing.display_name,
+                readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
+              ),
+            }),
+          )
+        } else {
+          await addProject(pickedScope, {
+            display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
+            default_bot_id: bots[0]?.bot_id ?? null,
+            pinned: false,
+          })
+        }
       }
     } finally {
       setAdding(false)
+    }
+  }
+
+  const openChatForWorkspace = async (ws: BoundWorkspaceScope) => {
+    const botId = bots[0]?.bot_id ?? 'bot-architect'
+    await createNewSession({ kind: 'direct_bot', bot_id: botId }, ws)
+    setActiveView('chat')
+  }
+
+  const saveWorkspaceAsProject = async (ws: BoundWorkspaceScope) => {
+    await addProject(ws, {
+      display_name: readableWorkspaceName(ws, t('chat.workspaceBoundLabel')),
+      default_bot_id: bots[0]?.bot_id ?? null,
+      pinned: false,
+    })
+  }
+
+  const handleUnbindWorkspace = async (scopeId: BoundWorkspaceScope['scope_id']) => {
+    const ok = await unbindWorkspace(scopeId)
+    if (ok && sidebarProjectFilterScopeId === scopeId) {
+      setSidebarProjectFilterScopeId(null)
     }
   }
 
@@ -82,7 +181,8 @@ export function ProjectsView() {
 
   const openChatForProject = async (proj: ProjectEntry) => {
     const botId = proj.default_bot_id ?? bots[0]?.bot_id ?? 'bot-architect'
-    await createNewSession({ kind: 'direct_bot', bot_id: botId }, proj.workspace)
+    const liveWs = proj.workspace.kind !== 'unbound' ? (boundByScope.get(proj.workspace.scope_id) ?? proj.workspace) : proj.workspace
+    await createNewSession({ kind: 'direct_bot', bot_id: botId }, liveWs)
     setActiveView('chat')
   }
 
@@ -99,7 +199,7 @@ export function ProjectsView() {
             <p className="mt-0.5 text-[12.5px] text-ink-2">{t('projects.subtitle')}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {projects.length > 0 && (
+            {(projects.length > 0 || boundWorkspaces.length > 0) && (
               <div className="relative w-52">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" />
                 <Input
@@ -125,7 +225,7 @@ export function ProjectsView() {
           </div>
         </header>
 
-        {filteredProjects.length === 0 ? (
+        {filteredProjects.length === 0 && unsavedBoundWorkspaces.length === 0 && (
           <Empty
             icon="folder"
             title={t('projects.emptyTitle')}
@@ -137,7 +237,9 @@ export function ProjectsView() {
               </Button>
             }
           />
-        ) : (
+        )}
+
+        {filteredProjects.length > 0 && (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {filteredProjects.map((proj) => {
               const isEditing = editingId === proj.project_id
@@ -145,6 +247,13 @@ export function ProjectsView() {
                 ? bots.find((b) => b.bot_id === proj.default_bot_id)?.display_name
                 : null
               const scopeId = proj.workspace.kind !== 'unbound' ? proj.workspace.scope_id : null
+              const liveWs = scopeId ? (boundByScope.get(scopeId) ?? proj.workspace) : proj.workspace
+              const wsFallbackName =
+                liveWs.kind !== 'unbound'
+                  ? readableWorkspaceName(liveWs, t('chat.workspaceBoundLabel'))
+                  : t('chat.workspaceBoundLabel')
+              const displayTitle = readableWorkspaceDisplayName(proj.display_name, wsFallbackName)
+              const liveKind = liveWs.kind === 'git_repo' || liveWs.kind === 'directory' ? liveWs.kind : proj.kind
               const linkedSessionCount = scopeId
                 ? sessions.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId).length
                 : 0
@@ -159,23 +268,21 @@ export function ProjectsView() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
-                        <Icon name={proj.kind === 'git_repo' ? 'branch' : 'folder'} size={15} />
+                        <Icon name={liveKind === 'git_repo' ? 'branch' : 'folder'} size={15} />
                       </span>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-[13.5px] font-semibold text-ink">
-                            {proj.display_name}
+                            {displayTitle}
                           </span>
                           <Badge variant="neutral">
-                            {proj.kind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
+                            {liveKind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
                           </Badge>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">
-                          {proj.workspace.kind === 'git_repo' && proj.workspace.branch
-                            ? `${readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))} · ${proj.workspace.branch}`
-                            : proj.workspace.kind !== 'unbound'
-                              ? readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))
-                              : t('chat.workspaceBoundLabel')}
+                          {liveWs.kind === 'git_repo' && liveWs.branch
+                            ? `${wsFallbackName} · ${liveWs.branch}`
+                            : wsFallbackName}
                         </div>
                       </div>
                     </div>
@@ -277,6 +384,93 @@ export function ProjectsView() {
                 </Card>
               )
             })}
+          </div>
+        )}
+
+        {unsavedBoundWorkspaces.length > 0 && (
+          <div
+            data-slot="bound-workspaces-section"
+            className={
+              filteredProjects.length > 0
+                ? 'flex flex-col gap-3 border-t border-line-soft pt-5'
+                : 'flex flex-col gap-3'
+            }
+          >
+            <div>
+              <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">
+                {t('projects.boundWorkspacesTitle')}
+              </h2>
+              <p className="mt-0.5 text-[12px] text-ink-3">{t('projects.boundWorkspacesDesc')}</p>
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              {unsavedBoundWorkspaces.map((ws) => {
+                const wsName = readableWorkspaceName(ws, t('chat.workspaceBoundLabel'))
+                const linkedSessionCount = sessions.filter(
+                  (s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === ws.scope_id,
+                ).length
+                const worktreeCount = worktreesByScope[ws.scope_id]?.length ?? 0
+                return (
+                  <Card
+                    key={ws.scope_id}
+                    data-bound-workspace-row={ws.scope_id}
+                    className="flex flex-col gap-3 p-4 shadow-[var(--shadow-card)]"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
+                          <Icon name={ws.kind === 'git_repo' ? 'branch' : 'folder'} size={15} />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[13.5px] font-semibold text-ink">{wsName}</span>
+                            <Badge variant="neutral">
+                              {ws.kind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
+                            </Badge>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">
+                            {ws.kind === 'git_repo' && ws.branch ? ws.branch : t('projects.kindFolder')}
+                            {' · '}
+                            {t('projects.sessionsCount', { count: linkedSessionCount })}
+                            {worktreeCount > 0 ? ` · ${t('projects.worktreesCount', { count: worktreeCount })}` : ''}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-auto flex flex-wrap items-center justify-end gap-1.5 pt-1">
+                      <Button
+                        size="xs"
+                        variant="default"
+                        data-bound-workspace-open-chat={ws.scope_id}
+                        onClick={() => void openChatForWorkspace(ws)}
+                      >
+                        <Icon name="message" size={12} />
+                        {t('projects.openChat')}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        data-bound-workspace-save={ws.scope_id}
+                        onClick={() => void saveWorkspaceAsProject(ws)}
+                      >
+                        <BookmarkPlus className="size-3" />
+                        {t('projects.saveAsProject')}
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        className="text-red-ink"
+                        data-bound-workspace-unbind={ws.scope_id}
+                        onClick={() => void handleUnbindWorkspace(ws.scope_id)}
+                      >
+                        <Unlink className="size-3" />
+                        {t('projects.unbindWorkspace')}
+                      </Button>
+                    </div>
+                  </Card>
+                )
+              })}
+            </div>
           </div>
         )}
       </div>

@@ -4,13 +4,13 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowDownToLine, X } from 'lucide-react'
 import { useAppStore } from '@/store'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { computeDownwardPopoverStyle } from './popoverPosition'
 
-export function UpdateCenterPopover() {
+export function UpdateCenterPopover({ compact = false }: { compact?: boolean } = {}) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
   const backendUpdates = useAppStore((s) => s.backendUpdates)
@@ -71,11 +71,20 @@ export function UpdateCenterPopover() {
         aria-label={t('updates.centerTitle')}
         title={t('updates.centerTitle')}
         onClick={() => setOpen((v) => !v)}
-        className="hx-focus relative inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-sm)] text-ink-2 transition-colors hover:bg-hover-2 hover:text-ink"
+        className={[
+          'hx-focus relative inline-flex shrink-0 cursor-pointer items-center justify-center text-ink-2 transition-colors hover:bg-hover-2 hover:text-ink',
+          compact ? 'size-6 rounded-[var(--r-xs)]' : 'size-7 rounded-[var(--r-sm)]',
+        ].join(' ')}
       >
         <ArrowDownToLine className="size-3.5" />
         {totalCount > 0 && (
-          <span aria-hidden="true" className="absolute top-1 right-1 size-1.5 rounded-full bg-accent-strong" />
+          <span
+            aria-hidden="true"
+            className={[
+              'absolute size-1.5 rounded-full bg-accent-strong',
+              compact ? 'top-0.5 right-0.5' : 'top-1 right-1',
+            ].join(' ')}
+          />
         )}
       </button>
 
@@ -152,7 +161,7 @@ export function UpdateCenterPopover() {
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
                             <ProviderIcon
-                              iconKey={iconKeyForBackend(upd.backend_id, b?.product_icon_key, b?.brand_key)}
+                              iconKey={iconKeyForBackendStatus(b ?? { backend_id: upd.backend_id })}
                               size={20}
                             />
                             <div className="min-w-0">

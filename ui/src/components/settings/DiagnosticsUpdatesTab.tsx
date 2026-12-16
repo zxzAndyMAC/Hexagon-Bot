@@ -8,7 +8,7 @@ import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
 import { collectTrustedWorkspaces, readableWorkspaceDisplayName } from '@/lib/workspaceScope'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -226,7 +226,7 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
                     className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[12px]"
                   >
                     <div className="flex min-w-0 items-center gap-2">
-                      <ProviderIcon iconKey={iconKeyForBackend(upd.backend_id)} size={16} />
+                      <ProviderIcon iconKey={iconKeyForBackendStatus(backend ?? { backend_id: upd.backend_id })} size={16} />
                       <span className="truncate font-medium text-ink">
                         {backend?.display_name ?? upd.backend_id}
                       </span>

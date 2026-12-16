@@ -6,7 +6,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus, MidTurnSwitchPolicy } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { resolveVendorReasoningSpec } from '@/lib/reasoning'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -65,7 +65,7 @@ export function UnifiedModelPickerPopover({
               : 'bg-canvas/75 text-ink-2 hover:bg-hover-2 hover:text-ink',
           ].join(' ')}
         >
-          <ProviderIcon iconKey={iconKeyForBackend(activeBackend?.backend_id)} size={14} />
+          <ProviderIcon iconKey={iconKeyForBackendStatus(activeBackend)} size={14} />
           <span className="truncate font-medium text-ink">
             {activeBackend?.display_name ?? t('chat.backendCapsule')} · {activeModel}
           </span>
@@ -108,7 +108,7 @@ export function UnifiedModelPickerPopover({
                     : 'text-ink-3 hover:text-ink',
                 ].join(' ')}
               >
-                <ProviderIcon iconKey={iconKeyForBackend(b.backend_id)} size={14} />
+                <ProviderIcon iconKey={iconKeyForBackendStatus(b)} size={14} />
                 <span className="max-w-[80px] truncate">{b.display_name}</span>
               </button>
             ))}
@@ -124,7 +124,7 @@ export function UnifiedModelPickerPopover({
                 return (
                   <div key={b.backend_id} className="flex flex-col gap-0.5">
                     <div className="flex items-center gap-1.5 px-1.5 py-0.5 text-[11.5px] font-medium text-ink-3">
-                      <ProviderIcon iconKey={iconKeyForBackend(b.backend_id)} size={16} />
+                      <ProviderIcon iconKey={iconKeyForBackendStatus(b)} size={16} />
                       <span className="truncate">{b.display_name}</span>
                     </div>
                     {models.map((model: string) => {

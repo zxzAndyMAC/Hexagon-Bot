@@ -22,7 +22,7 @@ const TAB_META: Record<Exclude<WorkbenchTabKind, 'launcher'>, { icon: typeof Glo
   terminal: { icon: Terminal, labelKey: 'workbench.tabTerminal', descKey: 'workbench.descTerminal' },
 }
 
-export function RightWorkbench() {
+export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTrafficLights?: boolean } = {}) {
   const { t } = useTranslation()
   const workbenchTabs = useAppStore((s) => s.workbenchTabs)
   const activeWorkbenchTabId = useAppStore((s) => s.activeWorkbenchTabId)
@@ -52,9 +52,13 @@ export function RightWorkbench() {
       {/* Dynamic Closable Tab Bar (44px / h-11 aligned with ChatHeader & macOS safe-zone baseline) */}
       <div
         data-slot="right-workbench-header"
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-2.5"
+        data-tauri-drag-region=""
+        className={[
+          'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page',
+          clearMacTrafficLights ? 'pr-2.5 pl-[24px]' : 'px-2.5',
+        ].join(' ')}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div data-tauri-drag-region="" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {workbenchTabs.map((tab) => {
             const isActive = activeTab?.id === tab.id
             const meta = tab.kind !== 'launcher' ? TAB_META[tab.kind] : null

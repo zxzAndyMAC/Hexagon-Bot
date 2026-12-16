@@ -407,6 +407,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         workspace={workspace}
         trustedWorkspaces={trustedWorkspaces}
         isTauriMode={isTauriMode}
+        macOverride={macOverride}
         openPopover={openComposerPopover}
         onOpenPopoverChange={setComposerPopover}
         onPopoverCloseAutoFocus={handlePopoverCloseAutoFocus}

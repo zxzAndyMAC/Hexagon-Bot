@@ -8,7 +8,7 @@ import { useAppStore } from '@/store'
 import { readableWorkspaceDisplayName } from '@/lib/workspaceScope'
 import { partitionQuotaWindows } from '@/lib/quotaWindows'
 import { toastOk } from '@/toast'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -59,6 +59,7 @@ export function UsageAnalyticsTab() {
       const backend = backends.find((b) => b.backend_id === backendId)
       return {
         backendId,
+        backend,
         displayName: backend?.display_name ?? backendId,
         windows: windows.slice(0, 3),
       }
@@ -109,7 +110,7 @@ export function UsageAnalyticsTab() {
             <Card key={group.backendId} className="gap-3 p-4" data-subscription-quota-card={group.backendId}>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <ProviderIcon iconKey={iconKeyForBackend(group.backendId)} size={20} />
+                  <ProviderIcon iconKey={iconKeyForBackendStatus(group.backend ?? { backend_id: group.backendId })} size={20} />
                   <span className="truncate text-[13px] font-semibold text-ink">{group.displayName}</span>
                 </div>
                 <Badge variant="neutral">

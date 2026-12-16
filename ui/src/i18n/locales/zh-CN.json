@@ -1151,7 +1151,15 @@
     "removedToast": "已从项目列表移除",
     "searchPlaceholder": "搜索项目…",
     "sessionsCount": "{{count}} 个会话",
-    "worktreesCount": "{{count}} 个 Worktree"
+    "worktreesCount": "{{count}} 个 Worktree",
+    "alreadyExistsHint": "「{{name}}」已在项目列表中",
+    "sidebarEmptyAdd": "添加项目…",
+    "newChatInProject": "在此项目新建对话",
+    "saveAsProject": "保存为项目",
+    "unbindWorkspace": "解绑工作区",
+    "clearProjectFilter": "清除项目筛选",
+    "boundWorkspacesTitle": "已绑定工作区",
+    "boundWorkspacesDesc": "已授权绑定但尚未收藏为项目条目的工作区。"
   },
   "providers": {
     "configuredTitle": "已配置模型服务（{{count}}）",

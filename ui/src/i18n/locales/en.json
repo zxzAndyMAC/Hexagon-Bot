@@ -1151,7 +1151,15 @@
     "removedToast": "Project removed from list",
     "searchPlaceholder": "Search projects…",
     "sessionsCount": "{{count}} sessions",
-    "worktreesCount": "{{count}} worktrees"
+    "worktreesCount": "{{count}} worktrees",
+    "alreadyExistsHint": "{{name}} is already in Projects",
+    "sidebarEmptyAdd": "Add project…",
+    "newChatInProject": "New chat in project",
+    "saveAsProject": "Save as project",
+    "unbindWorkspace": "Unbind workspace",
+    "clearProjectFilter": "Clear project filter",
+    "boundWorkspacesTitle": "Bound Workspaces",
+    "boundWorkspacesDesc": "Workspaces authorized in this app that are not yet saved as project bookmarks."
   },
   "providers": {
     "configuredTitle": "Configured Services ({{count}})",

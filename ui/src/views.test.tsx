@@ -1669,33 +1669,64 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
     el.dispatchEvent(new Event('input', { bubbles: true }))
   }
 
-  it('P1-1: reserves macOS traffic-light safe area (data-tauri-drag-region) at top of sidebar in both expanded and collapsed states', async () => {
-    const el = await mountApp()
-    const sidebar = el.querySelector<HTMLElement>('[data-slot="sidebar"]')!
-    expect(sidebar.getAttribute('data-collapsed')).toBe('false')
+  it('P1-1: aligns single-row titlebar with macOS traffic lights (expanded inline / collapsed cleared) and omits sidebar logo', async () => {
+    const win = window as unknown as Record<string, unknown>
+    const prevTauri = win.__TAURI_INTERNALS__
+    win.__TAURI_INTERNALS__ = {}
+    try {
+      await i18n.changeLanguage('en')
+      demo = new DemoTransport({ streamDelayMs: 0 })
+      await useAppStore.getState().setClient(demo)
+      await useAppStore.getState().bootstrap()
+      host = document.createElement('div')
+      document.body.appendChild(host)
+      root = createRoot(host)
+      await act(async () => {
+        root!.render(
+          <TooltipProvider delayDuration={0}>
+            <App autoBootstrap={false} macOverride={true} />
+            <ToastHost />
+          </TooltipProvider>,
+        )
+      })
+      const el = host
+      const sidebar = el.querySelector<HTMLElement>('[data-slot="sidebar"]')!
+      expect(sidebar.getAttribute('data-collapsed')).toBe('false')
 
-    const safeArea = sidebar.querySelector<HTMLElement>('[data-tauri-drag-region]')!
-    const brandRow = sidebar.querySelector<HTMLElement>('[data-slot="sidebar-brand-row"]')!
-    expect(safeArea).not.toBeNull()
-    expect(brandRow).not.toBeNull()
-    // Safe area must be the first child above brand icon/title/collapse button
-    expect(sidebar.firstElementChild).toBe(safeArea)
-    expect(safeArea.className).toContain('h-9')
+      // Expanded: single inline brand row serves as traffic-light-cleared drag strip with zero separate safe-area row
+      const brandRow = sidebar.querySelector<HTMLElement>('[data-slot="sidebar-brand-row"]')!
+      expect(brandRow).not.toBeNull()
+      expect(sidebar.firstElementChild).toBe(brandRow)
+      expect(brandRow.hasAttribute('data-tauri-drag-region')).toBe(true)
+      expect(brandRow.getAttribute('data-mac-traffic-lights')).toBe('true')
+      expect(brandRow.className).toContain('h-9')
+      expect(brandRow.className).toContain('pl-[78px]')
+      expect(sidebar.querySelector('[data-slot="macos-titlebar-safe-area"]')).toBeNull()
+      expect(sidebar.querySelector('[data-slot="hexagon-logo"]')).toBeNull()
 
-    // Cold-start wrapper balances greeting vertically above composer
-    const coldStart = el.querySelector<HTMLElement>('[data-slot="cold-start"]')!
-    expect(coldStart).not.toBeNull()
-    expect(coldStart.parentElement?.className).toContain('min-h-full')
+      // Cold-start wrapper balances greeting vertically above composer
+      const coldStart = el.querySelector<HTMLElement>('[data-slot="cold-start"]')!
+      expect(coldStart).not.toBeNull()
+      expect(coldStart.parentElement?.className).toContain('min-h-full')
 
-    // Collapsed 56px sidebar retains the exact same traffic-light safe area above brand & expand button
-    await act(async () => {
-      useAppStore.getState().setSidebarCollapsed(true)
-    })
-    expect(sidebar.getAttribute('data-collapsed')).toBe('true')
-    const collapsedSafeArea = sidebar.querySelector<HTMLElement>('[data-tauri-drag-region]')!
-    expect(collapsedSafeArea).not.toBeNull()
-    expect(sidebar.firstElementChild).toBe(collapsedSafeArea)
-    expect(sidebar.querySelector('[data-slot="sidebar-brand-row"]')).not.toBeNull()
+      // Collapsed 56px sidebar reserves empty top safe area and moves controls into <main> header past traffic lights
+      await act(async () => {
+        useAppStore.getState().setSidebarCollapsed(true)
+      })
+      expect(sidebar.getAttribute('data-collapsed')).toBe('true')
+      const collapsedSafeArea = sidebar.querySelector<HTMLElement>('[data-slot="macos-titlebar-safe-area"]')!
+      expect(collapsedSafeArea).not.toBeNull()
+      expect(sidebar.firstElementChild).toBe(collapsedSafeArea)
+      expect(collapsedSafeArea.hasAttribute('data-tauri-drag-region')).toBe(true)
+      expect(sidebar.querySelector('[data-slot="sidebar-brand-row"]')).toBeNull()
+
+      const mainControls = el.querySelector<HTMLElement>('main [data-slot="sidebar-brand-row"][data-collapsed-titlebar-controls="true"]')!
+      expect(mainControls).not.toBeNull()
+      expect(mainControls.className).toContain('pl-[24px]')
+    } finally {
+      if (prevTauri === undefined) delete win.__TAURI_INTERNALS__
+      else win.__TAURI_INTERNALS__ = prevTauri
+    }
   })
 
   it('P1-2: renders plain-language switchover banners without enum/capsule jargon, readable workspace capsule with hash in tooltip, and accurate 1 word vs 2 words pluralization', async () => {

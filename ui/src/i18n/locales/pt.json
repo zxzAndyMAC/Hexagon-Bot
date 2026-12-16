@@ -1151,7 +1151,15 @@
     "removedToast": "Projeto removido da lista",
     "searchPlaceholder": "Pesquisar projetos…",
     "sessionsCount": "{{count}} sessões",
-    "worktreesCount": "{{count}} worktrees"
+    "worktreesCount": "{{count}} worktrees",
+    "alreadyExistsHint": "{{name}} já está em Projetos",
+    "sidebarEmptyAdd": "Adicionar projeto…",
+    "newChatInProject": "Nova conversa no projeto",
+    "saveAsProject": "Salvar como projeto",
+    "unbindWorkspace": "Desvincular workspace",
+    "clearProjectFilter": "Limpar filtro de projeto",
+    "boundWorkspacesTitle": "Workspaces vinculados",
+    "boundWorkspacesDesc": "Workspaces autorizados neste app que ainda não foram salvos como projetos."
   },
   "providers": {
     "configuredTitle": "Serviços configurados ({{count}})",

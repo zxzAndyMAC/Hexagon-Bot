@@ -1151,7 +1151,15 @@
     "removedToast": "プロジェクトを一覧から削除しました",
     "searchPlaceholder": "プロジェクトを検索…",
     "sessionsCount": "{{count}} セッション",
-    "worktreesCount": "{{count}} Worktree"
+    "worktreesCount": "{{count}} Worktree",
+    "alreadyExistsHint": "{{name}} はすでにプロジェクトに追加されています",
+    "sidebarEmptyAdd": "プロジェクトを追加…",
+    "newChatInProject": "このプロジェクトで新規チャット",
+    "saveAsProject": "プロジェクトとして保存",
+    "unbindWorkspace": "ワークスペースのバインド解除",
+    "clearProjectFilter": "プロジェクト絞り込みを解除",
+    "boundWorkspacesTitle": "バインド済みワークスペース",
+    "boundWorkspacesDesc": "アプリで許可済みですが、まだプロジェクトとして保存されていないワークスペースです。"
   },
   "providers": {
     "configuredTitle": "設定済みサービス（{{count}}）",
