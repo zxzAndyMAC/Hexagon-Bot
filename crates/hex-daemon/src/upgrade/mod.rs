@@ -404,6 +404,10 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "history_search_meta",
         "session_forks",
         "session_turn_retries",
+        "daemon_outbox",
+        "speculative_compactions",
+        "session_drafts",
+        "draft_blob_gc_candidates",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);

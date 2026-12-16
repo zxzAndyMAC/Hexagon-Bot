@@ -93,6 +93,7 @@ pub(super) fn observe(db: &Connection, s: &SessionSummary, entry: &TimelineEntry
             prune(db)?;
             db.execute("DELETE FROM w3_context WHERE session=?", [id])?;
             db.execute("DELETE FROM context_summaries WHERE session=?", [id])?;
+            context::speculative::invalidate_session(db, &s.session_id)?;
             if db.table_exists(Some("temp"), "context_cache")? {
                 db.execute("DELETE FROM temp.context_cache WHERE session=?", [id])?;
             }

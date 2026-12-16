@@ -48,6 +48,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         group_tasks::init(db)?;
         history_search::init(db)?;
         session_ops::init(db)?;
+        drafts::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -325,7 +326,8 @@ impl Kernel {
     }
 }
 mod browser;
-pub(super) mod context;
+pub(crate) mod context;
+pub mod drafts;
 mod group_tasks;
 mod history_search;
 mod media;
@@ -353,11 +355,11 @@ mod catalog;
 mod cua;
 pub(in crate::transport) mod receipts;
 pub(in crate::transport) mod services;
-mod w3_bots;
+pub(crate) mod w3_bots;
 pub(in crate::transport) mod w3_runtime;
 pub(in crate::transport) mod w3_work;
 pub use cua::CuaSupervisor;
-mod turns;
+pub(crate) mod turns;
 pub(super) use streams::Changes;
 pub(super) use turns::{Engine, providers::Providers};
 mod compose;
@@ -513,7 +515,10 @@ impl Kernel {
                         }
                     }
                     R::SessionLoaded { snapshot } => {
-                        snapshot.active_cua = project(&mut snapshot.summary)
+                        snapshot.active_cua = project(&mut snapshot.summary);
+                        if !snapshot.summary.is_running {
+                            self.turns.wake_outbox();
+                        }
                     }
                     _ => return Err(Error::Invalid),
                 }
@@ -526,7 +531,7 @@ impl Kernel {
             Q::SearchHistory { .. } => history_search::query(self, s, q),
             Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
             Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
-            Q::GetSessionDraft { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
+            Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
@@ -540,7 +545,7 @@ impl Kernel {
             | C::EditAndRegenerate { .. }
             | C::RetryLastTurn { .. }
             | C::DeleteSession { .. } => return session_ops::command(self, s, c),
-            C::SaveSessionDraft { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            C::SaveSessionDraft { .. } => return drafts::save(self, s, c),
             C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
@@ -550,6 +555,9 @@ impl Kernel {
                 text,
                 attachment_tokens,
             } => {
+                let _ = self
+                    .turns
+                    .on_urgent_fyi(w3_bots::coalesce::GroupNoticeKind::SteerTurn, now()?.get());
                 return turns::steer(self, s, session_id, turn_id, text, attachment_tokens);
             }
             C::SwitchTurnBackend { .. } | C::SelectTurnModel { .. } => {
@@ -620,8 +628,17 @@ impl Kernel {
                 ref turn_id,
             } => {
                 // Step 1 (< 1ms, 0 DB lock): immediately abort HTTP socket / child PGID
-                // before any SQLite writer queue wait.
+                // and trigger this turn's teardown subtree without disrupting sibling turns.
+                self.turns.preempt_turn(session_id, turn_id);
                 self.turns.signal_cancel(session_id, turn_id);
+                let _ = self
+                    .turns
+                    .on_urgent_fyi(w3_bots::coalesce::GroupNoticeKind::CancelTurn, now()?.get());
+                let cancel_sid = session_id.as_str().to_owned();
+                let cancel_ts = now()?.get();
+                self.store.db.try_post(move |db| {
+                    let _ = turns::outbox::cancel_session_jobs(db, &cancel_sid, cancel_ts);
+                });
                 self.providers
                     .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
                 return self.turns.command(c);
@@ -758,7 +775,17 @@ impl Kernel {
                     .start(&self.store, request);
             }
             C::ControlCuaRun { cua_run_id, action } => return self.cua.control(cua_run_id, action),
-            C::EmergencyStopCua { session_id } => return self.cua.stop(session_id),
+            C::EmergencyStopCua { session_id } => {
+                if let Some(ref sid) = session_id {
+                    self.turns.preempt_session(sid);
+                    let sid_str = sid.as_str().to_owned();
+                    let ts = now()?.get();
+                    self.store.db.try_post(move |db| {
+                        let _ = turns::outbox::cancel_session_jobs(db, &sid_str, ts);
+                    });
+                }
+                return self.cua.stop(session_id);
+            }
             C::SetDebugLogging { enabled } => return self.logs.toggle(&self.store, enabled),
             C::ClearDebugLogs { workspace_scope_id } => {
                 let ack = self.logs.clear(workspace_scope_id)?;

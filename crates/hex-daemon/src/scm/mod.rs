@@ -7,7 +7,14 @@ use crate::{
     store::Store,
     upgrade::{data_root, private},
 };
-use hex_core::{LogicalTime, UuidV7, WorkspaceScopeId, scm_worktree::*};
+pub use hex_core::lock_hierarchy::{
+    CheckoutMutex, CommonDirMutex, DeletionMutex, LOCK_LEVEL_CHECKOUT, LOCK_LEVEL_COMMON_DIR,
+    LOCK_LEVEL_DELETION, LOCK_LEVEL_TURN_START, LOCK_LEVEL_WORKTREE_LEASE, LockOrderError,
+    LockToken, OrderedMutex, OrderedRwLock, TurnStartMutex, WorktreeLeaseMutex,
+};
+use hex_core::{
+    LogicalTime, UuidV7, WorkspaceScopeId, lock_hierarchy::OrderedMutexGuard, scm_worktree::*,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::HashMap,
@@ -15,7 +22,6 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, MutexGuard},
     time::Duration,
 };
 use uuid::Uuid;
@@ -117,20 +123,24 @@ struct State {
     active: ActiveTurnGuard,
 }
 pub(crate) struct Registry {
-    state: Mutex<State>,
-    reaper: Mutex<()>,
+    reaper: DeletionMutex<()>,
+    common_dir: CommonDirMutex<()>,
+    state: WorktreeLeaseMutex<State>,
+    checkout: CheckoutMutex<()>,
     pub(crate) admission: std::sync::RwLock<()>,
 }
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            reaper: Mutex::new(()),
+            reaper: DeletionMutex::new(()),
+            common_dir: CommonDirMutex::new(()),
             admission: Default::default(),
-            state: Mutex::new(State {
+            state: WorktreeLeaseMutex::new(State {
                 retired: HashMap::new(),
                 leases: WorktreeLeaseManager::new(uuid()),
                 active: ActiveTurnGuard::new(),
             }),
+            checkout: CheckoutMutex::new(()),
         }
     }
 }
@@ -180,19 +190,16 @@ pub struct Active<'a> {
 }
 impl Drop for Active<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .registry
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _ = state.active.release_turn(self.id, self.turn);
-        if let Some(token) = self.lease.take() {
-            let _ = state.leases.release(token);
+        if let Ok(mut state) = self.registry.state.lock() {
+            let _ = state.active.release_turn(self.id, self.turn);
+            if let Some(token) = self.lease.take() {
+                let _ = state.leases.release(token);
+            }
         }
     }
 }
 impl<'a> Worktrees<'a> {
-    fn state(&self) -> Result<MutexGuard<'_, State>> {
+    fn state(&self) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_WORKTREE_LEASE, State>> {
         self.db.scm.state.try_lock().map_err(|_| Error::Denied)
     }
     fn local(&self) -> Result<()> {
@@ -457,7 +464,18 @@ impl<'a> Worktrees<'a> {
             .admission
             .try_write()
             .map_err(|_| Error::Denied)?;
-        let mut st = self.state()?;
+        let common_lock = self
+            .db
+            .scm
+            .common_dir
+            .try_lock()
+            .map_err(|_| Error::Denied)?;
+        let mut st = self
+            .db
+            .scm
+            .state
+            .lock_after(common_lock.token())
+            .map_err(|_| Error::Denied)?;
         self.verify(c)?;
         let id = c.spec.worktree_id();
         st.active
@@ -497,6 +515,12 @@ impl<'a> Worktrees<'a> {
                     slot,
                     level: LeaseLevel::ExclusiveWrite,
                 })
+                .map_err(|_| Error::Denied)?;
+            let _checkout_lock = self
+                .db
+                .scm
+                .checkout
+                .lock_after(st.token())
                 .map_err(|_| Error::Denied)?;
             let result = f();
             if result.is_ok()

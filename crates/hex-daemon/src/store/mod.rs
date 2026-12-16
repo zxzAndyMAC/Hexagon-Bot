@@ -6,6 +6,14 @@ pub fn is_authoritative(snapshot: &QuotaSnapshot) -> bool {
 }
 pub(crate) mod actor;
 pub mod maintenance;
+/// Wave 3.3B daemon runtime primitives (outbox, teardown tree, speculative compaction,
+/// group FYI coalescer, and SQLite composer drafts / orphan GC).
+pub mod runtime {
+    pub use crate::transport::wire::context::speculative;
+    pub use crate::transport::wire::drafts;
+    pub use crate::transport::wire::turns::{outbox, teardown};
+    pub use crate::transport::wire::w3_bots::coalesce;
+}
 use crate::ids::*;
 use crate::{Error, Result};
 use actor::Actor;

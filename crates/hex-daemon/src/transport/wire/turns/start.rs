@@ -8,6 +8,11 @@ pub(super) fn demo_command(text: &str) -> bool {
     )
 }
 
+/// Fast-Path Exception #2: unbound/pure-chat sessions skip workspace lock/checkpoint setup.
+pub(super) fn requires_workspace_checkpoint(s: &SessionSummary) -> bool {
+    !outbox::bypasses_workspace_locks(&s.workspace)
+}
+
 // Before redeeming media or invoking Smart, reject saturated live routes.
 // The writer rechecks each actual recipient, including relays and broadcasts.
 pub(super) fn preflight(
@@ -136,6 +141,9 @@ impl Lane {
         providers: &Providers,
     ) -> Result<Self> {
         resources.host.as_ref().ok_or(Error::Denied)?.running()?;
+        if !requires_workspace_checkpoint(s) {
+            require(resources.root.is_none())?;
+        }
         w3_bots::check_turn(db, s, &bot)?;
         let identity = handoff::context(db, s, &bot)?;
         let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
