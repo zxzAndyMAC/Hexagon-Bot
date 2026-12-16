@@ -105,3 +105,23 @@ export function buildUnifiedProjectItems(
 
   return out
 }
+
+export function buildProjectDisplayNameMap(
+  unifiedProjects: readonly UnifiedProjectItem[],
+  projects: readonly ProjectEntry[],
+  fallbackLabel: string,
+): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const item of unifiedProjects) {
+    map.set(item.scopeId, item.displayName)
+  }
+  for (const p of projects) {
+    if (p.workspace.kind !== 'unbound' && !map.has(p.workspace.scope_id)) {
+      map.set(
+        p.workspace.scope_id,
+        readableWorkspaceDisplayName(p.display_name, readableWorkspaceName(p.workspace, fallbackLabel)),
+      )
+    }
+  }
+  return map
+}

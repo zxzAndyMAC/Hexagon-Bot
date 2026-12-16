@@ -323,13 +323,27 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
     const activeSess = useAppStore.getState().sessions.find((s) => s.session_id === useAppStore.getState().activeSessionId)
     expect(activeSess?.workspace.kind !== 'unbound' && activeSess?.workspace.scope_id).toBe(firstScopeId)
 
-    // Sidebar Edit navigates to ProjectsView & opens inline edit form, consuming editingProjectId
+    // Sidebar Edit navigates to ProjectsView & opens inline edit form, consuming editingProjectId;
+    // cancelling and clicking Edit on the SAME project a second time reopens the form cleanly.
+    const editBtn = section.querySelector<HTMLButtonElement>(`[data-sidebar-project-edit="${firstProj.project_id}"]`)!
     await act(async () => {
-      section.querySelector<HTMLButtonElement>(`[data-sidebar-project-edit="${firstProj.project_id}"]`)!.click()
+      editBtn.click()
     })
     expect(useAppStore.getState().activeView).toBe('projects')
     expect(useAppStore.getState().editingProjectId).toBeNull()
-    expect(el.querySelector(`[data-project-card="${firstProj.project_id}"] textarea`)).not.toBeNull()
+    const cardSel = `[data-project-card="${firstProj.project_id}"]`
+    expect(el.querySelector(`${cardSel} textarea`)).not.toBeNull()
+    const cancelBtn = Array.from(el.querySelectorAll<HTMLButtonElement>(`${cardSel} button`)).find(
+      (b) => b.textContent?.trim() === 'Cancel',
+    )!
+    await act(async () => {
+      cancelBtn.click()
+    })
+    expect(el.querySelector(`${cardSel} textarea`)).toBeNull()
+    await act(async () => {
+      section.querySelector<HTMLButtonElement>(`[data-sidebar-project-edit="${firstProj.project_id}"]`)!.click()
+    })
+    expect(el.querySelector(`${cardSel} textarea`)).not.toBeNull()
 
     // Removing project sends ONLY remove_project and NEVER unbind_workspace (#232)
     commandSpy.mockClear()
@@ -358,5 +372,30 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
     })
     expect(commandSpy.mock.calls.some(([req]) => req.op === 'unbind_workspace')).toBe(true)
     expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === firstScopeId)).toBe(false)
+  })
+
+  it('keeps Projects (0) collapsible header in empty sidebar and avoids empty-state contradiction when unsaved bound workspaces exist', async () => {
+    await setupDemoStore()
+    const ws = useAppStore.getState().boundWorkspaces[0]!
+    await act(async () => {
+      useAppStore.setState({ projects: [], boundWorkspaces: [], activeView: 'projects' })
+    })
+
+    const el = await mountNode(<App autoBootstrap={false} macOverride={false} />)
+    const section = el.querySelector<HTMLElement>('[data-slot="sidebar-projects-section"]')!
+    const toggle = section.querySelector<HTMLButtonElement>('[data-sidebar-projects-toggle]')!
+    expect(toggle.textContent).toContain('Projects (0)')
+    expect(section.querySelector('[data-sidebar-add-project-btn]')).not.toBeNull()
+    expect(section.querySelector('[data-sidebar-empty-add-project-btn]')).not.toBeNull()
+    expect(el.querySelector('[data-slot="projects-view"] [data-slot="empty"]')).not.toBeNull()
+
+    // When projects is empty but boundWorkspaces is non-empty, show bound-workspaces-section without <Empty />
+    await act(async () => {
+      useAppStore.setState({ projects: [], boundWorkspaces: [ws] })
+    })
+    expect(el.querySelector('[data-slot="projects-view"] [data-slot="empty"]')).toBeNull()
+    const boundSec = el.querySelector<HTMLElement>('[data-slot="bound-workspaces-section"]')!
+    expect(boundSec).not.toBeNull()
+    expect(boundSec.className).not.toContain('border-t')
   })
 })

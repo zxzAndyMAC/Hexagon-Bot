@@ -6,7 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { BookmarkPlus, Pin, PinOff, Search, Unlink } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
+import { readableWorkspaceDisplayName, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { toastInfo } from '@/toast'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -42,17 +42,32 @@ export function ProjectsView() {
   const [botDraft, setBotDraft] = useState('')
   const [adding, setAdding] = useState(false)
 
+  const boundByScope = useMemo(() => {
+    const map = new Map<string, BoundWorkspaceScope>()
+    for (const ws of boundWorkspaces) {
+      map.set(ws.scope_id, ws)
+    }
+    return map
+  }, [boundWorkspaces])
+
   const filteredProjects = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    const sorted = [...projects].sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    const sorted = projects
+      .filter((p) => !p.archived)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned))
     if (!q) return sorted
-    return sorted.filter(
-      (p) =>
-        p.display_name.toLowerCase().includes(q) ||
+    return sorted.filter((p) => {
+      const liveWs = p.workspace.kind !== 'unbound' ? (boundByScope.get(p.workspace.scope_id) ?? p.workspace) : p.workspace
+      const fallbackName =
+        liveWs.kind !== 'unbound' ? readableWorkspaceName(liveWs, t('chat.workspaceBoundLabel')) : t('chat.workspaceBoundLabel')
+      const displayTitle = readableWorkspaceDisplayName(p.display_name, fallbackName)
+      return (
+        displayTitle.toLowerCase().includes(q) ||
         p.rules_markdown.toLowerCase().includes(q) ||
-        (p.workspace.kind === 'git_repo' && (p.workspace.branch ?? '').toLowerCase().includes(q)),
-    )
-  }, [projects, searchQuery])
+        (liveWs.kind === 'git_repo' && (liveWs.branch ?? '').toLowerCase().includes(q))
+      )
+    })
+  }, [projects, boundByScope, searchQuery, t])
 
   const savedScopeIds = useMemo(() => {
     const ids = new Set<string>()
@@ -75,9 +90,11 @@ export function ProjectsView() {
     )
   }, [boundWorkspaces, savedScopeIds, searchQuery, t])
 
-  if (editingProjectId && editingProjectId !== consumedEditId) {
+  if (!editingProjectId && consumedEditId !== null) {
+    setConsumedEditId(null)
+  } else if (editingProjectId && editingProjectId !== consumedEditId) {
     setConsumedEditId(editingProjectId)
-    const target = projects.find((p) => p.project_id === editingProjectId)
+    const target = projects.find((p) => !p.archived && p.project_id === editingProjectId)
     if (target) {
       setEditingId(target.project_id)
       setNameDraft(target.display_name)
@@ -148,7 +165,8 @@ export function ProjectsView() {
 
   const openChatForProject = async (proj: ProjectEntry) => {
     const botId = proj.default_bot_id ?? bots[0]?.bot_id ?? 'bot-architect'
-    await createNewSession({ kind: 'direct_bot', bot_id: botId }, proj.workspace)
+    const liveWs = proj.workspace.kind !== 'unbound' ? (boundByScope.get(proj.workspace.scope_id) ?? proj.workspace) : proj.workspace
+    await createNewSession({ kind: 'direct_bot', bot_id: botId }, liveWs)
     setActiveView('chat')
   }
 
@@ -191,7 +209,7 @@ export function ProjectsView() {
           </div>
         </header>
 
-        {filteredProjects.length === 0 ? (
+        {filteredProjects.length === 0 && unsavedBoundWorkspaces.length === 0 && (
           <Empty
             icon="folder"
             title={t('projects.emptyTitle')}
@@ -203,7 +221,9 @@ export function ProjectsView() {
               </Button>
             }
           />
-        ) : (
+        )}
+
+        {filteredProjects.length > 0 && (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             {filteredProjects.map((proj) => {
               const isEditing = editingId === proj.project_id
@@ -211,6 +231,13 @@ export function ProjectsView() {
                 ? bots.find((b) => b.bot_id === proj.default_bot_id)?.display_name
                 : null
               const scopeId = proj.workspace.kind !== 'unbound' ? proj.workspace.scope_id : null
+              const liveWs = scopeId ? (boundByScope.get(scopeId) ?? proj.workspace) : proj.workspace
+              const wsFallbackName =
+                liveWs.kind !== 'unbound'
+                  ? readableWorkspaceName(liveWs, t('chat.workspaceBoundLabel'))
+                  : t('chat.workspaceBoundLabel')
+              const displayTitle = readableWorkspaceDisplayName(proj.display_name, wsFallbackName)
+              const liveKind = liveWs.kind === 'git_repo' || liveWs.kind === 'directory' ? liveWs.kind : proj.kind
               const linkedSessionCount = scopeId
                 ? sessions.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId).length
                 : 0
@@ -225,23 +252,21 @@ export function ProjectsView() {
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <span className="grid size-8 shrink-0 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 ring-1 ring-line-soft">
-                        <Icon name={proj.kind === 'git_repo' ? 'branch' : 'folder'} size={15} />
+                        <Icon name={liveKind === 'git_repo' ? 'branch' : 'folder'} size={15} />
                       </span>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="truncate text-[13.5px] font-semibold text-ink">
-                            {proj.display_name}
+                            {displayTitle}
                           </span>
                           <Badge variant="neutral">
-                            {proj.kind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
+                            {liveKind === 'git_repo' ? t('projects.kindGit') : t('projects.kindFolder')}
                           </Badge>
                         </div>
                         <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">
-                          {proj.workspace.kind === 'git_repo' && proj.workspace.branch
-                            ? `${readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))} · ${proj.workspace.branch}`
-                            : proj.workspace.kind !== 'unbound'
-                              ? readableWorkspaceName(proj.workspace, t('chat.workspaceBoundLabel'))
-                              : t('chat.workspaceBoundLabel')}
+                          {liveWs.kind === 'git_repo' && liveWs.branch
+                            ? `${wsFallbackName} · ${liveWs.branch}`
+                            : wsFallbackName}
                         </div>
                       </div>
                     </div>
@@ -347,7 +372,14 @@ export function ProjectsView() {
         )}
 
         {unsavedBoundWorkspaces.length > 0 && (
-          <div data-slot="bound-workspaces-section" className="flex flex-col gap-3 border-t border-line-soft pt-5">
+          <div
+            data-slot="bound-workspaces-section"
+            className={
+              filteredProjects.length > 0
+                ? 'flex flex-col gap-3 border-t border-line-soft pt-5'
+                : 'flex flex-col gap-3'
+            }
+          >
             <div>
               <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-ink">
                 {t('projects.boundWorkspacesTitle')}

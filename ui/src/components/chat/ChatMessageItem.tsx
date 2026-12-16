@@ -328,7 +328,7 @@ export function ChatMessageItem({
                   size={14}
                 />
                 <span>
-                  {k.backend_id} · {k.model_id}
+                  {backendDisplayName(k.backend_id)} · {k.model_id}
                 </span>
               </span>
             )}
@@ -467,7 +467,7 @@ export function LiveTurnMessageItem({
                 size={14}
               />
               <span>
-                {liveTurn.backend_id} · {liveTurn.model_id}
+                {backendDisplayName(liveTurn.backend_id)} · {liveTurn.model_id}
               </span>
             </span>
           )}

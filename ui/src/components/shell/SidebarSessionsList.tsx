@@ -5,43 +5,25 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
-  Archive,
-  ArchiveRestore,
-  ArrowUpDown,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  Folder,
-  FolderGit2,
-  MessageSquarePlus,
-  Pencil,
-  Pin,
-  PinOff,
-  Search,
-  Trash2,
-  X,
-  Zap,
+  Archive, ArchiveRestore, ArrowUpDown, Check, ChevronDown, ChevronRight,
+  Download, Pencil, Pin, PinOff, Search, Trash2, Zap,
 } from 'lucide-react'
 import type { SessionSummary } from '@hexagon/protocol-ts'
 import { useAppStore, type SessionSortMode } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
-import { buildUnifiedProjectItems } from '@/lib/projectsModel'
-import { readableWorkspaceDisplayName, readableWorkspaceName } from '@/lib/workspaceScope'
+import { buildProjectDisplayNameMap, buildUnifiedProjectItems } from '@/lib/projectsModel'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuSeparator,
-  ContextMenuTrigger,
+  ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuTrigger,
 } from '@/components/ui/context-menu'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence, type BotPresenceStatus } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { DeleteSessionDialog } from './DeleteSessionDialog'
+import { SidebarProjectFilterBar } from './SidebarProjectFilterBar'
 import { computeDownwardPopoverStyle } from './popoverPosition'
 
 export function SidebarSessionsList() {
@@ -112,38 +94,15 @@ export function SidebarSessionsList() {
   }, [sortOpen])
 
   const unifiedProjects = useMemo(
-    () =>
-      buildUnifiedProjectItems(
-        projects,
-        boundWorkspaces,
-        sessions,
-        worktreesByScope,
-        t('chat.workspaceBoundLabel'),
-      ),
+    () => buildUnifiedProjectItems(projects, boundWorkspaces, sessions, worktreesByScope, t('chat.workspaceBoundLabel')),
     [projects, boundWorkspaces, sessions, worktreesByScope, t],
   )
-
-  const projectDisplayNameByScope = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const item of unifiedProjects) {
-      map.set(item.scopeId, item.displayName)
-    }
-    for (const p of projects) {
-      if (p.workspace.kind !== 'unbound' && !map.has(p.workspace.scope_id)) {
-        map.set(
-          p.workspace.scope_id,
-          readableWorkspaceDisplayName(p.display_name, readableWorkspaceName(p.workspace, t('chat.workspaceBoundLabel'))),
-        )
-      }
-    }
-    return map
-  }, [unifiedProjects, projects, t])
-
+  const projectDisplayNameByScope = useMemo(
+    () => buildProjectDisplayNameMap(unifiedProjects, projects, t('chat.workspaceBoundLabel')),
+    [unifiedProjects, projects, t],
+  )
   const activeProjectFilter = useMemo(
-    () =>
-      sidebarProjectFilterScopeId
-        ? unifiedProjects.find((p) => p.scopeId === sidebarProjectFilterScopeId) ?? null
-        : null,
+    () => (sidebarProjectFilterScopeId ? unifiedProjects.find((p) => p.scopeId === sidebarProjectFilterScopeId) ?? null : null),
     [sidebarProjectFilterScopeId, unifiedProjects],
   )
 
@@ -151,18 +110,13 @@ export function SidebarSessionsList() {
     const q = sessionSearch.trim().toLowerCase()
     const baseVisible = includeArchivedSessions ? sessions : sessions.filter((s) => !s.archived)
     const visible = activeProjectFilter
-      ? baseVisible.filter(
-          (s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === activeProjectFilter.scopeId,
-        )
+      ? baseVisible.filter((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === activeProjectFilter.scopeId)
       : baseVisible
     if (!q) return visible
     return visible.filter((s) => {
       const ws =
         s.workspace.kind !== 'unbound'
-          ? (
-              projectDisplayNameByScope.get(s.workspace.scope_id) ??
-              readableWorkspaceName(s.workspace, t('chat.workspaceBoundLabel'))
-            ).toLowerCase()
+          ? (projectDisplayNameByScope.get(s.workspace.scope_id) ?? readableWorkspaceName(s.workspace, t('chat.workspaceBoundLabel'))).toLowerCase()
           : ''
       return s.title.toLowerCase().includes(q) || ws.includes(q)
     })
@@ -339,42 +293,15 @@ export function SidebarSessionsList() {
       </div>
 
       {activeProjectFilter && (
-        <div
-          data-slot="sidebar-project-filter-bar"
-          data-filter-scope-id={activeProjectFilter.scopeId}
-          className="mx-2 mb-1.5 flex items-center gap-1.5 rounded-[var(--r-sm)] bg-hover-2 px-2 py-1 text-[11.5px] text-ink ring-1 ring-line"
-        >
-          {activeProjectFilter.kind === 'git_repo' ? (
-            <FolderGit2 className="size-3 shrink-0 text-ink-2" />
-          ) : (
-            <Folder className="size-3 shrink-0 text-ink-2" />
-          )}
-          <span className="min-w-0 flex-1 truncate font-medium">{activeProjectFilter.displayName}</span>
-          <button
-            type="button"
-            data-project-filter-new-chat
-            aria-label={t('projects.newChatInProject')}
-            title={t('projects.newChatInProject')}
-            onClick={() => {
-              const botId = activeProjectFilter.defaultBotId ?? bots[0]?.bot_id ?? 'bot-architect'
-              void createNewSession({ kind: 'direct_bot', bot_id: botId }, activeProjectFilter.workspace)
-              setActiveView('chat')
-            }}
-            className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-xs)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-          >
-            <MessageSquarePlus className="size-3" />
-          </button>
-          <button
-            type="button"
-            data-project-filter-clear
-            aria-label={t('projects.clearProjectFilter')}
-            title={t('projects.clearProjectFilter')}
-            onClick={() => setSidebarProjectFilterScopeId(null)}
-            className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[var(--r-xs)] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-          >
-            <X className="size-3" />
-          </button>
-        </div>
+        <SidebarProjectFilterBar
+          project={activeProjectFilter}
+          onNewChat={() => {
+            const botId = activeProjectFilter.defaultBotId ?? bots[0]?.bot_id ?? 'bot-architect'
+            void createNewSession({ kind: 'direct_bot', bot_id: botId }, activeProjectFilter.workspace)
+            setActiveView('chat')
+          }}
+          onClear={() => setSidebarProjectFilterScopeId(null)}
+        />
       )}
 
       <div role="listbox" aria-label={t('palette.groupSessions')} className="flex-1 overflow-y-auto px-2 pb-2">

@@ -35,7 +35,12 @@ export function EngineGuideDialog({
   const guideBackend = useAppStore((s) => s.guideBackend)
   const bindBackendCredential = useAppStore((s) => s.bindBackendCredential)
 
-  const [prevTarget, setPrevTarget] = useState<AgentBackendStatus | null>(target)
+  const targetId = target?.backend_id ?? null
+  const shouldAutoRequestInstallPlan = Boolean(
+    target && target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing',
+  )
+
+  const [prevTargetId, setPrevTargetId] = useState<string | null>(targetId)
   const [installPlan, setInstallPlan] = useState<InstallGuidePlan | null>(null)
   const [keychainEnrollment, setKeychainEnrollment] = useState<{
     keychain_service: string
@@ -45,13 +50,11 @@ export function EngineGuideDialog({
   const [redactedFingerprintInput, setRedactedFingerprintInput] = useState('')
   const [guideError, setGuideError] = useState<ProtocolError | null>(null)
   const [guideNotice, setGuideNotice] = useState<string | null>(null)
-  const [guideBusy, setGuideBusy] = useState(
-    () => Boolean(target && target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing'),
-  )
+  const [guideBusy, setGuideBusy] = useState(() => shouldAutoRequestInstallPlan)
   const [guideAdvancedOpen, setGuideAdvancedOpen] = useState(false)
 
-  if (prevTarget !== target) {
-    setPrevTarget(target)
+  if (prevTargetId !== targetId) {
+    setPrevTargetId(targetId)
     setInstallPlan(null)
     setKeychainEnrollment(null)
     setCredentialHandleInput('')
@@ -59,32 +62,28 @@ export function EngineGuideDialog({
     setGuideError(null)
     setGuideNotice(null)
     setGuideAdvancedOpen(false)
-    setGuideBusy(
-      Boolean(target && target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing'),
-    )
+    setGuideBusy(shouldAutoRequestInstallPlan)
   }
 
   useEffect(() => {
-    if (!target) return
-    if (target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing') {
-      let cancelled = false
-      void guideBackend(target.backend_id, { kind: 'request_install_plan' })
-        .then((res) => {
-          if (cancelled) return
-          if (!res.ok) {
-            setGuideError(res.error)
-          } else if (res.result.kind === 'install_plan_ready') {
-            setInstallPlan(res.result.plan)
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setGuideBusy(false)
-        })
-      return () => {
-        cancelled = true
-      }
+    if (!targetId || !shouldAutoRequestInstallPlan) return
+    let cancelled = false
+    void guideBackend(targetId, { kind: 'request_install_plan' })
+      .then((res) => {
+        if (cancelled) return
+        if (!res.ok) {
+          setGuideError(res.error)
+        } else if (res.result.kind === 'install_plan_ready') {
+          setInstallPlan(res.result.plan)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGuideBusy(false)
+      })
+    return () => {
+      cancelled = true
     }
-  }, [target, guideBackend])
+  }, [targetId, shouldAutoRequestInstallPlan, guideBackend])
 
   const handleRequestInstallPlan = async () => {
     if (!target) return

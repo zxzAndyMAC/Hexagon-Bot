@@ -105,26 +105,6 @@ export function SidebarProjectsSection() {
     }
   }
 
-  if (items.length === 0) {
-    return (
-      <div
-        data-slot="sidebar-projects-section"
-        className="mt-2.5 shrink-0 border-t border-line-soft px-2 pt-2"
-      >
-        <button
-          type="button"
-          data-sidebar-add-project-btn
-          disabled={adding}
-          onClick={() => void handleAddProject()}
-          className="hx-focus flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-[12px] text-ink-3 transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50"
-        >
-          <Plus className="size-3.5 shrink-0" />
-          <span className="truncate">{t('projects.sidebarEmptyAdd')}</span>
-        </button>
-      </div>
-    )
-  }
-
   return (
     <div
       data-slot="sidebar-projects-section"
@@ -156,7 +136,22 @@ export function SidebarProjectsSection() {
         </button>
       </div>
 
-      {!collapsed && (
+      {!collapsed && items.length === 0 && (
+        <div className="px-2 pb-1">
+          <button
+            type="button"
+            data-sidebar-empty-add-project-btn
+            disabled={adding}
+            onClick={() => void handleAddProject()}
+            className="hx-focus flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-[12px] text-ink-3 transition-colors hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-50"
+          >
+            <Plus className="size-3.5 shrink-0" />
+            <span className="truncate">{t('projects.sidebarEmptyAdd')}</span>
+          </button>
+        </div>
+      )}
+
+      {!collapsed && items.length > 0 && (
         <div className="flex max-h-[200px] flex-col gap-0.5 overflow-y-auto px-2 pb-1">
           {items.map((item) => {
             const selected = sidebarProjectFilterScopeId === item.scopeId
