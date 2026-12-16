@@ -21,6 +21,7 @@ import {
   quotaBarToneClass,
   subBadgeMeta,
 } from './enginesHelpers'
+import { HexCliStatusCard } from './HexCliStatusCard'
 
 export function EnginesCatalogTab({
   filteredBackends,
@@ -49,6 +50,8 @@ export function EnginesCatalogTab({
 
   return (
     <section aria-label={t('engines.sectionBackends')} className="flex flex-col gap-3" data-slot="engines-catalog-tab">
+      <HexCliStatusCard />
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-[16px] font-semibold tracking-[-.01em] text-ink">
           {t('engines.sectionBackends')}

@@ -2,8 +2,8 @@
 import type { CSSProperties, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Check, Globe, Languages, Pin, PinOff, Settings, ShieldAlert, Terminal } from 'lucide-react'
-import type { AgentBackendStatus, KeepAwakeMode, QuotaWindow } from '@hexagon/protocol-ts'
+import { Check, Globe, Languages, Pin, PinOff, RefreshCw, Settings, ShieldAlert, Terminal } from 'lucide-react'
+import type { AgentBackendStatus, KeepAwakeMode, QuotaWindow, UsageReport } from '@hexagon/protocol-ts'
 import { bindingFor } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
 import { iconKeyForBackendStatus } from '@/providerIcons'
@@ -11,7 +11,9 @@ import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import {
+  buildHonestQuotaCards,
   classifyLocalSpendStage,
+  formatQuotaResetCountdown,
   formatQuotaResetUtc,
   localSpendStageLabelKey,
 } from '@/lib/quotaWindows'
@@ -24,8 +26,12 @@ export function QuotaHoverCardPortal({
   quotaPinned,
   clientMode,
   backends,
+  usageReport,
   vendorWindows,
   globalSpendWarn,
+  quotaRefreshing,
+  onRefreshQuota,
+  onOpenEngines,
   onEnter,
   onLeave,
   onTogglePin,
@@ -39,8 +45,12 @@ export function QuotaHoverCardPortal({
   quotaPinned: boolean
   clientMode: string
   backends: AgentBackendStatus[]
+  usageReport?: UsageReport | null
   vendorWindows: QuotaWindow[]
   globalSpendWarn: QuotaWindow | null
+  quotaRefreshing?: boolean
+  onRefreshQuota?: () => void
+  onOpenEngines?: () => void
   onEnter: () => void
   onLeave: () => void
   onTogglePin: () => void
@@ -54,6 +64,7 @@ export function QuotaHoverCardPortal({
   const globalSpendStage = globalSpendWarn ? classifyLocalSpendStage(globalSpendWarn.window_id) : null
   const globalSpendReset =
     globalSpendWarn?.reset_at_ms != null ? formatQuotaResetUtc(globalSpendWarn.reset_at_ms) : ''
+  const honestCards = buildHonestQuotaCards(backends, vendorWindows, usageReport ?? null)
 
   return createPortal(
     <div
@@ -67,6 +78,18 @@ export function QuotaHoverCardPortal({
       <div className="mb-2.5 flex items-center justify-between gap-2">
         <span className="font-mono text-[13px] font-semibold tabular-nums text-ink">{tokPerSec}</span>
         <div className="flex items-center gap-1.5">
+          {onRefreshQuota && (
+            <button
+              type="button"
+              data-quota-hover-refresh-btn
+              aria-label={t('common.refresh')}
+              title={t('common.refresh')}
+              onClick={onRefreshQuota}
+              className="hx-focus inline-flex size-6 cursor-pointer items-center justify-center rounded-[6px] text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+            >
+              <RefreshCw className={`size-3 ${quotaRefreshing ? 'animate-[hx-spin_0.8s_linear_infinite]' : ''}`} />
+            </button>
+          )}
           <button
             type="button"
             data-quota-pin-btn
@@ -91,46 +114,97 @@ export function QuotaHoverCardPortal({
         </div>
       </div>
 
-      {vendorWindows.length === 0 ? (
+      {vendorWindows.length === 0 && (
         <div
           data-quota-empty-honest
-          className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+          className="mb-2 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
         >
           {clientMode === 'tauri' ? t('quota.noAuthoritativeSamples') : t('quota.noSamplesYet')}
         </div>
-      ) : (
+      )}
+
+      {honestCards.length > 0 && (
         <div className="flex flex-col gap-2">
-          {vendorWindows.map((w) => {
-            const pct = w.remaining_bps != null ? Math.round(w.remaining_bps / 100) : null
-            const backend = backends.find((b) => b.backend_id === w.backend_id)
-            return (
-              <div key={`${w.backend_id ?? 'global'}:${w.window_id}`} className="rounded-[var(--r-sm)] bg-inset p-2.5">
-                <div className="mb-1 flex items-center justify-between gap-2 text-[11.5px]">
-                  <span className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
-                    <ProviderIcon
-                      iconKey={iconKeyForBackendStatus(
-                        backend ?? (w.backend_id ? { backend_id: w.backend_id } : null),
-                      )}
-                      size={16}
-                    />
-                    <span className="truncate">{backend?.display_name ?? w.pool_ref}</span>
+          {honestCards.map((card) => (
+            <div
+              key={card.backendId}
+              data-quota-hover-row={card.backendId}
+              data-quota-state={card.state}
+              className="rounded-[var(--r-sm)] bg-inset p-2.5"
+            >
+              <div className="mb-1 flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
+                  <ProviderIcon
+                    iconKey={iconKeyForBackendStatus(card.backend ?? { backend_id: card.backendId })}
+                    size={16}
+                  />
+                  <span className="truncate">{card.displayName}</span>
+                </span>
+                {card.state === 'verified_live' ? (
+                  <span className="shrink-0 text-[10px] text-ink-3">
+                    {t(`quota.trust.${card.windows[0]?.trust_tier ?? 'authoritative'}`)}
                   </span>
-                  <span className="shrink-0 font-mono text-[10px] text-ink-3">{w.window_id}</span>
-                </div>
-                {pct != null && (
-                  <>
-                    <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-2">
-                      <span>{t(`quota.trust.${w.trust_tier}`)}</span>
-                      <span className="font-mono tabular-nums text-ink">{pct}%</span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-hover-2">
-                      <div className={`h-full rounded-full ${quotaBarTone(pct)}`} style={{ width: `${pct}%` }} />
-                    </div>
-                  </>
+                ) : card.state === 'payg' ? (
+                  <span className="shrink-0 text-[10px] text-ink-3">{t('quota.paygBadge')}</span>
+                ) : (
+                  <span className="size-1.5 shrink-0 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
                 )}
               </div>
-            )
-          })}
+
+              {card.state === 'verified_live' &&
+                card.windows.map((w) => {
+                  const pct = w.remaining_bps != null ? Math.round(w.remaining_bps / 100) : null
+                  if (pct == null) return null
+                  return (
+                    <div key={`${card.backendId}:${w.window_id}`} className="mt-1.5 first:mt-0">
+                      <div className="mb-1 flex items-center justify-between text-[10.5px] text-ink-2">
+                        <span className="font-mono text-ink-3">{w.window_id}</span>
+                        <span className="font-mono tabular-nums text-ink">
+                          {pct}%
+                          {w.reset_at_ms != null && (
+                            <span className="ml-1 text-[10px] text-ink-3">
+                              {formatQuotaResetCountdown(w.reset_at_ms)}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2">
+                        <div className={`h-full rounded-full ${quotaBarTone(pct)}`} style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  )
+                })}
+
+              {card.state === 'payg' && (
+                <div className="text-[11px] text-ink-2">
+                  {card.pricingKnown && card.todaySpendUsd != null
+                    ? t('quota.paygTodaySpend', { amount: `$${card.todaySpendUsd.toFixed(2)}` })
+                    : t('quota.priceUnknownTokensOnly')}
+                </div>
+              )}
+
+              {card.state === 'unknown' && (
+                <div className="mt-1 flex flex-col gap-1.5">
+                  <div className="h-[3px] w-full rounded-full bg-line-soft" aria-hidden="true" />
+                  <div className="flex items-center justify-between gap-2 text-[10.5px] text-ink-3">
+                    <span className="truncate">
+                      {card.signedOut ? t('quota.signedOutHint') : t('quota.apiUnavailableHint')}
+                    </span>
+                    {card.signedOut && onOpenEngines && (
+                      <button
+                        type="button"
+                        data-quota-sign-in-link
+                        onClick={onOpenEngines}
+                        className="shrink-0 cursor-pointer font-medium text-accent-ink hover:underline"
+                      >
+                        {t('quota.signInLink')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       )}
 

@@ -3,7 +3,7 @@
 // without ever auto-unbinding workspaces (#232).
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BookmarkPlus, Pin, PinOff, Search, Unlink } from 'lucide-react'
+import { BookmarkPlus, ExternalLink, Pin, PinOff, Search, Terminal, Unlink } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceDisplayName, readableWorkspaceName, type BoundWorkspaceScope } from '@/lib/workspaceScope'
@@ -35,6 +35,9 @@ export function ProjectsView() {
   const unbindWorkspace = useAppStore((s) => s.unbindWorkspace)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const openWorkspaceInEditor = useAppStore((s) => s.openWorkspaceInEditor)
+  const openWorkspaceInTerminal = useAppStore((s) => s.openWorkspaceInTerminal)
 
   const [searchQuery, setSearchQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -369,15 +372,47 @@ export function ProjectsView() {
                             </span>
                           )}
                         </div>
-                        <Button
-                          size="xs"
-                          variant="default"
-                          data-project-open-chat={proj.project_id}
-                          onClick={() => void openChatForProject(proj)}
-                        >
-                          <Icon name="message" size={12} />
-                          {t('projects.openChat')}
-                        </Button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {scopeId && (activeSessionId ?? sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id) && (
+                            <>
+                              <IconButton
+                                label={t('projects.openInEditor')}
+                                size="sm"
+                                data-project-open-editor={proj.project_id}
+                                onClick={() => {
+                                  const sid =
+                                    sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id ??
+                                    activeSessionId
+                                  if (sid) void openWorkspaceInEditor(sid, scopeId, '.')
+                                }}
+                              >
+                                <ExternalLink className="size-3" />
+                              </IconButton>
+                              <IconButton
+                                label={t('projects.openInTerminal')}
+                                size="sm"
+                                data-project-open-terminal={proj.project_id}
+                                onClick={() => {
+                                  const sid =
+                                    sessions.find((s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId)?.session_id ??
+                                    activeSessionId
+                                  if (sid) void openWorkspaceInTerminal(sid, scopeId, '.')
+                                }}
+                              >
+                                <Terminal className="size-3" />
+                              </IconButton>
+                            </>
+                          )}
+                          <Button
+                            size="xs"
+                            variant="default"
+                            data-project-open-chat={proj.project_id}
+                            onClick={() => void openChatForProject(proj)}
+                          >
+                            <Icon name="message" size={12} />
+                            {t('projects.openChat')}
+                          </Button>
+                        </div>
                       </div>
                     </>
                   )}

@@ -1309,6 +1309,9 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetHistorySearchTransient()
       get().resetSessionDeepOpsTransient()
       get().resetWorkspacePolicyTransient()
+      get().resetUpgradeOpsTransient()
+      get().resetSettingsOpsTransient()
+      get().resetSlashCommandsTransient()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1515,6 +1518,19 @@ export const useAppStore = create<AppState>((set, get) => {
               { sinceSeq: null },
             )
             .catch(() => null),
+          client
+            .subscribe(
+              { kind: 'app_update' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'app_update_progress') {
+                    get().onAppUpdateProgressEvent(payload.event)
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
         ])
         for (const sub of w3Subs) {
           if (sub) subRegistry.global.push(sub)
@@ -1605,6 +1621,7 @@ export const useAppStore = create<AppState>((set, get) => {
         })
 
         void get().refreshW3Core()
+        void get().hydratePostRestartResume()
 
         const initialSessionId = sessions[0]?.session_id
         if (initialSessionId) {

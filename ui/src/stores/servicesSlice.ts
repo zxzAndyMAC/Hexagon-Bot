@@ -22,6 +22,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
     connectors: [],
     quotaWindows: [],
     quotaObservedAtMs: null,
+    quotaRefreshing: false,
     keepAwakeState: null,
     backendUpdates: [],
     backendUpdatePlans: {},
@@ -305,14 +306,23 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
-    refreshQuotaWindows: async (backendId = null) => {
+    refreshQuotaWindows: async (backendId = null, opts?: { forceRefresh?: boolean }) => {
+      const client = get().client
+      set({ quotaRefreshing: true } as Partial<T>)
       try {
-        const res = await get().client.query({ op: 'get_quota_windows', backend_id: backendId })
+        const res = opts?.forceRefresh
+          ? await client
+              .query({ op: 'refresh_quota_windows', backend_id: backendId })
+              .catch(() => client.query({ op: 'get_quota_windows', backend_id: backendId }))
+          : await client.query({ op: 'get_quota_windows', backend_id: backendId })
+        if (get().client !== client) return
         if (res.op === 'quota_windows') {
-          set({ quotaWindows: res.windows, quotaObservedAtMs: res.observed_at_ms } as Partial<T>)
+          set({ quotaWindows: res.windows, quotaObservedAtMs: res.observed_at_ms, quotaRefreshing: false } as Partial<T>)
+          return
         }
+        set({ quotaRefreshing: false } as Partial<T>)
       } catch {
-        // honest empty state when quota telemetry unavailable
+        if (get().client === client) set({ quotaRefreshing: false } as Partial<T>)
       }
     },
 

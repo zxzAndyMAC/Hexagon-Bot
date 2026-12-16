@@ -296,6 +296,7 @@ describe('W32B-UI-PARITY (P0-1..P0-8 + P1-1..P1-6)', () => {
       'mcp',
       'skills',
       'permissions',
+      'storage',
       'general',
       'diagnostics',
     ])
@@ -320,15 +321,15 @@ describe('W32B-UI-PARITY (P0-1..P0-8 + P1-1..P1-6)', () => {
     expect(dialog.querySelector('[data-permission-request-btn="microphone"]')).not.toBeNull()
     expect(Number(dialog.querySelector('[data-shell-path-dir-count]')!.textContent)).toBeGreaterThan(0)
 
-    // Standalone Diagnostics tab renders honest read-only downloading progress bar (no fake cancel button)
+    // Standalone Diagnostics tab renders downloading progress bar with real W34A cancel control
     await act(async () => {
       dialog.querySelector<HTMLButtonElement>('[data-settings-tab="diagnostics"]')!.click()
     })
     await flush()
     expect(dialog.querySelector('[data-slot="upgrade-download-progress"]')).not.toBeNull()
-    expect(dialog.querySelector('[data-upgrade-cancel-btn]')).toBeNull()
+    expect(dialog.querySelector('[data-upgrade-cancel-btn]')).not.toBeNull()
 
-    // In staged_verified phase: renders honest read-only notice and NO fake apply/restart button
+    // In staged_verified phase: renders staged notice with real W34A restart trigger
     await act(async () => {
       useAppStore.setState({
         upgradeStatus: {
@@ -342,7 +343,7 @@ describe('W32B-UI-PARITY (P0-1..P0-8 + P1-1..P1-6)', () => {
     })
     await flush()
     expect(dialog.querySelector('[data-slot="upgrade-staged-notice"]')).not.toBeNull()
-    expect(dialog.querySelector('[data-upgrade-apply-btn]')).toBeNull()
+    expect(dialog.querySelector('[data-upgrade-apply-btn]')).not.toBeNull()
     expect(el).toBeDefined()
   })
 })

@@ -6,7 +6,7 @@
 // - Keyboard Shortcut Cheat Sheet, D37 neutral CLI & Notifications status pills.
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bell, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
+import { Bell, Download, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
 import type { AutonomyTier, SendShortcutMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { ACTIONS, bindingFor, formatBinding } from '@/keymap'
@@ -56,28 +56,41 @@ export function GeneralSettingsTab() {
   const installCli = useAppStore((s) => s.installCli)
   const notificationsEnabled = useAppStore((s) => s.notificationsEnabled)
   const enableNotifications = useAppStore((s) => s.enableNotifications)
+  const setEcosystemImportOpen = useAppStore((s) => s.setEcosystemImportOpen)
 
   const [installingCli, setInstallingCli] = useState(false)
   const [enablingNotif, setEnablingNotif] = useState(false)
-  const [dailyWarnStr, setDailyWarnStr] = useState('')
-  const [dailyCapStr, setDailyCapStr] = useState('')
-  const [monthlyCapStr, setMonthlyCapStr] = useState('')
-  const [maxStepsStr, setMaxStepsStr] = useState('32')
-  const [loopBreaker, setLoopBreaker] = useState(true)
+  const [dailyWarnStr, setDailyWarnStr] = useState(() =>
+    formatMicroUsdToUsdInput(appSettings.spend_guardrails?.daily_warn_micro_usd),
+  )
+  const [dailyCapStr, setDailyCapStr] = useState(() =>
+    formatMicroUsdToUsdInput(appSettings.spend_guardrails?.daily_hard_cap_micro_usd),
+  )
+  const [monthlyCapStr, setMonthlyCapStr] = useState(() =>
+    formatMicroUsdToUsdInput(appSettings.spend_guardrails?.monthly_hard_cap_micro_usd),
+  )
+  const [maxStepsStr, setMaxStepsStr] = useState(() =>
+    String(appSettings.spend_guardrails?.max_tool_steps_per_turn ?? 32),
+  )
+  const [loopBreaker, setLoopBreaker] = useState(
+    () => appSettings.spend_guardrails?.group_loop_breaker_enabled ?? true,
+  )
+  const [syncedGuardrails, setSyncedGuardrails] = useState(appSettings.spend_guardrails)
 
-  useEffect(() => {
-    void refreshCliStatus()
-    void refreshAppSettings()
-  }, [refreshCliStatus, refreshAppSettings])
-
-  useEffect(() => {
+  if (syncedGuardrails !== appSettings.spend_guardrails) {
+    setSyncedGuardrails(appSettings.spend_guardrails)
     const g = appSettings.spend_guardrails
     setDailyWarnStr(formatMicroUsdToUsdInput(g?.daily_warn_micro_usd))
     setDailyCapStr(formatMicroUsdToUsdInput(g?.daily_hard_cap_micro_usd))
     setMonthlyCapStr(formatMicroUsdToUsdInput(g?.monthly_hard_cap_micro_usd))
     setMaxStepsStr(String(g?.max_tool_steps_per_turn ?? 32))
     setLoopBreaker(g?.group_loop_breaker_enabled ?? true)
-  }, [appSettings])
+  }
+
+  useEffect(() => {
+    void refreshCliStatus()
+    void refreshAppSettings()
+  }, [refreshCliStatus, refreshAppSettings])
 
   const normalizedTheme = themePref === 'night' ? 'dark' : themePref
   const autonomyLevel: AutonomyTier = appSettings.default_autonomy_tier ?? 'l1'
@@ -370,6 +383,18 @@ export function GeneralSettingsTab() {
               }))}
             />
           </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t border-line-soft pt-2.5 text-[12px]">
+          <span className="truncate text-ink-2">{t('ecosystem.generalQuickDesc')}</span>
+          <Button
+            size="xs"
+            variant="default"
+            data-general-ecosystem-import-btn
+            onClick={() => setEcosystemImportOpen(true)}
+          >
+            <Download className="size-3" />
+            <span className="truncate">{t('ecosystem.importTriggerBtn')}</span>
+          </Button>
         </div>
       </section>
 

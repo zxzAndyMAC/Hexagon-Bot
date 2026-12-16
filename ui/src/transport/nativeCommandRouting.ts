@@ -8,6 +8,8 @@ import {
   type AppSettingsPatch,
   type AutonomyTier,
   type CommandRequest,
+  type ConfigImportMode,
+  type EcosystemImportItem,
   type SafeU64,
   type ServiceTestMode,
   type SessionPermissionMode,
@@ -55,6 +57,9 @@ export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
   'set_session_permission_mode',
   'update_app_settings',
   'test_service',
+  'prepare_app_update_restart',
+  'apply_config_backup_import',
+  'apply_ecosystem_import',
 ])
 
 /** Commands that MUST ALWAYS use `hex_native_command` and NEVER `hex_command`. */
@@ -62,6 +67,7 @@ export const ALWAYS_NATIVE_OPS = new Set<CommandRequest['op']>([
   'begin_credential_enrollment',
   'add_mcp_server',
   'create_skill',
+  'prepare_app_update_restart',
 ])
 
 const PERMISSION_MODE_RANK: Record<SessionPermissionMode, number> = {
@@ -202,6 +208,31 @@ export function shouldRouteAppSettingsNative(
   return false
 }
 
+/**
+ * Wave 3.4A fail-closed routing (`ApplyConfigBackupImport`):
+ * Route via `hex_native_command` whenever `mode === 'replace_settings'` OR `requiresHostApproval !== false`
+ * (fail-closed if preview has not confirmed `requires_host_approval === false`).
+ */
+export function shouldRouteConfigBackupImportNative(
+  mode: ConfigImportMode,
+  requiresHostApproval?: boolean | null,
+): boolean {
+  return mode === 'replace_settings' || requiresHostApproval !== false
+}
+
+/**
+ * Wave 3.4A fail-closed routing (`ApplyEcosystemImport`):
+ * Route via `hex_native_command` whenever `overwriteConflicts === true`, selected items are unknown,
+ * or any selected item is an `mcp_server` or has `diff_status === 'conflict'`.
+ */
+export function shouldRouteEcosystemImportNative(
+  selectedItems: readonly EcosystemImportItem[] | null | undefined,
+  overwriteConflicts: boolean,
+): boolean {
+  if (overwriteConflicts || !selectedItems) return true
+  return selectedItems.some((item) => item.kind === 'mcp_server' || item.diff_status === 'conflict')
+}
+
 export function normalizeOptionalNote(note: string | null | undefined): string | null {
   if (note == null) return null
   // 233 e2644: whitespace-only note -> null; non-empty note MUST be preserved verbatim without trimming.
@@ -271,6 +302,22 @@ export function assertCommandChannelAllowed(
       throw new ProtocolErrorException({
         code: 'unauthorized',
         message: 'TestService(minimal_generation) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (req.op === 'apply_config_backup_import' && req.mode === 'replace_settings') {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'ApplyConfigBackupImport(replace_settings) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (req.op === 'apply_ecosystem_import' && req.overwrite_conflicts === true) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'ApplyEcosystemImport(overwrite_conflicts=true) requires hex_native_command',
         retryable: false,
         recovery_action: { kind: 'none' },
       })
@@ -348,6 +395,13 @@ export function normalizeCommandForWire(req: CommandRequest): CommandRequest {
         host_approval_receipt_id: null,
       }
     case 'create_skill':
+      return {
+        ...req,
+        host_approval_receipt_id: null,
+      }
+    case 'prepare_app_update_restart':
+    case 'apply_config_backup_import':
+    case 'apply_ecosystem_import':
       return {
         ...req,
         host_approval_receipt_id: null,

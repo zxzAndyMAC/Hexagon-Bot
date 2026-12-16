@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUp, Plus, Square } from 'lucide-react'
-import type { AgentBackendStatus, Bot, BotId, ContextUsage, Group, MidTurnSwitchPolicy, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, Bot, BotId, ContextUsage, Group, MidTurnSwitchPolicy, SessionId, SlashCommandEntry, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { isComposingEvent } from '@/keymap'
 import { collectFromFileList, extractClipboardImages, type IncomingAttachmentCandidate } from '@/lib/attachments'
@@ -22,6 +22,7 @@ import { ComposerAttachmentTray } from './ComposerAttachmentTray'
 import { ComposerQueueBar } from './ComposerQueueBar'
 import { DiffAnnotationChips } from './DiffAnnotationChips'
 import { ComposerMentionPopover, ComposerPasteCapsules, ComposerPathPopover, type PathOption } from './ChatComposerOverlays'
+import { ComposerSlashPopover } from './ComposerSlashPopover'
 import { ContextRingTrigger } from './ContextWindowPopover'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
 import { GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar, VoiceMicButton } from './ChatComposerExtras'
@@ -132,11 +133,16 @@ export function ChatComposer(props: ChatComposerProps) {
   const setActiveView = useAppStore((s) => s.setActiveView)
   const openVirtualPreviewFile = useAppStore((s) => s.openVirtualPreviewFile)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
+  const slashCommands = useAppStore((s) => s.slashCommands)
+  const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
+  const expandSlashCommand = useAppStore((s) => s.expandSlashCommand)
+  const createNewSession = useAppStore((s) => s.createNewSession)
 
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
   const [pathQuery, setPathQuery] = useState<string | null>(null)
+  const [slashQuery, setSlashQuery] = useState<string | null>(null)
   const [popoverIndexState, setPopoverIndexState] = useState<{ key: string; index: number }>({ key: '', index: 0 })
-  const popoverQueryKey = `${mentionQuery ?? ''}\0${pathQuery ?? ''}`
+  const popoverQueryKey = `${mentionQuery ?? ''}\0${pathQuery ?? ''}\0${slashQuery ?? ''}`
   const popoverActiveIndex = popoverIndexState.key === popoverQueryKey ? popoverIndexState.index : 0
   const setPopoverActiveIndex = (next: number | ((prev: number) => number)) => {
     setPopoverIndexState((cur) => {
@@ -175,6 +181,11 @@ export function ChatComposer(props: ChatComposerProps) {
     pendingSelRef.current = null
     restoreFocusRef.current = false
   }, [sessionId])
+
+  const workspaceScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+  useEffect(() => {
+    void refreshSlashCommands(workspaceScopeId, null)
+  }, [workspaceScopeId, refreshSlashCommands])
 
   useLayoutEffect(() => {
     const el = textareaRef.current
@@ -237,14 +248,82 @@ export function ChatComposer(props: ChatComposerProps) {
     return matching
   }, [pathQuery, workspace.kind, observedWorkspacePaths])
 
+  const filteredSlashCommands = useMemo(() => {
+    if (slashQuery === null) return []
+    const q = slashQuery.trim().toLowerCase()
+    const matched = slashCommands.filter((c) => {
+      if (!q) return true
+      return (
+        c.command.toLowerCase().includes(q) ||
+        c.description.toLowerCase().includes(q)
+      )
+    })
+    const builtins = matched.filter((c) => c.source === 'builtin')
+    const customs = matched.filter((c) => c.source !== 'builtin')
+    return [...builtins, ...customs]
+  }, [slashQuery, slashCommands])
+
   const updateDraft = (val: string) => {
     if (!sessionId) return
     resetPromptHistoryCursor(sessionId)
     setSessionDraft(sessionId, val)
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val)
     const hashMatch = /(?:^|\s)#([^\s]*)$/.exec(val)
+    const slashMatch = /(?:^|\s)\/([^\s]*)$/.exec(val)
     setMentionQuery(atMatch ? atMatch[1].toLowerCase() : null)
     setPathQuery(hashMatch ? hashMatch[1] : null)
+    setSlashQuery(!atMatch && !hashMatch && slashMatch ? slashMatch[1].toLowerCase() : null)
+  }
+
+  const pickSlashCommand = async (entry: SlashCommandEntry) => {
+    if (!sessionId) return
+    const currentDraft = useAppStore.getState().draftsBySession[sessionId] ?? draft
+    const triggerRe = /(^|\s)\/([^\s]*)$/
+    const match = triggerRe.exec(currentDraft)
+    const preservedPrefix = match
+      ? currentDraft.slice(0, match.index + match[1].length)
+      : currentDraft
+
+    setSlashQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
+
+    if (entry.source === 'builtin') {
+      if (entry.command === '/clear') {
+        updateDraft('')
+        textareaRef.current?.focus()
+        return
+      }
+      if (entry.command === '/new') {
+        updateDraft(preservedPrefix.trimEnd())
+        await createNewSession()
+        return
+      }
+      if (entry.command === '/model') {
+        updateDraft(preservedPrefix.trimEnd())
+        onBackendPopoverOpenChange(true)
+        return
+      }
+      if (entry.command === '/compact') {
+        updateDraft(preservedPrefix.trimEnd())
+        await compactSessionContext(sessionId, null)
+        textareaRef.current?.focus()
+        return
+      }
+    }
+
+    const expanded = await expandSlashCommand({
+      workspaceScopeId,
+      botId: null,
+      command: entry.command,
+      rawArguments: '',
+    })
+    if (expanded != null) {
+      // Never silently clobber already-entered non-command body text!
+      const prefix = preservedPrefix.trimEnd()
+      const nextValue = prefix.length > 0 ? `${prefix}\n\n${expanded}` : expanded
+      updateDraft(nextValue)
+      textareaRef.current?.focus()
+    }
   }
 
   const insertMention = (botId: BotId, name: string) => {
@@ -280,6 +359,7 @@ export function ChatComposer(props: ChatComposerProps) {
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
+    setSlashQuery(null)
     setPopoverIndexState({ key: '', index: 0 })
     setExpandedPasteIds(() => ({}))
     await onSend(undefined, mentions)
@@ -287,12 +367,15 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const activeMentionIdx = filteredMentions.length > 0 ? Math.min(popoverActiveIndex, filteredMentions.length - 1) : -1
   const activePathIdx = pathOptions.length > 0 ? Math.min(popoverActiveIndex, pathOptions.length - 1) : -1
+  const activeSlashIdx = filteredSlashCommands.length > 0 ? Math.min(popoverActiveIndex, filteredSlashCommands.length - 1) : -1
   const activeDescendantId =
     mentionQuery !== null && activeMentionIdx >= 0
       ? `mention-opt-${activeMentionIdx}`
       : pathQuery !== null && activePathIdx >= 0
         ? `path-opt-${activePathIdx}`
-        : undefined
+        : slashQuery !== null && activeSlashIdx >= 0
+          ? `slash-opt-${activeSlashIdx}`
+          : undefined
 
   return (
     <>
@@ -377,6 +460,19 @@ export function ChatComposer(props: ChatComposerProps) {
               void pickAndBindWorkspace(sessionId).then(() => textareaRef.current?.focus())
             }}
             onPickPath={insertPathRef}
+          />
+        )}
+
+        {slashQuery !== null && (
+          <ComposerSlashPopover
+            commands={filteredSlashCommands}
+            activeIdx={activeSlashIdx}
+            onHover={setPopoverActiveIndex}
+            onPick={(entry) => void pickSlashCommand(entry)}
+            onManageCustom={() => {
+              setSlashQuery(null)
+              openSettingsOnTab('skills')
+            }}
           />
         )}
 
@@ -514,6 +610,18 @@ export function ChatComposer(props: ChatComposerProps) {
                 if (picked?.kind === 'bind_workspace') { setPathQuery(null); void pickAndBindWorkspace(sessionId).then(() => textareaRef.current?.focus()) }
                 else if (picked?.kind === 'path') insertPathRef(picked.path)
                 else setPathQuery(null)
+                return
+              }
+            }
+            if (slashQuery !== null) {
+              if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setSlashQuery(null); textareaRef.current?.focus(); return }
+              if (e.key === 'ArrowDown') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i + 1) % filteredSlashCommands.length); return }
+              if (e.key === 'ArrowUp') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length); return }
+              if (e.key === 'Enter' || e.key === 'Tab') {
+                e.preventDefault()
+                const picked = activeSlashIdx >= 0 ? filteredSlashCommands[activeSlashIdx] : null
+                if (picked) void pickSlashCommand(picked)
+                else setSlashQuery(null)
                 return
               }
             }

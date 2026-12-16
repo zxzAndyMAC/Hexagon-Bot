@@ -3,10 +3,14 @@
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts'
-import type { QuotaWindow, UsageAttributionDimension, UsageWindow } from '@hexagon/protocol-ts'
+import type { UsageAttributionDimension, UsageWindow } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceDisplayName } from '@/lib/workspaceScope'
-import { partitionQuotaWindows } from '@/lib/quotaWindows'
+import {
+  buildHonestQuotaCards,
+  formatQuotaResetCountdown,
+  partitionQuotaWindows,
+} from '@/lib/quotaWindows'
 import { toastOk } from '@/toast'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
@@ -36,6 +40,9 @@ export function UsageAnalyticsTab() {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
   const quotaWindows = useAppStore((s) => s.quotaWindows)
+  const quotaRefreshing = useAppStore((s) => s.quotaRefreshing)
+  const refreshQuotaWindows = useAppStore((s) => s.refreshQuotaWindows)
+  const setEnginesActiveTab = useAppStore((s) => s.setEnginesActiveTab)
   const usageWindow = useAppStore((s) => s.usageWindow)
   const usageDimension = useAppStore((s) => s.usageDimension)
   const usageReport = useAppStore((s) => s.usageReport)
@@ -47,24 +54,10 @@ export function UsageAnalyticsTab() {
 
   const { vendorWindows } = useMemo(() => partitionQuotaWindows(quotaWindows), [quotaWindows])
 
-  const groupedVendorWindows = useMemo(() => {
-    const map = new Map<string, QuotaWindow[]>()
-    for (const w of vendorWindows) {
-      if (!w.backend_id) continue
-      const list = map.get(w.backend_id) ?? []
-      list.push(w)
-      map.set(w.backend_id, list)
-    }
-    return Array.from(map.entries()).map(([backendId, windows]) => {
-      const backend = backends.find((b) => b.backend_id === backendId)
-      return {
-        backendId,
-        backend,
-        displayName: backend?.display_name ?? backendId,
-        windows: windows.slice(0, 3),
-      }
-    })
-  }, [vendorWindows, backends])
+  const honestQuotaCards = useMemo(
+    () => buildHonestQuotaCards(backends, vendorWindows, usageReport),
+    [backends, vendorWindows, usageReport],
+  )
 
   const handleExport = async (format: 'csv' | 'json') => {
     const payload = await exportUsageReport(format)
@@ -100,55 +93,133 @@ export function UsageAnalyticsTab() {
 
   return (
     <section aria-label={t('engines.sectionUsage')} className="flex flex-col gap-4" data-slot="usage-analytics-tab">
-      {/* 5h / 7d Subscription Quota Window Cards */}
-      {groupedVendorWindows.length > 0 && (
-        <div
-          className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
-          data-slot="subscription-quota-cards"
-        >
-          {groupedVendorWindows.map((group) => (
-            <Card key={group.backendId} className="gap-3 p-4" data-subscription-quota-card={group.backendId}>
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  <ProviderIcon iconKey={iconKeyForBackendStatus(group.backend ?? { backend_id: group.backendId })} size={20} />
-                  <span className="truncate text-[13px] font-semibold text-ink">{group.displayName}</span>
+      {/* Honest 3-State Quota & Pricing Cards (verified_live / payg / unknown; local_spend_guard isolated) */}
+      {honestQuotaCards.length > 0 && (
+        <div className="flex flex-col gap-2.5" data-slot="honest-quota-section">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium text-ink-2">{t('quota.windowsHeading')}</span>
+            <Button
+              size="xs"
+              variant="ghost"
+              loading={quotaRefreshing}
+              data-quota-refresh-btn
+              onClick={() => void refreshQuotaWindows(null, { forceRefresh: true })}
+            >
+              <Icon name="refresh" size={12} />
+              <span>{t('common.refresh')}</span>
+            </Button>
+          </div>
+          <div
+            className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3"
+            data-slot="subscription-quota-cards"
+          >
+            {honestQuotaCards.map((card) => (
+              <Card
+                key={card.backendId}
+                className="gap-3 p-4"
+                data-subscription-quota-card={card.backendId}
+                data-quota-state={card.state}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <ProviderIcon
+                      iconKey={iconKeyForBackendStatus(card.backend ?? { backend_id: card.backendId })}
+                      size={20}
+                    />
+                    <span className="truncate text-[13px] font-semibold text-ink">{card.displayName}</span>
+                  </div>
+                  {card.state === 'verified_live' ? (
+                    <Badge variant="neutral">
+                      {t(`quota.trust.${card.windows[0]?.trust_tier ?? 'authoritative'}`)}
+                    </Badge>
+                  ) : card.state === 'payg' ? (
+                    <Badge variant="neutral">{t('quota.paygBadge')}</Badge>
+                  ) : (
+                    <Badge variant="neutral">
+                      <span className="size-1.5 shrink-0 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
+                      <span className="truncate">{t('common.unknown')}</span>
+                    </Badge>
+                  )}
                 </div>
-                <Badge variant="neutral">
-                  {t(`quota.trust.${group.windows[0]?.trust_tier ?? 'estimated'}`)}
-                </Badge>
-              </div>
-              <div className="flex flex-col gap-2.5">
-                {group.windows.map((w) => {
-                  const pct =
-                    w.remaining_bps != null
-                      ? Math.max(0, Math.min(100, Math.round(w.remaining_bps / 100)))
-                      : null
-                  const est = w.trust_tier === 'estimated'
-                  return (
-                    <div key={`${w.backend_id}-${w.window_id}`} className="flex flex-col gap-1">
-                      <div className="flex items-center justify-between text-[11.5px]">
-                        <span className="font-mono text-ink-2">{formatWindowDuration(w)}</span>
-                        <span className="font-mono tabular-nums text-ink">
-                          {pct != null ? `${est ? '~' : ''}${pct}%` : '—'}
-                          {w.reset_at_ms != null && (
-                            <span className="ml-1.5 text-[10.5px] text-ink-3">
-                              {fmtTime(w.reset_at_ms)}
+
+                {card.state === 'verified_live' && (
+                  <div className="flex flex-col gap-2.5">
+                    {card.windows.map((w) => {
+                      const pct =
+                        w.remaining_bps != null
+                          ? Math.max(0, Math.min(100, Math.round(w.remaining_bps / 100)))
+                          : null
+                      if (pct == null) return null
+                      const est = w.trust_tier === 'estimated'
+                      return (
+                        <div key={`${w.backend_id}-${w.window_id}`} className="flex flex-col gap-1">
+                          <div className="flex items-center justify-between text-[11.5px]">
+                            <span className="font-mono text-ink-2">{formatWindowDuration(w)}</span>
+                            <span className="font-mono tabular-nums text-ink">
+                              {`${est ? '~' : ''}${pct}%`}
+                              {w.reset_at_ms != null && (
+                                <span className="ml-1.5 text-[10.5px] text-ink-3">
+                                  {formatQuotaResetCountdown(w.reset_at_ms)}
+                                </span>
+                              )}
                             </span>
-                          )}
-                        </span>
-                      </div>
-                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-inset">
-                        <div
-                          className={`h-full rounded-full transition-[width] duration-200 ${quotaBarToneClass(pct ?? 100)}`}
-                          style={{ width: `${pct ?? 0}%` }}
-                        />
-                      </div>
+                          </div>
+                          <div
+                            role="progressbar"
+                            aria-valuenow={pct}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            className="h-[3px] w-full overflow-hidden rounded-full bg-hover-2"
+                          >
+                            <div
+                              data-quota-fill-bar
+                              className={`h-full rounded-full transition-[width] duration-200 ${quotaBarToneClass(pct)}`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {card.state === 'payg' && (
+                  <div data-quota-payg-line className="flex flex-col gap-1 text-[11.5px] text-ink-2">
+                    {card.pricingKnown && card.todaySpendUsd != null ? (
+                      <span className="font-mono tabular-nums text-ink">
+                        {t('quota.paygTodaySpend', { amount: `$${card.todaySpendUsd.toFixed(2)}` })}
+                      </span>
+                    ) : (
+                      <span data-quota-unknown-pricing className="text-ink-3">
+                        {t('quota.priceUnknownTokensOnly')}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {card.state === 'unknown' && (
+                  <div data-quota-unknown-block className="flex flex-col gap-2">
+                    <div className="h-[3px] w-full rounded-full bg-line-soft" aria-hidden="true" />
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] text-ink-3">
+                      <span className="truncate">
+                        {card.signedOut ? t('quota.signedOutHint') : t('quota.apiUnavailableHint')}
+                      </span>
+                      {card.signedOut && (
+                        <button
+                          type="button"
+                          data-quota-sign-in-link
+                          onClick={() => setEnginesActiveTab('engines')}
+                          className="hx-focus shrink-0 cursor-pointer font-medium text-accent-ink hover:underline"
+                        >
+                          {t('quota.signInLink')}
+                        </button>
+                      )}
                     </div>
-                  )
-                })}
-              </div>
-            </Card>
-          ))}
+                  </div>
+                )}
+              </Card>
+            ))}
+          </div>
         </div>
       )}
 
@@ -344,7 +415,7 @@ export function UsageAnalyticsTab() {
                     row.billing.kind === 'api_metered_usd'
                       ? row.billing.usd != null
                         ? `${prefix}$${row.billing.usd.toFixed(2)}`
-                        : '—'
+                        : t('quota.priceUnknownTokensOnly')
                       : row.billing.estimated_usd != null
                         ? `${t('engines.billingIncluded')} (~$${row.billing.estimated_usd.toFixed(2)})`
                         : t('engines.billingIncluded')

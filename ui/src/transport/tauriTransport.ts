@@ -36,6 +36,8 @@ import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
+  type ApplyAppUpdateRestartArgs,
+  type ApplyAppUpdateRestartOutcome,
   type CliStatusResult,
   type ConfirmBackendUpdateArgs,
   type DesktopAttachmentBatch,
@@ -49,6 +51,7 @@ import {
   type HostCommandAckHandler,
   type HostErrorHandler,
   type PickWorkspaceResult,
+  type RestartDaemonResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
   type ShellPathStatus,
@@ -57,6 +60,7 @@ import {
   type SubscribeOptions,
   type SystemPermissionKind,
   type SystemPermissionRow,
+  type ThirdPartyNotices,
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
@@ -760,6 +764,26 @@ export class TauriTransport implements HexClient {
 
   openWith(args: DesktopFileActionArgs): Promise<void> {
     return this.desktop.openWith(args)
+  }
+
+  openInEditor(args: DesktopFileActionArgs): Promise<void> {
+    return this.desktop.openInEditor(args)
+  }
+
+  openInTerminal(args: DesktopFileActionArgs): Promise<void> {
+    return this.desktop.openInTerminal(args)
+  }
+
+  restartDaemon(): Promise<RestartDaemonResult> {
+    return this.desktop.restartDaemon()
+  }
+
+  applyAppUpdateRestart(args: ApplyAppUpdateRestartArgs): Promise<ApplyAppUpdateRestartOutcome> {
+    return this.desktop.applyAppUpdateRestart(args)
+  }
+
+  readThirdPartyNotices(): Promise<ThirdPartyNotices> {
+    return this.desktop.readThirdPartyNotices()
   }
 
   setNotificationContext(ctx: DesktopNotificationContext): Promise<void> {

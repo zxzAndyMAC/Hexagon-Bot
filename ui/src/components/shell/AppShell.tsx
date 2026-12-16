@@ -32,6 +32,8 @@ import { NativePromptBanner } from './NativePromptBanner'
 import { PtyDrawer } from './PtyDrawer'
 import { RightWorkbench } from './RightWorkbench'
 import { UpdateCenterPopover } from './UpdateCenterPopover'
+import { UpdateResumeBanner } from './UpdateResumeBanner'
+import { EcosystemImportPanel } from '@/components/settings/EcosystemImportPanel'
 import { SidebarProjectsSection } from './SidebarProjectsSection'
 import { SidebarSessionsList } from './SidebarSessionsList'
 import { SidebarFooterDock } from './SidebarFooterDock'
@@ -328,6 +330,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
             </div>
           )}
 
+          <UpdateResumeBanner />
           <ConnectionStatusBanner />
           <NativePromptBanner />
 
@@ -420,6 +423,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
       <CommandPalette />
       <GlobalSearchModal />
       <GlobalSettingsDialog />
+      <EcosystemImportPanel />
       <ScmHookApprovalDialog />
     </div>
   )

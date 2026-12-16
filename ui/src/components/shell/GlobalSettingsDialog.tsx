@@ -1,7 +1,7 @@
 // Wave 3 Multi-Tab Global Settings Dialog (P0-7 prototype tab order & standalone Diagnostics).
 // Tab order matches prototype 1:1: providers -> voice -> connectors -> mcp -> skills -> permissions -> general -> diagnostics.
 import { useTranslation } from 'react-i18next'
-import { Activity, Cpu, Link2, Mic, Plug, Settings, Shield, Sparkles } from 'lucide-react'
+import { Activity, Cpu, HardDrive, Link2, Mic, Plug, Settings, Shield, Sparkles } from 'lucide-react'
 import { useAppStore, type SettingsTab } from '@/store'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
@@ -20,6 +20,7 @@ import { ModelProvidersTab } from '@/components/settings/ModelProvidersTab'
 import { VoiceInputTab } from '@/components/settings/VoiceInputTab'
 import { ConnectorsMcpSkillsTab } from '@/components/settings/ConnectorsMcpSkillsTab'
 import { DiagnosticsUpdatesTab } from '@/components/settings/DiagnosticsUpdatesTab'
+import { StorageMemoryPanel } from '@/components/settings/StorageMemoryPanel'
 import { SystemPermissionsTab } from '@/components/settings/SystemPermissionsTab'
 
 const NAV_ITEMS: { id: SettingsTab; labelKey: string; icon: typeof Settings }[] = [
@@ -29,6 +30,7 @@ const NAV_ITEMS: { id: SettingsTab; labelKey: string; icon: typeof Settings }[] 
   { id: 'mcp', labelKey: 'settings.tabMcp', icon: Plug },
   { id: 'skills', labelKey: 'settings.tabSkills', icon: Sparkles },
   { id: 'permissions', labelKey: 'settings.tabPermissions', icon: Shield },
+  { id: 'storage', labelKey: 'settings.tabStorage', icon: HardDrive },
   { id: 'general', labelKey: 'settings.tabGeneral', icon: Settings },
   { id: 'diagnostics', labelKey: 'settings.tabDiagnostics', icon: Activity },
 ]
@@ -85,9 +87,10 @@ export function GlobalSettingsDialog() {
                     type="button"
                     data-settings-tab={item.id}
                     aria-current={active ? 'page' : undefined}
+                    title={t(item.labelKey)}
                     onClick={() => setActiveTab(item.id)}
                     className={[
-                      'hx-focus flex shrink-0 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-1.5 text-left text-[12.5px] transition-colors',
+                      'hx-focus flex min-w-0 shrink-0 cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 py-1.5 text-left text-[12.5px] transition-colors',
                       active
                         ? 'bg-hover font-medium text-ink'
                         : 'text-ink-2 hover:bg-hover/60 hover:text-ink',
@@ -107,6 +110,7 @@ export function GlobalSettingsDialog() {
                 <ConnectorsMcpSkillsTab mode={activeTab} />
               )}
               {activeTab === 'permissions' && <SystemPermissionsTab />}
+              {activeTab === 'storage' && <StorageMemoryPanel />}
               {activeTab === 'general' && <GeneralSettingsTab />}
               {activeTab === 'diagnostics' && (
                 <DiagnosticsUpdatesTab onCloseDialog={() => handleOpenChange(false)} />

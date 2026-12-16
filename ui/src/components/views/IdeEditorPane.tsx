@@ -5,7 +5,7 @@
 // Real selectable textarea (`user-select: text`, `var(--accent)` 34% selection) + Quote Selection to Chat.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, Folder, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, X } from 'lucide-react'
+import { ExternalLink, Folder, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Terminal, X } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { Button } from '@/components/ui/button'
@@ -35,6 +35,8 @@ export default function IdeEditorPane() {
   const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
   const revealWorkspaceFile = useAppStore((s) => s.revealWorkspaceFile)
   const openWorkspaceFileWith = useAppStore((s) => s.openWorkspaceFileWith)
+  const openWorkspaceInEditor = useAppStore((s) => s.openWorkspaceInEditor)
+  const openWorkspaceInTerminal = useAppStore((s) => s.openWorkspaceInTerminal)
   const closeIdeTab = useAppStore((s) => s.closeIdeTab)
   const setIdeActivePath = useAppStore((s) => s.setIdeActivePath)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
@@ -237,6 +239,28 @@ export default function IdeEditorPane() {
               <MessageSquareQuote className="size-3" />
               {t('ide.quoteSelection')}
             </Button>
+          )}
+          {activeSessionId && scopeId && (
+            <>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-dir-editor-btn
+                onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}
+              >
+                <ExternalLink className="size-3" />
+                {t('projects.openInEditor')}
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-terminal-btn
+                onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}
+              >
+                <Terminal className="size-3" />
+                {t('projects.openInTerminal')}
+              </Button>
+            </>
           )}
           {ideActivePath && !isVirtual && activeSessionId && scopeId && (
             <>

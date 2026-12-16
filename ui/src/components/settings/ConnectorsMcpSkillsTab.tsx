@@ -4,7 +4,7 @@
 // - Full MCP lifecycle controls (Start/Stop/Reclaim/Remove) & Skills Catalog relocated from EnginesUsageView.
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link2, Plug, Plus, RefreshCw, Sparkles, Trash2, Unlink } from 'lucide-react'
+import { Download, Link2, Plug, Plus, RefreshCw, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react'
 import type { ConnectorKind, ConnectorStatus, McpServerState, SkillScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
@@ -78,6 +78,9 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const createSkill = useAppStore((s) => s.createSkill)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
+  const slashCommands = useAppStore((s) => s.slashCommands)
+  const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
+  const setEcosystemImportOpen = useAppStore((s) => s.setEcosystemImportOpen)
 
   // Add MCP form state (key-name-only env_keys + secret_refs; zero plaintext secrets)
   const [showAddMcp, setShowAddMcp] = useState(false)
@@ -99,8 +102,11 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   useEffect(() => {
     if (mode === 'connectors') void refreshConnectors()
     if (mode === 'mcp') void refreshMcpServers(null)
-    if (mode === 'skills') void refreshSkills(null, null)
-  }, [mode, refreshConnectors, refreshMcpServers, refreshSkills])
+    if (mode === 'skills') {
+      void refreshSkills(null, null)
+      void refreshSlashCommands(null, null)
+    }
+  }, [mode, refreshConnectors, refreshMcpServers, refreshSkills, refreshSlashCommands])
 
   const handleAddMcp = async () => {
     if (!mcpName.trim()) return
@@ -165,7 +171,16 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
               {t('settings.mcpTitle', { count: mcpServers.length })}
             </h3>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              data-mcp-ecosystem-import-btn
+              onClick={() => setEcosystemImportOpen(true)}
+            >
+              <Download className="size-3" />
+              <span className="truncate">{t('ecosystem.importTriggerBtn')}</span>
+            </Button>
             <Button
               size="xs"
               variant="default"
@@ -381,7 +396,16 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
               {t('settings.skillsTitle', { count: manifests.length })}
             </h3>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="default"
+              data-skills-ecosystem-import-btn
+              onClick={() => setEcosystemImportOpen(true)}
+            >
+              <Download className="size-3" />
+              <span className="truncate">{t('ecosystem.importTriggerBtn')}</span>
+            </Button>
             <Button
               size="xs"
               variant="default"
@@ -477,6 +501,56 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
             <p data-skills-workspace-rebind-hint className="text-[11.5px] text-ink-3">
               {t('skills.workspaceReselectHint')}
             </p>
+          )}
+        </div>
+
+        {/* Secondary section: Discovered Custom Slash Commands (W34A-UX §3.1) */}
+        <div
+          data-slot="skills-custom-slash-section"
+          className="mt-2 flex flex-col gap-2 border-t border-line-soft pt-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Terminal className="size-3.5 text-ink-2" aria-hidden="true" />
+              <h4 className="text-[12.5px] font-semibold text-ink">{t('slash.skillsSectionTitle')}</h4>
+            </div>
+            <span className="text-[11px] text-ink-3">{t('slash.skillsSectionHint')}</span>
+          </div>
+          {slashCommands.filter((c) => c.source !== 'builtin').length === 0 ? (
+            <div className="rounded-[var(--r-sm)] bg-inset px-3 py-3 text-[11.5px] text-ink-3">
+              {t('slash.skillsSectionEmpty')}
+            </div>
+          ) : (
+            <div className="divide-y divide-line-soft overflow-hidden rounded-[var(--r-sm)] bg-inset ring-1 ring-line-soft">
+              {slashCommands
+                .filter((c) => c.source !== 'builtin')
+                .map((cmd) => (
+                  <div
+                    key={`${cmd.source}:${cmd.command}:${cmd.content_digest}`}
+                    data-skills-slash-row={cmd.command}
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 font-mono">
+                        <span className="font-medium text-ink">{cmd.command}</span>
+                        {cmd.argument_hint && (
+                          <span className="truncate text-[11px] text-ink-3">{cmd.argument_hint}</span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-ink-2" title={cmd.description}>
+                        {cmd.description}
+                      </div>
+                    </div>
+                    <Badge variant="neutral" className="shrink-0">
+                      {cmd.source === 'workspace_command'
+                        ? t('slash.sourceProject')
+                        : cmd.source === 'skill'
+                          ? t('slash.sourceSkill')
+                          : t('slash.sourceGlobal')}
+                    </Badge>
+                  </div>
+                ))}
+            </div>
           )}
         </div>
       </div>
