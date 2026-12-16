@@ -380,6 +380,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "context_summaries",
         "session_handoffs",
         "tool_approvals",
+        "guardian_reviews",
         "turn_spend",
         "wire_drivers",
         "wire_records",

@@ -1,6 +1,7 @@
 //! One pool per daemon writer, shared across all of its host connections.
 //! The host supplies the policy, server executable and grant. Model arguments
 //! can address an indexed tool, never a command, authority or credential.
+pub mod exposure;
 mod stdio;
 use crate::{
     Error, Result,
@@ -13,7 +14,7 @@ use hex_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -60,6 +61,7 @@ impl Credential {
         })
     }
 }
+#[derive(Clone)]
 pub struct Server {
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -334,9 +336,68 @@ impl Pool {
         Ok(())
     }
 }
+#[derive(Clone)]
+pub(crate) struct OwnedClient {
+    idle_timeout_ms: u64,
+    workspace: Option<WorkspaceGrant>,
+    store: Store,
+    subject: Uuid,
+    grant: Grant,
+    key: String,
+    server: Server,
+    mux: McpMultiplexKey,
+    business: Option<(crate::ids::SessionId, Option<String>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveServerHandle {
+    pub(crate) server_id: String,
+    pub(crate) enabled: Arc<Mutex<Option<hex_protocol::McpServerId>>>,
+    pub(crate) client: OwnedClient,
+}
+
+impl LiveServerHandle {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+            .lock()
+            .is_ok_and(|g| g.as_ref().is_some_and(|id| id.as_str() == self.server_id))
+    }
+}
+
+pub(crate) fn model_safe_server_id(server_id: &str) -> String {
+    if SecretRedactor::new().inspect(server_id).is_ok() {
+        server_id.to_owned()
+    } else {
+        let prefix: String = server_id.chars().take(16).collect();
+        format!("mcp-{prefix}")
+    }
+}
+
+struct LiveMcpSession {
+    exposure: exposure::SessionMcpExposure,
+    globals: Vec<hex_core::GlobalCapabilityEntry>,
+    invokers: HashMap<String, LiveServerHandle>,
+    aliases: HashMap<String, String>,
+}
+
+fn build_server_aliases(invokers: &HashMap<String, LiveServerHandle>) -> HashMap<String, String> {
+    let mut aliases = HashMap::new();
+    for canonical in invokers.keys() {
+        let safe = model_safe_server_id(canonical);
+        aliases.insert(safe, canonical.clone());
+        if canonical.len() >= 16 {
+            let short: String = canonical.chars().take(16).collect();
+            aliases.insert(format!("mcp-{short}"), canonical.clone());
+        }
+    }
+    aliases
+}
+
 type Monitor = (mpsc::Sender<()>, thread::JoinHandle<()>);
 pub(crate) struct Hub {
     pub(crate) boundary: Arc<std::sync::RwLock<()>>,
+    pub(crate) definitions: Arc<exposure::SharedMcpDefinitions>,
+    live_sessions: Mutex<HashMap<String, LiveMcpSession>>,
     pool: Arc<Mutex<Pool>>,
     monitor: Mutex<Option<Monitor>>,
 }
@@ -344,6 +405,8 @@ impl Default for Hub {
     fn default() -> Self {
         Self {
             boundary: Default::default(),
+            definitions: Arc::new(exposure::SharedMcpDefinitions::default()),
+            live_sessions: Mutex::new(HashMap::new()),
             pool: Arc::new(Mutex::new(Pool {
                 slots: BTreeMap::new(),
                 metrics: Arc::new(Real(Instant::now())),
@@ -458,6 +521,103 @@ pub struct Client<'a> {
     business: Option<(crate::ids::SessionId, Option<String>)>,
 }
 impl Store {
+    pub fn shared_mcp_definitions(&self) -> Arc<exposure::SharedMcpDefinitions> {
+        Arc::clone(&self.mcp.definitions)
+    }
+    pub(crate) fn update_live_mcp_session(
+        &self,
+        session_id: &str,
+        catalog: Vec<exposure::CatalogToolEntry>,
+        globals: Vec<hex_core::GlobalCapabilityEntry>,
+        invokers: HashMap<String, LiveServerHandle>,
+    ) {
+        let mut map = self
+            .mcp
+            .live_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if catalog.is_empty() {
+            map.remove(session_id);
+            return;
+        }
+        let aliases = build_server_aliases(&invokers);
+        if let Some(existing) = map.get_mut(session_id) {
+            existing.exposure.refresh_catalog(catalog);
+            existing.globals = globals;
+            existing.invokers = invokers;
+            existing.aliases = aliases;
+        } else {
+            map.insert(
+                session_id.to_owned(),
+                LiveMcpSession {
+                    exposure: exposure::SessionMcpExposure::from_catalog(catalog),
+                    globals,
+                    invokers,
+                    aliases,
+                },
+            );
+        }
+    }
+    pub(crate) fn mcp_session_is_lazy(&self, session_id: &str) -> bool {
+        self.mcp
+            .live_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|s| s.exposure.is_lazy_search_active())
+    }
+    pub(crate) fn mcp_session_search(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<String> {
+        let mut map = self
+            .mcp
+            .live_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = map.get_mut(session_id).ok_or(Error::Denied)?;
+        let hits = session.exposure.search(query, limit);
+        Ok(exposure::SessionMcpExposure::format_search_result_json(
+            &hits,
+        ))
+    }
+    pub(crate) fn mcp_session_authorize_invoke(
+        &self,
+        session_id: &str,
+        server_id: &str,
+        tool_name: &str,
+        args: &Value,
+        overrides: &BTreeMap<hex_core::CapabilityTarget, hex_core::CapabilityOverride>,
+    ) -> Result<(exposure::InvokeAuthorization, LiveServerHandle)> {
+        let map = self
+            .mcp
+            .live_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = map.get(session_id).ok_or(Error::Denied)?;
+        let canonical = session
+            .aliases
+            .get(server_id)
+            .map_or(server_id, String::as_str);
+        let auth = session.exposure.authorize_invoke(
+            canonical,
+            tool_name,
+            args,
+            &session.globals,
+            overrides,
+        )?;
+        let handle = session
+            .invokers
+            .get(canonical)
+            .cloned()
+            .ok_or(Error::Denied)?;
+        if !handle.is_enabled() {
+            return Err(Error::Denied);
+        }
+        Ok((auth, handle))
+    }
     pub fn mcp_metrics(&self, metrics: Arc<dyn Metrics>, cap: usize) -> Result<()> {
         let mut p = self.mcp.pool.lock().map_err(|_| Error::Stopped)?;
         if !p.slots.is_empty() || !(1..=8).contains(&cap) {
@@ -680,25 +840,35 @@ impl Client<'_> {
         })
     }
     pub fn tools(&self) -> Result<Vec<Tool>> {
-        self.check()?;
-        let key = self.key.clone();
-        let scope = self.workspace.clone();
-        let body: String = self.store.db.call(move |db| {
-            if let Some(g) = scope {
-                g.check(db)?;
-            }
-            Ok(db.query_row(
-                "SELECT coalesce((SELECT tools FROM mcp_index WHERE identity=?),'[]')",
-                [key],
-                |r| r.get(0),
-            )?)
-        })?;
-        let mut tools: Vec<Tool> = serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
-        for t in &tools {
-            t.summary()?;
+        let verify = || self.check();
+        self.call_ctx(&verify).tools()
+    }
+    pub(crate) fn owned(&self) -> OwnedClient {
+        OwnedClient {
+            idle_timeout_ms: self.idle_timeout_ms,
+            workspace: self.workspace.clone(),
+            store: self.store.clone(),
+            subject: self.s.subject(),
+            grant: self.grant(),
+            key: self.key.clone(),
+            server: self.server.clone(),
+            mux: self.mux,
+            business: self.business.clone(),
         }
-        tools.retain(|t| t.minimum_tier <= self.server.policy.effective_level() as u8);
-        Ok(tools)
+    }
+    fn call_ctx<'b>(&'b self, verify: &'b dyn Fn() -> Result<()>) -> CallContext<'b> {
+        CallContext {
+            idle_timeout_ms: self.idle_timeout_ms,
+            workspace: &self.workspace,
+            store: self.store,
+            subject: self.s.subject(),
+            grant: self.grant(),
+            key: &self.key,
+            server: self.server,
+            mux: self.mux,
+            business: &self.business,
+            verify,
+        }
     }
     fn grant(&self) -> Grant {
         Grant {
@@ -729,66 +899,6 @@ impl Client<'_> {
             return Ok(McpServerState::Dormant);
         };
         Ok(entry.slot()?.fsm.state())
-    }
-    fn authorize(&self, name: Option<&str>, dispatch: &Dispatch) -> Result<()> {
-        let tools = self.tools()?;
-        if name.is_some_and(|n| !tools.iter().any(|t| t.name == n)) || !dispatch.live() {
-            return Err(Error::Denied);
-        }
-        Ok(())
-    }
-    fn start(
-        &self,
-        name: Option<&str>,
-        dispatch: &Dispatch,
-        permit: Arc<Permit>,
-    ) -> Result<Running> {
-        let executable = self.server.executable()?;
-        let secret = if let Some(credential) = self.server.credential.clone() {
-            let slot = credential
-                .gate
-                .verify_for_last_hop(&credential.reference)
-                .map_err(|_| Error::Denied)?;
-            let (tx, rx) = mpsc::sync_channel(1);
-            let reservation = permit.clone();
-            let grant = dispatch.clone();
-            thread::Builder::new()
-                .name("mcp-resolve".into())
-                .spawn(move || {
-                    let _reservation = reservation;
-                    if grant.allowed() {
-                        let value = (credential.resolve)(slot).map_err(|_| Error::Denied);
-                        // A late return can only drop a zeroizing value. The
-                        // resolver never owns a Worker, a Store or a send path.
-                        let _ = tx.send(value);
-                    } else {
-                        let _ = tx.send(Err(Error::Denied));
-                    }
-                })?;
-            Some(
-                rx.recv_timeout(Duration::from_secs(5))
-                    .map_err(|e| match e {
-                        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
-                        _ => Error::Stopped,
-                    })??,
-            )
-        } else {
-            None
-        };
-        // Recheck after vault I/O and order the last hop against a
-        // successful unbind. Never hold this guard over vault I/O.
-        let boundary = dispatch.boundary.read().map_err(|_| Error::Denied)?;
-        self.authorize(name, dispatch)?;
-        if self.server.executable()? != executable || !dispatch.live() {
-            return Err(Error::Denied);
-        }
-        let running = Running {
-            worker: stdio::Worker::spawn(self.server, secret)?,
-            _permit: permit,
-        };
-        drop(boundary);
-        self.authorize(name, dispatch)?;
-        Ok(running)
     }
     pub fn call(&self, name: &str, args: Value) -> Result<Value> {
         self.execute(Some(name), args)
@@ -873,6 +983,142 @@ impl Client<'_> {
         Ok(())
     }
     fn execute(&self, name: Option<&str>, args: Value) -> Result<Value> {
+        let verify = || self.check();
+        self.call_ctx(&verify).execute(name, args)
+    }
+}
+
+impl OwnedClient {
+    fn check(&self) -> Result<()> {
+        if let Some(g) = self.workspace.clone() {
+            self.store.db.call(move |db| g.check(db))?;
+        }
+        if !self.grant.live()
+            || match &self.business {
+                Some((id, binding)) => {
+                    Store::binding(&self.store.db, *id, self.server.workspace)? != *binding
+                }
+                None => false,
+            }
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn call(&self, name: &str, args: Value) -> Result<Value> {
+        let verify = || self.check();
+        let ctx = CallContext {
+            idle_timeout_ms: self.idle_timeout_ms,
+            workspace: &self.workspace,
+            store: &self.store,
+            subject: self.subject,
+            grant: self.grant.clone(),
+            key: &self.key,
+            server: &self.server,
+            mux: self.mux,
+            business: &self.business,
+            verify: &verify,
+        };
+        ctx.execute(Some(name), args)
+    }
+}
+
+struct CallContext<'a> {
+    idle_timeout_ms: u64,
+    workspace: &'a Option<WorkspaceGrant>,
+    store: &'a Store,
+    subject: Uuid,
+    grant: Grant,
+    key: &'a str,
+    server: &'a Server,
+    mux: McpMultiplexKey,
+    business: &'a Option<(crate::ids::SessionId, Option<String>)>,
+    verify: &'a dyn Fn() -> Result<()>,
+}
+
+impl CallContext<'_> {
+    fn tools(&self) -> Result<Vec<Tool>> {
+        (self.verify)()?;
+        let key = self.key.to_owned();
+        let scope = self.workspace.clone();
+        let body: String = self.store.db.call(move |db| {
+            if let Some(g) = scope {
+                g.check(db)?;
+            }
+            Ok(db.query_row(
+                "SELECT coalesce((SELECT tools FROM mcp_index WHERE identity=?),'[]')",
+                [key],
+                |r| r.get(0),
+            )?)
+        })?;
+        let mut tools: Vec<Tool> = serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
+        for t in &tools {
+            t.summary()?;
+        }
+        tools.retain(|t| t.minimum_tier <= self.server.policy.effective_level() as u8);
+        Ok(tools)
+    }
+
+    fn authorize(&self, name: Option<&str>, dispatch: &Dispatch) -> Result<()> {
+        let tools = self.tools()?;
+        if name.is_some_and(|n| !tools.iter().any(|t| t.name == n)) || !dispatch.live() {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    fn start(
+        &self,
+        name: Option<&str>,
+        dispatch: &Dispatch,
+        permit: Arc<Permit>,
+    ) -> Result<Running> {
+        let executable = self.server.executable()?;
+        let secret = if let Some(credential) = self.server.credential.clone() {
+            let slot = credential
+                .gate
+                .verify_for_last_hop(&credential.reference)
+                .map_err(|_| Error::Denied)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            let reservation = permit.clone();
+            let grant = dispatch.clone();
+            thread::Builder::new()
+                .name("mcp-resolve".into())
+                .spawn(move || {
+                    let _reservation = reservation;
+                    if grant.allowed() {
+                        let value = (credential.resolve)(slot).map_err(|_| Error::Denied);
+                        let _ = tx.send(value);
+                    } else {
+                        let _ = tx.send(Err(Error::Denied));
+                    }
+                })?;
+            Some(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| match e {
+                        mpsc::RecvTimeoutError::Timeout => Error::Timeout,
+                        _ => Error::Stopped,
+                    })??,
+            )
+        } else {
+            None
+        };
+        let boundary = dispatch.boundary.read().map_err(|_| Error::Denied)?;
+        self.authorize(name, dispatch)?;
+        if self.server.executable()? != executable || !dispatch.live() {
+            return Err(Error::Denied);
+        }
+        let running = Running {
+            worker: stdio::Worker::spawn(self.server, secret)?,
+            _permit: permit,
+        };
+        drop(boundary);
+        self.authorize(name, dispatch)?;
+        Ok(running)
+    }
+
+    fn execute(&self, name: Option<&str>, args: Value) -> Result<Value> {
         let tools = self.tools()?;
         if name.is_some_and(|n| !tools.iter().any(|t| t.name == n)) {
             return Err(Error::Denied);
@@ -891,7 +1137,7 @@ impl Client<'_> {
             let mut p = hub.pool.lock().map_err(|_| Error::Stopped)?;
             let entry = p
                 .slots
-                .entry(self.key.clone())
+                .entry(self.key.to_owned())
                 .or_insert_with(|| {
                     Arc::new(Entry {
                         workspace: self.workspace.clone(),
@@ -915,7 +1161,7 @@ impl Client<'_> {
             let dispatch = Dispatch {
                 boundary: hub.boundary.clone(),
                 workspace: self.workspace.clone().map(|g| (self.store.db.clone(), g)),
-                grant: self.grant(),
+                grant: self.grant.clone(),
                 #[cfg(test)]
                 pressure: metrics.clone(),
                 revision: entry.revision.clone(),
@@ -977,7 +1223,7 @@ impl Client<'_> {
                 Some(McpEffect::DispatchCall) => (),
                 _ => return Err(Error::Denied),
             }
-            slot.grants.insert(self.s.subject(), dispatch.grant.clone());
+            slot.grants.insert(self.subject, dispatch.grant.clone());
             let worker = &slot.running.as_ref().ok_or(Error::Stopped)?.worker;
             match worker.send(name, args, dispatch.clone()) {
                 Ok(rx) => (rx, serial, dispatch),
@@ -996,10 +1242,7 @@ impl Client<'_> {
             )
         };
         let cleanup = entry.complete(serial, now(), reply.is_err());
-        // Delivery belongs to this call, independently of whether the
-        // monitor removed its slot. Only a matching, validated and still
-        // authorized response can settle a fully written request.
-        let authorized = self.check().is_ok() && receipt.live();
+        let authorized = (self.verify)().is_ok() && receipt.live();
         if delivered && (reply.is_err() || !authorized || cleanup.is_err()) {
             return Err(Error::OutcomeUnknown);
         }

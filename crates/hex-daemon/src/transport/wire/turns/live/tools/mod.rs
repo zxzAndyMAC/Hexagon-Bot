@@ -106,7 +106,7 @@ fn evaluate_policy(
     active: &Active,
     tool_name: &'static str,
     risk: Risk,
-) -> Result<(AutonomyTier, Verdict, bool)> {
+) -> Result<(AutonomyTier, SessionPermissionMode, Verdict, bool)> {
     let sid = active.session_id.clone();
     let bid = active.summary.bot_id.clone();
     rt.store.db.call(move |db| {
@@ -120,11 +120,13 @@ fn evaluate_policy(
             SessionPermissionMode::FullAutonomy => CoreMode::FullAutonomy,
         };
         let mode = CorePolicy::new(approval::level(global), None).effective_mode(requested);
-        let tier = match mode {
-            CoreMode::ReadOnlyPlan => AutonomyTier::L0,
-            CoreMode::ControlledApproval => AutonomyTier::L1,
-            CoreMode::WorkspaceAuto => AutonomyTier::L2,
-            CoreMode::FullAutonomy => AutonomyTier::L3,
+        let (tier, effective_mode) = match mode {
+            CoreMode::ReadOnlyPlan => (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
+            CoreMode::ControlledApproval => {
+                (AutonomyTier::L1, SessionPermissionMode::ControlledApproval)
+            }
+            CoreMode::WorkspaceAuto => (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto),
+            CoreMode::FullAutonomy => (AutonomyTier::L3, SessionPermissionMode::FullAutonomy),
         };
         let bot_allows = matches!(
             (tool_name, bot.tool_permissions),
@@ -152,7 +154,7 @@ fn evaluate_policy(
         } else {
             mode.evaluate_tool_risk(risk, false)
         };
-        Ok((tier, verdict, bot_allows))
+        Ok((tier, effective_mode, verdict, bot_allows))
     })
 }
 
@@ -244,9 +246,28 @@ pub(super) fn dispatch_coding_tool(
                     });
                 }
             };
-            let (tier, verdict, bot_allows) =
+            let (tier, effective_mode, verdict, bot_allows) =
                 evaluate_policy(ctx.rt, ctx.active, TOOL_APPLY_PATCH, Risk::WorkspaceWrite)?;
+            let target = parsed.rel_path.clone();
+            let g_input = guardian::GuardianInput {
+                session_id: &ctx.active.session_id,
+                turn_id: &ctx.active.turn_id,
+                tool_call_id: &call.call_id,
+                mode: guardian::to_guardian_mode(effective_mode),
+                tool_name: TOOL_APPLY_PATCH,
+                command_or_target: &target,
+                workspace_bound_ok: true,
+                requires_host_receipt: verdict == Verdict::RequireHumanApproval,
+                secret: ctx.secret,
+                parent_cancel: ctx.cancel,
+            };
             if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                let _ = guardian::record_deterministic(
+                    &ctx.rt.store,
+                    &g_input,
+                    GuardianVerdictKind::DenyPolicy,
+                    "mutations forbidden in ReadOnlyPlan",
+                );
                 return Ok(ToolCallExecution {
                     content: "Denied by read-only autonomy policy (L0)".into(),
                     is_error: true,
@@ -255,21 +276,28 @@ pub(super) fn dispatch_coding_tool(
             if verdict == Verdict::AutoAllow {
                 return Ok(execute_apply_patch(&ctx, &call.call_id, &parsed));
             }
-            let target = parsed.rel_path.clone();
+            let annotation = guardian::record_deterministic(
+                &ctx.rt.store,
+                &g_input,
+                GuardianVerdictKind::EscalateNeedsYou,
+                "workspace file patch requires human approval",
+            );
             let requires_host_approval_receipt =
                 requires_host_receipt(verdict, Risk::WorkspaceWrite);
             let (approval_id, approval_rx) = approvals.register(
                 ctx.rt,
                 ApprovalRequestSpec {
                     active: ctx.active,
-                    scope_id: &ctx.root.scope,
-                    generation: &ctx.root.generation,
+                    scope_id: Some(&ctx.root.scope),
+                    generation: Some(&ctx.root.generation),
                     call_id: &call.call_id,
                     tool_name: TOOL_APPLY_PATCH,
                     target: &target,
                     tier,
                     requires_host_approval_receipt,
                     high_severity: requires_host_approval_receipt,
+                    guardian: Some(annotation),
+                    mcp_min_autonomy: None,
                 },
             )?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
@@ -294,32 +322,75 @@ pub(super) fn dispatch_coding_tool(
                 }
             };
             let risk = classify_shell_risk(&parsed.command);
-            let (tier, verdict, bot_allows) =
+            let (tier, effective_mode, verdict, bot_allows) =
                 evaluate_policy(ctx.rt, ctx.active, TOOL_RUN_SHELL, risk)?;
+            let target = parsed.command.clone();
+            let g_input = guardian::GuardianInput {
+                session_id: &ctx.active.session_id,
+                turn_id: &ctx.active.turn_id,
+                tool_call_id: &call.call_id,
+                mode: guardian::to_guardian_mode(effective_mode),
+                tool_name: TOOL_RUN_SHELL,
+                command_or_target: &target,
+                workspace_bound_ok: true,
+                requires_host_receipt: verdict == Verdict::RequireHumanApproval,
+                secret: ctx.secret,
+                parent_cancel: ctx.cancel,
+            };
             if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                let _ = guardian::record_deterministic(
+                    &ctx.rt.store,
+                    &g_input,
+                    GuardianVerdictKind::DenyPolicy,
+                    "shell execution forbidden in ReadOnlyPlan",
+                );
                 return Ok(ToolCallExecution {
                     content: "Denied by read-only autonomy policy (L0)".into(),
                     is_error: true,
                 });
             }
             if verdict == Verdict::AutoAllow {
+                let _ = guardian::record_deterministic(
+                    &ctx.rt.store,
+                    &g_input,
+                    GuardianVerdictKind::AllowLowRisk,
+                    "allowlisted read-only or full-autonomy workspace command",
+                );
                 return Ok(execute_run_shell(&ctx, &call.call_id, &parsed));
             }
-            let target = parsed.command.clone();
+            let outcome = guardian::review_live_tool(ctx.rt, &g_input);
+            if outcome.deny_hard {
+                return Ok(ToolCallExecution {
+                    content: format!("Denied by policy: {}", outcome.annotation.risk_note),
+                    is_error: true,
+                });
+            }
+            if outcome.allow_without_approval {
+                if ctx.cancel.is_cancelled() {
+                    return Err(Error::Stale);
+                }
+                return Ok(execute_run_shell(&ctx, &call.call_id, &parsed));
+            }
+            if ctx.cancel.is_cancelled() {
+                return Err(Error::Stale);
+            }
             let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
             let (approval_id, approval_rx) = approvals.register(
                 ctx.rt,
                 ApprovalRequestSpec {
                     active: ctx.active,
-                    scope_id: &ctx.root.scope,
-                    generation: &ctx.root.generation,
+                    scope_id: Some(&ctx.root.scope),
+                    generation: Some(&ctx.root.generation),
                     call_id: &call.call_id,
                     tool_name: TOOL_RUN_SHELL,
                     target: &target,
                     tier,
                     requires_host_approval_receipt,
                     high_severity: requires_host_approval_receipt
-                        || risk == Risk::DestructiveMutation,
+                        || risk == Risk::DestructiveMutation
+                        || outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
+                    guardian: Some(outcome.annotation),
+                    mcp_min_autonomy: None,
                 },
             )?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
@@ -337,7 +408,7 @@ pub(super) fn dispatch_coding_tool(
     }
 }
 
-fn wait_for_approval(
+pub(super) fn wait_for_approval(
     rx: &mpsc::Receiver<ToolApprovalResolution>,
     cancel: &TurnCancel,
     broker: &ApprovalBroker,

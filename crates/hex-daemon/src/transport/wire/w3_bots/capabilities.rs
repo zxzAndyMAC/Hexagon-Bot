@@ -194,6 +194,7 @@ pub(in crate::transport::wire) fn check_host(
     for bot in &bots {
         k.check_capabilities(s, scope.clone(), bot)?;
     }
+    k.sync_live_mcp_session(s, session, scope.clone())?;
     Ok((scope, bots))
 }
 
@@ -259,10 +260,25 @@ pub(in crate::transport::wire) fn project_bot(
     }
     let (globals, schemas) = mcp_catalog(k, s, bot.default_workspace_id.clone())?;
     let resolved = CapabilityResolver::resolve(&globals, &modes);
-    bot.estimated_mcp_context_tokens = hex_core::estimate_mcp_token_budget(&resolved, &schemas)
-        .total_estimated_tokens
-        .try_into()
-        .map_err(|_| Error::Invalid)?;
+    let enabled_bytes: usize = std::iter::once(None)
+        .chain(bot.default_workspace_id.clone().map(Some))
+        .try_fold(0usize, |acc, sc| {
+            let sum = k
+                .mcp_servers(s, sc)?
+                .into_iter()
+                .filter(|(srv, _)| srv.enabled)
+                .filter_map(|(srv, _)| srv.exposed_schema_bytes)
+                .fold(0usize, |a, n| a.saturating_add(n.get() as usize));
+            Ok::<_, Error>(acc.saturating_add(sum))
+        })?;
+    bot.estimated_mcp_context_tokens = if enabled_bytes > hex_core::MAX_MCP_TOTAL_EXPOSURE_BYTES {
+        crate::mcp::exposure::lazy_meta_tools_estimated_tokens()
+    } else {
+        hex_core::estimate_mcp_token_budget(&resolved, &schemas)
+            .total_estimated_tokens
+            .try_into()
+            .map_err(|_| Error::Invalid)?
+    };
     Ok(())
 }
 pub(in crate::transport::wire) fn project_bots(

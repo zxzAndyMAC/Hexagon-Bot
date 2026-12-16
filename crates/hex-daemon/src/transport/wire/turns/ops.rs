@@ -303,6 +303,7 @@ fn submit_retry_ctx(k: &Kernel, s: &Session, ctx: RetrySubmit) -> Result<A> {
     for bot in &ctx.bots {
         k.check_capabilities(s, scope.clone(), bot)?;
     }
+    k.sync_live_mcp_session(s, &ctx.session_id, scope.clone())?;
     if let Some(scope_id) = &scope
         && k.providers.all().iter().any(|r| r.native().is_some())
     {

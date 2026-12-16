@@ -56,6 +56,374 @@ impl Host {
         self.images = Some(StagedImages { dir, digests });
         Ok(())
     }
+
+    fn emit_mcp_receipt(&self, call_id: &str, tool_name: &str, target: &str, ok: bool) {
+        let safe_target =
+            core::strip_host_home_prefixes(&tools::sanitize_for_model(target, &self.secret));
+        let receipt = ToolReceiptSummary {
+            call_id: call_id.to_owned(),
+            tool_name: tool_name.to_owned(),
+            tier: ToolExecutionTier::ReadChip,
+            status: if ok {
+                ToolExecutionStatus::Committed
+            } else {
+                ToolExecutionStatus::Failed
+            },
+            summary: format!("{tool_name} {safe_target}"),
+            digest: None,
+            affected_target: Some(safe_target),
+            payload: None,
+        };
+        let active = self.lane.active.clone();
+        let _ = self
+            .rt
+            .store
+            .db
+            .write(move |db| active.publish_tool(db, receipt, None));
+        self.rt.changes.notify();
+    }
+
+    fn execute_mcp_meta_tool(
+        &mut self,
+        call: agent::live::ToolCallIntent,
+    ) -> Result<agent::live::ToolCallExecution> {
+        use crate::mcp::exposure::{MCP_INVOKE_NAME, TOOL_SEARCH_NAME};
+        const MAX_MCP_RESULT_BYTES: usize = 16_384;
+        let sid = self.lane.active.session_id.as_str().to_owned();
+        match call.name.as_str() {
+            TOOL_SEARCH_NAME => {
+                let Some(query) = call
+                    .args
+                    .get("query")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    self.emit_mcp_receipt(&call.call_id, TOOL_SEARCH_NAME, "", false);
+                    return Ok(agent::live::ToolCallExecution {
+                        content: "tool_search requires a non-empty string 'query'".into(),
+                        is_error: true,
+                    });
+                };
+                let limit = call
+                    .args
+                    .get("limit")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| (n as usize).clamp(1, 5));
+                match self.rt.store.mcp_session_search(&sid, query, limit) {
+                    Ok(raw) => {
+                        let safe = sanitize_search_json(&raw, &self.secret);
+                        self.emit_mcp_receipt(&call.call_id, TOOL_SEARCH_NAME, query, true);
+                        Ok(agent::live::ToolCallExecution {
+                            content: safe,
+                            is_error: false,
+                        })
+                    }
+                    Err(_) => {
+                        self.emit_mcp_receipt(&call.call_id, TOOL_SEARCH_NAME, query, false);
+                        Ok(agent::live::ToolCallExecution {
+                            content: "tool_search unavailable for this session".into(),
+                            is_error: true,
+                        })
+                    }
+                }
+            }
+            MCP_INVOKE_NAME => {
+                let (Some(server_id), Some(tool_name), Some(arguments)) = (
+                    call.args
+                        .get("server_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    call.args
+                        .get("tool_name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    call.args.get("arguments").filter(|v| v.is_object()),
+                ) else {
+                    self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, "", false);
+                    return Ok(agent::live::ToolCallExecution {
+                        content: "mcp_invoke requires string server_id, string tool_name, and object arguments".into(),
+                        is_error: true,
+                    });
+                };
+                let target = format!("{server_id}/{tool_name}");
+                let session_id = self.lane.active.session_id.clone();
+                let bot_id = self.lane.active.summary.bot_id.clone();
+                let (session, bot, global_tier, scope_id, generation) =
+                    self.rt.store.db.call(move |db| {
+                        let session = SessionSummary::get(db, &session_id)?;
+                        let bot = Bot::get(db, &bot_id)?;
+                        let global_tier = settings::load(db)?.default_autonomy_tier;
+                        let scope_id = session.workspace.scope_id().cloned();
+                        let generation = scope_id
+                            .as_ref()
+                            .map(|id| workspace::generation(db, id))
+                            .transpose()?;
+                        Ok((session, bot, global_tier, scope_id, generation))
+                    })?;
+                let ovr = bot_capability_overrides(&bot);
+                let (auth, handle) = match self
+                    .rt
+                    .store
+                    .mcp_session_authorize_invoke(&sid, server_id, tool_name, arguments, &ovr)
+                {
+                    Ok(pair) => pair,
+                    Err(Error::Denied) => {
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                        return Ok(agent::live::ToolCallExecution {
+                            content: format!(
+                                "mcp_invoke denied: '{target}' is not anchored via tool_search or not enabled"
+                            ),
+                            is_error: true,
+                        });
+                    }
+                    Err(Error::Invalid) => {
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                        return Ok(agent::live::ToolCallExecution {
+                            content: format!("mcp_invoke invalid arguments for '{target}'"),
+                            is_error: true,
+                        });
+                    }
+                    Err(err) => return Err(err),
+                };
+                let min_autonomy = auth.minimum_autonomy;
+                let risk = match min_autonomy {
+                    AutonomyTier::L0 => hex_core::ToolRiskClass::ReadOnlyProbe,
+                    AutonomyTier::L1 => hex_core::ToolRiskClass::WorkspaceWrite,
+                    AutonomyTier::L2 => hex_core::ToolRiskClass::ExternalSideEffect,
+                    AutonomyTier::L3 => hex_core::ToolRiskClass::DestructiveMutation,
+                };
+                let requested = match session.permission_mode {
+                    SessionPermissionMode::ReadOnlyPlan => {
+                        hex_core::SessionPermissionMode::ReadOnlyPlan
+                    }
+                    SessionPermissionMode::ControlledApproval => {
+                        hex_core::SessionPermissionMode::ControlledApproval
+                    }
+                    SessionPermissionMode::WorkspaceAuto => {
+                        hex_core::SessionPermissionMode::WorkspaceAuto
+                    }
+                    SessionPermissionMode::FullAutonomy => {
+                        hex_core::SessionPermissionMode::FullAutonomy
+                    }
+                };
+                let core_mode =
+                    hex_core::SessionPermissionPolicy::new(approval::level(global_tier), None)
+                        .effective_mode(requested);
+                let (effective_tier, effective_mode) = match core_mode {
+                    hex_core::SessionPermissionMode::ReadOnlyPlan => {
+                        (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan)
+                    }
+                    hex_core::SessionPermissionMode::ControlledApproval => {
+                        (AutonomyTier::L1, SessionPermissionMode::ControlledApproval)
+                    }
+                    hex_core::SessionPermissionMode::WorkspaceAuto => {
+                        (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto)
+                    }
+                    hex_core::SessionPermissionMode::FullAutonomy => {
+                        (AutonomyTier::L3, SessionPermissionMode::FullAutonomy)
+                    }
+                };
+                let verdict = core_mode.evaluate_tool_risk(risk, false);
+                let bot_readonly_denied = bot.tool_permissions == ToolPermissionProfile::ReadOnly
+                    && min_autonomy != AutonomyTier::L0;
+                let g_input = guardian::GuardianInput {
+                    session_id: &self.lane.active.session_id,
+                    turn_id: &self.lane.active.turn_id,
+                    tool_call_id: &call.call_id,
+                    mode: guardian::to_guardian_mode(effective_mode),
+                    tool_name: MCP_INVOKE_NAME,
+                    command_or_target: &target,
+                    workspace_bound_ok: true,
+                    requires_host_receipt: verdict
+                        == hex_core::ToolPermissionVerdict::RequireHumanApproval,
+                    secret: &self.secret,
+                    parent_cancel: &self.token,
+                };
+                if bot_readonly_denied
+                    || verdict == hex_core::ToolPermissionVerdict::DenyReadOnlyPlan
+                {
+                    let _ = guardian::record_deterministic(
+                        &self.rt.store,
+                        &g_input,
+                        GuardianVerdictKind::DenyPolicy,
+                        "mcp_invoke forbidden in ReadOnlyPlan or read-only bot profile",
+                    );
+                    self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                    return Ok(agent::live::ToolCallExecution {
+                        content: format!(
+                            "Denied by read-only autonomy policy (L0): '{target}' requires {min_autonomy:?}"
+                        ),
+                        is_error: true,
+                    });
+                }
+                match verdict {
+                    hex_core::ToolPermissionVerdict::AutoAllow => {}
+                    hex_core::ToolPermissionVerdict::RequireScopedApproval
+                    | hex_core::ToolPermissionVerdict::RequireHumanApproval => {
+                        let requires_host_approval_receipt =
+                            verdict == hex_core::ToolPermissionVerdict::RequireHumanApproval;
+                        let annotation = guardian::record_deterministic(
+                            &self.rt.store,
+                            &g_input,
+                            GuardianVerdictKind::EscalateNeedsYou,
+                            if requires_host_approval_receipt {
+                                "mcp tool requires human host approval"
+                            } else {
+                                "mcp tool requires scoped approval"
+                            },
+                        );
+                        let (approval_id, approval_rx) = self.services.approvals.register(
+                            &self.rt,
+                            tools::approval_broker::ApprovalRequestSpec {
+                                active: &self.lane.active,
+                                scope_id: scope_id.as_ref(),
+                                generation: generation.as_deref(),
+                                call_id: &call.call_id,
+                                tool_name: MCP_INVOKE_NAME,
+                                target: &target,
+                                tier: effective_tier,
+                                requires_host_approval_receipt,
+                                high_severity: requires_host_approval_receipt,
+                                guardian: Some(annotation),
+                                mcp_min_autonomy: Some(min_autonomy),
+                            },
+                        )?;
+                        let decision = tools::wait_for_approval(
+                            &approval_rx,
+                            &self.token,
+                            &self.services.approvals,
+                            &approval_id,
+                        )?;
+                        if decision == ToolApprovalResolution::Rejected {
+                            return Ok(agent::live::ToolCallExecution {
+                                content: "User denied tool execution".into(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    hex_core::ToolPermissionVerdict::DenyReadOnlyPlan => {
+                        return Err(Error::Denied);
+                    }
+                }
+                if self.token.is_cancelled() {
+                    return Err(Error::Stale);
+                }
+                if !handle.is_enabled() {
+                    self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                    return Ok(agent::live::ToolCallExecution {
+                        content: format!("mcp_invoke denied: '{target}' was disabled"),
+                        is_error: true,
+                    });
+                }
+                match handle.client.call(tool_name, arguments.clone()) {
+                    Ok(val) => {
+                        let raw = serde_json::to_string(&val).map_err(|_| Error::Invalid)?;
+                        let safe = core::strip_host_home_prefixes(&tools::sanitize_for_model(
+                            &raw,
+                            &self.secret,
+                        ));
+                        let bounded = if safe.len() <= MAX_MCP_RESULT_BYTES {
+                            safe
+                        } else {
+                            safe[..safe.floor_char_boundary(MAX_MCP_RESULT_BYTES)].to_owned()
+                        };
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, true);
+                        Ok(agent::live::ToolCallExecution {
+                            content: bounded,
+                            is_error: false,
+                        })
+                    }
+                    Err(err) => {
+                        let msg = match err {
+                            Error::Timeout => "mcp_invoke timed out",
+                            Error::Denied => "mcp_invoke denied by MCP server policy",
+                            Error::Invalid => "mcp_invoke rejected invalid payload",
+                            _ => "mcp_invoke execution failed",
+                        };
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                        Ok(agent::live::ToolCallExecution {
+                            content: msg.into(),
+                            is_error: true,
+                        })
+                    }
+                }
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+fn sanitize_search_json(raw: &str, secret: &[u8]) -> String {
+    let Ok(mut items) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else {
+        return core::strip_host_home_prefixes(&tools::sanitize_for_model(raw, secret));
+    };
+    for item in &mut items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(sid) = obj.get("server_id").and_then(serde_json::Value::as_str) {
+            let safe_sid = crate::mcp::model_safe_server_id(sid);
+            obj.insert("server_id".into(), serde_json::Value::String(safe_sid));
+        }
+        if let Some(sha) = obj.get("schema_sha256").and_then(serde_json::Value::as_str) {
+            let short: String = sha.chars().take(16).collect();
+            obj.insert("schema_sha256".into(), serde_json::Value::String(short));
+        }
+        if let Some(desc) = obj.get("description").and_then(serde_json::Value::as_str) {
+            let clean = core::strip_host_home_prefixes(&tools::sanitize_for_model(desc, secret));
+            obj.insert("description".into(), serde_json::Value::String(clean));
+        }
+        if let Some(schema) = obj.get("input_schema")
+            && let Ok(s) = serde_json::to_string(schema)
+        {
+            let clean = core::strip_host_home_prefixes(&tools::sanitize_for_model(&s, secret));
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&clean) {
+                obj.insert("input_schema".into(), parsed);
+            } else {
+                obj.insert("input_schema".into(), serde_json::Value::String(clean));
+            }
+        }
+    }
+    let out = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+    if !secret.is_empty() && out.as_bytes().windows(secret.len()).any(|w| w == secret) {
+        return "[]".into();
+    }
+    out
+}
+
+fn bot_capability_overrides(
+    bot: &Bot,
+) -> std::collections::BTreeMap<core::CapabilityTarget, core::CapabilityOverride> {
+    use hex_core::{CapabilityOverride as Mode, CapabilityTarget as Target};
+    let mut map = std::collections::BTreeMap::new();
+    for item in &bot.capability_overrides {
+        let target = match &item.target {
+            CapabilityOverrideTarget::Skill { skill_name } => Target::Skill {
+                name: skill_name.clone(),
+            },
+            CapabilityOverrideTarget::Connector { connector_id } => Target::Connector {
+                connector_id: connector_id.to_string(),
+            },
+            CapabilityOverrideTarget::McpServer { server_id } => Target::McpServer {
+                server_name: server_id.to_string(),
+            },
+            CapabilityOverrideTarget::McpTool {
+                server_id,
+                tool_name,
+            } => Target::McpTool {
+                server_name: server_id.to_string(),
+                tool_name: tool_name.clone(),
+            },
+        };
+        let mode = match item.mode {
+            CapabilityOverrideMode::Inherit => Mode::Inherit,
+            CapabilityOverrideMode::ForceDisable => Mode::ForceDisable,
+            CapabilityOverrideMode::ForceEnable => Mode::ForceEnable,
+        };
+        map.insert(target, mode);
+    }
+    map
 }
 
 impl agent::ResourcePort for Host {
@@ -483,16 +851,20 @@ impl LiveHost for Host {
         if self.bound.as_ref() != Some(f) || !self.current(f) {
             return Err(Denied);
         }
-        if !tools::is_coding_tool(&call.name) {
+        let is_mcp_meta = crate::mcp::exposure::is_mcp_meta_tool(&call.name);
+        if !tools::is_coding_tool(&call.name) && !is_mcp_meta {
             // Preserve legacy single-round behavior for `ask_user`, `request_approval`, and `count`.
             return Err(agent::AgentError::Incompatible);
         }
         if self.lane.draft.is_some() || self.lane.utility.is_some() {
             return Err(Denied);
         }
-        let Some(work_root) = self.work_root.as_ref() else {
+        if is_mcp_meta && !self.mcp_lazy {
             return Err(Denied);
-        };
+        }
+        if !is_mcp_meta && self.work_root.is_none() {
+            return Err(Denied);
+        }
         let mut lane = self.lane.clone();
         let allowed = self
             .rt
@@ -508,6 +880,15 @@ impl LiveHost for Host {
             self.token.cancel();
             return Err(Denied);
         }
+        if is_mcp_meta {
+            return self.execute_mcp_meta_tool(call).map_err(|e| match e {
+                Error::Stale => agent::AgentError::Stale,
+                _ => Denied,
+            });
+        }
+        let Some(work_root) = self.work_root.as_ref() else {
+            return Err(Denied);
+        };
         let ctx = tools::ToolExecCtx {
             rt: &self.rt,
             active: &self.lane.active,

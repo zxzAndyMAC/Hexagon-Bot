@@ -7,6 +7,25 @@ pub(super) struct Proposal {
     pub target: String,
 }
 
+fn mcp_tool_risk(min_autonomy: AutonomyTier) -> Risk {
+    match min_autonomy {
+        AutonomyTier::L0 => Risk::ReadOnlyProbe,
+        AutonomyTier::L1 => Risk::WorkspaceWrite,
+        AutonomyTier::L2 => Risk::ExternalSideEffect,
+        AutonomyTier::L3 => Risk::DestructiveMutation,
+    }
+}
+
+fn live_args_digest(
+    proposal: &Proposal,
+    mcp_min_autonomy: Option<AutonomyTier>,
+) -> Result<[u8; 32]> {
+    match mcp_min_autonomy {
+        Some(min) => receipts::digest(&(proposal, min)),
+        None => receipts::digest(proposal),
+    }
+}
+
 impl Proposal {
     fn subject_digest(s: &SessionSummary, bot: &Bot) -> Result<[u8; 32]> {
         let mut config = bot.look_around.clone();
@@ -64,19 +83,21 @@ impl Proposal {
         Ok((risk, Self::subject_digest(s, bot)?))
     }
 
-    /// Validates live DirectLlm coding tool tickets (`apply_patch`, `run_shell`) for
-    /// `AttestHumanApproval` and `ResolveToolApproval`. Not reachable via legacy `request_approval`.
+    /// Validates live DirectLlm coding & MCP tool tickets (`apply_patch`, `run_shell`,
+    /// `mcp_invoke`) for `AttestHumanApproval` and `ResolveToolApproval`. Not reachable
+    /// via legacy `request_approval`.
     pub(super) fn check_live_tool(
         &self,
         s: &SessionSummary,
         bot: &Bot,
         tier: AutonomyTier,
+        mcp_min_autonomy: Option<AutonomyTier>,
     ) -> Result<(Risk, [u8; 32])> {
         use ToolPermissionProfile::*;
-        require(s.workspace.scope_id().is_some())?;
         valid(!self.target.is_empty() && self.target.len() <= 512)?;
         let risk = match self.operation.as_str() {
             "apply_patch" => {
+                require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
                 require(matches!(
                     bot.tool_permissions,
                     StandardWorkspace
@@ -88,6 +109,7 @@ impl Proposal {
                 Risk::WorkspaceWrite
             }
             "run_shell" => {
+                require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
                 require(matches!(
                     bot.tool_permissions,
                     StandardWorkspace
@@ -105,6 +127,11 @@ impl Proposal {
                     Risk::CommandExec
                 }
             }
+            "mcp_invoke" => {
+                let min_autonomy = mcp_min_autonomy.ok_or(Error::Invalid)?;
+                require(bot.tool_permissions != ReadOnly || min_autonomy == AutonomyTier::L0)?;
+                mcp_tool_risk(min_autonomy)
+            }
             _ => return Err(Error::Invalid),
         };
         Ok((risk, Self::subject_digest(s, bot)?))
@@ -117,6 +144,7 @@ impl Proposal {
         tool_name: &str,
         target: &str,
         tier: AutonomyTier,
+        mcp_min_autonomy: Option<AutonomyTier>,
     ) -> Result<([u8; 32], [u8; 32])> {
         let session = SessionSummary::get(db, session_id)?;
         let bot = Bot::get(db, bot_id)?;
@@ -124,8 +152,8 @@ impl Proposal {
             operation: tool_name.to_owned(),
             target: target.to_owned(),
         };
-        let (_, subject) = proposal.check_live_tool(&session, &bot, tier)?;
-        Ok((receipts::digest(&proposal)?, subject))
+        let (_, subject) = proposal.check_live_tool(&session, &bot, tier, mcp_min_autonomy)?;
+        Ok((live_args_digest(&proposal, mcp_min_autonomy)?, subject))
     }
 
     pub(super) fn execute(
@@ -189,8 +217,13 @@ impl Ticket {
         };
         let bot = Bot::get(db, id)?;
         let (risk, subject) = match tool_name.as_str() {
-            "apply_patch" | "run_shell" => proposal.check_live_tool(s, &bot, *tier)?,
-            _ => proposal.check(s, &bot)?,
+            "apply_patch" | "run_shell" | "mcp_invoke" => {
+                proposal.check_live_tool(s, &bot, *tier, self.mcp_min_autonomy)?
+            }
+            _ => {
+                require(self.mcp_min_autonomy.is_none())?;
+                proposal.check(s, &bot)?
+            }
         };
         let (current, verdict) = decision(
             settings::load(db)?.default_autonomy_tier,
@@ -199,13 +232,14 @@ impl Ticket {
         );
         let expected_human = verdict == Verdict::RequireHumanApproval
             || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec);
+        let expected_args = live_args_digest(&proposal, self.mcp_min_autonomy)?;
         require(
             verdict != Verdict::DenyReadOnlyPlan
                 && *tier == current
                 && *requires_host_approval_receipt == expected_human
                 && self.entry.requires_host_approval_receipt == expected_human
                 && subject == self.subject
-                && receipts::digest(&proposal)? == self.args,
+                && expected_args == self.args,
         )?;
         Ok(proposal)
     }

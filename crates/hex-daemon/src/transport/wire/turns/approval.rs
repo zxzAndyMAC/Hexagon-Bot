@@ -10,6 +10,8 @@ struct Ticket {
     args: [u8; 32],
     subject: [u8; 32],
     call: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp_min_autonomy: Option<AutonomyTier>,
 }
 
 pub(super) fn init(db: &Connection) -> Result<()> {
@@ -19,6 +21,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         resolution TEXT, reusable INTEGER NOT NULL DEFAULT 0);
         CREATE INDEX IF NOT EXISTS tool_pending ON tool_approvals(resolution,session);",
     )?;
+    live::guardian::init(db)?;
     Ok(())
 }
 
@@ -143,8 +146,17 @@ pub(super) fn live_tool_digests(
     tool_name: &str,
     target: &str,
     tier: AutonomyTier,
+    mcp_min_autonomy: Option<AutonomyTier>,
 ) -> Result<([u8; 32], [u8; 32])> {
-    Proposal::live_digests(db, session_id, bot_id, tool_name, target, tier)
+    Proposal::live_digests(
+        db,
+        session_id,
+        bot_id,
+        tool_name,
+        target,
+        tier,
+        mcp_min_autonomy,
+    )
 }
 
 pub(super) fn resolve(k: &Kernel, s: &Session, c: C) -> Result<A> {
@@ -368,6 +380,7 @@ pub(super) fn request(
         args,
         call,
         subject,
+        mcp_min_autonomy: None,
     };
     if verdict == Verdict::AutoAllow {
         return ticket.publish(db, Authorization::Automatic, Some(lane));
