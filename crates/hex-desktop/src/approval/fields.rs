@@ -78,7 +78,19 @@ fn nullable(op: &str, path: &str, key: &str) -> bool {
                     "slash_command" | "lifecycle_hook" | "host_approval_receipt_id"
                 )
                 | ("dedupe_memories", "workspace_scope_id" | "bot_id")
+                | (
+                    "prepare_app_update_restart" | "apply_config_backup_import",
+                    "host_approval_receipt_id"
+                )
+                | (
+                    "apply_ecosystem_import",
+                    "workspace_scope_id" | "host_approval_receipt_id"
+                )
+                | ("expand_slash_command", "workspace_scope_id" | "bot_id")
         ),
+        ("/frame/command/state", "save_ui_resume_state") => {
+            matches!(key, "active_session_id" | "split_session_id")
+        }
         ("/frame/command/patch", "update_app_settings") => matches!(
             key,
             "default_autonomy_tier"

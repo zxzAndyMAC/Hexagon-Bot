@@ -13,7 +13,7 @@ pub fn editor(key: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn terminal(key: &str) -> Option<&'static str> {
+pub fn terminal(key: &str) -> Option<&'static str> {
     match key {
         "ghostty" => Some("com.mitchellh.ghostty"),
         "iterm2" => Some("com.googlecode.iterm2"),

@@ -75,6 +75,18 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                 | C::ResolveNeedsYou {
                     host_approval_receipt_id: None,
                     ..
+                }
+                | C::PrepareAppUpdateRestart {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::ApplyConfigBackupImport {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::ApplyEcosystemImport {
+                    host_approval_receipt_id: None,
+                    ..
                 },
             ..
         } => Ok(Intent::Command(Box::new(frame))),
@@ -110,6 +122,9 @@ pub enum Kind {
     BackendUpdateConfirm,
     NeedsYouHookApproval,
     NeedsYouRecoveryConfirm,
+    PrepareAppUpdateRestart,
+    ApplyConfigBackupImport,
+    ApplyEcosystemImport,
 }
 #[derive(Serialize)]
 pub enum Request<'a> {
@@ -365,6 +380,250 @@ pub async fn run(
     .await
 }
 
+fn is_w34a_gated(c: &C) -> bool {
+    matches!(
+        c,
+        C::PrepareAppUpdateRestart { .. }
+            | C::ApplyConfigBackupImport { .. }
+            | C::ApplyEcosystemImport { .. }
+    )
+}
+
+#[derive(PartialEq, Eq)]
+struct W34aReview {
+    required: bool,
+    kind: Kind,
+    target: String,
+    expected: String,
+    resource: [u8; 32],
+    decision: [u8; 32],
+    body: String,
+}
+
+async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
+    let lang = native::text::current();
+    match c {
+        C::PrepareAppUpdateRestart {
+            target_version,
+            expected_sha256,
+            host_approval_receipt_id: None,
+        } => {
+            let QueryResponse::UpgradeStatus { status } =
+                crate::bridge::query(peer, QueryRequest::GetUpgradeStatus).await?
+            else {
+                return Err(denied());
+            };
+            match &status.phase {
+                UpgradePhase::StagedVerified {
+                    target_version: staged_ver,
+                    binary_digest,
+                } if staged_ver == target_version && binary_digest == expected_sha256 => {}
+                _ => return Err(denied()),
+            }
+            let resource = digest(&(
+                "PrepareAppUpdateRestart",
+                &status.current_version,
+                target_version,
+                expected_sha256,
+            ))?;
+            let decision = digest(&("PrepareAppUpdateRestart", target_version, expected_sha256))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "Apply verified app update and restart?\nVersion: {target_version}\nSHA-256: {expected_sha256}\n{sig}"
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::PrepareAppUpdateRestart,
+                target: target_version.clone(),
+                expected: expected_sha256.as_str().to_owned(),
+                resource,
+                decision,
+                body,
+            })
+        }
+        C::ApplyConfigBackupImport {
+            payload_json,
+            mode,
+            host_approval_receipt_id: None,
+        } => {
+            let QueryResponse::ConfigBackupPreview { preview } = crate::bridge::query(
+                peer,
+                QueryRequest::PreviewConfigBackupImport {
+                    payload_json: payload_json.clone(),
+                    mode: *mode,
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            if !preview.valid {
+                return Err(invalid());
+            }
+            let required =
+                preview.requires_host_approval || matches!(mode, ConfigImportMode::ReplaceSettings);
+            let payload_sha = hex(&Sha256::digest(payload_json.as_bytes()));
+            let resource = digest(&preview)?;
+            let decision = digest(&("ApplyConfigBackupImport", &payload_sha, mode))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "{}\nMode: {mode:?}\nSettings changes: {}, Bots: {}, Groups: {}, Services: {}\nPayload SHA-256: {payload_sha}\n{sig}",
+                lang.settings_action(),
+                preview.settings_changes,
+                preview.bots_added,
+                preview.groups_added,
+                preview.services_added,
+            );
+            Ok(W34aReview {
+                required,
+                kind: Kind::ApplyConfigBackupImport,
+                target: payload_sha.clone(),
+                expected: payload_sha,
+                resource,
+                decision,
+                body,
+            })
+        }
+        C::ApplyEcosystemImport {
+            workspace_scope_id,
+            selected_item_ids,
+            overwrite_conflicts,
+            host_approval_receipt_id: None,
+        } => {
+            let QueryResponse::EcosystemScanResult { items, .. } = crate::bridge::query(
+                peer,
+                QueryRequest::ScanEcosystemConfigs {
+                    workspace_scope_id: workspace_scope_id.clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            let mut selected = Vec::with_capacity(selected_item_ids.len());
+            for want in selected_item_ids {
+                let item = items
+                    .iter()
+                    .find(|i| &i.item_id == want)
+                    .ok_or_else(denied)?;
+                selected.push(item.clone());
+            }
+            let required = *overwrite_conflicts
+                || selected.iter().any(|i| {
+                    i.kind == EcosystemItemKind::McpServer
+                        || i.diff_status == EcosystemDiffStatus::Conflict
+                });
+            let resource = digest(&selected)?;
+            let decision = digest(&(
+                "ApplyEcosystemImport",
+                workspace_scope_id,
+                selected_item_ids,
+                overwrite_conflicts,
+            ))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let scope = workspace_scope_id
+                .as_ref()
+                .map_or(lang.unbound(), |s| s.as_str());
+            let body = format!(
+                "{}\nScope: {scope}\nItems: {}, Overwrite conflicts: {}\n{sig}",
+                lang.mcp_action(),
+                selected.len(),
+                lang.flag(*overwrite_conflicts),
+            );
+            Ok(W34aReview {
+                required,
+                kind: Kind::ApplyEcosystemImport,
+                target: hex(&resource),
+                expected: workspace_scope_id
+                    .as_ref()
+                    .map_or("global", |s| s.as_str())
+                    .to_owned(),
+                resource,
+                decision,
+                body,
+            })
+        }
+        _ => Err(denied()),
+    }
+}
+
+pub async fn ordinary_w34a(peer: &Peer, c: &C) -> Result<()> {
+    if !is_w34a_gated(c) {
+        return Ok(());
+    }
+    let review = inspect_w34a(peer, c).await?;
+    if review.required {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+async fn authorize_w34a<F: Future<Output = Result<()>>>(
+    peer: &Peer,
+    c: &mut C,
+    live: &(dyn Fn() -> bool + Sync),
+    confirm: impl FnOnce(String) -> F,
+) -> Result<Instant> {
+    // Never trust any pre-populated receipt from the caller; always clear first.
+    match c {
+        C::PrepareAppUpdateRestart {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::ApplyConfigBackupImport {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::ApplyEcosystemImport {
+            host_approval_receipt_id,
+            ..
+        } => *host_approval_receipt_id = None,
+        _ => return Err(denied()),
+    }
+    let first = inspect_w34a(peer, c).await?;
+    if !live() {
+        return Err(denied());
+    }
+    if !first.required {
+        return Ok(Instant::now());
+    }
+    if first.body.len() >= 4096 {
+        return Err(denied());
+    }
+    confirm(first.body.clone()).await?;
+    let issued = Instant::now();
+    if !live() || inspect_w34a(peer, c).await? != first {
+        return Err(denied());
+    }
+    let proof = Request::AttestHumanApproval {
+        kind: first.kind,
+        target_id: &first.target,
+        resource_digest: first.resource,
+        expected_rev_or_pin: first.expected,
+        decision_digest: first.decision,
+    };
+    let receipt = attest(peer, &proof, &|| {
+        live() && issued.elapsed() < Duration::from_secs(30)
+    })
+    .await?;
+    match c {
+        C::PrepareAppUpdateRestart {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::ApplyConfigBackupImport {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::ApplyEcosystemImport {
+            host_approval_receipt_id,
+            ..
+        } => *host_approval_receipt_id = Some(receipt),
+        _ => return Err(denied()),
+    }
+    Ok(issued)
+}
+
 pub async fn dispatch<F: Future<Output = Result<()>>>(
     state: &Desktop,
     peer: &Peer,
@@ -376,6 +635,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
     if !live() {
         return Err(denied());
     }
+    let page = state.page();
     let issued;
     let (mut settings, mut login) = (None, None);
     let mut expiry = None;
@@ -423,6 +683,14 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
                 return Err(denied());
             };
             (issued, settings, login) = review::authorize(peer, command, &live, confirm).await?;
+            *f
+        }
+        Intent::Command(mut f) if matches!(f.as_ref(), ClientFrame::Command { command, .. } if is_w34a_gated(command)) =>
+        {
+            let ClientFrame::Command { command, .. } = f.as_mut() else {
+                return Err(denied());
+            };
+            issued = authorize_w34a(peer, command, &live, confirm).await?;
             *f
         }
         Intent::Command(f) => {
@@ -484,6 +752,26 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
         return Err(denied());
     }
     let reply = Lane::Command.authorized(peer, &frame, None, &valid).await?;
+    if let ServerFrame::CommandAck {
+        result:
+            CommandResponse::AppUpdateRestartPrepared {
+                target_version,
+                binary_digest,
+                ..
+            },
+        ..
+    } = &reply
+        && state.page() == page
+    {
+        state.record_prepared_upgrade(
+            page,
+            peer.epoch,
+            crate::upgrade_launcher::PreparedUpgrade {
+                target_version: target_version.clone(),
+                binary_digest: binary_digest.clone(),
+            },
+        );
+    }
     review::applied(state, &reply, settings, login, valid()).await?;
     Ok(reply)
 }

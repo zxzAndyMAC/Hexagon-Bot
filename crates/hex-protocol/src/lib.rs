@@ -24,6 +24,7 @@ pub mod search_policy;
 pub mod session;
 pub mod settings;
 pub mod upgrade_recovery;
+pub mod w34_ops;
 pub mod workspace_ops;
 
 pub use backend_telemetry::*;
@@ -40,6 +41,7 @@ pub use search_policy::*;
 pub use session::*;
 pub use settings::*;
 pub use upgrade_recovery::*;
+pub use w34_ops::*;
 pub use workspace_ops::*;
 
 /// Deterministic header prepended to generated `@hexagon/protocol-ts` bindings.
@@ -76,6 +78,25 @@ pub fn protocol_types() -> specta::Types {
         .register::<GuardianReviewSource>()
         .register::<SessionDraftAttachment>()
         .register::<SessionDraft>()
+        .register::<AppUpdateAvailability>()
+        .register::<AppUpdateProgressEvent>()
+        .register::<UiResumeState>()
+        .register::<StorageBucketKind>()
+        .register::<StorageBucketUsage>()
+        .register::<StorageCleanupTarget>()
+        .register::<StorageSummary>()
+        .register::<AuditEventCategory>()
+        .register::<AuditLogFilter>()
+        .register::<AuditLogEntry>()
+        .register::<ConfigBackupExport>()
+        .register::<ConfigImportMode>()
+        .register::<ConfigImportPreview>()
+        .register::<EcosystemSourceKind>()
+        .register::<EcosystemItemKind>()
+        .register::<EcosystemDiffStatus>()
+        .register::<EcosystemImportItem>()
+        .register::<SlashCommandSource>()
+        .register::<SlashCommandEntry>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

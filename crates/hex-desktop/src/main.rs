@@ -12,6 +12,7 @@ mod links;
 mod media;
 mod monitor;
 mod native;
+mod notices;
 mod notifications;
 pub mod onboard;
 mod pair;
@@ -25,6 +26,7 @@ mod streams;
 mod tests;
 mod tray;
 mod trust;
+mod upgrade_launcher;
 mod v3;
 mod wire;
 mod workspace;
@@ -83,6 +85,7 @@ struct Desktop {
     queries: Arc<Semaphore>,
     commands: Arc<Semaphore>,
     emergencies: Arc<Semaphore>,
+    prepared_upgrade: std::sync::Mutex<Option<(u64, SafeU64, upgrade_launcher::PreparedUpgrade)>>,
 }
 
 fn busy() -> ProtocolError {
@@ -112,7 +115,44 @@ impl Desktop {
             queries: Arc::new(Semaphore::new(24)),
             commands: Arc::new(Semaphore::new(8)),
             emergencies: Arc::new(Semaphore::new(1)),
+            prepared_upgrade: std::sync::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn record_prepared_upgrade(
+        &self,
+        page: u64,
+        peer_epoch: SafeU64,
+        prepared: upgrade_launcher::PreparedUpgrade,
+    ) {
+        let mut guard = match self.prepared_upgrade.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some((page, peer_epoch, prepared));
+    }
+
+    pub(crate) fn take_prepared_upgrade(
+        &self,
+        page: u64,
+        peer_epoch: SafeU64,
+    ) -> Option<upgrade_launcher::PreparedUpgrade> {
+        let mut guard = match self.prepared_upgrade.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match guard.take() {
+            Some((p, e, prepared)) if p == page && e == peer_epoch => Some(prepared),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_prepared_upgrade(&self) {
+        let mut guard = match self.prepared_upgrade.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
     }
 
     fn page(&self) -> u64 {
@@ -226,6 +266,7 @@ impl Desktop {
                     .ok_or_else(bridge::unconfirmed);
             }
             let expected = approval::review::ordinary(&peer, command).await?;
+            approval::ordinary_w34a(&peer, command).await?;
             let deadline = peer.tokens.claim(page, command)?;
             let reply = if deadline.is_some() || approval::review::handles(command) {
                 lane.authorized(&peer, &frame, None, &|| {
@@ -503,9 +544,12 @@ fn main() -> tauri::Result<()> {
                 let ready = payload.event() == PageLoadEvent::Finished
                     && trust::navigation(view, payload.url());
                 state.loaded.store(ready, Ordering::Release);
-                if !ready && state.navigate() {
-                    #[cfg(target_os = "macos")]
-                    native::Native::retire_targets();
+                if !ready {
+                    state.clear_prepared_upgrade();
+                    if state.navigate() {
+                        #[cfg(target_os = "macos")]
+                        native::Native::retire_targets();
+                    }
                 }
                 // Also discard gestures captured mid-navigation before enabling the document.
                 #[cfg(target_os = "macos")]

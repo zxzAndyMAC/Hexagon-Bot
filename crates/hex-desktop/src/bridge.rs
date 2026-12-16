@@ -42,14 +42,20 @@ pub fn probe(frame: &ClientFrame) -> bool {
 
 // W33A §1.3: SteerTurn & RevertTurnHunk MUST NOT enter execution() (30s slow lane);
 // W33B §1.4: GetSessionDraft & SaveSessionDraft MUST NOT enter execution() (30s slow lane);
-// they stay on the 10s zero-blocking read/control bucket (`wire::LIMIT`).
+// W34A §1.2: GetUiResumeState, SaveUiResumeState, StartAppUpdateDownload, CancelAppUpdate,
+// GetStorageSummary, QueryAuditLog, ExportConfigBackup, ListSlashCommands, ExpandSlashCommand
+// stay on the 10s zero-blocking read/control bucket (`wire::LIMIT`).
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
         || matches!(
             frame,
             ClientFrame::Query {
-                query: QueryRequest::CheckBackendUpdate { .. },
+                query: QueryRequest::CheckBackendUpdate { .. }
+                    | QueryRequest::CheckAppUpdate
+                    | QueryRequest::RefreshQuotaWindows { .. }
+                    | QueryRequest::PreviewConfigBackupImport { .. }
+                    | QueryRequest::ScanEcosystemConfigs { .. },
                 ..
             } | ClientFrame::Command {
                 command: ConfirmBackendUpdate { .. }
@@ -67,7 +73,11 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | OpenBrowserSession { .. }
                     | NavigateBrowser { .. }
                     | CaptureBrowserFrame { .. }
-                    | PrepareBackendUpdate { .. },
+                    | PrepareBackendUpdate { .. }
+                    | PrepareAppUpdateRestart { .. }
+                    | CleanStorage { .. }
+                    | ApplyConfigBackupImport { .. }
+                    | ApplyEcosystemImport { .. },
                 ..
             }
         )
@@ -1184,7 +1194,9 @@ mod w33b_tests {
             CommandRequest::SaveSessionDraft {
                 session_id: sid.clone(),
                 text: "Line 1\r\n\tLine 2\nDone".into(),
-                attachment_tokens: vec![AttachmentToken::new("t".repeat(MAX_SESSION_DRAFT_TOKEN_BYTES))],
+                attachment_tokens: vec![AttachmentToken::new(
+                    "t".repeat(MAX_SESSION_DRAFT_TOKEN_BYTES),
+                )],
                 retained_attachment_ids: vec![sha_a.clone()],
                 stashed_text: Some("Stashed\tline\r\n2".into()),
             },
@@ -1376,7 +1388,10 @@ mod w33b_tests {
         let get_req = QueryRequest::GetSessionDraft {
             session_id: sid.clone(),
         };
-        assert!(pair::query(&get_req, &QueryResponse::SessionDraft { draft: None }));
+        assert!(pair::query(
+            &get_req,
+            &QueryResponse::SessionDraft { draft: None }
+        ));
 
         let valid_att = SessionDraftAttachment {
             attachment_id: sha_a.clone(),
@@ -1454,9 +1469,8 @@ mod w33b_tests {
         // Combined > 48 KiB in response rejected
         let mut oversized_draft = valid_draft;
         oversized_draft.text = "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES);
-        oversized_draft.stashed_text = Some(
-            "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES + 1),
-        );
+        oversized_draft.stashed_text =
+            Some("b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES + 1));
         assert!(!pair::query(
             &get_req,
             &QueryResponse::SessionDraft {

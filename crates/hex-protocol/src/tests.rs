@@ -948,10 +948,11 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
     let ts = export_typescript()?;
 
     // Wave 3 D28 explicitly approves `ProjectEntry` and its CRUD surface
-    // (`ListProjects`/`AddProject`/`UpdateProject`/`RemoveProject` plus typed ID/kind/responses).
-    // Strip ONLY these exact approved identifiers before checking `"Project"`, while continuing
-    // to reject every stray `Project*` symbol and every legacy blacklisted term verbatim.
-    let approved_w3_project_tokens = [
+    // (`ListProjects`/`AddProject`/`UpdateProject`/`RemoveProject` plus typed ID/kind/responses),
+    // and Wave 3.4A (`w34a-arch-contract.md §1.1`) explicitly approves `EcosystemImportItem`
+    // and `EcosystemItemKind`. Strip ONLY these exact approved identifiers before checking
+    // `"Project"` and `"Item"`, while continuing to reject every stray symbol verbatim.
+    let approved_contract_tokens = [
         "RemoveProject",
         "UpdateProject",
         "ProjectRemoved",
@@ -963,10 +964,12 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "ProjectKind",
         "AddProject",
         "ProjectId",
+        "EcosystemImportItem",
+        "EcosystemItemKind",
     ];
-    let strip_approved_w3_project = |input: &str| -> String {
+    let strip_approved_tokens = |input: &str| -> String {
         let mut out = input.to_owned();
-        for token in approved_w3_project_tokens {
+        for token in approved_contract_tokens {
             out = out.replace(token, "");
         }
         out
@@ -989,7 +992,7 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "Item",
     ];
 
-    let sanitized_ts = strip_approved_w3_project(&ts);
+    let sanitized_ts = strip_approved_tokens(&ts);
     for term in blacklisted_terms {
         assert!(
             !sanitized_ts.contains(term),
@@ -1043,12 +1046,13 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "pty_terminal.rs",
         "settings.rs",
         "upgrade_recovery.rs",
+        "w34_ops.rs",
         "group_tasks.rs",
         "search_policy.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
-        let sanitized = strip_approved_w3_project(&content);
+        let sanitized = strip_approved_tokens(&content);
         for term in blacklisted_terms {
             assert!(
                 !sanitized.contains(term),
@@ -1069,7 +1073,7 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         !ts_index.contains("export interface ") && !ts_index.contains("export type ClientFrame"),
         "index.ts must not duplicate generated domain types"
     );
-    let sanitized_index = strip_approved_w3_project(&ts_index);
+    let sanitized_index = strip_approved_tokens(&ts_index);
     for term in blacklisted_terms {
         assert!(
             !sanitized_index.contains(term),
@@ -2623,7 +2627,10 @@ fn w3_group1_model_services_roundtrip_and_zero_plaintext_secrets() -> TestResult
     })?;
 
     // StreamTopic::ServiceEvents + ServiceChanged
-    assert_eq!(StreamTopic::ServiceEvents.delivery_mode(), StreamDeliveryMode::Snapshot);
+    assert_eq!(
+        StreamTopic::ServiceEvents.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
     let _ = roundtrip(&ClientFrame::Subscribe {
         subscription_id: SubscriptionId::new("sub-services"),
         topic: StreamTopic::ServiceEvents,
@@ -2716,7 +2723,10 @@ fn w3_group2_brand_icons_and_cascading_model_effort_roundtrip() -> TestResult {
     assert_eq!(decoded_legacy.brand_key, None);
     assert_eq!(decoded_legacy.product_icon_key, None);
     assert!(decoded_legacy.model_descriptors.is_empty());
-    assert_eq!(decoded_legacy.steer_capability, SteerCapability::Unsupported);
+    assert_eq!(
+        decoded_legacy.steer_capability,
+        SteerCapability::Unsupported
+    );
     assert_eq!(decoded_legacy.available_models, vec!["claude-sonnet-4-6"]);
 
     let model_desc = ModelDescriptor {
@@ -2973,7 +2983,10 @@ fn w3_group4_keep_awake_roundtrip() -> TestResult {
                 state: state.clone(),
             },
         })?;
-        assert_eq!(StreamTopic::KeepAwake.delivery_mode(), StreamDeliveryMode::Snapshot);
+        assert_eq!(
+            StreamTopic::KeepAwake.delivery_mode(),
+            StreamDeliveryMode::Snapshot
+        );
         let _ = roundtrip(&ServerFrame::StreamEvent {
             subscription_id: SubscriptionId::new("sub-awake"),
             daemon_instance_epoch: SafeU64::from_u32(1),
@@ -3976,9 +3989,8 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
 fn w3_upsert_bot_optional_fields_roundtrip_and_legacy_compat() -> TestResult {
     let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e10");
     let chain_id = FallbackChainId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e11");
-    let scope_id = WorkspaceScopeId::new(
-        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    );
+    let scope_id =
+        WorkspaceScopeId::new("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
     let connector_id = ConnectorId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e12");
     let ts = SafeU64::new(1_765_800_800_000)?;
 
@@ -4070,15 +4082,12 @@ fn w3_upsert_bot_optional_fields_roundtrip_and_legacy_compat() -> TestResult {
 #[test]
 fn d29_8_workspace_ide_file_rpc_roundtrip() -> TestResult {
     let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-3a2b3c4d5e20");
-    let scope_id = WorkspaceScopeId::new(
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    );
-    let sha_before = Sha256Hex::new(
-        "1111111111111111111111111111111111111111111111111111111111111111",
-    );
-    let sha_after = Sha256Hex::new(
-        "2222222222222222222222222222222222222222222222222222222222222222",
-    );
+    let scope_id =
+        WorkspaceScopeId::new("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let sha_before =
+        Sha256Hex::new("1111111111111111111111111111111111111111111111111111111111111111");
+    let sha_after =
+        Sha256Hex::new("2222222222222222222222222222222222222222222222222222222222222222");
 
     // 1. ListWorkspaceFiles query & response
     let _ = roundtrip(&ClientFrame::Query {
@@ -4254,7 +4263,10 @@ fn w32a_legacy_json_backward_compatibility() -> TestResult {
     assert!(!summary.archived);
     assert!(!summary.is_instant);
     assert!(!summary.has_needs_you);
-    assert_eq!(summary.permission_mode, SessionPermissionMode::ControlledApproval);
+    assert_eq!(
+        summary.permission_mode,
+        SessionPermissionMode::ControlledApproval
+    );
     assert_eq!(summary.parent_session_id, None);
     assert_eq!(summary.forked_from_seq, None);
     assert_eq!(summary.avatar_hash, None);
@@ -4974,7 +4986,10 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
             name: "docs-mcp".to_owned(),
             transport: McpServerTransportSpec::Stdio {
                 command: "npx".to_owned(),
-                args: vec!["-y".to_owned(), "@modelcontextprotocol/server-docs".to_owned()],
+                args: vec![
+                    "-y".to_owned(),
+                    "@modelcontextprotocol/server-docs".to_owned(),
+                ],
                 env_keys: vec!["DOCS_LOCALE".to_owned()],
             },
             workspace_scope_id: Some(scope_id.clone()),
@@ -5699,9 +5714,8 @@ fn w32b1_group_tasks_rpc_and_stream_roundtrip() -> TestResult {
     );
 
     // SafeU64 overflow fails closed on expected_rev.
-    let overflow_update: Result<CommandRequest, _> = from_str(
-        r#"{"op":"update_group_task","task_id":"t1","expected_rev":9007199254740992}"#,
-    );
+    let overflow_update: Result<CommandRequest, _> =
+        from_str(r#"{"op":"update_group_task","task_id":"t1","expected_rev":9007199254740992}"#);
     assert!(overflow_update.is_err());
 
     Ok(())
@@ -5711,22 +5725,72 @@ fn w32b1_group_tasks_rpc_and_stream_roundtrip() -> TestResult {
 fn w32b1_search_session_ops_and_workspace_policy_roundtrip() -> TestResult {
     // 1. TextHighlightRange UTF-16 boundary validation (ASCII, CJK, emoji surrogate pairs).
     let ascii = "Hello world";
-    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 5 }.is_valid_for_text(ascii));
-    assert!(!TextHighlightRange { start_utf16: 5, end_utf16: 5 }.is_valid_for_text(ascii));
-    assert!(!TextHighlightRange { start_utf16: 6, end_utf16: 5 }.is_valid_for_text(ascii));
-    assert!(!TextHighlightRange { start_utf16: 0, end_utf16: 12 }.is_valid_for_text(ascii));
+    assert!(
+        TextHighlightRange {
+            start_utf16: 0,
+            end_utf16: 5
+        }
+        .is_valid_for_text(ascii)
+    );
+    assert!(
+        !TextHighlightRange {
+            start_utf16: 5,
+            end_utf16: 5
+        }
+        .is_valid_for_text(ascii)
+    );
+    assert!(
+        !TextHighlightRange {
+            start_utf16: 6,
+            end_utf16: 5
+        }
+        .is_valid_for_text(ascii)
+    );
+    assert!(
+        !TextHighlightRange {
+            start_utf16: 0,
+            end_utf16: 12
+        }
+        .is_valid_for_text(ascii)
+    );
 
     let emoji_cjk = "🚀权限测试";
     // "🚀" is 2 UTF-16 code units (indices 0..2); "权" is 2..3; "限" is 3..4; total = 6.
-    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 2 }.is_valid_for_text(emoji_cjk));
-    assert!(TextHighlightRange { start_utf16: 2, end_utf16: 4 }.is_valid_for_text(emoji_cjk));
-    assert!(TextHighlightRange { start_utf16: 0, end_utf16: 6 }.is_valid_for_text(emoji_cjk));
     assert!(
-        !TextHighlightRange { start_utf16: 1, end_utf16: 4 }.is_valid_for_text(emoji_cjk),
+        TextHighlightRange {
+            start_utf16: 0,
+            end_utf16: 2
+        }
+        .is_valid_for_text(emoji_cjk)
+    );
+    assert!(
+        TextHighlightRange {
+            start_utf16: 2,
+            end_utf16: 4
+        }
+        .is_valid_for_text(emoji_cjk)
+    );
+    assert!(
+        TextHighlightRange {
+            start_utf16: 0,
+            end_utf16: 6
+        }
+        .is_valid_for_text(emoji_cjk)
+    );
+    assert!(
+        !TextHighlightRange {
+            start_utf16: 1,
+            end_utf16: 4
+        }
+        .is_valid_for_text(emoji_cjk),
         "must reject start_utf16 splitting a surrogate pair"
     );
     assert!(
-        !TextHighlightRange { start_utf16: 0, end_utf16: 1 }.is_valid_for_text(emoji_cjk),
+        !TextHighlightRange {
+            start_utf16: 0,
+            end_utf16: 1
+        }
+        .is_valid_for_text(emoji_cjk),
         "must reject end_utf16 splitting a surrogate pair"
     );
 
@@ -6070,7 +6134,8 @@ fn w32b2_context_usage_prompt_cache_fields_compat_and_roundtrip() -> TestResult 
     let _ = roundtrip(&zero_bps)?;
 
     // 5. D15 SafeU64 overflow in cache token fields fails closed.
-    let overflow_read = r#"{"used_tokens":1,"window_tokens":10,"cache_read_tokens":9007199254740992}"#;
+    let overflow_read =
+        r#"{"used_tokens":1,"window_tokens":10,"cache_read_tokens":9007199254740992}"#;
     assert!(from_str::<ContextUsage>(overflow_read).is_err());
     let overflow_create =
         r#"{"used_tokens":1,"window_tokens":10,"cache_creation_tokens":9007199254740992}"#;
@@ -6125,7 +6190,10 @@ fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
         "credential_handle_id":null
     }"#;
     let decoded_backend: AgentBackendStatus = from_str(legacy_backend_json)?;
-    assert_eq!(decoded_backend.steer_capability, SteerCapability::Unsupported);
+    assert_eq!(
+        decoded_backend.steer_capability,
+        SteerCapability::Unsupported
+    );
 
     let legacy_diff_entry_json = r#"{
         "relative_path":"crates/hex-protocol/src/frames.rs",
@@ -6166,8 +6234,14 @@ fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
 
     // 2. All SteerCapability & SteerDisposition variants roundtrip with snake_case wire tags.
     for (cap, expected) in [
-        (SteerCapability::ActiveToolBoundary, r#""active_tool_boundary""#),
-        (SteerCapability::OverlappingPrompt, r#""overlapping_prompt""#),
+        (
+            SteerCapability::ActiveToolBoundary,
+            r#""active_tool_boundary""#,
+        ),
+        (
+            SteerCapability::OverlappingPrompt,
+            r#""overlapping_prompt""#,
+        ),
         (SteerCapability::CancelAndRequeue, r#""cancel_and_requeue""#),
         (SteerCapability::Unsupported, r#""unsupported""#),
     ] {
@@ -6175,8 +6249,14 @@ fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
     }
     for (disp, expected) in [
         (SteerDisposition::Injected, r#""injected""#),
-        (SteerDisposition::QueuedAfterActive, r#""queued_after_active""#),
-        (SteerDisposition::InterruptedForRequeue, r#""interrupted_for_requeue""#),
+        (
+            SteerDisposition::QueuedAfterActive,
+            r#""queued_after_active""#,
+        ),
+        (
+            SteerDisposition::InterruptedForRequeue,
+            r#""interrupted_for_requeue""#,
+        ),
         (SteerDisposition::Unknown, r#""unknown""#),
     ] {
         assert_eq!(roundtrip(&disp)?, expected);
@@ -6791,6 +6871,451 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing W33B symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w34a_additive_protocol_roundtrip_bounds_and_zero_proxy() -> TestResult {
+    let sha_a = Sha256Hex::new("a".repeat(64));
+    let sha_b = Sha256Hex::new("b".repeat(64));
+    let sid_1 = SessionId::new("01960c1a-7b2e-7a11-8f30-bb2b3c4d5e01");
+    let sid_2 = SessionId::new("01960c1a-7b2e-7a11-8f30-bb2b3c4d5e02");
+    let scope_id = WorkspaceScopeId::new(format!("git-{}", "c".repeat(64)));
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-bb2b3c4d5e03");
+    let backend_id = BackendId::new("01960c1a-7b2e-7a11-8f30-bb2b3c4d5e04");
+    let receipt = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-bb2b3c4d5e05");
+
+    // 1. Backwards-compatible minimal JSON decoding (optional fields omitted).
+    let minimal_avail: AppUpdateAvailability = from_str(
+        r#"{"current_version":"3.4.0","update_available":false,"min_protocol_version":1,"channel":"stable","checked_at_ms":1700000000000}"#,
+    )?;
+    assert_eq!(minimal_avail.latest_version, None);
+    assert!(minimal_avail.release_notes.is_empty());
+    assert!(!minimal_avail.blocked_rolled_back);
+
+    let minimal_resume: UiResumeState = from_str(r#"{"updated_at_ms":1700000000100}"#)?;
+    assert!(minimal_resume.open_session_ids.is_empty());
+    assert_eq!(minimal_resume.active_session_id, None);
+    assert_eq!(minimal_resume.split_session_id, None);
+
+    let minimal_query_audit: QueryRequest = from_str(r#"{"op":"query_audit_log","limit":25}"#)?;
+    assert_eq!(
+        minimal_query_audit,
+        QueryRequest::QueryAuditLog {
+            filter: AuditLogFilter::default(),
+            before_ms: None,
+            limit: 25,
+        }
+    );
+
+    let minimal_prepare: CommandRequest = from_str(&format!(
+        r#"{{"op":"prepare_app_update_restart","target_version":"3.5.0","expected_sha256":"{sha_a}"}}"#
+    ))?;
+    assert!(matches!(
+        minimal_prepare,
+        CommandRequest::PrepareAppUpdateRestart {
+            host_approval_receipt_id: None,
+            ..
+        }
+    ));
+
+    // 2. Roundtrip all W34A QueryRequest / QueryResponse / CommandRequest / CommandResponse / Stream frames.
+    let queries = vec![
+        QueryRequest::CheckAppUpdate,
+        QueryRequest::GetUiResumeState,
+        QueryRequest::RefreshQuotaWindows {
+            backend_id: Some(backend_id.clone()),
+        },
+        QueryRequest::GetStorageSummary,
+        QueryRequest::QueryAuditLog {
+            filter: AuditLogFilter {
+                category: Some(AuditEventCategory::AppUpgrade),
+                session_id: Some(sid_1.clone()),
+                search: Some("rollback".into()),
+            },
+            before_ms: Some(SafeU64::new(1_700_000_000_000)?),
+            limit: MAX_AUDIT_LOG_PAGE_LIMIT,
+        },
+        QueryRequest::ExportConfigBackup,
+        QueryRequest::PreviewConfigBackupImport {
+            payload_json: r#"{"schema_version":1,"settings":{}}"#.into(),
+            mode: ConfigImportMode::Merge,
+        },
+        QueryRequest::ScanEcosystemConfigs {
+            workspace_scope_id: Some(scope_id.clone()),
+        },
+        QueryRequest::ListSlashCommands {
+            workspace_scope_id: Some(scope_id.clone()),
+            bot_id: Some(bot_id.clone()),
+        },
+    ];
+    for q in &queries {
+        let frame = ClientFrame::Query {
+            request_id: RequestId::new("req-w34a-q"),
+            query: q.clone(),
+        };
+        let wire = roundtrip(&frame)?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let summary = StorageSummary {
+        total_bytes: SafeU64::new(10_485_760)?,
+        reclaimable_bytes: SafeU64::new(2_097_152)?,
+        daemon_rss_bytes: SafeU64::new(18_874_368)?,
+        buckets: vec![StorageBucketUsage {
+            kind: StorageBucketKind::Spool,
+            bytes: SafeU64::new(2_097_152)?,
+            file_count: 14,
+            reclaimable_bytes: SafeU64::new(2_097_152)?,
+        }],
+        collected_at_ms: SafeU64::new(1_700_000_000_200)?,
+    };
+
+    let upgrade_status = UpgradeStatusSnapshot {
+        current_version: "3.4.0".into(),
+        phase: UpgradePhase::StagedVerified {
+            target_version: "3.5.0".into(),
+            binary_digest: sha_a.clone(),
+        },
+        trial_timeout_ms: SafeU64::from_u32(30_000),
+        snapshot_precheck: None,
+        updated_at_ms: SafeU64::new(1_700_000_000_300)?,
+    };
+
+    let query_responses = vec![
+        QueryResponse::AppUpdateInfo {
+            info: AppUpdateAvailability {
+                current_version: "3.4.0".into(),
+                latest_version: Some("3.5.0".into()),
+                update_available: true,
+                release_notes: vec!["Ed25519 hot upgrade".into()],
+                published_at_ms: Some(SafeU64::new(1_700_000_000_000)?),
+                payload_bytes: Some(SafeU64::new(42_000_000)?),
+                payload_sha256: Some(sha_a.clone()),
+                min_protocol_version: 1,
+                channel: "stable".into(),
+                blocked_rolled_back: false,
+                checked_at_ms: SafeU64::new(1_700_000_000_100)?,
+            },
+        },
+        QueryResponse::UiResumeState {
+            state: UiResumeState {
+                active_session_id: Some(sid_1.clone()),
+                open_session_ids: vec![sid_1.clone(), sid_2.clone()],
+                split_session_id: Some(sid_2.clone()),
+                updated_at_ms: SafeU64::new(1_700_000_000_200)?,
+            },
+        },
+        QueryResponse::StorageSummary {
+            summary: summary.clone(),
+        },
+        QueryResponse::AuditLogPage {
+            entries: vec![AuditLogEntry {
+                entry_id: "audit-1".into(),
+                category: AuditEventCategory::StorageCleanup,
+                severity: NeedsYouSeverity::Info,
+                session_id: None,
+                title: "Cleaned spool cache".into(),
+                detail: "Removed 14 spool files".into(),
+                outcome: "succeeded".into(),
+                created_at_ms: SafeU64::new(1_700_000_000_250)?,
+            }],
+            next_before_ms: Some(SafeU64::new(1_700_000_000_250)?),
+            has_more: false,
+        },
+        QueryResponse::ConfigBackupExported {
+            backup: ConfigBackupExport {
+                schema_version: 1,
+                exported_at_ms: SafeU64::new(1_700_000_000_260)?,
+                checksum_sha256: sha_b.clone(),
+                redacted: true,
+                secret_fields_omitted: true,
+                payload_json: r#"{"schema_version":1}"#.into(),
+            },
+        },
+        QueryResponse::ConfigBackupPreview {
+            preview: ConfigImportPreview {
+                valid: true,
+                settings_changes: 2,
+                bots_added: 1,
+                groups_added: 0,
+                chains_added: 1,
+                services_added: 0,
+                requires_host_approval: true,
+                warnings: vec!["autonomy raised".into()],
+            },
+        },
+        QueryResponse::EcosystemScanResult {
+            items: vec![EcosystemImportItem {
+                item_id: "eco-1".into(),
+                source: EcosystemSourceKind::ClaudeCode,
+                kind: EcosystemItemKind::McpServer,
+                name: "github".into(),
+                diff_status: EcosystemDiffStatus::Conflict,
+                redacted_secret_keys: vec!["GITHUB_TOKEN".into()],
+                summary: "GitHub MCP server".into(),
+            }],
+            ai_conflict_hint: Some("Keep workspace entry".into()),
+            scanned_at_ms: SafeU64::new(1_700_000_000_270)?,
+        },
+        QueryResponse::SlashCommandCatalog {
+            commands: vec![SlashCommandEntry {
+                command: "review".into(),
+                source: SlashCommandSource::WorkspaceCommand,
+                description: "Review staged diff".into(),
+                argument_hint: Some("<branch>".into()),
+                content_digest: sha_a.clone(),
+                min_autonomy: AutonomyTier::L0,
+            }],
+        },
+    ];
+    for r in &query_responses {
+        let frame = ServerFrame::QueryResult {
+            request_id: RequestId::new("req-w34a-qr"),
+            result: r.clone(),
+        };
+        let wire = roundtrip(&frame)?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let commands = vec![
+        CommandRequest::SaveUiResumeState {
+            state: UiResumeState {
+                active_session_id: Some(sid_1.clone()),
+                open_session_ids: vec![sid_1.clone()],
+                split_session_id: None,
+                updated_at_ms: SafeU64::new(1_700_000_000_300)?,
+            },
+        },
+        CommandRequest::StartAppUpdateDownload {
+            target_version: "3.5.0".into(),
+            expected_sha256: sha_a.clone(),
+        },
+        CommandRequest::CancelAppUpdate,
+        CommandRequest::PrepareAppUpdateRestart {
+            target_version: "3.5.0".into(),
+            expected_sha256: sha_a.clone(),
+            host_approval_receipt_id: Some(receipt.clone()),
+        },
+        CommandRequest::CleanStorage {
+            targets: vec![
+                StorageCleanupTarget::SpoolCache,
+                StorageCleanupTarget::OldSnapshots,
+            ],
+        },
+        CommandRequest::ApplyConfigBackupImport {
+            payload_json: r#"{"schema_version":1}"#.into(),
+            mode: ConfigImportMode::ReplaceSettings,
+            host_approval_receipt_id: Some(receipt.clone()),
+        },
+        CommandRequest::ApplyEcosystemImport {
+            workspace_scope_id: Some(scope_id.clone()),
+            selected_item_ids: vec!["eco-1".into()],
+            overwrite_conflicts: true,
+            host_approval_receipt_id: Some(receipt),
+        },
+        CommandRequest::ExpandSlashCommand {
+            workspace_scope_id: Some(scope_id),
+            bot_id: Some(bot_id),
+            command: "review".into(),
+            raw_arguments: "main".into(),
+        },
+    ];
+    for c in &commands {
+        let frame = ClientFrame::Command {
+            request_id: RequestId::new("req-w34a-c"),
+            command: c.clone(),
+        };
+        let wire = roundtrip(&frame)?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let command_responses = vec![
+        CommandResponse::UiResumeStateSaved {
+            updated_at_ms: SafeU64::new(1_700_000_000_301)?,
+        },
+        CommandResponse::AppUpdateDownloadStarted {
+            target_version: "3.5.0".into(),
+        },
+        CommandResponse::AppUpdateCancelled {
+            status: upgrade_status.clone(),
+        },
+        CommandResponse::AppUpdateRestartPrepared {
+            target_version: "3.5.0".into(),
+            binary_digest: sha_a.clone(),
+            snapshot_precheck: UpgradeSnapshotPrecheckSummary {
+                verified: true,
+                main_db_bytes: SafeU64::new(1_048_576)?,
+                required_disk_bytes: SafeU64::new(2_621_440)?,
+                available_disk_bytes: SafeU64::new(100_000_000)?,
+                main_sha256: Some(sha_b.clone()),
+                has_wal_digest: true,
+                has_shm_digest: true,
+            },
+        },
+        CommandResponse::StorageCleaned {
+            freed_bytes: SafeU64::new(2_097_152)?,
+            removed_files: 14,
+            summary,
+        },
+        CommandResponse::ConfigBackupImported {
+            applied_settings: true,
+            bots_imported: 1,
+            groups_imported: 0,
+            services_imported: 1,
+        },
+        CommandResponse::EcosystemImported {
+            imported_count: 1,
+            skipped_count: 0,
+            pending_keychain_bindings: vec!["GITHUB_TOKEN".into()],
+        },
+        CommandResponse::SlashCommandExpanded {
+            expanded_prompt: "Review diff against main".into(),
+            command: "review".into(),
+            content_digest: sha_a.clone(),
+        },
+    ];
+    for r in &command_responses {
+        let frame = ServerFrame::CommandAck {
+            request_id: RequestId::new("req-w34a-ca"),
+            result: r.clone(),
+        };
+        let wire = roundtrip(&frame)?;
+        assert!(wire.len() < 65_536);
+    }
+
+    // 3. StreamTopic::AppUpdate -> StreamPayload::AppUpdateProgress roundtrip & Snapshot mode.
+    assert_eq!(
+        StreamTopic::AppUpdate.delivery_mode(),
+        StreamDeliveryMode::Snapshot
+    );
+    let sub = ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-app-update"),
+        topic: StreamTopic::AppUpdate,
+        since_seq: None,
+    };
+    roundtrip(&sub)?;
+    let stream_ev = ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-app-update"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::AppUpdateProgress {
+            event: AppUpdateProgressEvent {
+                status: upgrade_status,
+                downloaded_bytes: SafeU64::new(21_000_000)?,
+                total_bytes: Some(SafeU64::new(42_000_000)?),
+                timestamp_ms: SafeU64::new(1_700_000_000_400)?,
+            },
+        },
+    };
+    let stream_wire = roundtrip(&stream_ev)?;
+    assert!(stream_wire.len() < 65_536);
+
+    // 4. Max-bound wire budget checks (< 64 KiB UDS frame limit).
+    let max_open: Vec<SessionId> = (0..MAX_UI_RESUME_OPEN_SESSIONS)
+        .map(|i| SessionId::new(format!("01960c1a-7b2e-7a11-8f30-bb2b3c4d{:04x}", i)))
+        .collect();
+    let max_resume = UiResumeState {
+        active_session_id: max_open.first().cloned(),
+        open_session_ids: max_open,
+        split_session_id: None,
+        updated_at_ms: SafeU64::new(1_700_000_000_500)?,
+    };
+    let max_resume_json = roundtrip(&max_resume)?;
+    assert!(max_resume_json.len() <= MAX_UI_RESUME_STATE_BYTES);
+
+    let max_backup_frame = ServerFrame::QueryResult {
+        request_id: RequestId::new("req-backup-max"),
+        result: QueryResponse::ConfigBackupExported {
+            backup: ConfigBackupExport {
+                schema_version: 1,
+                exported_at_ms: SafeU64::new(1_700_000_000_600)?,
+                checksum_sha256: sha_b,
+                redacted: true,
+                secret_fields_omitted: true,
+                payload_json: "x".repeat(MAX_CONFIG_BACKUP_PAYLOAD_BYTES),
+            },
+        },
+    };
+    let max_backup_wire = roundtrip(&max_backup_frame)?;
+    assert!(
+        max_backup_wire.len() < 56 * 1024,
+        "44 KiB ConfigBackupExport frame = {} B must stay < 56 KiB",
+        max_backup_wire.len()
+    );
+
+    let max_slash_frame = ServerFrame::CommandAck {
+        request_id: RequestId::new("req-slash-max"),
+        result: CommandResponse::SlashCommandExpanded {
+            expanded_prompt: "y".repeat(MAX_SLASH_COMMAND_EXPANDED_BYTES),
+            command: "review".into(),
+            content_digest: sha_a,
+        },
+    };
+    let max_slash_wire = roundtrip(&max_slash_frame)?;
+    assert!(max_slash_wire.len() < 65_536);
+
+    // 5. D15 SafeU64 overflow fails closed.
+    assert!(from_str::<UiResumeState>(r#"{"updated_at_ms":9007199254740992}"#).is_err());
+    assert!(
+        from_str::<QueryRequest>(
+            r#"{"op":"query_audit_log","before_ms":9007199254740992,"limit":10}"#
+        )
+        .is_err()
+    );
+
+    // 6. Exported TypeScript bindings include all W34A symbols and strictly zero `proxy`.
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy fields"
+    );
+    for symbol in [
+        "export type AppUpdateAvailability =",
+        "export type AppUpdateProgressEvent =",
+        "export type UiResumeState =",
+        "export type StorageBucketKind =",
+        "export type StorageBucketUsage =",
+        "export type StorageCleanupTarget =",
+        "export type StorageSummary =",
+        "export type AuditEventCategory =",
+        "export type AuditLogFilter =",
+        "export type AuditLogEntry =",
+        "export type ConfigBackupExport =",
+        "export type ConfigImportMode =",
+        "export type ConfigImportPreview =",
+        "export type EcosystemSourceKind =",
+        "export type EcosystemItemKind =",
+        "export type EcosystemDiffStatus =",
+        "export type EcosystemImportItem =",
+        "export type SlashCommandSource =",
+        "export type SlashCommandEntry =",
+        r#"op: "check_app_update""#,
+        r#"op: "get_ui_resume_state""#,
+        r#"op: "refresh_quota_windows""#,
+        r#"op: "get_storage_summary""#,
+        r#"op: "query_audit_log""#,
+        r#"op: "export_config_backup""#,
+        r#"op: "preview_config_backup_import""#,
+        r#"op: "scan_ecosystem_configs""#,
+        r#"op: "list_slash_commands""#,
+        r#"op: "save_ui_resume_state""#,
+        r#"op: "start_app_update_download""#,
+        r#"op: "cancel_app_update""#,
+        r#"op: "prepare_app_update_restart""#,
+        r#"op: "clean_storage""#,
+        r#"op: "apply_config_backup_import""#,
+        r#"op: "apply_ecosystem_import""#,
+        r#"op: "expand_slash_command""#,
+        r#"kind: "app_update""#,
+        r#"channel: "app_update_progress""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing W34A symbol `{symbol}`"
         );
     }
 

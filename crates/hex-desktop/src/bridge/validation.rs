@@ -40,6 +40,15 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | SetSessionPermissionMode {
             host_approval_receipt_id: Some(_),
             ..
+        }
+        | PrepareAppUpdateRestart { .. }
+        | ApplyConfigBackupImport {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | ApplyEcosystemImport {
+            host_approval_receipt_id: Some(_),
+            ..
         } => Err(crate::denied()),
         _ => wire_command(command),
     }
@@ -102,11 +111,55 @@ fn valid_diff_annotations(annotations: &[hex_protocol::DiffAnnotationRef]) -> bo
 
 fn valid_draft_text(text: &str, max_bytes: usize) -> bool {
     text.len() <= max_bytes
-        && !text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn validate_get_session_draft(session_id: &hex_protocol::SessionId) -> bool {
     crate::approval::v7(session_id.as_str())
+}
+
+fn valid_bounded_id(text: &str) -> bool {
+    crate::v3::id(text) && text.len() <= 128
+}
+
+fn unique_bounded_ids(ids: &[String]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.iter()
+        .all(|s| valid_bounded_id(s) && seen.insert(s.as_str()))
+}
+
+fn valid_target_version(version: &str) -> bool {
+    !version.trim().is_empty()
+        && version.len() <= 64
+        && !version.chars().any(char::is_control)
+        && !version.contains('/')
+        && !version.contains('\\')
+        && !version.contains("..")
+}
+
+fn valid_ui_resume_state(state: &hex_protocol::UiResumeState) -> bool {
+    state.open_session_ids.len() <= hex_protocol::MAX_UI_RESUME_OPEN_SESSIONS
+        && state
+            .active_session_id
+            .as_ref()
+            .is_none_or(|s| valid_bounded_id(s.as_str()))
+        && state
+            .split_session_id
+            .as_ref()
+            .is_none_or(|s| valid_bounded_id(s.as_str()))
+        && state
+            .open_session_ids
+            .iter()
+            .all(|s| valid_bounded_id(s.as_str()))
+        && serde_json::to_vec(state)
+            .is_ok_and(|bytes| bytes.len() <= hex_protocol::MAX_UI_RESUME_STATE_BYTES)
+}
+
+fn valid_config_backup_json(payload_json: &str) -> bool {
+    !payload_json.trim().is_empty()
+        && payload_json.len() <= hex_protocol::MAX_CONFIG_BACKUP_PAYLOAD_BYTES
 }
 
 fn validate_save_session_draft(
@@ -119,13 +172,19 @@ fn validate_save_session_draft(
     let stashed_len = stashed_text.map_or(0, str::len);
     crate::approval::v7(session_id.as_str())
         && valid_draft_text(text, hex_protocol::MAX_SESSION_DRAFT_TEXT_BYTES)
-        && stashed_text.is_none_or(|s| valid_draft_text(s, hex_protocol::MAX_SESSION_DRAFT_STASHED_BYTES))
+        && stashed_text
+            .is_none_or(|s| valid_draft_text(s, hex_protocol::MAX_SESSION_DRAFT_STASHED_BYTES))
         && text.len().saturating_add(stashed_len) <= hex_protocol::MAX_SESSION_DRAFT_COMBINED_BYTES
-        && attachment_tokens.len().saturating_add(retained_attachment_ids.len())
+        && attachment_tokens
+            .len()
+            .saturating_add(retained_attachment_ids.len())
             <= hex_protocol::MAX_SESSION_DRAFT_ATTACHMENTS
-        && retained_attachment_ids.iter().all(|h| crate::pair::sha256_hex(h))
+        && retained_attachment_ids
+            .iter()
+            .all(|h| crate::pair::sha256_hex(h))
         && attachment_tokens.iter().all(|tok| {
-            crate::v3::id(tok.as_str()) && tok.as_str().len() <= hex_protocol::MAX_SESSION_DRAFT_TOKEN_BYTES
+            crate::v3::id(tok.as_str())
+                && tok.as_str().len() <= hex_protocol::MAX_SESSION_DRAFT_TOKEN_BYTES
         })
 }
 
@@ -308,9 +367,9 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             ..
         } => (crate::v3::id(command_id.as_str())
             && crate::v3::id(source_session_id.as_str())
-            && title
-                .as_deref()
-                .is_none_or(|t| !t.trim().is_empty() && t.len() <= 256 && !t.chars().any(char::is_control)))
+            && title.as_deref().is_none_or(|t| {
+                !t.trim().is_empty() && t.len() <= 256 && !t.chars().any(char::is_control)
+            }))
         .then_some(())
         .ok_or_else(invalid),
         C::EditAndRegenerate {
@@ -377,8 +436,60 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             retained_attachment_ids,
             stashed_text,
         } => validate_save_session_draft(
-            session_id, text, attachment_tokens, retained_attachment_ids, stashed_text.as_deref(),
+            session_id,
+            text,
+            attachment_tokens,
+            retained_attachment_ids,
+            stashed_text.as_deref(),
         )
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SaveUiResumeState { state } => valid_ui_resume_state(state)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::StartAppUpdateDownload {
+            target_version,
+            expected_sha256,
+        }
+        | C::PrepareAppUpdateRestart {
+            target_version,
+            expected_sha256,
+            ..
+        } => (valid_target_version(target_version)
+            && crate::pair::sha256_hex(expected_sha256.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CancelAppUpdate => Ok(()),
+        C::CleanStorage { targets } => (!targets.is_empty()
+            && targets.len() <= hex_protocol::MAX_STORAGE_CLEANUP_TARGETS)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::ApplyConfigBackupImport { payload_json, .. } => valid_config_backup_json(payload_json)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::ApplyEcosystemImport {
+            workspace_scope_id,
+            selected_item_ids,
+            ..
+        } => (workspace_scope_id
+            .as_ref()
+            .is_none_or(|w| valid_bounded_id(w.as_str()))
+            && !selected_item_ids.is_empty()
+            && selected_item_ids.len() <= hex_protocol::MAX_ECOSYSTEM_SELECTED_ITEMS
+            && unique_bounded_ids(selected_item_ids))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ExpandSlashCommand {
+            workspace_scope_id,
+            bot_id,
+            command,
+            raw_arguments,
+        } => (workspace_scope_id
+            .as_ref()
+            .is_none_or(|w| valid_bounded_id(w.as_str()))
+            && bot_id.as_ref().is_none_or(|b| valid_bounded_id(b.as_str()))
+            && valid_bounded_id(command)
+            && valid_draft_text(raw_arguments, 16_384))
         .then_some(())
         .ok_or_else(invalid),
     }
@@ -459,14 +570,13 @@ impl Lane {
                     limit,
                     ..
                 } => {
-                    if !group_id
-                        .as_ref()
-                        .is_none_or(|g| crate::v3::id(g.as_str()))
+                    if !group_id.as_ref().is_none_or(|g| crate::v3::id(g.as_str()))
                         || !session_id
                             .as_ref()
                             .is_none_or(|s| crate::v3::id(s.as_str()))
-                        || !limit
-                            .is_none_or(|n| (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n))
+                        || !limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n)
+                        })
                     {
                         return Err(invalid());
                     }
@@ -478,8 +588,9 @@ impl Lane {
                     ..
                 } => {
                     if !crate::v3::id(task_id.as_str())
-                        || !comment_limit
-                            .is_none_or(|n| (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n))
+                        || !comment_limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_GROUP_TASK_PAGE_LIMIT).contains(&n)
+                        })
                     {
                         return Err(invalid());
                     }
@@ -500,8 +611,9 @@ impl Lane {
                         || !workspace_scope_id
                             .as_ref()
                             .is_none_or(|w| crate::v3::id(w.as_str()))
-                        || !limit
-                            .is_none_or(|n| (1..=hex_protocol::MAX_HISTORY_SEARCH_LIMIT).contains(&n))
+                        || !limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_HISTORY_SEARCH_LIMIT).contains(&n)
+                        })
                         || !offset.is_none_or(|n| n <= hex_protocol::MAX_HISTORY_SEARCH_OFFSET)
                     {
                         return Err(invalid());
@@ -532,6 +644,62 @@ impl Lane {
                 }
                 Q::GetSessionDraft { session_id } => {
                     if !validate_get_session_draft(session_id) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::CheckAppUpdate
+                | Q::GetUiResumeState
+                | Q::GetStorageSummary
+                | Q::ExportConfigBackup => (Self::Query, request_id),
+                Q::RefreshQuotaWindows { backend_id } => {
+                    if !backend_id
+                        .as_ref()
+                        .is_none_or(|b| valid_bounded_id(b.as_str()))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::QueryAuditLog { filter, limit, .. } => {
+                    if !(1..=hex_protocol::MAX_AUDIT_LOG_PAGE_LIMIT).contains(limit)
+                        || !filter
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|s| valid_bounded_id(s.as_str()))
+                        || !filter
+                            .search
+                            .as_deref()
+                            .is_none_or(|q| q.len() <= 256 && !q.chars().any(char::is_control))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::PreviewConfigBackupImport { payload_json, .. } => {
+                    if !valid_config_backup_json(payload_json) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ScanEcosystemConfigs { workspace_scope_id } => {
+                    if !workspace_scope_id
+                        .as_ref()
+                        .is_none_or(|w| valid_bounded_id(w.as_str()))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListSlashCommands {
+                    workspace_scope_id,
+                    bot_id,
+                } => {
+                    if !workspace_scope_id
+                        .as_ref()
+                        .is_none_or(|w| valid_bounded_id(w.as_str()))
+                        || !bot_id.as_ref().is_none_or(|b| valid_bounded_id(b.as_str()))
+                    {
                         return Err(invalid());
                     }
                     (Self::Query, request_id)
