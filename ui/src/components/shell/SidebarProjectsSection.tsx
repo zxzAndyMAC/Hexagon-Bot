@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { buildUnifiedProjectItems, type UnifiedProjectItem } from '@/lib/projectsModel'
-import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { readableWorkspaceDisplayName, readableWorkspaceName } from '@/lib/workspaceScope'
 import { toastInfo } from '@/toast'
 
 export function SidebarProjectsSection() {
@@ -65,7 +65,8 @@ export function SidebarProjectsSection() {
           .projects.find((p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === pickedScope.scope_id)
         if (existing) {
           setSidebarProjectFilterScopeId(pickedScope.scope_id)
-          toastInfo(t('projects.alreadyExistsHint', { name: existing.display_name }))
+          const safeName = readableWorkspaceDisplayName(existing.display_name, readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')))
+          toastInfo(t('projects.alreadyExistsHint', { name: safeName }))
         } else {
           await addProject(pickedScope, {
             display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),

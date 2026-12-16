@@ -8,7 +8,7 @@ import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen } from 'lucide-rea
 import { useAppStore, type MainView } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
 import { isMacDesktopTauri } from '@/transport'
-import { buildUnifiedProjectItems } from '@/lib/projectsModel'
+import { countUnifiedProjects } from '@/lib/projectsModel'
 import {
   SIDEBAR_COLLAPSED_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
@@ -66,18 +66,9 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const needsYouCount = useAppStore((s) => s.needsYouEntries.length)
   const projects = useAppStore((s) => s.projects)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
-  const sessions = useAppStore((s) => s.sessions)
-  const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const projectsCount = useMemo(
-    () =>
-      buildUnifiedProjectItems(
-        projects,
-        boundWorkspaces,
-        sessions,
-        worktreesByScope,
-        t('chat.workspaceBoundLabel'),
-      ).length,
-    [projects, boundWorkspaces, sessions, worktreesByScope, t],
+    () => countUnifiedProjects(projects, boundWorkspaces),
+    [projects, boundWorkspaces],
   )
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const resolvingCheckpointKey = useAppStore((s) => s.resolvingCheckpointKey)
@@ -421,7 +412,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
             />
           )}
           <div style={sidecarFullWidth ? undefined : { width: sidecarWidth }} className={sidecarFullWidth ? 'h-full min-w-0 flex-1' : 'h-full shrink-0'}>
-            <RightWorkbench />
+            <RightWorkbench clearMacTrafficLights={sidebarCollapsed && macDesktop && sidecarFullWidth} />
           </div>
         </>
       )}

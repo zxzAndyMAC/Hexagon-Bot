@@ -142,6 +142,13 @@ describe('Defect 1: macOS Overlay titlebar single-row alignment & logo removal',
       expect(
         sidebar.querySelector('[data-slot="sidebar-brand-row"][data-collapsed-titlebar-controls="true"]'),
       ).not.toBeNull()
+      const wbHeader = el.querySelector<HTMLElement>('[data-slot="right-workbench-header"]')!
+      expect(wbHeader).not.toBeNull()
+      expect(wbHeader.className).toContain('pl-[24px]')
+      expect(wbHeader.hasAttribute('data-tauri-drag-region')).toBe(true)
+      for (const btn of wbHeader.querySelectorAll('button')) {
+        expect(btn.hasAttribute('data-tauri-drag-region')).toBe(false)
+      }
     } finally {
       if (prevTauri === undefined) delete win.__TAURI_INTERNALS__
       else win.__TAURI_INTERNALS__ = prevTauri
@@ -363,7 +370,11 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
       useAppStore.getState().projects.some((p) => p.workspace.kind !== 'unbound' && p.workspace.scope_id === unsavedWs.scope_id),
     ).toBe(true)
 
-    // First project's workspace remained bound after remove_project (#232) and can now be explicitly unbound
+    // First project's workspace remained bound after remove_project (#232); setting sidebar filter on it and unbinding clears filter (N3)
+    await act(async () => {
+      useAppStore.getState().setSidebarProjectFilterScopeId(firstScopeId)
+    })
+    expect(useAppStore.getState().sidebarProjectFilterScopeId).toBe(firstScopeId)
     commandSpy.mockClear()
     const unbindBtn = el.querySelector<HTMLButtonElement>(`[data-bound-workspace-unbind="${firstScopeId}"]`)!
     expect(unbindBtn).not.toBeNull()
@@ -372,6 +383,7 @@ describe('Defect 3: Sidebar Projects section & unified bound workspace managemen
     })
     expect(commandSpy.mock.calls.some(([req]) => req.op === 'unbind_workspace')).toBe(true)
     expect(useAppStore.getState().boundWorkspaces.some((w) => w.scope_id === firstScopeId)).toBe(false)
+    expect(useAppStore.getState().sidebarProjectFilterScopeId).toBeNull()
   })
 
   it('keeps Projects (0) collapsible header in empty sidebar and avoids empty-state contradiction when unsaved bound workspaces exist', async () => {

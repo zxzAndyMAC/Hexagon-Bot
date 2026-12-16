@@ -26,6 +26,8 @@ export function ProjectsView() {
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const editingProjectId = useAppStore((s) => s.editingProjectId)
   const setEditingProjectId = useAppStore((s) => s.setEditingProjectId)
+  const sidebarProjectFilterScopeId = useAppStore((s) => s.sidebarProjectFilterScopeId)
+  const setSidebarProjectFilterScopeId = useAppStore((s) => s.setSidebarProjectFilterScopeId)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
   const addProject = useAppStore((s) => s.addProject)
   const updateProject = useAppStore((s) => s.updateProject)
@@ -119,7 +121,14 @@ export function ProjectsView() {
           .getState()
           .projects.find((p) => !p.archived && p.workspace.kind !== 'unbound' && p.workspace.scope_id === pickedScope.scope_id)
         if (existing) {
-          toastInfo(t('projects.alreadyExistsHint', { name: existing.display_name }))
+          toastInfo(
+            t('projects.alreadyExistsHint', {
+              name: readableWorkspaceDisplayName(
+                existing.display_name,
+                readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
+              ),
+            }),
+          )
         } else {
           await addProject(pickedScope, {
             display_name: readableWorkspaceName(pickedScope, t('chat.workspaceBoundLabel')),
@@ -145,6 +154,13 @@ export function ProjectsView() {
       default_bot_id: bots[0]?.bot_id ?? null,
       pinned: false,
     })
+  }
+
+  const handleUnbindWorkspace = async (scopeId: BoundWorkspaceScope['scope_id']) => {
+    const ok = await unbindWorkspace(scopeId)
+    if (ok && sidebarProjectFilterScopeId === scopeId) {
+      setSidebarProjectFilterScopeId(null)
+    }
   }
 
   const startEdit = (proj: ProjectEntry) => {
@@ -445,7 +461,7 @@ export function ProjectsView() {
                         variant="ghost"
                         className="text-red-ink"
                         data-bound-workspace-unbind={ws.scope_id}
-                        onClick={() => void unbindWorkspace(ws.scope_id)}
+                        onClick={() => void handleUnbindWorkspace(ws.scope_id)}
                       >
                         <Unlink className="size-3" />
                         {t('projects.unbindWorkspace')}

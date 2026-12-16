@@ -106,6 +106,22 @@ export function buildUnifiedProjectItems(
   return out
 }
 
+export function countUnifiedProjects(
+  projects: readonly ProjectEntry[],
+  boundWorkspaces: readonly BoundWorkspaceScope[],
+): number {
+  const seen = new Set<WorkspaceScopeId>()
+  for (const proj of projects) {
+    if (!proj.archived && proj.workspace.kind !== 'unbound') {
+      seen.add(proj.workspace.scope_id)
+    }
+  }
+  for (const ws of boundWorkspaces) {
+    seen.add(ws.scope_id)
+  }
+  return seen.size
+}
+
 export function buildProjectDisplayNameMap(
   unifiedProjects: readonly UnifiedProjectItem[],
   projects: readonly ProjectEntry[],
