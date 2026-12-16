@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -100,7 +100,7 @@ export function EnginesCatalogTab({
             >
               <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <ProviderIcon iconKey={iconKeyForBackend(b.backend_id)} size={28} />
+                  <ProviderIcon iconKey={iconKeyForBackendStatus(b)} size={28} />
                   <CardTitle className="truncate">{b.display_name}</CardTitle>
                 </div>
                 <Badge variant="neutral" data-engine-status-pill>

@@ -9,7 +9,7 @@ import type { AgentBackendStatus, BackendId } from '@hexagon/protocol-ts'
 import { useAppStore, type EnginesFilterKey, type EnginesSubTab, type EnginesViewMode } from '@/store'
 import { toastOk } from '@/toast'
 import { ProviderIcon } from '@/components/ProviderIcon'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
@@ -300,6 +300,7 @@ export function EnginesToolbarAndUpdates({
           <div className="flex flex-col gap-2">
             {availableUpdates.map((upd) => {
               const plan = backendUpdatePlans[upd.backend_id]
+              const backend = backends.find((b) => b.backend_id === upd.backend_id)
               return (
                 <div
                   key={upd.backend_id}
@@ -308,8 +309,8 @@ export function EnginesToolbarAndUpdates({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <ProviderIcon iconKey={iconKeyForBackend(upd.backend_id)} size={16} />
-                      <span className="text-[12.5px] font-medium text-ink">{upd.backend_id}</span>
+                      <ProviderIcon iconKey={iconKeyForBackendStatus(backend ?? { backend_id: upd.backend_id })} size={16} />
+                      <span className="text-[12.5px] font-medium text-ink">{backend?.display_name ?? upd.backend_id}</span>
                       <Badge variant="neutral">
                         {upd.installed_version ?? '—'} → {upd.latest_version ?? '?'}
                       </Badge>

@@ -19,9 +19,13 @@ import { useAppStore } from '@/store'
 import type { SplitLayoutMode } from '@/stores/splitPaneSlice'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { bindingFor, formatBinding } from '@/keymap'
+import { isMacDesktopTauri } from '@/transport'
 import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { computeDownwardPopoverStyle } from '@/components/shell/popoverPosition'
+import { UpdateCenterPopover } from '@/components/shell/UpdateCenterPopover'
+import { Icon } from '@/components/Icon'
+import { IconButton } from '@/components/ui/icon-button'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { Input } from '@/components/ui/input'
@@ -48,6 +52,7 @@ export interface ChatHeaderProps {
   workspace: WorkspaceScope
   trustedWorkspaces: BoundWorkspaceScope[]
   isTauriMode: boolean
+  macOverride?: boolean
   openPopover: 'target' | 'workspace' | 'backend' | null
   onOpenPopoverChange: (next: 'target' | 'workspace' | 'backend' | null) => void
   onPopoverCloseAutoFocus: (e: Event) => void
@@ -70,6 +75,7 @@ export function ChatHeader({
   workspace,
   trustedWorkspaces,
   isTauriMode,
+  macOverride,
   openPopover,
   onOpenPopoverChange,
   onPopoverCloseAutoFocus,
@@ -82,8 +88,12 @@ export function ChatHeader({
   const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
   const sidecarOpen = useAppStore((s) => s.sidecarOpen)
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed)
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar)
   const splitLayout = useAppStore((s) => s.splitLayout)
   const setSplitLayout = useAppStore((s) => s.setSplitLayout)
+  const macDesktop = isMacDesktopTauri(macOverride)
+  const showCollapsedTitlebarControls = sidebarCollapsed && macDesktop
 
   const avatarHashes = [
     ...(activeBot?.avatar?.hash ? [activeBot.avatar.hash] : []),
@@ -144,9 +154,25 @@ export function ChatHeader({
   return (
     <header
       data-slot="chat-header"
-      className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-4 select-none"
+      data-tauri-drag-region=""
+      className={[
+        'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page select-none',
+        showCollapsedTitlebarControls ? 'pr-4 pl-0' : 'px-4',
+      ].join(' ')}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div data-tauri-drag-region="" className="flex h-full min-w-0 flex-1 items-center gap-2">
+        {showCollapsedTitlebarControls && (
+          <div
+            data-slot="sidebar-brand-row"
+            data-collapsed-titlebar-controls="true"
+            className="flex h-full shrink-0 items-center gap-0.5 border-r border-line-soft pr-2 pl-[24px]"
+          >
+            <IconButton label={t('sidebar.expand')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
+              <Icon name="panel-left" size={14} />
+            </IconButton>
+            <UpdateCenterPopover compact />
+          </div>
+        )}
         {activeGroup ? (
           <GroupAvatar
             name={activeGroup.display_name}

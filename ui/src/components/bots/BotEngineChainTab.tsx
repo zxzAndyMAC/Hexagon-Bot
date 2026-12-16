@@ -1,10 +1,10 @@
 // Bot Detail Tab 2: Ordered Multi-Engine Fallback Chain (drag grip, --accent insertion line,
 // Alt+Up/Down keyboard reorder + aria-live, D37 neutral pills, StyledSelect engine/model pickers).
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Bot, FallbackSlot } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
@@ -52,15 +52,8 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     [selectedNewSlotBackend],
   )
 
-  useEffect(() => {
-    if (!selectedNewSlotBackend) return
-    if (selectedNewSlotBackend.backend_id !== newSlotBackendId) {
-      setNewSlotBackendId(selectedNewSlotBackend.backend_id)
-    }
-    if (!newSlotModels.includes(newSlotModelId)) {
-      setNewSlotModelId(newSlotModels[0])
-    }
-  }, [selectedNewSlotBackend, newSlotBackendId, newSlotModels, newSlotModelId])
+  const effectiveBackendId = selectedNewSlotBackend?.backend_id ?? newSlotBackendId
+  const effectiveModelId = newSlotModels.includes(newSlotModelId) ? newSlotModelId : newSlotModels[0]
 
   const backendDisplayName = (backendId: string) =>
     backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
@@ -110,7 +103,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
     if (!currentChain) return
     const targetBackend = selectedNewSlotBackend ?? backends[0]
     if (!targetBackend) return
-    const chosenModel = newSlotModelId || targetBackend.available_models[0] || 'default'
+    const chosenModel = effectiveModelId || targetBackend.available_models[0] || 'default'
     const next: FallbackSlot[] = [
       ...currentChain.slots,
       {
@@ -139,6 +132,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
           <ol ref={slotListRef} className="flex flex-col gap-1.5" data-fallback-list>
             {currentChain.slots.map((slot, idx) => {
               const total = currentChain.slots.length
+              const slotBackend = backends.find((b) => b.backend_id === slot.backend_id)
               const engineLabel = backendDisplayName(slot.backend_id)
               const isDropTarget = dropIndicatorIdx === idx && dragIdx !== null && dragIdx !== idx
               const healthDot =
@@ -259,7 +253,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
                   <span className="w-5 font-mono text-[11.5px] font-medium text-ink-3 tabular-nums">
                     #{idx + 1}
                   </span>
-                  <ProviderIcon iconKey={iconKeyForBackend(slot.backend_id)} size={16} />
+                  <ProviderIcon iconKey={iconKeyForBackendStatus(slotBackend ?? { backend_id: slot.backend_id })} size={16} />
                   <span className="font-medium text-ink" data-slot-engine-name>
                     {engineLabel}
                   </span>
@@ -309,7 +303,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
               aria-label={t('bots.fallbackSelectEngine')}
               data-fallback-backend-select
               size="sm"
-              value={newSlotBackendId}
+              value={effectiveBackendId}
               onValueChange={(nextId) => {
                 setNewSlotBackendId(nextId)
                 const nextBackend = backends.find((b) => b.backend_id === nextId)
@@ -318,7 +312,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
               options={backends.map((b) => ({
                 value: b.backend_id,
                 label: b.display_name,
-                brandKey: iconKeyForBackend(b.backend_id),
+                brandKey: iconKeyForBackendStatus(b),
               }))}
             />
           </div>
@@ -327,7 +321,7 @@ export function BotEngineChainTab({ bot }: { bot: Bot }) {
               aria-label={t('bots.fallbackSelectModel')}
               data-fallback-model-select
               size="sm"
-              value={newSlotModelId}
+              value={effectiveModelId}
               onValueChange={setNewSlotModelId}
               className="font-mono"
               options={newSlotModels.map((m) => ({ value: m, label: m }))}

@@ -117,7 +117,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
   }, [macOverride])
 
   return (
-    <AppShell>
+    <AppShell macOverride={macOverride}>
       <div role="status" aria-live="assertive" className="sr-only" data-host-alert-live>
         {hostAlert?.error.message ?? ''}
       </div>

@@ -11,7 +11,8 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
+import { useAppStore } from '@/store'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { MarkdownBody } from '@/components/MarkdownBody'
 import { Icon } from '@/components/Icon'
@@ -88,6 +89,7 @@ export function ChatMessageItem({
   onOpenFile,
   onResolveApproval,
 }: ChatMessageItemProps) {
+  const backends = useAppStore((s) => s.backends)
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
@@ -319,7 +321,12 @@ export function ChatMessageItem({
                 data-message-engine-meta
                 className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-3 opacity-70 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100"
               >
-                <ProviderIcon iconKey={iconKeyForBackend(k.backend_id)} size={14} />
+                <ProviderIcon
+                  iconKey={iconKeyForBackendStatus(
+                    backends.find((b) => b.backend_id === k.backend_id) ?? { backend_id: k.backend_id },
+                  )}
+                  size={14}
+                />
                 <span>
                   {k.backend_id} · {k.model_id}
                 </span>
@@ -418,6 +425,7 @@ export function LiveTurnMessageItem({
   }) => Promise<unknown>
 }) {
   const { t } = useTranslation()
+  const backends = useAppStore((s) => s.backends)
   const botObj = bots.find((b) => b.bot_id === liveTurn.bot_id)
   const label = botObj?.display_name ?? liveTurn.bot_id
 
@@ -452,7 +460,12 @@ export function LiveTurnMessageItem({
             </span>
           ) : (
             <span data-message-engine-meta className="inline-flex items-center gap-1 font-mono text-[11px] text-ink-3">
-              <ProviderIcon iconKey={iconKeyForBackend(liveTurn.backend_id)} size={14} />
+              <ProviderIcon
+                iconKey={iconKeyForBackendStatus(
+                  backends.find((b) => b.backend_id === liveTurn.backend_id) ?? { backend_id: liveTurn.backend_id },
+                )}
+                size={14}
+              />
               <span>
                 {liveTurn.backend_id} · {liveTurn.model_id}
               </span>

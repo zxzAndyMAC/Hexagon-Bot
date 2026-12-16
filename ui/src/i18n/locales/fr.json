@@ -1151,7 +1151,15 @@
     "removedToast": "Projet retiré de la liste",
     "searchPlaceholder": "Rechercher des projets…",
     "sessionsCount": "{{count}} sessions",
-    "worktreesCount": "{{count}} worktrees"
+    "worktreesCount": "{{count}} worktrees",
+    "alreadyExistsHint": "{{name}} figure déjà dans Projets",
+    "sidebarEmptyAdd": "Ajouter un projet…",
+    "newChatInProject": "Nouvelle discussion dans le projet",
+    "saveAsProject": "Enregistrer comme projet",
+    "unbindWorkspace": "Dissocier l’espace",
+    "clearProjectFilter": "Effacer le filtre de projet",
+    "boundWorkspacesTitle": "Espaces liés",
+    "boundWorkspacesDesc": "Espaces de travail autorisés dans l’application mais pas encore enregistrés comme projets."
   },
   "providers": {
     "configuredTitle": "Services configurés ({{count}})",

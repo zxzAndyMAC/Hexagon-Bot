@@ -6,7 +6,7 @@ import { Check, Globe, Languages, Pin, PinOff, Settings, ShieldAlert, Terminal }
 import type { AgentBackendStatus, KeepAwakeMode, QuotaWindow } from '@hexagon/protocol-ts'
 import { bindingFor } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
-import { iconKeyForBackend } from '@/providerIcons'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { ShortcutKbd } from '@/components/ui/kbd'
@@ -108,7 +108,9 @@ export function QuotaHoverCardPortal({
                 <div className="mb-1 flex items-center justify-between gap-2 text-[11.5px]">
                   <span className="flex min-w-0 items-center gap-1.5 font-medium text-ink">
                     <ProviderIcon
-                      iconKey={iconKeyForBackend(w.backend_id ?? undefined, backend?.product_icon_key, backend?.brand_key)}
+                      iconKey={iconKeyForBackendStatus(
+                        backend ?? (w.backend_id ? { backend_id: w.backend_id } : null),
+                      )}
                       size={16}
                     />
                     <span className="truncate">{backend?.display_name ?? w.pool_ref}</span>

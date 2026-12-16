@@ -2,11 +2,13 @@
 // P0-1: Removed floating absolute-positioned workbench toggle; ChatHeader owns the 44px top bar in Chat view,
 // and non-chat views render a clean non-floating 44px view bar so nothing ever collides with content or CUA pill.
 // P1-5: NeedsYou nav item shows a 6px bg-orange micro-dot when unresolved items exist.
-import type { ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useAppStore, type MainView } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
+import { isMacDesktopTauri } from '@/transport'
+import { buildUnifiedProjectItems } from '@/lib/projectsModel'
 import {
   SIDEBAR_COLLAPSED_WIDTH,
   SIDEBAR_DEFAULT_WIDTH,
@@ -15,7 +17,6 @@ import {
   SIDECAR_MIN_WIDTH,
 } from '@/layout'
 import { Icon, type IconName } from '@/components/Icon'
-import { HexagonLogo } from '@/components/ui/HexagonLogo'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { ResizeHandle } from '@/components/ui/resize-handle'
@@ -31,6 +32,7 @@ import { NativePromptBanner } from './NativePromptBanner'
 import { PtyDrawer } from './PtyDrawer'
 import { RightWorkbench } from './RightWorkbench'
 import { UpdateCenterPopover } from './UpdateCenterPopover'
+import { SidebarProjectsSection } from './SidebarProjectsSection'
 import { SidebarSessionsList } from './SidebarSessionsList'
 import { SidebarFooterDock } from './SidebarFooterDock'
 
@@ -42,8 +44,9 @@ const PRIMARY_NAV: { id: MainView; icon: IconName; labelKey: string; action?: 'v
   { id: 'usage', icon: 'chart-column', labelKey: 'sidebar.navUsage', action: 'viewUsage' },
 ]
 
-export function AppShell({ children }: { children: ReactNode }) {
+export function AppShell({ children, macOverride }: { children: ReactNode; macOverride?: boolean }) {
   const { t } = useTranslation()
+  const macDesktop = isMacDesktopTauri(macOverride)
   const activeView = useAppStore((s) => s.activeView)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const sidebarWidth = useAppStore((s) => s.sidebarWidth)
@@ -61,7 +64,21 @@ export function AppShell({ children }: { children: ReactNode }) {
   const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const needsYouCount = useAppStore((s) => s.needsYouEntries.length)
-  const projectsCount = useAppStore((s) => s.projects.length)
+  const projects = useAppStore((s) => s.projects)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const sessions = useAppStore((s) => s.sessions)
+  const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const projectsCount = useMemo(
+    () =>
+      buildUnifiedProjectItems(
+        projects,
+        boundWorkspaces,
+        sessions,
+        worktreesByScope,
+        t('chat.workspaceBoundLabel'),
+      ).length,
+    [projects, boundWorkspaces, sessions, worktreesByScope, t],
+  )
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const resolvingCheckpointKey = useAppStore((s) => s.resolvingCheckpointKey)
   const resolveRecoveryCheckpoint = useAppStore((s) => s.resolveRecoveryCheckpoint)
@@ -87,28 +104,65 @@ export function AppShell({ children }: { children: ReactNode }) {
         style={{ width: effectiveSidebarW }}
         className="flex h-full shrink-0 flex-col bg-sidebar select-none"
       >
-        {/* Native macOS Overlay titlebar traffic-light safe area (36px drag strip) */}
-        <div data-tauri-drag-region="" data-slot="macos-titlebar-safe-area" aria-hidden="true" className="h-9 w-full shrink-0" />
-
-        <div
-          data-slot="sidebar-brand-row"
-          className={sidebarCollapsed ? 'flex shrink-0 flex-col items-center gap-1.5 px-2 pb-1.5' : 'flex h-11 shrink-0 items-center gap-1.5 px-2.5'}
-        >
-          <span className="grid size-7 shrink-0 place-items-center rounded-[var(--r-sm)] bg-ink text-page" aria-hidden>
-            <HexagonLogo size={15} />
-          </span>
-          {!sidebarCollapsed && (
-            <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-.01em]">
+        {!sidebarCollapsed ? (
+          <div
+            data-slot="sidebar-brand-row"
+            data-tauri-drag-region=""
+            data-mac-traffic-lights={macDesktop ? 'true' : undefined}
+            className={
+              macDesktop
+                ? 'flex h-9 shrink-0 items-center gap-1 pr-2 pb-1 pl-[78px]'
+                : 'flex h-10 shrink-0 items-center gap-1 px-3'
+            }
+          >
+            <span
+              data-tauri-drag-region=""
+              className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-none tracking-[-.01em] text-ink"
+            >
               {t('app.name')}
             </span>
-          )}
-          <UpdateCenterPopover />
-          <IconButton label={sidebarCollapsed ? t('sidebar.expand') : t('sidebar.collapse')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
-            <Icon name={sidebarCollapsed ? 'panel-left' : 'panel-left-open'} size={15} />
-          </IconButton>
-        </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <UpdateCenterPopover compact />
+              <IconButton label={t('sidebar.collapse')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
+                <Icon name="panel-left-open" size={14} />
+              </IconButton>
+            </div>
+          </div>
+        ) : macDesktop ? (
+          <>
+            {/* Native macOS Overlay titlebar traffic-light safe area (36px drag strip; controls move into <main> header) */}
+            <div
+              data-tauri-drag-region=""
+              data-slot="macos-titlebar-safe-area"
+              aria-hidden="true"
+              className="h-9 w-full shrink-0"
+            />
+            {sidecarOpen && sidecarFullWidth && (
+              <div
+                data-slot="sidebar-brand-row"
+                data-collapsed-titlebar-controls="true"
+                className="flex shrink-0 flex-col items-center gap-1 px-1 pb-1"
+              >
+                <IconButton label={t('sidebar.expand')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
+                  <Icon name="panel-left" size={14} />
+                </IconButton>
+                <UpdateCenterPopover compact />
+              </div>
+            )}
+          </>
+        ) : (
+          <div
+            data-slot="sidebar-brand-row"
+            className="flex h-10 shrink-0 items-center justify-center gap-0.5 px-1"
+          >
+            <UpdateCenterPopover compact />
+            <IconButton label={t('sidebar.expand')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
+              <Icon name="panel-left" size={14} />
+            </IconButton>
+          </div>
+        )}
 
-        <div className="px-2 pb-2">
+        <div className="px-2 pt-1 pb-2">
           {sidebarCollapsed ? (
             <IconButton label={t('sidebar.newChat')} action="newChat" onClick={() => void createNewSession()} className="mx-auto flex">
               <Icon name="plus" size={16} />
@@ -185,7 +239,14 @@ export function AppShell({ children }: { children: ReactNode }) {
           })}
         </nav>
 
-        {!sidebarCollapsed ? <SidebarSessionsList /> : <div className="flex-1" />}
+        {!sidebarCollapsed ? (
+          <>
+            <SidebarProjectsSection />
+            <SidebarSessionsList />
+          </>
+        ) : (
+          <div className="flex-1" />
+        )}
         <SidebarFooterDock collapsed={sidebarCollapsed} />
       </aside>
 
@@ -235,11 +296,29 @@ export function AppShell({ children }: { children: ReactNode }) {
           {activeView !== 'chat' && (
             <div
               data-slot="view-header-bar"
-              className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page px-4"
+              data-tauri-drag-region=""
+              className={[
+                'flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line bg-page',
+                sidebarCollapsed && macDesktop ? 'pr-4 pl-0' : 'px-4',
+              ].join(' ')}
             >
-              <span className="truncate text-[13px] font-medium text-ink-2">
-                {activeNavMeta ? t(activeNavMeta.labelKey) : t('app.name')}
-              </span>
+              <div data-tauri-drag-region="" className="flex h-full min-w-0 flex-1 items-center gap-2">
+                {sidebarCollapsed && macDesktop && (
+                  <div
+                    data-slot="sidebar-brand-row"
+                    data-collapsed-titlebar-controls="true"
+                    className="flex h-full shrink-0 items-center gap-0.5 border-r border-line-soft pr-2 pl-[24px]"
+                  >
+                    <IconButton label={t('sidebar.expand')} action="toggleSidebar" size="sm" onClick={toggleSidebar}>
+                      <Icon name="panel-left" size={14} />
+                    </IconButton>
+                    <UpdateCenterPopover compact />
+                  </div>
+                )}
+                <span data-tauri-drag-region="" className="truncate text-[13px] font-medium text-ink-2">
+                  {activeNavMeta ? t(activeNavMeta.labelKey) : t('app.name')}
+                </span>
+              </div>
               <button
                 type="button"
                 data-workbench-toggle-btn

@@ -1151,7 +1151,15 @@
     "removedToast": "已從專案列表移除",
     "searchPlaceholder": "搜尋專案…",
     "sessionsCount": "{{count}} 個工作階段",
-    "worktreesCount": "{{count}} 個 Worktree"
+    "worktreesCount": "{{count}} 個 Worktree",
+    "alreadyExistsHint": "「{{name}}」已在專案清單中",
+    "sidebarEmptyAdd": "新增專案…",
+    "newChatInProject": "在此專案新建對話",
+    "saveAsProject": "儲存為專案",
+    "unbindWorkspace": "解除綁定工作區",
+    "clearProjectFilter": "清除專案篩選",
+    "boundWorkspacesTitle": "已綁定工作區",
+    "boundWorkspacesDesc": "已授權綁定但尚未收藏為專案項目的工作區。"
   },
   "providers": {
     "configuredTitle": "已設定模型服務（{{count}}）",
