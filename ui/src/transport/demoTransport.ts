@@ -32,9 +32,12 @@ import {
   type FallbackChain,
   type GitHubSummaryPage,
   type Group,
+  type GuardianReviewSource,
+  type GuardianVerdictKind,
   type HookApprovalRequestSummary,
   type KeepAwakeState,
   type LookAroundSuggestion,
+  type McpServerId,
   type McpServerSummary,
   type MemoryEntry,
   type MemoryId,
@@ -55,6 +58,7 @@ import {
   type SafeU64,
   type ServiceDraftInput,
   type ServiceView,
+  type SessionDraft,
   type SessionId,
   type SessionSummary,
   type SkillBindingSummary,
@@ -1491,6 +1495,21 @@ export class DemoTransport implements HexClient {
     this.mediaBatchHandler?.(ev)
   }
 
+  public seedDemoSessionDraft(draft: SessionDraft): void { this.w3.w33b.seedDemoSessionDraft(draft) }
+  public setDemoDraftAttachmentMissing(sessionId: SessionId, attachmentId: string, missing: boolean): void {
+    this.w3.w33b.setDemoDraftAttachmentMissing(sessionId, attachmentId, missing)
+  }
+  public seedDemoMcpLazyState(serverId: McpServerId, lazySearchActive: boolean, exposedSchemaBytes: number | null): void {
+    this.w3.w33b.seedDemoMcpLazyState(serverId, lazySearchActive, exposedSchemaBytes)
+  }
+  public seedDemoApprovalGuardian(
+    sessionId: SessionId,
+    approvalId: string,
+    guardian: { verdict?: GuardianVerdictKind | null; source?: GuardianReviewSource | null; riskNote?: string | null },
+  ): void {
+    this.w3.w33b.seedDemoApprovalGuardian(sessionId, approvalId, guardian)
+  }
+
   /** Helper for tests to seed an authoritative NeedsYou entry into demo state. */
   public addTestNeedsYouEntry(entry: NeedsYouEntry): void {
     this.needsYouEntries.unshift(entry)
@@ -2393,6 +2412,7 @@ export class DemoTransport implements HexClient {
         snap.summary.is_running = true
 
         this.streamDemoReply(snap, botId, turnId, backendId, modelId, req.text, routingRationale)
+        this.w3.w33b.onSessionMessageSent(req.session_id)
 
         return {
           op: 'message_accepted',
@@ -3895,7 +3915,10 @@ export class DemoTransport implements HexClient {
         const w3Res = this.w3.handleCommand(req)
         if (w3Res) return w3Res
         const w32bRes = this.w32b.handleCommand(req, ts)
-        if (w32bRes) return w32bRes
+        if (w32bRes) {
+          if (w32bRes.op === 'session_deleted') this.w3.w33b.onSessionDeleted(w32bRes.session_id)
+          return w32bRes
+        }
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',

@@ -15,7 +15,6 @@ import {
   shouldRoutePermissionModeNative,
   type HexClient,
 } from '@/transport'
-import { writePersistedDraft } from './composerQueueSlice'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
 
 /** Binds frozen R5 desktop push events (`hex://navigate`, `hex://attachments`, `hex://media-batch-started`). */
@@ -317,10 +316,6 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
             nextDrafts[nextSession.session_id] = prevDraft
             nextPastedSnippets[nextSession.session_id] = prevPastedSnippets
             nextAttachments[nextSession.session_id] = prevAttachments
-            writePersistedDraft(sessionId, '')
-            if (prevDraft) {
-              writePersistedDraft(nextSession.session_id, prevDraft)
-            }
             const nextSnapshots = { ...s.snapshots, [nextSession.session_id]: optimisticSnap }
             const replaced = s.sessions.some((x) => x.session_id === sessionId)
               ? s.sessions.map((x) => (x.session_id === sessionId ? nextSession : x))
@@ -336,6 +331,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
               composerFocusSeq: s.composerFocusSeq + 1,
             } as unknown as Partial<T>
           })
+          get().migrateSessionDraftPersistence(sessionId, nextSession.session_id, prevDraft)
           await get().selectSession(nextSession.session_id)
           return nextSession
         }

@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "Nomes de chaves env (vírgula)",
     "namePlaceholder": "Nome do servidor",
     "removedToast": "Servidor MCP removido",
-    "transportLabel": "Transporte"
+    "transportLabel": "Transporte",
+    "lazySearchBadge": "Busca sob demanda de ferramentas",
+    "lazySearchTooltip": "Os esquemas ficam recolhidos e são carregados sob demanda via tool_search para manter o contexto compacto"
   },
   "skills": {
     "sectionTitle": "Skills registradas",
@@ -1364,7 +1366,10 @@
     "mcpInput": "Entrada",
     "mcpOutput": "Saída",
     "rejectBtn": "Rejeitar",
-    "rejected": "Rejeitado"
+    "rejected": "Rejeitado",
+    "guardianSourceDeterministic": "Regra determinística",
+    "guardianSourcePrewarmed": "Guardian pré-aquecido",
+    "guardianSourceFallback": "Fallback seguro para aprovação manual"
   },
   "shell": {
     "nativePromptWaiting": "Aguardando confirmação do sistema…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "Título",
     "docKindUser": "Usuário",
     "docKindAssistant": "Assistente"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "Arquivo ausente no disco; remova ou anexe novamente",
+    "reattachBtn": "Anexar novamente",
+    "textTooLargeWarning": "O rascunho excede o limite de sincronização de {{maxSize}}. Reduza o texto para retomar o salvamento automático.",
+    "stashedTooLargeWarning": "O rascunho guardado excede o limite de {{maxSize}}. Encurte-o para retomar o salvamento automático.",
+    "combinedTooLargeWarning": "O rascunho e o texto guardado excedem juntos o limite de {{maxSize}}. Reduza o texto para retomar o salvamento automático.",
+    "tooManyAttachmentsWarning": "O rascunho excede o limite de {{maxCount}} anexos. Remova os extras para retomar o salvamento automático.",
+    "invalidControlCharsWarning": "O rascunho contém caracteres de controle não suportados. Remova-os para retomar o salvamento automático."
   }
 }

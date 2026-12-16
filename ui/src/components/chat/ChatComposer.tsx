@@ -16,6 +16,7 @@ import {
   tryAutoCompleteCodeFenceOnEnter,
   type TextEditResult,
 } from '@/lib/markdownComposer'
+import { formatBytes } from '@/lib/formatBytes'
 import { AttachmentCard } from './ChatMessageParts'
 import { ComposerAttachmentTray } from './ComposerAttachmentTray'
 import { ComposerQueueBar } from './ComposerQueueBar'
@@ -89,6 +90,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const groupReplyTarget = useAppStore((s) => (sessionId ? s.groupReplyTargetBySession[sessionId] : undefined)) ?? { mode: 'smart' as const }
   const queuedMessages = useAppStore((s) => (sessionId ? s.queuedMessagesBySession[sessionId] : undefined)) ?? []
   const stashedDraft = useAppStore((s) => (sessionId ? s.stashedDraftBySession[sessionId] ?? null : null))
+  const draftSaveWarning = useAppStore((s) => (sessionId ? s.draftSaveWarningBySession[sessionId] ?? null : null))
   const liveTurn = useAppStore((s) => (sessionId ? s.liveTurns[sessionId] ?? null : null))
   const backendOverride = useAppStore((s) => (sessionId ? s.overrideBackendBySession[sessionId] ?? null : null))
   const lastSteerOutcome = useAppStore((s) => (sessionId ? s.lastSteerOutcomeBySession[sessionId] ?? null : null))
@@ -157,9 +159,10 @@ export function ChatComposer(props: ChatComposerProps) {
   const setExpandedPasteIds = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) =>
     setExpandedPasteState((cur) => ({ sessionId, ids: updater(cur.sessionId === sessionId ? cur.ids : {}) }))
 
+  const hasSendableRichAttachments = richAttachments.some((a) => !a.missingOnDisk)
   const canSend =
     Boolean(sessionId) &&
-    (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || richAttachments.length > 0)
+    (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRichAttachments)
   const hasReadyEngine = backends.length === 0 || backends.some((b) => b.ui_status.primary === 'ready')
   const effectiveSteerBackend =
     (liveTurn?.backend_id ? backends.find((b) => b.backend_id === liveTurn.backend_id) : null) ??
@@ -385,10 +388,27 @@ export function ChatComposer(props: ChatComposerProps) {
             activeMediaBatchId={activeMediaBatchId}
             rejectedNotices={rejectedNotices}
             onRemove={(id) => removeRichAttachment(sessionId, id)}
+            onReattachMissing={(att) => onOpenFilePicker(att.kind === 'folder')}
             onPreviewText={openVirtualPreviewFile}
             onCancelMediaBatch={() => void cancelActiveMediaBatch()}
             onDismissRejection={(id) => dismissRejectedAttachment(sessionId, id)}
           />
+        )}
+
+        {draftSaveWarning && (
+          <div
+            role="status"
+            data-slot="draft-save-warning"
+            data-draft-warning-code={draftSaveWarning.code}
+            className="hx-enter-subtle flex items-center gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
+          >
+            <span className="min-w-0 flex-1">
+              {t(draftSaveWarning.messageKey, {
+                maxSize: draftSaveWarning.maxBytes != null ? formatBytes(draftSaveWarning.maxBytes) : undefined,
+                maxCount: draftSaveWarning.maxAttachments,
+              })}
+            </span>
+          </div>
         )}
 
         {attachments.length > 0 && (

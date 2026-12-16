@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "環境変数キー名（カンマ区切り）",
     "namePlaceholder": "サーバー名",
     "removedToast": "MCP サーバーを削除しました",
-    "transportLabel": "トランスポート"
+    "transportLabel": "トランスポート",
+    "lazySearchBadge": "オンデマンド遅延読み込み",
+    "lazySearchTooltip": "スキーマは折りたたまれており、コンテキスト節約のため tool_search でオンデマンド読み込みされます"
   },
   "skills": {
     "sectionTitle": "登録済み Skills",
@@ -1364,7 +1366,10 @@
     "mcpInput": "入力",
     "mcpOutput": "出力",
     "rejectBtn": "拒否",
-    "rejected": "拒否済み"
+    "rejected": "拒否済み",
+    "guardianSourceDeterministic": "決定論的ルール",
+    "guardianSourcePrewarmed": "プリウォーム Guardian",
+    "guardianSourceFallback": "安全フォールバック手動承認"
   },
   "shell": {
     "nativePromptWaiting": "システム確認を待機中…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "タイトル",
     "docKindUser": "ユーザー",
     "docKindAssistant": "アシスタント"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "ディスク上のファイルが見つかりません。削除するか再添付してください",
+    "reattachBtn": "再添付",
+    "textTooLargeWarning": "下書きが {{maxSize}} の保存上限を超えています。自動保存を再開するには本文を短くしてください。",
+    "stashedTooLargeWarning": "一時退避した下書きが {{maxSize}} の保存上限を超えています。自動保存を再開するには短くしてください。",
+    "combinedTooLargeWarning": "下書きと退避テキストの合計が {{maxSize}} の上限を超えています。自動保存を再開するにはテキストを減らしてください。",
+    "tooManyAttachmentsWarning": "下書きの添付ファイルが上限（{{maxCount}}件）を超えています。自動保存を再開するには不要な添付を削除してください。",
+    "invalidControlCharsWarning": "下書きに未対応の制御文字が含まれています。自動保存を再開するには削除してください。"
   }
 }

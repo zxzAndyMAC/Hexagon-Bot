@@ -1,7 +1,7 @@
 // D38 Direct Native/Browser Multi-File & Folder Attachment Utilities + Safe ObjectURL Lifecycle.
 // Unified contract limits: images (<=20 MiB, max 10), documents/code (<=10 MiB, 200 KiB text preview),
 // folders (<=500 files / <=512 entries / <=32 KiB snapshot), avatar (<=2 MiB), max 20 total, dedup & non-silent skips.
-import type { AttachmentToken, MessageAttachment, Sha256Hex } from '@hexagon/protocol-ts'
+import type { AttachmentKind, AttachmentToken, MessageAttachment, Sha256Hex } from '@hexagon/protocol-ts'
 import { formatBytes } from './formatBytes'
 import {
   createTrackedObjectUrl,
@@ -38,6 +38,16 @@ export interface RichComposerAttachment {
   sizeBytes: number
   /** Host-minted single-use staging token (sent via `SendMessage.attachment_tokens`, NEVER as inline `staged_asset`). */
   attachmentToken?: AttachmentToken
+  /** Content-addressed SHA-256 attachment ID persisted in daemon SQLite `session_drafts`. */
+  persistedAttachmentId?: string
+  /** True when daemon `GetSessionDraft` detected the backing blob is missing or size-mismatched on disk. */
+  missingOnDisk?: boolean
+  /** Original protocol attachment kind (`image` | `document` | `folder`) when hydrated from daemon draft. */
+  assetKind?: AttachmentKind
+  width?: number
+  height?: number
+  folderFileCount?: number
+  folderTruncated?: boolean
   /** Content-addressed preview thumbnail hash fetched lazily via `ReadAttachmentPreview`. */
   previewHash?: Sha256Hex | null
   previewDataUrl?: string

@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "Noms de clés env (virgules)",
     "namePlaceholder": "Nom du serveur",
     "removedToast": "Serveur MCP supprimé",
-    "transportLabel": "Transport"
+    "transportLabel": "Transport",
+    "lazySearchBadge": "Recherche d’outils à la demande",
+    "lazySearchTooltip": "Les schémas sont repliés et chargés à la demande via tool_search pour préserver la fenêtre de contexte"
   },
   "skills": {
     "sectionTitle": "Skills enregistrées",
@@ -1364,7 +1366,10 @@
     "mcpInput": "Entrée",
     "mcpOutput": "Sortie",
     "rejectBtn": "Rejeter",
-    "rejected": "Rejeté"
+    "rejected": "Rejeté",
+    "guardianSourceDeterministic": "Règle déterministe",
+    "guardianSourcePrewarmed": "Guardian préchauffé",
+    "guardianSourceFallback": "Repli sécurisé vers approbation manuelle"
   },
   "shell": {
     "nativePromptWaiting": "En attente de confirmation système…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "Titre",
     "docKindUser": "Utilisateur",
     "docKindAssistant": "Assistant"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "Fichier introuvable sur le disque ; supprimez-le ou joignez-le à nouveau",
+    "reattachBtn": "Joindre à nouveau",
+    "textTooLargeWarning": "Le brouillon dépasse la limite de sauvegarde de {{maxSize}}. Réduisez le texte pour reprendre l’enregistrement automatique.",
+    "stashedTooLargeWarning": "Le brouillon mis de côté dépasse la limite de {{maxSize}}. Raccourcissez-le pour reprendre l’enregistrement automatique.",
+    "combinedTooLargeWarning": "Le brouillon et le texte mis de côté dépassent ensemble {{maxSize}}. Réduisez le texte pour reprendre l’enregistrement automatique.",
+    "tooManyAttachmentsWarning": "Le brouillon dépasse la limite de {{maxCount}} pièces jointes. Supprimez les fichiers en trop pour reprendre l’enregistrement automatique.",
+    "invalidControlCharsWarning": "Le brouillon contient des caractères de contrôle non pris en charge. Supprimez-les pour reprendre l’enregistrement automatique."
   }
 }

@@ -30,6 +30,7 @@ import { SplitChatPane } from '@/components/chat/SplitChatPane'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
 
 type ComposerPopover = 'target' | 'workspace' | 'backend' | null
+const UNBOUND_WORKSPACE = { kind: 'unbound' as const }
 
 export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const { t } = useTranslation()
@@ -94,17 +95,28 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const folderInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const [openComposerPopover, setOpenComposerPopoverState] = useState<ComposerPopover>(null)
+  const [popoverState, setPopoverState] = useState<{ kind: ComposerPopover; seq: number }>({ kind: null, seq: 0 })
+  const openComposerPopover: ComposerPopover =
+    workspacePopoverRequestSeq > 0 && popoverState.seq !== workspacePopoverRequestSeq
+      ? 'workspace'
+      : popoverState.kind
   const openComposerPopoverRef = useRef<ComposerPopover>(null)
   const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const setComposerPopover = useCallback((next: ComposerPopover) => {
-    openComposerPopoverRef.current = next
-    setOpenComposerPopoverState(next)
-  }, [])
+  useEffect(() => {
+    openComposerPopoverRef.current = openComposerPopover
+  }, [openComposerPopover])
+
+  const setComposerPopover = useCallback(
+    (next: ComposerPopover) => {
+      openComposerPopoverRef.current = next
+      setPopoverState({ kind: next, seq: workspacePopoverRequestSeq })
+    },
+    [workspacePopoverRequestSeq],
+  )
 
   const handlePopoverCloseAutoFocus = useCallback((e: Event) => {
     if (openComposerPopoverRef.current !== null) e.preventDefault()
@@ -126,7 +138,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const backendOverride = activeSessionId ? overrideBackendBySession[activeSessionId] : null
 
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
-  const workspace = snapshot?.summary.workspace ?? { kind: 'unbound' as const }
+  const workspace = snapshot?.summary.workspace ?? UNBOUND_WORKSPACE
   const target = snapshot?.summary.target
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
   const sessionTitle = snapshot?.summary.title ?? activeSessionSummary?.title ?? t('sidebar.newChat')
@@ -193,10 +205,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     textareaRef.current?.focus()
   }, [activeSessionId, composerFocusSeq])
 
-  useEffect(() => {
-    if (workspacePopoverRequestSeq > 0) setComposerPopover('workspace')
-  }, [workspacePopoverRequestSeq, setComposerPopover])
-
   useEffect(() => () => { if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current) }, [])
 
   const trustedWorkspaces = useMemo(
@@ -262,9 +270,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const handleSend = async (explicitText?: string, mentions: BotId[] = []) => {
     if (!activeSessionId) return
-    const hasPayload = draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || richAttachments.length > 0
+    const hasSendableRich = richAttachments.some((a) => !a.missingOnDisk)
+    const hasPayload = draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRich
     if (explicitText === undefined && !hasPayload) return
-    if (explicitText === undefined && liveTurn && (draft.trim().length > 0 || pastedSnippets.length > 0) && attachments.length === 0 && richAttachments.length === 0) {
+    if (explicitText === undefined && liveTurn && (draft.trim().length > 0 || pastedSnippets.length > 0) && attachments.length === 0 && !hasSendableRich) {
       const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
       if (enqueueComposerMessage(activeSessionId, composed, mentions)) clearPastedSnippets(activeSessionId)
       return

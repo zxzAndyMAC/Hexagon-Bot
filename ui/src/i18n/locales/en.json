@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "Env key names (comma-separated)",
     "namePlaceholder": "Server name",
     "removedToast": "MCP server removed",
-    "transportLabel": "Transport"
+    "transportLabel": "Transport",
+    "lazySearchBadge": "Lazy tool search",
+    "lazySearchTooltip": "Schemas are folded and loaded on demand via tool_search to keep prompt context compact"
   },
   "skills": {
     "sectionTitle": "Registered Skills",
@@ -1364,7 +1366,10 @@
     "mcpInput": "Input",
     "mcpOutput": "Output",
     "rejectBtn": "Reject",
-    "rejected": "Rejected"
+    "rejected": "Rejected",
+    "guardianSourceDeterministic": "Deterministic rule",
+    "guardianSourcePrewarmed": "Pre-warmed Guardian",
+    "guardianSourceFallback": "Fail-closed fallback"
   },
   "shell": {
     "nativePromptWaiting": "Waiting for macOS confirmation…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "Title",
     "docKindUser": "User",
     "docKindAssistant": "Assistant"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "File is missing on disk; remove or re-attach",
+    "reattachBtn": "Re-attach",
+    "textTooLargeWarning": "Draft exceeds the {{maxSize}} sync limit. Trim text to resume automatic saving.",
+    "stashedTooLargeWarning": "Stashed draft exceeds the {{maxSize}} sync limit. Shorten it to resume automatic saving.",
+    "combinedTooLargeWarning": "Combined draft and stashed text exceed the {{maxSize}} sync limit. Trim text to resume automatic saving.",
+    "tooManyAttachmentsWarning": "Draft exceeds the {{maxCount}} attachment sync limit. Remove extra attachments to resume automatic saving.",
+    "invalidControlCharsWarning": "Draft contains unsupported control characters. Remove them to resume automatic saving."
   }
 }

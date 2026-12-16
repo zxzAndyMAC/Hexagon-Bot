@@ -144,6 +144,13 @@ export interface PendingDiffAnnotation {
   ref: DiffAnnotationRef
 }
 
+export interface DraftSaveWarning {
+  code: 'text_too_large' | 'stashed_too_large' | 'combined_too_large' | 'too_many_attachments' | 'invalid_control_chars'
+  messageKey: string
+  maxBytes?: number
+  maxAttachments?: number
+}
+
 export interface W3SliceHost {
   client: HexClient
   bots: Bot[]
@@ -430,6 +437,7 @@ export interface ComposerQueueSlice {
   promptHistoryBySession: Record<SessionId, string[]>
   promptHistoryCursorBySession: Record<SessionId, number>
   stashedDraftBySession: Record<SessionId, string | null>
+  draftSaveWarningBySession: Record<SessionId, DraftSaveWarning | null>
   lastSteerOutcomeBySession: Record<SessionId, SteerOutcomeRecord | null>
   steeringInFlightBySession: Record<SessionId, boolean>
 
@@ -439,6 +447,16 @@ export interface ComposerQueueSlice {
   clearCompletedWhileSteering: (sessionId: SessionId) => void
   clearQueueDispatchGuards: () => void
   resetComposerQueueTransient: () => void
+  hydrateSessionDraft: (sessionId: SessionId) => Promise<void>
+  onSessionDraftMutated: (sessionId: SessionId, source?: 'text' | 'stash' | 'attachments') => void
+  flushPendingDraftSave: (sessionId: SessionId) => Promise<void>
+  prepareSessionDraftForSend: (sessionId: SessionId) => Promise<void>
+  onSessionDraftSendOptimisticClear: (sessionId: SessionId) => void
+  onSessionDraftSendAccepted: (sessionId: SessionId) => void
+  onSessionDraftSendFailed: (sessionId: SessionId, restoredDraft: string) => void
+  clearSessionDraftPersistence: (sessionId: SessionId) => void
+  migrateSessionDraftPersistence: (fromSessionId: SessionId, toSessionId: SessionId, carriedDraft: string) => void
+  resetDraftPersistenceTransient: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
   removeQueuedMessage: (sessionId: SessionId, id: string) => void
   editQueuedMessage: (sessionId: SessionId, id: string) => string | null

@@ -10,12 +10,14 @@ import { Folder, X } from 'lucide-react'
 import type { RichComposerAttachment } from '@/lib/attachments'
 import type { RejectedAttachmentNotice } from '@/stores/w3Types'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
+import { MissingDraftAttachmentAlert } from './MissingDraftAttachmentAlert'
 
 export function ComposerAttachmentTray({
   attachments,
   activeMediaBatchId = null,
   rejectedNotices = [],
   onRemove,
+  onReattachMissing,
   onPreviewText,
   onCancelMediaBatch,
   onDismissRejection,
@@ -24,12 +26,15 @@ export function ComposerAttachmentTray({
   activeMediaBatchId?: string | null
   rejectedNotices?: RejectedAttachmentNotice[]
   onRemove: (id: string) => void
+  onReattachMissing?: (att: RichComposerAttachment) => void
   onPreviewText: (virtualPath: string, content: string) => void
   onCancelMediaBatch?: () => void
   onDismissRejection?: (id: string) => void
 }) {
   const { t } = useTranslation()
   const [lightboxImg, setLightboxImg] = useState<RichComposerAttachment | null>(null)
+  const missingAttachments = attachments.filter((a) => Boolean(a.missingOnDisk))
+  const presentAttachments = attachments.filter((a) => !a.missingOnDisk)
 
   if (attachments.length === 0 && !activeMediaBatchId && rejectedNotices.length === 0) return null
 
@@ -98,9 +103,17 @@ export function ComposerAttachmentTray({
           </div>
         )}
 
-        {attachments.length > 0 && (
+        {missingAttachments.length > 0 && (
+          <MissingDraftAttachmentAlert
+            attachments={missingAttachments}
+            onRemove={onRemove}
+            onReattach={onReattachMissing}
+          />
+        )}
+
+        {presentAttachments.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5">
-            {attachments.map((att) => {
+            {presentAttachments.map((att) => {
               if (att.kind === 'image' && att.previewDataUrl) {
                 return (
                   <div

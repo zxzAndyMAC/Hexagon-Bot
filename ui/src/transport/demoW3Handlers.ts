@@ -34,6 +34,7 @@ import {
 } from '@hexagon/protocol-ts'
 import { applyDemoPromptCacheDefaults, applyDemoSteerCapabilityDefaults, demoSha256Hex } from './demoW3Seed'
 import { DemoW33aController } from './demoW33a'
+import { DemoW33bController } from './demoW33b'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -89,6 +90,7 @@ export class DemoW3Controller {
   private previewBlobs = new Map<Sha256Hex, { mimeType: string; bytes: Uint8Array }>()
   private readonly host: DemoW3HostContext
   public readonly w33a: DemoW33aController
+  public readonly w33b: DemoW33bController
 
   constructor(host: DemoW3HostContext) {
     this.host = host
@@ -101,6 +103,14 @@ export class DemoW3Controller {
       requireSession: host.requireSession,
       emit: host.emit,
       nextStreamSeq: host.nextStreamSeq,
+    })
+    this.w33b = new DemoW33bController({
+      sessions: host.sessions,
+      mcpServers: host.mcpServers,
+      stagedTokens: this.stagedTokens,
+      nextId: host.nextId,
+      nowMs: host.nowMs,
+      requireSession: host.requireSession,
     })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
@@ -151,9 +161,15 @@ export class DemoW3Controller {
     }
   }
 
-  /** Consumes host-minted composer attachment tokens and returns authoritative `staged_asset` entries. */
+  /** Consumes host-minted or draft-persisted resend attachment tokens and returns authoritative `staged_asset` entries. */
   consumeComposerTokens(sessionId: SessionId, tokens: AttachmentToken[]): MessageAttachment[] {
-    return demoConsumeComposerTokens(this.tokenHost(), sessionId, tokens)
+    const out: MessageAttachment[] = []
+    for (const tok of tokens) {
+      const fromResend = this.w33b.consumeResendToken(sessionId, tok)
+      if (fromResend) out.push(fromResend)
+      else out.push(...demoConsumeComposerTokens(this.tokenHost(), sessionId, [tok]))
+    }
+    return out
   }
 
   /** Handles Wave 3.2A / D41 queries; returns `null` when unhandled so DemoTransport continues. */
@@ -208,7 +224,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return null
+        return this.w33b.handleQuery(req)
     }
   }
 
@@ -573,7 +589,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33a.handleCommand(req)
+        return this.w33b.handleCommand(req) ?? this.w33a.handleCommand(req)
     }
   }
 

@@ -746,7 +746,9 @@
     "envKeysPlaceholder": "環境變數鍵名（逗號分隔）",
     "namePlaceholder": "服務名稱",
     "removedToast": "已移除 MCP 服務",
-    "transportLabel": "傳輸方式"
+    "transportLabel": "傳輸方式",
+    "lazySearchBadge": "按需懶載入",
+    "lazySearchTooltip": "工具定義已折疊，按需透過 tool_search 檢索載入以節省上下文視窗"
   },
   "skills": {
     "sectionTitle": "已註冊 Skills 能力索引",
@@ -1364,7 +1366,10 @@
     "mcpInput": "輸入",
     "mcpOutput": "輸出",
     "rejectBtn": "拒絕",
-    "rejected": "已拒絕"
+    "rejected": "已拒絕",
+    "guardianSourceDeterministic": "確定性規則",
+    "guardianSourcePrewarmed": "預熱 Guardian",
+    "guardianSourceFallback": "安全回退人工審批"
   },
   "shell": {
     "nativePromptWaiting": "正在等待系統確認…",
@@ -1389,5 +1394,14 @@
     "docKindTitle": "標題",
     "docKindUser": "使用者",
     "docKindAssistant": "助手"
+  },
+  "composerDraft": {
+    "missingOnDiskHint": "磁碟檔案已遺失，請移除或重新附加",
+    "reattachBtn": "重新附加",
+    "textTooLargeWarning": "草稿正文超出 {{maxSize}} 持久化上限，請精簡文字以恢復自動儲存。",
+    "stashedTooLargeWarning": "暫存草稿超出 {{maxSize}} 持久化上限，請精簡內容以恢復自動儲存。",
+    "combinedTooLargeWarning": "草稿與暫存文字合計超出 {{maxSize}} 上限，請精簡文字以恢復自動儲存。",
+    "tooManyAttachmentsWarning": "草稿附件數量超出 {{maxCount}} 個上限，請移除多餘附件以恢復自動儲存。",
+    "invalidControlCharsWarning": "草稿包含不支援的控制字元，請清理後恢復自動儲存。"
   }
 }
