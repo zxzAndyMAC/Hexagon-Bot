@@ -7,6 +7,7 @@ mod composer;
 mod enrollment;
 mod events;
 mod files;
+mod guide_session;
 mod host;
 mod invoke;
 mod links;
@@ -83,6 +84,7 @@ struct Desktop {
     notifications: native::Notifications,
     tray: tray::Tray,
     voice: voice::VoiceState,
+    guide: guide_session::GuideSessionManager,
     cancellations: Arc<Semaphore>,
     execution: Arc<Semaphore>,
     queries: Arc<Semaphore>,
@@ -110,6 +112,7 @@ impl Desktop {
             notifications: Default::default(),
             tray: Default::default(),
             voice: Default::default(),
+            guide: Default::default(),
             cancellations: Arc::new(Semaphore::new(1)),
             streams: Default::default(),
             // W1A accepts 32 connections. Leave space for 12 streams,
@@ -567,6 +570,7 @@ fn main() -> tauri::Result<()> {
                 if !ready {
                     audio::stop_all();
                     state.voice.clear_inflight();
+                    state.guide.close_all();
                     state.clear_prepared_upgrade();
                     if state.navigate() {
                         #[cfg(target_os = "macos")]
@@ -595,6 +599,7 @@ fn main() -> tauri::Result<()> {
             let state = app.state::<Desktop>();
             audio::stop_all();
             state.voice.clear_inflight();
+            state.guide.close_all();
             state.host.begin_close();
             state.shortcut.release(app);
             tauri::async_runtime::block_on(async {
