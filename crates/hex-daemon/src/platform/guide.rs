@@ -63,6 +63,7 @@ impl Guide {
         Ok(self.master.write(input)?)
     }
     pub fn stop(&mut self) -> StopReport {
+        super::probe::invalidate_cache();
         self.run.stop()
     }
 }
@@ -70,16 +71,15 @@ impl Guide {
 impl Host<'_> {
     pub fn login(&self, agent: &AgentRef, permit: Permit) -> Result<Guide> {
         let args: &[&str] = match agent.agent() {
-            Agent::Codex | Agent::Devin => &["login"],
+            Agent::Codex | Agent::Devin | Agent::Agy => &["login"],
             Agent::Claude | Agent::OpenCode => &["auth", "login"],
-            _ => return Err(Error::Denied),
+            Agent::Gemini => &[],
         };
-        let mut cmd = command(agent.path());
+        let mut cmd = agent.command()?;
         cmd.args(args).current_dir("/");
         if let Some(home) = std::env::var_os("HOME") {
             cmd.env("HOME", home);
         }
-        agent.recheck()?;
         self.gate
             .consume(self.session, agent.id(), Op::Login, permit)?;
         Guide::open(&mut cmd)

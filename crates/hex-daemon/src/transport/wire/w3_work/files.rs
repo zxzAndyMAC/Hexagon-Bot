@@ -280,13 +280,7 @@ impl Root {
     pub fn check(&self, db: &Connection) -> Result<()> {
         workspace::check_session(db, self.session.as_str(), &self.scope)?;
         turns::admission::open(db, &self.generation)?;
-        if !workspace::selected(db, &self.scope, &self.generation, &self.directory)?
-            || db.query_row(
-                "SELECT count(*) FROM workspace_paths WHERE generation=?",
-                [&self.generation],
-                |r| r.get::<_, u32>(0),
-            )? != 1
-        {
+        if !workspace::selected(db, &self.scope, &self.generation, &self.directory)? {
             return Err(Error::Denied);
         }
         Ok(())

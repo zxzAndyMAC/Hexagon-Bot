@@ -24,6 +24,7 @@ use tokio::{
 };
 mod gemini;
 mod prepare;
+mod trust;
 #[cfg(test)]
 pub(super) use prepare::reserve_all;
 
@@ -67,6 +68,12 @@ fn check_launcher(file: &mut File, mode: u32) -> Result<()> {
     Ok(())
 }
 
+struct VerifiedSpec {
+    home: Option<PathBuf>,
+    expected_sha256: hex_core::ContentDigest,
+    node: Option<trust::VerifiedNode>,
+}
+
 /// The host verifies the installation fingerprint/version before binding.
 /// Only fixed local user installations and fixed commands are supported.
 pub struct Installation {
@@ -74,6 +81,7 @@ pub struct Installation {
     path: PathBuf,
     identity: (u64, u64, i64, i64),
     selection: Vec<String>,
+    verified: Option<VerifiedSpec>,
     #[cfg(test)]
     pub(super) before_ready: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -104,6 +112,72 @@ impl Installation {
     }
     pub fn agy() -> Result<Self> {
         Self::pin(Engine::Agy)
+    }
+    /// Bind a daemon-verified executable inside the controlled trust roots.
+    /// `engine` must be `"codex"`, `"claude"`, `"gemini"`, or `"agy"`.
+    pub fn from_verified_path(
+        engine: &str,
+        canonical_path: PathBuf,
+        expected_sha256: hex_core::ContentDigest,
+        verified_node: Option<(PathBuf, hex_core::ContentDigest)>,
+    ) -> Result<Self> {
+        let home = std::env::home_dir().ok_or(Denied)?;
+        Self::from_verified_path_in(
+            engine,
+            home,
+            false,
+            canonical_path,
+            expected_sha256,
+            verified_node,
+        )
+    }
+    /// Bind a daemon-verified executable against an explicit host home directory.
+    pub fn from_verified_path_with_home(
+        engine: &str,
+        home: PathBuf,
+        canonical_path: PathBuf,
+        expected_sha256: hex_core::ContentDigest,
+        verified_node: Option<(PathBuf, hex_core::ContentDigest)>,
+    ) -> Result<Self> {
+        Self::from_verified_path_in(
+            engine,
+            home,
+            true,
+            canonical_path,
+            expected_sha256,
+            verified_node,
+        )
+    }
+    fn from_verified_path_in(
+        engine: &str,
+        home: PathBuf,
+        pin_home: bool,
+        canonical_path: PathBuf,
+        expected_sha256: hex_core::ContentDigest,
+        verified_node: Option<(PathBuf, hex_core::ContentDigest)>,
+    ) -> Result<Self> {
+        let parsed = match engine {
+            "codex" => Engine::Codex,
+            "claude" => Engine::Claude,
+            "gemini" => Engine::Gemini,
+            "agy" => Engine::Agy,
+            _ => return Err(Denied),
+        };
+        let node_ref = verified_node.as_ref().map(|(p, h)| (p.as_path(), *h));
+        let verified = trust::verify_path(&home, &canonical_path, expected_sha256, node_ref)?;
+        Ok(Self {
+            engine: parsed,
+            path: canonical_path,
+            identity: verified.identity,
+            selection: Vec::new(),
+            verified: Some(VerifiedSpec {
+                home: pin_home.then_some(home),
+                expected_sha256,
+                node: verified.node,
+            }),
+            #[cfg(test)]
+            before_ready: None,
+        })
     }
     fn pin(engine: Engine) -> Result<Self> {
         Self::pin_in(engine, &std::env::home_dir().ok_or(Denied)?)
@@ -157,6 +231,7 @@ impl Installation {
             path,
             identity: identity(&meta),
             selection: Vec::new(),
+            verified: None,
             #[cfg(test)]
             before_ready: None,
         })
@@ -178,6 +253,7 @@ impl Installation {
             return Err(Denied);
         }
         if self.engine == Engine::Claude
+            && self.verified.is_none()
             && !self.path.ends_with("bin/claude")
             && self.path.file_name() != Some(target.version.as_ref())
         {
@@ -222,14 +298,44 @@ impl Installation {
         cwd: &Path,
         cli: Option<CliVersion>,
     ) -> Result<(Command, Option<gemini::Policy>)> {
-        let now = Self::pin_in(self.engine, home)?;
-        if self.path != now.path || self.identity != now.identity || !cwd.is_absolute() {
+        if !cwd.is_absolute() {
             return Err(Denied);
         }
-        let mut cmd = Command::new(&self.path);
+        let mut cmd = if let Some(spec) = &self.verified {
+            let effective_home = spec.home.as_deref().unwrap_or(home);
+            let node_ref = spec.node.as_ref().map(|n| (n.path.as_path(), n.sha256));
+            let rechecked =
+                trust::verify_path(effective_home, &self.path, spec.expected_sha256, node_ref)?;
+            if rechecked.identity != self.identity {
+                return Err(Denied);
+            }
+            match (&spec.node, &rechecked.node) {
+                (Some(expected), Some(actual)) => {
+                    if actual.path != expected.path || actual.identity != expected.identity {
+                        return Err(Denied);
+                    }
+                    let mut c = Command::new(&expected.path);
+                    c.arg(&self.path);
+                    c
+                }
+                (None, None) => Command::new(&self.path),
+                _ => return Err(Denied),
+            }
+        } else {
+            let now = Self::pin_in(self.engine, home)?;
+            if self.path != now.path || self.identity != now.identity {
+                return Err(Denied);
+            }
+            Command::new(&self.path)
+        };
+        let effective_home = self
+            .verified
+            .as_ref()
+            .and_then(|s| s.home.as_deref())
+            .unwrap_or(home);
         cmd.current_dir(cwd)
             .env_clear()
-            .env("HOME", home)
+            .env("HOME", effective_home)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("TMPDIR", std::env::temp_dir())
             .stdin(Stdio::piped())

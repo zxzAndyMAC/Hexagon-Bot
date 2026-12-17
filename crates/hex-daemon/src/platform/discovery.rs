@@ -1,20 +1,73 @@
 use crate::ids::BackendId;
 use crate::{Error, Result};
+use hex_core::ContentDigest;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::Read,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+type Identity = (u64, u64, i64, i64);
+
+const PACKAGE_ROOTS: [&str; 6] = [
+    "/opt/homebrew/bin",
+    "/opt/homebrew/Cellar",
+    "/opt/homebrew/lib/node_modules",
+    "/usr/local/bin",
+    "/usr/local/Cellar",
+    "/usr/local/lib/node_modules",
+];
+
+const PACKAGE_NODE_ROOTS: [&str; 4] = [
+    "/opt/homebrew/bin",
+    "/opt/homebrew/Cellar",
+    "/usr/local/bin",
+    "/usr/local/Cellar",
+];
+
+const USER_HOME_ROOTS: [&str; 7] = [
+    ".local/bin",
+    ".codex/packages/standalone",
+    ".local/share/claude/versions",
+    ".antigravity/antigravity/bin",
+    ".opencode/bin",
+    ".cargo/bin",
+    ".npm-global/bin",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustTier {
+    SignedMachO,
+    ControlledScript,
+    UserLocalUnsigned,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    UserHome,
+    PackageManager,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedNode {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: ContentDigest,
+    pub(crate) identity: Identity,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub enum Agent {
     Codex,
     Claude,
@@ -65,10 +118,24 @@ pub struct Pin {
     profile: BackendId,
     adapter: u32,
 }
+impl Pin {
+    pub(crate) fn fingerprint_bytes(&self) -> [u8; 32] {
+        self.fingerprint
+    }
+    pub(crate) fn profile(&self) -> BackendId {
+        self.profile
+    }
+}
+#[derive(Clone)]
 pub struct AgentRef {
     pub(super) path: PathBuf,
+    home: PathBuf,
     pin: Pin,
     id: Uuid,
+    trust_tier: TrustTier,
+    in_controlled_root: bool,
+    binary_sha256: ContentDigest,
+    verified_node: Option<VerifiedNode>,
 }
 impl AgentRef {
     pub fn pin(&self) -> Pin {
@@ -82,6 +149,30 @@ impl AgentRef {
     }
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    pub(crate) fn trust_tier(&self) -> TrustTier {
+        self.trust_tier
+    }
+    pub(crate) fn in_controlled_root(&self) -> bool {
+        self.in_controlled_root
+    }
+    pub(crate) fn binary_sha256(&self) -> ContentDigest {
+        self.binary_sha256
+    }
+    pub(crate) fn verified_node(&self) -> Option<&VerifiedNode> {
+        self.verified_node.as_ref()
+    }
+    pub(crate) fn command(&self) -> Result<Command> {
+        self.recheck()?;
+        let mut cmd = if let Some(node) = &self.verified_node {
+            let mut c = Command::new(&node.path);
+            c.arg(&self.path);
+            c
+        } else {
+            Command::new(&self.path)
+        };
+        cmd.env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        Ok(cmd)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,40 +220,479 @@ impl Inspection {
     }
 }
 
-fn fingerprint(path: &Path) -> Result<[u8; 32]> {
-    let mut file = File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.mode() & 0o111 == 0 || meta.mode() & 0o002 != 0 {
+fn identity(meta: &Metadata) -> Identity {
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+
+fn has_shims(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("shims"))
+    })
+}
+
+fn is_nvm_bin(path: &Path, home: &Path) -> bool {
+    let base = home.join(".nvm/versions/node");
+    let Ok(rel) = path.strip_prefix(&base) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    matches!(parts.next(), Some(Component::Normal(ver)) if !ver.is_empty())
+        && matches!(parts.next(), Some(Component::Normal(bin)) if bin == "bin")
+        && parts.next().is_some()
+}
+
+fn classify_controlled_root(canonical: &Path, home: &Path) -> Option<RootKind> {
+    if is_nvm_bin(canonical, home)
+        || USER_HOME_ROOTS
+            .iter()
+            .any(|rel| canonical.starts_with(home.join(rel)))
+    {
+        return Some(RootKind::UserHome);
+    }
+    if PACKAGE_ROOTS.iter().any(|root| canonical.starts_with(root)) {
+        return Some(RootKind::PackageManager);
+    }
+    None
+}
+
+fn classify_node_root(canonical: &Path, home: &Path) -> Option<RootKind> {
+    if is_nvm_bin(canonical, home) {
+        return Some(RootKind::UserHome);
+    }
+    if PACKAGE_NODE_ROOTS
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        return Some(RootKind::PackageManager);
+    }
+    None
+}
+
+fn check_chain(canonical: &Path, home: &Path, kind: RootKind) -> Result<()> {
+    if !canonical.is_absolute() || has_shims(canonical) {
         return Err(Error::Denied);
     }
+    let euid = nix::unistd::geteuid().as_raw();
+    let mut prefix = PathBuf::new();
+    for component in canonical.components() {
+        prefix.push(component.as_os_str());
+        let meta = prefix.symlink_metadata().map_err(|_| Error::Denied)?;
+        let uid = meta.uid();
+        let mode = meta.mode();
+        match kind {
+            RootKind::UserHome if prefix.starts_with(home) => {
+                if uid != euid || mode & 0o022 != 0 {
+                    return Err(Error::Denied);
+                }
+            }
+            RootKind::UserHome => {
+                let sticky_root = uid == 0 && mode & 0o1000 != 0;
+                if (uid != 0 && uid != euid) || (mode & 0o002 != 0 && !sticky_root) {
+                    return Err(Error::Denied);
+                }
+            }
+            RootKind::PackageManager => {
+                if (uid != 0 && uid != euid) || mode & 0o002 != 0 {
+                    return Err(Error::Denied);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn digest_from_ctx(ctx: Context) -> Result<ContentDigest> {
+    let bytes: [u8; 32] = ctx
+        .finish()
+        .as_ref()
+        .try_into()
+        .map_err(|_| Error::Invalid)?;
+    Ok(ContentDigest::from_bytes(bytes))
+}
+
+fn update_identity(ctx: &mut Context, id: Identity) {
+    // Pin dev + ino (stable across same-inode renames); live recheck() still enforces full ctime.
+    ctx.update(&id.0.to_be_bytes());
+    ctx.update(&id.1.to_be_bytes());
+}
+
+fn open_and_read_file(
+    path: &Path,
+    extra: Option<&mut Context>,
+) -> Result<(Identity, ContentDigest, Vec<u8>)> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Denied)?;
+    let meta = file.metadata().map_err(|_| Error::Denied)?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Err(Error::Denied);
+    }
+    let live = path.symlink_metadata().map_err(|_| Error::Denied)?;
+    if (live.dev(), live.ino()) != (meta.dev(), meta.ino())
+        || path.canonicalize().map_err(|_| Error::Denied)? != path
+    {
+        return Err(Error::Denied);
+    }
+    let before = identity(&meta);
     let mut hash = Context::new(&SHA256);
-    hash.update(&meta.dev().to_be_bytes());
-    hash.update(&meta.ino().to_be_bytes());
-    hash.update(path.as_os_str().as_bytes());
-    let mut buf = [0; 32768];
+    let mut header = Vec::new();
+    let mut buf = [0u8; 32768];
+    let mut extra = extra;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
+        if header.len() < 256 {
+            let take = (256 - header.len()).min(n);
+            header.extend_from_slice(&buf[..take]);
+        }
         hash.update(&buf[..n]);
+        if let Some(ctx) = extra.as_deref_mut() {
+            ctx.update(&buf[..n]);
+        }
     }
-    if !Command::new("/usr/bin/codesign")
+    if identity(&file.metadata().map_err(|_| Error::Denied)?) != before {
+        return Err(Error::Denied);
+    }
+    Ok((before, digest_from_ctx(hash)?, header))
+}
+
+fn is_native_binary(header: &[u8]) -> bool {
+    if cfg!(target_os = "macos") {
+        header.len() >= 4
+            && matches!(
+                &header[..4],
+                b"\xcf\xfa\xed\xfe" | b"\xca\xfe\xba\xbe" | b"\xca\xfe\xba\xbf"
+            )
+    } else {
+        header.starts_with(b"\x7fELF")
+    }
+}
+
+fn shebang_line(header: &[u8]) -> Option<&str> {
+    let rest = header.strip_prefix(b"#!")?;
+    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end])
+        .ok()
+        .map(|s| s.trim_end_matches('\r').trim())
+}
+
+enum ShebangKind<'a> {
+    EnvNode,
+    ExplicitNode(&'a Path),
+    SystemShell,
+}
+
+fn classify_shebang(header: &[u8]) -> Option<ShebangKind<'_>> {
+    let line = shebang_line(header)?;
+    let mut parts = line.split_ascii_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("/usr/bin/env"), Some("node"), _) => Some(ShebangKind::EnvNode),
+        (Some("/usr/bin/env"), Some("-S"), Some("node")) => Some(ShebangKind::EnvNode),
+        (Some("/bin/sh" | "/bin/bash"), _, _) => Some(ShebangKind::SystemShell),
+        (Some(prog), _, _) if Path::new(prog).file_name().is_some_and(|n| n == "node") => {
+            Some(ShebangKind::ExplicitNode(Path::new(prog)))
+        }
+        _ => None,
+    }
+}
+
+fn codesign_ok(path: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
         .arg(path)
         .env_clear()
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::null())
-        .status()?
-        .success()
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn resolve_controlled_node(
+    explicit: Option<&Path>,
+    home: &Path,
+    pin_ctx: &mut Context,
+) -> Result<VerifiedNode> {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p.to_path_buf());
+    } else {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
+        candidates.push(PathBuf::from("/usr/local/bin/node"));
+        if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
+            let mut nvm: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin/node"))
+                .collect();
+            nvm.sort();
+            nvm.reverse();
+            candidates.extend(nvm);
+        }
+    }
+    for candidate in candidates {
+        if has_shims(&candidate) {
+            continue;
+        }
+        let Ok(canonical) = candidate.canonicalize() else {
+            continue;
+        };
+        let Some(kind) = classify_node_root(&canonical, home) else {
+            continue;
+        };
+        if check_chain(&canonical, home, kind).is_err() {
+            continue;
+        }
+        let mut node_ctx = pin_ctx.clone();
+        let Ok((id, sha256, header)) = open_and_read_file(&canonical, Some(&mut node_ctx)) else {
+            continue;
+        };
+        if !is_native_binary(&header) {
+            continue;
+        }
+        *pin_ctx = node_ctx;
+        return Ok(VerifiedNode {
+            path: canonical,
+            sha256,
+            identity: id,
+        });
+    }
+    Err(Error::Denied)
+}
+
+#[derive(Clone)]
+struct VerifiedCandidate {
+    fingerprint: [u8; 32],
+    identity: Identity,
+    trust_tier: TrustTier,
+    in_controlled_root: bool,
+    binary_sha256: ContentDigest,
+    verified_node: Option<VerifiedNode>,
+}
+
+type VerifyKey = (Agent, PathBuf, Identity, u64, u32, bool);
+type VerifySlot = Arc<OnceLock<Option<VerifiedCandidate>>>;
+static VERIFY_CACHE: OnceLock<Mutex<HashMap<VerifyKey, VerifySlot>>> = OnceLock::new();
+
+fn stat_executable_nofollow(path: &Path) -> Result<(Identity, u64, u32, [u8; 4])> {
+    let mut file = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Denied)?;
+    let meta = file.metadata().map_err(|_| Error::Denied)?;
+    if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        return Err(Error::Denied);
+    }
+    let live = path.symlink_metadata().map_err(|_| Error::Denied)?;
+    if (live.dev(), live.ino()) != (meta.dev(), meta.ino())
+        || path.canonicalize().map_err(|_| Error::Denied)? != path
     {
         return Err(Error::Denied);
     }
-    hash.finish()
-        .as_ref()
-        .try_into()
-        .map_err(|_| Error::Invalid)
+    let mut magic = [0u8; 4];
+    let _ = file.read(&mut magic);
+    Ok((identity(&meta), meta.len(), meta.mode(), magic))
+}
+
+fn verify_candidate_uncached(
+    agent: Agent,
+    home: &Path,
+    canonical: &Path,
+    in_controlled_root: bool,
+    magic: [u8; 4],
+) -> Result<VerifiedCandidate> {
+    let native_hint = is_native_binary(&magic);
+    let mut pin_ctx = Context::new(&SHA256);
+    let (read_res, signed) = std::thread::scope(|scope| {
+        let cs = native_hint.then(|| scope.spawn(|| codesign_ok(canonical)));
+        let read_res = open_and_read_file(canonical, Some(&mut pin_ctx));
+        let signed = cs.and_then(|h| h.join().ok()).unwrap_or(false);
+        (read_res, signed)
+    });
+    let (id, binary_sha256, header) = read_res?;
+
+    if is_native_binary(&header) {
+        let signed = if native_hint {
+            signed
+        } else {
+            codesign_ok(canonical)
+        };
+        if signed {
+            update_identity(&mut pin_ctx, id);
+            pin_ctx.update(canonical.as_os_str().as_bytes());
+            let fp: [u8; 32] = pin_ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            return Ok(VerifiedCandidate {
+                fingerprint: fp,
+                identity: id,
+                trust_tier: TrustTier::SignedMachO,
+                in_controlled_root,
+                binary_sha256,
+                verified_node: None,
+            });
+        }
+        if agent == Agent::OpenCode
+            && in_controlled_root
+            && canonical.starts_with(home.join(".opencode/bin"))
+        {
+            pin_ctx.update(b"hex-user-local-unsigned-v1");
+            update_identity(&mut pin_ctx, id);
+            pin_ctx.update(canonical.as_os_str().as_bytes());
+            let fp: [u8; 32] = pin_ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            return Ok(VerifiedCandidate {
+                fingerprint: fp,
+                identity: id,
+                trust_tier: TrustTier::UserLocalUnsigned,
+                in_controlled_root: true,
+                binary_sha256,
+                verified_node: None,
+            });
+        }
+        return Err(Error::Denied);
+    }
+
+    if !in_controlled_root {
+        return Err(Error::Denied);
+    }
+
+    match classify_shebang(&header) {
+        Some(ShebangKind::EnvNode) => {
+            let node = resolve_controlled_node(None, home, &mut pin_ctx)?;
+            pin_ctx.update(b"hex-script-node-v1");
+            update_identity(&mut pin_ctx, id);
+            update_identity(&mut pin_ctx, node.identity);
+            pin_ctx.update(canonical.as_os_str().as_bytes());
+            pin_ctx.update(node.path.as_os_str().as_bytes());
+            let fp: [u8; 32] = pin_ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            Ok(VerifiedCandidate {
+                fingerprint: fp,
+                identity: id,
+                trust_tier: TrustTier::ControlledScript,
+                in_controlled_root: true,
+                binary_sha256,
+                verified_node: Some(node),
+            })
+        }
+        Some(ShebangKind::ExplicitNode(node_path)) => {
+            let node = resolve_controlled_node(Some(node_path), home, &mut pin_ctx)?;
+            pin_ctx.update(b"hex-script-node-v1");
+            update_identity(&mut pin_ctx, id);
+            update_identity(&mut pin_ctx, node.identity);
+            pin_ctx.update(canonical.as_os_str().as_bytes());
+            pin_ctx.update(node.path.as_os_str().as_bytes());
+            let fp: [u8; 32] = pin_ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            Ok(VerifiedCandidate {
+                fingerprint: fp,
+                identity: id,
+                trust_tier: TrustTier::ControlledScript,
+                in_controlled_root: true,
+                binary_sha256,
+                verified_node: Some(node),
+            })
+        }
+        Some(ShebangKind::SystemShell) => {
+            pin_ctx.update(b"hex-script-shell-v1");
+            update_identity(&mut pin_ctx, id);
+            pin_ctx.update(canonical.as_os_str().as_bytes());
+            let fp: [u8; 32] = pin_ctx
+                .finish()
+                .as_ref()
+                .try_into()
+                .map_err(|_| Error::Invalid)?;
+            Ok(VerifiedCandidate {
+                fingerprint: fp,
+                identity: id,
+                trust_tier: TrustTier::ControlledScript,
+                in_controlled_root: true,
+                binary_sha256,
+                verified_node: None,
+            })
+        }
+        None => Err(Error::Denied),
+    }
+}
+
+fn verify_candidate(
+    agent: Agent,
+    home: &Path,
+    canonical: &Path,
+    allow_legacy_signed_home: bool,
+) -> Result<VerifiedCandidate> {
+    let controlled = classify_controlled_root(canonical, home);
+    let (kind, in_controlled_root) = match controlled {
+        Some(k) => (k, true),
+        None if allow_legacy_signed_home && canonical.starts_with(home) => {
+            (RootKind::UserHome, false)
+        }
+        None => return Err(Error::Denied),
+    };
+    check_chain(canonical, home, kind)?;
+    let (id, len, mode, magic) = stat_executable_nofollow(canonical)?;
+    let key = (
+        agent,
+        canonical.to_path_buf(),
+        id,
+        len,
+        mode,
+        in_controlled_root,
+    );
+    let store = VERIFY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let slot = store
+        .lock()
+        .ok()
+        .map(|mut map| {
+            if map.len() >= 64 && !map.contains_key(&key) {
+                map.clear();
+            }
+            Arc::clone(map.entry(key.clone()).or_default())
+        })
+        .unwrap_or_default();
+    let cached = slot
+        .get_or_init(|| {
+            verify_candidate_uncached(agent, home, canonical, in_controlled_root, magic).ok()
+        })
+        .clone();
+    let Some(cand) = cached else {
+        return Err(Error::Denied);
+    };
+    if let Some(node) = &cand.verified_node {
+        let node_ok = classify_node_root(&node.path, home).is_some_and(|nk| {
+            check_chain(&node.path, home, nk).is_ok()
+                && stat_executable_nofollow(&node.path)
+                    .is_ok_and(|(nid, _, _, _)| nid == node.identity)
+        });
+        if !node_ok {
+            if let Ok(mut map) = store.lock() {
+                map.remove(&key);
+            }
+            return verify_candidate_uncached(agent, home, canonical, in_controlled_root, magic);
+        }
+    }
+    Ok(cand)
 }
 
 /// The host supplies a trusted home and search path. No shell, shim,
@@ -178,19 +708,21 @@ pub fn inspect(
     if !home.is_absolute() {
         return Err(Error::Invalid);
     }
+    let canonical_home = home.canonicalize().map_err(|_| Error::Invalid)?;
     let mut dirs: Vec<_> = env::split_paths(path).filter(|p| p.is_absolute()).collect();
     let path_len = dirs.len();
     dirs.extend(
         [
             ".local/bin",
+            ".codex/packages/standalone/current/bin",
             ".cargo/bin",
             ".antigravity/antigravity/bin",
             ".opencode/bin",
             ".npm-global/bin",
         ]
-        .map(|d| home.join(d)),
+        .map(|d| canonical_home.join(d)),
     );
-    if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
+    if let Ok(entries) = fs::read_dir(canonical_home.join(".nvm/versions/node")) {
         let mut nvm = entries
             .flatten()
             .map(|e| e.path().join("bin"))
@@ -198,26 +730,38 @@ pub fn inspect(
         nvm.sort();
         dirs.extend(nvm);
     }
+    let local_bin = canonical_home.join(".local/bin");
     let mut seen = HashSet::new();
     let mut candidates = vec![];
     let mut blocked = false;
     let mut candidate_sources = vec![];
     for (index, dir) in dirs.into_iter().enumerate() {
-        let Ok(path) = dir.join(agent.binary()).canonicalize() else {
-            continue;
-        };
-        let Ok(m) = path.metadata() else { continue };
-        if !seen.insert((m.dev(), m.ino())) {
+        let raw_candidate = dir.join(agent.binary());
+        if raw_candidate.symlink_metadata().is_err() {
             continue;
         }
-        if !m.is_file() || path.components().any(|c| c.as_os_str() == "shims") {
+        if has_shims(&raw_candidate) {
             blocked = true;
             continue;
         }
-        let Ok(fingerprint) = fingerprint(&path) else {
+        let Ok(canonical) = raw_candidate.canonicalize() else {
+            continue;
+        };
+        if has_shims(&canonical) {
+            blocked = true;
+            continue;
+        }
+        let allow_legacy_signed_home =
+            dir == local_bin || (agent == Agent::Devin && index < path_len);
+        let Ok(verified) =
+            verify_candidate(agent, &canonical_home, &canonical, allow_legacy_signed_home)
+        else {
             blocked = true;
             continue;
         };
+        if !seen.insert((verified.identity.0, verified.identity.1)) {
+            continue;
+        }
         candidate_sources.push(if dir == Path::new("/opt/homebrew/bin") {
             CandidateSource::Homebrew
         } else if dir == Path::new("/usr/local/bin")
@@ -227,22 +771,27 @@ pub fn inspect(
             CandidateSource::System
         } else if index < path_len {
             CandidateSource::Path
-        } else if dir == home.join(".local/bin") {
+        } else if dir == local_bin {
             CandidateSource::LocalBin
-        } else if dir.starts_with(home.join(".nvm")) {
+        } else if dir.starts_with(canonical_home.join(".nvm")) {
             CandidateSource::Nvm
         } else {
             CandidateSource::UserTool
         });
         candidates.push(AgentRef {
-            path,
+            path: canonical,
+            home: canonical_home.clone(),
             pin: Pin {
                 agent,
                 profile,
                 adapter,
-                fingerprint,
+                fingerprint: verified.fingerprint,
             },
             id: Uuid::now_v7(),
+            trust_tier: verified.trust_tier,
+            in_controlled_root: verified.in_controlled_root,
+            binary_sha256: verified.binary_sha256,
+            verified_node: verified.verified_node,
         });
     }
     let selected = match pin {
@@ -291,8 +840,18 @@ pub fn inspect_system(
 }
 impl AgentRef {
     pub(super) fn recheck(&self) -> Result<()> {
-        if self.path.canonicalize()? != self.path
-            || fingerprint(&self.path)? != self.pin.fingerprint
+        if self.path.canonicalize()? != self.path {
+            return Err(Error::Denied);
+        }
+        let verified = verify_candidate(
+            self.pin.agent,
+            &self.home,
+            &self.path,
+            !self.in_controlled_root,
+        )?;
+        if verified.fingerprint != self.pin.fingerprint
+            || verified.binary_sha256 != self.binary_sha256
+            || verified.verified_node != self.verified_node
         {
             return Err(Error::Denied);
         }

@@ -11,6 +11,7 @@ pub enum PlatformError {
 
 mod discovery;
 pub use discovery::*;
+pub mod probe;
 mod process;
 mod startup;
 use crate::auth::{AuthGate, Authorized, Op, Session};

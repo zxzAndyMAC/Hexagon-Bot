@@ -284,7 +284,12 @@ fn w32b1_r2_bound_session_fail_closed_on_unselected_restart_and_directory_drift(
     let sid = session.session_id;
     d.stop()?;
 
-    // Restart WITHOUT re-selecting workspace: LoadSession stays tolerant, but PrivacyShield fails closed.
+    // Simulate pre-upgrade legacy DB (no workspace_path_roots row): LoadSession stays tolerant,
+    // while PrivacyShield fails closed until the host re-selects the workspace.
+    {
+        let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+        db.execute_batch("DELETE FROM workspace_path_roots;")?;
+    }
     let d = Daemon::launch(h.path(), false)?;
     let mut c = d.client()?;
     let _loaded = c.load(&sid)?;
@@ -312,7 +317,7 @@ fn w32b1_r2_bound_session_fail_closed_on_unselected_restart_and_directory_drift(
     }
     assert_eq!(c.call(send_doc)?, Err(ErrorCode::Unauthorized));
 
-    // Re-selecting workspace restores valid PrivacyShield enforcement.
+    // Re-selecting workspace restores valid PrivacyShield enforcement and persists workspace_path_roots.
     c.bind(&work)?;
     c.cmd(C::CreateGroupTask {
         group_id: group_id.clone(),
@@ -325,6 +330,38 @@ fn w32b1_r2_bound_session_fail_closed_on_unselected_restart_and_directory_drift(
         linked_turn_id: None,
         linked_rel_paths: vec!["ok.txt".into()],
     })?;
+
+    // Restart with persisted workspace_path_roots: 5-gate auto-rehydration still enforces PrivacyShield
+    // (allows `ok.txt`, rejects `.hexignore`-shielded `secret.txt`).
+    d.stop()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let _loaded = c.load(&sid)?;
+    c.cmd(C::CreateGroupTask {
+        group_id: group_id.clone(),
+        session_id: Some(sid.clone()),
+        title: "Allowed after rehydrated restart".into(),
+        done_means: String::new(),
+        status: GroupTaskStatus::Planned,
+        priority: GroupTaskPriority::Medium,
+        owner_bot_id: None,
+        linked_turn_id: None,
+        linked_rel_paths: vec!["ok.txt".into()],
+    })?;
+    assert_eq!(
+        c.call(C::CreateGroupTask {
+            group_id: group_id.clone(),
+            session_id: Some(sid.clone()),
+            title: "Shielded secret after rehydrated restart".into(),
+            done_means: String::new(),
+            status: GroupTaskStatus::Planned,
+            priority: GroupTaskPriority::Medium,
+            owner_bot_id: None,
+            linked_turn_id: None,
+            linked_rel_paths: vec!["secret.txt".into()],
+        })?,
+        Err(ErrorCode::Unauthorized)
+    );
 
     // Directory drift (replace inode at same path) -> fail-closed Denied on both paths!
     let drifted = h.path().join("work-old");

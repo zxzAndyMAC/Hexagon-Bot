@@ -12,6 +12,7 @@ use hex_agent::{
     Api,
     live::{HttpBinding, Transport},
 };
+pub(in crate::transport::wire) use native::DynamicNative;
 use native::NativeModel;
 pub use native::{NativeEvidence, NativeProfile};
 use std::{net::SocketAddr, sync::Arc};
@@ -74,6 +75,7 @@ pub(in crate::transport) struct Route {
     pub composer: bool,
     pub api: Api,
     binding: Binding,
+    dynamic_native: Option<Box<DynamicNative>>,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum LoopbackStage {
@@ -121,6 +123,7 @@ impl Providers {
                         m.verified_until_ms,
                         m.output_micro_usd_per_1m,
                     ),
+                    dynamic_native: None,
                 });
             }
         } else {
@@ -141,6 +144,7 @@ impl Providers {
                     composer: g.composer,
                     api: g.api.api(),
                     binding: Binding::Https(g.endpoint, g.key, g.verified_until_ms),
+                    dynamic_native: None,
                 });
             }
         }
@@ -209,6 +213,15 @@ impl Providers {
         guard: &mut zeroize::Zeroizing<Vec<u8>>,
         effort: Option<&str>,
     ) -> Result<Transport> {
+        self.bind_model(id, None, guard, effort)
+    }
+    pub(super) fn bind_model(
+        &self,
+        id: &BackendId,
+        model_id: Option<&str>,
+        guard: &mut zeroize::Zeroizing<Vec<u8>>,
+        effort: Option<&str>,
+    ) -> Result<Transport> {
         let policy = self.0.as_ref().ok_or(Error::Denied)?;
         let scope = parse(id.as_str())?;
         let gate = &policy.gate;
@@ -242,7 +255,13 @@ impl Providers {
                 } else {
                     None
                 };
-                let install = p.bind(model.as_deref(), &r.model, requested)?;
+                let selected_model = model_id.unwrap_or(&r.model);
+                let install = p.bind(
+                    model.as_deref(),
+                    r.dynamic_native.as_deref(),
+                    selected_model,
+                    requested,
+                )?;
                 gate.consume(session, scope, Op::Run, run)?;
                 return Ok(Transport::Native(install));
             }
@@ -466,6 +485,13 @@ impl Providers {
                 p.pin,
                 &p.approved_version,
                 model.as_deref().map(NativeModel::binary_hex),
+                r.dynamic_native.as_deref().map(|d| {
+                    (
+                        &d.canonical_path,
+                        d.binary_sha256.to_hex(),
+                        d.verified_node.as_ref().map(|(path, h)| (path, h.to_hex())),
+                    )
+                }),
             ))?,
         };
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
@@ -515,6 +541,24 @@ impl Providers {
     pub(in crate::transport::wire) fn dynamic(&self) -> bool {
         self.0.as_ref().is_some_and(|p| p.vault.is_some())
     }
+    pub(in crate::transport::wire) fn sync_native(
+        &self,
+        next_native: Vec<Arc<Route>>,
+    ) -> Result<()> {
+        let Some(policy) = self.0.as_ref().filter(|p| p.vault.is_some()) else {
+            return Ok(());
+        };
+        let mut seen = std::collections::HashSet::new();
+        for r in &next_native {
+            require(r.native().is_some())?;
+            require(r.native() != Some(Agent::OpenCode))?;
+            require(seen.insert(r.id.clone()))?;
+        }
+        let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
+        routes.retain(|r| r.native().is_none());
+        routes.extend(next_native);
+        Ok(())
+    }
     pub(in crate::transport::wire) fn commit(&self, tx: rusqlite::Transaction<'_>) -> Result<()> {
         let policy = self
             .0
@@ -524,7 +568,12 @@ impl Providers {
         let mut next = services::routes(&tx, &policy.evidence)?;
         context::install_tools(&tx, &next)?;
         let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;
+        let mut retained_native = Vec::new();
         for old in routes.iter() {
+            if old.native().is_some() {
+                retained_native.push(old.clone());
+                continue;
+            }
             if let Some(new) = next
                 .iter_mut()
                 .find(|new| new.id == old.id && new.pool == old.pool && new.model == old.model)
@@ -547,6 +596,7 @@ impl Providers {
         }
         // No dispatcher can acquire the new binding until SQLite has committed it.
         tx.commit()?;
+        next.extend(retained_native);
         *routes = next;
         Ok(())
     }
@@ -577,7 +627,20 @@ impl Route {
             composer,
             api,
             binding: Binding::Service(Box::new(v), m, key, Default::default()),
+            dynamic_native: None,
         })
+    }
+    pub(in crate::transport::wire) fn matches_model(&self, model_id: &str) -> bool {
+        if self.model == model_id {
+            return true;
+        }
+        if let (Binding::Native(_, None), Some(dyn_spec)) =
+            (&self.binding, self.dynamic_native.as_deref())
+        {
+            return model_id == "default"
+                || dyn_spec.available_models.iter().any(|m| m == model_id);
+        }
+        false
     }
     fn spec(&self) -> &EffortSpec {
         match &self.binding {
@@ -599,6 +662,16 @@ impl Route {
         if let Binding::Native(profile, _) = &self.binding {
             b.brand_key = Some(backends::brand(profile.agent.binary()).into());
             b.product_icon_key = Some(profile.agent.binary().into());
+            if let Some(dyn_spec) = &self.dynamic_native
+                && !dyn_spec.available_models.is_empty()
+            {
+                b.model_descriptors = dyn_spec
+                    .available_models
+                    .iter()
+                    .cloned()
+                    .map(selection::descriptor)
+                    .collect();
+            }
         }
         if let Binding::Service(v, m, _, _) = &self.binding {
             b.display_name = v.name.clone();

@@ -396,6 +396,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
     for table in [
         "workspace_bindings",
         "workspace_paths",
+        "workspace_path_roots",
         "workspace_native",
         "workspace_sessions",
         "managed_worktrees",

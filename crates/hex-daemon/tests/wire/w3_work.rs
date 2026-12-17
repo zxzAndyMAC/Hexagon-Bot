@@ -1032,6 +1032,9 @@ fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
     let actual = if undo { "before" } else { "after" };
     assert_eq!(fs::read_to_string(&path)?, actual);
     db.execute_batch("DROP TRIGGER fail_receipt")?;
+    if drift {
+        db.execute_batch("DELETE FROM workspace_path_roots;")?;
+    }
     drop(db);
     d.stop()?;
     let d = Daemon::launch(h.path(), false)?;
@@ -1040,10 +1043,12 @@ fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
         session_id: id,
         turn_id: Some(turn),
     };
-    assert!(c.ask(q.clone())?.is_err());
-    c.bind(&root)?;
     assert_eq!(result, Err(ErrorCode::UnknownSideEffectInFlight));
     if drift {
+        // Pre-upgrade legacy DB without workspace_path_roots stays fail-closed until re-bound;
+        // enter drift checks immediately after re-bind before any reconciliation can run.
+        assert_eq!(c.ask(q.clone())?, Err(ErrorCode::Unauthorized));
+        c.bind(&root)?;
         use proptest::{prelude::*, test_runner::*};
         let mut runner = TestRunner::new(Config {
             cases: 8,
@@ -1069,6 +1074,7 @@ fn interrupted_case(undo: bool, drift: bool, interrupt_first: bool) -> Test {
         })?;
         return d.stop();
     }
+    // Persisted workspace_path_roots auto-rehydrates via 5-gate verification and safely reconciles.
     let recovered = c.ask(q)?;
     assert!(
         matches!(&recovered, Ok(R::TurnDiff{diff}) if diff.checkpoint_available != undo && diff.files.len() == usize::from(!undo)),

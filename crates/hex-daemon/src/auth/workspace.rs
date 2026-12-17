@@ -187,6 +187,14 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS workspace_paths(
         generation TEXT NOT NULL REFERENCES workspace_bindings(generation) ON DELETE CASCADE,
         directory TEXT NOT NULL, PRIMARY KEY(generation,directory));
+        CREATE TABLE IF NOT EXISTS workspace_path_roots(
+        generation TEXT NOT NULL,
+        directory TEXT NOT NULL,
+        canonical_path TEXT NOT NULL,
+        selected_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(generation, directory),
+        FOREIGN KEY(generation, directory)
+            REFERENCES workspace_paths(generation, directory) ON DELETE CASCADE);
         CREATE TABLE IF NOT EXISTS workspace_native(
         session BLOB PRIMARY KEY NOT NULL REFERENCES sessions(id), generation TEXT NOT NULL, directory TEXT NOT NULL,
         FOREIGN KEY(generation,directory) REFERENCES workspace_paths(generation,directory) ON DELETE CASCADE);
@@ -200,6 +208,13 @@ impl Selection {
     }
     pub(crate) fn register(self, db: &Connection) -> Result<WorkspaceScope> {
         let id = self.scope.scope_id().ok_or(Error::Invalid)?;
+        let canonical = self.path.to_str().ok_or(Error::Invalid)?;
+        let selected_at_ms: i64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid)?
+            .as_millis()
+            .try_into()
+            .map_err(|_| Error::Invalid)?;
         db.execute(
             "INSERT INTO workspace_bindings VALUES (?,?) ON CONFLICT(scope) DO NOTHING",
             [id.as_str(), &Uuid::now_v7().to_string()],
@@ -208,6 +223,13 @@ impl Selection {
             "INSERT INTO workspace_paths SELECT generation,? FROM workspace_bindings WHERE scope=?
             ON CONFLICT(generation,directory) DO NOTHING",
             [self.directory.as_str(), id.as_str()],
+        )?;
+        db.execute(
+            "INSERT INTO workspace_path_roots(generation, directory, canonical_path, selected_at_ms)
+             SELECT generation, ?1, ?2, ?3 FROM workspace_bindings WHERE scope=?4
+             ON CONFLICT(generation, directory) DO UPDATE
+             SET canonical_path=excluded.canonical_path, selected_at_ms=excluded.selected_at_ms",
+            rusqlite::params![self.directory.as_str(), canonical, selected_at_ms, id.as_str()],
         )?;
         // One stable label per generation: picking a linked checkout
         // cannot invalidate the canonical DTO used by another session.
@@ -295,6 +317,38 @@ pub(crate) fn selected(
         [expected, directory],
         |r| r.get(0),
     )?)
+}
+
+pub(crate) struct PersistedRoot {
+    pub(crate) generation: String,
+    pub(crate) directory: String,
+    pub(crate) canonical_path: std::path::PathBuf,
+}
+
+pub(crate) fn persisted_roots(
+    db: &Connection,
+    id: &WorkspaceScopeId,
+) -> Result<Vec<PersistedRoot>> {
+    describe(id.as_str())?;
+    let mut stmt = db.prepare(
+        "SELECT b.generation, r.directory, r.canonical_path
+         FROM workspace_bindings b
+         JOIN workspace_paths p ON p.generation = b.generation
+         JOIN workspace_path_roots r
+           ON r.generation = p.generation AND r.directory = p.directory
+         WHERE b.scope = ?1
+         ORDER BY r.selected_at_ms DESC, r.rowid DESC",
+    )?;
+    let rows = stmt
+        .query_map([id.as_str()], |row| {
+            Ok(PersistedRoot {
+                generation: row.get(0)?,
+                directory: row.get(1)?,
+                canonical_path: std::path::PathBuf::from(row.get::<_, String>(2)?),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 pub(crate) fn current(db: &Connection, id: &WorkspaceScopeId) -> Result<WorkspaceScope> {
     let leaf = labels(db)?.remove(id.as_str()).ok_or(Error::Denied)?;
