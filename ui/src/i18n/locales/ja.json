@@ -253,7 +253,8 @@
     "editBranchHint": "新しい分岐セッションを作成し、元の履歴は保持されます。",
     "forkFromHere": "ここから分岐",
     "retryLastTurn": "最後のターンを再試行",
-    "retryLastTurnHint": "直前のターンが完了していません。最後のメッセージから再試行しますか？"
+    "retryLastTurnHint": "直前のターンが完了していません。最後のメッセージから再試行しますか？",
+    "jumpToBottom": "最新へ移動"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -816,7 +817,11 @@
     "oscRunning": "コマンド状態：{{status}}",
     "backpressureWarn": "高負荷により出力が省略されました（{{bytes}} を破棄）",
     "emptyOutput": "ターミナルの準備ができました。下からコマンドを入力してください。",
-    "oscCompleted": "コマンド完了"
+    "oscCompleted": "コマンド完了",
+    "tabLabel": "ターミナル",
+    "tabsLabel": "ターミナルタブ",
+    "newTab": "新しいターミナルタブ",
+    "closeTab": "ターミナルタブを閉じる"
   },
   "recovery": {
     "bannerTitle": "中断された操作の確認が必要です",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "Finder で表示",
     "reauthTitle": "ワークスペースの再認可が必要です",
     "reauthDesc": "ワークスペースの認可を再確認する必要があるか、フォルダが移動されました。フォルダを再選択してファイルの閲覧と編集を再開してください。",
-    "reauthBtn": "ワークスペースを再認可"
+    "reauthBtn": "ワークスペースを再認可",
+    "fileTooLarge": "ファイルが内蔵エディタの 2 MiB 上限を超えているため、ここでは開く・保存できません。",
+    "largeFilePlainMode": "大容量プレーンテキストモード",
+    "largeFileHint": "快適な編集のため 256 KiB 超では構文ハイライトを一時停止しています",
+    "copyCandidate": "編集内容をコピー",
+    "forceReapplySave": "編集内容を強制保存",
+    "candidateCopiedToast": "編集内容をクリップボードにコピーしました",
+    "candidatePreservedNotice": "ディスクから最新版を読み込みました。以前の編集内容は保持されています。",
+    "restoreCandidate": "編集内容を復元"
   },
   "keepAwake": {
     "title": "スリープ防止",

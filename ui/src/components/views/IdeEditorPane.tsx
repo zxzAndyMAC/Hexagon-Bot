@@ -1,13 +1,29 @@
-// D29-8 + D30-4 Lazy-loaded Built-in Project IDE Editor Pane.
-// Strictly wires `ListWorkspaceFiles`, `ReadWorkspaceFile`, and `WriteWorkspaceFile` with mandatory
-// `session_id`, `scope_id`, and `expected_sha256` CAS guard. On `Conflict`, preserves user's edited
-// buffer intact and shows an explicit Reload / Keep Editing prompt.
-// Real selectable textarea (`user-select: text`, `var(--accent)` 34% selection) + Quote Selection to Chat.
+// D29-8 + D30-4 + P0-10 Lazy-loaded Built-in Project IDE Editor Pane (2 MiB Chunked + CAS Recovery).
+// Wires `ListWorkspaceFiles`, `ReadWorkspaceFile`/`ReadWorkspaceFileChunk`, and
+// `WriteWorkspaceFile`/3-phase chunked write with mandatory `session_id`, `scope_id`, and `expected_sha256` CAS.
+// On `Conflict` (INV-ADE-27), NEVER discards user's edited buffer: offers Reload (preserving backup),
+// Copy candidate edits, and explicit Force Save against refreshed SHA-256.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ExternalLink, Folder, FolderKey, FolderOpen, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Terminal, X } from 'lucide-react'
+import {
+  Copy,
+  ExternalLink,
+  Folder,
+  FolderKey,
+  FolderOpen,
+  MessageSquareQuote,
+  PanelLeftClose,
+  PanelLeftOpen,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Terminal,
+  X,
+} from 'lucide-react'
 import { useAppStore } from '@/store'
+import { formatBytes } from '@/lib/formatBytes'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
+import { IdeCodeSurface } from './IdeCodeSurface'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
@@ -26,7 +42,10 @@ export default function IdeEditorPane() {
   const ideContentByPath = useAppStore((s) => s.ideContentByPath)
   const ideDraftsByPath = useAppStore((s) => s.ideDraftsByPath)
   const ideShaByPath = useAppStore((s) => s.ideShaByPath)
+  const ideByteLengthByPath = useAppStore((s) => s.ideByteLengthByPath)
   const ideConflictByPath = useAppStore((s) => s.ideConflictByPath)
+  const ideCandidateBackupByPath = useAppStore((s) => s.ideCandidateBackupByPath)
+  const ideFileErrorByPath = useAppStore((s) => s.ideFileErrorByPath)
   const ideTruncatedByPath = useAppStore((s) => s.ideTruncatedByPath)
   const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
   const ideSavingPath = useAppStore((s) => s.ideSavingPath)
@@ -37,6 +56,10 @@ export default function IdeEditorPane() {
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const updateIdeDraft = useAppStore((s) => s.updateIdeDraft)
   const saveWorkspaceFile = useAppStore((s) => s.saveWorkspaceFile)
+  const reloadWorkspaceFilePreservingCandidate = useAppStore((s) => s.reloadWorkspaceFilePreservingCandidate)
+  const restoreIdeCandidate = useAppStore((s) => s.restoreIdeCandidate)
+  const dismissIdeCandidateBackup = useAppStore((s) => s.dismissIdeCandidateBackup)
+  const forceReapplyIdeCandidate = useAppStore((s) => s.forceReapplyIdeCandidate)
   const revealWorkspaceFile = useAppStore((s) => s.revealWorkspaceFile)
   const openWorkspaceFileWith = useAppStore((s) => s.openWorkspaceFileWith)
   const openWorkspaceInEditor = useAppStore((s) => s.openWorkspaceInEditor)
@@ -45,14 +68,13 @@ export default function IdeEditorPane() {
   const setIdeActivePath = useAppStore((s) => s.setIdeActivePath)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const pushToast = useAppStore((s) => s.pushToast)
 
   const [treeCollapsed, setTreeCollapsed] = useState(false)
   const [filterText, setFilterText] = useState('')
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
-  const [selectedSnippet, setSelectedSnippet] = useState<{ startLine: number; endLine: number; text: string } | null>(null)
+  const [selectedSnippet, setSelectedSnippet] = useState<{ path: string; startLine: number; endLine: number; text: string } | null>(null)
   const [reauthorizing, setReauthorizing] = useState(false)
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
-  const lastConsumedJumpNonceRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
 
   useEffect(() => {
@@ -95,24 +117,15 @@ export default function IdeEditorPane() {
   )
   const isVirtual = Boolean(ideActivePath?.startsWith('attached/'))
   const conflictMsg = ideActivePath ? ideConflictByPath[ideActivePath] : null
+  const candidateBackup = ideActivePath ? (ideCandidateBackupByPath[ideActivePath] ?? null) : null
+  const fileErrorMsg = ideActivePath ? (ideFileErrorByPath[ideActivePath] ?? null) : null
   const isTruncated = Boolean(ideActivePath && ideTruncatedByPath[ideActivePath])
   const expectedSha = ideActivePath ? (ideShaByPath[ideActivePath] ?? null) : null
+  const activeByteLength = ideActivePath ? ideByteLengthByPath[ideActivePath] : undefined
+  const highlightedLine = ideJumpTarget && ideJumpTarget.path === ideActivePath ? ideJumpTarget.line : null
   const canSave = Boolean(
     activeSessionId && scopeId && ideActivePath && !isVirtual && isDirty && !isTruncated && expectedSha !== null,
   )
-
-  useEffect(() => {
-    if (!ideJumpTarget || ideJumpTarget.path !== ideActivePath || !textareaRef.current) return
-    if (lastConsumedJumpNonceRef.current === ideJumpTarget.nonce) return
-    lastConsumedJumpNonceRef.current = ideJumpTarget.nonce
-    const lines = activeContent.split('\n')
-    const lineIdx = Math.max(0, Math.min(lines.length - 1, ideJumpTarget.line - 1))
-    let offset = 0
-    for (let i = 0; i < lineIdx; i += 1) offset += lines[i].length + 1
-    const ta = textareaRef.current
-    ta.focus()
-    ta.setSelectionRange(offset, offset + (lines[lineIdx]?.length ?? 0))
-  }, [ideJumpTarget, ideActivePath, activeContent])
 
   const toggleDir = async (relDir: string) => {
     const nextOpen = !expandedDirs[relDir]
@@ -122,28 +135,16 @@ export default function IdeEditorPane() {
     }
   }
 
-  const handleSelectChange = () => {
-    const ta = textareaRef.current
-    if (!ta) return
-    const start = ta.selectionStart
-    const end = ta.selectionEnd
-    if (end <= start) {
-      setSelectedSnippet(null)
-      return
-    }
-    const text = ta.value.slice(start, end)
-    const startLine = ta.value.slice(0, start).split('\n').length
-    const endLine = ta.value.slice(0, end).split('\n').length
-    setSelectedSnippet({ startLine, endLine, text })
-  }
+  const activeSelectedSnippet =
+    selectedSnippet && selectedSnippet.path === ideActivePath ? selectedSnippet : null
 
   const handleQuoteSelection = () => {
-    if (!ideActivePath || !selectedSnippet) return
+    if (!ideActivePath || !activeSelectedSnippet) return
     const refLine =
-      selectedSnippet.startLine === selectedSnippet.endLine
-        ? `${ideActivePath}:${selectedSnippet.startLine}`
-        : `${ideActivePath}:${selectedSnippet.startLine}-${selectedSnippet.endLine}`
-    insertComposerText(`\n\`${refLine}\`\n\`\`\`\n${selectedSnippet.text}\n\`\`\`\n`)
+      activeSelectedSnippet.startLine === activeSelectedSnippet.endLine
+        ? `${ideActivePath}:${activeSelectedSnippet.startLine}`
+        : `${ideActivePath}:${activeSelectedSnippet.startLine}-${activeSelectedSnippet.endLine}`
+    insertComposerText(`\n\`${refLine}\`\n\`\`\`\n${activeSelectedSnippet.text}\n\`\`\`\n`)
     setActiveView('chat')
     setSelectedSnippet(null)
   }
@@ -155,10 +156,24 @@ export default function IdeEditorPane() {
 
   const handleReloadFromDisk = async () => {
     if (!activeSessionId || !scopeId || !ideActivePath || isVirtual) return
-    const ok = await openWorkspaceFile(activeSessionId, scopeId, ideActivePath)
-    if (ok) {
-      updateIdeDraft(ideActivePath, useAppStore.getState().ideContentByPath[ideActivePath] ?? '')
+    await reloadWorkspaceFilePreservingCandidate(activeSessionId, scopeId, ideActivePath)
+  }
+
+  const handleCopyCandidate = async () => {
+    const text = (ideActivePath ? (ideDraftsByPath[ideActivePath] ?? candidateBackup) : null) ?? activeContent
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      }
+      pushToast({ tone: 'ok', text: t('ide.candidateCopiedToast') })
+    } catch {
+      pushToast({ tone: 'info', text: t('ide.candidateCopiedToast') })
     }
+  }
+
+  const handleForceReapply = async () => {
+    if (!activeSessionId || !scopeId || !ideActivePath || isVirtual) return
+    await forceReapplyIdeCandidate(activeSessionId, scopeId, ideActivePath)
   }
 
   const handleReauthorizeWorkspace = async () => {
@@ -176,9 +191,7 @@ export default function IdeEditorPane() {
         await loadWorkspaceFiles(targetSessionId, result.scope.scope_id, null)
       }
     } finally {
-      if (mountedRef.current) {
-        setReauthorizing(false)
-      }
+      if (mountedRef.current) setReauthorizing(false)
     }
   }
 
@@ -197,26 +210,17 @@ export default function IdeEditorPane() {
           data-ide-tree-item={entry.rel_path}
           style={{ paddingLeft: 8 + depth * 12 }}
           onClick={() => {
-            if (entry.is_dir) {
-              void toggleDir(entry.rel_path)
-            } else if (activeSessionId && scopeId) {
-              void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
-            }
+            if (entry.is_dir) void toggleDir(entry.rel_path)
+            else if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
           }}
           className={[
             'flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[6px] pr-2 text-left text-[12px] transition-colors',
             active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
           ].join(' ')}
         >
-          {entry.is_dir ? (
-            <Folder className="size-3.5 shrink-0 text-ink-3" />
-          ) : (
-            <FileTypeIcon name={entry.name} kind="file" size={14} />
-          )}
+          {entry.is_dir ? <Folder className="size-3.5 shrink-0 text-ink-3" /> : <FileTypeIcon name={entry.name} kind="file" size={14} />}
           <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-          {entry.git_status && (
-            <span className="font-mono text-[10px] font-semibold text-ink-3">{entry.git_status}</span>
-          )}
+          {entry.git_status && <span className="font-mono text-[10px] font-semibold text-ink-3">{entry.git_status}</span>}
         </button>
         {entry.is_dir && renderDirChildren(entry.rel_path, depth + 1)}
       </div>
@@ -228,11 +232,7 @@ export default function IdeEditorPane() {
       {/* Top IDE Bar */}
       <div className="@container flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line-soft bg-surface px-2">
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
-          <IconButton
-            label={treeCollapsed ? t('ide.showTree') : t('ide.hideTree')}
-            size="sm"
-            onClick={() => setTreeCollapsed((v) => !v)}
-          >
+          <IconButton label={treeCollapsed ? t('ide.showTree') : t('ide.hideTree')} size="sm" onClick={() => setTreeCollapsed((v) => !v)}>
             {treeCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
           </IconButton>
 
@@ -249,11 +249,7 @@ export default function IdeEditorPane() {
                   active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover',
                 ].join(' ')}
               >
-                <button
-                  type="button"
-                  onClick={() => setIdeActivePath(path)}
-                  className="flex min-w-0 items-center gap-1.5 truncate cursor-pointer"
-                >
+                <button type="button" onClick={() => setIdeActivePath(path)} className="flex min-w-0 cursor-pointer items-center gap-1.5 truncate">
                   <FileTypeIcon name={base} kind="file" size={13} />
                   <span className="truncate">{base}</span>
                   {dirty && <span className="size-1.5 shrink-0 rounded-full bg-accent-strong" />}
@@ -272,7 +268,7 @@ export default function IdeEditorPane() {
         </div>
 
         <div className="ml-2 flex shrink-0 items-center gap-1.5">
-          {selectedSnippet && (
+          {activeSelectedSnippet && (
             <Button size="xs" variant="default" data-ide-quote-btn onClick={handleQuoteSelection}>
               <MessageSquareQuote className="size-3" />
               {t('ide.quoteSelection')}
@@ -346,7 +342,7 @@ export default function IdeEditorPane() {
         </div>
       </div>
 
-      {/* Workspace Re-Authorization Banner when an editor tab is already open */}
+      {/* Workspace Re-Authorization Banner */}
       {isWorkspaceUnauthorized && ideActivePath && (
         <div
           role="status"
@@ -355,33 +351,70 @@ export default function IdeEditorPane() {
           className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-[12px] text-ink"
         >
           <span className="min-w-0 flex-1 text-ink-2">{t('ide.reauthDesc')}</span>
-          <Button
-            size="xs"
-            variant="primary"
-            loading={reauthorizing || pickingWorkspace}
-            data-ide-reauthorize-btn
-            onClick={() => void handleReauthorizeWorkspace()}
-          >
+          <Button size="xs" variant="primary" loading={reauthorizing || pickingWorkspace} data-ide-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
             <FolderKey className="size-3 shrink-0" />
             {t('ide.reauthBtn')}
           </Button>
         </div>
       )}
 
-      {/* Conflict Banner — NEVER overwrites user's edited buffer */}
+      {/* INV-ADE-27 Conflict Recovery Bar — D37 2px --orange accent, NEVER overwrites user's candidate edits */}
       {conflictMsg && (
         <div
           role="alert"
           data-ide-conflict-banner
           className="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink"
         >
-          <span>{conflictMsg}</span>
-          <div className="flex items-center gap-1.5">
+          <span className="min-w-0 flex-1">{conflictMsg}</span>
+          <div className="flex flex-wrap items-center gap-1.5">
             <Button size="xs" variant="default" data-ide-conflict-reload onClick={() => void handleReloadFromDisk()}>
               <RefreshCw className="size-3" />
               {t('ide.reloadDisk')}
             </Button>
+            <Button size="xs" variant="default" data-ide-conflict-copy onClick={() => void handleCopyCandidate()}>
+              <Copy className="size-3" />
+              {t('ide.copyCandidate')}
+            </Button>
+            <Button size="xs" variant="primary" data-ide-conflict-force-save onClick={() => void handleForceReapply()}>
+              <Save className="size-3" />
+              {t('ide.forceReapplySave')}
+            </Button>
           </div>
+        </div>
+      )}
+
+      {/* Preserved Candidate Backup Bar after reloading latest disk version */}
+      {!conflictMsg && ideActivePath && candidateBackup !== null && (
+        <div
+          role="status"
+          data-ide-candidate-backup-bar
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-line-soft bg-inset px-3 py-1.5 text-[11.5px] text-ink-2"
+        >
+          <span>{t('ide.candidatePreservedNotice')}</span>
+          <div className="flex items-center gap-1.5">
+            <Button size="xs" variant="default" data-ide-restore-candidate onClick={() => restoreIdeCandidate(ideActivePath)}>
+              <RotateCcw className="size-3" />
+              {t('ide.restoreCandidate')}
+            </Button>
+            <Button size="xs" variant="ghost" data-ide-copy-backup onClick={() => void handleCopyCandidate()}>
+              <Copy className="size-3" />
+              {t('ide.copyCandidate')}
+            </Button>
+            <IconButton label={t('common.close')} size="sm" onClick={() => dismissIdeCandidateBackup(ideActivePath)}>
+              <X className="size-3" />
+            </IconButton>
+          </div>
+        </div>
+      )}
+
+      {/* Honest File Error Banner (e.g. > 2 MiB rejected cleanly without silent truncation) */}
+      {fileErrorMsg && !isWorkspaceUnauthorized && (
+        <div
+          role="alert"
+          data-ide-file-error
+          className="flex items-center justify-between gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-3 py-2 text-[12px] text-ink"
+        >
+          <span>{fileErrorMsg}</span>
         </div>
       )}
 
@@ -389,28 +422,14 @@ export default function IdeEditorPane() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {!treeCollapsed && (
           <aside className="flex w-[200px] shrink-0 flex-col border-r border-line-soft bg-page p-2">
-            <Input
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              placeholder={t('ide.filterFiles')}
-              className="mb-2 h-7 text-[11.5px]"
-            />
+            <Input value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder={t('ide.filterFiles')} className="mb-2 h-7 text-[11.5px]" />
             <div className="min-h-0 flex-1 overflow-y-auto">
               {!scopeId ? (
                 <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.unboundHint')}</p>
               ) : isWorkspaceUnauthorized ? (
-                <div
-                  data-slot="ide-tree-reauth-notice"
-                  className="flex flex-col items-start gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
-                >
+                <div data-slot="ide-tree-reauth-notice" className="flex flex-col items-start gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft">
                   <p className="leading-snug">{t('ide.reauthTitle')}</p>
-                  <Button
-                    size="xs"
-                    variant="default"
-                    loading={reauthorizing || pickingWorkspace}
-                    data-ide-tree-reauthorize-btn
-                    onClick={() => void handleReauthorizeWorkspace()}
-                  >
+                  <Button size="xs" variant="default" loading={reauthorizing || pickingWorkspace} data-ide-tree-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
                     <FolderKey className="size-3 shrink-0" />
                     <span className="truncate">{t('ide.reauthBtn')}</span>
                   </Button>
@@ -434,23 +453,14 @@ export default function IdeEditorPane() {
                   data-ide-error-code="unauthorized"
                   className="flex w-full max-w-[380px] flex-col items-center gap-3 rounded-[var(--r-card)] bg-inset p-5 text-center shadow-[var(--shadow-card)] ring-1 ring-line-soft"
                 >
-                  <span
-                    aria-hidden="true"
-                    className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-surface text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft"
-                  >
+                  <span aria-hidden="true" className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-surface text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft">
                     <FolderKey className="size-4" />
                   </span>
                   <div className="flex flex-col gap-1">
                     <h3 className="text-[13.5px] font-semibold text-ink">{t('ide.reauthTitle')}</h3>
                     <p className="text-[12px] leading-relaxed text-ink-2">{t('ide.reauthDesc')}</p>
                   </div>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={reauthorizing || pickingWorkspace}
-                    data-ide-reauthorize-btn
-                    onClick={() => void handleReauthorizeWorkspace()}
-                  >
+                  <Button size="sm" variant="primary" loading={reauthorizing || pickingWorkspace} data-ide-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
                     <FolderKey className="size-3.5 shrink-0" />
                     {t('ide.reauthBtn')}
                   </Button>
@@ -466,26 +476,26 @@ export default function IdeEditorPane() {
               <div className="flex h-7 shrink-0 items-center justify-between border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">
                 <span className="truncate">{ideActivePath}</span>
                 <div className="flex items-center gap-2">
+                  {activeByteLength !== undefined && <span className="tabular-nums">{formatBytes(activeByteLength)}</span>}
                   {ideLoadingPath === ideActivePath && <Badge variant="neutral">{t('ide.loading')}</Badge>}
                   {isTruncated && <Badge variant="neutral">{t('ide.truncatedReadonly')}</Badge>}
                   {isVirtual && <Badge variant="neutral">{t('ide.previewOnly')}</Badge>}
                 </div>
               </div>
-              <textarea
-                ref={textareaRef}
-                data-ide-editor-textarea
+              <IdeCodeSurface
+                relPath={ideActivePath}
                 value={activeContent}
+                byteLength={isDirty ? undefined : activeByteLength}
                 readOnly={isVirtual || isTruncated || expectedSha === null}
-                spellCheck={false}
-                onChange={(e) => updateIdeDraft(ideActivePath, e.target.value)}
-                onSelect={handleSelectChange}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                    e.preventDefault()
-                    if (canSave) void handleSave()
-                  }
+                highlightedLine={highlightedLine}
+                jumpTarget={ideJumpTarget}
+                onChange={(next) => updateIdeDraft(ideActivePath, next)}
+                onSelectSnippet={(snippet) =>
+                  setSelectedSnippet(snippet && ideActivePath ? { ...snippet, path: ideActivePath } : null)
+                }
+                onSaveShortcut={() => {
+                  if (canSave) void handleSave()
                 }}
-                className="hx-ide-textarea min-h-0 flex-1 resize-none border-0 bg-surface p-3 font-mono text-[12.5px] leading-[1.6] text-ink outline-none"
               />
             </>
           )}

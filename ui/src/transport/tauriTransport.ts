@@ -16,6 +16,7 @@ import {
   assertSafeU64,
   createCommandFrame,
   createQueryFrame,
+  encodeClientFrame,
   isCommandAckFrame,
   isPongFrame,
   isQueryResultFrame,
@@ -72,7 +73,7 @@ import {
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
-import { assertCommandChannelAllowed, normalizeCommandForWire } from './nativeCommandRouting'
+import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 import { TauriDesktopBridge } from './tauriDesktopBridge'
 
 export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
@@ -116,6 +117,53 @@ async function loadDefaultBridge(): Promise<TauriBridge> {
   return {
     invoke: invoke as TauriInvokeFn,
     listen: listen as TauriListenFn,
+  }
+}
+
+const ADE_P0_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
+  'read_workspace_file_chunk',
+  'resolve_workspace_git_remote',
+  'fetch_git_hub_failed_check_logs',
+  'list_managed_processes',
+  'read_managed_process_log',
+  'list_managed_ports',
+])
+
+const ADE_P0_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
+  'begin_workspace_file_write',
+  'append_workspace_file_chunk',
+  'commit_workspace_file_write',
+  'write_pty_input',
+  'create_git_hub_pull_request',
+  'watch_git_hub_pull_request',
+  'start_managed_process',
+  'stop_managed_process',
+  'review_proposed_plan',
+])
+
+function isEscalatingPlanApproval(req: CommandRequest): boolean {
+  return (
+    req.op === 'review_proposed_plan' &&
+    req.approved === true &&
+    (req.transition_to_mode === 'workspace_auto' || req.transition_to_mode === 'full_autonomy')
+  )
+}
+
+function validateAdeP0Frame(frame: ReturnType<typeof createQueryFrame> | ReturnType<typeof createCommandFrame>): void {
+  const shouldValidate =
+    frame.type === 'query'
+      ? ADE_P0_VALIDATED_QUERY_OPS.has(frame.query.op)
+      : ADE_P0_VALIDATED_COMMAND_OPS.has(frame.command.op)
+  if (!shouldValidate) return
+  try {
+    encodeClientFrame(frame)
+  } catch (err) {
+    throw new ProtocolErrorException({
+      code: 'validation_failed',
+      message: err instanceof Error ? err.message : 'ADE-P0 frame failed wire validation',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
   }
 }
 
@@ -574,6 +622,7 @@ export class TauriTransport implements HexClient {
   async query(req: QueryRequest): Promise<QueryResponse> {
     const bridge = await this.getBridge()
     const frame = createQueryFrame(this.nextRequestId('q'), req)
+    validateAdeP0Frame(frame)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_query', { frame })
       if (!isServerFrame(res)) {
@@ -688,6 +737,14 @@ export class TauriTransport implements HexClient {
   }
 
   async command(req: CommandRequest): Promise<CommandResponse> {
+    if (req.op === 'create_git_hub_pull_request' || isEscalatingPlanApproval(req)) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: `Command "${req.op}" requires hex_native_command`,
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     // Fail-closed security boundary: validate prohibited ops, native-only ops, and zero forged host receipts.
     assertCommandChannelAllowed('hex_command', req)
     const sanitizedReq = normalizeCommandForWire(req)
@@ -697,6 +754,7 @@ export class TauriTransport implements HexClient {
     // Record UI-initiated request_id BEFORE invoke so any matching broadcast CommandAck is not double-consumed.
     this.trackUiRequestId(requestId)
     const frame = createCommandFrame(requestId, sanitizedReq)
+    validateAdeP0Frame(frame)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_command', { frame })
       return this.unwrapCommandAck(res, 'hex_command')
@@ -706,13 +764,27 @@ export class TauriTransport implements HexClient {
   }
 
   async nativeCommand(req: CommandRequest): Promise<CommandResponse> {
-    assertCommandChannelAllowed('hex_native_command', req)
-    const sanitizedReq = normalizeCommandForWire(req)
+    let sanitizedReq: CommandRequest
+    if (req.op === 'create_git_hub_pull_request' || req.op === 'review_proposed_plan') {
+      if (hasForgedHostReceipt(req)) {
+        throw new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Renderer MUST NOT supply forged host receipt IDs on hex_native_command',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      sanitizedReq = { ...req, host_approval_receipt_id: null }
+    } else {
+      assertCommandChannelAllowed('hex_native_command', req)
+      sanitizedReq = normalizeCommandForWire(req)
+    }
 
     const bridge = await this.getBridge()
     const requestId = this.nextRequestId('c')
     this.trackUiRequestId(requestId)
     const frame = createCommandFrame(requestId, sanitizedReq)
+    validateAdeP0Frame(frame)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_native_command', { frame })
       return this.unwrapCommandAck(res, 'hex_native_command')

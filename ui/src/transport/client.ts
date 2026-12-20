@@ -1,28 +1,32 @@
 // Transport-agnostic HexClient interface consuming @hexagon/protocol-ts zero-drift bindings
 // and frozen Wave 3.2A desktop R5 IPC contracts.
-import type {
-  AttachmentKind,
-  AttachmentToken,
-  BackendUpdatePlanId,
-  CommandRequest,
-  CommandResponse,
-  NeedsYouEntryId,
-  ProtocolError,
-  QueryRequest,
-  QueryResponse,
-  RequestId,
-  SafeU64,
-  SessionId,
-  Sha256Hex,
-  StreamPayload,
-  StreamTopic,
-  SttEngineId,
-  SubscriptionId,
-  VoiceTranscriptionResult,
-  WorkspaceScope,
-  WorkspaceScopeId,
+import {
+  MAX_CHUNKED_FILE_BYTES,
+  MAX_FILE_CHUNK_BYTES,
+  type AttachmentKind,
+  type AttachmentToken,
+  type BackendUpdatePlanId,
+  type CommandRequest,
+  type CommandResponse,
+  type NeedsYouEntryId,
+  type ProtocolError,
+  type QueryRequest,
+  type QueryResponse,
+  type RequestId,
+  type SafeU64,
+  type SessionId,
+  type Sha256Hex,
+  type StreamPayload,
+  type StreamTopic,
+  type SttEngineId,
+  type SubscriptionId,
+  type VoiceTranscriptionResult,
+  type WorkspaceScope,
+  type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import { isMac } from '@/keymap'
+import { decodeBase64ToBytes, sha256HexBytes } from './demoAdeP0Handlers'
+import { demoBytesToBase64 } from './demoWorktreeBrowserHandlers'
 
 export class ProtocolErrorException extends Error {
   readonly protocolError: ProtocolError
@@ -381,6 +385,326 @@ export interface HexClient {
   setMediaBatchStartedHandler?(handler: DesktopMediaBatchStartedHandler | null): void
   getDaemonInstanceEpoch(): SafeU64 | null
   dispose(): Promise<void>
+}
+
+export {
+  MAX_CHUNKED_FILE_BYTES,
+  MAX_FILE_CHUNK_BYTES,
+  MAX_GITHUB_AUTO_FIX_ATTEMPTS,
+  MAX_GITHUB_CHECK_LOG_BYTES,
+  MAX_MANAGED_PROCESSES_PER_SESSION,
+  MAX_MANAGED_PROCESS_LOG_READ_BYTES,
+  MAX_PTY_INPUT_BYTES,
+  MAX_UDS_FRAME_BYTES,
+} from '@hexagon/protocol-ts'
+
+const clientUtf8Decoder = new TextDecoder('utf-8', { fatal: false })
+
+/** P0-10 / INV-ADE-26: reads up to 2 MiB via <= 32 KiB chunks with cross-chunk UTF-8 reassembly. */
+export async function readWorkspaceFileChunked(
+  client: HexClient,
+  sessionId: SessionId,
+  scopeId: WorkspaceScopeId,
+  relPath: string,
+  isStillValid: () => boolean,
+  messages?: { fileTooLarge?: string; conflict?: string },
+): Promise<{ contentUtf8: string; sha256: Sha256Hex; byteLength: number } | null> {
+  const parts: Uint8Array[] = []
+  let offset = 0
+  let totalBytes: number | null = null
+  let sha256: Sha256Hex = ''
+  const maxChunks = Math.ceil(MAX_CHUNKED_FILE_BYTES / MAX_FILE_CHUNK_BYTES) + 2
+  const tooLargeMsg = messages?.fileTooLarge ?? 'File exceeds 2 MiB limit'
+  const conflictMsg = messages?.conflict ?? 'File changed on disk while reading'
+
+  for (let i = 0; i < maxChunks; i += 1) {
+    if (!isStillValid()) return null
+    const res = await client.query({
+      op: 'read_workspace_file_chunk',
+      session_id: sessionId,
+      workspace_scope_id: scopeId,
+      rel_path: relPath,
+      offset_bytes: offset,
+      max_bytes: MAX_FILE_CHUNK_BYTES,
+    })
+    if (!isStillValid()) return null
+    if (res.op !== 'workspace_file_chunk' || res.rel_path !== relPath || res.session_id !== sessionId) {
+      throw new ProtocolErrorException({ code: 'invalid_frame', message: 'Unexpected chunked file response', retryable: false, recovery_action: { kind: 'none' } })
+    }
+    if (res.total_bytes > MAX_CHUNKED_FILE_BYTES) {
+      throw new ProtocolErrorException({ code: 'validation_failed', message: tooLargeMsg, retryable: false, recovery_action: { kind: 'none' } })
+    }
+    if (totalBytes === null) {
+      totalBytes = res.total_bytes
+      sha256 = res.sha256
+    } else if (res.total_bytes !== totalBytes || res.sha256 !== sha256) {
+      throw new ProtocolErrorException({ code: 'conflict', message: conflictMsg, retryable: true, recovery_action: { kind: 'retry' } })
+    }
+    const decoded = decodeBase64ToBytes(res.chunk_base64)
+    if (!decoded || decoded.byteLength !== res.chunk_bytes || res.offset_bytes !== offset) {
+      throw new ProtocolErrorException({ code: 'invalid_frame', message: 'Corrupt file chunk payload', retryable: false, recovery_action: { kind: 'none' } })
+    }
+    parts.push(decoded)
+    offset += decoded.byteLength
+    if (offset > totalBytes) {
+      throw new ProtocolErrorException({ code: 'validation_failed', message: tooLargeMsg, retryable: false, recovery_action: { kind: 'none' } })
+    }
+    if (res.eof) {
+      if (offset !== totalBytes) {
+        throw new ProtocolErrorException({ code: 'invalid_frame', message: 'Truncated chunked file stream', retryable: true, recovery_action: { kind: 'retry' } })
+      }
+      const combined = new Uint8Array(totalBytes)
+      let cursor = 0
+      for (const p of parts) { combined.set(p, cursor); cursor += p.byteLength }
+      return { contentUtf8: clientUtf8Decoder.decode(combined), sha256, byteLength: totalBytes }
+    }
+  }
+  throw new ProtocolErrorException({ code: 'validation_failed', message: tooLargeMsg, retryable: false, recovery_action: { kind: 'none' } })
+}
+
+/** P0-10 / INV-ADE-26 / INV-ADE-27: 3-phase <= 2 MiB chunked write with <= 32 KiB chunks and CAS SHA-256. */
+export async function writeWorkspaceFileChunked(
+  client: HexClient,
+  sessionId: SessionId,
+  scopeId: WorkspaceScopeId,
+  relPath: string,
+  rawBytes: Uint8Array,
+  expectedSha256: Sha256Hex,
+  isStillValid: () => boolean,
+  fileTooLargeMsg = 'File exceeds 2 MiB limit',
+): Promise<{ sha256: Sha256Hex; bytesWritten: number } | null> {
+  if (rawBytes.byteLength > MAX_CHUNKED_FILE_BYTES) {
+    throw new ProtocolErrorException({ code: 'validation_failed', message: fileTooLargeMsg, retryable: false, recovery_action: { kind: 'none' } })
+  }
+  const contentSha = sha256HexBytes(rawBytes)
+  const beginRes = await client.command({
+    op: 'begin_workspace_file_write',
+    session_id: sessionId,
+    workspace_scope_id: scopeId,
+    rel_path: relPath,
+    total_bytes: rawBytes.byteLength,
+    expected_sha256: expectedSha256,
+  })
+  if (!isStillValid() || beginRes.op !== 'workspace_file_write_begun') return null
+
+  const chunkLimit = Math.max(1, Math.min(MAX_FILE_CHUNK_BYTES, beginRes.max_chunk_bytes))
+  for (let offset = 0; offset < rawBytes.byteLength; offset += chunkLimit) {
+    if (!isStillValid()) return null
+    const slice = rawBytes.subarray(offset, Math.min(rawBytes.byteLength, offset + chunkLimit))
+    const appendRes = await client.command({
+      op: 'append_workspace_file_chunk',
+      session_id: sessionId,
+      upload_id: beginRes.upload_id,
+      offset_bytes: offset,
+      chunk_base64: demoBytesToBase64(slice),
+    })
+    if (!isStillValid() || appendRes.op !== 'workspace_file_chunk_appended') return null
+  }
+
+  const commitRes = await client.command({
+    op: 'commit_workspace_file_write',
+    session_id: sessionId,
+    upload_id: beginRes.upload_id,
+    expected_sha256: expectedSha256,
+    content_sha256: contentSha,
+  })
+  if (!isStillValid() || commitRes.op !== 'workspace_file_write_committed') return null
+  return { sha256: commitRes.sha256, bytesWritten: commitRes.bytes_written }
+}
+
+export const IDE_HIGHLIGHT_THRESHOLD_BYTES = 256 * 1024 // 256 KiB
+
+type PtySanitizerState = 'normal' | 'esc' | 'csi' | 'osc' | 'osc_esc' | 'dcs' | 'dcs_esc'
+
+const MAX_OSC_BUFFER_LEN = 4096
+const MAX_CSI_BUFFER_LEN = 128
+const MAX_OSC7501_HINT_LEN = 256
+const SAFE_CSI_FINALS = new Set([
+  'm', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K', 'L', 'M', 'P', 'S', 'T', 'X', '@', 'd', 'f', 'h', 'l', 'r', 's', 'u',
+])
+
+export interface SanitizedOsc7501Hint {
+  raw: string
+}
+
+/** INV-ADE-13 stateful streaming ANSI/OSC sanitizer (chunk-boundary safe, hard-blocks OSC 52 & OSC 1337). */
+export class StreamingPtySanitizer {
+  private state: PtySanitizerState = 'normal'
+  private csiBuf = ''
+  private oscBuf = ''
+  public readonly osc7501Hints: SanitizedOsc7501Hint[] = []
+  public blockedOscCount = 0
+
+  reset(): void {
+    this.state = 'normal'
+    this.csiBuf = ''
+    this.oscBuf = ''
+    this.osc7501Hints.length = 0
+    this.blockedOscCount = 0
+  }
+
+  private finalizeOsc(): void {
+    const payload = this.oscBuf
+    this.oscBuf = ''
+    const semiIdx = payload.indexOf(';')
+    const codeStr = semiIdx === -1 ? payload : payload.slice(0, semiIdx)
+    if (codeStr === '7501') {
+      const body = (semiIdx === -1 ? '' : payload.slice(semiIdx + 1)).slice(0, MAX_OSC7501_HINT_LEN)
+      this.osc7501Hints.push({ raw: body })
+      if (this.osc7501Hints.length > 32) this.osc7501Hints.shift()
+      return
+    }
+    this.blockedOscCount += 1
+  }
+
+  feed(chunk: string): string {
+    let out = ''
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]
+      const code = chunk.charCodeAt(i)
+      if (this.state === 'normal') {
+        if (code === 0x1b) this.state = 'esc'
+        else if (code === 0x9d) { this.oscBuf = ''; this.state = 'osc' }
+        else if (code === 0x9b) { this.csiBuf = ''; this.state = 'csi' }
+        else if (code === 0x90 || code === 0x9e || code === 0x9f) this.state = 'dcs'
+        else out += ch
+        continue
+      }
+      if (this.state === 'esc') {
+        if (ch === '[') { this.csiBuf = ''; this.state = 'csi' }
+        else if (ch === ']') { this.oscBuf = ''; this.state = 'osc' }
+        else if (ch === 'P' || ch === '^' || ch === '_' || ch === 'X') this.state = 'dcs'
+        else if (ch === '7' || ch === '8' || ch === 'M' || ch === 'D' || ch === 'E') { out += `\x1b${ch}`; this.state = 'normal' }
+        else this.state = 'normal'
+        continue
+      }
+      if (this.state === 'csi') {
+        if (code >= 0x40 && code <= 0x7e) {
+          if (SAFE_CSI_FINALS.has(ch) && !this.csiBuf.includes('t')) out += `\x1b[${this.csiBuf}${ch}`
+          this.csiBuf = ''; this.state = 'normal'
+        } else if (this.csiBuf.length < MAX_CSI_BUFFER_LEN && code >= 0x20 && code <= 0x3f) {
+          this.csiBuf += ch
+        } else {
+          this.csiBuf = ''; this.state = 'normal'
+        }
+        continue
+      }
+      if (this.state === 'osc') {
+        if (code === 0x07 || code === 0x9c) { this.finalizeOsc(); this.state = 'normal' }
+        else if (code === 0x1b) this.state = 'osc_esc'
+        else if (this.oscBuf.length < MAX_OSC_BUFFER_LEN) this.oscBuf += ch
+        continue
+      }
+      if (this.state === 'osc_esc') {
+        this.finalizeOsc()
+        this.state = 'normal'
+        if (ch !== '\\') i -= 1
+        continue
+      }
+      if (this.state === 'dcs') {
+        if (code === 0x07 || code === 0x9c) { this.blockedOscCount += 1; this.state = 'normal' }
+        else if (code === 0x1b) this.state = 'dcs_esc'
+        continue
+      }
+      if (this.state === 'dcs_esc') {
+        if (code === 0x1b) continue
+        if (code === 0x07 || code === 0x9c || ch === '\\') { this.blockedOscCount += 1; this.state = 'normal' }
+        else this.state = 'dcs'
+      }
+    }
+    return out
+  }
+}
+
+export function sanitizePtyChunks(chunks: readonly string[]): { text: string; blockedOscCount: number; osc7501Hints: SanitizedOsc7501Hint[] } {
+  const sanitizer = new StreamingPtySanitizer()
+  let text = ''
+  for (const c of chunks) text += sanitizer.feed(c)
+  return { text, blockedOscCount: sanitizer.blockedOscCount, osc7501Hints: sanitizer.osc7501Hints }
+}
+
+/** Strips safe SGR/CSI ANSI sequences without using control-character regexes. */
+export function stripAnsiSequences(text: string): string {
+  let out = ''
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 0x1b) {
+      const next = text[i + 1]
+      if (next === '[') {
+        i += 2
+        while (i < text.length) {
+          const c = text.charCodeAt(i)
+          if (c >= 0x40 && c <= 0x7e) break
+          i += 1
+        }
+        continue
+      }
+      if (next === '7' || next === '8' || next === 'M' || next === 'D' || next === 'E') {
+        i += 1
+        continue
+      }
+      continue
+    }
+    out += text[i]
+  }
+  return out
+}
+
+export interface PtyWorkspaceLink {
+  path: string
+  line: number
+  raw: string
+  startIndex: number
+  endIndex: number
+}
+
+export interface PtyLocalhostLink {
+  url: string
+  startIndex: number
+  endIndex: number
+}
+
+export function parseWorkspacePathLink(candidate: string): { path: string; line: number } | null {
+  const trimmed = candidate.replace(/^['"`([]+|['"`)\],.;]+$/g, '')
+  if (!trimmed || trimmed.includes('://') || trimmed.startsWith('/') || trimmed.includes('\\')) return null
+  const match = trimmed.match(/^([A-Za-z0-9._@/-]+):(\d{1,7})(?::\d{1,6})?$/)
+  if (!match) return null
+  const relPath = match[1]
+  const line = Number(match[2])
+  if (!Number.isInteger(line) || line < 1 || !relPath.includes('.')) return null
+  if (/^[A-Za-z]:/.test(relPath)) return null
+  const segments = relPath.split('/')
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..')) return null
+  return { path: relPath, line }
+}
+
+export function parseLocalhostUrlLink(candidate: string): string | null {
+  const trimmed = candidate.replace(/^['"`([]+|['"`)\],.;]+$/g, '')
+  if (!/^http:\/\/(?:localhost|127\.0\.0\.1):\d{1,5}(?:\/[^\s"'<>]*)?$/i.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' || parsed.username || parsed.password) return null
+    if (parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') return null
+    const port = Number(parsed.port)
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return null
+    return parsed.href
+  } catch {
+    return null
+  }
+}
+
+export function findPtyLinksInLine(lineText: string): { paths: PtyWorkspaceLink[]; urls: PtyLocalhostLink[] } {
+  const paths: PtyWorkspaceLink[] = []
+  const urls: PtyLocalhostLink[] = []
+  const tokenRe = /\S+/g
+  let m: RegExpExecArray | null
+  while ((m = tokenRe.exec(lineText)) !== null) {
+    const raw = m[0]
+    const url = parseLocalhostUrlLink(raw)
+    if (url) { urls.push({ url, startIndex: m.index, endIndex: m.index + raw.length }); continue }
+    const wsLink = parseWorkspacePathLink(raw)
+    if (wsLink) paths.push({ ...wsLink, raw, startIndex: m.index, endIndex: m.index + raw.length })
+  }
+  return { paths, urls }
 }
 
 export function isTauriRuntime(): boolean {

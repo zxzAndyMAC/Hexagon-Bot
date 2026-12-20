@@ -253,7 +253,8 @@
     "editBranchHint": "将创建新分支会话，原会话历史与账本完好保留。",
     "forkFromHere": "从此处分叉",
     "retryLastTurn": "重试上一回合",
-    "retryLastTurnHint": "上一回合未完成，是否从最后一条消息重新执行？"
+    "retryLastTurnHint": "上一回合未完成，是否从最后一条消息重新执行？",
+    "jumpToBottom": "回到底部"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -816,7 +817,11 @@
     "oscRunning": "命令状态：{{status}}",
     "backpressureWarn": "高负载下输出已截断（已丢弃 {{bytes}}）",
     "emptyOutput": "受管终端已就绪，在下方输入命令即可实时流式查看输出。",
-    "oscCompleted": "命令已完成"
+    "oscCompleted": "命令已完成",
+    "tabLabel": "终端",
+    "tabsLabel": "终端标签页",
+    "newTab": "新建终端标签页",
+    "closeTab": "关闭终端标签页"
   },
   "recovery": {
     "bannerTitle": "重启前有中断操作需要你确认",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "在访达中显示",
     "reauthTitle": "需要重新确认工作区授权",
     "reauthDesc": "工作区授权需重新确认或目录已移动。请重新选择工作区目录以浏览和编辑文件。",
-    "reauthBtn": "重新授权工作区"
+    "reauthBtn": "重新授权工作区",
+    "fileTooLarge": "文件超过内置编辑器 2 MiB 上限，无法在此打开或保存。",
+    "largeFilePlainMode": "大文件纯文本模式",
+    "largeFileHint": "超过 256 KiB 自动暂停语法高亮以保持流畅编辑",
+    "copyCandidate": "复制我的修改",
+    "forceReapplySave": "确认覆盖保存",
+    "candidateCopiedToast": "已复制你的修改到剪贴板",
+    "candidatePreservedNotice": "已从磁盘加载最新版本，你之前的修改已保留备份。",
+    "restoreCandidate": "恢复我的修改"
   },
   "keepAwake": {
     "title": "防休眠守护",

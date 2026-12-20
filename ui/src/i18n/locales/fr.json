@@ -253,7 +253,8 @@
     "editBranchHint": "Crée une nouvelle branche ; l'historique d'origine reste intact.",
     "forkFromHere": "Bifurquer à partir d'ici",
     "retryLastTurn": "Réessayer le dernier tour",
-    "retryLastTurnHint": "Le dernier tour ne s'est pas terminé. Réessayer depuis votre dernier message ?"
+    "retryLastTurnHint": "Le dernier tour ne s'est pas terminé. Réessayer depuis votre dernier message ?",
+    "jumpToBottom": "Aller au plus récent"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -816,7 +817,11 @@
     "oscRunning": "État de la commande : {{status}}",
     "backpressureWarn": "Sortie tronquée sous forte charge ({{bytes}} ignorés)",
     "emptyOutput": "Terminal prêt. Saisissez une commande ci-dessous pour afficher la sortie en direct.",
-    "oscCompleted": "Commande terminée"
+    "oscCompleted": "Commande terminée",
+    "tabLabel": "Terminal",
+    "tabsLabel": "Onglets du terminal",
+    "newTab": "Nouvel onglet de terminal",
+    "closeTab": "Fermer l’onglet du terminal"
   },
   "recovery": {
     "bannerTitle": "Une action interrompue attend votre confirmation",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "Afficher dans le Finder",
     "reauthTitle": "Réautorisation de l'espace de travail requise",
     "reauthDesc": "L'autorisation de l'espace de travail doit être reconfirmée ou le dossier a été déplacé. Resélectionnez le dossier pour parcourir et modifier les fichiers.",
-    "reauthBtn": "Réautoriser l'espace de travail"
+    "reauthBtn": "Réautoriser l'espace de travail",
+    "fileTooLarge": "Le fichier dépasse la limite de 2 Mio de l’éditeur intégré et ne peut pas être ouvert ni enregistré ici.",
+    "largeFilePlainMode": "Mode texte brut (fichier volumineux)",
+    "largeFileHint": "Coloration syntaxique en pause au-delà de 256 Kio",
+    "copyCandidate": "Copier mes modifications",
+    "forceReapplySave": "Forcer l’enregistrement",
+    "candidateCopiedToast": "Modifications copiées dans le presse-papiers",
+    "candidatePreservedNotice": "Dernière version chargée depuis le disque. Vos modifications précédentes sont conservées.",
+    "restoreCandidate": "Restaurer mes modifications"
   },
   "keepAwake": {
     "title": "Empêcher la veille",
