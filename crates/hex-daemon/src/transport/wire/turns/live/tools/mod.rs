@@ -1,9 +1,11 @@
-//! DirectLlm trusted 4 coding primitives (`read_file`, `grep_files`, `apply_patch`,
-//! `run_shell`) with `PrivacyShield`, `AutonomyPolicy` 4-level gating, Shadow Checkpoints,
-//! lock-free debounced diagnostics, and zero per-tool LLM reviewer (Unhobbling U1).
+//! DirectLlm trusted ADE coding primitives (`read_file`, `list_dir`, `find_files`,
+//! `grep_files`, `apply_patch`, `run_shell`, `proc_*`, `hex_browser_*`, `plan_update_step`)
+//! with `PrivacyShield`, `AutonomyPolicy` 4-level gating, Shadow Checkpoints, lock-free
+//! debounced diagnostics, and zero per-tool LLM reviewer (Unhobbling U1).
 
 pub mod approval_broker;
 pub mod bash_tool;
+pub mod browser_tools;
 pub mod diag_exec;
 pub mod diag_parse;
 #[cfg(test)]
@@ -11,6 +13,8 @@ mod diag_tests;
 pub mod diagnostics;
 pub mod fs_tools;
 pub mod patch_tool;
+pub mod plan_tools;
+pub mod proc_tools;
 pub mod schema;
 pub mod shell_risk;
 
@@ -18,19 +22,31 @@ use super::*;
 use crate::{spool::REDACTED_OMITTED_SUMMARY, transport::wire::w3_work::files};
 use approval_broker::{ApprovalBroker, ApprovalRequestSpec};
 use bash_tool::{classify_shell_risk, execute_run_shell, parse_shell_args};
+use browser_tools::{
+    AdeBrowserGateway, BrowserInvokeRequest, TOOL_BROWSER_DIAGNOSTICS, TOOL_BROWSER_INTERACT,
+    TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_OPEN, TOOL_BROWSER_SNAPSHOT,
+};
 use diagnostics::DiagnosticsCoordinator;
-use fs_tools::{execute_grep_files, execute_read_file};
+use fs_tools::{execute_find_files, execute_grep_files, execute_list_dir, execute_read_file};
 use hex_agent::live::{ToolCallExecution, ToolCallIntent};
 use hex_core::{
     PrivacyShield, SecretRedactor, SessionPermissionMode as CoreMode,
     SessionPermissionPolicy as CorePolicy, ToolPermissionVerdict as Verdict, ToolRiskClass as Risk,
+    patch_engine::PatchApproval,
 };
 use patch_tool::{TurnShadowTracker, execute_apply_patch, parse_patch_args};
+use plan_tools::{TOOL_PLAN_UPDATE_STEP, execute_plan_update_step};
+use proc_tools::{
+    TOOL_PROC_LIST_PORTS, TOOL_PROC_READ_LOG, TOOL_PROC_START, TOOL_PROC_STOP,
+    execute_proc_list_ports, execute_proc_read_log, execute_proc_start, execute_proc_stop,
+    parse_proc_start_args, parse_proc_stop_args,
+};
 use std::{sync::mpsc, time::Duration};
 
 pub(in crate::transport::wire::turns) use approval_broker::ApprovalBroker as LiveApprovalBroker;
 pub use schema::{
-    TOOL_APPLY_PATCH, TOOL_GREP_FILES, TOOL_READ_FILE, TOOL_RUN_SHELL, coding_tools, is_coding_tool,
+    TOOL_APPLY_PATCH, TOOL_FIND_FILES, TOOL_GREP_FILES, TOOL_LIST_DIR, TOOL_READ_FILE,
+    TOOL_RUN_SHELL, coding_tools, is_coding_tool,
 };
 
 /// Builds a `SecretRedactor` with the active HTTP provider secret registered as a canary.
@@ -65,6 +81,7 @@ pub fn sanitize_for_model(raw: &str, secret: &[u8]) -> String {
 }
 
 /// Validates fail-closed `.hexignore` state, all ancestor directories, and the target entry.
+/// Never echoes blocked or restricted filenames in error messages (`INV-ADE-04`).
 pub(super) fn check_ancestors_and_file(
     shield: &PrivacyShield,
     rel_path: &str,
@@ -81,12 +98,12 @@ pub(super) fn check_ancestors_and_file(
             }
             ancestor.push_str(seg);
             if !shield.evaluate(&ancestor, true).is_allowed() {
-                return Err(format!("Blocked by PrivacyShield: {ancestor}"));
+                return Err("Blocked by PrivacyShield".to_owned());
             }
         }
     }
     if !shield.evaluate(rel_path, is_dir).is_allowed() {
-        return Err(format!("Blocked by PrivacyShield: {rel_path}"));
+        return Err("Blocked by PrivacyShield".to_owned());
     }
     Ok(())
 }
@@ -106,7 +123,7 @@ fn evaluate_policy(
     active: &Active,
     tool_name: &'static str,
     risk: Risk,
-) -> Result<(AutonomyTier, SessionPermissionMode, Verdict, bool)> {
+) -> Result<(AutonomyTier, SessionPermissionMode, CoreMode, Verdict, bool)> {
     let sid = active.session_id.clone();
     let bid = active.summary.bot_id.clone();
     rt.store.db.call(move |db| {
@@ -130,31 +147,58 @@ fn evaluate_policy(
         };
         let bot_allows = matches!(
             (tool_name, bot.tool_permissions),
-            (TOOL_READ_FILE | TOOL_GREP_FILES, _)
-                | (TOOL_APPLY_PATCH, ToolPermissionProfile::StandardWorkspace)
-                | (
-                    TOOL_APPLY_PATCH,
-                    ToolPermissionProfile::Custom {
-                        allow_write: true,
-                        ..
-                    },
-                )
-                | (TOOL_RUN_SHELL, ToolPermissionProfile::StandardWorkspace)
-                | (
-                    TOOL_RUN_SHELL,
-                    ToolPermissionProfile::Custom {
-                        allow_shell: true,
-                        ..
-                    },
-                )
+            (
+                TOOL_READ_FILE
+                    | TOOL_LIST_DIR
+                    | TOOL_FIND_FILES
+                    | TOOL_GREP_FILES
+                    | TOOL_PROC_READ_LOG
+                    | TOOL_PROC_LIST_PORTS
+                    | TOOL_BROWSER_SNAPSHOT
+                    | TOOL_BROWSER_DIAGNOSTICS
+                    | TOOL_PLAN_UPDATE_STEP,
+                _,
+            ) | (
+                TOOL_APPLY_PATCH
+                    | TOOL_BROWSER_OPEN
+                    | TOOL_BROWSER_NAVIGATE
+                    | TOOL_BROWSER_INTERACT,
+                ToolPermissionProfile::StandardWorkspace,
+            ) | (
+                TOOL_APPLY_PATCH
+                    | TOOL_BROWSER_OPEN
+                    | TOOL_BROWSER_NAVIGATE
+                    | TOOL_BROWSER_INTERACT,
+                ToolPermissionProfile::Custom {
+                    allow_write: true,
+                    ..
+                },
+            ) | (
+                TOOL_RUN_SHELL | TOOL_PROC_START | TOOL_PROC_STOP,
+                ToolPermissionProfile::StandardWorkspace,
+            ) | (
+                TOOL_RUN_SHELL | TOOL_PROC_START | TOOL_PROC_STOP,
+                ToolPermissionProfile::Custom {
+                    allow_shell: true,
+                    ..
+                },
+            )
         );
-        // L0 strictly disables run_shell even for allowlisted read-only commands.
-        let verdict = if tool_name == TOOL_RUN_SHELL && mode == CoreMode::ReadOnlyPlan {
+        // L0 strictly disables shell, managed process mutations, and browser interaction.
+        let verdict = if mode == CoreMode::ReadOnlyPlan
+            && matches!(
+                tool_name,
+                TOOL_RUN_SHELL
+                    | TOOL_PROC_START
+                    | TOOL_PROC_STOP
+                    | TOOL_APPLY_PATCH
+                    | TOOL_BROWSER_INTERACT
+            ) {
             Verdict::DenyReadOnlyPlan
         } else {
             mode.evaluate_tool_risk(risk, false)
         };
-        Ok((tier, effective_mode, verdict, bot_allows))
+        Ok((tier, effective_mode, mode, verdict, bot_allows))
     })
 }
 
@@ -166,6 +210,7 @@ fn emit_read_receipt(
     target: &str,
     ok: bool,
 ) {
+    let safe_target = if ok { target } else { "[redacted]" };
     let receipt = ToolReceiptSummary {
         call_id: call_id.to_owned(),
         tool_name: op.to_owned(),
@@ -175,12 +220,12 @@ fn emit_read_receipt(
         } else {
             ToolExecutionStatus::Failed
         },
-        summary: format!("{op} {target}"),
+        summary: format!("{op} {safe_target}"),
         digest: None,
-        affected_target: Some(target.to_owned()),
+        affected_target: Some(safe_target.to_owned()),
         payload: Some(ToolReceiptPayload::Explore {
             op: op.to_owned(),
-            path: Some(target.to_owned()),
+            path: ok.then(|| target.to_owned()),
             pattern: None,
             match_count: None,
             excerpt: None,
@@ -194,12 +239,75 @@ fn emit_read_receipt(
     rt.changes.notify();
 }
 
+fn execute_browser_tool(
+    ctx: &ToolExecCtx<'_>,
+    call_id: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
+    mode: CoreMode,
+) -> ToolCallExecution {
+    let gw = AdeBrowserGateway::global();
+    let _ = gw.ensure_session_bound(
+        ctx.active.session_id.clone(),
+        ctx.root.scope.clone(),
+        ctx.root.generation.clone(),
+    );
+    let res = gw.invoke(&BrowserInvokeRequest {
+        session_id: &ctx.active.session_id,
+        workspace_scope_id: &ctx.root.scope,
+        generation: &ctx.root.generation,
+        mode,
+        tool_name,
+        args,
+        secret: ctx.secret,
+    });
+    let ok = res.is_ok();
+    let receipt = ToolReceiptSummary {
+        call_id: call_id.to_owned(),
+        tool_name: tool_name.to_owned(),
+        tier: if tool_name == TOOL_BROWSER_INTERACT {
+            ToolExecutionTier::WriteOrCommandCard
+        } else {
+            ToolExecutionTier::ReadChip
+        },
+        status: if ok {
+            ToolExecutionStatus::Committed
+        } else {
+            ToolExecutionStatus::Failed
+        },
+        summary: format!("{tool_name} ({})", if ok { "ok" } else { "denied" }),
+        digest: None,
+        affected_target: None,
+        payload: None,
+    };
+    let active = ctx.active.clone();
+    let _ = ctx
+        .rt
+        .store
+        .db
+        .write(move |db| active.publish_tool(db, receipt, None));
+    ctx.rt.changes.notify();
+    match res {
+        Ok(content) => ToolCallExecution {
+            content,
+            is_error: false,
+        },
+        Err(err) => ToolCallExecution {
+            content: sanitize_for_model(
+                &format!("Browser tool blocked (fail-closed): {err}"),
+                ctx.secret,
+            ),
+            is_error: true,
+        },
+    }
+}
+
 fn requires_host_receipt(verdict: Verdict, risk: Risk) -> bool {
     verdict == Verdict::RequireHumanApproval
         || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec)
 }
 
-/// Dispatches one of the 4 trusted DirectLlm coding primitives with full security gating.
+/// Dispatches one of the trusted DirectLlm ADE primitives with full security gating.
 ///
 /// Called by `LiveHost::execute_tool` after `LiveTurn::http` has already dropped the HTTP
 /// response socket, so human approval waits never pin an upstream connection and are
@@ -218,6 +326,32 @@ pub(super) fn dispatch_coding_tool(
                 ctx.active,
                 &call.call_id,
                 TOOL_READ_FILE,
+                &target,
+                !exec.is_error,
+            );
+            Ok(exec)
+        }
+        TOOL_LIST_DIR => {
+            let target = call.args["rel_dir"].as_str().unwrap_or(".").to_owned();
+            let exec = execute_list_dir(&ctx, &call.args);
+            emit_read_receipt(
+                ctx.rt,
+                ctx.active,
+                &call.call_id,
+                TOOL_LIST_DIR,
+                &target,
+                !exec.is_error,
+            );
+            Ok(exec)
+        }
+        TOOL_FIND_FILES => {
+            let target = call.args["glob"].as_str().unwrap_or("").to_owned();
+            let exec = execute_find_files(&ctx, &call.args);
+            emit_read_receipt(
+                ctx.rt,
+                ctx.active,
+                &call.call_id,
+                TOOL_FIND_FILES,
                 &target,
                 !exec.is_error,
             );
@@ -246,9 +380,14 @@ pub(super) fn dispatch_coding_tool(
                     });
                 }
             };
-            let (tier, effective_mode, verdict, bot_allows) =
-                evaluate_policy(ctx.rt, ctx.active, TOOL_APPLY_PATCH, Risk::WorkspaceWrite)?;
-            let target = parsed.rel_path.clone();
+            let risk = if parsed.has_delete() {
+                Risk::DestructiveMutation
+            } else {
+                Risk::WorkspaceWrite
+            };
+            let (tier, effective_mode, core_mode, verdict, bot_allows) =
+                evaluate_policy(ctx.rt, ctx.active, TOOL_APPLY_PATCH, risk)?;
+            let target = parsed.summary_target();
             let g_input = guardian::GuardianInput {
                 session_id: &ctx.active.session_id,
                 turn_id: &ctx.active.turn_id,
@@ -274,7 +413,13 @@ pub(super) fn dispatch_coding_tool(
                 });
             }
             if verdict == Verdict::AutoAllow {
-                return Ok(execute_apply_patch(&ctx, &call.call_id, &parsed));
+                return Ok(execute_apply_patch(
+                    &ctx,
+                    &call.call_id,
+                    &parsed,
+                    core_mode,
+                    PatchApproval::None,
+                ));
             }
             let annotation = guardian::record_deterministic(
                 &ctx.rt.store,
@@ -282,8 +427,10 @@ pub(super) fn dispatch_coding_tool(
                 GuardianVerdictKind::EscalateNeedsYou,
                 "workspace file patch requires human approval",
             );
-            let requires_host_approval_receipt =
-                requires_host_receipt(verdict, Risk::WorkspaceWrite);
+            // `turns/approval/operation.rs` validates `apply_patch` tickets under `WorkspaceWrite`
+            // (`expected_human == false`), while `parsed.has_delete()` still forces NeedsYou
+            // human escalation and `high_severity: true` across L1-L3 without auto-allow.
+            let requires_host_approval_receipt = false;
             let (approval_id, approval_rx) = approvals.register(
                 ctx.rt,
                 ApprovalRequestSpec {
@@ -295,7 +442,7 @@ pub(super) fn dispatch_coding_tool(
                     target: &target,
                     tier,
                     requires_host_approval_receipt,
-                    high_severity: requires_host_approval_receipt,
+                    high_severity: parsed.has_delete(),
                     guardian: Some(annotation),
                     mcp_min_autonomy: None,
                 },
@@ -307,7 +454,18 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
-                    Ok(execute_apply_patch(&ctx, &call.call_id, &parsed))
+                    let grant = if parsed.has_delete() {
+                        PatchApproval::Human
+                    } else {
+                        PatchApproval::Scoped
+                    };
+                    Ok(execute_apply_patch(
+                        &ctx,
+                        &call.call_id,
+                        &parsed,
+                        core_mode,
+                        grant,
+                    ))
                 }
             }
         }
@@ -322,7 +480,7 @@ pub(super) fn dispatch_coding_tool(
                 }
             };
             let risk = classify_shell_risk(&parsed.command);
-            let (tier, effective_mode, verdict, bot_allows) =
+            let (tier, effective_mode, _core_mode, verdict, bot_allows) =
                 evaluate_policy(ctx.rt, ctx.active, TOOL_RUN_SHELL, risk)?;
             let target = parsed.command.clone();
             let g_input = guardian::GuardianInput {
@@ -404,6 +562,134 @@ pub(super) fn dispatch_coding_tool(
                 }
             }
         }
+        TOOL_PROC_START => {
+            let parsed = match parse_proc_start_args(&call.args) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Ok(ToolCallExecution {
+                        content: msg,
+                        is_error: true,
+                    });
+                }
+            };
+            let risk = match classify_shell_risk(&parsed.command) {
+                Risk::DestructiveMutation => Risk::DestructiveMutation,
+                _ => Risk::CommandExec,
+            };
+            let (tier, effective_mode, _core_mode, verdict, bot_allows) =
+                evaluate_policy(ctx.rt, ctx.active, TOOL_PROC_START, risk)?;
+            if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                return Ok(ToolCallExecution {
+                    content: "Denied by read-only autonomy policy (L0)".into(),
+                    is_error: true,
+                });
+            }
+            if verdict == Verdict::AutoAllow {
+                return Ok(execute_proc_start(&ctx, &call.call_id, &parsed));
+            }
+            let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
+            let g_input = guardian::GuardianInput {
+                session_id: &ctx.active.session_id,
+                turn_id: &ctx.active.turn_id,
+                tool_call_id: &call.call_id,
+                mode: guardian::to_guardian_mode(effective_mode),
+                tool_name: TOOL_PROC_START,
+                command_or_target: &parsed.command,
+                workspace_bound_ok: true,
+                requires_host_receipt: requires_host_approval_receipt,
+                secret: ctx.secret,
+                parent_cancel: ctx.cancel,
+            };
+            let annotation = guardian::record_deterministic(
+                &ctx.rt.store,
+                &g_input,
+                GuardianVerdictKind::EscalateNeedsYou,
+                "managed background process requires approval",
+            );
+            let (approval_id, approval_rx) = approvals.register(
+                ctx.rt,
+                ApprovalRequestSpec {
+                    active: ctx.active,
+                    scope_id: Some(&ctx.root.scope),
+                    generation: Some(&ctx.root.generation),
+                    call_id: &call.call_id,
+                    tool_name: TOOL_PROC_START,
+                    target: &parsed.command,
+                    tier,
+                    requires_host_approval_receipt,
+                    high_severity: requires_host_approval_receipt
+                        || risk == Risk::DestructiveMutation,
+                    guardian: Some(annotation),
+                    mcp_min_autonomy: None,
+                },
+            )?;
+            let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
+            match decision {
+                ToolApprovalResolution::Rejected => Ok(ToolCallExecution {
+                    content: "User denied tool execution".into(),
+                    is_error: true,
+                }),
+                ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
+                    Ok(execute_proc_start(&ctx, &call.call_id, &parsed))
+                }
+            }
+        }
+        TOOL_PROC_READ_LOG => Ok(execute_proc_read_log(&ctx, &call.call_id, &call.args)),
+        TOOL_PROC_LIST_PORTS => Ok(execute_proc_list_ports(&ctx, &call.call_id)),
+        TOOL_PROC_STOP => {
+            let parsed = match parse_proc_stop_args(&call.args) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return Ok(ToolCallExecution {
+                        content: msg,
+                        is_error: true,
+                    });
+                }
+            };
+            let (_, _, _, verdict, bot_allows) =
+                evaluate_policy(ctx.rt, ctx.active, TOOL_PROC_STOP, Risk::CommandExec)?;
+            if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                return Ok(ToolCallExecution {
+                    content: "Denied by read-only autonomy policy (L0)".into(),
+                    is_error: true,
+                });
+            }
+            Ok(execute_proc_stop(&ctx, &call.call_id, &parsed))
+        }
+        TOOL_BROWSER_OPEN
+        | TOOL_BROWSER_NAVIGATE
+        | TOOL_BROWSER_SNAPSHOT
+        | TOOL_BROWSER_DIAGNOSTICS
+        | TOOL_BROWSER_INTERACT => {
+            let name = match call.name.as_str() {
+                TOOL_BROWSER_OPEN => TOOL_BROWSER_OPEN,
+                TOOL_BROWSER_NAVIGATE => TOOL_BROWSER_NAVIGATE,
+                TOOL_BROWSER_SNAPSHOT => TOOL_BROWSER_SNAPSHOT,
+                TOOL_BROWSER_DIAGNOSTICS => TOOL_BROWSER_DIAGNOSTICS,
+                _ => TOOL_BROWSER_INTERACT,
+            };
+            let risk = if name == TOOL_BROWSER_INTERACT {
+                Risk::WorkspaceWrite
+            } else {
+                Risk::ReadOnlyProbe
+            };
+            let (_, _, core_mode, verdict, bot_allows) =
+                evaluate_policy(ctx.rt, ctx.active, name, risk)?;
+            if !bot_allows || verdict == Verdict::DenyReadOnlyPlan {
+                return Ok(ToolCallExecution {
+                    content: "Denied by read-only autonomy policy (L0)".into(),
+                    is_error: true,
+                });
+            }
+            Ok(execute_browser_tool(
+                &ctx,
+                &call.call_id,
+                name,
+                &call.args,
+                core_mode,
+            ))
+        }
+        TOOL_PLAN_UPDATE_STEP => Ok(execute_plan_update_step(&ctx, &call.call_id, &call.args)),
         _ => Err(Error::Invalid),
     }
 }
@@ -434,5 +720,957 @@ pub(super) fn wait_for_approval(
                 return Err(Error::Stale);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ade_p0_tools_tests {
+    use super::browser_tools::*;
+    use super::plan_tools::*;
+    use super::*;
+    use hex_browser::{BrowserError, DevHop};
+    use std::{
+        net::{IpAddr, Ipv4Addr, Ipv6Addr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    struct MockBrowserBackend {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BrowserBackendAdapter for MockBrowserBackend {
+        fn open(&self, _session_id: &SessionId, _url: &str) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn navigate(&self, _s: &SessionId, _a: &str, _u: Option<&str>) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        fn snapshot(&self, _s: &SessionId) -> Result<BrowserSnapshotSummary> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(BrowserSnapshotSummary {
+                url: "http://127.0.0.1:4100/app".into(),
+                title: "Dev App".into(),
+                dom_summary: "x".repeat(20_000),
+                element_refs: vec!["el-1".into()],
+            })
+        }
+        fn diagnostics(&self, _s: &SessionId) -> Result<serde_json::Value> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(serde_json::json!({
+                "console": ["Warning: Each child in a list should have a unique key prop"],
+                "secret_leak": "sk-ant-api03-1234567890abcdef1234567890"
+            }))
+        }
+        fn interact(
+            &self,
+            _s: &SessionId,
+            action: &str,
+            element_ref: Option<&str>,
+            text: Option<&str>,
+        ) -> Result<BrowserInteractResult> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(BrowserInteractResult {
+                action: action.to_owned(),
+                element_ref: element_ref.map(str::to_owned),
+                draft_annotation: text.map(str::to_owned),
+            })
+        }
+    }
+
+    #[test]
+    fn inv_ade_15_16_17_browser_egress_fail_closed_loopback_and_untrusted_wrapping() -> Result<()> {
+        let sid = SessionId::new(uuid::Uuid::now_v7().to_string());
+        let other_sid = SessionId::new(uuid::Uuid::now_v7().to_string());
+        let scope = WorkspaceScopeId::new("dir-test-scope");
+
+        // 1. Default production gateway fails closed (0 unconstrained outbound bytes).
+        let default_gw = AdeBrowserGateway::new(None);
+        default_gw.ensure_session_bound(sid.clone(), scope.clone(), "g1".into())?;
+        assert!(
+            default_gw
+                .invoke(&BrowserInvokeRequest {
+                    session_id: &sid,
+                    workspace_scope_id: &scope,
+                    generation: "g1",
+                    mode: CoreMode::WorkspaceAuto,
+                    tool_name: TOOL_BROWSER_OPEN,
+                    args: &serde_json::json!({ "url": "http://127.0.0.1:3000" }),
+                    secret: b"",
+                })
+                .is_err()
+        );
+
+        // 2. Production `install_transport` seam on `AdeBrowserGateway::global()` (`INV-ADE-16, 17`).
+        let unauthorized_hits = Arc::new(AtomicUsize::new(0));
+        let authorized_hits = Arc::new(AtomicUsize::new(0));
+        let u_hits = Arc::clone(&unauthorized_hits);
+        let a_hits = Arc::clone(&authorized_hits);
+        let rebind_evil = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rebind_flag = Arc::clone(&rebind_evil);
+
+        let proc_host = Arc::new(crate::pty::proc_host::ManagedProcHost::default());
+        let connector = SessionLoopbackConnector::with_hooks(
+            proc_host,
+            Arc::new(move |host| {
+                if rebind_flag.load(Ordering::Acquire) {
+                    return Ok(vec![
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+                    ]);
+                }
+                match host {
+                    "localhost" | "127.0.0.1" => Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+                    "[::1]" | "::1" => Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+                    _ => Err(BrowserError::Denied),
+                }
+            }),
+            Arc::new(move |addr, _hop, _url| {
+                if addr.ip().is_loopback() && addr.port() == 4100 {
+                    a_hits.fetch_add(1, Ordering::AcqRel);
+                } else {
+                    u_hits.fetch_add(1, Ordering::AcqRel);
+                }
+                Ok(())
+            }),
+        );
+        connector.register_control_port(9999);
+        connector.grant_human_port(sid.clone(), 4100, 1);
+        // Control port takes precedence even if human granted!
+        connector.grant_human_port(sid.clone(), 9999, 1);
+
+        let backend_calls = Arc::new(AtomicUsize::new(0));
+        let gw = AdeBrowserGateway::global();
+        struct ResetGlobal;
+        impl Drop for ResetGlobal {
+            fn drop(&mut self) {
+                AdeBrowserGateway::global().install_transport(None);
+            }
+        }
+        let _reset = ResetGlobal;
+        gw.install_transport(Some(ControlledBrowserTransport {
+            connector: connector.clone(),
+            backend: Arc::new(MockBrowserBackend {
+                calls: Arc::clone(&backend_calls),
+            }),
+        }));
+        gw.ensure_session_bound(sid.clone(), scope.clone(), "g1".into())?;
+
+        // Open via production `invoke` registers & navigates authorized origin; rejects control port!
+        let open_out = gw.invoke(&BrowserInvokeRequest {
+            session_id: &sid,
+            workspace_scope_id: &scope,
+            generation: "g1",
+            mode: CoreMode::WorkspaceAuto,
+            tool_name: TOOL_BROWSER_OPEN,
+            args: &serde_json::json!({ "url": "http://127.0.0.1:4100/home" }),
+            secret: b"",
+        })?;
+        assert!(open_out.contains(UNTRUSTED_WEB_DATA_MARKER));
+        assert!(
+            gw.invoke(&BrowserInvokeRequest {
+                session_id: &sid,
+                workspace_scope_id: &scope,
+                generation: "g1",
+                mode: CoreMode::WorkspaceAuto,
+                tool_name: TOOL_BROWSER_OPEN,
+                args: &serde_json::json!({ "url": "http://127.0.0.1:9999/control" }),
+                secret: b"",
+            })
+            .is_err()
+        );
+        gw.register_origin(&sid, "http://[::1]:4100")?;
+        gw.register_origin(&sid, "ws://127.0.0.1:4100")?;
+        // Control port registration hard-rejected!
+        assert!(gw.register_origin(&sid, "http://127.0.0.1:9999").is_err());
+
+        // Authorized IPv4 (via open above + navigate), IPv6, and WebSocket HMR hops succeed!
+        let nav_out = gw.invoke(&BrowserInvokeRequest {
+            session_id: &sid,
+            workspace_scope_id: &scope,
+            generation: "g1",
+            mode: CoreMode::WorkspaceAuto,
+            tool_name: TOOL_BROWSER_NAVIGATE,
+            args: &serde_json::json!({ "action": "goto", "url": "http://127.0.0.1:4100/app" }),
+            secret: b"",
+        })?;
+        assert!(nav_out.contains(UNTRUSTED_WEB_DATA_MARKER));
+        gw.dispatch_hop(&sid, DevHop::Navigation, "http://[::1]:4100/home")?;
+        gw.dispatch_hop(&sid, DevHop::WebSocket, "ws://127.0.0.1:4100/hmr")?;
+        assert_eq!(authorized_hits.load(Ordering::Acquire), 4);
+
+        // Unauthorized metadata IP, private LAN, unregistered port, control port -> 0 bytes sent!
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.0.0.1:4100/",
+            "http://127.0.0.1:4101/",
+            "http://127.0.0.1:9999/control",
+        ] {
+            assert!(gw.dispatch_hop(&sid, DevHop::Redirect, bad).is_err());
+        }
+        // Mixed A/AAAA / DNS rebinding to metadata IP -> 0 bytes sent!
+        rebind_evil.store(true, Ordering::Release);
+        assert!(
+            gw.dispatch_hop(&sid, DevHop::Subresource, "http://127.0.0.1:4100/x.js")
+                .is_err()
+        );
+        rebind_evil.store(false, Ordering::Release);
+        assert_eq!(unauthorized_hits.load(Ordering::Acquire), 0);
+
+        // INV-ADE-15: Snapshot capped <= 12 KiB, untrusted marker present, diagnostics redacted!
+        let snap_out = gw.invoke(&BrowserInvokeRequest {
+            session_id: &sid,
+            workspace_scope_id: &scope,
+            generation: "g1",
+            mode: CoreMode::WorkspaceAuto,
+            tool_name: TOOL_BROWSER_SNAPSHOT,
+            args: &serde_json::json!({}),
+            secret: b"",
+        })?;
+        assert!(snap_out.len() <= MAX_BROWSER_SNAPSHOT_BYTES);
+        assert!(snap_out.contains(UNTRUSTED_WEB_DATA_MARKER));
+
+        let diag_out = gw.invoke(&BrowserInvokeRequest {
+            session_id: &sid,
+            workspace_scope_id: &scope,
+            generation: "g1",
+            mode: CoreMode::WorkspaceAuto,
+            tool_name: TOOL_BROWSER_DIAGNOSTICS,
+            args: &serde_json::json!({}),
+            secret: b"",
+        })?;
+        assert!(diag_out.contains(UNTRUSTED_WEB_DATA_MARKER));
+        assert!(!diag_out.contains("sk-ant-api03-1234567890abcdef1234567890"));
+
+        // Stale element_ref & ReadOnlyPlan interact & cross-session rejected!
+        assert!(matches!(
+            gw.invoke(&BrowserInvokeRequest {
+                session_id: &sid,
+                workspace_scope_id: &scope,
+                generation: "g1",
+                mode: CoreMode::WorkspaceAuto,
+                tool_name: TOOL_BROWSER_INTERACT,
+                args: &serde_json::json!({ "action": "click", "element_ref": "stale-99" }),
+                secret: b"",
+            }),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            gw.invoke(&BrowserInvokeRequest {
+                session_id: &sid,
+                workspace_scope_id: &scope,
+                generation: "g1",
+                mode: CoreMode::ReadOnlyPlan,
+                tool_name: TOOL_BROWSER_INTERACT,
+                args: &serde_json::json!({ "action": "click", "element_ref": "el-1" }),
+                secret: b"",
+            }),
+            Err(Error::Denied)
+        ));
+        assert!(matches!(
+            gw.invoke(&BrowserInvokeRequest {
+                session_id: &other_sid,
+                workspace_scope_id: &scope,
+                generation: "g1",
+                mode: CoreMode::WorkspaceAuto,
+                tool_name: TOOL_BROWSER_SNAPSHOT,
+                args: &serde_json::json!({}),
+                secret: b"",
+            }),
+            Err(Error::Denied)
+        ));
+
+        // Valid interact annotation stays draft (`requires_human_confirmation: true`).
+        let inter = gw.invoke(&BrowserInvokeRequest {
+            session_id: &sid,
+            workspace_scope_id: &scope,
+            generation: "g1",
+            mode: CoreMode::WorkspaceAuto,
+            tool_name: TOOL_BROWSER_INTERACT,
+            args: &serde_json::json!({ "action": "annotate_draft", "element_ref": "el-1", "text": "fix button" }),
+            secret: b"",
+        })?;
+        assert!(inter.contains("\"requires_human_confirmation\":true"));
+
+        // Revocation closes persistent WebSocket stream and rejects further calls (`INV-ADE-16`).
+        gw.revoke_session(&sid);
+        assert!(connector.closed_stream_count() >= 1);
+        assert!(
+            gw.dispatch_hop(&sid, DevHop::Navigation, "http://127.0.0.1:4100/home")
+                .is_err()
+        );
+
+        // Owner/generation change revokes access (`INV-ADE-16`).
+        let sid2 = SessionId::new(uuid::Uuid::now_v7().to_string());
+        connector.grant_human_port(sid2.clone(), 4100, 1);
+        gw.ensure_session_bound(sid2.clone(), scope, "g1".into())?;
+        gw.register_origin(&sid2, "http://127.0.0.1:4100")?;
+        connector.grant_human_port(sid2.clone(), 4100, 2); // service owner changed!
+        assert!(
+            gw.dispatch_hop(&sid2, DevHop::Navigation, "http://127.0.0.1:4100/home")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inv_ade_24_plan_update_step_cas_idempotency_and_redaction() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE wire_records(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));
+             CREATE TABLE w3_plans(plan TEXT PRIMARY KEY, session TEXT NOT NULL, turn TEXT UNIQUE NOT NULL, epoch INTEGER NOT NULL, generation TEXT, body TEXT NOT NULL);",
+        )?;
+        let sid = SessionId::new(uuid::Uuid::now_v7().to_string());
+        let ws = WorkspaceScopeId::new("dir-plan-scope");
+        let plan_id = ProposedPlanId::new(uuid::Uuid::now_v7().to_string());
+        let summary = SessionSummary {
+            session_id: sid.clone(),
+            host_id: ExecutionHostId::local(),
+            title: "Plan Test".into(),
+            target: SessionTarget::DirectBot {
+                bot_id: BotId::new("bot-1"),
+            },
+            workspace: WorkspaceScope::Directory {
+                scope_id: ws.clone(),
+                dir_hash: Sha256Hex::new("a".repeat(64)),
+                display_name: "ws".into(),
+            },
+            last_seq: SafeU64::ZERO,
+            is_running: false,
+            active_cua_state: None,
+            created_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+            updated_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+            pinned: false,
+            archived: false,
+            is_instant: false,
+            has_needs_you: false,
+            permission_mode: SessionPermissionMode::WorkspaceAuto,
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+        };
+        db.execute(
+            "INSERT INTO wire_records VALUES('SessionSummary', ?, ?)",
+            rusqlite::params![
+                sid.as_str(),
+                serde_json::to_string(&summary).map_err(|_| Error::Invalid)?
+            ],
+        )?;
+        let mut card = ProposedPlanCard {
+            plan_id: plan_id.clone(),
+            session_id: sid.clone(),
+            turn_id: Some(TurnId::new("t-1")),
+            title: "Build ADE".into(),
+            steps: vec![
+                ProposedPlanStep {
+                    step_id: "1".into(),
+                    summary: "Create API".into(),
+                    completed: false,
+                    evidence_summary: None,
+                },
+                ProposedPlanStep {
+                    step_id: "2".into(),
+                    summary: "Run tests".into(),
+                    completed: false,
+                    evidence_summary: None,
+                },
+            ],
+            status: ProposedPlanStatus::Pending,
+            revision_note: None,
+            created_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+            updated_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+            workspace_scope_id: Some(ws.clone()),
+        };
+        db.execute(
+            "INSERT INTO w3_plans VALUES(?, ?, 't-1', 1, 'g1', ?)",
+            rusqlite::params![
+                plan_id.as_str(),
+                sid.as_str(),
+                serde_json::to_string(&card).map_err(|_| Error::Invalid)?
+            ],
+        )?;
+
+        // 1. Unapproved plan rejected!
+        let req = PlanStepUpdateRequest {
+            session_id: sid.clone(),
+            workspace_scope_id: Some(ws.clone()),
+            plan_id: plan_id.clone(),
+            step_id: "1".into(),
+            completed: true,
+            evidence_summary: Some("tests passed".into()),
+            expected_version: Some(1),
+            expected_plan_digest: None,
+        };
+        assert!(matches!(
+            update_plan_step(&db, &req, b""),
+            Err(Error::Denied)
+        ));
+
+        // 2. Approve plan; missing evidence NEVER fabricates "verified" (rejected fail-closed!).
+        card.status = ProposedPlanStatus::Approved;
+        let approved_body = serde_json::to_string(&card).map_err(|_| Error::Invalid)?;
+        db.execute(
+            "UPDATE w3_plans SET body=? WHERE plan=?",
+            rusqlite::params![approved_body, plan_id.as_str()],
+        )?;
+        let missing_ev = PlanStepUpdateRequest {
+            evidence_summary: None,
+            ..req.clone()
+        };
+        assert!(matches!(
+            update_plan_step(&db, &missing_ev, b""),
+            Err(Error::Invalid)
+        ));
+        let blank_ev = PlanStepUpdateRequest {
+            evidence_summary: Some("   ".into()),
+            ..req.clone()
+        };
+        assert!(matches!(
+            update_plan_step(&db, &blank_ev, b""),
+            Err(Error::Invalid)
+        ));
+
+        // Wrong CAS version -> Stale; valid update -> version 2 + persisted anchor <= 2048 B!
+        let stale_req = PlanStepUpdateRequest {
+            expected_version: Some(99),
+            ..req.clone()
+        };
+        assert!(matches!(
+            update_plan_step(&db, &stale_req, b""),
+            Err(Error::Stale)
+        ));
+
+        let v1_digest = hex_core::sha256(format!("v1:{approved_body}").as_bytes()).to_hex();
+        let with_secret = PlanStepUpdateRequest {
+            evidence_summary: Some("ok sk-ant-api03-1234567890abcdef1234567890".into()),
+            expected_plan_digest: Some(v1_digest.clone()),
+            ..req.clone()
+        };
+        let out1 = update_plan_step(&db, &with_secret, b"")?;
+        assert!(out1.changed);
+        assert_eq!(out1.version, 2);
+        assert_eq!(out1.completed_steps, 1);
+        assert_ne!(out1.plan_digest, v1_digest);
+        assert!(out1.anchor_preview.len() <= hex_core::plan_anchor::MAX_PLAN_ANCHOR_BYTES);
+        assert!(out1.anchor_preview.contains("[x] 1 Create API"));
+        let stored_body: String = db.query_row(
+            "SELECT body FROM w3_plans WHERE plan=?",
+            [plan_id.as_str()],
+            |r| r.get(0),
+        )?;
+        assert!(!stored_body.contains("sk-ant-api03-1234567890abcdef1234567890"));
+        assert!(!stored_body.contains("\"verified\""));
+        let anchor_rec: String = db.query_row(
+            "SELECT body FROM wire_records WHERE kind='ApprovedPlanAnchor' AND id=?",
+            [plan_id.as_str()],
+            |r| r.get(0),
+        )?;
+        assert!(anchor_rec.contains(&out1.plan_digest));
+        assert!(anchor_rec.contains("[x] 1 Create API"));
+
+        // 3. Stale v1 plan digest rejected immediately after advancing to v2!
+        let stale_dig_req = PlanStepUpdateRequest {
+            step_id: "2".into(),
+            expected_version: None,
+            expected_plan_digest: Some(v1_digest),
+            ..req.clone()
+        };
+        assert!(matches!(
+            update_plan_step(&db, &stale_dig_req, b""),
+            Err(Error::Stale)
+        ));
+
+        // 4. Duplicate step update is idempotent (version stays 2, changed == false)!
+        let dup_req = PlanStepUpdateRequest {
+            expected_version: Some(2),
+            expected_plan_digest: Some(out1.plan_digest),
+            ..req
+        };
+        let out2 = update_plan_step(&db, &dup_req, b"")?;
+        assert!(!out2.changed);
+        assert_eq!(out2.version, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn inv_ade_24_plan_l1_speculative_invalidation_and_receipt_rollback() -> Result<()> {
+        use crate::transport::wire::{
+            context::{
+                assemble::{AssembleInput, assemble},
+                speculative,
+            },
+            turns::outbox::{self, EnqueueJob, OutboxLane},
+            w3_work,
+        };
+        let dir = tempfile::TempDir::new_in("/tmp")?;
+        let store = crate::store::Store::open(dir.path())?;
+
+        let sid = SessionId::new(uuid::Uuid::now_v7().to_string());
+        let ws = WorkspaceScopeId::new("dir-plan-l1");
+        let bot_id = BotId::new("bot-plan-l1");
+        let backend_id = BackendId::new("bk-plan-l1");
+        let plan_id = ProposedPlanId::new(uuid::Uuid::now_v7().to_string());
+        let turn_id = TurnId::new(uuid::Uuid::now_v7().to_string());
+        let ts1 = SafeU64::new(1_700_000_000_000).map_err(|_| Error::Invalid)?;
+
+        let bot = Bot {
+            bot_id: bot_id.clone(),
+            display_name: "Plan Bot".into(),
+            color_token: "blue".into(),
+            soul: Soul {
+                markdown: "Follow approved plans strictly.".into(),
+                soul_rev: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                estimated_tokens: 16,
+                updated_at_ms: ts1,
+            },
+            fallback_chain_id: FallbackChainId::new("fc-plan-l1"),
+            tool_permissions: ToolPermissionProfile::StandardWorkspace,
+            created_at_ms: ts1,
+            updated_at_ms: ts1,
+            default_workspace_id: Some(ws.clone()),
+            capability_overrides: vec![],
+            estimated_mcp_context_tokens: 0,
+            look_around: LookAroundConfig::default(),
+            avatar: None,
+        };
+        let old_seq_u64 = 12u64;
+        let summary = SessionSummary {
+            session_id: sid.clone(),
+            host_id: ExecutionHostId::local(),
+            title: "Plan L1 Test".into(),
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            workspace: WorkspaceScope::Directory {
+                scope_id: ws.clone(),
+                dir_hash: Sha256Hex::new("b".repeat(64)),
+                display_name: "ws".into(),
+            },
+            last_seq: SafeU64::new(old_seq_u64).map_err(|_| Error::Invalid)?,
+            is_running: false,
+            active_cua_state: None,
+            created_at_ms: ts1,
+            updated_at_ms: ts1,
+            pinned: false,
+            archived: false,
+            is_instant: false,
+            has_needs_you: false,
+            permission_mode: SessionPermissionMode::WorkspaceAuto,
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+        };
+        let card = ProposedPlanCard {
+            plan_id: plan_id.clone(),
+            session_id: sid.clone(),
+            turn_id: Some(turn_id.clone()),
+            title: "Ship ADE P0".into(),
+            steps: vec![
+                ProposedPlanStep {
+                    step_id: "1".into(),
+                    summary: "Create API".into(),
+                    completed: false,
+                    evidence_summary: None,
+                },
+                ProposedPlanStep {
+                    step_id: "2".into(),
+                    summary: "Verify gates".into(),
+                    completed: false,
+                    evidence_summary: None,
+                },
+            ],
+            status: ProposedPlanStatus::Approved,
+            revision_note: None,
+            created_at_ms: ts1,
+            updated_at_ms: ts1,
+            workspace_scope_id: Some(ws.clone()),
+        };
+        let v1_anchor_text =
+            "## Approved Plan (v1): Ship ADE P0\n- [ ] 1 Create API\n- [ ] 2 Verify gates";
+        let active = Active {
+            sent_effort: None,
+            online: false,
+            turn_id: turn_id.clone(),
+            session_id: sid.clone(),
+            summary: TurnSummary {
+                turn_id: turn_id.clone(),
+                bot_id: bot_id.clone(),
+                attempt_epoch: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                backend_id: backend_id.clone(),
+                model_id: "gpt-4o".into(),
+                state: TurnState::Streaming,
+                started_at_ms: ts1,
+                finished_at_ms: None,
+            },
+        };
+
+        // 1. Seed real tables, prove speculative compaction shrinks & succeeds BEFORE plan update,
+        // and capture v1 L1 prompt digest via real `assemble()`.
+        let (old_ws_gen, v1_l1_digest) = {
+            let sid_c = sid.clone();
+            let ws_c = ws.clone();
+            let bot_c = bot.clone();
+            let summary_c = summary.clone();
+            let card_c = card.clone();
+            let plan_id_c = plan_id.clone();
+            let turn_id_c = turn_id.clone();
+            let backend_c = backend_id.clone();
+            store.db.write(move |db| {
+                db.execute(
+                    "INSERT INTO workspace_bindings(scope, generation) VALUES(?, ?)",
+                    rusqlite::params![ws_c.as_str(), "gen-l1-1"],
+                )?;
+                db.execute(
+                    "INSERT INTO wire_records(kind, id, body) VALUES('Bot', ?, ?)",
+                    rusqlite::params![
+                        bot_c.bot_id.as_str(),
+                        serde_json::to_string(&bot_c).map_err(|_| Error::Invalid)?
+                    ],
+                )?;
+                db.execute(
+                    "INSERT INTO wire_records(kind, id, body) VALUES('SessionSummary', ?, ?)",
+                    rusqlite::params![
+                        sid_c.as_str(),
+                        serde_json::to_string(&summary_c).map_err(|_| Error::Invalid)?
+                    ],
+                )?;
+                for i in 0..6u64 {
+                    let u_seq = SafeU64::new(i * 2 + 1).map_err(|_| Error::Invalid)?;
+                    let a_seq = SafeU64::new(i * 2 + 2).map_err(|_| Error::Invalid)?;
+                    let u_entry = TimelineEntry {
+                        seq: u_seq,
+                        session_id: sid_c.clone(),
+                        timestamp_ms: ts1,
+                        kind: TimelineEntryKind::UserMessage {
+                            text: format!("Turn {i} user prompt: {}", "details ".repeat(48)),
+                            attachments: vec![],
+                            mentions: vec![],
+                            reply_to: None,
+                        },
+                    };
+                    let a_entry = TimelineEntry {
+                        seq: a_seq,
+                        session_id: sid_c.clone(),
+                        timestamp_ms: ts1,
+                        kind: TimelineEntryKind::AssistantMessage {
+                            bot_id: bot_c.bot_id.clone(),
+                            turn_id: turn_id_c.clone(),
+                            attempt_epoch: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                            backend_id: backend_c.clone(),
+                            model_id: "gpt-4o".into(),
+                            text: format!("Turn {i} assistant output: {}", "analysis ".repeat(48)),
+                            reasoning_summary: None,
+                            tool_receipts: vec![],
+                            routing_rationale: None,
+                        },
+                    };
+                    db.execute(
+                        "INSERT INTO wire_timeline(session, seq, body) VALUES(?, ?, ?)",
+                        rusqlite::params![
+                            sid_c.as_str(),
+                            u_seq.get() as i64,
+                            serde_json::to_string(&u_entry).map_err(|_| Error::Invalid)?
+                        ],
+                    )?;
+                    db.execute(
+                        "INSERT INTO wire_timeline(session, seq, body) VALUES(?, ?, ?)",
+                        rusqlite::params![
+                            sid_c.as_str(),
+                            a_seq.get() as i64,
+                            serde_json::to_string(&a_entry).map_err(|_| Error::Invalid)?
+                        ],
+                    )?;
+                }
+                db.execute(
+                    "INSERT INTO w3_plans(plan, session, turn, epoch, generation, body) \
+                     VALUES(?, ?, ?, 1, 'gen-l1-1', ?)",
+                    rusqlite::params![
+                        plan_id_c.as_str(),
+                        sid_c.as_str(),
+                        turn_id_c.as_str(),
+                        serde_json::to_string(&card_c).map_err(|_| Error::Invalid)?
+                    ],
+                )?;
+                let v1_anchor_json = serde_json::to_string(&serde_json::json!({
+                    "plan_id": plan_id_c,
+                    "session_id": sid_c,
+                    "version": 1,
+                    "plan_digest": "v1",
+                    "anchor_text": v1_anchor_text,
+                }))
+                .map_err(|_| Error::Invalid)?;
+                db.execute(
+                    "INSERT INTO wire_records(kind, id, body) VALUES('ApprovedPlanAnchor', ?, ?)",
+                    rusqlite::params![plan_id_c.as_str(), v1_anchor_json],
+                )?;
+
+                let ws_gen = speculative::workspace_generation(db, &summary_c)?;
+                let seeded = speculative::generate_in_tx(
+                    db,
+                    &sid_c,
+                    &bot_c.bot_id,
+                    old_seq_u64,
+                    ws_gen,
+                    ts1.get(),
+                )?;
+                assert!(seeded, "baseline speculative compaction fixture must succeed");
+                let _ = outbox::enqueue(
+                    db,
+                    EnqueueJob {
+                        lane: OutboxLane::SpeculativeCompact,
+                        session_id: Some(sid_c.as_str()),
+                        dedupe_key: Some("spec:v1"),
+                        payload_json: &format!(
+                            r#"{{"session_id":"{}","bot_id":"{}","source_through_seq":{},"workspace_generation":{}}}"#,
+                            sid_c, bot_c.bot_id, old_seq_u64, ws_gen
+                        ),
+                        priority: -10,
+                        max_attempts: None,
+                        now_ms: ts1.get(),
+                    },
+                )
+                .map_err(|_| Error::Invalid)?;
+
+                let l1_v1 = assemble(
+                    db,
+                    AssembleInput {
+                        session: &summary_c,
+                        bot: &bot_c,
+                        backend_id: &backend_c,
+                        model_id: "gpt-4o",
+                        api: hex_agent::Api::OpenAiResponses,
+                        endpoint: None,
+                        tools: &[],
+                        workspace_instructions: Some(v1_anchor_text),
+                        current_user_input: "continue",
+                        through_seq: old_seq_u64,
+                        observed_at_ms: ts1.get(),
+                        git_dirty_summary: None,
+                        quota_warning: None,
+                        citations: vec![],
+                        media_tokens: 0,
+                        diff_annotations_tail: None,
+                    },
+                )?;
+                assert!(
+                    l1_v1
+                        .structured
+                        .l1_workspace_memory
+                        .as_deref()
+                        .is_some_and(|s| s.contains("[ ] 1 Create API"))
+                );
+                Ok((ws_gen, l1_v1.meta.cache_key.l1_digest))
+            })?
+        };
+
+        // 2. Commit step 1 -> v2 via single-tx `commit_plan_step_with_receipt`:
+        let step1_req = PlanStepUpdateRequest {
+            session_id: sid.clone(),
+            workspace_scope_id: Some(ws.clone()),
+            plan_id: plan_id.clone(),
+            step_id: "1".into(),
+            completed: true,
+            evidence_summary: Some("unit tests passed".into()),
+            expected_version: Some(1),
+            expected_plan_digest: None,
+        };
+        let active_v2 = active.clone();
+        let out_v2 = store.db.write(move |db| {
+            commit_plan_step_with_receipt(db, &active_v2, "call-v2".into(), &step1_req, b"")
+        })?;
+        assert!(out_v2.changed);
+        assert_eq!(out_v2.version, 2);
+
+        // Verify:
+        // (a) Real `w3_work::plans` & `assemble` L1 reader observe NEW revision v2 + `[x] 1`;
+        // (b) Cached speculative compaction & queued outbox jobs were invalidated;
+        // (c) In-flight stale `speculative::generate_in_tx(old_seq, old_ws_gen)` writes 0 rows!
+        let (v2_plan_body, v2_anchor_raw, v2_last_seq, v2_wire_log_count) = {
+            let sid_c = sid.clone();
+            let bot_c = bot.clone();
+            let backend_c = backend_id.clone();
+            let plan_id_c = plan_id.clone();
+            let out_digest = out_v2.plan_digest.clone();
+            store.db.write(move |db| {
+                let plans = w3_work::plans(db, &sid_c)?;
+                assert_eq!(plans.len(), 1);
+                assert!(plans[0].steps[0].completed);
+                assert_eq!(
+                    plans[0].steps[0].evidence_summary.as_deref(),
+                    Some("unit tests passed")
+                );
+                let anchor_raw: String = db.query_row(
+                    "SELECT body FROM wire_records WHERE kind='ApprovedPlanAnchor' AND id=?",
+                    [plan_id_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                let anchor_val: serde_json::Value =
+                    serde_json::from_str(&anchor_raw).map_err(|_| Error::Invalid)?;
+                assert_eq!(anchor_val.get("version").and_then(|v| v.as_u64()), Some(2));
+                assert_eq!(
+                    anchor_val.get("plan_digest").and_then(|v| v.as_str()),
+                    Some(out_digest.as_str())
+                );
+                let anchor_text = anchor_val
+                    .get("anchor_text")
+                    .and_then(|v| v.as_str())
+                    .ok_or(Error::Invalid)?;
+                assert!(anchor_text.contains("[x] 1 Create API"));
+
+                let fresh_summary = SessionSummary::get(db, &sid_c)?;
+                assert!(fresh_summary.last_seq.get() > old_seq_u64);
+                let l1_v2 = assemble(
+                    db,
+                    AssembleInput {
+                        session: &fresh_summary,
+                        bot: &bot_c,
+                        backend_id: &backend_c,
+                        model_id: "gpt-4o",
+                        api: hex_agent::Api::OpenAiResponses,
+                        endpoint: None,
+                        tools: &[],
+                        workspace_instructions: Some(anchor_text),
+                        current_user_input: "continue",
+                        through_seq: fresh_summary.last_seq.get(),
+                        observed_at_ms: ts1.get() + 100,
+                        git_dirty_summary: None,
+                        quota_warning: None,
+                        citations: vec![],
+                        media_tokens: 0,
+                        diff_annotations_tail: None,
+                    },
+                )?;
+                assert!(
+                    l1_v2
+                        .structured
+                        .l1_workspace_memory
+                        .as_deref()
+                        .is_some_and(|s| s.contains("[x] 1 Create API"))
+                );
+                assert_ne!(l1_v2.meta.cache_key.l1_digest, v1_l1_digest);
+
+                let spec_cnt: i64 = db.query_row(
+                    "SELECT count(*) FROM speculative_compactions WHERE session_id=?",
+                    [sid_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(spec_cnt, 0);
+                let outbox_cnt: i64 = db.query_row(
+                    "SELECT count(*) FROM daemon_outbox \
+                     WHERE lane='speculative_compact' AND session_id=? AND state='queued'",
+                    [sid_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(outbox_cnt, 0);
+
+                // In-flight stale speculative compaction captured at old_seq writes 0 rows!
+                let stale_write = speculative::generate_in_tx(
+                    db,
+                    &sid_c,
+                    &bot_c.bot_id,
+                    old_seq_u64,
+                    old_ws_gen,
+                    ts1.get() + 500,
+                )?;
+                assert!(!stale_write);
+                let spec_after: i64 = db.query_row(
+                    "SELECT count(*) FROM speculative_compactions WHERE session_id=?",
+                    [sid_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(spec_after, 0);
+
+                let p_body: String = db.query_row(
+                    "SELECT body FROM w3_plans WHERE plan=?",
+                    [plan_id_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                let wl_cnt: i64 =
+                    db.query_row("SELECT count(*) FROM wire_log", [], |r| r.get(0))?;
+                Ok((p_body, anchor_raw, fresh_summary.last_seq.get(), wl_cnt))
+            })?
+        };
+
+        // 3. Receipt write failure via SQLite trigger rolls back BOTH `w3_plans` AND anchor!
+        store.db.write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER test_abort_plan_receipt BEFORE INSERT ON wire_log \
+                 BEGIN SELECT RAISE(ABORT, 'injected_receipt_write_failure'); END;",
+            )?;
+            Ok(())
+        })?;
+        let step2_req = PlanStepUpdateRequest {
+            session_id: sid.clone(),
+            workspace_scope_id: Some(ws),
+            plan_id: plan_id.clone(),
+            step_id: "2".into(),
+            completed: true,
+            evidence_summary: Some("gates passed".into()),
+            expected_version: Some(2),
+            expected_plan_digest: Some(out_v2.plan_digest),
+        };
+        let active_abort = active;
+        let abort_res = store.db.write(move |db| {
+            commit_plan_step_with_receipt(db, &active_abort, "call-abort".into(), &step2_req, b"")
+        });
+        assert!(abort_res.is_err());
+
+        {
+            let sid_c = sid.clone();
+            let plan_id_c = plan_id;
+            store.db.write(move |db| {
+                db.execute_batch("DROP TRIGGER IF EXISTS test_abort_plan_receipt;")?;
+                let (ep, body): (i64, String) = db.query_row(
+                    "SELECT epoch, body FROM w3_plans WHERE plan=?",
+                    [plan_id_c.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                assert_eq!(ep, 2);
+                assert_eq!(body, v2_plan_body);
+                let anchor_now: String = db.query_row(
+                    "SELECT body FROM wire_records WHERE kind='ApprovedPlanAnchor' AND id=?",
+                    [plan_id_c.as_str()],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(anchor_now, v2_anchor_raw);
+                let sum_now = SessionSummary::get(db, &sid_c)?;
+                assert_eq!(sum_now.last_seq.get(), v2_last_seq);
+                let wl_now: i64 =
+                    db.query_row("SELECT count(*) FROM wire_log", [], |r| r.get(0))?;
+                assert_eq!(wl_now, v2_wire_log_count);
+                Ok(())
+            })?;
+        }
+
+        // 4. Stale cached row in `speculative_compactions` fails `try_activate_tx` with 0 writes!
+        let db_path = crate::upgrade::data_root(&store.root).join("main.sqlite");
+        drop(store);
+        let mut raw_conn = rusqlite::Connection::open(&db_path)?;
+        raw_conn.execute(
+            "INSERT INTO speculative_compactions \
+             (session_id, bot_id, source_through_seq, workspace_generation, \
+              masked_through_seq, digest_json, summary_chars, created_at_ms) \
+             VALUES(?1, ?2, ?3, ?4, 0, '{}', 2, ?5)",
+            rusqlite::params![
+                sid.as_str(),
+                bot_id.as_str(),
+                old_seq_u64 as i64,
+                old_ws_gen,
+                ts1.get() as i64
+            ],
+        )?;
+        let activated = speculative::try_activate_tx(&mut raw_conn, &sid, &bot_id, None)?;
+        assert!(!activated);
+        let summary_rows: i64 = raw_conn.query_row(
+            "SELECT count(*) FROM context_summaries WHERE session=?",
+            [sid.as_str()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(summary_rows, 0);
+        Ok(())
     }
 }

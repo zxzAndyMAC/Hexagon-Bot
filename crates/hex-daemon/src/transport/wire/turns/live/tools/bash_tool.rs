@@ -1,15 +1,17 @@
 //! Workspace-scoped shell command primitive (`run_shell`).
 //!
 //! Enforces destructive-command escalation (`DestructiveMutation`), strict read-only allowlist,
-//! scrubbed environment (zero API keys/tokens), workspace `cwd` lock, `RunRef` independent PGID
-//! with timeout/cancel cascade kill, and W32B2 Spool ingestion with active HTTP `self.secret`
-//! canary registration so secrets never hit disk or model context.
+//! A2 `ShellEnvPolicy` toolchain-preserving scrubbed environment (zero API keys/tokens),
+//! workspace `cwd` lock, `RunRef` independent PGID with timeout/cancel cascade kill, streaming
+//! cross-chunk `SecretRedactor` (`INV-ADE-08`), and W32B2 Spool ingestion with active HTTP
+//! `self.secret` canary registration so secrets never hit disk or model context.
 
 pub use super::shell_risk::classify_shell_risk;
 use super::{ToolExecCtx, redactor_with_canary, sanitize_for_model};
 use crate::{
     Error,
     platform::RunRef,
+    pty::{ShellEnvConfig, StreamingRedactor, build_sanitized_shell_env},
     spool::{REDACTED_OMITTED_SUMMARY, SpoolOutcome},
 };
 use hex_agent::live::ToolCallExecution;
@@ -28,8 +30,10 @@ use nix::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     io::Read,
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -59,6 +63,16 @@ pub fn parse_shell_args(args: &Value) -> std::result::Result<RunShellArgs, Strin
         return Err("Invalid shell command".to_owned());
     }
     Ok(parsed)
+}
+
+/// Builds the sanitized toolchain-preserving environment for `run_shell` (`P0-3`, `INV-ADE-07`).
+pub fn build_run_shell_env(
+    cfg: &ShellEnvConfig,
+    isolated_home: &Path,
+    secret: &[u8],
+) -> crate::Result<BTreeMap<String, String>> {
+    let redactor = redactor_with_canary(secret);
+    build_sanitized_shell_env(cfg, isolated_home, &redactor)
 }
 
 pub(super) fn execute_run_shell(
@@ -107,6 +121,10 @@ fn run_shell_inner(
         .tempdir()
         .map_err(|_| "Failed to create isolated HOME".to_owned())?;
 
+    let env_cfg = ShellEnvConfig::default();
+    let env_map = build_run_shell_env(&env_cfg, isolated_home.path(), ctx.secret)
+        .map_err(|_| "Failed to construct sanitized shell environment".to_owned())?;
+
     let (mut reader, writer) =
         std::io::pipe().map_err(|_| "Failed to create shell output pipe".to_owned())?;
     let writer_err = writer
@@ -117,11 +135,7 @@ fn run_shell_inner(
     cmd.args(["-c", &parsed.command])
         .current_dir(ctx.root.path())
         .env_clear()
-        .env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
-        .env("HOME", isolated_home.path())
-        .env("TMPDIR", isolated_home.path())
-        .env("LC_ALL", "C")
-        .env("TERM", "dumb")
+        .envs(&env_map)
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
         .stderr(Stdio::from(writer_err));
@@ -133,7 +147,9 @@ fn run_shell_inner(
     // `reader` observes EOF as soon as the child process group exits.
     drop(cmd);
     let deadline = started + timeout;
-    let mut raw_bytes = Vec::new();
+    let redactor = redactor_with_canary(ctx.secret);
+    let mut stream_redactor = StreamingRedactor::new(redactor.clone());
+    let mut redacted_text = String::new();
     let mut buf = [0u8; 4096];
     let mut timed_out = false;
     let mut cancelled = false;
@@ -153,11 +169,8 @@ fn run_shell_inner(
             Ok(()) => match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let keep = MAX_SHELL_CAPTURE_BYTES.saturating_sub(raw_bytes.len());
-                    if keep < n {
-                        capture_truncated = true;
-                    }
-                    raw_bytes.extend_from_slice(&buf[..n.min(keep)]);
+                    let clean = stream_redactor.push_bytes(&buf[..n]);
+                    append_bounded(&mut redacted_text, &clean, &mut capture_truncated);
                 }
                 Err(_) => break,
             },
@@ -166,6 +179,9 @@ fn run_shell_inner(
             Err(_) => break,
         }
     }
+
+    let tail = stream_redactor.finish();
+    append_bounded(&mut redacted_text, &tail, &mut capture_truncated);
 
     let pgid = run.owned_group();
     if timed_out || cancelled {
@@ -179,10 +195,8 @@ fn run_shell_inner(
         return Err("Shell command cancelled".to_owned());
     }
 
-    let raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
-    let redactor = redactor_with_canary(ctx.secret);
     let model_output = format_shell_output(
-        &raw_text,
+        &redacted_text,
         ctx.rt.spool.as_deref(),
         &redactor,
         ctx.secret,
@@ -230,6 +244,24 @@ fn run_shell_inner(
         content: model_output,
         is_error,
     })
+}
+
+fn append_bounded(dst: &mut String, chunk: &str, truncated: &mut bool) {
+    if chunk.is_empty() {
+        return;
+    }
+    let room = MAX_SHELL_CAPTURE_BYTES.saturating_sub(dst.len());
+    if room == 0 {
+        *truncated = true;
+        return;
+    }
+    if chunk.len() <= room {
+        dst.push_str(chunk);
+    } else {
+        let cut = chunk.floor_char_boundary(room);
+        dst.push_str(&chunk[..cut]);
+        *truncated = true;
+    }
 }
 
 fn format_shell_output(

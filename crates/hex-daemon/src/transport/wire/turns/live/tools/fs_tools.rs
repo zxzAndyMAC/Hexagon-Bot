@@ -1,6 +1,7 @@
-//! Read-only DirectLlm workspace primitives: `read_file` and `grep_files`.
+//! Read-only DirectLlm workspace primitives: `read_file`, `grep_files`, `list_dir`, `find_files`.
 //!
 //! Enforces `PrivacyShield` (fail-closed on corrupt `.hexignore` + built-in secret patterns),
+//! A2 `GitignoreMatcher` (high-risk blacklist & `.hexignore` always override `!` negation),
 //! `O_NOFOLLOW` segment-by-segment FD traversal, `nlink == 1` regular-file verification,
 //! bounded reads (`take`), output size caps, zero-ReDoS linear search/glob, and `SecretRedactor`
 //! with active HTTP `self.secret` canary registration.
@@ -8,7 +9,10 @@
 use super::{ToolExecCtx, check_ancestors_and_file, sanitize_for_model};
 use crate::transport::wire::w3_work::files;
 use hex_agent::live::ToolCallExecution;
-use hex_core::{PrivacyShield, is_index_noise_dir, patch_engine::format_hashline};
+use hex_core::{
+    MAX_HEXIGNORE_BYTES, PrivacyShield, gitignore_matcher::GitignoreMatcher, is_index_noise_dir,
+    patch_engine::format_hashline,
+};
 use nix::{
     dir::Dir,
     errno::Errno,
@@ -28,13 +32,18 @@ pub const READ_MAX_LINES: usize = 400;
 pub const READ_MAX_BYTES: usize = 32 * 1024;
 const READ_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-pub const GREP_MAX_FILES: usize = 2_000;
+pub const GREP_MAX_FILES: usize = 10_000;
 pub const GREP_MAX_FILE_BYTES: u64 = 1_048_576;
 pub const GREP_MAX_MATCHES: usize = 100;
 pub const GREP_MAX_OUTPUT_BYTES: usize = 16 * 1024;
-pub const GREP_DEADLINE: Duration = Duration::from_secs(2);
+pub const GREP_DEADLINE: Duration = Duration::from_secs(4);
 const GREP_MAX_DEPTH: usize = 16;
 const GREP_MAX_GLOB_LEN: usize = 128;
+
+pub const LIST_DIR_MAX_DEPTH: usize = 3;
+pub const LIST_DIR_MAX_ENTRIES: usize = 200;
+pub const FIND_FILES_MAX_RESULTS: usize = 200;
+const WALK_OUTPUT_CAP_BYTES: usize = 16 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,8 +69,65 @@ struct GrepFilesArgs {
     max_results: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDirArgs {
+    #[serde(default)]
+    rel_dir: Option<String>,
+    #[serde(default)]
+    max_depth: Option<u64>,
+    #[serde(default)]
+    max_entries: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FindFilesArgs {
+    glob: String,
+    #[serde(default)]
+    rel_dir: Option<String>,
+    #[serde(default)]
+    max_results: Option<u64>,
+}
+
+/// Loads root `.gitignore` from the pinned workspace FD with `O_NOFOLLOW` + `nlink == 1`.
+fn load_gitignore(root: &files::Root) -> std::result::Result<GitignoreMatcher, String> {
+    let root_fd = root
+        .dir(None)
+        .map_err(|_| "Workspace root verification failed".to_owned())?;
+    let fd = match openat(
+        &root_fd,
+        ".gitignore",
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => {
+            return GitignoreMatcher::parse("").map_err(|_| "Gitignore init failed".to_owned());
+        }
+        Err(_) => return Err("Cannot read .gitignore safely".to_owned()),
+    };
+    let file = File::from(fd);
+    let meta = file
+        .metadata()
+        .map_err(|_| "Cannot stat .gitignore".to_owned())?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() as usize > MAX_HEXIGNORE_BYTES {
+        return Err("Invalid or oversized .gitignore".to_owned());
+    }
+    let mut raw = Vec::new();
+    (&file)
+        .take(MAX_HEXIGNORE_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "Failed to read .gitignore".to_owned())?;
+    if raw.len() > MAX_HEXIGNORE_BYTES {
+        return Err("Oversized .gitignore".to_owned());
+    }
+    let text = String::from_utf8(raw).map_err(|_| "Invalid UTF-8 in .gitignore".to_owned())?;
+    GitignoreMatcher::parse(&text).map_err(|_| "Invalid .gitignore rules".to_owned())
+}
+
 pub(super) fn execute_read_file(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCallExecution {
-    match read_file_inner(ctx, args) {
+    match read_file_at_root(ctx.root, args, ctx.secret) {
         Ok(content) => ToolCallExecution {
             content,
             is_error: false,
@@ -73,19 +139,21 @@ pub(super) fn execute_read_file(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCall
     }
 }
 
-fn read_file_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<String, String> {
+pub fn read_file_at_root(
+    root: &files::Root,
+    args: &Value,
+    secret: &[u8],
+) -> std::result::Result<String, String> {
     let parsed: ReadFileArgs = serde_json::from_value(args.clone())
         .map_err(|_| "Invalid read_file arguments".to_owned())?;
     files::validate_rel_path(&parsed.rel_path)
         .map_err(|_| "Invalid or unsafe relative path".to_owned())?;
-    let shield = ctx
-        .root
+    let shield = root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
     check_ancestors_and_file(&shield, &parsed.rel_path, false)?;
 
-    let (parent_fd, file_name) = ctx
-        .root
+    let (parent_fd, file_name) = root
         .parent(&parsed.rel_path)
         .map_err(|_| "Blocked or inaccessible parent path".to_owned())?;
     let fd = openat(
@@ -162,7 +230,7 @@ fn read_file_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<S
         emitted += 1;
     }
 
-    let safe = sanitize_for_model(&out, ctx.secret);
+    let safe = sanitize_for_model(&out, secret);
     let mut final_out = if safe.len() > READ_MAX_BYTES {
         safe[..safe.floor_char_boundary(READ_MAX_BYTES)].to_owned()
     } else {
@@ -174,8 +242,340 @@ fn read_file_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<S
     Ok(final_out)
 }
 
+pub(super) fn execute_list_dir(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCallExecution {
+    match list_dir_at_root(ctx.root, args, ctx.secret) {
+        Ok(content) => ToolCallExecution {
+            content,
+            is_error: false,
+        },
+        Err(msg) => ToolCallExecution {
+            content: msg,
+            is_error: true,
+        },
+    }
+}
+
+pub fn list_dir_at_root(
+    root: &files::Root,
+    args: &Value,
+    secret: &[u8],
+) -> std::result::Result<String, String> {
+    let parsed: ListDirArgs = serde_json::from_value(args.clone())
+        .map_err(|_| "Invalid list_dir arguments".to_owned())?;
+    let max_depth = parsed
+        .max_depth
+        .map(|d| (d as usize).clamp(1, LIST_DIR_MAX_DEPTH))
+        .unwrap_or(2);
+    let max_entries = parsed
+        .max_entries
+        .map(|n| (n as usize).clamp(1, LIST_DIR_MAX_ENTRIES))
+        .unwrap_or(LIST_DIR_MAX_ENTRIES);
+    let shield = root
+        .shield()
+        .map_err(|_| "Workspace root verification failed".to_owned())?;
+    let gitignore = load_gitignore(root)?;
+    if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+        return Err("PrivacyShield fail-closed: invalid .hexignore".to_owned());
+    }
+    let rel_dir = parsed
+        .rel_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".");
+    if let Some(dir) = rel_dir {
+        files::validate_rel_path(dir).map_err(|_| "Invalid rel_dir".to_owned())?;
+        check_ancestors_and_file(&shield, dir, true)?;
+        if !gitignore.allows(&shield, dir, true) {
+            return Err("Directory excluded by workspace ignore policy".to_owned());
+        }
+    }
+    let start_fd = root
+        .dir(rel_dir)
+        .map_err(|_| "Directory not found or forbidden".to_owned())?;
+
+    let mut st = ListDirState {
+        max_depth,
+        max_entries,
+        shield: &shield,
+        gitignore: &gitignore,
+        entries: Vec::new(),
+        truncated: false,
+    };
+    walk_list_dir(&start_fd, rel_dir.unwrap_or(""), 1, &mut st);
+    if st.entries.is_empty() {
+        return Ok("(empty directory)".to_owned());
+    }
+    let mut out = String::new();
+    for line in st.entries {
+        if out.len() + line.len() + 1 > WALK_OUTPUT_CAP_BYTES {
+            st.truncated = true;
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let safe = sanitize_for_model(&out, secret);
+    let mut final_out = if safe.len() > WALK_OUTPUT_CAP_BYTES {
+        safe[..safe.floor_char_boundary(WALK_OUTPUT_CAP_BYTES)].to_owned()
+    } else {
+        safe
+    };
+    if st.truncated && final_out.len() + 32 <= WALK_OUTPUT_CAP_BYTES {
+        final_out.push_str("[list_dir truncated]");
+    }
+    Ok(final_out)
+}
+
+struct ListDirState<'a> {
+    max_depth: usize,
+    max_entries: usize,
+    shield: &'a PrivacyShield,
+    gitignore: &'a GitignoreMatcher,
+    entries: Vec<String>,
+    truncated: bool,
+}
+
+fn walk_list_dir(dir: &File, prefix: &str, depth: usize, st: &mut ListDirState<'_>) {
+    if depth > st.max_depth || st.truncated || st.entries.len() >= st.max_entries {
+        if st.entries.len() >= st.max_entries {
+            st.truncated = true;
+        }
+        return;
+    }
+    let Some(names) = read_sorted_dir_names(dir) else {
+        return;
+    };
+    for name in names {
+        if st.entries.len() >= st.max_entries {
+            st.truncated = true;
+            return;
+        }
+        let Ok(meta) = fstatat(dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let kind = SFlag::from_bits_truncate(meta.st_mode) & SFlag::S_IFMT;
+        let is_dir = kind == SFlag::S_IFDIR;
+        if !is_dir && (kind != SFlag::S_IFREG || meta.st_nlink != 1) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if !st.gitignore.allows(st.shield, &rel, is_dir) {
+            continue;
+        }
+        if is_dir {
+            st.entries.push(format!("{rel}/"));
+            if depth < st.max_depth
+                && !is_index_noise_dir(&name)
+                && let Ok(sub_fd) = openat(
+                    dir,
+                    name.as_str(),
+                    OFlag::O_RDONLY
+                        | OFlag::O_DIRECTORY
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_NONBLOCK
+                        | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+            {
+                walk_list_dir(&File::from(sub_fd), &rel, depth + 1, st);
+            }
+        } else {
+            st.entries.push(rel);
+        }
+    }
+}
+
+pub(super) fn execute_find_files(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCallExecution {
+    match find_files_at_root(ctx.root, args, ctx.secret) {
+        Ok(content) => ToolCallExecution {
+            content,
+            is_error: false,
+        },
+        Err(msg) => ToolCallExecution {
+            content: msg,
+            is_error: true,
+        },
+    }
+}
+
+pub fn find_files_at_root(
+    root: &files::Root,
+    args: &Value,
+    secret: &[u8],
+) -> std::result::Result<String, String> {
+    let parsed: FindFilesArgs = serde_json::from_value(args.clone())
+        .map_err(|_| "Invalid find_files arguments".to_owned())?;
+    if parsed.glob.is_empty()
+        || parsed.glob.len() > GREP_MAX_GLOB_LEN
+        || parsed.glob.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid glob pattern".to_owned());
+    }
+    let max_results = parsed
+        .max_results
+        .map(|n| (n as usize).clamp(1, FIND_FILES_MAX_RESULTS))
+        .unwrap_or(FIND_FILES_MAX_RESULTS);
+    let shield = root
+        .shield()
+        .map_err(|_| "Workspace root verification failed".to_owned())?;
+    let gitignore = load_gitignore(root)?;
+    if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+        return Err("PrivacyShield fail-closed: invalid .hexignore".to_owned());
+    }
+    let rel_dir = parsed
+        .rel_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".");
+    if let Some(dir) = rel_dir {
+        files::validate_rel_path(dir).map_err(|_| "Invalid rel_dir".to_owned())?;
+        check_ancestors_and_file(&shield, dir, true)?;
+        if !gitignore.allows(&shield, dir, true) {
+            return Err("Directory excluded by workspace ignore policy".to_owned());
+        }
+    }
+    let start_fd = root
+        .dir(rel_dir)
+        .map_err(|_| "Directory not found or forbidden".to_owned())?;
+
+    let mut st = FindState {
+        glob: &parsed.glob,
+        shield: &shield,
+        gitignore: &gitignore,
+        max_results,
+        deadline: Instant::now() + GREP_DEADLINE,
+        files_scanned: 0,
+        truncated: false,
+        results: Vec::new(),
+    };
+    walk_find(&start_fd, rel_dir.unwrap_or(""), 0, &mut st);
+    if st.results.is_empty() {
+        return Ok("No matching files found.".to_owned());
+    }
+    let mut out = String::new();
+    for path in st.results {
+        if out.len() + path.len() + 1 > WALK_OUTPUT_CAP_BYTES {
+            st.truncated = true;
+            break;
+        }
+        out.push_str(&path);
+        out.push('\n');
+    }
+    let safe = sanitize_for_model(&out, secret);
+    let mut final_out = if safe.len() > WALK_OUTPUT_CAP_BYTES {
+        safe[..safe.floor_char_boundary(WALK_OUTPUT_CAP_BYTES)].to_owned()
+    } else {
+        safe
+    };
+    if st.truncated && final_out.len() + 32 <= WALK_OUTPUT_CAP_BYTES {
+        final_out.push_str("[find_files truncated]");
+    }
+    Ok(final_out)
+}
+
+struct FindState<'a> {
+    glob: &'a str,
+    shield: &'a PrivacyShield,
+    gitignore: &'a GitignoreMatcher,
+    max_results: usize,
+    deadline: Instant,
+    files_scanned: usize,
+    truncated: bool,
+    results: Vec<String>,
+}
+
+fn walk_find(dir: &File, prefix: &str, depth: usize, st: &mut FindState<'_>) {
+    if depth > GREP_MAX_DEPTH
+        || st.truncated
+        || st.files_scanned >= GREP_MAX_FILES
+        || st.results.len() >= st.max_results
+        || Instant::now() >= st.deadline
+    {
+        st.truncated = true;
+        return;
+    }
+    let Some(names) = read_sorted_dir_names(dir) else {
+        return;
+    };
+    for name in names {
+        if st.truncated
+            || st.files_scanned >= GREP_MAX_FILES
+            || st.results.len() >= st.max_results
+            || Instant::now() >= st.deadline
+        {
+            st.truncated = true;
+            return;
+        }
+        let Ok(meta) = fstatat(dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        let kind = SFlag::from_bits_truncate(meta.st_mode) & SFlag::S_IFMT;
+        let is_dir = kind == SFlag::S_IFDIR;
+        if !is_dir && (kind != SFlag::S_IFREG || meta.st_nlink != 1) {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if !st.gitignore.allows(st.shield, &rel, is_dir) {
+            continue;
+        }
+        if is_dir {
+            if is_index_noise_dir(&name) || depth >= GREP_MAX_DEPTH {
+                continue;
+            }
+            if let Ok(sub_fd) = openat(
+                dir,
+                name.as_str(),
+                OFlag::O_RDONLY
+                    | OFlag::O_DIRECTORY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_NONBLOCK
+                    | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            ) {
+                walk_find(&File::from(sub_fd), &rel, depth + 1, st);
+            }
+            continue;
+        }
+        st.files_scanned += 1;
+        if linear_glob_match(st.glob, &rel) || linear_glob_match(st.glob, &name) {
+            st.results.push(rel);
+        }
+    }
+}
+
+fn read_sorted_dir_names(dir: &File) -> Option<Vec<String>> {
+    let mut reader = Dir::openat(
+        dir,
+        ".",
+        OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let mut names = Vec::new();
+    for entry in reader.iter() {
+        let Ok(entry) = entry else { continue };
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    names.sort();
+    Some(names)
+}
+
 pub(super) fn execute_grep_files(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCallExecution {
-    match grep_files_inner(ctx, args) {
+    match grep_files_at_root(ctx.root, args, ctx.secret) {
         Ok(content) => ToolCallExecution {
             content,
             is_error: false,
@@ -191,6 +591,7 @@ struct GrepState<'a> {
     query: &'a str,
     glob: Option<&'a str>,
     shield: &'a PrivacyShield,
+    gitignore: &'a GitignoreMatcher,
     secret: &'a [u8],
     max_matches: usize,
     deadline: Instant,
@@ -200,7 +601,11 @@ struct GrepState<'a> {
     output: String,
 }
 
-fn grep_files_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<String, String> {
+pub fn grep_files_at_root(
+    root: &files::Root,
+    args: &Value,
+    secret: &[u8],
+) -> std::result::Result<String, String> {
     let parsed: GrepFilesArgs = serde_json::from_value(args.clone())
         .map_err(|_| "Invalid grep_files arguments".to_owned())?;
     if parsed.query.is_empty()
@@ -214,10 +619,10 @@ fn grep_files_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<
     {
         return Err("Invalid glob pattern".to_owned());
     }
-    let shield = ctx
-        .root
+    let shield = root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
+    let gitignore = load_gitignore(root)?;
     if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
         return Err("PrivacyShield fail-closed: invalid .hexignore".to_owned());
     }
@@ -229,9 +634,11 @@ fn grep_files_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<
     if let Some(dir) = rel_dir {
         files::validate_rel_path(dir).map_err(|_| "Invalid rel_dir".to_owned())?;
         check_ancestors_and_file(&shield, dir, true)?;
+        if !gitignore.allows(&shield, dir, true) {
+            return Err("Directory excluded by workspace ignore policy".to_owned());
+        }
     }
-    let start_fd = ctx
-        .root
+    let start_fd = root
         .dir(rel_dir)
         .map_err(|_| "Directory not found or forbidden".to_owned())?;
 
@@ -244,7 +651,8 @@ fn grep_files_inner(ctx: &ToolExecCtx<'_>, args: &Value) -> std::result::Result<
         query: &parsed.query,
         glob: parsed.glob.as_deref(),
         shield: &shield,
-        secret: ctx.secret,
+        gitignore: &gitignore,
+        secret,
         max_matches,
         deadline: Instant::now() + GREP_DEADLINE,
         files_scanned: 0,
@@ -272,26 +680,9 @@ fn walk_grep(dir: &File, prefix: &str, depth: usize, st: &mut GrepState<'_>) {
         st.truncated = true;
         return;
     }
-    let Ok(mut reader) = Dir::openat(
-        dir,
-        ".",
-        OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    ) else {
+    let Some(names) = read_sorted_dir_names(dir) else {
         return;
     };
-    let mut names = Vec::new();
-    for entry in reader.iter() {
-        let Ok(entry) = entry else { continue };
-        let Ok(name) = entry.file_name().to_str() else {
-            continue;
-        };
-        if matches!(name, "." | "..") {
-            continue;
-        }
-        names.push(name.to_owned());
-    }
-    names.sort();
 
     for name in names {
         if st.truncated
@@ -315,7 +706,7 @@ fn walk_grep(dir: &File, prefix: &str, depth: usize, st: &mut GrepState<'_>) {
         } else {
             format!("{prefix}/{name}")
         };
-        if !st.shield.evaluate(&rel, is_dir).is_allowed() {
+        if !st.gitignore.allows(st.shield, &rel, is_dir) {
             continue;
         }
         if is_dir {

@@ -148,6 +148,11 @@ impl Kernel {
                     | C::WritePtyInput { .. }
                     | C::ResizePtySession { .. }
                     | C::TerminatePtySession { .. }
+                    | C::StartManagedProcess { .. }
+                    | C::StopManagedProcess { .. }
+                    | C::BeginWorkspaceFileWrite { .. }
+                    | C::AppendWorkspaceFileChunk { .. }
+                    | C::CommitWorkspaceFileWrite { .. }
                     | C::ControlMcpServer { .. }
                     | C::ExecuteApprovedScmHook { .. }
                     | C::SendMessage { .. }
@@ -434,6 +439,10 @@ impl Kernel {
             Q::GetTurnDiff { .. } | Q::ListWorkspaceFiles { .. } | Q::ReadWorkspaceFile { .. } => {
                 w3_work::query(self, s, q)
             }
+            Q::ReadWorkspaceFileChunk { .. } => w3_work::files::chunked_query(self, s, q),
+            Q::ListManagedProcesses { .. }
+            | Q::ReadManagedProcessLog { .. }
+            | Q::ListManagedPorts { .. } => self.terminal_query(s, q),
             Q::ListProjects { .. }
             | Q::ListConnectors
             | Q::ListNeedsYou { .. }
@@ -585,10 +594,15 @@ impl Kernel {
             | C::UpdateGroupTask { .. }
             | C::AddGroupTaskComment { .. }
             | C::DeleteGroupTask { .. } => return group_tasks::command(self, s, c),
-            C::ForkSession { .. }
-            | C::EditAndRegenerate { .. }
-            | C::RetryLastTurn { .. }
-            | C::DeleteSession { .. } => return session_ops::command(self, s, c),
+            C::ForkSession { .. } | C::EditAndRegenerate { .. } | C::RetryLastTurn { .. } => {
+                return session_ops::command(self, s, c);
+            }
+            C::DeleteSession { ref session_id } => {
+                let sid = session_id.clone();
+                let ack = session_ops::command(self, s, c)?;
+                self.resources.terminals.teardown_session(&sid)?;
+                return Ok(ack);
+            }
             C::SaveSessionDraft { .. } => return drafts::save(self, s, c),
             C::SaveUiResumeState { state } => {
                 return upgrade_ops::save_ui_resume_state(&self.store, state);
@@ -724,10 +738,17 @@ impl Kernel {
                 decision,
                 new_command_id,
             } => return self.resolve(s, command_id, action_id, decision, new_command_id),
+            C::BeginWorkspaceFileWrite { .. }
+            | C::AppendWorkspaceFileChunk { .. }
+            | C::CommitWorkspaceFileWrite { .. } => {
+                return w3_work::files::chunked_command(self, s, c);
+            }
             C::StartPtySession { .. }
             | C::WritePtyInput { .. }
             | C::ResizePtySession { .. }
-            | C::TerminatePtySession { .. } => return self.terminal(s, c),
+            | C::TerminatePtySession { .. }
+            | C::StartManagedProcess { .. }
+            | C::StopManagedProcess { .. } => return self.terminal(s, c),
             C::CancelTurn {
                 ref session_id,
                 ref turn_id,
@@ -746,7 +767,17 @@ impl Kernel {
                 });
                 self.providers
                     .stop_turn(&self.store, session_id.clone(), turn_id.clone())?;
-                return self.turns.command(c);
+                let cancel_session_id = session_id.clone();
+                let ack = self.turns.command(c)?;
+                // Gate session-wide managed-process & upload teardown on accepted cancel of the
+                // target active turn (`INV-ADE-06, 09`): invalid/finished TurnId is a zero-teardown no-op.
+                if matches!(ack, A::TurnCancelAck { .. }) {
+                    self.resources
+                        .terminals
+                        .teardown_session_async(cancel_session_id.clone());
+                    w3_work::files::shared_chunked_uploads().cleanup_session(&cancel_session_id);
+                }
+                return Ok(ack);
             }
             C::CancelComposerDraft { draft_id } => {
                 self.providers.stop_draft(&self.store, draft_id.clone())?;
@@ -902,6 +933,12 @@ impl Kernel {
             }
             _ => {}
         }
+        let detach_sid = match &c {
+            C::DetachWorkspace { session_id } | C::SwitchWorkspace { session_id, .. } => {
+                Some(session_id.clone())
+            }
+            _ => None,
+        };
         let providers = self.providers.clone();
         let mut result = self.store.db.write(move |db| {
             if let C::UpsertFallbackChain { slots, .. } = &c {
@@ -932,6 +969,9 @@ impl Kernel {
             }
             Ok(result)
         })?;
+        if let Some(sid) = detach_sid {
+            self.resources.terminals.teardown_session(&sid)?;
+        }
         if let A::BotSaved { bot } = &mut result {
             w3_bots::project_bot(self, s, bot)?;
         }
@@ -969,6 +1009,11 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::HandoffSession { session_id, .. }
                 | C::ResolveToolApproval { session_id, .. }
                 | C::WriteWorkspaceFile { session_id, .. }
+                | C::BeginWorkspaceFileWrite { session_id, .. }
+                | C::AppendWorkspaceFileChunk { session_id, .. }
+                | C::CommitWorkspaceFileWrite { session_id, .. }
+                | C::StartManagedProcess { session_id, .. }
+                | C::StopManagedProcess { session_id, .. }
                 | C::SelectTurnModel { session_id, .. }
                 | C::ReviewProposedPlan { session_id, .. }
                 | C::RevertTurnCheckpoint { session_id, .. }
@@ -996,6 +1041,10 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 Q::LoadSession { session_id, .. }
                 | Q::ListWorkspaceFiles { session_id, .. }
                 | Q::ReadWorkspaceFile { session_id, .. }
+                | Q::ReadWorkspaceFileChunk { session_id, .. }
+                | Q::ListManagedProcesses { session_id }
+                | Q::ReadManagedProcessLog { session_id, .. }
+                | Q::ListManagedPorts { session_id }
                 | Q::GetCuaRun { session_id }
                 | Q::GetTurnDiff { session_id, .. }
                 | Q::ExportSessionMarkdown { session_id, .. }

@@ -1,8 +1,9 @@
 //! Workspace file patching primitive (`apply_patch`).
 //!
-//! Combines `hex_core::patch_engine::apply_hunks` (4-level tolerance, fail-closed ambiguity,
-//! optional hashline anchors, CRLF preservation) with `w3_work/files.rs`'s atomic write kernel,
-//! Shadow Git pre/post checkpoints, and lock-free debounced post-edit diagnostics.
+//! Combines `hex_core::patch_engine` (4-level tolerance, fail-closed ambiguity, optional
+//! hashline anchors, CRLF preservation, multi-file batch preflight) with `w3_work/files.rs`'s
+//! shared exclusive write lease + crash-recoverable transactional journal, Shadow Git pre/post
+//! checkpoints, and lock-free debounced post-edit diagnostics (`P0-2`, `INV-ADE-04`, `INV-ADE-05`).
 
 use super::{
     ToolExecCtx, check_ancestors_and_file, diagnostics::DiagEditRequest, redactor_with_canary,
@@ -10,10 +11,13 @@ use super::{
 };
 use crate::{
     scm::{ShadowCheckpointStore, ShadowPreTurnCapture},
-    transport::wire::w3_work::files,
+    transport::wire::w3_work::files::{self, BatchExecOptions, BatchFileOp},
 };
 use hex_agent::live::ToolCallExecution;
-use hex_core::patch_engine::{PatchError, PatchHunk, apply_hunks};
+use hex_core::{
+    SessionPermissionMode as CoreMode,
+    patch_engine::{MAX_PATCH_FILES, PatchApproval, PatchError, PatchHunk, apply_hunks},
+};
 use hex_protocol::{
     ToolExecutionStatus, ToolExecutionTier, ToolReceiptPayload, ToolReceiptSummary,
 };
@@ -68,8 +72,28 @@ impl TurnShadowTracker {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPatchArgs {
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    rel_path: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    hunks: Option<Vec<RawHunk>>,
+    #[serde(default)]
+    files: Option<Vec<RawBatchItem>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBatchItem {
+    #[serde(default)]
+    op: Option<String>,
     rel_path: String,
-    hunks: Vec<RawHunk>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    hunks: Option<Vec<RawHunk>>,
 }
 
 #[derive(Deserialize)]
@@ -84,43 +108,128 @@ struct RawHunk {
 }
 
 pub struct ParsedPatch {
-    pub rel_path: String,
-    pub hunks: Vec<PatchHunk>,
+    pub ops: Vec<BatchFileOp>,
+}
+
+impl ParsedPatch {
+    pub fn primary_rel_path(&self) -> &str {
+        self.ops.first().map_or("", BatchFileOp::rel_path)
+    }
+
+    pub fn summary_target(&self) -> String {
+        if self.ops.len() == 1 {
+            self.primary_rel_path().to_owned()
+        } else {
+            format!("{} files ({}...)", self.ops.len(), self.primary_rel_path())
+        }
+    }
+
+    pub fn has_delete(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, BatchFileOp::Delete { .. }))
+    }
 }
 
 pub fn parse_patch_args(args: &Value) -> std::result::Result<ParsedPatch, String> {
     let raw: RawPatchArgs = serde_json::from_value(args.clone())
         .map_err(|_| "Invalid apply_patch arguments".to_owned())?;
-    files::validate_rel_path(&raw.rel_path)
+
+    let items = if let Some(batch) = raw.files {
+        if raw.rel_path.is_some()
+            || raw.op.is_some()
+            || raw.content.is_some()
+            || raw.hunks.is_some()
+        {
+            return Err("Cannot mix top-level single-file fields with files[] batch".to_owned());
+        }
+        batch
+    } else {
+        let rel_path = raw
+            .rel_path
+            .ok_or_else(|| "apply_patch requires rel_path or files[]".to_owned())?;
+        vec![RawBatchItem {
+            op: raw.op,
+            rel_path,
+            content: raw.content,
+            hunks: raw.hunks,
+        }]
+    };
+
+    if items.is_empty() || items.len() > MAX_PATCH_FILES {
+        return Err(format!("apply_patch requires 1..={MAX_PATCH_FILES} files"));
+    }
+
+    let mut ops = Vec::with_capacity(items.len());
+    for item in items {
+        ops.push(parse_batch_item(item)?);
+    }
+    Ok(ParsedPatch { ops })
+}
+
+fn parse_batch_item(item: RawBatchItem) -> std::result::Result<BatchFileOp, String> {
+    files::validate_rel_path(&item.rel_path)
         .map_err(|_| "Invalid or unsafe relative path".to_owned())?;
-    if raw.rel_path == ".hexignore"
-        || raw
+    if item.rel_path == ".hexignore"
+        || item
             .rel_path
             .split('/')
             .any(|seg| seg.eq_ignore_ascii_case(".git"))
     {
         return Err("Modifying .hexignore or .git via apply_patch is forbidden".to_owned());
     }
-    if raw.hunks.is_empty() || raw.hunks.len() > MAX_HUNKS_PER_PATCH {
-        return Err("apply_patch requires 1..=64 hunks".to_owned());
-    }
-    let mut hunks = Vec::with_capacity(raw.hunks.len());
-    for h in raw.hunks {
-        let mut anchors = Vec::with_capacity(h.anchor_hashes.len());
-        for entry in h.anchor_hashes {
-            anchors.push(parse_anchor_hash(&entry)?);
+    let op_kind = item.op.as_deref().unwrap_or("modify");
+    match op_kind {
+        "create" => {
+            if item.hunks.is_some() {
+                return Err("create operation does not accept hunks".to_owned());
+            }
+            let content = item
+                .content
+                .ok_or_else(|| "create operation requires content".to_owned())?;
+            Ok(BatchFileOp::Create {
+                rel_path: item.rel_path,
+                content,
+            })
         }
-        hunks.push(PatchHunk {
-            old_start_hint: h.old_start_hint,
-            old_lines: h.old_lines,
-            new_lines: h.new_lines,
-            anchor_hashes: anchors,
-        });
+        "modify" => {
+            if item.content.is_some() {
+                return Err("modify operation requires hunks, not content".to_owned());
+            }
+            let raw_hunks = item
+                .hunks
+                .ok_or_else(|| "modify operation requires hunks".to_owned())?;
+            if raw_hunks.is_empty() || raw_hunks.len() > MAX_HUNKS_PER_PATCH {
+                return Err("apply_patch requires 1..=64 hunks".to_owned());
+            }
+            let mut hunks = Vec::with_capacity(raw_hunks.len());
+            for h in raw_hunks {
+                let mut anchors = Vec::with_capacity(h.anchor_hashes.len());
+                for entry in h.anchor_hashes {
+                    anchors.push(parse_anchor_hash(&entry)?);
+                }
+                hunks.push(PatchHunk {
+                    old_start_hint: h.old_start_hint,
+                    old_lines: h.old_lines,
+                    new_lines: h.new_lines,
+                    anchor_hashes: anchors,
+                });
+            }
+            Ok(BatchFileOp::Modify {
+                rel_path: item.rel_path,
+                hunks,
+            })
+        }
+        "delete" => {
+            if item.content.is_some() || item.hunks.is_some() {
+                return Err("delete operation does not accept content or hunks".to_owned());
+            }
+            Ok(BatchFileOp::Delete {
+                rel_path: item.rel_path,
+            })
+        }
+        _ => Err("Unsupported patch op; expected create, modify, or delete".to_owned()),
     }
-    Ok(ParsedPatch {
-        rel_path: raw.rel_path,
-        hunks,
-    })
 }
 
 fn parse_anchor_hash(val: &Value) -> std::result::Result<(usize, [u8; 2]), String> {
@@ -176,8 +285,10 @@ pub(super) fn execute_apply_patch(
     ctx: &ToolExecCtx<'_>,
     call_id: &str,
     parsed: &ParsedPatch,
+    effective_mode: CoreMode,
+    approval: PatchApproval,
 ) -> ToolCallExecution {
-    match apply_patch_inner(ctx, call_id, parsed) {
+    match apply_patch_inner(ctx, call_id, parsed, effective_mode, approval) {
         Ok(content) => ToolCallExecution {
             content,
             is_error: false,
@@ -193,9 +304,14 @@ fn apply_patch_inner(
     ctx: &ToolExecCtx<'_>,
     call_id: &str,
     parsed: &ParsedPatch,
+    effective_mode: CoreMode,
+    approval: PatchApproval,
 ) -> std::result::Result<String, String> {
     if ctx.cancel.is_cancelled() {
         return Err("Turn cancelled before apply_patch".to_owned());
+    }
+    if effective_mode == CoreMode::ReadOnlyPlan {
+        return Err("Denied by read-only autonomy policy (L0)".to_owned());
     }
     let _admission = ctx
         .rt
@@ -215,67 +331,100 @@ fn apply_patch_inner(
         .root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
-    check_ancestors_and_file(&shield, &parsed.rel_path, false)?;
+    for op in &parsed.ops {
+        check_ancestors_and_file(&shield, op.rel_path(), false)?;
+    }
+
+    // Surface detailed AmbiguousMatch diagnostics cleanly before batch commit,
+    // reading through the managed view so readers never observe half-applied batches (`INV-ADE-05`).
+    let v2_root = crate::upgrade::data_root(&ctx.rt.store.root).to_path_buf();
+    let journal_dir = v2_root.join("patch-journals");
+    let mut single_hunk_count = None;
+    for op in &parsed.ops {
+        if let BatchFileOp::Modify { rel_path, hunks } = op {
+            let current = ctx
+                .root
+                .read_managed_text(rel_path, &journal_dir)
+                .map_err(|e| format!("Cannot read patch target: {e}"))?
+                .ok_or_else(|| "Cannot read patch target: not found".to_owned())?;
+            let applied = apply_hunks(&current, hunks).map_err(format_patch_error)?;
+            if applied.content.len() > files::HUNK_LIMIT {
+                return Err("Patched file exceeds 512 KiB limit".to_owned());
+            }
+            if parsed.ops.len() == 1 {
+                single_hunk_count = Some(applied.applied_hunks.len());
+            }
+        }
+    }
 
     // 1. Pre-write: capture Shadow Checkpoint baseline once per turn + warm diagnostics baseline.
-    let v2_root = crate::upgrade::data_root(&ctx.rt.store.root).to_path_buf();
     ctx.shadow.ensure_pre_turn(&v2_root, ctx.root.path())?;
+    let primary = parsed.primary_rel_path();
     let diag_req = DiagEditRequest {
         session_id: &ctx.active.session_id,
         scope_id: &ctx.root.scope,
         turn_id: &ctx.active.turn_id,
         workspace_root: ctx.root.path(),
-        patched_rel_path: &parsed.rel_path,
+        patched_rel_path: primary,
         turn_cancel: ctx.cancel,
     };
     ctx.diagnostics.warm_baseline(&diag_req);
 
-    // 2. Lock target via w3_work/files.rs (PrivacyShield + O_NOFOLLOW + flock + nlink==1 + 512 KiB).
-    let (mut locked, original) = ctx
+    // 2. Execute full-batch transactional commit under shared exclusive workspace write lease.
+    let redactor = redactor_with_canary(ctx.secret);
+    let opts = BatchExecOptions {
+        journal_dir: Some(journal_dir),
+        #[cfg(test)]
+        crash_point: None,
+    };
+    let committed = ctx
         .root
-        .lock_patch_target(&parsed.rel_path)
-        .map_err(|e| format!("Cannot lock patch target: {e}"))?;
+        .execute_patch_batch(effective_mode, approval, &redactor, &parsed.ops, &opts)
+        .map_err(|e| format!("Atomic batch patch failed: {e}"))?;
 
-    // 3. Apply 4-level fuzzy patch engine (AmbiguousMatch fail-closed + CRLF preservation).
-    let applied = apply_hunks(&original, &parsed.hunks).map_err(format_patch_error)?;
-    if applied.content.len() > files::HUNK_LIMIT {
-        return Err("Patched file exceeds 512 KiB limit".to_owned());
-    }
-
-    // 4. Atomic write via w3_work/files.rs (.part + sync_all + CAS + renameat).
-    if applied.content != original {
-        ctx.root
-            .replace(&parsed.rel_path, &applied.content, Some(&mut locked))
-            .map_err(|e| format!("Atomic write failed: {e}"))?;
-    }
-    drop(locked);
-
-    // 5. Post-write: update Shadow Checkpoint post-state & publish tool receipt.
+    // 3. Post-write: update Shadow Checkpoint post-state & publish tool receipt.
     ctx.shadow.record_post_turn(ctx.active.turn_id.as_str())?;
-    let (added, removed) = count_hunk_delta(&parsed.hunks);
+    let total_added: u32 = committed.applied_files.iter().map(|f| f.added).sum();
+    let total_removed: u32 = committed.applied_files.iter().map(|f| f.removed).sum();
+    let primary_sha = committed
+        .applied_files
+        .first()
+        .and_then(|f| f.sha256.clone());
+    let summary_text =
+        if let (Some(hunk_n), Some(first)) = (single_hunk_count, committed.applied_files.first()) {
+            format!(
+                "Patched {} ({} hunk{}, +{} -{})",
+                first.rel_path,
+                hunk_n,
+                if hunk_n == 1 { "" } else { "s" },
+                total_added,
+                total_removed
+            )
+        } else {
+            format!(
+                "Applied patch batch ({} file{}, +{} -{})",
+                committed.applied_files.len(),
+                if committed.applied_files.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                total_added,
+                total_removed
+            )
+        };
     let receipt = ToolReceiptSummary {
         call_id: call_id.to_owned(),
         tool_name: "apply_patch".into(),
         tier: ToolExecutionTier::WriteOrCommandCard,
         status: ToolExecutionStatus::Committed,
-        summary: format!(
-            "Patched {} ({} hunk{}, +{} -{})",
-            parsed.rel_path,
-            applied.applied_hunks.len(),
-            if applied.applied_hunks.len() == 1 {
-                ""
-            } else {
-                "s"
-            },
-            added,
-            removed
-        ),
-        digest: Some(files::sha(&applied.content).into()),
-        affected_target: Some(parsed.rel_path.clone()),
+        summary: summary_text,
+        digest: primary_sha.clone().map(Into::into),
+        affected_target: Some(parsed.summary_target()),
         payload: Some(ToolReceiptPayload::FileEdit {
-            path: parsed.rel_path.clone(),
-            added,
-            removed,
+            path: primary.to_owned(),
+            added: total_added,
+            removed: total_removed,
             diff_excerpt: None,
         }),
     };
@@ -287,36 +436,38 @@ fn apply_patch_inner(
         .write(move |db| active.publish_tool(db, receipt, None));
     ctx.rt.changes.notify();
 
-    // 6. Run debounced post-edit diagnostics (timeout NEVER fails apply_patch).
-    let redactor = redactor_with_canary(ctx.secret);
+    // 4. Run debounced post-edit diagnostics (timeout NEVER fails apply_patch).
     let diag_tail = ctx.diagnostics.run_post_edit(&diag_req, &redactor);
 
-    let mut summary = format!(
-        "Applied {} hunk(s) to {} (sha256: {})",
-        applied.applied_hunks.len(),
-        parsed.rel_path,
-        files::sha(&applied.content)
-    );
+    let mut summary =
+        if let (Some(hunk_n), Some(first)) = (single_hunk_count, committed.applied_files.first()) {
+            format!(
+                "Applied {} hunk(s) to {} (sha256: {})",
+                hunk_n,
+                first.rel_path,
+                first.sha256.as_deref().unwrap_or("deleted")
+            )
+        } else {
+            let mut lines = vec![format!(
+                "Committed patch batch (receipt: {}, {} file(s)):",
+                &committed.receipt[..16],
+                committed.applied_files.len()
+            )];
+            for f in &committed.applied_files {
+                lines.push(format!(
+                    "- {} {} ({})",
+                    f.op,
+                    f.rel_path,
+                    f.sha256.as_deref().unwrap_or("deleted")
+                ));
+            }
+            lines.join("\n")
+        };
     if let Some(diag) = diag_tail {
         summary.push('\n');
         summary.push_str(&diag);
     }
     Ok(sanitize_for_model(&summary, ctx.secret))
-}
-
-fn count_hunk_delta(hunks: &[PatchHunk]) -> (u32, u32) {
-    let mut added = 0u32;
-    let mut removed = 0u32;
-    for h in hunks {
-        let common = h
-            .old_lines
-            .iter()
-            .filter(|l| h.new_lines.contains(l))
-            .count();
-        added = added.saturating_add(h.new_lines.len().saturating_sub(common) as u32);
-        removed = removed.saturating_add(h.old_lines.len().saturating_sub(common) as u32);
-    }
-    (added, removed)
 }
 
 fn format_patch_error(err: PatchError) -> String {

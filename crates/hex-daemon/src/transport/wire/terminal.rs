@@ -15,7 +15,10 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Default)]
-pub(super) struct Pool(Mutex<HashMap<PtySessionId, Arc<Job>>>);
+pub(super) struct Pool {
+    jobs: Mutex<HashMap<PtySessionId, Arc<Job>>>,
+    session_guards: Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>,
+}
 struct Job {
     owner: Owner,
     input: Input,
@@ -45,13 +48,58 @@ impl Drop for Job {
     }
 }
 impl Pool {
+    pub(super) fn ensure_session_guard(&self, sid: SessionId) {
+        if let Ok(mut guards) = self.session_guards.lock() {
+            guards.entry(sid.clone()).or_insert_with(|| {
+                crate::pty::proc_host::ManagedProcHost::global().session_guard(sid)
+            });
+        }
+    }
+
+    /// Triggers session-level `AgentTreeTeardownGuard` cascade cleanup for managed processes,
+    /// staged chunked uploads, and ADE browser contexts (`INV-ADE-06, 09, 16, 26`).
+    pub(super) fn teardown_session(&self, sid: &SessionId) -> Result<()> {
+        let guard = self
+            .session_guards
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(sid));
+        w3_work::files::shared_chunked_uploads().cleanup_session(sid);
+        turns::live::tools::browser_tools::AdeBrowserGateway::global().revoke_session(sid);
+        if let Some(g) = guard {
+            g.trigger();
+        }
+        crate::pty::proc_host::ManagedProcHost::global()
+            .teardown_session(sid)
+            .map(|_| ())
+    }
+
+    /// Non-blocking `CancelTurn` cascade: spawns teardown on a short helper thread so
+    /// Step 1 of `CancelTurn` never acquires DB locks or exceeds the `<= 50ms` budget.
+    pub(super) fn teardown_session_async(&self, sid: SessionId) {
+        let guard = self
+            .session_guards
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&sid));
+        w3_work::files::shared_chunked_uploads().cleanup_session(&sid);
+        let _ = thread::Builder::new()
+            .name("proc-cancel-teardown".into())
+            .spawn(move || {
+                if let Some(g) = guard {
+                    g.trigger();
+                }
+                let _ = crate::pty::proc_host::ManagedProcHost::global().teardown_session(&sid);
+            });
+    }
+
     pub(super) fn revoke(
         &self,
         scope: &WorkspaceScopeId,
         generation: &str,
         check: fn() -> bool,
     ) -> Result<()> {
-        let mut jobs = self.0.lock().map_err(|_| Error::Stopped)?;
+        let mut jobs = self.jobs.lock().map_err(|_| Error::Stopped)?;
         let ids = jobs
             .iter()
             .filter(|(_, j)| {
@@ -67,9 +115,33 @@ impl Pool {
         drop(jobs);
         let mut result = Ok(());
         for j in retired {
+            if let Some(sid) = &j.owner.session {
+                let guard = self
+                    .session_guards
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.remove(sid));
+                if let Some(g) = guard {
+                    g.trigger();
+                }
+                w3_work::files::shared_chunked_uploads().cleanup_session(sid);
+            }
             if !matches!(j.stop(), Ok(Cleanup::Confirmed)) || !check() {
                 result = Err(Error::OutcomeUnknown);
             }
+        }
+        // Cascade workspace revocation to managed dev servers, staged uploads, and ADE browser (`INV-ADE-09, 16, 26`).
+        w3_work::files::shared_chunked_uploads().cleanup_workspace(scope);
+        if let Ok(ts) = now() {
+            w3_work::files::shared_chunked_uploads().purge_expired(ts.get());
+        }
+        turns::live::tools::browser_tools::AdeBrowserGateway::global()
+            .revoke_workspace(scope, generation);
+        if crate::pty::proc_host::ManagedProcHost::global()
+            .teardown_workspace(scope, generation)
+            .is_err()
+        {
+            result = Err(Error::OutcomeUnknown);
         }
         result
     }
@@ -268,9 +340,12 @@ impl PendingLine {
             if !part.ends_with('\n') && !end {
                 continue;
             }
-            // OSC is not a redaction boundary. Inspect the joined line
-            // before publishing any prefix, even across many PTY reads.
-            let visible = self.lost == 0 && redact.inspect(&self.text).is_ok();
+            // OSC is not a redaction boundary, nor are ANSI SGR escapes.
+            // Inspect both raw and ANSI-stripped text before publishing (`INV-ADE-08`).
+            let stripped = crate::pty::strip_ansi_escapes(&self.text);
+            let visible = self.lost == 0
+                && redact.inspect(&self.text).is_ok()
+                && redact.inspect(&stripped).is_ok();
             if !visible && self.lost == 0 {
                 ready.push_str("[redacted]\n");
             }
@@ -394,7 +469,7 @@ impl Kernel {
         let job = self
             .resources
             .terminals
-            .0
+            .jobs
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(id)
@@ -442,8 +517,8 @@ impl Kernel {
                 initial_label,
             } => {
                 size(dimensions)?;
-                if let Some(label) = initial_label {
-                    clean(&label)?;
+                if let Some(label) = &initial_label {
+                    clean(label)?;
                 }
                 let owner = self.owner(s, session_id.clone(), workspace_scope_id.clone())?;
                 let _admission = self
@@ -461,6 +536,12 @@ impl Kernel {
                 let key = Uuid::now_v7();
                 self.authorize(s, key, Op::Run)?;
                 let id = PtySessionId::new(key.to_string());
+                let terminal = if initial_label.is_some() {
+                    Terminal::managed_interactive(&cwd, dimensions, None, None)?
+                } else {
+                    Terminal::managed(&cwd, dimensions)?
+                };
+                let title = initial_label.or_else(|| Some(terminal.shell_name().to_owned()));
                 let pty = PtySessionSummary {
                     pty_session_id: id.clone(),
                     session_id,
@@ -468,10 +549,9 @@ impl Kernel {
                     dimensions,
                     state: PtySessionState::Running,
                     started_at_ms: now()?,
-                    title: None,
-                    raw_ansi: false,
+                    title,
+                    raw_ansi: true,
                 };
-                let terminal = Terminal::managed(&cwd, dimensions)?;
                 let input = terminal.input()?;
                 let stop = Arc::new(AtomicBool::new(false));
                 let log = Arc::new(Mutex::new(Log {
@@ -481,10 +561,13 @@ impl Kernel {
                 if self.owner(s, owner.session.clone(), owner.scope.clone())? != owner {
                     return Err(Error::Denied);
                 }
+                if let Some(sid) = &owner.session {
+                    self.resources.terminals.ensure_session_guard(sid.clone());
+                }
                 let mut jobs = self
                     .resources
                     .terminals
-                    .0
+                    .jobs
                     .lock()
                     .map_err(|_| Error::Stopped)?;
                 if jobs.len() >= 16 {
@@ -518,14 +601,28 @@ impl Kernel {
                 lane,
             } => {
                 let j = self.job(s, &pty_session_id)?;
-                valid(!data.is_empty())?;
+                valid(!data.is_empty() && data.len() <= MAX_PTY_INPUT_BYTES)?;
+                if let Some(sid) = j.owner.session.clone() {
+                    let mode = self
+                        .store
+                        .db
+                        .call(move |db| Ok(SessionSummary::get(db, &sid)?.permission_mode))?;
+                    if mode == SessionPermissionMode::ReadOnlyPlan {
+                        return Err(Error::Denied);
+                    }
+                }
                 // Express reserves the next grant before locking. A standard
-                // sender only owns one nonblocking block, and reports a
-                // partial acceptance rather than silently queuing the tail.
+                // sender yields to express between 4 KiB blocks while accepting
+                // up to MAX_PTY_INPUT_BYTES (16 KiB) per request (`P0-4`, `INV-ADE-13`).
                 let mut n = 0;
                 if lane == PtyInputLane::Express {
                     j.express.fetch_add(1, Ordering::AcqRel);
                 }
+                let step = if lane == PtyInputLane::Express {
+                    MAX_PTY_INPUT_BYTES
+                } else {
+                    4096
+                };
                 let result = (|| -> Result<()> {
                     while n < data.len() {
                         let _lock = j.sending.lock().map_err(|_| Error::Stopped)?;
@@ -535,12 +632,19 @@ impl Kernel {
                         if j.stop.load(Ordering::Acquire) {
                             return Err(Error::Stopped);
                         }
-                        let mut end = (n + 512).min(data.len());
+                        let mut end = (n + step).min(data.len());
                         while !data.is_char_boundary(end) {
                             end -= 1;
                         }
-                        match j.input.send(&data.as_bytes()[n..end]) {
-                            Ok(()) => n = end,
+                        let slice = &data.as_bytes()[n..end];
+                        match j.input.send_partial(slice) {
+                            Ok(0) => break,
+                            Ok(written) => {
+                                n += written;
+                                if written < slice.len() {
+                                    break;
+                                }
+                            }
                             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 break;
                             }
@@ -578,6 +682,148 @@ impl Kernel {
                 Ok(A::PtySessionTerminated {
                     pty_session_id,
                     cleanup,
+                })
+            }
+            C::StartManagedProcess {
+                session_id,
+                workspace_scope_id,
+                command,
+                ready_pattern,
+                port_hint,
+                cwd_rel,
+            } => {
+                let root = w3_work::files::Root::load(
+                    self,
+                    s,
+                    session_id.clone(),
+                    workspace_scope_id.clone(),
+                )?;
+                let sid_chk = session_id.clone();
+                let r_chk = root.clone();
+                self.store.db.call(move |db| {
+                    r_chk.check(db)?;
+                    if SessionSummary::get(db, &sid_chk)?.permission_mode
+                        == SessionPermissionMode::ReadOnlyPlan
+                    {
+                        return Err(Error::Denied);
+                    }
+                    Ok(())
+                })?;
+                let cwd_clean = cwd_rel
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty() && *d != ".")
+                    .map(str::to_owned);
+                let _pinned = root.dir(cwd_clean.as_deref())?;
+                let cwd = cwd_clean
+                    .as_deref()
+                    .map_or_else(|| root.path().to_path_buf(), |rel| root.path().join(rel));
+                self.resources
+                    .terminals
+                    .ensure_session_guard(session_id.clone());
+                let out = crate::pty::proc_host::ManagedProcHost::global().start_process(
+                    crate::pty::StartProcRequest {
+                        session_id,
+                        workspace_scope_id,
+                        generation: root.generation,
+                        cwd,
+                        cwd_rel: cwd_clean,
+                        command,
+                        ready_pattern,
+                        port_hint,
+                        env_config: crate::pty::ShellEnvConfig::default(),
+                        secret_canaries: Vec::new(),
+                    },
+                )?;
+                Ok(A::ManagedProcessStarted {
+                    process: out.process,
+                    initial_log: out.initial_log,
+                    ready: out.ready,
+                })
+            }
+            C::StopManagedProcess {
+                session_id,
+                proc_id,
+            } => {
+                let sid_chk = session_id.clone();
+                self.store.db.call(move |db| {
+                    if SessionSummary::get(db, &sid_chk)?.permission_mode
+                        == SessionPermissionMode::ReadOnlyPlan
+                    {
+                        return Err(Error::Denied);
+                    }
+                    Ok(())
+                })?;
+                let out = crate::pty::proc_host::ManagedProcHost::global()
+                    .stop_process(&session_id, &proc_id)?;
+                Ok(A::ManagedProcessStopped {
+                    session_id: out.session_id,
+                    proc_id: out.proc_id,
+                    cleanup: out.cleanup,
+                    stopped_at_ms: out.stopped_at_ms,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn terminal_query(&self, s: &Session, q: Q) -> Result<R> {
+        let _ = s;
+        match q {
+            Q::ListManagedProcesses { session_id } => {
+                let sid_chk = session_id.clone();
+                self.store.db.call(move |db| {
+                    let _ = SessionSummary::get(db, &sid_chk)?;
+                    Ok(())
+                })?;
+                let processes =
+                    crate::pty::proc_host::ManagedProcHost::global().list_processes(&session_id)?;
+                Ok(R::ManagedProcessList {
+                    session_id,
+                    processes,
+                    max_per_session: MAX_MANAGED_PROCESSES_PER_SESSION,
+                })
+            }
+            Q::ReadManagedProcessLog {
+                session_id,
+                proc_id,
+                cursor,
+                max_bytes,
+            } => {
+                let sid_chk = session_id.clone();
+                self.store.db.call(move |db| {
+                    let _ = SessionSummary::get(db, &sid_chk)?;
+                    Ok(())
+                })?;
+                let slice = crate::pty::proc_host::ManagedProcHost::global().read_log(
+                    &session_id,
+                    &proc_id,
+                    cursor,
+                    max_bytes,
+                )?;
+                Ok(R::ManagedProcessLog {
+                    session_id: slice.session_id,
+                    proc_id: slice.proc_id,
+                    cursor: slice.cursor,
+                    next_cursor: slice.next_cursor,
+                    dropped_bytes: slice.dropped_bytes,
+                    log_chunk: slice.log_chunk,
+                    redacted: slice.redacted,
+                    eof: slice.eof,
+                })
+            }
+            Q::ListManagedPorts { session_id } => {
+                let sid_chk = session_id.clone();
+                self.store.db.call(move |db| {
+                    let _ = SessionSummary::get(db, &sid_chk)?;
+                    Ok(())
+                })?;
+                let ports =
+                    crate::pty::proc_host::ManagedProcHost::global().list_ports(&session_id)?;
+                Ok(R::ManagedPortList {
+                    session_id,
+                    ports,
+                    scanned_at_ms: now()?,
                 })
             }
             _ => Err(Error::Invalid),
