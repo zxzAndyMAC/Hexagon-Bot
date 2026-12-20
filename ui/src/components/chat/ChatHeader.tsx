@@ -27,6 +27,7 @@ import { isMacDesktopTauri } from '@/transport'
 import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { computeDownwardPopoverStyle } from '@/components/shell/popoverPosition'
+import { ManagedProcessesPopover } from '@/components/shell/ManagedProcessesPopover'
 import { UpdateCenterPopover } from '@/components/shell/UpdateCenterPopover'
 import { Icon } from '@/components/Icon'
 import { IconButton } from '@/components/ui/icon-button'
@@ -354,6 +355,8 @@ export function ChatHeader({
 
       <div data-slot="chat-header-actions" className="ml-2 flex shrink-0 items-center gap-1.5 bg-page">
         {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
+
+        <ManagedProcessesPopover sessionId={sessionId} />
 
         {sessionId && !isColdStart && (
           <button
