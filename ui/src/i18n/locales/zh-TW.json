@@ -253,7 +253,8 @@
     "editBranchHint": "將建立新分支會話，原會話歷史與帳本完整保留。",
     "forkFromHere": "從此處分支",
     "retryLastTurn": "重試上一回合",
-    "retryLastTurnHint": "上一回合未完成，是否從最後一則訊息重新執行？"
+    "retryLastTurnHint": "上一回合未完成，是否從最後一則訊息重新執行？",
+    "jumpToBottom": "回到最底"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -816,7 +817,11 @@
     "oscRunning": "指令狀態：{{status}}",
     "backpressureWarn": "高負載下輸出已截斷（已捨棄 {{bytes}}）",
     "emptyOutput": "受管終端已就緒，在下方輸入指令即可即時串流檢視輸出。",
-    "oscCompleted": "指令已完成"
+    "oscCompleted": "指令已完成",
+    "tabLabel": "終端機",
+    "tabsLabel": "終端機分頁",
+    "newTab": "新增終端機分頁",
+    "closeTab": "關閉終端機分頁"
   },
   "recovery": {
     "bannerTitle": "重啟前有中斷操作需要您確認",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "在 Finder 中顯示",
     "reauthTitle": "需要重新確認工作區授權",
     "reauthDesc": "工作區授權需重新確認或目錄已移動。請重新選擇工作區目錄以瀏覽與編輯檔案。",
-    "reauthBtn": "重新授權工作區"
+    "reauthBtn": "重新授權工作區",
+    "fileTooLarge": "檔案超過內建編輯器 2 MiB 上限，無法在此開啟或儲存。",
+    "largeFilePlainMode": "大型檔案純文字模式",
+    "largeFileHint": "超過 256 KiB 自動暫停語法高亮以維持流暢編輯",
+    "copyCandidate": "複製我的修改",
+    "forceReapplySave": "確認覆蓋儲存",
+    "candidateCopiedToast": "已複製你的修改到剪貼簿",
+    "candidatePreservedNotice": "已從磁碟載入最新版本，你先前的修改已保留備份。",
+    "restoreCandidate": "還原我的修改"
   },
   "keepAwake": {
     "title": "防休眠守護",

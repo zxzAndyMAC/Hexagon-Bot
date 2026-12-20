@@ -2,7 +2,6 @@
 // Exercises all Views 1-4 contracts directly against @hexagon/protocol-ts types.
 import {
   assertSafeU64,
-  MAX_BROWSER_FRAME_CHUNK_BYTES,
   MAX_SAFE_JS_INTEGER,
   MEMORY_UNDO_WINDOW_MS,
   MIN_SUPPORTED_PROTOCOL_VERSION,
@@ -14,12 +13,6 @@ import {
   type BackendUpdatePlan,
   type Bot,
   type BotId,
-  type BrowserAnnotationDraft,
-  type BrowserConsoleEntry,
-  type BrowserFrameSummary,
-  type BrowserNetworkEntry,
-  type BrowserSessionLifecycleState,
-  type BrowserViewport,
   type CanonicalSessionSnapshot,
   type CommandRequest,
   type CommandResponse,
@@ -93,11 +86,6 @@ import {
   type DemoWorkspaceFile,
 } from './demoW3Seed'
 import {
-  browserPhysicalPixels,
-  DEFAULT_BROWSER_VIEWPORT,
-  MAX_BROWSER_PHYSICAL_PIXELS,
-} from '@/lib/browserViewport'
-import {
   makeDemoWorkspaceFromPath,
   type BoundWorkspaceScope,
 } from '@/lib/workspaceScope'
@@ -135,7 +123,22 @@ import {
   handleDemoW3ServiceQuery,
   type DemoW3ServicesContext,
 } from './demoW3Services'
-import { assertCommandChannelAllowed, normalizeCommandForWire } from './nativeCommandRouting'
+import {
+  DEMO_FRAME_PNG_BYTES,
+  demoBytesToBase64,
+  handleDemoWorktreeBrowserCommand,
+  handleDemoWorktreeBrowserQuery,
+  type DemoBrowserSessionState,
+  type DemoWorktreeBrowserContext,
+} from './demoWorktreeBrowserHandlers'
+import {
+  createDemoAdeP0State,
+  handleDemoAdeP0Command,
+  handleDemoAdeP0Query,
+  sha256HexBytes,
+  type DemoAdeP0Context,
+} from './demoAdeP0Handlers'
+import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
   currentId: SubscriptionId
@@ -180,111 +183,6 @@ export interface DemoTransportOptions {
   githubSummaryOverride?: Partial<GitHubSummaryPage>
 }
 
-interface DemoBrowserSessionState {
-  session_id: SessionId
-  state: BrowserSessionLifecycleState
-  url: string
-  history: string[]
-  historyIdx: number
-  viewport: BrowserViewport
-  targetGen: number
-  docEpoch: number
-  frameSeq: number
-  latestFrame: BrowserFrameSummary | null
-  consoleEntries: BrowserConsoleEntry[]
-  networkEntries: BrowserNetworkEntry[]
-}
-
-const DEMO_DEFAULT_BROWSER_URL = 'http://localhost:1420/demo-app'
-const DEMO_DEFAULT_VIEWPORT: BrowserViewport = { ...DEFAULT_BROWSER_VIEWPORT }
-
-function crc32(bytes: Uint8Array): number {
-  let c = 0xffffffff
-  for (let i = 0; i < bytes.length; i += 1) {
-    c ^= bytes[i]
-    for (let k = 0; k < 8; k += 1) {
-      c = (c >>> 1) ^ (0xedb88320 & -(c & 1))
-    }
-  }
-  return (c ^ 0xffffffff) >>> 0
-}
-
-function makePngChunk(type: string, data: Uint8Array): Uint8Array {
-  const out = new Uint8Array(12 + data.length)
-  const view = new DataView(out.buffer)
-  view.setUint32(0, data.length, false)
-  for (let i = 0; i < 4; i += 1) {
-    out[4 + i] = type.charCodeAt(i)
-  }
-  out.set(data, 8)
-  const crc = crc32(out.subarray(4, 8 + data.length))
-  view.setUint32(8 + data.length, crc, false)
-  return out
-}
-
-/**
- * Builds a standards-compliant 1x1 PNG with an ancillary `tEXt` metadata chunk sized above
- * `MAX_BROWSER_FRAME_CHUNK_BYTES` (32 KiB) so DemoTransport & Vitest exercise multi-chunk
- * `read_browser_frame_chunk` -> `Uint8Array` -> `Blob` -> `URL.createObjectURL` end-to-end.
- */
-function buildDemoMultiChunkPng(): Uint8Array {
-  const sig = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-  const ihdr = makePngChunk(
-    'IHDR',
-    new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
-  )
-  // Valid zlib stream for 1x1 RGBA pixel (filter byte 0 + #e5e7ebff)
-  const idat = makePngChunk(
-    'IDAT',
-    new Uint8Array([0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff]),
-  )
-  const textPayload = new Uint8Array(36_000)
-  const prefix = 'Comment\0Hexagon Demo Frame '
-  for (let i = 0; i < prefix.length; i += 1) {
-    textPayload[i] = prefix.charCodeAt(i)
-  }
-  textPayload.fill(0x2e, prefix.length)
-  const textChunk = makePngChunk('tEXt', textPayload)
-  const iend = makePngChunk('IEND', new Uint8Array(0))
-
-  const total = sig.length + ihdr.length + idat.length + textChunk.length + iend.length
-  const png = new Uint8Array(total)
-  let offset = 0
-  for (const part of [sig, ihdr, idat, textChunk, iend]) {
-    png.set(part, offset)
-    offset += part.length
-  }
-  return png
-}
-
-const DEMO_FRAME_PNG_BYTES = buildDemoMultiChunkPng()
-
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-
-function bytesToBase64(bytes: Uint8Array): string {
-  if (typeof btoa === 'function') {
-    let bin = ''
-    const step = 0x4000
-    for (let i = 0; i < bytes.length; i += step) {
-      const slice = bytes.subarray(i, Math.min(bytes.length, i + step))
-      bin += String.fromCharCode(...slice)
-    }
-    return btoa(bin)
-  }
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]
-    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0
-    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0
-    const triple = (b0 << 16) | (b1 << 8) | b2
-    out += BASE64_ALPHABET[(triple >> 18) & 0x3f]
-    out += BASE64_ALPHABET[(triple >> 12) & 0x3f]
-    out += i + 1 < bytes.length ? BASE64_ALPHABET[(triple >> 6) & 0x3f] : '='
-    out += i + 2 < bytes.length ? BASE64_ALPHABET[triple & 0x3f] : '='
-  }
-  return out
-}
-
 /**
  * Truncates an auto-generated Bot/Group/Session title on clean clause, whitespace, or CJK
  * punctuation boundaries without ever slicing ASCII words (e.g. `"thre"`) or CJK phrases
@@ -315,14 +213,6 @@ export function formatDraftTitle(prompt: string, maxLen = 48): string {
 
   // 3. For unbroken CJK strings exceeding maxLen, fall back cleanly on code-point boundary.
   return slice.replace(/[：:，,。.;；—–-]+$/, '').trim() || 'Custom Specialist'
-}
-
-function extractSafeOrigin(rawUrl: string): string {
-  try {
-    return new URL(rawUrl).origin
-  } catch {
-    return 'http://localhost:1420'
-  }
 }
 
 const LOCAL_HOST = { kind: 'local_host' } as const
@@ -384,6 +274,7 @@ export class DemoTransport implements HexClient {
   private skillManifests: SkillManifestSummary[]
   private skillBindings: SkillBindingSummary[]
   private ptySessions = new Map<PtySessionId, PtySessionSummary>()
+  private adeP0State = createDemoAdeP0State()
   private upgradeStatus: UpgradeStatusSnapshot
   private recoveryCheckpoints: RecoveryCheckpointSummary[]
   // Wave 3 state
@@ -1065,7 +956,7 @@ export class DemoTransport implements HexClient {
             active_turn_count: 0,
             destructive_git_blocked: false,
             active_leases: [],
-            account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+            account_scope: { host: 'github.com', account_id: 'demo-org' },
           },
           {
             worktree_id: 'wt-managed-feat',
@@ -1078,7 +969,7 @@ export class DemoTransport implements HexClient {
             active_turn_count: 0,
             destructive_git_blocked: false,
             active_leases: [],
-            account_scope: { host: 'github.com', account_id: 'hexagon-org' },
+            account_scope: { host: 'github.com', account_id: 'demo-org' },
           },
         ]
 
@@ -1290,7 +1181,7 @@ export class DemoTransport implements HexClient {
       requireSession: (id) => this.requireSession(id),
       emit: (predicate, payload) => this.emit(predicate, payload),
       nextStreamSeq: () => ++this.streamSeq,
-      bytesToBase64,
+      bytesToBase64: demoBytesToBase64,
       demoPngBytes: DEMO_FRAME_PNG_BYTES,
       getQuotaWindows: () => this.quotaWindows,
       getUpgradeStatus: () => this.upgradeStatus,
@@ -1354,7 +1245,70 @@ export class DemoTransport implements HexClient {
     }
   }
 
+  private worktreeBrowserCtx(): DemoWorktreeBrowserContext {
+    return {
+      browserSessions: this.browserSessions,
+      worktrees: this.worktrees,
+      setWorktrees: (next) => { this.worktrees = next },
+      hookPlans: this.hookPlans,
+      boundWorkspaces: this.boundWorkspaces,
+      githubSummaryOverride: this.githubSummaryOverride,
+      getCuaRun: () => this.cuaRun,
+      setCuaRun: (next) => {
+        this.cuaRun = next
+        if (next) this.setCuaSnapshot(next)
+      },
+      rejectEmergencyStop: this.rejectEmergencyStop,
+      emergencyStopAckOverride: this.emergencyStopAckOverride,
+      nextId: (prefix) => this.nextId(prefix),
+      nowMs,
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    }
+  }
+
+  private adeP0Ctx(): DemoAdeP0Context {
+    return {
+      state: this.adeP0State,
+      workspaceFiles: this.workspaceFiles,
+      boundWorkspaces: this.boundWorkspaces,
+      worktrees: this.worktrees,
+      ptySessions: this.ptySessions,
+      snapshots: this.sessions,
+      streamDelayMs: this.streamDelayMs,
+      nextId: (prefix) => this.nextId(prefix),
+      nextStreamSeq: () => ++this.streamSeq,
+      nowMs,
+      schedule: (fn, ms) => this.schedule(fn, ms),
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    }
+  }
+
+  /** Test helper to seed or externally mutate a demo workspace file (e.g. 2 MiB round-trip or CAS conflict). */
+  public upsertDemoWorkspaceFileForTest(relPath: string, contentUtf8: string): string {
+    const sha = sha256HexBytes(new TextEncoder().encode(contentUtf8))
+    const existing = this.workspaceFiles.find((f) => f.rel_path === relPath)
+    if (existing) {
+      existing.content_utf8 = contentUtf8
+      existing.sha256 = sha
+      existing.git_status = 'M'
+    } else {
+      this.workspaceFiles.push({ rel_path: relPath, content_utf8: contentUtf8, sha256: sha, git_status: 'A' })
+    }
+    return sha
+  }
+
   nativeCommand(req: CommandRequest): Promise<CommandResponse> {
+    if (req.op === 'create_git_hub_pull_request' || req.op === 'review_proposed_plan') {
+      if (hasForgedHostReceipt(req)) {
+        return Promise.reject(new ProtocolErrorException({
+          code: 'unauthorized',
+          message: 'Renderer MUST NOT supply forged host receipt IDs on hex_native_command',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        }))
+      }
+      return this.executeCommand({ ...req, host_approval_receipt_id: null })
+    }
     try {
       assertCommandChannelAllowed('hex_native_command', req)
     } catch (err) {
@@ -1739,85 +1693,6 @@ export class DemoTransport implements HexClient {
     )
   }
 
-  private ensureDemoBrowserSession(sessionId: SessionId, viewport?: BrowserViewport | null): DemoBrowserSessionState {
-    const existing = this.browserSessions.get(sessionId)
-    if (existing) return existing
-    const ts = nowMs()
-    const vp = viewport ?? { ...DEMO_DEFAULT_VIEWPORT }
-    const created: DemoBrowserSessionState = {
-      session_id: sessionId,
-      state: 'closed',
-      url: DEMO_DEFAULT_BROWSER_URL,
-      history: [DEMO_DEFAULT_BROWSER_URL],
-      historyIdx: 0,
-      viewport: vp,
-      targetGen: 1,
-      docEpoch: 1,
-      frameSeq: 1,
-      latestFrame: null,
-      consoleEntries: [
-        {
-          trust: 'untrusted_web_content',
-          level: 'error',
-          text: 'TypeError: Cannot read properties of undefined (reading "discountCents") at checkout.ts:84',
-          source: 'console_api',
-          category: null,
-          timestamp_ms: ts - 5000,
-        },
-        {
-          trust: 'untrusted_web_content',
-          level: 'warn',
-          text: 'Form submission blocked: invalid coupon payload',
-          source: 'browser_log',
-          category: 'validation',
-          timestamp_ms: ts - 2000,
-        },
-      ],
-      networkEntries: [
-        {
-          trust: 'untrusted_web_content',
-          request_id: 'r1',
-          method: 'POST',
-          origin: 'http://localhost:1420',
-          status: 422,
-          mime: 'application/json',
-          elapsed_ms: 148,
-          failed_error: null,
-        },
-        {
-          trust: 'untrusted_web_content',
-          request_id: 'r2',
-          method: 'GET',
-          origin: 'http://localhost:1420',
-          status: 200,
-          mime: 'application/json',
-          elapsed_ms: 42,
-          failed_error: null,
-        },
-      ],
-    }
-    this.browserSessions.set(sessionId, created)
-    return created
-  }
-
-  private buildBrowserFrame(bs: DemoBrowserSessionState, ts: SafeU64): BrowserFrameSummary {
-    const frame: BrowserFrameSummary = {
-      frame_id: {
-        session_id: bs.session_id,
-        target_generation: bs.targetGen,
-        document_epoch: bs.docEpoch,
-        sequence: bs.frameSeq,
-      },
-      viewport: { ...bs.viewport },
-      viewport_box: { x: 0, y: 0, width: bs.viewport.width, height: bs.viewport.height },
-      origin: extractSafeOrigin(bs.url),
-      png_byte_len: DEMO_FRAME_PNG_BYTES.byteLength,
-      captured_at_ms: ts,
-    }
-    bs.latestFrame = frame
-    return frame
-  }
-
   private buildRecoveryQueue(includeTerminal: boolean): RecoveryQueueSnapshot {
     const entries = this.recoveryCheckpoints
       .filter((e) => includeTerminal || (e.status !== 'completed' && e.status !== 'cancelled'))
@@ -2037,170 +1912,6 @@ export class DemoTransport implements HexClient {
           },
         }
 
-      case 'get_browser_frame_summary': {
-        const bs = this.browserSessions.get(req.session_id)
-        return {
-          op: 'browser_frame_summary',
-          session_id: req.session_id,
-          state: bs?.state ?? 'closed',
-          frame: bs?.latestFrame ? { ...bs.latestFrame } : null,
-        }
-      }
-
-      case 'read_browser_frame_chunk': {
-        const bs = this.browserSessions.get(req.session_id)
-        if (!bs || bs.state !== 'ready' || !bs.latestFrame || bs.latestFrame.frame_id.sequence !== req.sequence) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: 'Browser frame sequence not found',
-            retryable: false,
-            recovery_action: { kind: 'retry' },
-          })
-        }
-        const totalBytes = DEMO_FRAME_PNG_BYTES.byteLength
-        const maxBytes = Math.min(req.max_bytes, MAX_BROWSER_FRAME_CHUNK_BYTES)
-        if (maxBytes <= 0 || req.offset < 0 || req.offset >= totalBytes) {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'Invalid browser frame chunk offset or max_bytes',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const end = Math.min(totalBytes, req.offset + maxBytes)
-        const slice = DEMO_FRAME_PNG_BYTES.subarray(req.offset, end)
-        const done = end >= totalBytes
-        return {
-          op: 'browser_frame_chunk',
-          session_id: req.session_id,
-          sequence: req.sequence,
-          mime_type: 'image/png',
-          total_bytes: totalBytes,
-          offset: req.offset,
-          data_base64: bytesToBase64(slice),
-          next_offset: done ? null : end,
-          done,
-        }
-      }
-
-      case 'get_browser_diagnostics': {
-        const bs = this.ensureDemoBrowserSession(req.session_id)
-        const limit = req.limit ?? 128
-        return {
-          op: 'browser_diagnostics',
-          diagnostics: {
-            session_id: req.session_id,
-            console: bs.consoleEntries.slice(-limit).map((c) => ({ ...c })),
-            network: bs.networkEntries.slice(-limit).map((n) => ({ ...n })),
-            console_capacity: 128,
-            network_capacity: 128,
-          },
-        }
-      }
-
-      case 'list_worktrees': {
-        let matching = this.worktrees.filter((w) => w.workspace_scope_id === req.workspace_scope_id)
-        if (matching.length === 0) {
-          const ws = this.boundWorkspaces.find((b) => b.scope_id === req.workspace_scope_id)
-          if (ws && ws.kind === 'git_repo') {
-            const seeded: WorktreeSummary = {
-              worktree_id: `wt-shared-${req.workspace_scope_id.slice(0, 12)}`,
-              workspace_scope_id: req.workspace_scope_id,
-              kind: 'shared_checkout',
-              branch_name: ws.branch ?? 'main',
-              head_oid: '0ff1b21',
-              display_label: `${ws.display_name} (${ws.branch ?? 'main'})`,
-              lifecycle: { kind: 'active' },
-              active_turn_count: 0,
-              destructive_git_blocked: false,
-              active_leases: [],
-              account_scope: { host: 'github.com', account_id: 'hexagon-org' },
-            }
-            this.worktrees.push(seeded)
-            matching = [seeded]
-          }
-        }
-        return {
-          op: 'worktree_list',
-          workspace_scope_id: req.workspace_scope_id,
-          worktrees: matching.map((w) => ({ ...w })),
-        }
-      }
-
-      case 'fetch_git_hub_summary': {
-        const ts = nowMs()
-        const base: GitHubSummaryPage = {
-          account_scope: req.account_scope,
-          repository: req.repository,
-          etag_cache_hit: true,
-          not_modified_304: true,
-          quota: {
-            limit: 5000,
-            remaining: 4620,
-            remaining_percent: 92.4,
-            reserve_ratio_bps: 1000,
-            background_poll_allowed: true,
-            reset_at_ms: ts + 3_600_000,
-            updated_at_ms: ts,
-          },
-          pull_requests: [
-            {
-              number: 142,
-              title: 'Wave 2A built-in annotation browser & PTY drawer',
-              state: 'open',
-              draft: false,
-              head_ref: 'feat/w2a-browser',
-              base_ref: 'main',
-              author_login: 'hexagon-dev',
-              updated_at_ms: ts - 600_000,
-            },
-            {
-              number: 139,
-              title: 'Centralized MCP scale-to-zero multiplexer',
-              state: 'open',
-              draft: true,
-              head_ref: 'feat/mcp-mux',
-              base_ref: 'main',
-              author_login: 'hexagon-dev',
-              updated_at_ms: ts - 3_600_000,
-            },
-          ],
-          issues: [
-            {
-              number: 88,
-              title: 'Verify TOCTOU hook verification digest preview',
-              state: 'open',
-              author_login: 'qa-lead',
-              labels: ['security', 'scm'],
-              updated_at_ms: ts - 7_200_000,
-            },
-          ],
-          check_runs: [
-            {
-              run_id: 9001,
-              pipeline_id: 'ci-main',
-              trigger_event: 'pull_request',
-              check_name: 'vitest / ui-gates',
-              attempt: 1,
-              started_at_ms: ts - 180_000,
-              status: 'completed',
-            },
-            {
-              run_id: 9002,
-              pipeline_id: 'ci-main',
-              trigger_event: 'pull_request',
-              check_name: 'cargo / workspace-check',
-              attempt: 1,
-              started_at_ms: ts - 90_000,
-              status: 'in_progress',
-            },
-          ],
-          has_next_page: false,
-          ...(this.githubSummaryOverride ?? {}),
-        }
-        return { op: 'git_hub_summary', summary: base }
-      }
-
       case 'list_mcp_servers': {
         const list = req.workspace_scope_id
           ? this.mcpServers.filter(
@@ -2240,6 +1951,10 @@ export class DemoTransport implements HexClient {
         }
 
       default: {
+        const wbRes = handleDemoWorktreeBrowserQuery(this.worktreeBrowserCtx(), req)
+        if (wbRes) return wbRes
+        const adeRes = handleDemoAdeP0Query(this.adeP0Ctx(), req)
+        if (adeRes) return adeRes
         const w3SvcRes = handleDemoW3ServiceQuery(this.w3ServicesCtx(), req)
         if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleQuery(req)
@@ -3131,126 +2846,6 @@ export class DemoTransport implements HexClient {
         }
       }
 
-      case 'emergency_stop_cua': {
-        if (this.rejectEmergencyStop) {
-          throw new ProtocolErrorException(this.rejectEmergencyStop)
-        }
-        const ov = this.emergencyStopAckOverride
-        const outcome = ov?.outcome ?? 'stopped'
-        const scope =
-          ov?.scope ?? (req.session_id ? 'session_only' : 'local_cua_and_browser_write_leases')
-
-        // Fail-closed: NEVER alter running CUA state unless outcome === 'stopped'!
-        if (outcome === 'rejected') {
-          return {
-            op: 'cua_emergency_stopped',
-            ack: {
-              session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
-              cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
-              outcome: 'rejected',
-              scope,
-              affected_run_count: ov?.affected_run_count ?? 0,
-              frozen_within_ms: ov?.frozen_within_ms ?? 0,
-              state: ov?.state ?? this.cuaRun?.state ?? 'idle',
-              cleanup: ov?.cleanup ?? 'unknown',
-              reason: ov?.reason ?? 'Emergency stop rejected by daemon policy',
-            },
-          }
-        }
-
-        if (outcome === 'draining' || outcome === 'quarantined') {
-          return {
-            op: 'cua_emergency_stopped',
-            ack: {
-              session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
-              cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
-              outcome,
-              scope,
-              affected_run_count: ov?.affected_run_count ?? (this.cuaRun ? 1 : 0),
-              frozen_within_ms: ov?.frozen_within_ms ?? 42,
-              state: ov?.state ?? this.cuaRun?.state ?? 'running_background',
-              cleanup: ov?.cleanup ?? (outcome === 'quarantined' ? 'partial' : 'unknown'),
-              reason:
-                ov?.reason ??
-                (outcome === 'quarantined'
-                  ? 'Partial cleanup detected — quarantined for manual verification'
-                  : 'Draining active CUA write leases'),
-            },
-          }
-        }
-
-        // Only confirmed `stopped` transitions CUA run into paused_for_decision / aborted.
-        const nextState = ov?.state ?? 'paused_for_decision'
-        if (this.cuaRun) {
-          this.cuaRun = {
-            ...this.cuaRun,
-            state: nextState,
-            status_summary: 'Frozen by emergency stop — awaiting decision',
-            decision_prompt:
-              nextState === 'paused_for_decision'
-                ? 'Resume, take over manually, or terminate this CUA task.'
-                : null,
-            updated_at_ms: ts,
-          }
-          this.setCuaSnapshot(this.cuaRun)
-        }
-        return {
-          op: 'cua_emergency_stopped',
-          ack: {
-            session_id: ov?.session_id ?? req.session_id ?? this.cuaRun?.session_id ?? null,
-            cua_run_id: ov?.cua_run_id ?? this.cuaRun?.cua_run_id ?? null,
-            outcome: 'stopped',
-            scope,
-            affected_run_count: ov?.affected_run_count ?? (this.cuaRun ? 1 : 0),
-            frozen_within_ms: ov?.frozen_within_ms ?? 42,
-            state: this.cuaRun?.state ?? nextState,
-            cleanup: ov?.cleanup ?? 'confirmed',
-            reason: ov?.reason ?? null,
-          },
-        }
-      }
-
-      case 'control_cua_run': {
-        if (!this.cuaRun || this.cuaRun.cua_run_id !== req.cua_run_id) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `CUA run ${req.cua_run_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const nextState =
-          req.action === 'resume' || req.action === 'hand_back_to_agent'
-            ? 'running_background'
-            : req.action === 'take_over'
-              ? 'human_takeover'
-              : 'aborted'
-        this.cuaRun = {
-          ...this.cuaRun,
-          state: nextState,
-          status_summary:
-            nextState === 'running_background'
-              ? 'Running non-preemptively in background'
-              : nextState === 'human_takeover'
-                ? 'Human takeover active — Agent paused'
-                : 'CUA run terminated by user',
-          decision_prompt: null,
-          updated_at_ms: ts,
-        }
-        this.setCuaSnapshot(this.cuaRun)
-        return { op: 'cua_control_ack', snapshot: this.cuaRun }
-      }
-
-      case 'ack_cua_shortcut_ready': {
-        // Desktop shell owns CUA shortcut ACK; included for CommandRequest exhaustiveness only.
-        return {
-          op: 'cua_shortcut_acked',
-          instance_epoch: req.instance_epoch,
-          request_id: req.request_id,
-          registered: req.registered,
-        }
-      }
-
       case 'set_debug_logging': {
         this.debugLogStatus = {
           ...this.debugLogStatus,
@@ -3302,421 +2897,6 @@ export class DemoTransport implements HexClient {
           workspaces: [],
         }
         return { op: 'debug_logs_cleared', freed_bytes: freed }
-      }
-
-      case 'open_browser_session': {
-        if (req.viewport && browserPhysicalPixels(req.viewport) > MAX_BROWSER_PHYSICAL_PIXELS) {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'Browser viewport exceeds 4,000,000 physical pixel limit',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const bs = this.ensureDemoBrowserSession(req.session_id, req.viewport)
-        if (req.viewport) bs.viewport = { ...req.viewport }
-        bs.state = 'ready'
-        bs.frameSeq += 1
-        const frame = this.buildBrowserFrame(bs, ts)
-        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
-          channel: 'browser_status',
-          event: {
-            session_id: req.session_id,
-            state: 'ready',
-            latest_frame: frame,
-            cleanup: null,
-            reason: null,
-            updated_at_ms: ts,
-          },
-        })
-        return {
-          op: 'browser_session_opened',
-          session_id: req.session_id,
-          state: 'ready',
-          viewport: { ...bs.viewport },
-        }
-      }
-
-      case 'close_browser_session': {
-        const bs = this.browserSessions.get(req.session_id)
-        if (bs) {
-          bs.state = 'closed'
-          bs.latestFrame = null
-        }
-        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
-          channel: 'browser_status',
-          event: {
-            session_id: req.session_id,
-            state: 'closed',
-            latest_frame: null,
-            cleanup: 'confirmed',
-            reason: null,
-            updated_at_ms: ts,
-          },
-        })
-        return {
-          op: 'browser_session_closed',
-          session_id: req.session_id,
-          state: 'closed',
-          cleanup: 'confirmed',
-        }
-      }
-
-      case 'navigate_browser': {
-        const bs = this.ensureDemoBrowserSession(req.session_id)
-        bs.state = 'ready'
-        if (req.action.kind === 'navigate') {
-          const nextUrl = req.action.url.trim() || DEMO_DEFAULT_BROWSER_URL
-          bs.history = [...bs.history.slice(0, bs.historyIdx + 1), nextUrl]
-          bs.historyIdx = bs.history.length - 1
-          bs.url = nextUrl
-          bs.docEpoch += 1
-        } else if (req.action.kind === 'back' && bs.historyIdx > 0) {
-          bs.historyIdx -= 1
-          bs.url = bs.history[bs.historyIdx]
-          bs.docEpoch += 1
-        } else if (req.action.kind === 'forward' && bs.historyIdx < bs.history.length - 1) {
-          bs.historyIdx += 1
-          bs.url = bs.history[bs.historyIdx]
-          bs.docEpoch += 1
-        } else if (req.action.kind === 'reload') {
-          bs.docEpoch += 1
-        } else if (req.action.kind === 'set_viewport') {
-          if (browserPhysicalPixels(req.action.viewport) > MAX_BROWSER_PHYSICAL_PIXELS) {
-            throw new ProtocolErrorException({
-              code: 'validation_failed',
-              message: 'Browser viewport exceeds 4,000,000 physical pixel limit',
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          bs.viewport = { ...req.action.viewport }
-        }
-        bs.frameSeq += 1
-        const frame = this.buildBrowserFrame(bs, ts)
-        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
-          channel: 'browser_status',
-          event: {
-            session_id: req.session_id,
-            state: 'ready',
-            latest_frame: frame,
-            cleanup: null,
-            reason: null,
-            updated_at_ms: ts,
-          },
-        })
-        return {
-          op: 'browser_navigated',
-          session_id: req.session_id,
-          viewport: { ...bs.viewport },
-          outcome_unknown: false,
-        }
-      }
-
-      case 'capture_browser_frame': {
-        const bs = this.ensureDemoBrowserSession(req.session_id)
-        bs.state = 'ready'
-        bs.frameSeq += 1
-        const frame = this.buildBrowserFrame(bs, ts)
-        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
-          channel: 'browser_status',
-          event: {
-            session_id: req.session_id,
-            state: 'ready',
-            latest_frame: frame,
-            cleanup: null,
-            reason: null,
-            updated_at_ms: ts,
-          },
-        })
-        return { op: 'browser_frame_captured', frame }
-      }
-
-      case 'annotate_browser_element': {
-        const bs = this.ensureDemoBrowserSession(req.session_id)
-        const px = Math.floor(req.point.x ?? 64)
-        const py = Math.floor(req.point.y ?? 120)
-        const matched =
-          py < 105
-            ? {
-                tag: 'input',
-                role: 'textbox',
-                name: 'Receipt Email Field',
-                selector: 'input#billing-email',
-                snippet: '<input id="billing-email" type="email" aria-invalid="true" />',
-                bbox: { x: 48, y: 64, width: 260, height: 34 },
-              }
-            : py < 170
-              ? {
-                  tag: 'button',
-                  role: 'button',
-                  name: 'Primary Checkout CTA',
-                  selector: 'button[data-testid="checkout-submit"]',
-                  snippet: '<button data-testid="checkout-submit" class="btn-primary">Pay $42.00</button>',
-                  bbox: { x: 48, y: 120, width: 180, height: 38 },
-                }
-              : {
-                  tag: 'div',
-                  role: 'alert',
-                  name: 'Payment Validation Alert',
-                  selector: 'div[role="alert"].checkout-err',
-                  snippet: '<div role="alert" class="checkout-err">HTTP 422: coupon code expired</div>',
-                  bbox: { x: 48, y: 184, width: 320, height: 42 },
-                }
-        const draft: BrowserAnnotationDraft = {
-          trust: 'untrusted_web_content',
-          annotation: {
-            trust: 'untrusted_web_content',
-            url: bs.url,
-            css_selector: matched.selector,
-            fallback_locator: matched.name,
-            dom_snippet: matched.snippet,
-            bbox: matched.bbox,
-            viewport_dpr: bs.viewport.dpr_milli / 1000,
-            cropped_png_ref: null,
-            user_note: req.user_note.trim() || matched.name,
-            document_epoch: req.frame_id.document_epoch,
-            frame_seq: req.frame_id.sequence,
-          },
-          frame_id: req.frame_id,
-          timestamp_ms: ts,
-          page_x: px,
-          page_y: py,
-          tag: matched.tag,
-          attributes: [
-            { name: 'role', value: matched.role },
-            { name: 'data-origin', value: extractSafeOrigin(bs.url) },
-          ],
-          role: matched.role,
-          name: matched.name,
-          requires_human_confirmation: true,
-        }
-        return { op: 'browser_element_annotated', draft }
-      }
-
-      case 'dispatch_browser_input': {
-        const bs = this.ensureDemoBrowserSession(req.session_id)
-        bs.frameSeq += 1
-        const frame = this.buildBrowserFrame(bs, ts)
-        this.emit((t) => t.kind === 'browser_status' && t.session_id === req.session_id, {
-          channel: 'browser_status',
-          event: {
-            session_id: req.session_id,
-            state: 'ready',
-            latest_frame: frame,
-            cleanup: null,
-            reason: null,
-            updated_at_ms: ts,
-          },
-        })
-        return {
-          op: 'browser_input_dispatched',
-          session_id: req.session_id,
-          frame_id: req.action.frame_id,
-          dispatched: true,
-          outcome_unknown: false,
-        }
-      }
-
-      case 'create_managed_worktree': {
-        const branch = req.branch_name.trim()
-        if (!branch) {
-          throw new ProtocolErrorException({
-            code: 'validation_failed',
-            message: 'Branch name cannot be empty',
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const wt: WorktreeSummary = {
-          worktree_id: this.nextId('wt'),
-          workspace_scope_id: req.workspace_scope_id,
-          kind: 'managed_worktree',
-          branch_name: branch,
-          head_oid: '0ff1b21',
-          display_label: `worktree · ${branch}`,
-          lifecycle: { kind: 'active' },
-          active_turn_count: 0,
-          destructive_git_blocked: false,
-          active_leases: [],
-          account_scope: req.account_scope ?? { host: 'github.com', account_id: 'hexagon-org' },
-        }
-        this.worktrees.push(wt)
-        return { op: 'worktree_created', worktree: { ...wt } }
-      }
-
-      case 'switch_worktree_branch': {
-        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
-        if (!wt) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Worktree ${req.worktree_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        if (wt.destructive_git_blocked || wt.active_turn_count > 0) {
-          throw new ProtocolErrorException({
-            code: 'conflict',
-            message: 'Cannot switch branch while an active turn holds this worktree',
-            retryable: true,
-            recovery_action: { kind: 'retry' },
-          })
-        }
-        wt.branch_name = req.branch_name.trim() || wt.branch_name
-        wt.display_label =
-          wt.kind === 'shared_checkout'
-            ? `hexagon-app (${wt.branch_name})`
-            : `worktree · ${wt.branch_name}`
-        return { op: 'worktree_switched', worktree: { ...wt } }
-      }
-
-      case 'reclaim_managed_worktree': {
-        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
-        if (!wt) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Worktree ${req.worktree_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        if (wt.kind === 'shared_checkout') {
-          return {
-            op: 'worktree_reclaimed',
-            worktree_id: wt.worktree_id,
-            outcome: { kind: 'rejected_shared_checkout' },
-          }
-        }
-        if (wt.active_turn_count > 0 || wt.destructive_git_blocked) {
-          return {
-            op: 'worktree_reclaimed',
-            worktree_id: wt.worktree_id,
-            outcome: { kind: 'rejected_active_turns', active_turns: Math.max(1, wt.active_turn_count) },
-          }
-        }
-        if (req.stage === 'begin_quiesce') {
-          if (wt.lifecycle.kind !== 'active') {
-            throw new ProtocolErrorException({
-              code: 'conflict',
-              message: `Worktree ${wt.worktree_id} must be active before begin_quiesce (current: ${wt.lifecycle.kind})`,
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          wt.lifecycle = { kind: 'quiescing' }
-        } else if (req.stage === 'abort_quiesce') {
-          if (wt.lifecycle.kind !== 'quiescing') {
-            throw new ProtocolErrorException({
-              code: 'conflict',
-              message: `Worktree ${wt.worktree_id} must be quiescing before abort_quiesce (current: ${wt.lifecycle.kind})`,
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          wt.lifecycle = { kind: 'active' }
-        } else if (req.stage === 'tombstone_to_trash') {
-          if (wt.lifecycle.kind !== 'quiescing') {
-            throw new ProtocolErrorException({
-              code: 'conflict',
-              message: `Worktree ${wt.worktree_id} must be quiescing before tombstone_to_trash (current: ${wt.lifecycle.kind})`,
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          wt.lifecycle = { kind: 'tombstoned_in_trash', tombstoned_at_ms: ts }
-        } else {
-          if (wt.lifecycle.kind !== 'tombstoned_in_trash' && wt.lifecycle.kind !== 'reaped') {
-            throw new ProtocolErrorException({
-              code: 'conflict',
-              message: `Worktree ${wt.worktree_id} must be tombstoned_in_trash or reaped before complete_reap (current: ${wt.lifecycle.kind})`,
-              retryable: false,
-              recovery_action: { kind: 'none' },
-            })
-          }
-          wt.lifecycle = { kind: 'reaped', reaped_at_ms: ts }
-          this.worktrees = this.worktrees.filter((w) => w.worktree_id !== wt.worktree_id)
-        }
-        return {
-          op: 'worktree_reclaimed',
-          worktree_id: wt.worktree_id,
-          outcome: { kind: 'transitioned', lifecycle: wt.lifecycle },
-        }
-      }
-
-      case 'prepare_scm_hook_plan': {
-        const wt = this.worktrees.find((w) => w.worktree_id === req.worktree_id)
-        if (!wt) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `Worktree ${req.worktree_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const planId = this.nextId('hookplan')
-        const hookSha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-        const combined = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
-        const isPush = req.action.kind === 'push'
-        const plan: HookApprovalRequestSummary = {
-          plan_id: planId,
-          worktree_id: wt.worktree_id,
-          action: req.action,
-          combined_digest: combined,
-          hooks: [
-            {
-              kind: isPush ? 'pre_push' : 'worktree_setup',
-              relative_label: isPush ? '.git/hooks/pre-push' : '.hexagon/worktree-setup.sh',
-              preview_summary: isPush
-                ? 'Runs pre-push validation checks on the repository before pushing commits'
-                : 'Installs workspace dependencies inside the isolated worktree',
-              identity: {
-                device_id: 16777220,
-                inode: 9842103,
-                sha256: hookSha,
-              },
-            },
-          ],
-          hooks_enabled_by_user: req.hooks_enabled_by_user,
-          expires_at_ms: ts + 300_000,
-        }
-        this.hookPlans.set(planId, plan)
-        return {
-          op: 'scm_hook_plan_prepared',
-          plan,
-          requires_human_approval: req.hooks_enabled_by_user,
-        }
-      }
-
-      case 'execute_approved_scm_hook': {
-        const plan = this.hookPlans.get(req.plan_id)
-        if (!plan || plan.worktree_id !== req.worktree_id) {
-          return {
-            op: 'scm_hook_executed',
-            outcome: { kind: 'denied', reason: 'Hook plan expired or not found' },
-          }
-        }
-        if (!req.hooks_enabled_by_user) {
-          return {
-            op: 'scm_hook_executed',
-            outcome: { kind: 'executed_with_hooks_disabled' },
-          }
-        }
-        if (plan.combined_digest !== req.expected_combined_digest) {
-          return {
-            op: 'scm_hook_executed',
-            outcome: { kind: 'rejected_toctou_mismatch', detail: 'Hook file digest changed before execution' },
-          }
-        }
-        this.hookPlans.delete(req.plan_id)
-        return {
-          op: 'scm_hook_executed',
-          outcome: {
-            kind: 'executed_approved',
-            plan_id: req.plan_id,
-            combined_digest: req.expected_combined_digest,
-          },
-        }
       }
 
       case 'control_mcp_server': {
@@ -3791,116 +2971,6 @@ export class DemoTransport implements HexClient {
         return { op: 'bot_skill_binding_updated', binding: { ...binding } }
       }
 
-      case 'start_pty_session': {
-        const ptyId = this.nextId('pty')
-        const summary: PtySessionSummary = {
-          pty_session_id: ptyId,
-          session_id: req.session_id ?? null,
-          workspace_scope_id: req.workspace_scope_id ?? null,
-          dimensions: { ...req.dimensions },
-          state: 'running',
-          started_at_ms: ts,
-        }
-        this.ptySessions.set(ptyId, summary)
-        return { op: 'pty_session_started', pty: { ...summary } }
-      }
-
-      case 'write_pty_input': {
-        const pty = this.ptySessions.get(req.pty_session_id)
-        if (!pty || pty.state !== 'running') {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `PTY session ${req.pty_session_id} is not running`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        const trimmed = req.data.replace(/[\r\n]+$/, '')
-        const isFail = /\b(fail|false|exit\s+1)\b/i.test(trimmed)
-        const isFlood = /\b(flood|backpressure)\b/i.test(trimmed)
-        this.schedule(() => {
-          const outSeq = this.streamSeq + 1
-          this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
-            channel: 'pty_output',
-            event: {
-              kind: 'output_chunk',
-              pty_session_id: req.pty_session_id,
-              seq: outSeq,
-              data: `$ ${trimmed}\n${isFail ? 'command failed (exit 1)' : `ok: ${trimmed}`}\n`,
-              backpressure: isFlood
-                ? { dropped_bytes: 16_384, truncated: true, coalesced_chunks: 12 }
-                : null,
-              timestamp_ms: nowMs(),
-            },
-          })
-          const oscSeq = this.streamSeq + 1
-          this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
-            channel: 'pty_output',
-            event: {
-              kind: 'osc7501',
-              seq: oscSeq,
-              event: {
-                pty_session_id: req.pty_session_id,
-                phase: 'command_completed',
-                status_text: isFail ? 'Failed' : 'Completed',
-                truncated: isFlood,
-                exit_code: isFail ? 1 : 0,
-                command_label: trimmed || 'shell',
-                duration_ms: 42,
-                observed_at_ms: nowMs(),
-              },
-            },
-          })
-        }, this.streamDelayMs)
-        return {
-          op: 'pty_input_accepted',
-          pty_session_id: req.pty_session_id,
-          accepted_bytes: req.data.length,
-          lane: req.lane,
-        }
-      }
-
-      case 'resize_pty_session': {
-        const pty = this.ptySessions.get(req.pty_session_id)
-        if (!pty) {
-          throw new ProtocolErrorException({
-            code: 'not_found',
-            message: `PTY session ${req.pty_session_id} not found`,
-            retryable: false,
-            recovery_action: { kind: 'none' },
-          })
-        }
-        pty.dimensions = { ...req.dimensions }
-        return {
-          op: 'pty_session_resized',
-          pty_session_id: req.pty_session_id,
-          dimensions: { ...req.dimensions },
-        }
-      }
-
-      case 'terminate_pty_session': {
-        const pty = this.ptySessions.get(req.pty_session_id)
-        if (pty) {
-          pty.state = 'terminated'
-        }
-        this.emit((t) => t.kind === 'pty_output' && t.pty_session_id === req.pty_session_id, {
-          channel: 'pty_output',
-          event: {
-            kind: 'exited',
-            pty_session_id: req.pty_session_id,
-            seq: this.streamSeq + 1,
-            exit_code: 0,
-            cleanup: 'confirmed',
-            timestamp_ms: ts,
-          },
-        })
-        return {
-          op: 'pty_session_terminated',
-          pty_session_id: req.pty_session_id,
-          cleanup: 'confirmed',
-        }
-      }
-
       case 'resolve_recovery_checkpoint': {
         const entry = this.recoveryCheckpoints.find(
           (e) => e.command_id === req.command_id && e.action_id === req.action_id,
@@ -3925,6 +2995,10 @@ export class DemoTransport implements HexClient {
       }
 
       default: {
+        const wbRes = handleDemoWorktreeBrowserCommand(this.worktreeBrowserCtx(), req, ts)
+        if (wbRes) return wbRes
+        const adeRes = handleDemoAdeP0Command(this.adeP0Ctx(), req, ts)
+        if (adeRes) return adeRes
         const w3SvcRes = handleDemoW3ServiceCommand(this.w3ServicesCtx(), req, ts)
         if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleCommand(req)

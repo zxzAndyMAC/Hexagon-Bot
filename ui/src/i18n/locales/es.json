@@ -253,7 +253,8 @@
     "editBranchHint": "Crea una nueva rama; el historial original permanece intacto.",
     "forkFromHere": "Bifurcar desde aquí",
     "retryLastTurn": "Reintentar último turno",
-    "retryLastTurnHint": "El último turno no terminó. ¿Reintentar desde tu último mensaje?"
+    "retryLastTurnHint": "El último turno no terminó. ¿Reintentar desde tu último mensaje?",
+    "jumpToBottom": "Ir al final"
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -816,7 +817,11 @@
     "oscRunning": "Estado del comando: {{status}}",
     "backpressureWarn": "Salida truncada por alta carga ({{bytes}} descartados)",
     "emptyOutput": "Terminal lista. Introduce un comando abajo para ver la salida en vivo.",
-    "oscCompleted": "Comando completado"
+    "oscCompleted": "Comando completado",
+    "tabLabel": "Terminal",
+    "tabsLabel": "Pestañas de terminal",
+    "newTab": "Nueva pestaña de terminal",
+    "closeTab": "Cerrar pestaña de terminal"
   },
   "recovery": {
     "bannerTitle": "Una acción interrumpida requiere tu confirmación",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "Mostrar en Finder",
     "reauthTitle": "Se requiere reautorizar el espacio de trabajo",
     "reauthDesc": "Es necesario volver a confirmar la autorización del espacio de trabajo o la carpeta se movió. Vuelve a seleccionar la carpeta para explorar y editar archivos.",
-    "reauthBtn": "Reautorizar espacio de trabajo"
+    "reauthBtn": "Reautorizar espacio de trabajo",
+    "fileTooLarge": "El archivo supera el límite de 2 MiB del editor integrado y no se puede abrir ni guardar aquí.",
+    "largeFilePlainMode": "Modo texto plano (archivo grande)",
+    "largeFileHint": "Resaltado de sintaxis pausado por encima de 256 KiB",
+    "copyCandidate": "Copiar mis cambios",
+    "forceReapplySave": "Forzar guardado",
+    "candidateCopiedToast": "Cambios copiados al portapapeles",
+    "candidatePreservedNotice": "Se cargó la última versión del disco. Tus cambios anteriores se conservaron.",
+    "restoreCandidate": "Restaurar mis cambios"
   },
   "keepAwake": {
     "title": "Mantener despierto",

@@ -1,0 +1,578 @@
+// Extracted Browser Sidecar & CUA Emergency Stop slice (D1 slimming, <= 580L).
+// Preserves generation fencing, fail-closed teardown/quarantine, Blob chunking, and CUA stop invariants.
+import {
+  MAX_BROWSER_FRAME_CHUNK_BYTES,
+  type BrowserAnnotationDraft, type BrowserDiagnosticsSnapshot, type BrowserFrameSummary,
+  type BrowserInputAction, type BrowserNavigationAction, type BrowserSessionLifecycleState,
+  type BrowserViewport, type CuaControlAction, type CuaEmergencyStopAck, type CuaGlobalSnapshot,
+  type CuaRunSnapshot, type FrameId, type ImagePoint, type ProtocolError, type SafeU64,
+  type SessionId, type SessionSummary,
+} from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
+import { clampBrowserViewport } from '@/lib/browserViewport'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { normalizeProtocolError, type CuaStopTriggerSource, type HexClient, type StreamSubscriptionHandle } from '@/transport'
+
+const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
+type BrowserCloseOutcome = 'pending' | 'confirmed' | 'not_closed_preemptive' | 'unknown' | 'quarantined'
+
+interface BrowserAttempt {
+  gen: number; sessionId: SessionId; client: HexClient
+  openRpcDispatched: boolean; openSettled: boolean; openSucceeded: boolean; openErrorCode: string | null
+  closeRequested: boolean; closeOutcome: BrowserCloseOutcome; observedConfirmedCleanup: boolean; observedQuarantined: boolean
+  finalCloseState: BrowserSessionLifecycleState
+  openPromise: Promise<void> | null; closePromise: Promise<void> | null; teardownPromise: Promise<void> | null
+  sub: StreamSubscriptionHandle | null
+}
+
+function revokeBrowserBlobUrl(url: string | null | undefined): void {
+  if (!url || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return
+  try { URL.revokeObjectURL(url) } catch { /* best-effort */ }
+}
+
+function browserFrameKey(openGen: number, frame: BrowserFrameSummary): string {
+  const id = frame.frame_id
+  return `${openGen}|${id.session_id}|${id.target_generation}|${id.document_epoch}|${id.sequence}`
+}
+
+function isSameFrameId(a: FrameId | null | undefined, b: FrameId | null | undefined): boolean {
+  return Boolean(
+    a && b && a.session_id === b.session_id && a.target_generation === b.target_generation &&
+    a.document_epoch === b.document_epoch && a.sequence === b.sequence,
+  )
+}
+
+function decodeBase64Strict(raw: string): Uint8Array | null {
+  if (typeof raw !== 'string') return null
+  if (raw.length === 0) return new Uint8Array(0)
+  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw) || typeof atob !== 'function') return null
+  try {
+    const bin = atob(raw)
+    const out = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i)
+    return out
+  } catch { return null }
+}
+
+export interface BrowserCuaSlice {
+  sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string
+  browserSessionId: SessionId | null; browserAttemptGen: number; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
+  browserFrame: BrowserFrameSummary | null; browserFrameBlobUrl: string | null; browserFrameLoading: boolean
+  browserFrameError: string | null; browserLastOpenError: string | null; browserFrameResetSeq: number
+  browserDiagnostics: BrowserDiagnosticsSnapshot | null; browserLastDraft: BrowserAnnotationDraft | null
+  cuaGlobalSnapshot: CuaGlobalSnapshot | null; cuaSnapshot: CuaRunSnapshot | null; cuaError: ProtocolError | null
+  cuaAnnouncement: string; lastCuaStopAck: CuaEmergencyStopAck | null; lastCuaStopSource: CuaStopTriggerSource | null
+  setBrowserAnnotateMode: (enabled: boolean) => void
+  toggleBrowserDevTools: () => void
+  setBrowserUrl: (url: string) => void
+  setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
+  openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
+  closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
+  fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
+  navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
+  captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
+  refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
+  annotateBrowserElement: (sessionId: SessionId, frameId: FrameId, point: ImagePoint, userNote: string) => Promise<BrowserAnnotationDraft | null>
+  dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputAction) => Promise<boolean>
+  openUrlInBrowserSidecar: (url: string) => Promise<void>
+  emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }>
+  applyCuaEmergencyStopAck: (ack: CuaEmergencyStopAck, source: CuaStopTriggerSource) => { ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }
+  controlCuaRun: (action: CuaControlAction) => Promise<void>
+  clearCuaError: () => void
+  clearLastCuaStopAck: () => void
+}
+
+export interface BrowserCuaHostState extends BrowserCuaSlice {
+  client: HexClient
+  activeSessionId: SessionId | null
+  sessions: SessionSummary[]
+  daemonInstanceEpoch: SafeU64 | null
+  sidecarOpen: boolean
+  openWorkbenchTab: (kind: 'browser' | 'ide' | 'diff' | 'worktree' | 'terminal' | 'launcher' | 'artifact', title?: string) => void
+}
+
+export interface BrowserSubRef {
+  browserSub: StreamSubscriptionHandle | null
+  browserSubSessionId: SessionId | null
+}
+
+export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
+  set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
+  get: () => T,
+  deps: { subRef: BrowserSubRef; pushErrorToast: (error: ProtocolError) => number },
+) {
+  let browserOpenGen = 0; let browserOpGen = 0; let browserFrameFetchToken = 0
+  let activeBrowserFrameFetchKey: string | null = null; let loadedBrowserFrameKey: string | null = null
+  let currentBrowserAttempt: BrowserAttempt | null = null; let pendingBrowserTeardown: Promise<void> | null = null
+  const unconfirmedBrowserCleanupBySession = new Map<SessionId, BrowserSessionLifecycleState>()
+
+  const dropSub = async (targetSub?: StreamSubscriptionHandle | null, matchSessionId?: SessionId | null) => {
+    const sub = targetSub ?? (deps.subRef.browserSub && (!matchSessionId || deps.subRef.browserSubSessionId === matchSessionId) ? deps.subRef.browserSub : null)
+    if (!sub) return
+    if (deps.subRef.browserSub === sub) { deps.subRef.browserSub = null; deps.subRef.browserSubSessionId = null }
+    await sub.unsubscribe().catch(() => {})
+  }
+
+  const invalidateBrowserSurface = (opts?: { clearFrame?: boolean; clearOpenError?: boolean; bumpOpenGen?: boolean; bumpResetSeq?: boolean }) => {
+    browserFrameFetchToken += 1
+    activeBrowserFrameFetchKey = null
+    loadedBrowserFrameKey = null
+    if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1 }
+    revokeBrowserBlobUrl(get().browserFrameBlobUrl)
+    set((s) => ({
+      browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
+      browserFrame: opts?.clearFrame ? null : s.browserFrame,
+      browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
+      browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
+    }) as Partial<T>)
+  }
+
+  const resetBrowserState = () => {
+    if (currentBrowserAttempt) currentBrowserAttempt.closeRequested = true
+    currentBrowserAttempt = null
+    pendingBrowserTeardown = null
+    unconfirmedBrowserCleanupBySession.clear()
+    invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
+  }
+
+  const shouldFetchBrowserFrame = (openGen: number, frame: BrowserFrameSummary): boolean => {
+    if (frame.png_byte_len <= 0) return false
+    const key = browserFrameKey(openGen, frame)
+    return activeBrowserFrameFetchKey !== key && !(loadedBrowserFrameKey === key && Boolean(get().browserFrameBlobUrl))
+  }
+
+  const markAttemptResult = (attempt: BrowserAttempt, outcome: BrowserCloseOutcome, finalState: BrowserSessionLifecycleState) => {
+    attempt.closeOutcome = outcome
+    attempt.finalCloseState = finalState
+  }
+
+  const setAttemptBlocked = (attempt: BrowserAttempt, state: BrowserSessionLifecycleState) => {
+    if (currentBrowserAttempt === attempt) currentBrowserAttempt = null
+    set({ browserSessionId: null, browserLifecycle: state, browserClosingPending: false } as Partial<T>)
+  }
+
+  const probeBrowserCleanupState = async (attempt: BrowserAttempt, client: HexClient, preserveReadyAsUnknown: boolean): Promise<void> => {
+    try {
+      const probe = await client.query({ op: 'get_browser_frame_summary', session_id: attempt.sessionId })
+      if (probe.op === 'browser_frame_summary' && probe.state === 'closed') { markAttemptResult(attempt, 'confirmed', 'closed'); return }
+      markAttemptResult(attempt, probe.op === 'browser_frame_summary' && preserveReadyAsUnknown && probe.state === 'ready' ? 'unknown' : 'quarantined', 'quarantined_cleanup_unconfirmed')
+    } catch { markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed') }
+  }
+
+  const runRawBrowserCloseRpc = async (attempt: BrowserAttempt, client: HexClient): Promise<BrowserCloseOutcome> => {
+    try {
+      const res = await client.command({ op: 'close_browser_session', session_id: attempt.sessionId })
+      if (res.op === 'browser_session_closed') {
+        if (res.state === 'closed' && res.cleanup === 'confirmed') { attempt.observedConfirmedCleanup = true; markAttemptResult(attempt, 'confirmed', 'closed') }
+        else { attempt.observedQuarantined = true; markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed') }
+        return attempt.closeOutcome
+      }
+      attempt.closeOutcome = 'unknown'
+      return 'unknown'
+    } catch (err) {
+      if (normalizeProtocolError(err).code === 'browser_unavailable') { markAttemptResult(attempt, 'not_closed_preemptive', 'closed'); return 'not_closed_preemptive' }
+      attempt.closeOutcome = 'unknown'
+      return 'unknown'
+    }
+  }
+
+  const teardownBrowserAttempt = (attempt: BrowserAttempt, clientOverride?: HexClient): Promise<void> => {
+    if (attempt.closeRequested) return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
+    attempt.closeRequested = true
+    const isCurrent = currentBrowserAttempt === attempt
+    if (isCurrent) { browserOpenGen += 1; browserOpGen += 1; invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true }) }
+    const dropAttemptSub = () => { const sub = attempt.sub; attempt.sub = null; return dropSub(sub, attempt.sessionId) }
+
+    if (!attempt.openRpcDispatched) {
+      attempt.observedConfirmedCleanup = true
+      markAttemptResult(attempt, 'confirmed', 'closed')
+      if (isCurrent) {
+        currentBrowserAttempt = null
+        set({ browserSessionId: null, browserLifecycle: 'closed', browserClosingPending: false, browserFrame: null, browserLastDraft: null, browserDiagnostics: null } as Partial<T>)
+      }
+      attempt.teardownPromise = dropAttemptSub()
+      return attempt.teardownPromise
+    }
+
+    if (isCurrent) set({ browserLifecycle: 'closing', browserClosingPending: true, browserFrame: null, browserLastDraft: null, browserDiagnostics: null } as Partial<T>)
+    const targetClient = clientOverride ?? attempt.client
+    const closePromise = runRawBrowserCloseRpc(attempt, targetClient).then(() => {})
+    attempt.closePromise = closePromise
+    const prevTeardown = pendingBrowserTeardown
+
+    const teardown: Promise<void> = (async () => {
+      await Promise.allSettled([prevTeardown ?? Promise.resolve(), closePromise, attempt.openPromise ?? Promise.resolve()])
+      const reconcileUnknown = async () => {
+        if (attempt.observedQuarantined || attempt.openErrorCode === 'unknown_side_effect_in_flight') markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed')
+        else if (attempt.observedConfirmedCleanup) markAttemptResult(attempt, 'confirmed', 'closed')
+        else await probeBrowserCleanupState(attempt, targetClient, attempt.openSucceeded)
+      }
+      if (attempt.observedQuarantined) markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed')
+      else if (attempt.observedConfirmedCleanup) markAttemptResult(attempt, 'confirmed', 'closed')
+      else if (attempt.closeOutcome === 'not_closed_preemptive') {
+        if (attempt.openSucceeded) {
+          const newerDispatched = Boolean(currentBrowserAttempt && currentBrowserAttempt.gen !== attempt.gen && currentBrowserAttempt.openRpcDispatched)
+          if (get().client === targetClient && !newerDispatched) {
+            const comp = await runRawBrowserCloseRpc(attempt, targetClient)
+            if (comp === 'unknown' || comp === 'not_closed_preemptive') await reconcileUnknown()
+          } else markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed')
+        } else if (attempt.openErrorCode === 'unknown_side_effect_in_flight') markAttemptResult(attempt, 'quarantined', 'quarantined_cleanup_unconfirmed')
+        else markAttemptResult(attempt, 'confirmed', 'closed')
+      } else if (attempt.closeOutcome === 'unknown') await reconcileUnknown()
+
+      await dropAttemptSub()
+      if (pendingBrowserTeardown === attempt.teardownPromise) pendingBrowserTeardown = null
+      if (attempt.closeOutcome === 'confirmed') unconfirmedBrowserCleanupBySession.delete(attempt.sessionId)
+      else unconfirmedBrowserCleanupBySession.set(attempt.sessionId, attempt.finalCloseState)
+      if (!currentBrowserAttempt || currentBrowserAttempt.gen === attempt.gen) setAttemptBlocked(attempt, attempt.finalCloseState)
+    })()
+    attempt.teardownPromise = teardown
+    pendingBrowserTeardown = teardown
+    return teardown
+  }
+
+  const runReadyOp = async <R>(sessionId: SessionId, fallback: R, fn: (client: HexClient, openGen: number) => Promise<R>, toastOnErr = true): Promise<R> => {
+    const state = get()
+    if (!sessionId || state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return fallback
+    const { client } = state
+    const openGen = browserOpenGen
+    try {
+      const result = await fn(client, openGen)
+      return openGen === browserOpenGen && get().client === client ? result : fallback
+    } catch (err) {
+      if (toastOnErr && openGen === browserOpenGen && get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+      return fallback
+    }
+  }
+
+  const applyCuaGlobalSnapshot = (snapshot: CuaGlobalSnapshot) => {
+    set((s) => {
+      const preferred = (s.activeSessionId ? snapshot.active_runs.find((r) => r.session_id === s.activeSessionId) : undefined) ?? snapshot.active_runs[0] ?? null
+      const bySession = new Map(snapshot.active_runs.map((r) => [r.session_id, r.state]))
+      return {
+        cuaGlobalSnapshot: snapshot,
+        cuaSnapshot: snapshot.active_run_count > 0 ? preferred : null,
+        sessions: s.sessions.map((sess) => ({ ...sess, active_cua_state: bySession.get(sess.session_id) ?? null })),
+      } as Partial<T>
+    })
+  }
+
+  const slice: BrowserCuaSlice = {
+    sidecarTab: 'browser', browserAnnotateMode: false, browserDevToolsOpen: false,
+    browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0,
+    browserClosingPending: false, browserLifecycle: 'closed', browserFrame: null,
+    browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
+    browserLastOpenError: null, browserFrameResetSeq: 0, browserDiagnostics: null, browserLastDraft: null,
+    cuaGlobalSnapshot: null, cuaSnapshot: null, cuaError: null, cuaAnnouncement: '',
+    lastCuaStopAck: null, lastCuaStopSource: null,
+
+    setBrowserAnnotateMode: (browserAnnotateMode) => set({ browserAnnotateMode } as Partial<T>),
+    toggleBrowserDevTools: () => set((s) => ({ sidecarOpen: true, sidecarTab: 'browser', browserDevToolsOpen: !s.browserDevToolsOpen }) as Partial<T>),
+    setBrowserUrl: (browserUrl) => set({ browserUrl } as Partial<T>),
+    setSidecarTab: (sidecarTab) => set({ sidecarTab } as Partial<T>),
+
+    openBrowserSession: async (sessionId, viewport = null) => {
+      if (!sessionId?.trim()) return
+      const { client, browserSessionId: prevSessionId } = get()
+      const prevAttempt = currentBrowserAttempt
+      browserOpenGen += 1; browserOpGen += 1
+      const openGen = browserOpenGen
+      const attempt: BrowserAttempt = {
+        gen: openGen, sessionId, client, openRpcDispatched: false, openSettled: false, openSucceeded: false,
+        openErrorCode: null, closeRequested: false, closeOutcome: 'pending', observedConfirmedCleanup: false,
+        observedQuarantined: false, finalCloseState: 'closed', openPromise: null, closePromise: null, teardownPromise: null, sub: null,
+      }
+      const isStale = () => attempt.closeRequested || openGen !== browserOpenGen || get().client !== client
+      currentBrowserAttempt = attempt
+      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+      const clampedViewport = viewport ? clampBrowserViewport(viewport) : null
+      set({
+        browserAttemptGen: openGen, browserSessionId: sessionId, browserLifecycle: 'opening',
+        browserClosingPending: false, browserLastOpenError: null, browserLastDraft: null,
+        browserDiagnostics: prevSessionId && prevSessionId !== sessionId ? null : get().browserDiagnostics,
+      } as Partial<T>)
+
+      if (prevAttempt && !prevAttempt.closeRequested) void teardownBrowserAttempt(prevAttempt)
+      const teardownToAwait = pendingBrowserTeardown
+      if (teardownToAwait) await teardownToAwait.catch(() => {})
+      if (isStale()) return
+
+      const priorUnconfirmed = prevAttempt && prevAttempt.sessionId === sessionId && prevAttempt.openRpcDispatched && prevAttempt.closeOutcome !== 'confirmed'
+      const unconfirmedState = unconfirmedBrowserCleanupBySession.get(sessionId)
+      if (priorUnconfirmed || (Boolean(teardownToAwait) && unconfirmedState)) {
+        setAttemptBlocked(attempt, (priorUnconfirmed ? prevAttempt.finalCloseState : unconfirmedState) ?? 'quarantined_cleanup_unconfirmed')
+        return
+      }
+      if (unconfirmedState) {
+        try {
+          const probe = await client.query({ op: 'get_browser_frame_summary', session_id: sessionId })
+          if (isStale()) return
+          if (probe.op === 'browser_frame_summary' && probe.state === 'closed') unconfirmedBrowserCleanupBySession.delete(sessionId)
+          else { unconfirmedBrowserCleanupBySession.set(sessionId, 'quarantined_cleanup_unconfirmed'); setAttemptBlocked(attempt, 'quarantined_cleanup_unconfirmed'); return }
+        } catch {
+          if (isStale()) return
+          unconfirmedBrowserCleanupBySession.set(sessionId, 'quarantined_cleanup_unconfirmed')
+          setAttemptBlocked(attempt, 'quarantined_cleanup_unconfirmed')
+          return
+        }
+      }
+
+      try {
+        if (deps.subRef.browserSub) { await dropSub(deps.subRef.browserSub); if (isStale()) return }
+        const sub = await client.subscribe(
+          { kind: 'browser_status', session_id: sessionId },
+          {
+            onEvent: (payload) => {
+              if (payload.channel !== 'browser_status' || payload.event.session_id !== sessionId) return
+              const ev = payload.event
+              if (ev.state === 'quarantined_cleanup_unconfirmed' || ev.cleanup === 'unknown') attempt.observedQuarantined = true
+              else if (ev.state === 'closed' && ev.cleanup === 'confirmed') { attempt.observedConfirmedCleanup = true; unconfirmedBrowserCleanupBySession.delete(sessionId) }
+              if (attempt.closeRequested || openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
+              if (ev.state === 'closed' || ev.state === 'closing' || ev.state === 'quarantined_cleanup_unconfirmed') {
+                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true }); set({ browserLifecycle: ev.state } as Partial<T>); return
+              }
+              if (ev.state === 'ready') {
+                if (!ev.latest_frame) { invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false }); set({ browserLifecycle: 'ready', browserFrame: null } as Partial<T>); return }
+                set({ browserLifecycle: 'ready', browserFrame: ev.latest_frame } as Partial<T>)
+                if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
+                return
+              }
+              set({ browserLifecycle: ev.state, browserFrame: ev.latest_frame ?? null } as Partial<T>)
+            },
+          },
+          { sinceSeq: null },
+        )
+        if (isStale()) { await sub.unsubscribe().catch(() => {}); return }
+        attempt.sub = sub; deps.subRef.browserSub = sub; deps.subRef.browserSubSessionId = sessionId
+
+        let openRes!: Awaited<ReturnType<HexClient['command']>>
+        let openErr: unknown = null; let openThrew = false
+        attempt.openRpcDispatched = true
+        attempt.openPromise = (async () => {
+          try {
+            openRes = await client.command({ op: 'open_browser_session', session_id: sessionId, viewport: clampedViewport })
+            attempt.openSettled = true; attempt.openSucceeded = openRes.op === 'browser_session_opened'
+          } catch (err) {
+            attempt.openSettled = true; attempt.openSucceeded = false
+            attempt.openErrorCode = normalizeProtocolError(err).code; openThrew = true; openErr = err
+          }
+        })()
+        await attempt.openPromise
+        if (isStale()) return
+        if (openThrew) throw openErr
+        if (openRes.op === 'browser_session_opened') set({ browserLifecycle: openRes.state, browserLastOpenError: null } as Partial<T>)
+        if (get().browserLifecycle !== 'ready') return
+
+        const [frameRes, diagRes] = await Promise.all([
+          client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
+          client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
+        ])
+        if (isStale()) return
+        let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
+        if (!nextFrame && get().browserLifecycle === 'ready') {
+          const capRes = await client.command({ op: 'capture_browser_frame', session_id: sessionId }).catch(() => null)
+          if (isStale()) return
+          if (capRes && capRes.op === 'browser_frame_captured') nextFrame = capRes.frame
+        }
+        const targetFrame = nextFrame ?? get().browserFrame
+        set({ browserFrame: targetFrame, browserDiagnostics: diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics } as Partial<T>)
+        if (targetFrame && get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, targetFrame)) void get().fetchBrowserFrameBlob(sessionId, targetFrame)
+      } catch (err) {
+        attempt.openSettled = true
+        if (isStale()) return
+        if (currentBrowserAttempt === attempt) currentBrowserAttempt = null
+        const prevSub = attempt.sub; attempt.sub = null
+        if (prevSub) void dropSub(prevSub)
+        const error = normalizeProtocolError(err)
+        invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+        set({ browserLifecycle: 'closed', browserClosingPending: false, browserLastOpenError: formatProtocolErrorMessage(error) } as Partial<T>)
+        deps.pushErrorToast(error)
+      }
+    },
+
+    closeBrowserSession: async (explicitSessionId = null, expectedGen = null) => {
+      if (expectedGen !== null && (!currentBrowserAttempt || currentBrowserAttempt.gen !== expectedGen)) return
+      if (explicitSessionId !== null && currentBrowserAttempt && currentBrowserAttempt.sessionId !== explicitSessionId) return
+      if (!currentBrowserAttempt) {
+        await dropSub(undefined, explicitSessionId ?? get().browserSessionId)
+        if (!explicitSessionId || get().browserSessionId === explicitSessionId) {
+          invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
+          set({ browserSessionId: null, browserLifecycle: 'closed', browserClosingPending: false, browserFrame: null, browserLastDraft: null, browserDiagnostics: null } as Partial<T>)
+        }
+        return
+      }
+      return teardownBrowserAttempt(currentBrowserAttempt)
+    },
+
+    fetchBrowserFrameBlob: async (sessionId, frame) => {
+      const state = get(); const { client } = state
+      if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId || frame.frame_id.session_id !== sessionId || frame.png_byte_len <= 0) return null
+      const openGen = browserOpenGen; const epoch = state.daemonInstanceEpoch
+      const fetchKey = browserFrameKey(openGen, frame)
+      browserFrameFetchToken += 1; const fetchToken = browserFrameFetchToken
+      activeBrowserFrameFetchKey = fetchKey; revokeBrowserBlobUrl(state.browserFrameBlobUrl); loadedBrowserFrameKey = null
+      set({ browserFrameBlobUrl: null, browserFrameLoading: true, browserFrameError: null } as Partial<T>)
+      const isFenceValid = () => {
+        const cur = get()
+        return fetchToken === browserFrameFetchToken && openGen === browserOpenGen && cur.client === client &&
+          cur.browserSessionId === sessionId && cur.browserLifecycle === 'ready' &&
+          cur.daemonInstanceEpoch === epoch && isSameFrameId(cur.browserFrame?.frame_id, frame.frame_id)
+      }
+      const chunks: Uint8Array[] = []
+      let offset = 0; let assembled = 0; let expectedTotal: number | null = null
+      const maxIter = Math.ceil(MAX_BROWSER_FRAME_TOTAL_BYTES / MAX_BROWSER_FRAME_CHUNK_BYTES) + 2
+      const failFrame = () => new Error(i18n.t('browser.frameLoadFailed'))
+      try {
+        for (let iter = 0; iter < maxIter; iter += 1) {
+          if (!isFenceValid()) return null
+          const res = await client.query({ op: 'read_browser_frame_chunk', session_id: sessionId, sequence: frame.frame_id.sequence, offset, max_bytes: MAX_BROWSER_FRAME_CHUNK_BYTES })
+          if (!isFenceValid()) return null
+          if (res.op !== 'browser_frame_chunk' || res.mime_type !== 'image/png' || res.session_id !== sessionId || res.sequence !== frame.frame_id.sequence || res.offset !== offset || !Number.isInteger(res.total_bytes) || res.total_bytes <= 0 || res.total_bytes > MAX_BROWSER_FRAME_TOTAL_BYTES) throw failFrame()
+          if (expectedTotal === null) expectedTotal = res.total_bytes
+          else if (res.total_bytes !== expectedTotal) throw failFrame()
+          const bytes = decodeBase64Strict(res.data_base64)
+          if (!bytes) throw failFrame()
+          chunks.push(bytes); assembled += bytes.byteLength
+          if (assembled > expectedTotal) throw failFrame()
+          if (res.done) {
+            if (assembled !== expectedTotal) throw failFrame()
+            if (!isFenceValid()) return null
+            const blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'image/png' }))
+            if (!isFenceValid()) { revokeBrowserBlobUrl(blobUrl); return null }
+            const latestPrev = get().browserFrameBlobUrl
+            if (latestPrev && latestPrev !== blobUrl) revokeBrowserBlobUrl(latestPrev)
+            if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
+            loadedBrowserFrameKey = fetchKey
+            set({ browserFrameBlobUrl: blobUrl, browserFrameLoading: false, browserFrameError: null } as Partial<T>)
+            return blobUrl
+          }
+          if (typeof res.next_offset !== 'number' || !Number.isInteger(res.next_offset) || res.next_offset <= offset || res.next_offset > expectedTotal || res.next_offset !== assembled) throw failFrame()
+          offset = res.next_offset
+        }
+        throw failFrame()
+      } catch (err) {
+        if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
+        if (!isFenceValid()) return null
+        const msg = err instanceof Error && err.message === i18n.t('browser.frameLoadFailed') ? err.message : formatProtocolErrorMessage(normalizeProtocolError(err))
+        revokeBrowserBlobUrl(get().browserFrameBlobUrl); loadedBrowserFrameKey = null
+        set({ browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: msg } as Partial<T>)
+        return null
+      }
+    },
+
+    navigateBrowser: async (sessionId, action) => {
+      const state = get()
+      if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return
+      const { client } = state; const openGen = browserOpenGen; browserOpGen += 1; const opGen = browserOpGen
+      invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
+      const safeAction: BrowserNavigationAction = action.kind === 'set_viewport' ? { kind: 'set_viewport', viewport: clampBrowserViewport(action.viewport) } : action
+      try {
+        await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
+        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+        const [frameRes, diagRes] = await Promise.all([
+          client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
+          client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
+        ])
+        if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+        const summaryFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
+        const streamFrame = get().browserFrame
+        const nextFrame = summaryFrame && streamFrame ? (streamFrame.frame_id.sequence > summaryFrame.frame_id.sequence ? streamFrame : summaryFrame) : (summaryFrame ?? streamFrame ?? null)
+        const nextDiag = diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics
+        if (!nextFrame) { invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false }); set({ browserFrame: null, browserDiagnostics: nextDiag } as Partial<T>); return }
+        set({ browserFrame: nextFrame, browserDiagnostics: nextDiag } as Partial<T>)
+        if (get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, nextFrame)) void get().fetchBrowserFrameBlob(sessionId, nextFrame)
+      } catch (err) {
+        if (openGen === browserOpenGen && get().client === client) deps.pushErrorToast(normalizeProtocolError(err))
+      }
+    },
+
+    captureBrowserFrame: (sessionId) =>
+      runReadyOp(sessionId, null, async (client, openGen) => {
+        const res = await client.command({ op: 'capture_browser_frame', session_id: sessionId })
+        if (openGen !== browserOpenGen || get().client !== client || res.op !== 'browser_frame_captured') return null
+        set({ browserFrame: res.frame } as Partial<T>)
+        if (res.frame.png_byte_len > 0 && get().browserLifecycle === 'ready') void get().fetchBrowserFrameBlob(sessionId, res.frame)
+        return res.frame
+      }),
+
+    refreshBrowserDiagnostics: async (sessionId) => {
+      await runReadyOp(sessionId, undefined, async (client, openGen) => {
+        const res = await client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 })
+        if (openGen === browserOpenGen && get().client === client && res.op === 'browser_diagnostics') set({ browserDiagnostics: res.diagnostics } as Partial<T>)
+      }, false)
+    },
+
+    annotateBrowserElement: (sessionId, frameId, point, userNote) =>
+      runReadyOp(sessionId, null, async (client, openGen) => {
+        const res = await client.command({ op: 'annotate_browser_element', session_id: sessionId, frame_id: frameId, point, user_note: userNote })
+        if (openGen !== browserOpenGen || get().client !== client || res.op !== 'browser_element_annotated') return null
+        set({ browserLastDraft: res.draft } as Partial<T>)
+        return res.draft
+      }),
+
+    dispatchBrowserInput: (sessionId, action) =>
+      runReadyOp(sessionId, false, async (client) => {
+        const res = await client.command({ op: 'dispatch_browser_input', session_id: sessionId, action })
+        return res.op === 'browser_input_dispatched' ? res.dispatched : false
+      }),
+
+    openUrlInBrowserSidecar: async (url) => {
+      const targetUrl = url.trim()
+      if (!targetUrl) return
+      set({ browserUrl: targetUrl, sidecarTab: 'browser', sidecarOpen: true } as Partial<T>)
+      get().openWorkbenchTab('browser')
+      const sid = get().activeSessionId
+      if (!sid) return
+      if (get().browserLifecycle !== 'ready' || get().browserSessionId !== sid) await get().openBrowserSession(sid)
+      if (get().browserLifecycle === 'ready' && get().browserSessionId === sid) await get().navigateBrowser(sid, { kind: 'navigate', url: targetUrl })
+    },
+
+    applyCuaEmergencyStopAck: (ack, source) => {
+      const scopeLabel = ack.scope === 'local_cua_and_browser_write_leases' ? i18n.t('cua.scopeLocalAndBrowser') : i18n.t('cua.scopeSessionOnly')
+      if (ack.outcome === 'stopped') {
+        set((s) => ({ cuaError: null, lastCuaStopAck: ack, lastCuaStopSource: source, cuaSnapshot: s.cuaSnapshot ? { ...s.cuaSnapshot, state: ack.state } : s.cuaSnapshot, cuaAnnouncement: i18n.t('cua.stopAnnounce', { ms: ack.frozen_within_ms, scope: scopeLabel, count: ack.affected_run_count }) }) as Partial<T>)
+        return { ok: true, frozenMs: ack.frozen_within_ms, ack }
+      }
+      if (ack.outcome === 'draining') {
+        set({ cuaError: null, lastCuaStopAck: ack, lastCuaStopSource: source, cuaAnnouncement: i18n.t('cua.stopDrainingAnnounce', { scope: scopeLabel, count: ack.affected_run_count }) } as Partial<T>)
+        return { ok: true, frozenMs: ack.frozen_within_ms, ack }
+      }
+      if (ack.outcome === 'quarantined') {
+        set({ cuaError: null, lastCuaStopAck: ack, lastCuaStopSource: source, cuaAnnouncement: i18n.t('cua.stopQuarantinedAnnounce', { scope: scopeLabel, count: ack.affected_run_count, reason: ack.reason ?? i18n.t('cua.outcomeQuarantined') }) } as Partial<T>)
+        return { ok: false, frozenMs: ack.frozen_within_ms, ack }
+      }
+      const reasonText = ack.reason || i18n.t('cua.outcomeRejected')
+      const error: ProtocolError = { code: 'cua_unsupported', message: reasonText, retryable: false, recovery_action: { kind: 'none' } }
+      set({ lastCuaStopAck: ack, lastCuaStopSource: source, cuaError: error, cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: reasonText }) } as Partial<T>)
+      return { ok: false, ack, error }
+    },
+
+    emergencyStopCua: async () => {
+      const { client, activeSessionId } = get()
+      set({ cuaError: null } as Partial<T>)
+      try {
+        const res = await client.command({ op: 'emergency_stop_cua', session_id: activeSessionId })
+        return res.op === 'cua_emergency_stopped' ? get().applyCuaEmergencyStopAck(res.ack, 'ui_button') : { ok: false }
+      } catch (err) {
+        const error = normalizeProtocolError(err)
+        set({ cuaError: error, cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: error.message }) } as Partial<T>)
+        return { ok: false, error }
+      }
+    },
+
+    controlCuaRun: async (action) => {
+      const { client, cuaSnapshot } = get()
+      if (!cuaSnapshot) return
+      set({ cuaError: null } as Partial<T>)
+      try {
+        const res = await client.command({ op: 'control_cua_run', cua_run_id: cuaSnapshot.cua_run_id, action })
+        if (res.op === 'cua_control_ack') set({ cuaSnapshot: res.snapshot, lastCuaStopAck: null, lastCuaStopSource: null } as Partial<T>)
+      } catch (err) { set({ cuaError: normalizeProtocolError(err) } as Partial<T>) }
+    },
+
+    clearCuaError: () => set({ cuaError: null } as Partial<T>),
+    clearLastCuaStopAck: () => set({ lastCuaStopAck: null, lastCuaStopSource: null } as Partial<T>),
+  }
+
+  return { slice, invalidateBrowserSurface, resetBrowserState, applyCuaGlobalSnapshot }
+}

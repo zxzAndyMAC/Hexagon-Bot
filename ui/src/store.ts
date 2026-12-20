@@ -2,8 +2,8 @@
 // Directly consumes zero-drift types from @hexagon/protocol-ts; only transient UI state is defined locally.
 import { create } from 'zustand'
 import {
-  MAX_BROWSER_FRAME_CHUNK_BYTES,
   MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
+  MAX_PTY_INPUT_BYTES,
   MEMORY_UNDO_WINDOW_MS,
   type ActionId as ProtocolActionId,
   type AgentBackendStatus,
@@ -12,37 +12,20 @@ import {
   type BackendKind,
   type Bot,
   type BotId,
-  type BrowserAnnotationDraft,
-  type BrowserDiagnosticsSnapshot,
-  type BrowserFrameSummary,
-  type BrowserInputAction,
-  type BrowserNavigationAction,
-  type BrowserSessionLifecycleState,
-  type BrowserViewport,
   type CanonicalSessionSnapshot,
   type CommandId,
   type ComposeDraftKind,
-  type CuaControlAction,
-  type CuaEmergencyStopAck,
-  type CuaGlobalSnapshot,
-  type CuaRunSnapshot,
   type DebugLogStatus,
   type DraftId,
   type ElementAnnotation,
   type FallbackChain,
   type FallbackChainId,
   type FallbackSlot,
-  type FrameId,
-  type GitHubQueryKind,
-  type GitHubSummaryPage,
   type Group,
   type GroupId,
   type GroupPolicy,
   type GuideAction,
   type GuideResult,
-  type HookApprovalRequestSummary,
-  type HookExecutionOutcome,
-  type ImagePoint,
   type McpServerControlAction,
   type McpServerId,
   type McpServerSummary,
@@ -64,8 +47,6 @@ import {
   type RecoveryQueueSnapshot,
   type ReplyTarget,
   type SafeU64,
-  type ScmHookActionKind,
-  type ScmRequestPriority,
   type SessionId,
   type SessionSummary,
   type SessionTarget,
@@ -86,14 +67,9 @@ import {
   type UsageWindow,
   type WorkspaceScope,
   type WorkspaceScopeId,
-  type WorktreeId,
-  type WorktreeReclaimOutcome,
-  type WorktreeReclaimStage,
-  type WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import i18n from './i18n'
 import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './lib/attachments'
-import { clampBrowserViewport } from './lib/browserViewport'
 import { formatBytes } from './lib/formatBytes'
 import { formatProtocolErrorMessage } from './lib/formatProtocolError'
 import { composeOutgoingMessage, type PastedSnippet } from './lib/markdownComposer'
@@ -105,11 +81,21 @@ import {
 } from './lib/workspaceScope'
 import { themeSlice, type ThemeSlice } from './storeTheme'
 import { createW3Slice, type W3Slice } from './storeW3'
+import { createBrowserCuaSlice, type BrowserCuaSlice } from './stores/browserCuaSlice'
+import { createWorktreeGitHubSlice, type WorktreeGitHubSlice } from './stores/worktreeGitHubSlice'
+import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
   bindDesktopClientEventHandlers,
   unbindDesktopClientEventHandlers,
 } from './stores/sessionControlSlice'
+export type { BrowserCuaSlice } from './stores/browserCuaSlice'
+export type {
+  GitHubFailedCheckLogState,
+  GitHubPrWatchState,
+  WorktreeGitHubSlice,
+} from './stores/worktreeGitHubSlice'
+export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
   EnginesSubTab,
@@ -128,7 +114,6 @@ import type { ToastTone } from './components/ui/sonner'
 import {
   createHexClient,
   normalizeProtocolError,
-  type CuaStopTriggerSource,
   type HexClient,
   type PickWorkspaceResult,
   type ResyncNotice,
@@ -184,6 +169,17 @@ export interface SessionInlineError {
   error: ProtocolError
 }
 
+export interface PtyTabState {
+  id: PtySessionId
+  title: string
+  session: PtySessionSummary
+  chunks: string[]
+  totalChunksReceived: number
+  oscEvents: Osc7501Event[]
+  backpressure: PtyBackpressureNotice | null
+  exited: { exit_code: number | null; cleanup: ProcessCleanupStatus } | null
+}
+
 interface SubscriptionRegistry {
   global: StreamSubscriptionHandle[]
   sessionSub: StreamSubscriptionHandle | null
@@ -191,8 +187,7 @@ interface SubscriptionRegistry {
   draftSubDraftId: DraftId | null
   browserSub: StreamSubscriptionHandle | null
   browserSubSessionId: SessionId | null
-  ptySub: StreamSubscriptionHandle | null
-  ptySubSessionId: PtySessionId | null
+  ptySubs: Map<PtySessionId, StreamSubscriptionHandle>
 }
 
 export type GuideBackendOutcome =
@@ -271,7 +266,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, W3Slice {
+export interface AppState extends ThemeSlice, W3Slice, BrowserCuaSlice, WorktreeGitHubSlice, WorkbenchIdeExtensions {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -291,37 +286,6 @@ export interface AppState extends ThemeSlice, W3Slice {
   commandPaletteOpen: boolean
   settingsOpen: boolean
   composerFocusSeq: number
-
-  // View 4 transient UI state + Wave 2A Built-in Browser state
-  sidecarTab: 'browser' | 'git' | 'ide'
-  browserAnnotateMode: boolean
-  browserDevToolsOpen: boolean
-  browserUrl: string
-  browserSessionId: SessionId | null
-  browserAttemptGen: number
-  browserClosingPending: boolean
-  browserLifecycle: BrowserSessionLifecycleState
-  browserFrame: BrowserFrameSummary | null
-  browserFrameBlobUrl: string | null
-  browserFrameLoading: boolean
-  browserFrameError: string | null
-  browserLastOpenError: string | null
-  browserFrameResetSeq: number
-  browserDiagnostics: BrowserDiagnosticsSnapshot | null
-  browserLastDraft: BrowserAnnotationDraft | null
-
-  // D16/D18 Git Worktree, GitHub PR & SCM Hooks state
-  worktreesByScope: Record<WorkspaceScopeId, WorktreeSummary[]>
-  reclaimingWorktreeIds: Record<string, boolean>
-  worktreeReclaimNotice: {
-    workspaceScopeId: WorkspaceScopeId
-    worktreeId: WorktreeId
-    outcome: WorktreeReclaimOutcome
-  } | null
-  githubSummaryByScope: Record<WorkspaceScopeId, GitHubSummaryPage | null>
-  githubLoading: boolean
-  pendingHookPlan: HookApprovalRequestSummary | null
-  lastHookOutcome: HookExecutionOutcome | null
   workspacePopoverRequestSeq: number
 
   // D18/D19 Centralized MCP Multiplexer & Skills state
@@ -331,10 +295,13 @@ export interface AppState extends ThemeSlice, W3Slice {
   skillBindings: SkillBindingSummary[]
   skillUpdatingKey: string | null
 
-  // D18 Managed Terminal PTY + OSC 7501 state (collapsed by default)
+  // D18 + P0-4 Multi-Tab Managed Terminal PTY + OSC 7501 state (collapsed by default)
   ptyDrawerOpen: boolean
+  ptyTabs: PtyTabState[]
+  activePtyTabId: PtySessionId | null
   ptySession: PtySessionSummary | null
   ptyChunks: string[]
+  ptyTotalChunksReceived: number
   ptyOscEvents: Osc7501Event[]
   ptyBackpressure: PtyBackpressureNotice | null
   ptyExited: { exit_code: number | null; cleanup: ProcessCleanupStatus } | null
@@ -384,13 +351,6 @@ export interface AppState extends ThemeSlice, W3Slice {
   usageMicroCard: UsageMicroCardTick | null
   lastExport: UsageExportPayload | null
 
-  cuaGlobalSnapshot: CuaGlobalSnapshot | null
-  cuaSnapshot: CuaRunSnapshot | null
-  cuaError: ProtocolError | null
-  cuaAnnouncement: string
-  lastCuaStopAck: CuaEmergencyStopAck | null
-  lastCuaStopSource: CuaStopTriggerSource | null
-
   // D20 Debug Logging state
   debugLogStatus: DebugLogStatus | null
   debugLogLoading: boolean
@@ -423,55 +383,6 @@ export interface AppState extends ThemeSlice, W3Slice {
   setSettingsOpen: (open: boolean) => void
   requestComposerFocus: () => void
   toggleBrowserAnnotateMode: () => void
-  setBrowserAnnotateMode: (on: boolean) => void
-  toggleBrowserDevTools: () => void
-  setBrowserUrl: (url: string) => void
-  setSidecarTab: (tab: 'browser' | 'git' | 'ide') => void
-  openBrowserSession: (sessionId: SessionId, viewport?: BrowserViewport | null) => Promise<void>
-  closeBrowserSession: (sessionId?: SessionId | null, expectedGen?: number | null) => Promise<void>
-  navigateBrowser: (sessionId: SessionId, action: BrowserNavigationAction) => Promise<void>
-  captureBrowserFrame: (sessionId: SessionId) => Promise<BrowserFrameSummary | null>
-  fetchBrowserFrameBlob: (sessionId: SessionId, frame: BrowserFrameSummary) => Promise<string | null>
-  refreshBrowserDiagnostics: (sessionId: SessionId) => Promise<void>
-  annotateBrowserElement: (
-    sessionId: SessionId,
-    frameId: FrameId,
-    point: ImagePoint,
-    userNote: string,
-  ) => Promise<BrowserAnnotationDraft | null>
-  dispatchBrowserInput: (sessionId: SessionId, action: BrowserInputAction) => Promise<boolean>
-
-  // D16/D18 Git Worktree, GitHub PR & SCM Hooks actions
-  refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
-  createManagedWorktree: (
-    workspaceScopeId: WorkspaceScopeId,
-    branchName: string,
-    baseRef?: string | null,
-  ) => Promise<WorktreeSummary | null>
-  switchWorktreeBranch: (
-    worktreeId: WorktreeId,
-    workspaceScopeId: WorkspaceScopeId,
-    branchName: string,
-  ) => Promise<WorktreeSummary | null>
-  reclaimManagedWorktree: (
-    worktreeId: WorktreeId,
-    workspaceScopeId: WorkspaceScopeId,
-    stage?: WorktreeReclaimStage,
-  ) => Promise<WorktreeReclaimOutcome | null>
-  clearWorktreeReclaimNotice: () => void
-  fetchGitHubSummary: (
-    workspaceScopeId: WorkspaceScopeId,
-    repository: string,
-    query?: GitHubQueryKind,
-    priority?: ScmRequestPriority,
-  ) => Promise<GitHubSummaryPage | null>
-  prepareScmHookPlan: (
-    worktreeId: WorktreeId,
-    action: ScmHookActionKind,
-    hooksEnabledByUser?: boolean,
-  ) => Promise<HookApprovalRequestSummary | null>
-  executeApprovedScmHook: (plan: HookApprovalRequestSummary) => Promise<HookExecutionOutcome | null>
-  clearPendingHookPlan: () => void
   requestWorkspacePopoverOpen: () => void
 
   // D18/D19 Centralized MCP Multiplexer & Skills actions
@@ -490,13 +401,15 @@ export interface AppState extends ThemeSlice, W3Slice {
     workspaceScopeId?: WorkspaceScopeId | null,
   ) => Promise<boolean>
 
-  // D18 Managed Terminal PTY + OSC 7501 actions
+  // D18 + P0-4 Multi-Tab Managed Terminal PTY + OSC 7501 actions
   setPtyDrawerOpen: (open: boolean) => void
   togglePtyDrawer: () => void
   startPtySession: (dimensions?: PtyDimensions, initialLabel?: string | null) => Promise<PtySessionSummary | null>
-  writePtyInput: (data: string, lane?: PtyInputLane) => Promise<boolean>
-  resizePtySession: (dimensions: PtyDimensions) => Promise<boolean>
-  terminatePtySession: (force?: boolean) => Promise<boolean>
+  switchPtyTab: (ptySessionId: PtySessionId) => void
+  closePtyTab: (ptySessionId: PtySessionId, force?: boolean) => Promise<boolean>
+  writePtyInput: (data: string, lane?: PtyInputLane, targetPtyId?: PtySessionId) => Promise<boolean>
+  resizePtySession: (dimensions: PtyDimensions, targetPtyId?: PtySessionId) => Promise<boolean>
+  terminatePtySession: (force?: boolean, targetPtyId?: PtySessionId) => Promise<boolean>
 
   // D21 Upgrade Status & Restart Recovery actions
   refreshUpgradeStatus: () => Promise<UpgradeStatusSnapshot | null>
@@ -574,15 +487,6 @@ export interface AppState extends ThemeSlice, W3Slice {
   refreshUsageReport: (window?: UsageWindow, dimension?: UsageAttributionDimension) => Promise<void>
   exportUsageReport: (format: UsageExportFormat) => Promise<UsageExportPayload | null>
 
-  emergencyStopCua: () => Promise<{ ok: boolean; frozenMs?: SafeU64; ack?: CuaEmergencyStopAck; error?: ProtocolError }>
-  applyCuaEmergencyStopAck: (
-    ack: CuaEmergencyStopAck,
-    source: CuaStopTriggerSource,
-  ) => { ok: boolean; frozenMs?: SafeU64; ack: CuaEmergencyStopAck; error?: ProtocolError }
-  controlCuaRun: (action: CuaControlAction) => Promise<void>
-  clearCuaError: () => void
-  clearLastCuaStopAck: () => void
-
   refreshDebugLogStatus: () => Promise<void>
   setDebugLogging: (enabled: boolean) => Promise<void>
   exportDebugBundle: (
@@ -599,90 +503,44 @@ export interface AppState extends ThemeSlice, W3Slice {
 
 let toastSeq = 1
 let sessionLoadToken = 0
-let browserOpenGen = 0
-let browserOpGen = 0
-let browserFrameFetchToken = 0
-let activeBrowserFrameFetchKey: string | null = null
-let loadedBrowserFrameKey: string | null = null
-const MAX_BROWSER_FRAME_TOTAL_BYTES = 16 * 1024 * 1024
 const ERROR_TOAST_DURATION_MS = 4000
+const ptyUtf8Encoder = new TextEncoder()
 
-type BrowserCloseOutcome =
-  | 'pending'
-  | 'confirmed'
-  | 'not_closed_preemptive'
-  | 'unknown'
-  | 'quarantined'
-
-interface BrowserAttempt {
-  gen: number
-  sessionId: SessionId
-  client: HexClient
-  openRpcDispatched: boolean
-  openSettled: boolean
-  openSucceeded: boolean
-  openErrorCode: string | null
-  closeRequested: boolean
-  closeOutcome: BrowserCloseOutcome
-  observedConfirmedCleanup: boolean
-  observedQuarantined: boolean
-  finalCloseState: BrowserSessionLifecycleState
-  openPromise: Promise<void> | null
-  closePromise: Promise<void> | null
-  teardownPromise: Promise<void> | null
-  sub: StreamSubscriptionHandle | null
-}
-
-let currentBrowserAttempt: BrowserAttempt | null = null
-let pendingBrowserTeardown: Promise<void> | null = null
-const unconfirmedBrowserCleanupBySession = new Map<SessionId, BrowserSessionLifecycleState>()
-
-function revokeBrowserBlobUrl(url: string | null | undefined): void {
-  if (!url) return
-  if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-    try {
-      URL.revokeObjectURL(url)
-    } catch {
-      // Best-effort Blob URL cleanup.
+function splitUtf8ByMaxBytes(input: string, maxBytes: number): string[] {
+  if (ptyUtf8Encoder.encode(input).byteLength <= maxBytes) return [input]
+  const chunks: string[] = []
+  let start = 0
+  while (start < input.length) {
+    let end = start
+    let bytes = 0
+    while (end < input.length) {
+      const cp = input.codePointAt(end)!
+      const charLen = cp > 0xffff ? 2 : 1
+      const byteLen = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4
+      if (bytes + byteLen > maxBytes && end > start) break
+      bytes += byteLen
+      end += charLen
     }
+    chunks.push(input.slice(start, end))
+    start = end
+  }
+  return chunks
+}
+
+function mirrorActivePtyTab(tabs: PtyTabState[], activeId: PtySessionId | null) {
+  const active = (activeId ? tabs.find((t) => t.id === activeId) : null) ?? tabs[tabs.length - 1] ?? null
+  return {
+    ptyTabs: tabs,
+    activePtyTabId: active?.id ?? null,
+    ptySession: active?.session ?? null,
+    ptyChunks: active?.chunks ?? [],
+    ptyTotalChunksReceived: active?.totalChunksReceived ?? 0,
+    ptyOscEvents: active?.oscEvents ?? [],
+    ptyBackpressure: active?.backpressure ?? null,
+    ptyExited: active?.exited ?? null,
   }
 }
 
-function browserFrameKey(openGen: number, frame: BrowserFrameSummary): string {
-  const id = frame.frame_id
-  return `${openGen}|${id.session_id}|${id.target_generation}|${id.document_epoch}|${id.sequence}`
-}
-
-function isSameFrameId(a: FrameId | null | undefined, b: FrameId | null | undefined): boolean {
-  if (!a || !b) return false
-  return (
-    a.session_id === b.session_id &&
-    a.target_generation === b.target_generation &&
-    a.document_epoch === b.document_epoch &&
-    a.sequence === b.sequence
-  )
-}
-
-function decodeBase64Strict(raw: string): Uint8Array | null {
-  if (typeof raw !== 'string') return null
-  if (raw.length === 0) return new Uint8Array(0)
-  if (raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(raw)) {
-    return null
-  }
-  try {
-    if (typeof atob === 'function') {
-      const bin = atob(raw)
-      const out = new Uint8Array(bin.length)
-      for (let i = 0; i < bin.length; i += 1) {
-        out[i] = bin.charCodeAt(i)
-      }
-      return out
-    }
-    return null
-  } catch {
-    return null
-  }
-}
 const subRegistry: SubscriptionRegistry = {
   global: [],
   sessionSub: null,
@@ -690,8 +548,7 @@ const subRegistry: SubscriptionRegistry = {
   draftSubDraftId: null,
   browserSub: null,
   browserSubSessionId: null,
-  ptySub: null,
-  ptySubSessionId: null,
+  ptySubs: new Map(),
 }
 
 async function cleanupSubscriptions(): Promise<void> {
@@ -700,7 +557,7 @@ async function cleanupSubscriptions(): Promise<void> {
     ...(subRegistry.sessionSub ? [subRegistry.sessionSub] : []),
     ...(subRegistry.draftSub ? [subRegistry.draftSub] : []),
     ...(subRegistry.browserSub ? [subRegistry.browserSub] : []),
-    ...(subRegistry.ptySub ? [subRegistry.ptySub] : []),
+    ...subRegistry.ptySubs.values(),
   ]
   subRegistry.global = []
   subRegistry.sessionSub = null
@@ -708,8 +565,7 @@ async function cleanupSubscriptions(): Promise<void> {
   subRegistry.draftSubDraftId = null
   subRegistry.browserSub = null
   subRegistry.browserSubSessionId = null
-  subRegistry.ptySub = null
-  subRegistry.ptySubSessionId = null
+  subRegistry.ptySubs.clear()
   await Promise.allSettled(handles.map((h) => h.unsubscribe()))
 }
 
@@ -722,296 +578,9 @@ export const useAppStore = create<AppState>((set, get) => {
       durationMs: ERROR_TOAST_DURATION_MS,
     })
 
-  const invalidateBrowserSurface = (opts?: {
-    clearFrame?: boolean
-    clearOpenError?: boolean
-    bumpOpenGen?: boolean
-    bumpResetSeq?: boolean
-  }) => {
-    browserFrameFetchToken += 1
-    activeBrowserFrameFetchKey = null
-    loadedBrowserFrameKey = null
-    if (opts?.bumpOpenGen) {
-      browserOpenGen += 1
-      browserOpGen += 1
-    }
-    const prevUrl = get().browserFrameBlobUrl
-    if (prevUrl) {
-      revokeBrowserBlobUrl(prevUrl)
-    }
-    set((s) => ({
-      browserFrameBlobUrl: null,
-      browserFrameLoading: false,
-      browserFrameError: null,
-      browserFrame: opts?.clearFrame ? null : s.browserFrame,
-      browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
-      browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
-    }))
-  }
-
-  const shouldFetchBrowserFrame = (openGen: number, frame: BrowserFrameSummary): boolean => {
-    if (frame.png_byte_len <= 0) return false
-    const key = browserFrameKey(openGen, frame)
-    return activeBrowserFrameFetchKey !== key && !(loadedBrowserFrameKey === key && Boolean(get().browserFrameBlobUrl))
-  }
-
-  const probeBrowserCleanupState = async (
-    attempt: BrowserAttempt,
-    client: HexClient,
-    preserveReadyAsUnknown: boolean,
-  ): Promise<void> => {
-    try {
-      const probe = await client.query({
-        op: 'get_browser_frame_summary',
-        session_id: attempt.sessionId,
-      })
-      if (probe.op === 'browser_frame_summary' && probe.state === 'closed') {
-        attempt.closeOutcome = 'confirmed'
-        attempt.finalCloseState = 'closed'
-        return
-      }
-      if (probe.op === 'browser_frame_summary') {
-        // Never pair `browserSessionId: null` with `'ready'`, `'opening'`, or `'closing'`;
-        // any non-`'closed'` teardown probe settles fail-closed to `'quarantined_cleanup_unconfirmed'`
-        // so Reopen stays clickable to re-probe once daemon finishes draining.
-        attempt.closeOutcome = preserveReadyAsUnknown && probe.state === 'ready' ? 'unknown' : 'quarantined'
-        attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-        return
-      }
-      attempt.closeOutcome = 'quarantined'
-      attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-    } catch {
-      attempt.closeOutcome = 'quarantined'
-      attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-    }
-  }
-
-  const runRawBrowserCloseRpc = async (
-    attempt: BrowserAttempt,
-    client: HexClient,
-  ): Promise<BrowserCloseOutcome> => {
-    try {
-      const res = await client.command({
-        op: 'close_browser_session',
-        session_id: attempt.sessionId,
-      })
-      if (res.op === 'browser_session_closed') {
-        if (res.state === 'closed' && res.cleanup === 'confirmed') {
-          attempt.observedConfirmedCleanup = true
-          attempt.closeOutcome = 'confirmed'
-          attempt.finalCloseState = 'closed'
-        } else {
-          // Fail-closed: unconfirmed cleanup or quarantine MUST NOT auto-replay Close or release queued Reopen.
-          attempt.observedQuarantined = true
-          attempt.closeOutcome = 'quarantined'
-          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-        }
-        return attempt.closeOutcome
-      }
-      attempt.closeOutcome = 'unknown'
-      return attempt.closeOutcome
-    } catch (err) {
-      const normalized = normalizeProtocolError(err)
-      if (normalized.code === 'browser_unavailable') {
-        // Preemptive close before daemon saw Opening/Active: explicitly NOT reclaimed yet.
-        attempt.closeOutcome = 'not_closed_preemptive'
-        attempt.finalCloseState = 'closed'
-        return attempt.closeOutcome
-      }
-      // `unknown_side_effect_in_flight` or any non-`browser_unavailable` error:
-      // NEVER blindly replay close_browser_session and NEVER probe before `openPromise` settles.
-      attempt.closeOutcome = 'unknown'
-      return attempt.closeOutcome
-    }
-  }
-
-  const teardownBrowserAttempt = (attempt: BrowserAttempt, clientOverride?: HexClient): Promise<void> => {
-    if (attempt.closeRequested) {
-      return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
-    }
-    attempt.closeRequested = true
-    const isCurrent = currentBrowserAttempt === attempt
-
-    if (isCurrent) {
-      browserOpenGen += 1
-      browserOpGen += 1
-      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
-    }
-
-    const dropAttemptSubscription = async (): Promise<void> => {
-      const subToDrop =
-        attempt.sub ??
-        (subRegistry.browserSub && (!attempt.sessionId || subRegistry.browserSubSessionId === attempt.sessionId)
-          ? subRegistry.browserSub
-          : null)
-      attempt.sub = null
-      if (subToDrop) {
-        if (subRegistry.browserSub === subToDrop) {
-          subRegistry.browserSub = null
-          subRegistry.browserSubSessionId = null
-        }
-        await subToDrop.unsubscribe().catch(() => {})
-      }
-    }
-
-    // Case A — Close before `open_browser_session` was dispatched: 0 Close RPCs, unsubscribe immediately.
-    if (!attempt.openRpcDispatched) {
-      attempt.observedConfirmedCleanup = true
-      attempt.closeOutcome = 'confirmed'
-      attempt.finalCloseState = 'closed'
-      if (isCurrent) {
-        currentBrowserAttempt = null
-        set({
-          browserSessionId: null,
-          browserLifecycle: 'closed',
-          browserClosingPending: false,
-          browserFrame: null,
-          browserLastDraft: null,
-          browserDiagnostics: null,
-        })
-      }
-      const unsubPromise = dropAttemptSubscription()
-      attempt.teardownPromise = unsubPromise
-      return unsubPromise
-    }
-
-    // Case B — Close after `open_browser_session` was dispatched:
-    // Keep `browser_status` subscribed while draining so we observe authoritative
-    // `state: 'closed', cleanup: 'confirmed'` vs `quarantined_cleanup_unconfirmed` / `cleanup: 'unknown'`.
-    if (isCurrent) {
-      set({
-        browserLifecycle: 'closing',
-        browserClosingPending: true,
-        browserFrame: null,
-        browserLastDraft: null,
-        browserDiagnostics: null,
-      })
-    }
-
-    const targetClient = clientOverride ?? attempt.client
-    const closePromise = runRawBrowserCloseRpc(attempt, targetClient).then(() => {})
-    attempt.closePromise = closePromise
-
-    const prevTeardown = pendingBrowserTeardown
-    const teardown: Promise<void> = (async () => {
-      // Mandatory gate (Addendum v2): await BOTH `closePromise` AND `openPromise` (`openSettled === true`)
-      // before inspecting cleanup state or unblocking any queued Reopen.
-      await Promise.allSettled([
-        prevTeardown ?? Promise.resolve(),
-        closePromise,
-        attempt.openPromise ?? Promise.resolve(),
-      ])
-
-      const reconcileUnknownAfterBothSettled = async (): Promise<void> => {
-        if (attempt.observedQuarantined) {
-          attempt.closeOutcome = 'quarantined'
-          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-          return
-        }
-        if (attempt.observedConfirmedCleanup) {
-          attempt.closeOutcome = 'confirmed'
-          attempt.finalCloseState = 'closed'
-          return
-        }
-        if (attempt.openSucceeded) {
-          // Both Close and Open settled; ONLY `'closed'` proves post-Open teardown completed.
-          await probeBrowserCleanupState(attempt, targetClient, true)
-          return
-        }
-        if (attempt.openErrorCode === 'unknown_side_effect_in_flight') {
-          attempt.closeOutcome = 'quarantined'
-          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-          return
-        }
-        await probeBrowserCleanupState(attempt, targetClient, false)
-      }
-
-      if (attempt.observedQuarantined) {
-        attempt.closeOutcome = 'quarantined'
-        attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-      } else if (attempt.observedConfirmedCleanup) {
-        attempt.closeOutcome = 'confirmed'
-        attempt.finalCloseState = 'closed'
-      } else if (attempt.closeOutcome === 'not_closed_preemptive') {
-        if (attempt.openSucceeded) {
-          // Strict 4-way compensating Close gate:
-          // Dispatch ONE fresh independent Close ONLY when:
-          //   1. late same-gen Open resolved `browser_session_opened` (`openSucceeded`),
-          //   2. attempt was cancelled/closed (`closeRequested`),
-          //   3. prior Close returned preemptive `browser_unavailable` (`not_closed_preemptive`), AND
-          //   4. NO newer generation has dispatched `open_browser_session` on daemon.
-          const newerGenAlreadyDispatchedOpen = Boolean(
-            currentBrowserAttempt &&
-              currentBrowserAttempt.gen !== attempt.gen &&
-              currentBrowserAttempt.openRpcDispatched,
-          )
-          if (get().client === targetClient && !newerGenAlreadyDispatchedOpen) {
-            const compOutcome = await runRawBrowserCloseRpc(attempt, targetClient)
-            if (compOutcome === 'unknown' || compOutcome === 'not_closed_preemptive') {
-              await reconcileUnknownAfterBothSettled()
-            }
-          } else {
-            attempt.closeOutcome = 'quarantined'
-            attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-          }
-        } else if (attempt.openErrorCode === 'unknown_side_effect_in_flight') {
-          attempt.closeOutcome = 'quarantined'
-          attempt.finalCloseState = 'quarantined_cleanup_unconfirmed'
-        } else {
-          // Open definitively failed (not unknown) AND preemptive Close saw no live session -> closed.
-          attempt.closeOutcome = 'confirmed'
-          attempt.finalCloseState = 'closed'
-        }
-      } else if (attempt.closeOutcome === 'unknown') {
-        await reconcileUnknownAfterBothSettled()
-      }
-
-      await dropAttemptSubscription()
-
-      if (pendingBrowserTeardown === attempt.teardownPromise) {
-        pendingBrowserTeardown = null
-      }
-      if (attempt.closeOutcome === 'confirmed') {
-        unconfirmedBrowserCleanupBySession.delete(attempt.sessionId)
-      } else {
-        unconfirmedBrowserCleanupBySession.set(attempt.sessionId, attempt.finalCloseState)
-      }
-      if (!currentBrowserAttempt || currentBrowserAttempt.gen === attempt.gen) {
-        if (currentBrowserAttempt === attempt) {
-          currentBrowserAttempt = null
-        }
-        set({
-          browserSessionId: null,
-          browserLifecycle: attempt.finalCloseState,
-          browserClosingPending: false,
-        })
-      }
-    })()
-
-    attempt.teardownPromise = teardown
-    pendingBrowserTeardown = teardown
-    return teardown
-  }
-
-  const applyCuaGlobalSnapshot = (snapshot: CuaGlobalSnapshot) => {
-    set((s) => {
-      const preferred =
-        (s.activeSessionId
-          ? snapshot.active_runs.find((r) => r.session_id === s.activeSessionId)
-          : undefined) ??
-        snapshot.active_runs[0] ??
-        null
-      const bySession = new Map(snapshot.active_runs.map((r) => [r.session_id, r.state]))
-      return {
-        cuaGlobalSnapshot: snapshot,
-        cuaSnapshot: snapshot.active_run_count > 0 ? preferred : null,
-        sessions: s.sessions.map((sess) => ({
-          ...sess,
-          active_cua_state: bySession.get(sess.session_id) ?? null,
-        })),
-      }
-    })
-  }
+  const browserCua = createBrowserCuaSlice(set, get, { subRef: subRegistry, pushErrorToast })
+  const worktreeGitHub = createWorktreeGitHubSlice(set, get, { pushErrorToast })
+  const { invalidateBrowserSurface, resetBrowserState, applyCuaGlobalSnapshot } = browserCua
 
   const finalizeComposeDraftCancelled = (draftId: DraftId) => {
     const alreadyCancelled = get().cancelledDraftIds.has(draftId)
@@ -1160,10 +729,12 @@ export const useAppStore = create<AppState>((set, get) => {
       (partial) => set(partial),
       () => get().themePref,
     ),
-    ...createW3Slice(
+    ...(createW3Slice(
       (partial) => set(partial),
       () => get(),
-    ),
+    ) as W3Slice & WorkbenchIdeExtensions),
+    ...browserCua.slice,
+    ...worktreeGitHub,
 
     client: initialClient,
     connected: false,
@@ -1182,45 +753,23 @@ export const useAppStore = create<AppState>((set, get) => {
     commandPaletteOpen: false,
     settingsOpen: false,
     composerFocusSeq: 0,
+    workspacePopoverRequestSeq: 0,
 
-  sidecarTab: 'browser',
-  browserAnnotateMode: false,
-  browserDevToolsOpen: false,
-  browserUrl: 'http://localhost:1420/demo-app',
-  browserSessionId: null,
-  browserAttemptGen: 0,
-  browserClosingPending: false,
-  browserLifecycle: 'closed',
-  browserFrame: null,
-  browserFrameBlobUrl: null,
-  browserFrameLoading: false,
-  browserFrameError: null,
-  browserLastOpenError: null,
-  browserFrameResetSeq: 0,
-  browserDiagnostics: null,
-  browserLastDraft: null,
+    mcpServers: [],
+    mcpControllingId: null,
+    skillManifests: [],
+    skillBindings: [],
+    skillUpdatingKey: null,
 
-  worktreesByScope: {},
-  reclaimingWorktreeIds: {},
-  worktreeReclaimNotice: null,
-  githubSummaryByScope: {},
-  githubLoading: false,
-  pendingHookPlan: null,
-  lastHookOutcome: null,
-  workspacePopoverRequestSeq: 0,
-
-  mcpServers: [],
-  mcpControllingId: null,
-  skillManifests: [],
-  skillBindings: [],
-  skillUpdatingKey: null,
-
-  ptyDrawerOpen: false,
-  ptySession: null,
-  ptyChunks: [],
-  ptyOscEvents: [],
-  ptyBackpressure: null,
-  ptyExited: null,
+    ptyDrawerOpen: false,
+    ptyTabs: [],
+    activePtyTabId: null,
+    ptySession: null,
+    ptyChunks: [],
+    ptyTotalChunksReceived: 0,
+    ptyOscEvents: [],
+    ptyBackpressure: null,
+    ptyExited: null,
 
   upgradeStatus: null,
   recoveryQueue: null,
@@ -1263,15 +812,8 @@ export const useAppStore = create<AppState>((set, get) => {
   usageWindow: 'twenty_four_hours',
   usageDimension: 'backend_model',
   usageReport: null,
-  usageMicroCard: null,
-  lastExport: null,
-
-    cuaGlobalSnapshot: null,
-    cuaSnapshot: null,
-    cuaError: null,
-    cuaAnnouncement: '',
-    lastCuaStopAck: null,
-    lastCuaStopSource: null,
+    usageMicroCard: null,
+    lastExport: null,
 
     debugLogStatus: null,
     debugLogLoading: false,
@@ -1285,13 +827,7 @@ export const useAppStore = create<AppState>((set, get) => {
     confirmReq: null,
 
     setClient: async (client) => {
-      if (currentBrowserAttempt) {
-        currentBrowserAttempt.closeRequested = true
-      }
-      currentBrowserAttempt = null
-      pendingBrowserTeardown = null
-      unconfirmedBrowserCleanupBySession.clear()
-      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
+      resetBrowserState()
       await cleanupSubscriptions()
       const prevClient = get().client
       prevClient.setResyncHandler(null)
@@ -1388,8 +924,11 @@ export const useAppStore = create<AppState>((set, get) => {
         worktreesByScope: {},
         reclaimingWorktreeIds: {},
         worktreeReclaimNotice: null,
+        gitRemoteByScope: {},
         githubSummaryByScope: {},
         githubLoading: false,
+        githubPrWatchByKey: {},
+        githubFailedCheckLogsByRunId: {},
         pendingHookPlan: null,
         lastHookOutcome: null,
         mcpServers: [],
@@ -1398,8 +937,11 @@ export const useAppStore = create<AppState>((set, get) => {
         skillBindings: [],
         skillUpdatingKey: null,
         ptyDrawerOpen: false,
+        ptyTabs: [],
+        activePtyTabId: null,
         ptySession: null,
         ptyChunks: [],
+        ptyTotalChunksReceived: 0,
         ptyOscEvents: [],
         ptyBackpressure: null,
         ptyExited: null,
@@ -1660,13 +1202,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disposeTransport: async () => {
-      if (currentBrowserAttempt) {
-        currentBrowserAttempt.closeRequested = true
-      }
-      currentBrowserAttempt = null
-      pendingBrowserTeardown = null
-      unconfirmedBrowserCleanupBySession.clear()
-      invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpOpenGen: true, bumpResetSeq: true })
+      resetBrowserState()
       await cleanupSubscriptions()
       const client = get().client
       client.setResyncHandler(null)
@@ -1733,899 +1269,6 @@ export const useAppStore = create<AppState>((set, get) => {
       sidecarTab: 'browser',
       browserAnnotateMode: !s.browserAnnotateMode,
     })),
-  setBrowserAnnotateMode: (browserAnnotateMode) => set({ browserAnnotateMode }),
-  toggleBrowserDevTools: () =>
-    set((s) => ({
-      sidecarOpen: true,
-      sidecarTab: 'browser',
-      browserDevToolsOpen: !s.browserDevToolsOpen,
-    })),
-  setBrowserUrl: (browserUrl) => set({ browserUrl }),
-  setSidecarTab: (sidecarTab) => set({ sidecarTab }),
-
-  openBrowserSession: async (sessionId, viewport = null) => {
-    if (!sessionId || !sessionId.trim()) return
-    const { client, browserSessionId: prevSessionId } = get()
-    const prevAttempt = currentBrowserAttempt
-
-    // Monotonic open generation fences out any delayed responses/errors from previous sessions or reopens.
-    browserOpenGen += 1
-    browserOpGen += 1
-    const openGen = browserOpenGen
-
-    const attempt: BrowserAttempt = {
-      gen: openGen,
-      sessionId,
-      client,
-      openRpcDispatched: false,
-      openSettled: false,
-      openSucceeded: false,
-      openErrorCode: null,
-      closeRequested: false,
-      closeOutcome: 'pending',
-      observedConfirmedCleanup: false,
-      observedQuarantined: false,
-      finalCloseState: 'closed',
-      openPromise: null,
-      closePromise: null,
-      teardownPromise: null,
-      sub: null,
-    }
-    currentBrowserAttempt = attempt
-
-    // Revoke any previous Blob URL & cancel in-flight chunk reads immediately before switching/reopening.
-    invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
-
-    const clampedViewport = viewport ? clampBrowserViewport(viewport) : null
-    set({
-      browserAttemptGen: openGen,
-      browserSessionId: sessionId,
-      browserLifecycle: 'opening',
-      browserClosingPending: false,
-      browserLastOpenError: null,
-      browserLastDraft: null,
-      browserDiagnostics: prevSessionId && prevSessionId !== sessionId ? null : get().browserDiagnostics,
-    })
-
-    // Tear down any prior live attempt synchronously so its close settles before our Open dispatches.
-    if (prevAttempt && !prevAttempt.closeRequested) {
-      void teardownBrowserAttempt(prevAttempt)
-    }
-
-    // Serialize behind any pending teardown (previous Close + any post-cancel Open compensating Close).
-    const teardownToAwait = pendingBrowserTeardown
-    const waitedOnTeardown = Boolean(teardownToAwait)
-    if (teardownToAwait) {
-      await teardownToAwait.catch(() => {})
-    }
-    if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-
-    // Fail-closed gate: NEVER open over an unconfirmed prior cleanup for this session.
-    const priorUnconfirmedOnSameSession =
-      prevAttempt &&
-      prevAttempt.sessionId === sessionId &&
-      prevAttempt.openRpcDispatched &&
-      prevAttempt.closeOutcome !== 'confirmed'
-    const unconfirmedState = unconfirmedBrowserCleanupBySession.get(sessionId)
-    if (priorUnconfirmedOnSameSession || (waitedOnTeardown && unconfirmedState)) {
-      const blockedState =
-        (priorUnconfirmedOnSameSession ? prevAttempt.finalCloseState : unconfirmedState) ??
-        'quarantined_cleanup_unconfirmed'
-      if (currentBrowserAttempt === attempt) {
-        currentBrowserAttempt = null
-      }
-      set({
-        browserSessionId: null,
-        browserLifecycle: blockedState,
-        browserClosingPending: false,
-      })
-      return
-    }
-    if (unconfirmedState) {
-      // Subsequent Reopen after an earlier unconfirmed close: read-only probe first; only proceed when confirmed closed.
-      try {
-        const probe = await client.query({ op: 'get_browser_frame_summary', session_id: sessionId })
-        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-        if (probe.op === 'browser_frame_summary' && probe.state === 'closed') {
-          unconfirmedBrowserCleanupBySession.delete(sessionId)
-        } else {
-          // Fail-closed: never surface zombie `'ready'` or deadlocked `'opening'`/`'closing'` with `browserSessionId: null`.
-          const blockedState: BrowserSessionLifecycleState = 'quarantined_cleanup_unconfirmed'
-          unconfirmedBrowserCleanupBySession.set(sessionId, blockedState)
-          if (currentBrowserAttempt === attempt) {
-            currentBrowserAttempt = null
-          }
-          set({
-            browserSessionId: null,
-            browserLifecycle: blockedState,
-            browserClosingPending: false,
-          })
-          return
-        }
-      } catch {
-        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-        unconfirmedBrowserCleanupBySession.set(sessionId, 'quarantined_cleanup_unconfirmed')
-        if (currentBrowserAttempt === attempt) {
-          currentBrowserAttempt = null
-        }
-        set({
-          browserSessionId: null,
-          browserLifecycle: 'quarantined_cleanup_unconfirmed',
-          browserClosingPending: false,
-        })
-        return
-      }
-    }
-
-    try {
-      // Always replace any prior subscription so the new onEvent closure binds to the current `openGen`.
-      if (subRegistry.browserSub) {
-        const prevSub = subRegistry.browserSub
-        subRegistry.browserSub = null
-        subRegistry.browserSubSessionId = null
-        await prevSub.unsubscribe().catch(() => {})
-      }
-      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-
-      const sub = await client.subscribe(
-        { kind: 'browser_status', session_id: sessionId },
-        {
-          onEvent: (payload) => {
-            if (payload.channel !== 'browser_status') return
-            if (payload.event.session_id !== sessionId) return
-            const ev = payload.event
-
-            // Record authoritative teardown / quarantine evidence even while draining `closeRequested`.
-            // Initial pre-Open `state: 'closed', cleanup: null` MUST NOT set `observedConfirmedCleanup`.
-            if (ev.state === 'quarantined_cleanup_unconfirmed' || ev.cleanup === 'unknown') {
-              attempt.observedQuarantined = true
-            } else if (ev.state === 'closed' && ev.cleanup === 'confirmed') {
-              attempt.observedConfirmedCleanup = true
-              unconfirmedBrowserCleanupBySession.delete(sessionId)
-            }
-
-            if (attempt.closeRequested || openGen !== browserOpenGen || get().browserSessionId !== sessionId) return
-            const isInactive =
-              ev.state === 'closed' ||
-              ev.state === 'closing' ||
-              ev.state === 'quarantined_cleanup_unconfirmed'
-            if (isInactive) {
-              invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
-              set({ browserLifecycle: ev.state })
-              return
-            }
-            if (ev.state === 'ready') {
-              // W2-R2-FIX-UI (#8): when daemon publishes `latest_frame: null` (including `reason: 'capture_failed'`),
-              // keep `browserLifecycle: 'ready'` and clear stale frame immediately — NEVER fall back to `prevFrame`.
-              if (ev.latest_frame === null || ev.latest_frame === undefined) {
-                invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false })
-                set({ browserLifecycle: 'ready', browserFrame: null })
-                return
-              }
-              set({
-                browserLifecycle: 'ready',
-                browserFrame: ev.latest_frame,
-              })
-              if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) {
-                void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
-              }
-              return
-            }
-            set({
-              browserLifecycle: ev.state,
-              browserFrame: ev.latest_frame ?? null,
-            })
-          },
-        },
-        { sinceSeq: null },
-      )
-      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) {
-        await sub.unsubscribe().catch(() => {})
-        return
-      }
-      attempt.sub = sub
-      subRegistry.browserSub = sub
-      subRegistry.browserSubSessionId = sessionId
-
-      let openRes!: Awaited<ReturnType<HexClient['command']>>
-      let openErr: unknown = null
-      let openThrew = false
-      attempt.openRpcDispatched = true
-      const openRpcPromise = (async () => {
-        try {
-          openRes = await client.command({
-            op: 'open_browser_session',
-            session_id: sessionId,
-            viewport: clampedViewport,
-          })
-          attempt.openSettled = true
-          attempt.openSucceeded = openRes.op === 'browser_session_opened'
-        } catch (err) {
-          attempt.openSettled = true
-          attempt.openSucceeded = false
-          attempt.openErrorCode = normalizeProtocolError(err).code
-          openThrew = true
-          openErr = err
-        }
-      })()
-      attempt.openPromise = openRpcPromise
-      await openRpcPromise
-
-      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) {
-        return
-      }
-      if (openThrew) {
-        throw openErr
-      }
-
-      if (openRes.op === 'browser_session_opened') {
-        set({ browserLifecycle: openRes.state, browserLastOpenError: null })
-      }
-      if (get().browserLifecycle !== 'ready') return
-
-      const [frameRes, diagRes] = await Promise.all([
-        client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
-        client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
-      ])
-      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-
-      let nextFrame = frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
-      if (!nextFrame && get().browserLifecycle === 'ready') {
-        const capRes = await client.command({ op: 'capture_browser_frame', session_id: sessionId }).catch(() => null)
-        if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-        if (capRes && capRes.op === 'browser_frame_captured') {
-          nextFrame = capRes.frame
-        }
-      }
-      const prevFrame = get().browserFrame
-      const targetFrame = nextFrame ?? prevFrame
-      set({
-        browserFrame: targetFrame,
-        browserDiagnostics:
-          diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : get().browserDiagnostics,
-      })
-      if (targetFrame && get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, targetFrame)) {
-        void get().fetchBrowserFrameBlob(sessionId, targetFrame)
-      }
-    } catch (err) {
-      attempt.openSettled = true
-      if (attempt.closeRequested || openGen !== browserOpenGen || get().client !== client) return
-      if (currentBrowserAttempt === attempt) {
-        currentBrowserAttempt = null
-      }
-      if (attempt.sub) {
-        const prevSub = attempt.sub
-        attempt.sub = null
-        if (subRegistry.browserSub === prevSub) {
-          subRegistry.browserSub = null
-          subRegistry.browserSubSessionId = null
-        }
-        void prevSub.unsubscribe().catch(() => {})
-      }
-      const error = normalizeProtocolError(err)
-      invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
-      set({
-        browserLifecycle: 'closed',
-        browserClosingPending: false,
-        browserLastOpenError: formatProtocolErrorMessage(error),
-      })
-      pushErrorToast(error)
-    }
-  },
-
-  closeBrowserSession: async (explicitSessionId = null, expectedGen = null) => {
-    if (expectedGen !== null) {
-      if (!currentBrowserAttempt || currentBrowserAttempt.gen !== expectedGen) return
-    }
-    if (explicitSessionId !== null && currentBrowserAttempt && currentBrowserAttempt.sessionId !== explicitSessionId) {
-      return
-    }
-    if (!currentBrowserAttempt) {
-      const targetSessionId = explicitSessionId ?? get().browserSessionId
-      if (subRegistry.browserSub && (!targetSessionId || subRegistry.browserSubSessionId === targetSessionId)) {
-        const prev = subRegistry.browserSub
-        subRegistry.browserSub = null
-        subRegistry.browserSubSessionId = null
-        await prev.unsubscribe().catch(() => {})
-      }
-      if (!explicitSessionId || get().browserSessionId === explicitSessionId) {
-        invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
-        set({
-          browserSessionId: null,
-          browserLifecycle: 'closed',
-          browserClosingPending: false,
-          browserFrame: null,
-          browserLastDraft: null,
-          browserDiagnostics: null,
-        })
-      }
-      return
-    }
-
-    const attempt = currentBrowserAttempt
-    if (attempt.closeRequested) {
-      return attempt.teardownPromise ?? attempt.closePromise ?? pendingBrowserTeardown ?? Promise.resolve()
-    }
-    return teardownBrowserAttempt(attempt)
-  },
-
-  fetchBrowserFrameBlob: async (sessionId, frame) => {
-    const state = get()
-    const client = state.client
-    if (
-      state.browserLifecycle !== 'ready' ||
-      state.browserSessionId !== sessionId ||
-      frame.frame_id.session_id !== sessionId ||
-      frame.png_byte_len <= 0
-    ) {
-      return null
-    }
-    const openGen = browserOpenGen
-    const epoch = state.daemonInstanceEpoch
-    const fetchKey = browserFrameKey(openGen, frame)
-    browserFrameFetchToken += 1
-    const fetchToken = browserFrameFetchToken
-    activeBrowserFrameFetchKey = fetchKey
-
-    const prevUrl = state.browserFrameBlobUrl
-    if (prevUrl) {
-      revokeBrowserBlobUrl(prevUrl)
-    }
-    loadedBrowserFrameKey = null
-    set({
-      browserFrameBlobUrl: null,
-      browserFrameLoading: true,
-      browserFrameError: null,
-    })
-
-    const isFenceValid = () => {
-      const cur = get()
-      return (
-        fetchToken === browserFrameFetchToken &&
-        openGen === browserOpenGen &&
-        cur.client === client &&
-        cur.browserSessionId === sessionId &&
-        cur.browserLifecycle === 'ready' &&
-        cur.daemonInstanceEpoch === epoch &&
-        isSameFrameId(cur.browserFrame?.frame_id, frame.frame_id)
-      )
-    }
-
-    const chunks: Uint8Array[] = []
-    let offset = 0
-    let assembledBytes = 0
-    let expectedTotal: number | null = null
-    const maxIterations = Math.ceil(MAX_BROWSER_FRAME_TOTAL_BYTES / MAX_BROWSER_FRAME_CHUNK_BYTES) + 2
-
-    try {
-      for (let iter = 0; iter < maxIterations; iter += 1) {
-        if (!isFenceValid()) return null
-        const res = await client.query({
-          op: 'read_browser_frame_chunk',
-          session_id: sessionId,
-          sequence: frame.frame_id.sequence,
-          offset,
-          max_bytes: MAX_BROWSER_FRAME_CHUNK_BYTES,
-        })
-        if (!isFenceValid()) return null
-
-        if (
-          res.op !== 'browser_frame_chunk' ||
-          res.mime_type !== 'image/png' ||
-          res.session_id !== sessionId ||
-          res.sequence !== frame.frame_id.sequence ||
-          res.offset !== offset ||
-          !Number.isInteger(res.total_bytes) ||
-          res.total_bytes <= 0 ||
-          res.total_bytes > MAX_BROWSER_FRAME_TOTAL_BYTES
-        ) {
-          throw new Error(i18n.t('browser.frameLoadFailed'))
-        }
-        if (expectedTotal === null) {
-          expectedTotal = res.total_bytes
-        } else if (res.total_bytes !== expectedTotal) {
-          throw new Error(i18n.t('browser.frameLoadFailed'))
-        }
-
-        const bytes = decodeBase64Strict(res.data_base64)
-        if (!bytes) {
-          throw new Error(i18n.t('browser.frameLoadFailed'))
-        }
-        chunks.push(bytes)
-        assembledBytes += bytes.byteLength
-        if (assembledBytes > expectedTotal) {
-          throw new Error(i18n.t('browser.frameLoadFailed'))
-        }
-
-        if (res.done) {
-          if (assembledBytes !== expectedTotal) {
-            throw new Error(i18n.t('browser.frameLoadFailed'))
-          }
-          if (!isFenceValid()) return null
-          const blob = new Blob(chunks as BlobPart[], { type: 'image/png' })
-          const blobUrl = URL.createObjectURL(blob)
-          if (!isFenceValid()) {
-            revokeBrowserBlobUrl(blobUrl)
-            return null
-          }
-          const latestPrev = get().browserFrameBlobUrl
-          if (latestPrev && latestPrev !== blobUrl) {
-            revokeBrowserBlobUrl(latestPrev)
-          }
-          if (activeBrowserFrameFetchKey === fetchKey) {
-            activeBrowserFrameFetchKey = null
-          }
-          loadedBrowserFrameKey = fetchKey
-          set({
-            browserFrameBlobUrl: blobUrl,
-            browserFrameLoading: false,
-            browserFrameError: null,
-          })
-          return blobUrl
-        }
-
-        if (
-          typeof res.next_offset !== 'number' ||
-          !Number.isInteger(res.next_offset) ||
-          res.next_offset <= offset ||
-          res.next_offset > expectedTotal ||
-          res.next_offset !== assembledBytes
-        ) {
-          throw new Error(i18n.t('browser.frameLoadFailed'))
-        }
-        offset = res.next_offset
-      }
-      throw new Error(i18n.t('browser.frameLoadFailed'))
-    } catch (err) {
-      if (activeBrowserFrameFetchKey === fetchKey) {
-        activeBrowserFrameFetchKey = null
-      }
-      // Fail-silent when superseded by navigation, close, reopen, session switch, or epoch resync
-      // (e.g. daemon returns NotFound for an evicted old sequence after reopen).
-      if (!isFenceValid()) return null
-      const msg =
-        err instanceof Error && err.message === i18n.t('browser.frameLoadFailed')
-          ? err.message
-          : formatProtocolErrorMessage(normalizeProtocolError(err))
-      const curPrev = get().browserFrameBlobUrl
-      if (curPrev) {
-        revokeBrowserBlobUrl(curPrev)
-      }
-      loadedBrowserFrameKey = null
-      set({
-        browserFrameBlobUrl: null,
-        browserFrameLoading: false,
-        browserFrameError: msg,
-      })
-      return null
-    }
-  },
-
-  navigateBrowser: async (sessionId, action) => {
-    const state = get()
-    // Closed-session guard: NEVER dispatch navigate_browser when session is not ready.
-    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return
-    const client = state.client
-    const openGen = browserOpenGen
-    browserOpGen += 1
-    const opGen = browserOpGen
-
-    // W2-R2-FIX-UI (#8): immediately clear BOTH stale browserFrame and Blob URL before dispatch
-    // so post-navigation reads can never fall back to an evicted pre-navigation sequence.
-    invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true })
-
-    const safeAction: BrowserNavigationAction =
-      action.kind === 'set_viewport'
-        ? { kind: 'set_viewport', viewport: clampBrowserViewport(action.viewport) }
-        : action
-
-    try {
-      await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
-      if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
-      // Daemon owns post-navigation auto-capture; NEVER call capture_browser_frame here.
-      const [frameRes, diagRes] = await Promise.all([
-        client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
-        client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),
-      ])
-      if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
-
-      const summaryFrame =
-        frameRes && frameRes.op === 'browser_frame_summary' ? (frameRes.frame ?? null) : null
-      // `browserFrame` was cleared prior to dispatch, so any value here arrived AFTER navigation started.
-      const streamFrame = get().browserFrame
-      let nextFrame: BrowserFrameSummary | null = null
-      if (summaryFrame && streamFrame) {
-        nextFrame =
-          streamFrame.frame_id.sequence > summaryFrame.frame_id.sequence
-            ? streamFrame
-            : summaryFrame
-      } else {
-        nextFrame = summaryFrame ?? streamFrame ?? null
-      }
-
-      if (nextFrame === null) {
-        invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false })
-        set((s) => ({
-          browserFrame: null,
-          browserDiagnostics:
-            diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
-        }))
-        return
-      }
-
-      set((s) => ({
-        browserFrame: nextFrame,
-        browserDiagnostics:
-          diagRes && diagRes.op === 'browser_diagnostics' ? diagRes.diagnostics : s.browserDiagnostics,
-      }))
-      if (get().browserLifecycle === 'ready' && shouldFetchBrowserFrame(openGen, nextFrame)) {
-        void get().fetchBrowserFrameBlob(sessionId, nextFrame)
-      }
-    } catch (err) {
-      if (openGen !== browserOpenGen || get().client !== client) return
-      pushErrorToast(normalizeProtocolError(err))
-    }
-  },
-
-  captureBrowserFrame: async (sessionId) => {
-    const state = get()
-    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return null
-    const client = state.client
-    const openGen = browserOpenGen
-    try {
-      const res = await client.command({ op: 'capture_browser_frame', session_id: sessionId })
-      if (openGen !== browserOpenGen || get().client !== client) return null
-      if (res.op === 'browser_frame_captured') {
-        set({ browserFrame: res.frame })
-        if (res.frame.png_byte_len > 0 && get().browserLifecycle === 'ready') {
-          void get().fetchBrowserFrameBlob(sessionId, res.frame)
-        }
-        return res.frame
-      }
-      return null
-    } catch (err) {
-      if (openGen !== browserOpenGen || get().client !== client) return null
-      pushErrorToast(normalizeProtocolError(err))
-      return null
-    }
-  },
-
-  refreshBrowserDiagnostics: async (sessionId) => {
-    if (!sessionId || get().browserLifecycle !== 'ready' || get().browserSessionId !== sessionId) return
-    const client = get().client
-    const openGen = browserOpenGen
-    try {
-      const res = await client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 })
-      if (openGen !== browserOpenGen || get().client !== client) return
-      if (res.op === 'browser_diagnostics') {
-        set({ browserDiagnostics: res.diagnostics })
-      }
-    } catch {
-      // Ignore diagnostic refresh errors when session is not yet open.
-    }
-  },
-
-  annotateBrowserElement: async (sessionId, frameId, point, userNote) => {
-    const state = get()
-    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return null
-    const client = state.client
-    const openGen = browserOpenGen
-    try {
-      const res = await client.command({
-        op: 'annotate_browser_element',
-        session_id: sessionId,
-        frame_id: frameId,
-        point,
-        user_note: userNote,
-      })
-      if (openGen !== browserOpenGen || get().client !== client) return null
-      if (res.op === 'browser_element_annotated') {
-        set({ browserLastDraft: res.draft })
-        return res.draft
-      }
-      return null
-    } catch (err) {
-      if (openGen !== browserOpenGen || get().client !== client) return null
-      pushErrorToast(normalizeProtocolError(err))
-      return null
-    }
-  },
-
-  dispatchBrowserInput: async (sessionId, action) => {
-    const state = get()
-    if (state.browserLifecycle !== 'ready' || state.browserSessionId !== sessionId) return false
-    const client = state.client
-    const openGen = browserOpenGen
-    try {
-      const res = await client.command({
-        op: 'dispatch_browser_input',
-        session_id: sessionId,
-        action,
-      })
-      if (openGen !== browserOpenGen || get().client !== client) return false
-      if (res.op === 'browser_input_dispatched') {
-        return res.dispatched
-      }
-      return false
-    } catch (err) {
-      if (openGen !== browserOpenGen || get().client !== client) return false
-      pushErrorToast(normalizeProtocolError(err))
-      return false
-    }
-  },
-
-  refreshWorktrees: async (workspaceScopeId) => {
-    try {
-      const res = await get().client.query({ op: 'list_worktrees', workspace_scope_id: workspaceScopeId })
-      if (res.op === 'worktree_list') {
-        set((s) => ({
-          worktreesByScope: { ...s.worktreesByScope, [workspaceScopeId]: res.worktrees },
-        }))
-        return res.worktrees
-      }
-      return []
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return []
-    }
-  },
-
-  createManagedWorktree: async (workspaceScopeId, branchName, baseRef = null) => {
-    try {
-      const res = await get().client.command({
-        op: 'create_managed_worktree',
-        workspace_scope_id: workspaceScopeId,
-        branch_name: branchName,
-        base_ref: baseRef,
-        account_scope: null,
-      })
-      if (res.op === 'worktree_created') {
-        set((s) => ({
-          worktreesByScope: {
-            ...s.worktreesByScope,
-            [workspaceScopeId]: [...(s.worktreesByScope[workspaceScopeId] ?? []), res.worktree],
-          },
-          worktreeReclaimNotice: null,
-        }))
-        get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeCreatedToast', { branch: res.worktree.branch_name }) })
-        return res.worktree
-      }
-      return null
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
-    }
-  },
-
-  switchWorktreeBranch: async (worktreeId, workspaceScopeId, branchName) => {
-    try {
-      const res = await get().client.command({
-        op: 'switch_worktree_branch',
-        worktree_id: worktreeId,
-        branch_name: branchName,
-      })
-      if (res.op === 'worktree_switched') {
-        set((s) => ({
-          worktreesByScope: {
-            ...s.worktreesByScope,
-            [workspaceScopeId]: (s.worktreesByScope[workspaceScopeId] ?? []).map((w) =>
-              w.worktree_id === worktreeId ? res.worktree : w,
-            ),
-          },
-        }))
-        get().pushToast({ tone: 'ok', text: i18n.t('git.worktreeSwitchedToast', { branch: res.worktree.branch_name }) })
-        return res.worktree
-      }
-      return null
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
-    }
-  },
-
-  reclaimManagedWorktree: async (worktreeId, workspaceScopeId, stage) => {
-    if (stage !== undefined) {
-      try {
-        const res = await get().client.command({
-          op: 'reclaim_managed_worktree',
-          worktree_id: worktreeId,
-          stage,
-        })
-        if (res.op === 'worktree_reclaimed') {
-          set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
-          if (res.outcome.kind === 'transitioned') {
-            await get().refreshWorktrees(workspaceScopeId)
-          }
-          return res.outcome
-        }
-        return null
-      } catch (err) {
-        const error = normalizeProtocolError(err)
-        pushErrorToast(error)
-        return null
-      }
-    }
-
-    // W2-R2-FIX-UI (#16 B2d): standard UI reclaim runs the three-stage serial state machine
-    // (`begin_quiesce -> tombstone_to_trash -> complete_reap`) from the worktree's current phase.
-    if (get().reclaimingWorktreeIds[worktreeId]) return null
-    set((s) => ({
-      reclaimingWorktreeIds: { ...s.reclaimingWorktreeIds, [worktreeId]: true },
-    }))
-    try {
-      const wt = (get().worktreesByScope[workspaceScopeId] ?? []).find(
-        (w) => w.worktree_id === worktreeId,
-      )
-      const lifecycleKind = wt?.lifecycle.kind ?? 'active'
-      if (lifecycleKind === 'reaped' && wt) {
-        await get().refreshWorktrees(workspaceScopeId)
-        return { kind: 'transitioned', lifecycle: wt.lifecycle }
-      }
-      const stages: WorktreeReclaimStage[] =
-        lifecycleKind === 'active'
-          ? ['begin_quiesce', 'tombstone_to_trash', 'complete_reap']
-          : lifecycleKind === 'quiescing'
-            ? ['tombstone_to_trash', 'complete_reap']
-            : lifecycleKind === 'tombstoned_in_trash'
-              ? ['complete_reap']
-              : []
-
-      let anyTransitioned = false
-      let lastOutcome: WorktreeReclaimOutcome | null = null
-      for (const nextStage of stages) {
-        try {
-          const res = await get().client.command({
-            op: 'reclaim_managed_worktree',
-            worktree_id: worktreeId,
-            stage: nextStage,
-          })
-          if (res.op === 'worktree_reclaimed') {
-            set({ worktreeReclaimNotice: { workspaceScopeId, worktreeId, outcome: res.outcome } })
-            if (res.outcome.kind !== 'transitioned') {
-              if (anyTransitioned) {
-                await get().refreshWorktrees(workspaceScopeId)
-              }
-              return res.outcome
-            }
-            anyTransitioned = true
-            lastOutcome = res.outcome
-            if (res.outcome.lifecycle.kind === 'reaped') {
-              break
-            }
-          } else {
-            if (anyTransitioned) {
-              await get().refreshWorktrees(workspaceScopeId)
-            }
-            return null
-          }
-        } catch (err) {
-          const error = normalizeProtocolError(err)
-          pushErrorToast(error)
-          if (anyTransitioned) {
-            await get().refreshWorktrees(workspaceScopeId)
-          }
-          return null
-        }
-      }
-      await get().refreshWorktrees(workspaceScopeId)
-      return lastOutcome
-    } finally {
-      set((s) => {
-        const next = { ...s.reclaimingWorktreeIds }
-        delete next[worktreeId]
-        return { reclaimingWorktreeIds: next }
-      })
-    }
-  },
-
-  clearWorktreeReclaimNotice: () => set({ worktreeReclaimNotice: null }),
-
-  fetchGitHubSummary: async (
-    workspaceScopeId,
-    repository,
-    query = { kind: 'pull_requests', page: 1 },
-    priority = 'user_initiated',
-  ) => {
-    set({ githubLoading: true })
-    try {
-      const res = await get().client.query({
-        op: 'fetch_git_hub_summary',
-        account_scope: { host: 'github.com', account_id: 'hexagon-org' },
-        repository,
-        query,
-        priority,
-      })
-      if (res.op === 'git_hub_summary') {
-        set((s) => ({
-          githubLoading: false,
-          githubSummaryByScope: { ...s.githubSummaryByScope, [workspaceScopeId]: res.summary },
-        }))
-        return res.summary
-      }
-      set({ githubLoading: false })
-      return null
-    } catch (err) {
-      set({ githubLoading: false })
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
-    }
-  },
-
-  prepareScmHookPlan: async (worktreeId, action, hooksEnabledByUser = true) => {
-    try {
-      const res = await get().client.command({
-        op: 'prepare_scm_hook_plan',
-        worktree_id: worktreeId,
-        action,
-        hooks_enabled_by_user: hooksEnabledByUser,
-      })
-      if (res.op === 'scm_hook_plan_prepared') {
-        set({ pendingHookPlan: res.plan, lastHookOutcome: null })
-        return res.plan
-      }
-      return null
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
-    }
-  },
-
-  executeApprovedScmHook: async (plan) => {
-    try {
-      const state = get()
-      // Wave 3 Tauri boundary: NEVER dispatch deprecated execute_approved_scm_hook in Tauri mode;
-      // route strictly through daemon-issued authoritative NeedsYouEntry -> hex_native_command.
-      if (state.client.mode === 'tauri') {
-        const entry = state.needsYouEntries.find(
-          (e) => e.detail.kind === 'hook_approval' && e.detail.summary.plan_id === plan.plan_id,
-        )
-        if (!entry) {
-          get().pushToast({ tone: 'err', text: i18n.t('needsYou.missingAuthoritativeEntry') })
-          return null
-        }
-        const status = await state.resolveNeedsYou(entry, { kind: 'approve' }, null)
-        if (status === 'resolved') {
-          const outcome: HookExecutionOutcome = {
-            kind: 'executed_approved',
-            plan_id: plan.plan_id,
-            combined_digest: plan.combined_digest,
-          }
-          set({ pendingHookPlan: null, lastHookOutcome: outcome })
-          return outcome
-        }
-        return null
-      }
-      const res = await state.client.command({
-        op: 'execute_approved_scm_hook',
-        plan_id: plan.plan_id,
-        worktree_id: plan.worktree_id,
-        expected_combined_digest: plan.combined_digest,
-        verified_identities: plan.hooks.map((h) => h.identity),
-        hooks_enabled_by_user: plan.hooks_enabled_by_user,
-      })
-      if (res.op === 'scm_hook_executed') {
-        set({ pendingHookPlan: null, lastHookOutcome: res.outcome })
-        if (res.outcome.kind === 'executed_approved' || res.outcome.kind === 'executed_with_hooks_disabled') {
-          get().pushToast({ tone: 'ok', text: i18n.t('git.hookExecutedToast') })
-        } else {
-          get().pushToast({ tone: 'err', text: i18n.t('git.hookRejectedToast') })
-        }
-        return res.outcome
-      }
-      return null
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
-      return null
-    }
-  },
-
-  clearPendingHookPlan: () => set({ pendingHookPlan: null }),
 
   requestWorkspacePopoverOpen: () =>
     set((s) => ({ activeView: 'chat', workspacePopoverRequestSeq: s.workspacePopoverRequestSeq + 1 })),
@@ -2751,108 +1394,163 @@ export const useAppStore = create<AppState>((set, get) => {
 
   startPtySession: async (dimensions = { cols: 100, rows: 24 }, initialLabel = null) => {
     const state = get()
+    const client = state.client
     const activeSnap = state.activeSessionId ? state.snapshots[state.activeSessionId] : undefined
     const wsId =
       activeSnap && activeSnap.summary.workspace.kind !== 'unbound'
         ? activeSnap.summary.workspace.scope_id
         : null
-    if (subRegistry.ptySub) {
-      const prev = subRegistry.ptySub
-      subRegistry.ptySub = null
-      subRegistry.ptySubSessionId = null
-      await prev.unsubscribe().catch(() => {})
-    }
     try {
-      const res = await state.client.command({
+      const res = await client.command({
         op: 'start_pty_session',
         session_id: state.activeSessionId,
         workspace_scope_id: wsId,
         dimensions,
         initial_label: initialLabel,
       })
+      if (get().client !== client) return null
       if (res.op === 'pty_session_started') {
         const pty = res.pty
-        set({
+        const tabIndex = get().ptyTabs.length + 1
+        const newTab: PtyTabState = {
+          id: pty.pty_session_id,
+          title: pty.title?.trim() || initialLabel?.trim() || `${i18n.t('pty.tabLabel')} ${tabIndex}`,
+          session: pty,
+          chunks: [],
+          totalChunksReceived: 0,
+          oscEvents: [],
+          backpressure: null,
+          exited: null,
+        }
+        set((s) => ({
           ptyDrawerOpen: true,
-          ptySession: pty,
-          ptyChunks: [],
-          ptyOscEvents: [],
-          ptyBackpressure: null,
-          ptyExited: null,
-        })
-        const sub = await state.client.subscribe(
+          ...mirrorActivePtyTab([...s.ptyTabs.filter((t) => t.id !== pty.pty_session_id), newTab], pty.pty_session_id),
+        }))
+        const sub = await client.subscribe(
           { kind: 'pty_output', pty_session_id: pty.pty_session_id },
           {
             onEvent: (payload) => {
+              if (get().client !== client) return
               if (payload.channel !== 'pty_output') return
               const ev = payload.event
-              if (ev.kind === 'output_chunk') {
-                if (ev.pty_session_id !== get().ptySession?.pty_session_id) return
-                set((s) => ({
-                  ptyChunks: [...s.ptyChunks.slice(-200), ev.data],
-                  ptyBackpressure: ev.backpressure ?? s.ptyBackpressure,
-                }))
-              } else if (ev.kind === 'osc7501') {
-                if (ev.event.pty_session_id !== get().ptySession?.pty_session_id) return
-                set((s) => ({
-                  ptyOscEvents: [...s.ptyOscEvents.slice(-50), ev.event],
-                  ptyBackpressure: ev.event.truncated
-                    ? (s.ptyBackpressure ?? { dropped_bytes: 0, truncated: true, coalesced_chunks: 1 })
-                    : s.ptyBackpressure,
-                }))
-              } else if (ev.kind === 'exited') {
-                if (ev.pty_session_id !== get().ptySession?.pty_session_id) return
-                // W2-QA-FIX-UI (B4b/B4c): exit_code == null represents active termination / signal abort
-                // and MUST NEVER be coerced to 0; clear stale OSC completion events on termination.
-                const hasNumericExit = ev.exit_code != null
-                set((s) => ({
-                  ptySession: s.ptySession
-                    ? { ...s.ptySession, state: hasNumericExit ? 'exited' : 'terminated' }
-                    : null,
-                  ptyExited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup },
-                  ptyOscEvents: hasNumericExit ? s.ptyOscEvents : [],
-                }))
-              }
+              const targetId = ev.kind === 'osc7501' ? ev.event.pty_session_id : ev.pty_session_id
+              if (targetId !== pty.pty_session_id) return
+              set((s) => {
+                const idx = s.ptyTabs.findIndex((t) => t.id === targetId)
+                if (idx === -1) return s
+                const tab = s.ptyTabs[idx]
+                let updated: PtyTabState = tab
+                if (ev.kind === 'output_chunk') {
+                  updated = {
+                    ...tab,
+                    chunks: [...tab.chunks.slice(-400), ev.data],
+                    totalChunksReceived: tab.totalChunksReceived + 1,
+                    backpressure: ev.backpressure ?? tab.backpressure,
+                  }
+                } else if (ev.kind === 'osc7501') {
+                  if (tab.session.state !== 'running') return s
+                  updated = {
+                    ...tab,
+                    oscEvents: [...tab.oscEvents.slice(-50), ev.event],
+                    backpressure: ev.event.truncated
+                      ? (tab.backpressure ?? { dropped_bytes: 0, truncated: true, coalesced_chunks: 1 })
+                      : tab.backpressure,
+                  }
+                } else if (ev.kind === 'exited') {
+                  const hasNumericExit = ev.exit_code != null
+                  updated = {
+                    ...tab,
+                    session: { ...tab.session, state: hasNumericExit ? 'exited' : 'terminated' },
+                    exited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup },
+                    oscEvents: hasNumericExit ? tab.oscEvents : [],
+                  }
+                }
+                const nextTabs = s.ptyTabs.slice()
+                nextTabs[idx] = updated
+                return mirrorActivePtyTab(nextTabs, s.activePtyTabId)
+              })
             },
           },
           { sinceSeq: null },
         )
-        subRegistry.ptySub = sub
-        subRegistry.ptySubSessionId = pty.pty_session_id
+        if (get().client !== client || !get().ptyTabs.some((t) => t.id === pty.pty_session_id)) {
+          await sub.unsubscribe().catch(() => {})
+          return null
+        }
+        subRegistry.ptySubs.set(pty.pty_session_id, sub)
         return pty
       }
       return null
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      if (get().client === client) pushErrorToast(normalizeProtocolError(err))
       return null
     }
   },
 
-  writePtyInput: async (data, lane = 'standard') => {
-    const pty = get().ptySession
+  switchPtyTab: (ptySessionId) => {
+    set((s) => {
+      if (!s.ptyTabs.some((t) => t.id === ptySessionId)) return s
+      return mirrorActivePtyTab(s.ptyTabs, ptySessionId)
+    })
+  },
+
+  closePtyTab: async (ptySessionId, force = false) => {
+    const tab = get().ptyTabs.find((t) => t.id === ptySessionId)
+    if (!tab) return false
+    if (tab.session.state === 'running') {
+      await get().terminatePtySession(force, ptySessionId)
+    } else {
+      const sub = subRegistry.ptySubs.get(ptySessionId)
+      if (sub) {
+        subRegistry.ptySubs.delete(ptySessionId)
+        await sub.unsubscribe().catch(() => {})
+      }
+    }
+    set((s) => {
+      const nextTabs = s.ptyTabs.filter((t) => t.id !== ptySessionId)
+      const nextActive = s.activePtyTabId === ptySessionId ? (nextTabs[nextTabs.length - 1]?.id ?? null) : s.activePtyTabId
+      return mirrorActivePtyTab(nextTabs, nextActive)
+    })
+    return true
+  },
+
+  writePtyInput: async (data, lane = 'standard', targetPtyId) => {
+    const state = get()
+    const targetTab = targetPtyId
+      ? state.ptyTabs.find((t) => t.id === targetPtyId)
+      : (state.activePtyTabId ? state.ptyTabs.find((t) => t.id === state.activePtyTabId) : null)
+    const pty = targetTab?.session ?? state.ptySession
     if (!pty) return false
-    // W2-R2-FIX-UI (#4): immediately clear stale command completion badge when submitting a new command.
     if (pty.state === 'running' && /\r|\n/.test(data)) {
-      set({ ptyOscEvents: [] })
+      set((s) => {
+        const nextTabs = s.ptyTabs.map((t) => (t.id === pty.pty_session_id ? { ...t, oscEvents: [] } : t))
+        return nextTabs.length > 0 ? mirrorActivePtyTab(nextTabs, s.activePtyTabId) : { ptyOscEvents: [] }
+      })
     }
     try {
-      const res = await get().client.command({
-        op: 'write_pty_input',
-        pty_session_id: pty.pty_session_id,
-        data,
-        lane,
-      })
-      return res.op === 'pty_input_accepted'
+      const slices = splitUtf8ByMaxBytes(data, MAX_PTY_INPUT_BYTES)
+      for (const slice of slices) {
+        const res = await get().client.command({
+          op: 'write_pty_input',
+          pty_session_id: pty.pty_session_id,
+          data: slice,
+          lane,
+        })
+        if (res.op !== 'pty_input_accepted') return false
+      }
+      return true
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      pushErrorToast(normalizeProtocolError(err))
       return false
     }
   },
 
-  resizePtySession: async (dimensions) => {
-    const pty = get().ptySession
+  resizePtySession: async (dimensions, targetPtyId) => {
+    const state = get()
+    const targetTab = targetPtyId
+      ? state.ptyTabs.find((t) => t.id === targetPtyId)
+      : (state.activePtyTabId ? state.ptyTabs.find((t) => t.id === state.activePtyTabId) : null)
+    const pty = targetTab?.session ?? state.ptySession
     if (!pty) return false
     try {
       const res = await get().client.command({
@@ -2861,21 +1559,29 @@ export const useAppStore = create<AppState>((set, get) => {
         dimensions,
       })
       if (res.op === 'pty_session_resized') {
-        set((s) => ({
-          ptySession: s.ptySession ? { ...s.ptySession, dimensions: res.dimensions } : null,
-        }))
+        set((s) => {
+          const nextTabs = s.ptyTabs.map((t) =>
+            t.id === pty.pty_session_id ? { ...t, session: { ...t.session, dimensions: res.dimensions } } : t,
+          )
+          return nextTabs.length > 0
+            ? mirrorActivePtyTab(nextTabs, s.activePtyTabId)
+            : { ptySession: s.ptySession ? { ...s.ptySession, dimensions: res.dimensions } : null }
+        })
         return true
       }
       return false
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      pushErrorToast(normalizeProtocolError(err))
       return false
     }
   },
 
-  terminatePtySession: async (force = false) => {
-    const pty = get().ptySession
+  terminatePtySession: async (force = false, targetPtyId) => {
+    const state = get()
+    const targetTab = targetPtyId
+      ? state.ptyTabs.find((t) => t.id === targetPtyId)
+      : (state.activePtyTabId ? state.ptyTabs.find((t) => t.id === state.activePtyTabId) : null)
+    const pty = targetTab?.session ?? state.ptySession
     if (!pty) return false
     try {
       const res = await get().client.command({
@@ -2883,26 +1589,36 @@ export const useAppStore = create<AppState>((set, get) => {
         pty_session_id: pty.pty_session_id,
         force,
       })
-      if (subRegistry.ptySub) {
-        const prev = subRegistry.ptySub
-        subRegistry.ptySub = null
-        subRegistry.ptySubSessionId = null
-        await prev.unsubscribe().catch(() => {})
+      const sub = subRegistry.ptySubs.get(pty.pty_session_id)
+      if (sub) {
+        subRegistry.ptySubs.delete(pty.pty_session_id)
+        await sub.unsubscribe().catch(() => {})
       }
       if (res.op === 'pty_session_terminated') {
-        // W2-QA-FIX-UI (B4c): voluntary termination has NO numeric exit code (never fabricate exit 0)
-        // and clears historical OSC completion badges so "Terminated" never coexists with "exit 0".
-        set((s) => ({
-          ptySession: s.ptySession ? { ...s.ptySession, state: 'terminated' } : null,
-          ptyExited: { exit_code: null, cleanup: res.cleanup },
-          ptyOscEvents: [],
-        }))
+        set((s) => {
+          const nextTabs = s.ptyTabs.map((t) =>
+            t.id === pty.pty_session_id
+              ? {
+                  ...t,
+                  session: { ...t.session, state: 'terminated' as const },
+                  exited: { exit_code: null, cleanup: res.cleanup },
+                  oscEvents: [],
+                }
+              : t,
+          )
+          return nextTabs.length > 0
+            ? mirrorActivePtyTab(nextTabs, s.activePtyTabId)
+            : {
+                ptySession: s.ptySession ? { ...s.ptySession, state: 'terminated' } : null,
+                ptyExited: { exit_code: null, cleanup: res.cleanup },
+                ptyOscEvents: [],
+              }
+        })
         return true
       }
       return false
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      pushErrorToast(normalizeProtocolError(err))
       return false
     }
   },
@@ -4585,121 +3301,6 @@ export const useAppStore = create<AppState>((set, get) => {
       return null
     }
   },
-
-  applyCuaEmergencyStopAck: (ack, source) => {
-    const scopeLabel =
-      ack.scope === 'local_cua_and_browser_write_leases'
-        ? i18n.t('cua.scopeLocalAndBrowser')
-        : i18n.t('cua.scopeSessionOnly')
-
-    if (ack.outcome === 'stopped') {
-      // ONLY confirmed `stopped` transitions CUA run into paused_for_decision / aborted.
-      set((s) => ({
-        cuaError: null,
-        lastCuaStopAck: ack,
-        lastCuaStopSource: source,
-        cuaSnapshot: s.cuaSnapshot
-          ? { ...s.cuaSnapshot, state: ack.state }
-          : s.cuaSnapshot,
-        cuaAnnouncement: i18n.t('cua.stopAnnounce', {
-          ms: ack.frozen_within_ms,
-          scope: scopeLabel,
-          count: ack.affected_run_count,
-        }),
-      }))
-      return { ok: true, frozenMs: ack.frozen_within_ms, ack }
-    }
-
-    if (ack.outcome === 'draining') {
-      // Draining is strictly in-progress: NEVER transition cuaSnapshot.state to paused/aborted.
-      set({
-        cuaError: null,
-        lastCuaStopAck: ack,
-        lastCuaStopSource: source,
-        cuaAnnouncement: i18n.t('cua.stopDrainingAnnounce', {
-          scope: scopeLabel,
-          count: ack.affected_run_count,
-        }),
-      })
-      return { ok: true, frozenMs: ack.frozen_within_ms, ack }
-    }
-
-    if (ack.outcome === 'quarantined') {
-      // Quarantined requires manual verification: NEVER display ordinary paused state.
-      set({
-        cuaError: null,
-        lastCuaStopAck: ack,
-        lastCuaStopSource: source,
-        cuaAnnouncement: i18n.t('cua.stopQuarantinedAnnounce', {
-          scope: scopeLabel,
-          count: ack.affected_run_count,
-          reason: ack.reason ?? i18n.t('cua.outcomeQuarantined'),
-        }),
-      })
-      return { ok: false, frozenMs: ack.frozen_within_ms, ack }
-    }
-
-    // Fail-closed: `rejected` MUST keep the running CUA state untouched and surface explicit error + assertive live alert.
-    const reasonText = ack.reason || i18n.t('cua.outcomeRejected')
-    const error: ProtocolError = {
-      code: 'cua_unsupported',
-      message: reasonText,
-      retryable: false,
-      recovery_action: { kind: 'none' },
-    }
-    set({
-      lastCuaStopAck: ack,
-      lastCuaStopSource: source,
-      cuaError: error,
-      cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: reasonText }),
-    })
-    return { ok: false, ack, error }
-  },
-
-  emergencyStopCua: async () => {
-    const { client, activeSessionId } = get()
-    set({ cuaError: null })
-    try {
-      const res = await client.command({
-        op: 'emergency_stop_cua',
-        session_id: activeSessionId,
-      })
-      if (res.op === 'cua_emergency_stopped') {
-        return get().applyCuaEmergencyStopAck(res.ack, 'ui_button')
-      }
-      return { ok: false }
-    } catch (err) {
-      // Fail-closed: NEVER optimistically transition cuaSnapshot.state to paused/aborted on error!
-      const error = normalizeProtocolError(err)
-      set({
-        cuaError: error,
-        cuaAnnouncement: i18n.t('cua.stopFailedAnnounce', { message: error.message }),
-      })
-      return { ok: false, error }
-    }
-  },
-
-  controlCuaRun: async (action) => {
-    const { client, cuaSnapshot } = get()
-    if (!cuaSnapshot) return
-    set({ cuaError: null })
-    try {
-      const res = await client.command({
-        op: 'control_cua_run',
-        cua_run_id: cuaSnapshot.cua_run_id,
-        action,
-      })
-      if (res.op === 'cua_control_ack') {
-        set({ cuaSnapshot: res.snapshot, lastCuaStopAck: null, lastCuaStopSource: null })
-      }
-    } catch (err) {
-      const error = normalizeProtocolError(err)
-      set({ cuaError: error })
-    }
-  },
-
-  clearCuaError: () => set({ cuaError: null }),
-  clearLastCuaStopAck: () => set({ lastCuaStopAck: null, lastCuaStopSource: null }),
 
   refreshDebugLogStatus: async () => {
     set({ debugLogLoading: true })

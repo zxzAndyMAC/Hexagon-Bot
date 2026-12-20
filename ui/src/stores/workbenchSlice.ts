@@ -1,93 +1,86 @@
-// Right Workbench Tabs, IDE Safe Read/Write (SHA-256 CAS), Turn Diff, Single-Hunk Revert & @diff-comment Slice.
+// Right Workbench Tabs, 2 MiB Chunked IDE Safe Read/Write (SHA-256 CAS, INV-ADE-26/27),
+// Turn Diff, Single-Hunk Revert & @diff-comment Slice (<= 580L).
 import {
   isSafeRelativeDiffPath,
+  MAX_CHUNKED_FILE_BYTES,
   MAX_DIFF_ANNOTATION_COMMENT_BYTES,
   MAX_DIFF_ANNOTATIONS_PER_MESSAGE,
   type DiffAnnotationRef,
   type ProtocolError,
+  type SessionId,
+  type SessionPermissionMode,
+  type Sha256Hex,
+  type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { normalizeProtocolError } from '@/transport'
+import { normalizeProtocolError, readWorkspaceFileChunked, writeWorkspaceFileChunked } from '@/transport/client'
 import { revokeAttachmentObjectUrls, revokeTrackedObjectUrl } from '@/lib/attachments'
 import { nextW3CommandId, readW3Storage, writeW3Storage } from './storage'
 import type { PendingDiffAnnotation, W3Slice, W3SliceHost, WorkbenchSlice, WorkbenchTab } from './w3Types'
 
-const diffUtf8Encoder = new TextEncoder()
+export { readWorkspaceFileChunked, writeWorkspaceFileChunked }
 
-export function normalizeDiffCommentText(text: string): string {
-  return text.replace(/\r\n?/g, '\n').trim()
+const utf8Encoder = new TextEncoder()
+const LEGACY_SINGLE_FRAME_MAX_BYTES = 48 * 1024
+const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
+
+export interface WorkbenchIdeExtensions {
+  ideByteLengthByPath: Record<string, number>
+  ideCandidateBackupByPath: Record<string, string | null>
+  ideFileErrorByPath: Record<string, string | null>
+  openWorkspaceFileChunked: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string, line?: number) => Promise<boolean>
+  saveWorkspaceFileChunked: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<'saved' | 'conflict' | 'failed'>
+  reloadWorkspaceFilePreservingCandidate: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<boolean>
+  restoreIdeCandidate: (relPath: string) => void
+  dismissIdeCandidateBackup: (relPath: string) => void
+  forceReapplyIdeCandidate: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<'saved' | 'conflict' | 'failed'>
 }
 
-export function diffCommentUtf8Bytes(text: string): number {
-  return diffUtf8Encoder.encode(text).length
-}
+export const normalizeDiffCommentText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
+export const diffCommentUtf8Bytes = (text: string): number => utf8Encoder.encode(text).length
 
 function hasIllegalDiffCommentControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i)
-    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) {
-      return true
-    }
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f)) return true
   }
   return false
 }
-
-const SAFE_HUNK_ID_RE = /^[A-Za-z0-9._:-]+$/
 
 export function validateDiffAnnotationRef(
   ref: DiffAnnotationRef,
   existingCount: number,
 ): { ok: true; normalized: DiffAnnotationRef } | { ok: false; errorKey: string } {
-  if (existingCount >= MAX_DIFF_ANNOTATIONS_PER_MESSAGE) {
-    return { ok: false, errorKey: 'diff.annotationLimitError' }
-  }
-  if (!isSafeRelativeDiffPath(ref.rel_path)) {
-    return { ok: false, errorKey: 'diff.annotationInvalidPathError' }
-  }
-  if (
-    !Number.isInteger(ref.start_line) ||
-    !Number.isInteger(ref.end_line) ||
-    ref.start_line < 1 ||
-    ref.end_line < ref.start_line ||
-    ref.end_line > 0xffff_ffff
-  ) {
+  if (existingCount >= MAX_DIFF_ANNOTATIONS_PER_MESSAGE) return { ok: false, errorKey: 'diff.annotationLimitError' }
+  if (!isSafeRelativeDiffPath(ref.rel_path)) return { ok: false, errorKey: 'diff.annotationInvalidPathError' }
+  if (!Number.isInteger(ref.start_line) || !Number.isInteger(ref.end_line) || ref.start_line < 1 || ref.end_line < ref.start_line || ref.end_line > 0xffff_ffff) {
     return { ok: false, errorKey: 'diff.annotationInvalidLineError' }
   }
   const trimmed = normalizeDiffCommentText(ref.comment)
-  if (trimmed.length === 0) {
-    return { ok: false, errorKey: 'diff.annotationEmptyError' }
-  }
-  if (diffCommentUtf8Bytes(trimmed) > MAX_DIFF_ANNOTATION_COMMENT_BYTES) {
-    return { ok: false, errorKey: 'diff.annotationTooLongError' }
-  }
-  if (hasIllegalDiffCommentControlChar(trimmed)) {
-    return { ok: false, errorKey: 'diff.annotationInvalidCharsError' }
-  }
+  if (trimmed.length === 0) return { ok: false, errorKey: 'diff.annotationEmptyError' }
+  if (diffCommentUtf8Bytes(trimmed) > MAX_DIFF_ANNOTATION_COMMENT_BYTES) return { ok: false, errorKey: 'diff.annotationTooLongError' }
+  if (hasIllegalDiffCommentControlChar(trimmed)) return { ok: false, errorKey: 'diff.annotationInvalidCharsError' }
   const rawHunkId = ref.hunk_id?.trim() ?? ''
-  const safeHunkId =
-    rawHunkId.length > 0 && diffCommentUtf8Bytes(rawHunkId) <= 128 && SAFE_HUNK_ID_RE.test(rawHunkId)
-      ? rawHunkId
-      : null
+  const safeHunkId = rawHunkId.length > 0 && diffCommentUtf8Bytes(rawHunkId) <= 128 && SAFE_HUNK_ID_RE.test(rawHunkId) ? rawHunkId : null
   return {
     ok: true,
-    normalized: {
-      rel_path: ref.rel_path,
-      ...(safeHunkId ? { hunk_id: safeHunkId } : {}),
-      side: ref.side,
-      start_line: ref.start_line,
-      end_line: ref.end_line,
-      comment: trimmed,
-    },
+    normalized: { rel_path: ref.rel_path, ...(safeHunkId ? { hunk_id: safeHunkId } : {}), side: ref.side, start_line: ref.start_line, end_line: ref.end_line, comment: trimmed },
   }
 }
 
 export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
-): WorkbenchSlice {
+): WorkbenchSlice & WorkbenchIdeExtensions {
+  const getExt = () => get() as T & WorkbenchIdeExtensions
+  const setExt = (p: Partial<WorkbenchSlice & WorkbenchIdeExtensions> | ((s: T & WorkbenchIdeExtensions) => Partial<WorkbenchSlice & WorkbenchIdeExtensions>)) =>
+    set(typeof p === 'function' ? (s) => p(s as T & WorkbenchIdeExtensions) as Partial<T> : (p as Partial<T>))
   let diffAnnSeq = 0
+  let openFileSeq = 0
   const loadFilesSeqByKey = new Map<string, number>()
+  const inFlightSaves = new Set<string>()
   let workbenchEpoch = 0
+
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
@@ -95,51 +88,202 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     return pe
   }
 
+  const performOpenWorkspaceFile = async (
+    sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string, line: number | undefined, forceChunked: boolean,
+  ): Promise<boolean> => {
+    const client = get().client
+    const reqEpoch = workbenchEpoch
+    const startActiveSession = get().activeSessionId
+    openFileSeq += 1
+    const seq = openFileSeq
+    const isStillValid = () =>
+      get().client === client && reqEpoch === workbenchEpoch && seq === openFileSeq &&
+      (startActiveSession !== sessionId || get().activeSessionId === sessionId)
+
+    setExt((s) => ({ ideLoadingPath: relPath, ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: null } }))
+
+    const applyLoaded = (contentUtf8: string, sha256: Sha256Hex, byteLength: number, truncated: boolean) => {
+      setExt((s) => ({
+        ideLoadingPath: null,
+        ideOpenTabs: s.ideOpenTabs.includes(relPath) ? s.ideOpenTabs : [...s.ideOpenTabs, relPath],
+        ideActivePath: relPath,
+        ideContentByPath: { ...s.ideContentByPath, [relPath]: contentUtf8 },
+        ideShaByPath: { ...s.ideShaByPath, [relPath]: sha256 },
+        ideByteLengthByPath: { ...s.ideByteLengthByPath, [relPath]: byteLength },
+        ideTruncatedByPath: { ...s.ideTruncatedByPath, [relPath]: truncated },
+        ideConflictByPath: { ...s.ideConflictByPath, [relPath]: null },
+        ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: null },
+        ideJumpTarget: line ? { path: relPath, line, nonce: Math.max(Date.now(), (s.ideJumpTarget?.nonce ?? 0) + 1) } : s.ideJumpTarget,
+      }))
+      get().openWorkbenchTab('ide')
+    }
+
+    try {
+      const parentDir = relPath.includes('/') ? relPath.slice(0, relPath.lastIndexOf('/')) : ''
+      const filesMap = get().workspaceFilesByKey
+      const cachedEntry = (filesMap[`${scopeId}:${parentDir}`] ?? []).find((e) => e.rel_path === relPath)
+        ?? (parentDir ? (filesMap[`${scopeId}:`] ?? []).find((e) => e.rel_path === relPath) : undefined)
+      const knownLarge = cachedEntry?.size_bytes != null && cachedEntry.size_bytes > LEGACY_SINGLE_FRAME_MAX_BYTES
+      if (!forceChunked && !knownLarge) {
+        try {
+          const res = await client.query({ op: 'read_workspace_file', session_id: sessionId, scope_id: scopeId, rel_path: relPath, max_bytes: LEGACY_SINGLE_FRAME_MAX_BYTES })
+          if (!isStillValid()) return false
+          if (res.op === 'workspace_file_content') {
+            if (!res.file.truncated) {
+              applyLoaded(res.file.content_utf8, res.file.sha256, utf8Encoder.encode(res.file.content_utf8).byteLength, false)
+              return true
+            }
+            if (res.file.size_bytes > MAX_CHUNKED_FILE_BYTES) {
+              const msg = i18n.t('ide.fileTooLarge')
+              setExt((s) => ({
+                ideLoadingPath: null,
+                ideOpenTabs: s.ideOpenTabs.includes(relPath) ? s.ideOpenTabs : [...s.ideOpenTabs, relPath],
+                ideActivePath: relPath,
+                ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: msg },
+              }))
+              get().pushToast({ tone: 'err', text: msg, code: 'validation_failed' })
+              return false
+            }
+          }
+        } catch (legacyErr) {
+          if (!isStillValid()) return false
+          if (normalizeProtocolError(legacyErr).code !== 'validation_failed') throw legacyErr
+        }
+      }
+
+      const chunked = await readWorkspaceFileChunked(client, sessionId, scopeId, relPath, isStillValid, {
+        fileTooLarge: i18n.t('ide.fileTooLarge'),
+        conflict: i18n.t('ide.conflictNotice'),
+      })
+      if (!isStillValid() || !chunked) return false
+      applyLoaded(chunked.contentUtf8, chunked.sha256, chunked.byteLength, false)
+      return true
+    } catch (err) {
+      if (!isStillValid()) return false
+      const pe = normalizeProtocolError(err)
+      if (pe.code === 'unauthorized') {
+        set((s) => ({ ideLoadingPath: null, workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [`${scopeId}:`]: pe } }) as Partial<T>)
+        return false
+      }
+      const isTooLarge = pe.code === 'validation_failed' && /2 MiB|MAX_CHUNKED_FILE_BYTES|limit/i.test(pe.message)
+      const displayMsg = isTooLarge ? i18n.t('ide.fileTooLarge') : pe.message
+      setExt((s) => ({ ideLoadingPath: null, ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: displayMsg } }))
+      get().pushToast({ tone: 'err', text: displayMsg, code: pe.code })
+      return false
+    }
+  }
+
+  const performSaveWorkspaceFile = async (
+    sessionId: SessionId,
+    scopeId: WorkspaceScopeId,
+    relPath: string,
+    forceChunked: boolean,
+    skipLock = false,
+  ): Promise<'saved' | 'conflict' | 'failed'> => {
+    const saveKey = `${scopeId}:${relPath}`
+    if (!skipLock && inFlightSaves.has(saveKey)) return 'failed'
+    if (!skipLock) inFlightSaves.add(saveKey)
+    try {
+      const state = getExt()
+      const isTruncated = Boolean(state.ideTruncatedByPath[relPath])
+      const expectedSha = state.ideShaByPath[relPath] ?? null
+      if (isTruncated || !expectedSha) {
+        get().pushToast({ tone: 'err', text: i18n.t(isTruncated ? 'ide.truncatedReadonly' : 'ide.conflictNotice') })
+        return 'failed'
+      }
+      const content = state.ideDraftsByPath[relPath] ?? state.ideContentByPath[relPath] ?? ''
+      const rawBytes = utf8Encoder.encode(content)
+      if (rawBytes.byteLength > MAX_CHUNKED_FILE_BYTES) {
+        const msg = i18n.t('ide.fileTooLarge')
+        setExt((s) => ({ ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: msg } }))
+        get().pushToast({ tone: 'err', text: msg, code: 'validation_failed' })
+        return 'failed'
+      }
+      const client = state.client
+      const reqEpoch = workbenchEpoch
+      const isStillValid = () => get().client === client && reqEpoch === workbenchEpoch
+      set({ ideSavingPath: relPath } as Partial<T>)
+      try {
+        let nextSha: Sha256Hex | null = null
+        const useLegacyWrite = !forceChunked && rawBytes.byteLength <= LEGACY_SINGLE_FRAME_MAX_BYTES
+          && utf8Encoder.encode(JSON.stringify(content)).byteLength + utf8Encoder.encode(relPath).byteLength < 56_000
+        if (useLegacyWrite) {
+          const res = await client.command({ op: 'write_workspace_file', session_id: sessionId, scope_id: scopeId, rel_path: relPath, content_utf8: content, expected_sha256: expectedSha })
+          if (!isStillValid()) return 'failed'
+          if (res.op === 'workspace_file_written') nextSha = res.result.sha256
+        } else {
+          const res = await writeWorkspaceFileChunked(client, sessionId, scopeId, relPath, rawBytes, expectedSha, isStillValid, i18n.t('ide.fileTooLarge'))
+          if (!isStillValid()) return 'failed'
+          if (res) nextSha = res.sha256
+        }
+        if (nextSha) {
+          setExt((s) => {
+            const nextDrafts = { ...s.ideDraftsByPath }
+            if (nextDrafts[relPath] === content) delete nextDrafts[relPath]
+            return {
+              ideSavingPath: null,
+              ideContentByPath: { ...s.ideContentByPath, [relPath]: content },
+              ideDraftsByPath: nextDrafts,
+              ideShaByPath: { ...s.ideShaByPath, [relPath]: nextSha },
+              ideByteLengthByPath: { ...s.ideByteLengthByPath, [relPath]: rawBytes.byteLength },
+              ideConflictByPath: { ...s.ideConflictByPath, [relPath]: null },
+              ideCandidateBackupByPath: { ...s.ideCandidateBackupByPath, [relPath]: null },
+              ideFileErrorByPath: { ...s.ideFileErrorByPath, [relPath]: null },
+            }
+          })
+          get().pushToast({ tone: 'ok', text: i18n.t('ide.savedToast', { path: relPath }) })
+          return 'saved'
+        }
+        set({ ideSavingPath: null } as Partial<T>)
+        return 'failed'
+      } catch (err) {
+        if (!isStillValid()) return 'failed'
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'unauthorized') {
+          set((s) => ({ ideSavingPath: null, workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [`${scopeId}:`]: pe } }) as Partial<T>)
+          return 'failed'
+        }
+        if (pe.code === 'conflict') {
+          setExt((s) => ({
+            ideSavingPath: null,
+            ideConflictByPath: { ...s.ideConflictByPath, [relPath]: i18n.t('ide.conflictNotice') },
+            ideCandidateBackupByPath: { ...s.ideCandidateBackupByPath, [relPath]: content },
+          }))
+          get().pushToast({ tone: 'err', text: i18n.t('ide.conflictNotice'), code: 'conflict' })
+          return 'conflict'
+        }
+        set({ ideSavingPath: null } as Partial<T>)
+        notifyErr(pe)
+        return 'failed'
+      }
+    } finally {
+      if (!skipLock) inFlightSaves.delete(saveKey)
+    }
+  }
+
   return {
-    turnDiffBySession: {},
-    replyToBySession: {},
-    richAttachmentsBySession: {},
-    workspaceFilesByKey: {},
-    workspaceFilesErrorByKey: {},
-    ideOpenTabs: [],
-    ideActivePath: null,
-    ideContentByPath: {},
-    ideDraftsByPath: {},
-    ideShaByPath: {},
-    ideConflictByPath: {},
-    ideTruncatedByPath: {},
-    ideLoadingPath: null,
-    ideSavingPath: null,
-    ideJumpTarget: null,
+    turnDiffBySession: {}, replyToBySession: {}, richAttachmentsBySession: {},
+    workspaceFilesByKey: {}, workspaceFilesErrorByKey: {},
+    ideOpenTabs: [], ideActivePath: null, ideContentByPath: {}, ideDraftsByPath: {},
+    ideShaByPath: {}, ideByteLengthByPath: {}, ideConflictByPath: {},
+    ideCandidateBackupByPath: {}, ideFileErrorByPath: {}, ideTruncatedByPath: {},
+    ideLoadingPath: null, ideSavingPath: null, ideJumpTarget: null,
     workbenchTabs: readW3Storage<WorkbenchTab[]>('workbenchTabs', [{ id: 'wb-browser', kind: 'browser' }]),
     activeWorkbenchTabId: readW3Storage<string | null>('activeWorkbenchTabId', 'wb-browser'),
-    revertingHunkBySession: {},
-    pendingDiffAnnotationsBySession: {},
+    revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
 
-    setReplyTo: (sessionId, ref) => {
-      set((s) => ({ replyToBySession: { ...s.replyToBySession, [sessionId]: ref } }) as Partial<T>)
-    },
+    setReplyTo: (sessionId, ref) => set((s) => ({ replyToBySession: { ...s.replyToBySession, [sessionId]: ref } }) as Partial<T>),
 
     addRichAttachments: (sessionId, items) => {
       if (items.length === 0) return
-      set((s) => ({
-        richAttachmentsBySession: {
-          ...s.richAttachmentsBySession,
-          [sessionId]: [...(s.richAttachmentsBySession[sessionId] ?? []), ...items],
-        },
-      }) as Partial<T>)
+      set((s) => ({ richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [...(s.richAttachmentsBySession[sessionId] ?? []), ...items] } }) as Partial<T>)
       get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
     removeRichAttachment: (sessionId, id) => {
       const target = (get().richAttachmentsBySession[sessionId] ?? []).find((a) => a.id === id)
       if (target) revokeTrackedObjectUrl(target.previewDataUrl)
-      set((s) => ({
-        richAttachmentsBySession: {
-          ...s.richAttachmentsBySession,
-          [sessionId]: (s.richAttachmentsBySession[sessionId] ?? []).filter((a) => a.id !== id),
-        },
-      }) as Partial<T>)
+      set((s) => ({ richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: (s.richAttachmentsBySession[sessionId] ?? []).filter((a) => a.id !== id) } }) as Partial<T>)
       get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
@@ -157,253 +301,115 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       const nextSeq = (loadFilesSeqByKey.get(key) ?? 0) + 1
       loadFilesSeqByKey.set(key, nextSeq)
       try {
-        const res = await client.query({
-          op: 'list_workspace_files',
-          session_id: sessionId,
-          scope_id: scopeId,
-          rel_dir: relDir,
-          max_entries: 500,
-        })
-        if (
-          get().client !== client ||
-          reqEpoch !== workbenchEpoch ||
-          loadFilesSeqByKey.get(key) !== nextSeq
-        ) {
-          return []
-        }
+        const res = await client.query({ op: 'list_workspace_files', session_id: sessionId, scope_id: scopeId, rel_dir: relDir, max_entries: 500 })
+        if (get().client !== client || reqEpoch !== workbenchEpoch || loadFilesSeqByKey.get(key) !== nextSeq) return []
         if (res.op === 'workspace_files') {
           set((s) => {
-            const nextErrors: Record<string, ProtocolError | null> = {
-              ...s.workspaceFilesErrorByKey,
-              [key]: null,
-              [rootKey]: null,
-            }
+            const nextErrors: Record<string, ProtocolError | null> = { ...s.workspaceFilesErrorByKey, [key]: null, [rootKey]: null }
             for (const [errKey, errVal] of Object.entries(s.workspaceFilesErrorByKey)) {
-              if (errKey.startsWith(rootKey) && errVal?.code === 'unauthorized') {
-                nextErrors[errKey] = null
-              }
+              if (errKey.startsWith(rootKey) && errVal?.code === 'unauthorized') nextErrors[errKey] = null
             }
-            return {
-              workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries },
-              workspaceFilesErrorByKey: nextErrors,
-            } as Partial<T>
+            return { workspaceFilesByKey: { ...s.workspaceFilesByKey, [key]: res.entries }, workspaceFilesErrorByKey: nextErrors } as Partial<T>
           })
           return res.entries
         }
         return []
       } catch (err) {
-        if (
-          get().client !== client ||
-          reqEpoch !== workbenchEpoch ||
-          loadFilesSeqByKey.get(key) !== nextSeq
-        ) {
-          return []
-        }
+        if (get().client !== client || reqEpoch !== workbenchEpoch || loadFilesSeqByKey.get(key) !== nextSeq) return []
         const pe = normalizeProtocolError(err)
         if (pe.code === 'unauthorized') {
-          set((s) => ({
-            workspaceFilesErrorByKey: {
-              ...s.workspaceFilesErrorByKey,
-              [key]: pe,
-              [rootKey]: pe,
-            },
-          }) as Partial<T>)
-          // Handled inline in IdeEditorPane with friendly 7-locale re-authorization guidance.
+          set((s) => ({ workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe, [rootKey]: pe } }) as Partial<T>)
           return []
         }
-        set((s) => ({
-          workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe },
-        }) as Partial<T>)
+        set((s) => ({ workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe } }) as Partial<T>)
         notifyErr(pe)
         return []
       }
     },
 
-    openWorkspaceFile: async (sessionId, scopeId, relPath, line) => {
-      const client = get().client
-      const reqEpoch = workbenchEpoch
-      set({ ideLoadingPath: relPath } as Partial<T>)
-      try {
-        const res = await client.query({
-          op: 'read_workspace_file',
-          session_id: sessionId,
-          scope_id: scopeId,
-          rel_path: relPath,
-          max_bytes: 48 * 1024,
-        })
-        if (get().client !== client || reqEpoch !== workbenchEpoch) {
-          return false
-        }
-        if (res.op === 'workspace_file_content') {
-          const file = res.file
-          set((s) => ({
-            ideLoadingPath: null,
-            ideOpenTabs: s.ideOpenTabs.includes(file.rel_path) ? s.ideOpenTabs : [...s.ideOpenTabs, file.rel_path],
-            ideActivePath: file.rel_path,
-            ideContentByPath: { ...s.ideContentByPath, [file.rel_path]: file.content_utf8 },
-            ideShaByPath: { ...s.ideShaByPath, [file.rel_path]: file.sha256 },
-            ideTruncatedByPath: { ...s.ideTruncatedByPath, [file.rel_path]: file.truncated },
-            ideConflictByPath: { ...s.ideConflictByPath, [file.rel_path]: null },
-            ideJumpTarget: line
-              ? { path: file.rel_path, line, nonce: Math.max(Date.now(), (s.ideJumpTarget?.nonce ?? 0) + 1) }
-              : s.ideJumpTarget,
-          }) as Partial<T>)
-          get().openWorkbenchTab('ide')
-          return true
-        }
-        set({ ideLoadingPath: null } as Partial<T>)
-        return false
-      } catch (err) {
-        if (get().client !== client || reqEpoch !== workbenchEpoch) {
-          return false
-        }
-        const pe = normalizeProtocolError(err)
-        if (pe.code === 'unauthorized') {
-          set((s) => ({
-            ideLoadingPath: null,
-            workspaceFilesErrorByKey: {
-              ...s.workspaceFilesErrorByKey,
-              [`${scopeId}:`]: pe,
-            },
-          }) as Partial<T>)
-          return false
-        }
-        set({ ideLoadingPath: null } as Partial<T>)
-        notifyErr(pe)
-        return false
-      }
-    },
+    openWorkspaceFile: (sessionId, scopeId, relPath, line) => performOpenWorkspaceFile(sessionId, scopeId, relPath, line, false),
+    openWorkspaceFileChunked: (sessionId, scopeId, relPath, line) => performOpenWorkspaceFile(sessionId, scopeId, relPath, line, true),
 
     openVirtualPreviewFile: (virtualPath, content) => {
-      set((s) => ({
+      setExt((s) => ({
         ideOpenTabs: s.ideOpenTabs.includes(virtualPath) ? s.ideOpenTabs : [...s.ideOpenTabs, virtualPath],
         ideActivePath: virtualPath,
         ideContentByPath: { ...s.ideContentByPath, [virtualPath]: content },
+        ideByteLengthByPath: { ...s.ideByteLengthByPath, [virtualPath]: utf8Encoder.encode(content).byteLength },
         ideConflictByPath: { ...s.ideConflictByPath, [virtualPath]: null },
-      }) as Partial<T>)
+      }))
       get().openWorkbenchTab('ide')
     },
 
-    updateIdeDraft: (relPath, content) => {
-      set((s) => ({ ideDraftsByPath: { ...s.ideDraftsByPath, [relPath]: content } }) as Partial<T>)
+    updateIdeDraft: (relPath, content) => set((s) => ({ ideDraftsByPath: { ...s.ideDraftsByPath, [relPath]: content } }) as Partial<T>),
+
+    saveWorkspaceFile: (sessionId, scopeId, relPath) => performSaveWorkspaceFile(sessionId, scopeId, relPath, false),
+    saveWorkspaceFileChunked: (sessionId, scopeId, relPath) => performSaveWorkspaceFile(sessionId, scopeId, relPath, true),
+
+    reloadWorkspaceFilePreservingCandidate: async (sessionId, scopeId, relPath) => {
+      const candidate = getExt().ideDraftsByPath[relPath] ?? getExt().ideCandidateBackupByPath[relPath] ?? null
+      const ok = await performOpenWorkspaceFile(sessionId, scopeId, relPath, undefined, false)
+      if (!ok) return false
+      setExt((s) => {
+        const nextDrafts = { ...s.ideDraftsByPath }
+        delete nextDrafts[relPath]
+        return {
+          ideDraftsByPath: nextDrafts,
+          ideCandidateBackupByPath: { ...s.ideCandidateBackupByPath, [relPath]: candidate },
+          ideConflictByPath: { ...s.ideConflictByPath, [relPath]: null },
+        }
+      })
+      return true
     },
 
-    saveWorkspaceFile: async (sessionId, scopeId, relPath) => {
-      const state = get()
-      const isTruncated = Boolean(state.ideTruncatedByPath[relPath])
-      const expectedSha = state.ideShaByPath[relPath] ?? null
-      // Fail-closed guard (B1): never overwrite full files from truncated 48 KiB buffers or missing CAS SHA-256.
-      if (isTruncated || !expectedSha) {
-        get().pushToast({
-          tone: 'err',
-          text: i18n.t(isTruncated ? 'ide.truncatedReadonly' : 'ide.conflictNotice'),
-        })
-        return 'failed'
-      }
-      const content = state.ideDraftsByPath[relPath] ?? state.ideContentByPath[relPath] ?? ''
-      const client = state.client
-      const reqEpoch = workbenchEpoch
-      set({ ideSavingPath: relPath } as Partial<T>)
+    restoreIdeCandidate: (relPath) => {
+      const backup = getExt().ideCandidateBackupByPath[relPath]
+      if (backup != null) set((s) => ({ ideDraftsByPath: { ...s.ideDraftsByPath, [relPath]: backup } }) as Partial<T>)
+    },
+
+    dismissIdeCandidateBackup: (relPath) => setExt((s) => ({ ideCandidateBackupByPath: { ...s.ideCandidateBackupByPath, [relPath]: null } })),
+
+    forceReapplyIdeCandidate: async (sessionId, scopeId, relPath) => {
+      const saveKey = `${scopeId}:${relPath}`
+      if (inFlightSaves.has(saveKey)) return 'failed'
+      inFlightSaves.add(saveKey)
       try {
-        const res = await client.command({
-          op: 'write_workspace_file',
-          session_id: sessionId,
-          scope_id: scopeId,
-          rel_path: relPath,
-          content_utf8: content,
-          expected_sha256: expectedSha,
-        })
-        if (get().client !== client || reqEpoch !== workbenchEpoch) {
-          return 'failed'
-        }
-        if (res.op === 'workspace_file_written') {
-          set((s) => {
-            const nextDrafts = { ...s.ideDraftsByPath }
-            delete nextDrafts[relPath]
-            return {
-              ideSavingPath: null,
-              ideContentByPath: { ...s.ideContentByPath, [relPath]: content },
-              ideDraftsByPath: nextDrafts,
-              ideShaByPath: { ...s.ideShaByPath, [relPath]: res.result.sha256 },
-              ideConflictByPath: { ...s.ideConflictByPath, [relPath]: null },
-            } as Partial<T>
-          })
-          get().pushToast({ tone: 'ok', text: i18n.t('ide.savedToast', { path: relPath }) })
-          return 'saved'
-        }
-        set({ ideSavingPath: null } as Partial<T>)
-        return 'failed'
-      } catch (err) {
-        if (get().client !== client || reqEpoch !== workbenchEpoch) {
-          return 'failed'
-        }
-        const pe = normalizeProtocolError(err)
-        if (pe.code === 'unauthorized') {
-          set((s) => ({
-            ideSavingPath: null,
-            workspaceFilesErrorByKey: {
-              ...s.workspaceFilesErrorByKey,
-              [`${scopeId}:`]: pe,
-            },
-          }) as Partial<T>)
-          return 'failed'
-        }
-        if (pe.code === 'conflict') {
-          set((s) => ({
-            ideSavingPath: null,
-            ideConflictByPath: { ...s.ideConflictByPath, [relPath]: i18n.t('ide.conflictNotice') },
-          }) as Partial<T>)
-          get().pushToast({ tone: 'err', text: i18n.t('ide.conflictNotice'), code: 'conflict' })
-          return 'conflict'
-        }
-        set({ ideSavingPath: null } as Partial<T>)
-        notifyErr(pe)
-        return 'failed'
-      }
+        const candidate = getExt().ideDraftsByPath[relPath] ?? getExt().ideCandidateBackupByPath[relPath]
+        if (candidate == null) return 'failed'
+        const client = get().client
+        const reqEpoch = workbenchEpoch
+        const refreshed = await performOpenWorkspaceFile(sessionId, scopeId, relPath, undefined, false)
+        if (!refreshed || get().client !== client || reqEpoch !== workbenchEpoch) return 'failed'
+        set((s) => ({ ideDraftsByPath: { ...s.ideDraftsByPath, [relPath]: candidate } }) as Partial<T>)
+        return await performSaveWorkspaceFile(sessionId, scopeId, relPath, false, true)
+      } finally { inFlightSaves.delete(saveKey) }
     },
 
     closeIdeTab: (relPath) => {
       set((s) => {
         const nextTabs = s.ideOpenTabs.filter((p) => p !== relPath)
-        const nextActive = s.ideActivePath === relPath ? nextTabs[nextTabs.length - 1] ?? null : s.ideActivePath
-        return { ideOpenTabs: nextTabs, ideActivePath: nextActive } as Partial<T>
+        return { ideOpenTabs: nextTabs, ideActivePath: s.ideActivePath === relPath ? nextTabs[nextTabs.length - 1] ?? null : s.ideActivePath } as Partial<T>
       })
     },
 
     revealWorkspaceFile: async (sessionId, scopeId, relPath) => {
       const client = get().client
-      if (!client.revealInFinder) {
-        get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') })
-        return false
-      }
+      if (!client.revealInFinder) { get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') }); return false }
       try {
         await client.revealInFinder({ sessionId, scopeId, relPath })
-        if (client.mode === 'demo') {
-          get().pushToast({ tone: 'info', text: i18n.t('ide.revealDemoToast', { path: relPath }) })
-        }
+        if (client.mode === 'demo') get().pushToast({ tone: 'info', text: i18n.t('ide.revealDemoToast', { path: relPath }) })
         return true
-      } catch (err) {
-        notifyErr(err)
-        return false
-      }
+      } catch (err) { notifyErr(err); return false }
     },
 
     openWorkspaceFileWith: async (sessionId, scopeId, relPath) => {
       const client = get().client
-      if (!client.openWith) {
-        get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') })
-        return false
-      }
+      if (!client.openWith) { get().pushToast({ tone: 'info', text: i18n.t('ide.desktopOnlyAction') }); return false }
       try {
         await client.openWith({ sessionId, scopeId, relPath })
-        if (client.mode === 'demo') {
-          get().pushToast({ tone: 'info', text: i18n.t('ide.openWithDemoToast', { path: relPath }) })
-        }
+        if (client.mode === 'demo') get().pushToast({ tone: 'info', text: i18n.t('ide.openWithDemoToast', { path: relPath }) })
         return true
-      } catch (err) {
-        notifyErr(err)
-        return false
-      }
+      } catch (err) { notifyErr(err); return false }
     },
 
     setIdeActivePath: (relPath) => set({ ideActivePath: relPath } as Partial<T>),
@@ -412,58 +418,33 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       const client = get().client
       try {
         const res = await client.query({ op: 'get_turn_diff', session_id: sessionId, turn_id: turnId })
-        if (get().client !== client) return null
-        if (res.op === 'turn_diff') {
-          set((s) => ({ turnDiffBySession: { ...s.turnDiffBySession, [sessionId]: res.diff } }) as Partial<T>)
-          return res.diff
-        }
-        return null
-      } catch (err) {
-        if (get().client === client) notifyErr(err)
-        return null
-      }
+        if (get().client !== client || res.op !== 'turn_diff') return null
+        set((s) => ({ turnDiffBySession: { ...s.turnDiffBySession, [sessionId]: res.diff } }) as Partial<T>)
+        return res.diff
+      } catch (err) { if (get().client === client) notifyErr(err); return null }
     },
 
     revertTurnCheckpoint: async (sessionId, turnId) => {
       const client = get().client
       try {
         const res = await client.command({ op: 'revert_turn_checkpoint', session_id: sessionId, turn_id: turnId })
-        if (get().client !== client) return false
-        if (res.op === 'turn_checkpoint_reverted') {
-          get().pushToast({ tone: 'ok', text: i18n.t('diff.revertedToast', { count: res.reverted_files.length }) })
-          return true
-        }
-        return false
-      } catch (err) {
-        if (get().client === client) notifyErr(err)
-        return false
-      }
+        if (get().client !== client || res.op !== 'turn_checkpoint_reverted') return false
+        get().pushToast({ tone: 'ok', text: i18n.t('diff.revertedToast', { count: res.reverted_files.length }) })
+        return true
+      } catch (err) { if (get().client === client) notifyErr(err); return false }
     },
 
     revertTurnHunk: async (sessionId, turnId, relPath, hunkIndex, expectedSha256) => {
       if (get().revertingHunkBySession[sessionId]) return 'failed'
       const client = get().client
-      const hunkKey = `${relPath}:${hunkIndex}`
-      set((s) => ({
-        revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: hunkKey },
-      }) as Partial<T>)
+      set((s) => ({ revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: `${relPath}:${hunkIndex}` } }) as Partial<T>)
       try {
-        const res = await client.command({
-          op: 'revert_turn_hunk',
-          session_id: sessionId,
-          turn_id: turnId,
-          rel_path: relPath,
-          hunk_index: hunkIndex,
-          expected_sha256: expectedSha256,
-        })
+        const res = await client.command({ op: 'revert_turn_hunk', session_id: sessionId, turn_id: turnId, rel_path: relPath, hunk_index: hunkIndex, expected_sha256: expectedSha256 })
+        if (get().client !== client || res.op !== 'turn_hunk_reverted') return 'failed'
+        await get().loadTurnDiff(sessionId, turnId)
         if (get().client !== client) return 'failed'
-        if (res.op === 'turn_hunk_reverted') {
-          await get().loadTurnDiff(sessionId, turnId)
-          if (get().client !== client) return 'failed'
-          get().pushToast({ tone: 'ok', text: i18n.t('diff.hunkRevertedToast', { path: relPath }) })
-          return 'reverted'
-        }
-        return 'failed'
+        get().pushToast({ tone: 'ok', text: i18n.t('diff.hunkRevertedToast', { path: relPath }) })
+        return 'reverted'
       } catch (err) {
         if (get().client !== client) return 'failed'
         const pe = normalizeProtocolError(err)
@@ -475,172 +456,84 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         notifyErr(pe)
         return 'failed'
       } finally {
-        if (get().client === client) {
-          set((s) => ({
-            revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: null },
-          }) as Partial<T>)
-        }
+        if (get().client === client) set((s) => ({ revertingHunkBySession: { ...s.revertingHunkBySession, [sessionId]: null } }) as Partial<T>)
       }
     },
 
     addDiffAnnotation: (sessionId, ref) => {
-      const existing = get().pendingDiffAnnotationsBySession[sessionId] ?? []
-      const validated = validateDiffAnnotationRef(ref, existing.length)
+      const validated = validateDiffAnnotationRef(ref, (get().pendingDiffAnnotationsBySession[sessionId] ?? []).length)
       if (!validated.ok) return validated
       diffAnnSeq += 1
-      const item: PendingDiffAnnotation = {
-        id: `dann_${Date.now()}_${diffAnnSeq}`,
-        ref: validated.normalized,
-      }
-      set((s) => ({
-        pendingDiffAnnotationsBySession: {
-          ...s.pendingDiffAnnotationsBySession,
-          [sessionId]: [...(s.pendingDiffAnnotationsBySession[sessionId] ?? []), item],
-        },
-      }) as Partial<T>)
+      const item: PendingDiffAnnotation = { id: `dann_${Date.now()}_${diffAnnSeq}`, ref: validated.normalized }
+      set((s) => ({ pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [...(s.pendingDiffAnnotationsBySession[sessionId] ?? []), item] } }) as Partial<T>)
       return { ok: true, item }
     },
 
-    removeDiffAnnotation: (sessionId, id) => {
-      set((s) => ({
-        pendingDiffAnnotationsBySession: {
-          ...s.pendingDiffAnnotationsBySession,
-          [sessionId]: (s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter((a) => a.id !== id),
-        },
-      }) as Partial<T>)
-    },
+    removeDiffAnnotation: (sessionId, id) =>
+      set((s) => ({ pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: (s.pendingDiffAnnotationsBySession[sessionId] ?? []).filter((a) => a.id !== id) } }) as Partial<T>),
 
-    clearDiffAnnotations: (sessionId) => {
-      set((s) => ({
-        pendingDiffAnnotationsBySession: {
-          ...s.pendingDiffAnnotationsBySession,
-          [sessionId]: [],
-        },
-      }) as Partial<T>)
-    },
+    clearDiffAnnotations: (sessionId) => set((s) => ({ pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [] } }) as Partial<T>),
 
     resetWorkbenchTransient: () => {
-      workbenchEpoch += 1
-      loadFilesSeqByKey.clear()
-      set({
-        workspaceFilesErrorByKey: {},
-        revertingHunkBySession: {},
-        pendingDiffAnnotationsBySession: {},
-        turnDiffBySession: {},
-      } as Partial<T>)
+      workbenchEpoch += 1; openFileSeq += 1; loadFilesSeqByKey.clear(); inFlightSaves.clear()
+      setExt({
+        workspaceFilesErrorByKey: {}, revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
+        turnDiffBySession: {}, ideByteLengthByPath: {}, ideCandidateBackupByPath: {}, ideFileErrorByPath: {},
+      })
     },
 
     compactSessionContext: async (sessionId, focusHint = null) => {
       try {
         const trimmedHint = focusHint?.trim() ? focusHint.trim() : null
-        const res = await get().client.command({
-          op: 'compact_session_context',
-          session_id: sessionId,
-          ...(trimmedHint ? { focus_hint: trimmedHint } : {}),
+        const res = await get().client.command({ op: 'compact_session_context', session_id: sessionId, ...(trimmedHint ? { focus_hint: trimmedHint } : {}) })
+        if (res.op !== 'session_context_compacted') return false
+        set((s) => {
+          const snap = s.snapshots[sessionId]
+          return snap ? ({ snapshots: { ...s.snapshots, [sessionId]: { ...snap, context_usage: res.after } } } as Partial<T>) : (s as Partial<T>)
         })
-        if (res.op === 'session_context_compacted') {
-          // Immediately reflect authoritative compacted usage, then trigger guarded LoadSession refresh.
-          set((s) => {
-            const snap = s.snapshots[sessionId]
-            if (!snap) return s as Partial<T>
-            return {
-              snapshots: {
-                ...s.snapshots,
-                [sessionId]: { ...snap, context_usage: res.after },
-              },
-            } as Partial<T>
-          })
-          void get().refreshSessionSnapshot(sessionId)
-          get().pushToast({
-            tone: 'ok',
-            text: i18n.t('chat.compactedToast', {
-              before: Math.round(res.before.used_tokens / 1000),
-              after: Math.round(res.after.used_tokens / 1000),
-            }),
-          })
-          return true
-        }
-        return false
-      } catch (err) {
-        notifyErr(err)
-        return false
-      }
+        void get().refreshSessionSnapshot(sessionId)
+        get().pushToast({ tone: 'ok', text: i18n.t('chat.compactedToast', { before: Math.round(res.before.used_tokens / 1000), after: Math.round(res.after.used_tokens / 1000) }) })
+        return true
+      } catch (err) { notifyErr(err); return false }
     },
 
     setContextPolicy: async (sessionId, autoCompactThresholdPct = null, workingBudgetTokens = null) => {
       try {
-        const res = await get().client.command({
-          op: 'set_context_policy',
-          session_id: sessionId,
-          auto_compact_threshold_pct: autoCompactThresholdPct,
-          working_budget_tokens: workingBudgetTokens,
+        const res = await get().client.command({ op: 'set_context_policy', session_id: sessionId, auto_compact_threshold_pct: autoCompactThresholdPct, working_budget_tokens: workingBudgetTokens })
+        if (res.op !== 'context_policy_updated') return false
+        set((s) => {
+          const snap = s.snapshots[sessionId]
+          if (!snap) return s as Partial<T>
+          const prevUsage = snap.context_usage ?? { used_tokens: 0, window_tokens: 0 }
+          return { snapshots: { ...s.snapshots, [sessionId]: { ...snap, context_usage: { ...prevUsage, auto_compact_threshold_pct: res.auto_compact_threshold_pct ?? null, working_budget_tokens: res.working_budget_tokens ?? null } } } } as Partial<T>
         })
-        if (res.op === 'context_policy_updated') {
-          set((s) => {
-            const snap = s.snapshots[sessionId]
-            if (!snap) return s as Partial<T>
-            const prevUsage = snap.context_usage ?? { used_tokens: 0, window_tokens: 0 }
-            return {
-              snapshots: {
-                ...s.snapshots,
-                [sessionId]: {
-                  ...snap,
-                  context_usage: {
-                    ...prevUsage,
-                    auto_compact_threshold_pct: res.auto_compact_threshold_pct ?? null,
-                    working_budget_tokens: res.working_budget_tokens ?? null,
-                  },
-                },
-              },
-            } as Partial<T>
-          })
-          return true
-        }
-        return false
-      } catch (err) {
-        notifyErr(err)
-        return false
-      }
+        return true
+      } catch (err) { notifyErr(err); return false }
     },
 
     handoffSession: async (sessionId, focusHint = null) => {
       try {
         const trimmedHint = focusHint?.trim() ? focusHint.trim() : null
-        const res = await get().client.command({
-          op: 'handoff_session',
-          command_id: nextW3CommandId('handoff'),
-          session_id: sessionId,
-          focus_hint: trimmedHint,
-        })
-        if (res.op === 'session_handed_off') {
-          set((s) => ({
-            sessions: [res.summary, ...s.sessions.filter((x) => x.session_id !== res.summary.session_id)],
-          }) as Partial<T>)
-          await get().selectSession(res.summary.session_id)
-          get().pushToast({ tone: 'ok', text: i18n.t('contextWindow.handoffToast', { title: res.summary.title }) })
-          return res.summary
-        }
-        return null
-      } catch (err) {
-        notifyErr(err)
-        return null
-      }
+        const res = await get().client.command({ op: 'handoff_session', command_id: nextW3CommandId('handoff'), session_id: sessionId, focus_hint: trimmedHint })
+        if (res.op !== 'session_handed_off') return null
+        set((s) => ({ sessions: [res.summary, ...s.sessions.filter((x) => x.session_id !== res.summary.session_id)] }) as Partial<T>)
+        await get().selectSession(res.summary.session_id)
+        get().pushToast({ tone: 'ok', text: i18n.t('contextWindow.handoffToast', { title: res.summary.title }) })
+        return res.summary
+      } catch (err) { notifyErr(err); return null }
     },
 
-    reviewProposedPlan: async (sessionId, planId, approved, revisionNote = null) => {
+    reviewProposedPlan: async (sessionId, planId, approved, revisionNote = null, transitionToMode?: SessionPermissionMode | null) => {
       try {
-        const res = await get().client.command({
-          op: 'review_proposed_plan',
-          session_id: sessionId,
-          plan_id: planId,
-          approved,
-          revision_note: revisionNote,
-        })
+        const client = get().client
+        const payload = {
+          op: 'review_proposed_plan' as const, session_id: sessionId, plan_id: planId,
+          approved, revision_note: revisionNote, ...(approved && transitionToMode ? { transition_to_mode: transitionToMode } : {}),
+        }
+        const needsNative = approved && (transitionToMode === 'workspace_auto' || transitionToMode === 'full_autonomy')
+        const res = needsNative && client.mode === 'tauri' && client.nativeCommand ? await client.nativeCommand(payload) : await client.command(payload)
         return res.op === 'proposed_plan_reviewed'
-      } catch (err) {
-        notifyErr(err)
-        return false
-      }
+      } catch (err) { notifyErr(err); return false }
     },
 
     openWorkbenchTab: (kind, title) => {
@@ -649,8 +542,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         if (existing) {
           if (title && existing.title !== title) {
             const nextTabs = s.workbenchTabs.map((tb) => (tb.id === existing.id ? { ...tb, title } : tb))
-            writeW3Storage('workbenchTabs', nextTabs)
-            writeW3Storage('activeWorkbenchTabId', existing.id)
+            writeW3Storage('workbenchTabs', nextTabs); writeW3Storage('activeWorkbenchTabId', existing.id)
             return { workbenchTabs: nextTabs, activeWorkbenchTabId: existing.id, sidecarOpen: true } as Partial<T>
           }
           writeW3Storage('activeWorkbenchTabId', existing.id)
@@ -659,29 +551,23 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         const activeTab = s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId)
         if (activeTab && activeTab.kind === 'launcher' && kind !== 'launcher') {
           const nextTabs = s.workbenchTabs.map((tb) => (tb.id === activeTab.id ? { ...tb, kind, title } : tb))
-          writeW3Storage('workbenchTabs', nextTabs)
-          writeW3Storage('activeWorkbenchTabId', activeTab.id)
+          writeW3Storage('workbenchTabs', nextTabs); writeW3Storage('activeWorkbenchTabId', activeTab.id)
           return { workbenchTabs: nextTabs, activeWorkbenchTabId: activeTab.id, sidecarOpen: true } as Partial<T>
         }
         const newTab: WorkbenchTab = { id: `wb-${kind}-${Date.now()}`, kind, title }
         const nextTabs = [...s.workbenchTabs, newTab]
-        writeW3Storage('workbenchTabs', nextTabs)
-        writeW3Storage('activeWorkbenchTabId', newTab.id)
+        writeW3Storage('workbenchTabs', nextTabs); writeW3Storage('activeWorkbenchTabId', newTab.id)
         return { workbenchTabs: nextTabs, activeWorkbenchTabId: newTab.id, sidecarOpen: true } as Partial<T>
       })
     },
 
-    activateWorkbenchTab: (id) => {
-      writeW3Storage('activeWorkbenchTabId', id)
-      set({ activeWorkbenchTabId: id } as Partial<T>)
-    },
+    activateWorkbenchTab: (id) => { writeW3Storage('activeWorkbenchTabId', id); set({ activeWorkbenchTabId: id } as Partial<T>) },
 
     closeWorkbenchTab: (id) => {
       set((s) => {
         const nextTabs = s.workbenchTabs.filter((tb) => tb.id !== id)
         const nextActive = s.activeWorkbenchTabId === id ? nextTabs[nextTabs.length - 1]?.id ?? null : s.activeWorkbenchTabId
-        writeW3Storage('workbenchTabs', nextTabs)
-        writeW3Storage('activeWorkbenchTabId', nextActive)
+        writeW3Storage('workbenchTabs', nextTabs); writeW3Storage('activeWorkbenchTabId', nextActive)
         return { workbenchTabs: nextTabs, activeWorkbenchTabId: nextActive } as Partial<T>
       })
     },

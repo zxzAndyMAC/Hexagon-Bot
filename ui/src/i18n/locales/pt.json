@@ -253,7 +253,8 @@
     "editBranchHint": "Cria uma nova ramificação; o histórico original permanece intacto.",
     "forkFromHere": "Bifurcar daqui",
     "retryLastTurn": "Tentar novamente último turno",
-    "retryLastTurnHint": "O último turno não foi concluído. Tentar novamente a partir da sua última mensagem?"
+    "retryLastTurnHint": "O último turno não foi concluído. Tentar novamente a partir da sua última mensagem?",
+    "jumpToBottom": "Ir para o final"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -816,7 +817,11 @@
     "oscRunning": "Status do comando: {{status}}",
     "backpressureWarn": "Saída truncada sob alta carga ({{bytes}} descartados)",
     "emptyOutput": "Terminal pronto. Digite um comando abaixo para ver a saída em tempo real.",
-    "oscCompleted": "Comando concluído"
+    "oscCompleted": "Comando concluído",
+    "tabLabel": "Terminal",
+    "tabsLabel": "Abas do terminal",
+    "newTab": "Nova aba de terminal",
+    "closeTab": "Fechar aba do terminal"
   },
   "recovery": {
     "bannerTitle": "Uma ação interrompida precisa da sua confirmação",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "Mostrar no Finder",
     "reauthTitle": "Reautorização do espaço de trabalho necessária",
     "reauthDesc": "A autorização do espaço de trabalho precisa ser reconfirmada ou a pasta foi movida. Selecione novamente a pasta para explorar e editar arquivos.",
-    "reauthBtn": "Reautorizar espaço de trabalho"
+    "reauthBtn": "Reautorizar espaço de trabalho",
+    "fileTooLarge": "O arquivo excede o limite de 2 MiB do editor integrado e não pode ser aberto nem salvo aqui.",
+    "largeFilePlainMode": "Modo texto simples (arquivo grande)",
+    "largeFileHint": "Destaque de sintaxe pausado acima de 256 KiB",
+    "copyCandidate": "Copiar minhas edições",
+    "forceReapplySave": "Forçar salvamento",
+    "candidateCopiedToast": "Edições copiadas para a área de transferência",
+    "candidatePreservedNotice": "Versão mais recente carregada do disco. Suas edições anteriores foram preservadas.",
+    "restoreCandidate": "Restaurar minhas edições"
   },
   "keepAwake": {
     "title": "Manter ativo",

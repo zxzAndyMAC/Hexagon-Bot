@@ -253,7 +253,8 @@
     "editBranchHint": "Creates a new branch; original history stays intact.",
     "forkFromHere": "Fork from here",
     "retryLastTurn": "Retry last turn",
-    "retryLastTurnHint": "The last turn did not finish. Retry from your last message?"
+    "retryLastTurnHint": "The last turn did not finish. Retry from your last message?",
+    "jumpToBottom": "Jump to latest"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -816,7 +817,11 @@
     "oscRunning": "Command status: {{status}}",
     "backpressureWarn": "Output truncated under heavy load ({{bytes}} dropped)",
     "emptyOutput": "Terminal ready. Enter a command below to stream output.",
-    "oscCompleted": "Command finished"
+    "oscCompleted": "Command finished",
+    "tabLabel": "Terminal",
+    "tabsLabel": "Terminal tabs",
+    "newTab": "New terminal tab",
+    "closeTab": "Close terminal tab"
   },
   "recovery": {
     "bannerTitle": "Interrupted action needs your confirmation",
@@ -1128,7 +1133,15 @@
     "revealInFinder": "Reveal in Finder",
     "reauthTitle": "Workspace authorization needed",
     "reauthDesc": "Workspace authorization needs to be re-confirmed or the folder moved. Re-select the folder to browse and edit files.",
-    "reauthBtn": "Re-authorize workspace"
+    "reauthBtn": "Re-authorize workspace",
+    "fileTooLarge": "File exceeds the 2 MiB built-in editor limit and cannot be opened or saved here.",
+    "largeFilePlainMode": "Large-file plain mode",
+    "largeFileHint": "Syntax highlighting paused above 256 KiB for smooth editing",
+    "copyCandidate": "Copy my edits",
+    "forceReapplySave": "Force save my edits",
+    "candidateCopiedToast": "Copied your edits to clipboard",
+    "candidatePreservedNotice": "Loaded latest file from disk. Your previous edits are preserved.",
+    "restoreCandidate": "Restore my edits"
   },
   "keepAwake": {
     "title": "Keep Awake",
