@@ -513,6 +513,7 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
           daemonInstanceEpoch: res.daemon_instance_epoch,
         } as Partial<T>)
         void get().refreshW3Core()
+        void get().refreshActiveRuns()
         get().pushToast({ tone: 'ok', text: i18n.t('diagnostics.restartSuccessToast') })
         restartStageTimer = setTimeout(() => {
           restartStageTimer = null

@@ -16,7 +16,9 @@ import type {
   Sha256Hex,
   StreamPayload,
   StreamTopic,
+  SttEngineId,
   SubscriptionId,
+  VoiceTranscriptionResult,
   WorkspaceScope,
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
@@ -272,6 +274,47 @@ export interface BackendLoginEventHandlers {
   onExit: (ev: BackendLoginExitEvent) => void
 }
 
+/** Wave 3.4B `hex_voice_start_capture({})` acknowledgement matching `voice.rs::VoiceCaptureStarted`. */
+export interface VoiceCaptureStarted {
+  started: boolean
+  sample_rate_hz: number
+  max_duration_ms: SafeU64
+}
+
+/** Wave 3.4B `hex://voice-level` event payload matching `voice.rs::VoiceLevelEvent`. */
+export interface VoiceLevelEvent {
+  rms: number
+  elapsed_ms: SafeU64
+}
+
+/** Wave 3.4B `hex_voice_stop_and_transcribe` args matching `voice.rs::StopAndTranscribeArgs`. */
+export interface VoiceStopAndTranscribeArgs {
+  sessionId?: SessionId | null
+  workspaceScopeId?: WorkspaceScopeId | null
+  engineId: SttEngineId
+  languageHint?: string | null
+  aiPolish: boolean
+}
+
+export type VoiceLevelHandler = (event: VoiceLevelEvent) => void
+
+export type ArtifactExportKind = 'html' | 'svg' | 'png' | 'md' | 'csv' | 'json'
+export type ArtifactExportEncoding = 'utf8' | 'base64'
+
+/** Wave 3.4B `hex_export_artifact` args matching `invoke.rs::ExportArtifactArgs`. */
+export interface ExportArtifactArgs {
+  kind: ArtifactExportKind
+  filenameSuggested: string
+  content: string
+  encoding?: ArtifactExportEncoding
+}
+
+/** Wave 3.4B `hex_export_artifact` result matching `invoke.rs::ExportArtifactResult`. */
+export interface ExportArtifactResult {
+  saved: boolean
+  byte_len: SafeU64
+}
+
 export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
 export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
 export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
@@ -314,6 +357,13 @@ export interface HexClient {
   subscribeBackendLoginEvents?(handlers: BackendLoginEventHandlers): Promise<() => void>
   /** Stage 1 validated HTTPS external browser open (`hex_open_external_https({ href })`). */
   openExternalHttps?(url: string): Promise<void>
+  /** Wave 3.4B native zero-JS-audio voice capture & transcription invokes (`hex_voice_*` + `hex://voice-level`). */
+  startVoiceCapture?(): Promise<VoiceCaptureStarted>
+  stopAndTranscribeVoice?(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult>
+  cancelVoiceCapture?(): Promise<void>
+  subscribeVoiceLevel?(handler: VoiceLevelHandler): Promise<() => void>
+  /** Wave 3.4B native 0600 atomic artifact export (`hex_export_artifact`). */
+  exportArtifact?(args: ExportArtifactArgs): Promise<ExportArtifactResult>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,

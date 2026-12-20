@@ -5,8 +5,9 @@
 // - Lazy-loads IdeEditorPane via React.lazy to preserve the ~35MB idle footprint.
 import { Suspense, lazy } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Code2, GitBranch, GitCompare, Globe, Plus, Terminal, X } from 'lucide-react'
+import { Code2, FileCode2, GitBranch, GitCompare, Globe, Plus, Terminal, X } from 'lucide-react'
 import { useAppStore, type WorkbenchTabKind } from '@/store'
+import { ArtifactPreviewPane } from '@/components/artifacts/ArtifactPreviewPane'
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
 import { DiffWorkbenchPane } from '@/components/views/DiffWorkbenchPane'
 import { WorktreeGitHubPanel } from '@/components/views/WorktreeGitHubPanel'
@@ -20,6 +21,7 @@ const TAB_META: Record<Exclude<WorkbenchTabKind, 'launcher'>, { icon: typeof Glo
   browser: { icon: Globe, labelKey: 'workbench.tabBrowser', descKey: 'workbench.descBrowser' },
   worktree: { icon: GitBranch, labelKey: 'workbench.tabWorktree', descKey: 'workbench.descWorktree' },
   terminal: { icon: Terminal, labelKey: 'workbench.tabTerminal', descKey: 'workbench.descTerminal' },
+  artifact: { icon: FileCode2, labelKey: 'workbench.tabArtifact', descKey: 'workbench.descArtifact' },
 }
 
 export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTrafficLights?: boolean } = {}) {
@@ -183,6 +185,8 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
           </Suspense>
         ) : activeTab.kind === 'diff' ? (
           <DiffWorkbenchPane />
+        ) : activeTab.kind === 'artifact' ? (
+          <ArtifactPreviewPane />
         ) : activeTab.kind === 'worktree' ? (
           <div className="h-full overflow-auto p-4">
             {workspace.kind === 'git_repo' ? (

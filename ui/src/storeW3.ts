@@ -15,6 +15,9 @@ import { createWorkspacePolicySlice } from './stores/workspacePolicySlice'
 import { createUpgradeOpsSlice } from './stores/upgradeOpsSlice'
 import { createSettingsOpsSlice } from './stores/settingsOpsSlice'
 import { createSlashCommandsSlice } from './stores/slashCommandsSlice'
+import { createVoiceSlice } from './stores/voiceSlice'
+import { createActiveRunsSlice } from './stores/activeRunsSlice'
+import { createArtifactsSlice } from './stores/artifactsSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
 export type { SplitLayoutMode, SplitPaneSlice } from './stores/splitPaneSlice'
@@ -32,6 +35,9 @@ export type {
 } from './stores/upgradeOpsSlice'
 export type { EcosystemImportSummary, SettingsOpsSlice } from './stores/settingsOpsSlice'
 export type { SlashCommandsSlice } from './stores/slashCommandsSlice'
+export type { VoiceCapturePhase, VoiceInsertionOutcome, VoiceReversiblePolish, VoiceSlice } from './stores/voiceSlice'
+export type { ActiveRunsSlice } from './stores/activeRunsSlice'
+export type { ArtifactItem, ArtifactKind, ArtifactsSlice, ArtifactViewMode, OpenArtifactInput } from './stores/artifactsSlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,
@@ -47,7 +53,6 @@ export type {
   SessionControlSlice,
   SessionSortMode,
   SettingsTab,
-  VoiceConfig,
   W3Slice,
   W3SliceHost,
   WorkbenchTab,
@@ -75,6 +80,9 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createUpgradeOpsSlice(set, get),
     ...createSettingsOpsSlice(set, get),
     ...createSlashCommandsSlice(set, get),
+    ...createVoiceSlice(set, get),
+    ...createActiveRunsSlice(set, get),
+    ...createArtifactsSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client

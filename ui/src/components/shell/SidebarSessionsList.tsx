@@ -6,9 +6,9 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
   Archive, ArchiveRestore, ArrowUpDown, Check, ChevronDown, ChevronRight,
-  Download, Pencil, Pin, PinOff, Search, Trash2, Zap,
+  Download, Pencil, Pin, PinOff, Search, Square, Trash2, Zap,
 } from 'lucide-react'
-import type { SessionSummary } from '@hexagon/protocol-ts'
+import type { ActiveRunEntry, SessionSummary } from '@hexagon/protocol-ts'
 import { useAppStore, type SessionSortMode } from '@/store'
 import { bindingFor, formatBinding } from '@/keymap'
 import { buildProjectDisplayNameMap, buildUnifiedProjectItems } from '@/lib/projectsModel'
@@ -57,6 +57,9 @@ export function SidebarSessionsList() {
   const setSearchModalOpen = useAppStore((s) => s.setSearchModalOpen)
   const downloadSessionMarkdown = useAppStore((s) => s.downloadSessionMarkdown)
   const deleteSession = useAppStore((s) => s.deleteSession)
+  const activeRuns = useAppStore((s) => s.activeRuns)
+  const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
+  const stopActiveRun = useAppStore((s) => s.stopActiveRun)
 
   const [sortOpen, setSortOpen] = useState(false)
   const [sortPos, setSortPos] = useState<CSSProperties | null>(null)
@@ -64,8 +67,31 @@ export function SidebarSessionsList() {
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameText, setRenameText] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<SessionSummary | null>(null)
+  const [confirmStopSessionId, setConfirmStopSessionId] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const sortAnchorRef = useRef<HTMLButtonElement | null>(null)
   const sortPopRef = useRef<HTMLDivElement | null>(null)
+
+  const activeRunBySession = useMemo(() => {
+    const map = new Map<string, ActiveRunEntry>()
+    for (const run of activeRuns) {
+      if (!map.has(run.session_id)) map.set(run.session_id, run)
+    }
+    return map
+  }, [activeRuns])
+
+  useEffect(() => {
+    if (activeRuns.length === 0) return
+    const timer = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [activeRuns.length])
+
+  const formatRunElapsed = (startedAtMs: number): string => {
+    const secs = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000))
+    const mins = Math.floor(secs / 60)
+    const rem = secs % 60
+    return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`
+  }
 
   useLayoutEffect(() => {
     if (!sortOpen) return
@@ -157,7 +183,7 @@ export function SidebarSessionsList() {
       const singleBot: SessionSummary[] = []
       const instant: SessionSummary[] = []
       for (const s of list) {
-        if (s.is_running) active.push(s)
+        if (s.is_running || activeRunBySession.has(s.session_id)) active.push(s)
         else if (s.is_instant) instant.push(s)
         else if (s.target.kind === 'group_chat') groupChats.push(s)
         else if (s.workspace.kind === 'unbound') instant.push(s)
@@ -185,15 +211,19 @@ export function SidebarSessionsList() {
       }
       return [...buckets.values()].map((b) => ({ ...b, items: sortPinnedRecent(b.items) }))
     }
-    const running = sortPinnedRecent(list.filter((s) => s.is_running))
-    const pinned = sortPinnedRecent(list.filter((s) => !s.is_running && (Boolean(s.pinned) || pinnedSet.has(s.session_id))))
-    const idle = sortPinnedRecent(list.filter((s) => !s.is_running && !s.pinned && !pinnedSet.has(s.session_id)))
+    const running = sortPinnedRecent(list.filter((s) => s.is_running || activeRunBySession.has(s.session_id)))
+    const pinned = sortPinnedRecent(
+      list.filter((s) => !s.is_running && !activeRunBySession.has(s.session_id) && (Boolean(s.pinned) || pinnedSet.has(s.session_id))),
+    )
+    const idle = sortPinnedRecent(
+      list.filter((s) => !s.is_running && !activeRunBySession.has(s.session_id) && !s.pinned && !pinnedSet.has(s.session_id)),
+    )
     return [
       { key: 'st:running', label: t('sessions.statusRunning'), items: running, collapsible: true },
       { key: 'st:pinned', label: t('sessions.groupPinned'), items: pinned, collapsible: true },
       { key: 'st:idle', label: t('sessions.statusIdle'), items: idle, collapsible: true },
     ].filter((g) => g.items.length > 0)
-  }, [filteredSessions, sessionSortMode, pinnedSet, sortPinnedRecent, projectDisplayNameByScope, t])
+  }, [filteredSessions, sessionSortMode, pinnedSet, sortPinnedRecent, projectDisplayNameByScope, activeRunBySession, t])
 
   const commitRename = async (sessionId: string) => {
     const trimmed = renameText.trim()
@@ -338,6 +368,11 @@ export function SidebarSessionsList() {
                         const isPinned = Boolean(sess.pinned) || pinnedSet.has(sess.session_id)
                         const isArchived = Boolean(sess.archived)
                         const isRenaming = renamingId === sess.session_id
+                        const activeRun = activeRunBySession.get(sess.session_id) ?? null
+                        const confirmingStop = confirmStopSessionId === sess.session_id && Boolean(activeRun)
+                        const runToolLabel = activeRun
+                          ? activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`)
+                          : null
                         return (
                           <ContextMenu key={sess.session_id}>
                             <ContextMenuTrigger asChild>
@@ -376,8 +411,13 @@ export function SidebarSessionsList() {
                                     aria-selected={selected}
                                     data-session-item={sess.session_id}
                                     onClick={() => {
-                                      setActiveView('chat')
-                                      void selectSession(sess.session_id)
+                                      setConfirmStopSessionId(null)
+                                      if (activeRun) {
+                                        void jumpToActiveRun(activeRun)
+                                      } else {
+                                        setActiveView('chat')
+                                        void selectSession(sess.session_id)
+                                      }
                                     }}
                                     className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                                   >
@@ -398,19 +438,63 @@ export function SidebarSessionsList() {
                                           </span>
                                         )}
                                       </div>
-                                      {sess.workspace.kind !== 'unbound' && (
+                                      {activeRun && runToolLabel ? (
+                                        <div
+                                          data-sidebar-active-run={sess.session_id}
+                                          className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] text-ink-3"
+                                          title={`${runToolLabel} · ${formatRunElapsed(activeRun.started_at_ms)}`}
+                                        >
+                                          <span aria-hidden="true" className="size-1.5 shrink-0 animate-hx-pulse rounded-full bg-accent-strong" />
+                                          <span className="min-w-0 truncate">{runToolLabel}</span>
+                                          <span aria-hidden="true">·</span>
+                                          <span className="shrink-0 tabular-nums">{formatRunElapsed(activeRun.started_at_ms)}</span>
+                                        </div>
+                                      ) : sess.workspace.kind !== 'unbound' ? (
                                         <div className="flex items-center gap-1 text-[10.5px] text-ink-3">
                                           <Icon name="folder" size={10} />
                                           <span className="truncate font-mono" data-sidebar-workspace-name>
                                             {readableWorkspaceName(sess.workspace, t('chat.workspaceBoundLabel'))}
                                           </span>
                                         </div>
-                                      )}
+                                      ) : null}
                                     </div>
                                   </button>
                                 )}
                                 {!isRenaming && (
                                   <div className="flex shrink-0 items-center gap-0.5">
+                                    {activeRun && (
+                                      <button
+                                        type="button"
+                                        data-sidebar-stop-run-btn={sess.session_id}
+                                        data-confirming={confirmingStop ? 'true' : 'false'}
+                                        aria-label={confirmingStop ? t('activeRuns.confirmStopAria') : t('activeRuns.cancelRun')}
+                                        title={confirmingStop ? t('activeRuns.confirmStopAria') : t('activeRuns.cancelRun')}
+                                        onClick={(e) => {
+                                          e.stopPropagation()
+                                          if (confirmingStop) {
+                                            setConfirmStopSessionId(null)
+                                            void stopActiveRun(sess.session_id)
+                                          } else {
+                                            setConfirmStopSessionId(sess.session_id)
+                                          }
+                                        }}
+                                        onBlur={() => {
+                                          if (confirmingStop) setConfirmStopSessionId(null)
+                                        }}
+                                        className={[
+                                          'hx-focus inline-flex h-[22px] cursor-pointer items-center justify-center rounded-[6px] transition-all',
+                                          confirmingStop
+                                            ? 'bg-red-tint px-1.5 text-[10.5px] font-medium text-red-ink opacity-100 ring-1 ring-line-soft'
+                                            : 'w-[22px] text-ink-2 opacity-0 hover:bg-hover-2 hover:text-ink group-hover/row:opacity-100 focus-visible:opacity-100',
+                                        ].join(' ')}
+                                      >
+                                        {confirmingStop ? (
+                                          <span>{t('activeRuns.confirmStopShort')}</span>
+                                        ) : (
+                                          <Square className="size-2.5 fill-current" />
+                                        )}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       data-rename-session-btn={sess.session_id}

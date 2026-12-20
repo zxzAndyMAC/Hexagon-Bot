@@ -14,13 +14,36 @@ import {
 import { useTranslation } from 'react-i18next'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { FileCode2 } from 'lucide-react'
 import { Icon } from '@/components/Icon'
 import { normalizeCodeLang, tokenizeCode } from '@/lib/codeHighlight'
+import { useAppStore } from '@/store'
+import type { ArtifactKind } from '@/stores/artifactsSlice'
 
-export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
+function detectPreviewableArtifactKind(rawLang?: string, code?: string): ArtifactKind | null {
+  const lower = (rawLang ?? '').trim().toLowerCase()
+  if (lower === 'html' || lower === 'htm') return 'html'
+  if (lower === 'svg') return 'svg'
+  if (lower === 'mermaid') return 'mermaid'
+  if (lower === 'csv') return 'csv'
+  if (lower === 'markdown' || lower === 'md') return 'markdown'
+  if (!lower && code && /^\s*<svg[\s>]/i.test(code)) return 'svg'
+  return null
+}
+
+export function CodeBlock({
+  code,
+  lang,
+  allowArtifactPreview = true,
+}: {
+  code: string
+  lang?: string
+  allowArtifactPreview?: boolean
+}) {
   const { t } = useTranslation()
   const normalized = normalizeCodeLang(lang)
   const cleanCode = code.replace(/\n$/, '')
+  const artifactKind = allowArtifactPreview ? detectPreviewableArtifactKind(lang, cleanCode) : null
 
   const tokenizedLines = useMemo(
     () => tokenizeCode(cleanCode, normalized ?? undefined),
@@ -51,16 +74,38 @@ export function CodeBlock({ code, lang }: { code: string; lang?: string }) {
         <span className="code-lang mono" data-code-lang-label>
           {displayLang}
         </span>
-        <button
-          type="button"
-          data-code-copy
-          onClick={handleCopy}
-          aria-label={copied ? t('common.copied') : t('common.copy')}
-          className="icon-btn code-copy hx-focus inline-flex items-center"
-        >
-          <Icon name={copied ? 'check' : 'copy'} size={11} />
-          <span>{copied ? t('common.copied') : t('common.copy')}</span>
-        </button>
+        <div className="inline-flex items-center gap-1">
+          {artifactKind && (
+            <button
+              type="button"
+              data-code-preview-artifact={artifactKind}
+              onClick={() =>
+                useAppStore.getState().openArtifactPreview({
+                  title: `${displayLang} ${t('artifacts.artifactWord')}`,
+                  kind: artifactKind,
+                  content: cleanCode,
+                  sourceLanguage: normalized ?? lang,
+                })
+              }
+              aria-label={t('artifacts.openInPreview')}
+              title={t('artifacts.openInPreview')}
+              className="icon-btn code-copy hx-focus inline-flex items-center gap-1"
+            >
+              <FileCode2 className="size-3" />
+              <span>{t('artifacts.modePreview')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            data-code-copy
+            onClick={handleCopy}
+            aria-label={copied ? t('common.copied') : t('common.copy')}
+            className="icon-btn code-copy hx-focus inline-flex items-center"
+          >
+            <Icon name={copied ? 'check' : 'copy'} size={11} />
+            <span>{copied ? t('common.copied') : t('common.copy')}</span>
+          </button>
+        </div>
       </div>
       {tokenizedLines ? (
         <div className="shiki-wrap">

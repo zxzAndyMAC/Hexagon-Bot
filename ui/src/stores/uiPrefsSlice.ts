@@ -1,4 +1,4 @@
-// Client-side UI preferences, avatars, voice config & D2 autonomy Slice (<= 130 lines).
+// Client-side UI preferences, avatars & D2 autonomy Slice (<= 130 lines).
 import type { AutonomyTier } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { sanitizeCustomAvatarMap, sanitizeCustomAvatarMeta } from '@/lib/customAvatars'
@@ -8,7 +8,6 @@ import type {
   EnginesViewMode,
   SessionSortMode,
   UiPrefsSlice,
-  VoiceConfig,
   W3Slice,
   W3SliceHost,
 } from './w3Types'
@@ -32,12 +31,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
     permissionModeBySession: {},
     reasoningEffortBySession: {},
     groupReplyTargetBySession: {},
-    voiceConfig: readW3Storage<VoiceConfig>('voiceConfig', {
-      activeModelId: null,
-      languageHint: 'auto',
-      hotwords: '',
-      aiPolishEnabled: false,
-    }),
     recentMentionIds: readW3Storage<string[]>('recentMentionIds', []),
     nativePromptPendingCount: 0,
     sidebarProjectFilterScopeId: null,
@@ -102,14 +95,6 @@ export function createUiPrefsSlice<T extends W3Slice & W3SliceHost>(
 
     setGroupReplyTarget: (sessionId, target) => {
       set((s) => ({ groupReplyTargetBySession: { ...s.groupReplyTargetBySession, [sessionId]: target } }) as Partial<T>)
-    },
-
-    updateVoiceConfig: (patch) => {
-      set((s) => {
-        const next = { ...s.voiceConfig, ...patch }
-        writeW3Storage('voiceConfig', next)
-        return { voiceConfig: next } as Partial<T>
-      })
     },
 
     recordMentionUse: (id) => {

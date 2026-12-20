@@ -31,6 +31,7 @@ import {
   type ServerFrame,
   type StreamTopic,
   type SubscriptionId,
+  type VoiceTranscriptionResult,
 } from '@hexagon/protocol-ts'
 import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
@@ -49,6 +50,8 @@ import {
   type DesktopNavigateHandler,
   type DesktopNotificationContext,
   type DesktopPickedAttachment,
+  type ExportArtifactArgs,
+  type ExportArtifactResult,
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
@@ -63,6 +66,9 @@ import {
   type SystemPermissionKind,
   type SystemPermissionRow,
   type ThirdPartyNotices,
+  type VoiceCaptureStarted,
+  type VoiceLevelHandler,
+  type VoiceStopAndTranscribeArgs,
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
@@ -826,6 +832,26 @@ export class TauriTransport implements HexClient {
 
   openExternalHttps(url: string): Promise<void> {
     return this.desktop.openExternalHttps(url)
+  }
+
+  startVoiceCapture(): Promise<VoiceCaptureStarted> {
+    return this.desktop.startVoiceCapture()
+  }
+
+  stopAndTranscribeVoice(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult> {
+    return this.desktop.stopAndTranscribeVoice(args)
+  }
+
+  cancelVoiceCapture(): Promise<void> {
+    return this.desktop.cancelVoiceCapture()
+  }
+
+  subscribeVoiceLevel(handler: VoiceLevelHandler): Promise<() => void> {
+    return this.desktop.subscribeVoiceLevel(handler)
+  }
+
+  exportArtifact(args: ExportArtifactArgs): Promise<ExportArtifactResult> {
+    return this.desktop.exportArtifact(args)
   }
 
   async subscribe(

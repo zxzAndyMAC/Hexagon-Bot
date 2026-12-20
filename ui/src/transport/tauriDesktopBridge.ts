@@ -4,7 +4,7 @@
 // - `listen('hex://navigate' | 'hex://attachments' | 'hex://media-batch-started')` BEFORE `hex_events_ready({})`
 // - `hex_notification_context` omits undefined booleans (NEVER passes `null` for muteTurn / muteNeedsYou)
 // - `hex://media-batch-started` consumes ONLY `batch_id` (zero raw paths)
-import type { SessionId } from '@hexagon/protocol-ts'
+import type { SessionId, SttEngineId, VoiceTranscriptionResult } from '@hexagon/protocol-ts'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
@@ -26,16 +26,68 @@ import {
   type DesktopNavigateHandler,
   type DesktopNotificationContext,
   type DesktopPickedAttachment,
+  type ExportArtifactArgs,
+  type ExportArtifactResult,
   type RestartDaemonResult,
   type ShellPathStatus,
   type SystemPermissionKind,
   type SystemPermissionRow,
   type ThirdPartyNotices,
+  type VoiceCaptureStarted,
+  type VoiceLevelEvent,
+  type VoiceLevelHandler,
+  type VoiceStopAndTranscribeArgs,
 } from './client'
 import type { TauriBridge, TauriUnlistenFn } from './tauriTransport'
 
 const VALID_CLI_STATUSES = new Set<CliInstallStatus>(['installed', 'available', 'blocked', 'unavailable'])
 const VALID_LOGIN_EXIT_REASONS = new Set<BackendLoginExitReason>(['eof', 'closed', 'timeout', 'error'])
+const VALID_STT_ENGINES = new Set<SttEngineId>([
+  'sense_voice_small_local',
+  'whisper_large_v3_turbo_local',
+  'apple_speech_analyzer',
+  'groq_whisper_turbo',
+  'bailian_asr',
+  'open_ai_transcribe',
+])
+
+function isVoiceCaptureStarted(v: unknown): v is VoiceCaptureStarted {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.started === 'boolean' &&
+    typeof v.sample_rate_hz === 'number' &&
+    typeof v.max_duration_ms === 'number'
+  )
+}
+
+function isVoiceLevelEvent(v: unknown): v is VoiceLevelEvent {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.rms === 'number' &&
+    Number.isFinite(v.rms) &&
+    typeof v.elapsed_ms === 'number' &&
+    Number.isFinite(v.elapsed_ms)
+  )
+}
+
+function isVoiceTranscriptionResult(v: unknown): v is VoiceTranscriptionResult {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.raw_text === 'string' &&
+    (v.polished_text === undefined || v.polished_text === null || typeof v.polished_text === 'string') &&
+    (v.used_polish === undefined || typeof v.used_polish === 'boolean') &&
+    (v.fallback_reason === undefined || v.fallback_reason === null || typeof v.fallback_reason === 'string') &&
+    typeof v.engine_id === 'string' &&
+    VALID_STT_ENGINES.has(v.engine_id as SttEngineId) &&
+    typeof v.duration_ms === 'number' &&
+    typeof v.latency_ms === 'number'
+  )
+}
+
+function isExportArtifactResult(v: unknown): v is ExportArtifactResult {
+  if (!isRecord(v)) return false
+  return typeof v.saved === 'boolean' && typeof v.byte_len === 'number'
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null
@@ -115,6 +167,7 @@ export class TauriDesktopBridge {
   private eventsReadyInvoked = false
   private disposed = false
   private readonly activeLoginUnsubscribers = new Set<() => void>()
+  private readonly activeVoiceUnsubscribers = new Set<() => void>()
 
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
@@ -623,6 +676,123 @@ export class TauriDesktopBridge {
     }
   }
 
+  async startVoiceCapture(): Promise<VoiceCaptureStarted> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_voice_start_capture', {})
+      if (!isVoiceCaptureStarted(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_voice_start_capture',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        started: res.started,
+        sample_rate_hz: res.sample_rate_hz,
+        max_duration_ms: res.max_duration_ms,
+      }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async stopAndTranscribeVoice(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult> {
+    const bridge = await this.getBridge()
+    const payload: Record<string, unknown> = {
+      engineId: args.engineId,
+      aiPolish: args.aiPolish,
+    }
+    if (args.sessionId != null) payload.sessionId = args.sessionId
+    if (args.workspaceScopeId != null) payload.workspaceScopeId = args.workspaceScopeId
+    if (args.languageHint != null) payload.languageHint = args.languageHint
+    try {
+      const res = await bridge.invoke<unknown>('hex_voice_stop_and_transcribe', payload)
+      if (!isVoiceTranscriptionResult(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_voice_stop_and_transcribe',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return res
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async cancelVoiceCapture(): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('hex_voice_cancel_capture', {})
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async subscribeVoiceLevel(handler: VoiceLevelHandler): Promise<() => void> {
+    const bridge = await this.getBridge()
+    let active = true
+    let unlisten: TauriUnlistenFn | null = null
+    const cleanup = () => {
+      active = false
+      if (unlisten) {
+        const fn = unlisten
+        unlisten = null
+        fn()
+      }
+    }
+    const [res] = await Promise.allSettled([
+      bridge.listen<VoiceLevelEvent>('hex://voice-level', (ev) => {
+        if (!active || this.disposed) return
+        if (isVoiceLevelEvent(ev?.payload)) {
+          handler({ rms: ev.payload.rms, elapsed_ms: ev.payload.elapsed_ms })
+        }
+      }),
+    ])
+    if (res.status === 'fulfilled') {
+      unlisten = res.value
+    } else {
+      cleanup()
+      throw new ProtocolErrorException(normalizeProtocolError(res.reason))
+    }
+    if (!active || this.disposed) {
+      cleanup()
+      return () => {}
+    }
+    this.activeVoiceUnsubscribers.add(cleanup)
+    return () => {
+      this.activeVoiceUnsubscribers.delete(cleanup)
+      cleanup()
+    }
+  }
+
+  async exportArtifact(args: ExportArtifactArgs): Promise<ExportArtifactResult> {
+    const bridge = await this.getBridge()
+    const payload: Record<string, unknown> = {
+      kind: args.kind,
+      filenameSuggested: args.filenameSuggested,
+      content: args.content,
+    }
+    if (args.encoding !== undefined) payload.encoding = args.encoding
+    try {
+      const res = await bridge.invoke<unknown>('hex_export_artifact', payload)
+      if (!isExportArtifactResult(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_export_artifact',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return { saved: res.saved, byte_len: res.byte_len }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
   dispose(): void {
     this.disposed = true
     this.eventsReadyInvoked = false
@@ -630,6 +800,10 @@ export class TauriDesktopBridge {
       unsub()
     }
     this.activeLoginUnsubscribers.clear()
+    for (const unsub of this.activeVoiceUnsubscribers) {
+      unsub()
+    }
+    this.activeVoiceUnsubscribers.clear()
     if (this.navigateUnlisten) {
       this.navigateUnlisten()
       this.navigateUnlisten = null

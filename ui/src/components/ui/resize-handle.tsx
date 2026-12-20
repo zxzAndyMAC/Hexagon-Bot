@@ -44,6 +44,7 @@ type ResizeHandleProps = {
   onDoubleClick?: () => void
   /** ↵：收起或展开。 */
   onToggle?: () => void
+  onDragStateChange?: (dragging: boolean) => void
   className?: string
 }
 
@@ -63,6 +64,7 @@ function ResizeHandle({
   onClick,
   onDoubleClick,
   onToggle,
+  onDragStateChange,
   className,
 }: ResizeHandleProps) {
   const { t } = useTranslation()
@@ -96,6 +98,7 @@ function ResizeHandle({
       const dx = ev.clientX - x0
       if (!moved && Math.abs(dx) < CLICK_SLOP) return
       if (collapsed) return
+      if (!moved) onDragStateChange?.(true)
       moved = true
       last = resolveDrag(w0 + dx * direction, limits)
       setDrag(last)
@@ -106,6 +109,7 @@ function ResizeHandle({
       window.removeEventListener("pointerup", up)
       window.removeEventListener("pointercancel", up)
       setDrag(null)
+      if (moved) onDragStateChange?.(false)
       if (moved && last) onCommit(last, w0)
       else click()
     }

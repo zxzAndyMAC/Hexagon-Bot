@@ -100,7 +100,7 @@ export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
 export type EnginesSubTab = 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
-export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
+export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal' | 'artifact'
 export type SettingsTab =
   | 'providers'
   | 'voice'
@@ -124,13 +124,6 @@ export interface WorkbenchTab {
   id: string
   kind: WorkbenchTabKind
   title?: string
-}
-
-export interface VoiceConfig {
-  activeModelId: string | null
-  languageHint: 'auto' | 'zh-en' | 'zh-CN' | 'en' | 'ja'
-  hotwords: string
-  aiPolishEnabled: boolean
 }
 
 export interface NotificationPrefs {
@@ -370,7 +363,6 @@ export interface UiPrefsSlice {
   permissionModeBySession: Record<string, PermissionMode>
   reasoningEffortBySession: Record<string, string>
   groupReplyTargetBySession: Record<string, GroupReplyTarget>
-  voiceConfig: VoiceConfig
   recentMentionIds: string[]
   nativePromptPendingCount: number
   sidebarProjectFilterScopeId: WorkspaceScopeId | null
@@ -388,7 +380,6 @@ export interface UiPrefsSlice {
   setPermissionMode: (sessionId: string, mode: PermissionMode) => void
   setReasoningEffort: (sessionId: string, effort: string) => void
   setGroupReplyTarget: (sessionId: string, target: GroupReplyTarget) => void
-  updateVoiceConfig: (patch: Partial<VoiceConfig>) => void
   recordMentionUse: (id: string) => void
   beginNativePrompt: () => void
   endNativePrompt: () => void
@@ -538,6 +529,9 @@ import type { WorkspacePolicySlice } from './workspacePolicySlice'
 import type { UpgradeOpsSlice } from './upgradeOpsSlice'
 import type { SettingsOpsSlice } from './settingsOpsSlice'
 import type { SlashCommandsSlice } from './slashCommandsSlice'
+import type { VoiceSlice } from './voiceSlice'
+import type { ActiveRunsSlice } from './activeRunsSlice'
+import type { ArtifactsSlice } from './artifactsSlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
@@ -554,6 +548,9 @@ export type W3Slice = ServicesSlice &
   WorkspacePolicySlice &
   UpgradeOpsSlice &
   SettingsOpsSlice &
-  SlashCommandsSlice & {
+  SlashCommandsSlice &
+  VoiceSlice &
+  ActiveRunsSlice &
+  ArtifactsSlice & {
     refreshW3Core: () => Promise<void>
   }
