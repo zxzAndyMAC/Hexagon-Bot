@@ -618,8 +618,9 @@ impl LiveHost for Host {
         }
         self.rt
             .providers
-            .bind(
+            .bind_model(
                 &self.lane.active.summary.backend_id,
+                Some(self.lane.active.summary.model_id.as_str()),
                 &mut self.secret,
                 self.lane.effort(s.fence.slot),
             )

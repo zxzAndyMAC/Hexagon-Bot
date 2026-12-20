@@ -116,6 +116,38 @@ pub(super) struct Owner {
     pub scope: Option<WorkspaceScopeId>,
     pub generation: Option<String>,
 }
+fn verify_rehydrated_root(
+    scope: &WorkspaceScopeId,
+    root: &workspace::PersistedRoot,
+) -> Result<PathBuf> {
+    let path = &root.canonical_path;
+    if !path.is_absolute()
+        || path.to_str().is_none()
+        || path.iter().any(|part| part.eq_ignore_ascii_case(".git"))
+    {
+        return Err(Error::Denied);
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| Error::Denied)?;
+    if !meta.is_dir() || std::fs::canonicalize(path).map_err(|_| Error::Denied)? != *path {
+        return Err(Error::Denied);
+    }
+    if !workspace::allowed(path).map_err(|_| Error::Denied)? {
+        return Err(Error::Denied);
+    }
+    if workspace::fingerprint(path).map_err(|_| Error::Denied)? != root.directory {
+        return Err(Error::Denied);
+    }
+    if crate::memory::WorkspaceScope::resolve(Some(path))
+        .map_err(|_| Error::Denied)?
+        .id()
+        .as_deref()
+        != Some(scope.as_str())
+    {
+        return Err(Error::Denied);
+    }
+    Ok(path.clone())
+}
+
 impl Kernel {
     pub(super) fn principal(&self, s: &Session) -> Result<&Session> {
         self.gate.host_session(s, &self.resources.principal)?;
@@ -163,15 +195,44 @@ impl Kernel {
     pub(super) fn skill_paths(&self, owner: &Owner) -> Result<Vec<PathBuf>> {
         let scope = owner.scope.clone().ok_or(Error::Denied)?;
         let generation = owner.generation.clone().ok_or(Error::Denied)?;
-        let paths = self
+        let cached = self
             .resources
             .paths
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(&scope)
             .filter(|p| p.generation == generation)
-            .map(|p| p.directories.clone())
-            .ok_or(Error::Denied)?;
+            .map(|p| p.directories.clone());
+        let paths = match cached {
+            Some(paths) => paths,
+            None if owner.session.is_some() => {
+                let id = scope.clone();
+                let mut rows = self
+                    .store
+                    .db
+                    .call(move |db| workspace::persisted_roots(db, &id))?;
+                rows.retain(|r| r.generation == generation);
+                if rows.is_empty() {
+                    return Err(Error::Denied);
+                }
+                rows.reverse();
+                let mut verified = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    if let Ok(path) = verify_rehydrated_root(&scope, row) {
+                        verified.push(path);
+                    }
+                }
+                if verified.is_empty() {
+                    return Err(Error::Denied);
+                }
+                for path in &verified {
+                    self.resources
+                        .remember(&scope, path.clone(), generation.clone())?;
+                }
+                return Ok(verified);
+            }
+            None => return Err(Error::Denied),
+        };
         let mut valid = vec![];
         for path in paths {
             // A checkout can have been reclaimed or replaced since selection.
@@ -210,22 +271,40 @@ impl Kernel {
         Ok(valid)
     }
     pub(super) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
-        let (path, expected) = self
+        let cached = self
             .resources
             .paths
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(id)
-            .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())))
-            .ok_or(Error::Denied)?;
-        let fingerprint = workspace::fingerprint(&path)?;
-        let id = id.clone();
-        self.store.db.call(move |db| {
-            if !workspace::selected(db, &id, &expected, &fingerprint)? {
-                return Err(Error::Denied);
+            .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())));
+        if let Some((path, expected)) = cached {
+            let scope = id.clone();
+            let current_gen = self
+                .store
+                .db
+                .call(move |db| workspace::generation(db, &scope))?;
+            if current_gen == expected {
+                let fingerprint = workspace::fingerprint(&path).map_err(|_| Error::Denied)?;
+                let scope = id.clone();
+                return self.store.db.call(move |db| {
+                    if !workspace::selected(db, &scope, &expected, &fingerprint)? {
+                        return Err(Error::Denied);
+                    }
+                    Ok(path)
+                });
             }
-            Ok(path)
-        })
+        }
+        let scope = id.clone();
+        let roots = self
+            .store
+            .db
+            .call(move |db| workspace::persisted_roots(db, &scope))?;
+        let top = roots.first().ok_or(Error::Denied)?;
+        let path = verify_rehydrated_root(id, top)?;
+        self.resources
+            .remember(id, path.clone(), top.generation.clone())?;
+        Ok(path)
     }
 }
 

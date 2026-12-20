@@ -1049,7 +1049,7 @@ impl Providers {
     fn selectable(&self, slot: &FallbackSlot, online: bool, demo: &[FallbackSlot]) -> bool {
         if online {
             self.route(&slot.backend_id)
-                .is_some_and(|r| r.model == slot.model_id && r.service_access().is_ok())
+                .is_some_and(|r| r.matches_model(&slot.model_id) && r.service_access().is_ok())
         } else {
             demo.iter()
                 .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)

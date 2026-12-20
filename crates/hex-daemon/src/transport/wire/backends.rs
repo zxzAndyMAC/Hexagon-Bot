@@ -1,8 +1,9 @@
 //! Inspect binaries only. Finding a signed file establishes neither vendor
 //! identity, credentials nor protocol negotiation.
 use super::*;
-use crate::platform::{self, Agent, Installation, Pin};
+use crate::platform::{self, Agent, Installation, Pin, TrustTier};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{ffi::OsString, path::PathBuf};
 #[derive(Default)]
@@ -49,6 +50,7 @@ struct Selection {
 #[derive(Default)]
 pub(in crate::transport) struct DiscoveryCache {
     list: Vec<AgentBackendStatus>,
+    probe_epoch: u64,
     // Keep the exact observed fingerprints, including in the ambiguous case
     // where the public report only lists paths. Never resolve a supplied path.
     candidates: std::collections::HashMap<BackendId, Vec<(PathBuf, Pin, bool)>>,
@@ -148,8 +150,120 @@ impl DiscoveryCache {
         self.list.clear();
     }
 }
+struct PendingAgent {
+    idx: usize,
+    agent: Agent,
+    name: String,
+    id: BackendId,
+    selection: Option<Selection>,
+    host_search: bool,
+    previous: Option<AgentBackendStatus>,
+}
+
+struct InspectedAgent {
+    idx: usize,
+    name: String,
+    id: BackendId,
+    cand_rows: Vec<(PathBuf, Pin, bool)>,
+    ts: SafeU64,
+    installation: InstallationState,
+    selected_agent: Option<platform::AgentRef>,
+    probe_report: Option<platform::probe::ProbeReport>,
+    previous: Option<AgentBackendStatus>,
+}
+
+fn map_auth(auth: &platform::Auth) -> AuthState {
+    match auth {
+        platform::Auth::Unknown => AuthState::Unknown,
+        platform::Auth::SignedOut => AuthState::SignedOut,
+        platform::Auth::Configured => AuthState::Configured,
+        platform::Auth::Authenticated => AuthState::Authenticated,
+        platform::Auth::Expired => AuthState::Expired,
+        platform::Auth::NotRequired => AuthState::NotRequired,
+    }
+}
+
+fn map_protocol(protocol: &platform::Protocol) -> ProtocolState {
+    match protocol {
+        platform::Protocol::Unknown => ProtocolState::Unknown,
+        platform::Protocol::Cli => ProtocolState::Cli,
+        platform::Protocol::Acp => ProtocolState::Acp,
+        platform::Protocol::Incompatible => ProtocolState::Incompatible {
+            detail: "Incompatible protocol".into(),
+        },
+    }
+}
+
+fn build_dynamic_native_route(
+    id: &BackendId,
+    agent_ref: &platform::AgentRef,
+    report: &platform::probe::ProbeReport,
+    home: PathBuf,
+    pin_home: bool,
+) -> Option<Arc<turns::providers::Route>> {
+    let agent = agent_ref.agent();
+    if !matches!(
+        agent,
+        Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy
+    ) || !agent_ref.in_controlled_root()
+        || agent_ref.trust_tier() == TrustTier::UserLocalUnsigned
+        || report.auth != platform::Auth::Authenticated
+    {
+        return None;
+    }
+    let version = report.version.clone()?;
+    let uuid = uuid::Uuid::try_parse(id.as_str()).ok()?;
+    let pin = agent_ref.pin();
+    let probe_agent_ref = agent_ref.clone();
+    let probe_home = home.clone();
+    let expected_protocol = if agent == Agent::Agy {
+        hex_core::ProtocolAxis::Acp
+    } else {
+        hex_core::ProtocolAxis::Cli
+    };
+    let probe_version = version.clone();
+    let probe = Arc::new(move || {
+        let live = platform::probe::probe_agent(&probe_agent_ref, &probe_home);
+        if live.auth != platform::Auth::Authenticated
+            || live.version.as_deref() != Some(probe_version.as_str())
+        {
+            return Err(Error::Denied);
+        }
+        Ok(turns::providers::NativeEvidence {
+            pin,
+            version: probe_version.clone(),
+            observed: live.observed,
+            auth: hex_agent::Auth::Authenticated,
+            session_ready: hex_agent::Ready::Ready,
+            protocol: expected_protocol,
+        })
+    });
+    let profile = turns::providers::NativeProfile {
+        approved_version: version,
+        probe,
+        id: uuid,
+        agent,
+        pin,
+    };
+    let dynamic = turns::providers::DynamicNative {
+        canonical_path: agent_ref.path().to_path_buf(),
+        binary_sha256: agent_ref.binary_sha256(),
+        verified_node: agent_ref
+            .verified_node()
+            .map(|n| (n.path.clone(), n.sha256)),
+        available_models: report.available_models.clone(),
+        home: pin_home.then_some(home),
+    };
+    turns::providers::Route::native_dynamic(profile, dynamic)
+        .ok()
+        .map(Arc::new)
+}
+
 impl Kernel {
     pub(in crate::transport) fn home(&self) -> Result<PathBuf> {
+        if let Some(home) = &self.host.home_dir_override {
+            return Ok(home.clone());
+        }
         let root = self.store.root.canonicalize()?;
         if root.ends_with(".hexagon/v2/run") {
             return root
@@ -251,7 +365,12 @@ impl Kernel {
     // Only explicit probes change search scope. List and first snapshots
     // revalidate pins, without rescanning unrelated programs on each wake.
     pub(super) fn scan(&self, probe: Option<bool>) -> Result<Vec<AgentBackendStatus>> {
+        if probe.is_some() {
+            platform::probe::invalidate_cache();
+        }
+        let current_epoch = platform::probe::cache_epoch();
         let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+        let cache_stale = cache.probe_epoch != current_epoch;
         let drivers = self.store.db.call(|db| {
             let mut stmt = db.prepare("SELECT name,id FROM wire_drivers ORDER BY rowid")?;
             stmt.query_map([], |r| {
@@ -267,8 +386,13 @@ impl Kernel {
             })
             .collect::<Result<Vec<_>>>()
         })?;
+        let home = self.home()?;
+        let pin_home = self.host.home_dir_override.is_some();
         let mut list = vec![];
         let mut candidates = cache.candidates.clone();
+        let dynamic_enabled = self.providers.dynamic();
+        let mut pending_agents: Vec<PendingAgent> = Vec::new();
+        let mut retained_native: Vec<Arc<turns::providers::Route>> = Vec::new();
         for (name, id, selection) in drivers {
             if name.starts_with("live/") {
                 if let Some(route) = self.providers.route(&id) {
@@ -319,8 +443,14 @@ impl Kernel {
             let previous = cache.list.iter().find(|b| b.backend_id == id);
             if probe.is_none()
                 && selection.is_none()
+                && !cache_stale
                 && let Some(old) = previous
             {
+                if let Some(route) = self.providers.route(&id)
+                    && route.native().is_some()
+                {
+                    retained_native.push(route);
+                }
                 list.push(old.clone());
                 continue;
             }
@@ -341,45 +471,148 @@ impl Kernel {
             };
             let host_search =
                 probe.unwrap_or(false) || selection.as_ref().is_some_and(|s| s.host_search);
-            let report = self.inspect_agent(a, &id, selection.map(|s| s.pin), host_search)?;
-            candidates.insert(
+            let idx = list.len();
+            list.push(status(
                 id.clone(),
-                (0..report.count())
-                    .filter_map(|i| {
-                        let r = report.candidate(i)?;
-                        Some((r.path().to_owned(), r.pin(), host_search))
+                &name,
+                InstallationState::Missing,
+                self.epoch,
+                false,
+            ));
+            pending_agents.push(PendingAgent {
+                idx,
+                agent: a,
+                name,
+                id,
+                selection,
+                host_search,
+                previous: previous.cloned(),
+            });
+        }
+        let inspected: Vec<Result<InspectedAgent>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pending_agents
+                .into_iter()
+                .map(|pending| {
+                    let PendingAgent {
+                        idx,
+                        agent: a,
+                        name,
+                        id,
+                        selection,
+                        host_search,
+                        previous,
+                    } = pending;
+                    let probe_home = home.as_path();
+                    scope.spawn(move || -> Result<InspectedAgent> {
+                        let report =
+                            self.inspect_agent(a, &id, selection.map(|s| s.pin), host_search)?;
+                        let cand_rows: Vec<_> = (0..report.count())
+                            .filter_map(|i| {
+                                let r = report.candidate(i)?;
+                                Some((r.path().to_owned(), r.pin(), host_search))
+                            })
+                            .collect();
+                        let ts = safe(report.observed_at)?;
+                        let mut selected_agent = None;
+                        let installation = match report.installation {
+                            Installation::Missing => InstallationState::Missing,
+                            Installation::Blocked => InstallationState::Blocked {
+                                reason: "Signature or permissions check failed".into(),
+                            },
+                            Installation::Ambiguous => InstallationState::Ambiguous {
+                                candidate_paths: (0..report.count())
+                                    .filter_map(|i| {
+                                        report.candidate(i).map(|r| r.path().display().to_string())
+                                    })
+                                    .collect(),
+                                pinned_path: None,
+                            },
+                            Installation::Available => {
+                                let agent = report.selected()?;
+                                let state = InstallationState::Available {
+                                    resolved_path: Some(agent.path().display().to_string()),
+                                    version: None,
+                                    binary_fingerprint: Some(Sha256Hex::new(agent.fingerprint())),
+                                };
+                                selected_agent = Some(agent);
+                                state
+                            }
+                        };
+                        let probe_report = match &selected_agent {
+                            Some(agent_ref)
+                                if a != Agent::Devin && (probe.is_some() || dynamic_enabled) =>
+                            {
+                                Some(platform::probe::probe_agent(agent_ref, probe_home))
+                            }
+                            _ => None,
+                        };
+                        Ok(InspectedAgent {
+                            idx,
+                            name,
+                            id,
+                            cand_rows,
+                            ts,
+                            installation,
+                            selected_agent,
+                            probe_report,
+                            previous,
+                        })
                     })
-                    .collect(),
-            );
-            let ts = safe(report.observed_at)?;
-            let installation = match report.installation {
-                Installation::Missing => InstallationState::Missing,
-                Installation::Blocked => InstallationState::Blocked {
-                    reason: "Signature or permissions check failed".into(),
-                },
-                Installation::Ambiguous => InstallationState::Ambiguous {
-                    candidate_paths: (0..report.count())
-                        .filter_map(|i| report.candidate(i).map(|r| r.path().display().to_string()))
-                        .collect(),
-                    pinned_path: None,
-                },
-                Installation::Available => {
-                    let agent = report.selected()?;
-                    InstallationState::Available {
-                        resolved_path: Some(agent.path().display().to_string()),
-                        version: None,
-                        binary_fingerprint: Some(Sha256Hex::new(agent.fingerprint())),
-                    }
-                }
-            };
-            if probe.is_none()
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().map_err(|_| Error::Stopped)?)
+                .collect()
+        });
+        for item in inspected {
+            let InspectedAgent {
+                idx,
+                name,
+                id,
+                cand_rows,
+                ts,
+                installation,
+                selected_agent,
+                probe_report,
+                previous,
+            } = item?;
+            candidates.insert(id.clone(), cand_rows);
+            let mut b = if selected_agent.is_none()
+                && probe.is_none()
+                && !cache_stale
                 && let Some(old) = previous
                 && old.orthogonal.installation == installation
             {
-                list.push(old.clone());
+                old
             } else {
-                list.push(status(id, &name, installation, ts, false));
+                status(id.clone(), &name, installation, ts, false)
+            };
+            if let (Some(agent_ref), Some(report)) = (selected_agent, probe_report) {
+                if let InstallationState::Available { version, .. } = &mut b.orthogonal.installation
+                {
+                    *version = report.version.clone();
+                }
+                b.orthogonal.auth = map_auth(&report.auth);
+                b.orthogonal.protocol = map_protocol(&report.protocol);
+                b.available_models = report.available_models.clone();
+                if dynamic_enabled
+                    && let Some(route) =
+                        build_dynamic_native_route(&id, &agent_ref, &report, home.clone(), pin_home)
+                {
+                    b.capabilities.streaming = true;
+                    b.capabilities.cancel_inflight = true;
+                    b.steer_capability = self.project_steer_capability(&route);
+                    b.quota = self.quota_for(&route)?;
+                    route.describe(&mut b);
+                    retained_native.push(route);
+                }
+                b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
             }
+            list[idx] = b;
+        }
+        if dynamic_enabled {
+            self.providers.sync_native(retained_native)?;
         }
         for b in &mut list {
             if b.model_descriptors.is_empty() {
@@ -392,6 +625,7 @@ impl Kernel {
             }
         }
         cache.candidates = candidates;
+        cache.probe_epoch = current_epoch;
         if cache.list != list {
             cache.list = list.clone();
             drop(cache);
@@ -405,7 +639,11 @@ impl Kernel {
         backend_id: BackendId,
         action: GuideAction,
     ) -> Result<A> {
-        require(self.providers.route(&backend_id).is_none())?;
+        require(
+            self.providers
+                .route(&backend_id)
+                .is_none_or(|r| r.native().is_some()),
+        )?;
         let known = self
             .backends(!matches!(action, GuideAction::PinBinaryPath { .. }))?
             .into_iter()
@@ -436,6 +674,7 @@ impl Kernel {
                 };
                 self.store.db.write(move |db| selection.save(db))?;
                 drop(cache);
+                platform::probe::invalidate_cache();
                 let current = self
                     .backends(true)?
                     .into_iter()
@@ -496,10 +735,20 @@ impl Kernel {
             GuideAction::StartPtyLogin
                 if matches!(
                     a,
-                    Agent::Codex | Agent::Claude | Agent::OpenCode | Agent::Devin
+                    Agent::Codex
+                        | Agent::Claude
+                        | Agent::OpenCode
+                        | Agent::Devin
+                        | Agent::Agy
+                        | Agent::Gemini
                 ) =>
             {
-                let profile = self.profile(runtime, &known)?;
+                let profile = match self.profile(runtime, &known) {
+                    Ok(profile) => profile,
+                    Err(_) if a == Agent::Agy => return Err(Error::Rpc(ErrorCode::Unsupported)),
+                    Err(err) => return Err(err),
+                };
+                platform::probe::invalidate_cache();
                 runtime.login(profile)?;
                 GuideResult::PtyLoginOpened {
                     backend_id,
