@@ -96,6 +96,18 @@ impl Proposal {
         use ToolPermissionProfile::*;
         valid(!self.target.is_empty() && self.target.len() <= 512)?;
         let risk = match self.operation.as_str() {
+            "native_write" => {
+                require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
+                require(matches!(
+                    bot.tool_permissions,
+                    StandardWorkspace
+                        | Custom {
+                            allow_write: true,
+                            ..
+                        }
+                ))?;
+                Risk::WorkspaceWrite
+            }
             "apply_patch" => {
                 require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
                 require(matches!(
@@ -217,7 +229,7 @@ impl Ticket {
         };
         let bot = Bot::get(db, id)?;
         let (risk, subject) = match tool_name.as_str() {
-            "apply_patch" | "run_shell" | "mcp_invoke" => {
+            "native_write" | "apply_patch" | "run_shell" | "mcp_invoke" => {
                 proposal.check_live_tool(s, &bot, *tier, self.mcp_min_autonomy)?
             }
             _ => {
@@ -230,7 +242,10 @@ impl Ticket {
             s.permission_mode,
             risk,
         );
-        let expected_human = verdict == Verdict::RequireHumanApproval
+        // Only the host's live broker can create this ticket. Ordinary proposals
+        // cannot select native_write, including via an agent-supplied call id.
+        let expected_human = tool_name == "native_write"
+            || verdict == Verdict::RequireHumanApproval
             || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec);
         let expected_args = live_args_digest(&proposal, self.mcp_min_autonomy)?;
         require(

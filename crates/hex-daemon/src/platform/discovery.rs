@@ -14,7 +14,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex, OnceLock},
 };
 use uuid::Uuid;
@@ -118,18 +118,13 @@ pub struct Pin {
     profile: BackendId,
     adapter: u32,
 }
-impl Pin {
-    pub(crate) fn fingerprint_bytes(&self) -> [u8; 32] {
-        self.fingerprint
-    }
-    pub(crate) fn profile(&self) -> BackendId {
-        self.profile
-    }
-}
 #[derive(Clone)]
 pub struct AgentRef {
     pub(super) path: PathBuf,
     home: PathBuf,
+    source: PathBuf,
+    source_identity: Identity,
+    identity: Identity,
     pin: Pin,
     id: Uuid,
     trust_tier: TrustTier,
@@ -406,15 +401,14 @@ fn codesign_ok(path: &Path) -> bool {
     if !cfg!(target_os = "macos") {
         return true;
     }
-    Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict"])
-        .arg(path)
-        .env_clear()
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    super::probe::run_bounded(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(path),
+        Path::new("/"),
+        super::probe::PROBE_TIMEOUT,
+    )
+    .is_ok_and(|output| output.success)
 }
 
 fn resolve_controlled_node(
@@ -481,6 +475,56 @@ struct VerifiedCandidate {
 type VerifyKey = (Agent, PathBuf, Identity, u64, u32, bool);
 type VerifySlot = Arc<OnceLock<Option<VerifiedCandidate>>>;
 static VERIFY_CACHE: OnceLock<Mutex<HashMap<VerifyKey, VerifySlot>>> = OnceLock::new();
+
+impl Pin {
+    pub(crate) fn display_digest(&self, path: &Path, stamp: &str) -> Option<String> {
+        let meta = path.symlink_metadata().ok()?;
+        let id = identity(&meta);
+        if !meta.is_file()
+            || path.canonicalize().ok()? != path
+            || format!("{id:?}:{id:?}:None") != stamp
+        {
+            return None;
+        }
+        Some(self.digest())
+    }
+
+    fn digest(&self) -> String {
+        self.fingerprint
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    // Reject contradictions in evidence already collected by the L2 launcher.
+    // A miss leaves the route unavailable until the worker verifies it.
+    pub(crate) fn preflight(
+        &self,
+        agent: Agent,
+        profile: BackendId,
+        path: &Path,
+        binary: Option<ContentDigest>,
+    ) -> Result<()> {
+        if self.agent != agent || self.profile != profile || self.adapter != 1 {
+            return Err(Error::Denied);
+        }
+        let Some(cache) = VERIFY_CACHE.get() else {
+            return Ok(());
+        };
+        let (id, len, mode, _) = stat_executable_nofollow(path)?;
+        let key = (agent, path.to_owned(), id, len, mode, true);
+        let cache = cache.lock().map_err(|_| Error::Stopped)?;
+        if let Some(known) = cache.get(&key).and_then(|slot| slot.get()) {
+            let known = known.as_ref().ok_or(Error::Denied)?;
+            if known.fingerprint != self.fingerprint
+                || binary.is_some_and(|d| d != known.binary_sha256)
+            {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+}
 
 fn stat_executable_nofollow(path: &Path) -> Result<(Identity, u64, u32, [u8; 4])> {
     let mut file = File::options()
@@ -737,9 +781,9 @@ pub fn inspect(
     let mut candidate_sources = vec![];
     for (index, dir) in dirs.into_iter().enumerate() {
         let raw_candidate = dir.join(agent.binary());
-        if raw_candidate.symlink_metadata().is_err() {
+        let Ok(source) = raw_candidate.symlink_metadata() else {
             continue;
-        }
+        };
         if has_shims(&raw_candidate) {
             blocked = true;
             continue;
@@ -780,6 +824,9 @@ pub fn inspect(
         });
         candidates.push(AgentRef {
             path: canonical,
+            source: raw_candidate,
+            source_identity: identity(&source),
+            identity: verified.identity,
             home: canonical_home.clone(),
             pin: Pin {
                 agent,
@@ -839,8 +886,49 @@ pub fn inspect_system(
     inspect(agent, &home, &path, profile, adapter, pin)
 }
 impl AgentRef {
+    // Metadata can invalidate a snapshot, but can never authorize an exec.
+    pub(crate) fn current_identity(&self) -> bool {
+        let matches = |path: &Path, expected| {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && identity(&m) == expected)
+        };
+        matches(&self.path, self.identity)
+            && self
+                .source
+                .symlink_metadata()
+                .is_ok_and(|m| identity(&m) == self.source_identity)
+            && self
+                .source
+                .canonicalize()
+                .is_ok_and(|path| path == self.path)
+            && self
+                .verified_node
+                .as_ref()
+                .is_none_or(|n| matches(&n.path, n.identity))
+    }
+
+    pub(crate) fn identity_stamp(&self) -> String {
+        let node = self.verified_node.as_ref().map(|n| n.identity);
+        format!("{:?}:{:?}:{node:?}", self.source_identity, self.identity)
+    }
+
+    pub(crate) fn verify_content(&self) -> Result<()> {
+        self.recheck()?;
+        let (id, digest, _) = open_and_read_file(&self.path, None)?;
+        if id != self.identity || digest != self.binary_sha256 {
+            return Err(Error::Stale);
+        }
+        if let Some(node) = &self.verified_node {
+            let (id, digest, _) = open_and_read_file(&node.path, None)?;
+            if id != node.identity || digest != node.sha256 {
+                return Err(Error::Stale);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn recheck(&self) -> Result<()> {
-        if self.path.canonicalize()? != self.path {
+        if !self.current_identity() {
             return Err(Error::Denied);
         }
         let verified = verify_candidate(
@@ -860,10 +948,146 @@ impl AgentRef {
 }
 impl AgentRef {
     pub(crate) fn fingerprint(&self) -> String {
-        self.pin
-            .fingerprint
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        self.pin.digest()
+    }
+}
+
+/// Seatbelt profile for a canonical workspace. The ROOT parameter constrains
+/// the literal subtree. Skip only its ancestors in the sensitive-name match,
+/// so path text is never interpolated into a regular expression or SBPL.
+pub fn native_sandbox_policy(root: &Path) -> Result<String> {
+    let parent = root.parent().ok_or(Error::Denied)?;
+    if root.canonicalize()?.as_os_str() != root.as_os_str() || !root.is_dir() {
+        return Err(Error::Denied);
+    }
+    let ancestors = "/[^/]+".repeat(parent.components().skip(1).count());
+    // dyld needs the root vnode itself during cache discovery, never its subtree.
+    Ok(format!(
+        r#"(version 1)
+            (deny default)
+            (allow process-exec (literal (param "PROGRAM")) (literal (param "INTERPRETER")))
+            (allow file-read-data (literal "/"))
+            (allow file-read-metadata (literal "/") (subpath (param "ROOT")))
+            (allow file-read* file-map-executable
+                (literal (param "PROGRAM")) (literal (param "SCRIPT")) (literal (param "INTERPRETER"))
+                (subpath "/usr/lib") (subpath "/System/Library")
+                (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib"))
+            (allow file-read* (subpath (param "ROOT")) (literal "/dev/null")
+                (literal "/dev/urandom") (literal "/dev/random"))
+            (deny file-read-data (require-all (subpath (param "ROOT"))
+                (require-any (regex #"^{ancestors}(/[^/]+)*/(\.[^/]+|credentials\..*|secrets\..*|service-account\.json|terraform\.tfstate.*|id_[^/]+)(/|$)")
+                    (regex #"\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|ppk|age|gpg|asc)$"))))
+            (allow file-read* file-write* (subpath (param "PRIVATE")))
+            (allow sysctl-read)"#
+    ))
+}
+
+// Even approved native operations are committed by the daemon. A CLI can
+// ignore its own tool flags, so it never receives a writable checkout.
+impl AgentRef {
+    pub(crate) fn confined(
+        &self,
+        binding: &hex_agent::live::NativeBinding,
+        cmd: std::process::Command,
+        staging: &tempfile::TempDir,
+    ) -> crate::Result<std::process::Command> {
+        use crate::Error::Denied;
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        self.verify_content()?;
+        let program = self.verified_node().map_or(self.path(), |node| &node.path);
+        let root = binding.root.symlink_metadata()?;
+        if !cfg!(target_os = "macos")
+            || (root.dev(), root.ino()) != binding.identity
+            || binding.private_home.canonicalize()? != binding.private_home
+            || binding.binary != self.binary_sha256()
+            || cmd.get_current_dir() != Some(binding.root.as_path())
+            || self.trust_tier() == TrustTier::UserLocalUnsigned
+            || !self.in_controlled_root()
+            || cmd.get_program() != program.as_os_str()
+            || binding.ade.is_some()
+        {
+            return Err(Denied);
+        }
+        // sandbox-exec accepts a path. Do not let a last-moment rename of
+        // that path substitute another program between verification and exec.
+        let dir = staging.path().canonicalize()?;
+        let pin = |name: &str, source: &Path, digest| -> crate::Result<_> {
+            let target = dir.join(name);
+            let mut src = File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(source)?;
+            if !src.metadata()?.is_file() {
+                return Err(Denied);
+            }
+            let mut out = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o500)
+                .open(&target)?;
+            std::io::copy(&mut src, &mut out)?;
+            drop(out);
+            let (_, actual, header) = open_and_read_file(&target, None)?;
+            if actual != digest || target.symlink_metadata()?.mode() & 0o777 != 0o500 {
+                return Err(Denied);
+            }
+            Ok((target, header))
+        };
+        let (script, header) = pin(self.agent().binary(), self.path(), binding.binary)?;
+        let mut args = cmd.get_args();
+        let executable = if let Some(node) = self.verified_node() {
+            if args.next() != Some(self.path().as_os_str()) {
+                return Err(Denied);
+            }
+            pin("node", &node.path, node.sha256)?.0
+        } else {
+            script.clone()
+        };
+        let program = executable.as_path();
+        let interpreter =
+            if self.trust_tier() != TrustTier::ControlledScript || self.verified_node().is_some() {
+                program
+            } else if header.starts_with(b"#!/bin/bash\n") {
+                Path::new("/bin/bash")
+            } else if header.starts_with(b"#!/bin/sh\n") {
+                Path::new("/bin/sh")
+            } else {
+                return Err(Denied);
+            };
+        if interpreter.canonicalize()? != interpreter {
+            return Err(Denied);
+        }
+        let policy = native_sandbox_policy(&binding.root)?;
+        let mut sandbox = Command::new("/usr/bin/sandbox-exec");
+        for (name, path) in [
+            ("PROGRAM", program),
+            ("INTERPRETER", interpreter),
+            ("SCRIPT", script.as_path()),
+            ("ROOT", binding.root.as_path()),
+            ("PRIVATE", binding.private_home.as_path()),
+        ] {
+            sandbox
+                .arg("-D")
+                .arg(format!("{name}={}", path.to_str().ok_or(Denied)?));
+        }
+        sandbox.arg("-p").arg(policy).arg(program);
+        if self.verified_node().is_some() {
+            sandbox.arg(&script);
+        }
+        sandbox
+            .args(args)
+            .current_dir(&binding.root)
+            .env_clear()
+            .env("HOME", &binding.private_home)
+            .env("TMPDIR", &binding.private_home)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        if binding.protocol == hex_agent::live::NativeProtocol::ClaudeStream {
+            sandbox.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
+        Ok(sandbox)
     }
 }

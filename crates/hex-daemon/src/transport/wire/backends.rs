@@ -2,10 +2,61 @@
 //! identity, credentials nor protocol negotiation.
 use super::*;
 use crate::platform::{self, Agent, Installation, Pin, TrustTier};
+use platform::{
+    probe,
+    probe_cache::{self, InferenceLease, InferenceSource, InferenceTarget, Live},
+};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
 use std::{ffi::OsString, path::PathBuf};
+
+type ProbeRound<'a> = (u64, probe::ProbeEvent, Option<&'a probe::ProbeObserver>);
+
+// One synchronous serve_host launch consumes the source on the binding thread.
+// Neither another daemon nor a socket request can install or inherit it.
+type Launch = (PathBuf, InferenceSource, Option<probe::ProbeObserver>);
+thread_local! {
+    static LAUNCH: std::cell::Cell<Option<Launch>> = const { std::cell::Cell::new(None) };
+}
+
+impl HostServices {
+    /// Supply verified, revocable evidence for the confined inference transport.
+    /// The callback reads host state only. It must never launch a probe or perform I/O.
+    pub fn serve_with_native_inference(
+        self,
+        root: &std::path::Path,
+        key: [u8; 32],
+        issue: impl Fn(&InferenceTarget) -> Option<InferenceLease> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.serve_with_observed_probes(root, key, issue, None)
+    }
+
+    /// Optional read-only diagnostics belong to this launch, never to a wire request.
+    pub fn serve_with_observed_probes(
+        self,
+        root: &std::path::Path,
+        key: [u8; 32],
+        issue: impl Fn(&InferenceTarget) -> Option<InferenceLease> + Send + Sync + 'static,
+        observer: Option<probe::ProbeObserver>,
+    ) -> Result<()> {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                LAUNCH.set(None);
+            }
+        }
+        let _clear = Clear;
+        LAUNCH.set(Some((root.to_owned(), Arc::new(issue), observer)));
+        crate::transport::serve_host(root, key, self)
+    }
+}
+
 #[derive(Default)]
 pub(in crate::transport) struct Plans(
     std::sync::Mutex<std::collections::HashMap<String, (BackendId, Instant)>>,
@@ -45,18 +96,59 @@ struct Selection {
     pin: Pin,
     #[serde(default)]
     host_search: bool,
+    #[serde(default)]
+    display: Option<(PathBuf, String)>,
+}
+
+impl Selection {
+    // A pinned direct executable can be displayed across restart without
+    // rehashing. No session, route, or executable handle comes from this row.
+    fn installation(&self) -> Option<InstallationState> {
+        let (path, stamp) = self.display.as_ref()?;
+        let digest = self.pin.display_digest(path, stamp)?;
+        Some(InstallationState::Available {
+            resolved_path: Some(path.to_str()?.to_owned()),
+            version: None,
+            binary_fingerprint: Some(Sha256Hex::new(digest)),
+        })
+    }
+}
+
+struct Refresh {
+    search: bool,
+    inspected: std::sync::atomic::AtomicUsize,
+    done: mpsc::SyncSender<Result<bool>>,
+}
+
+pub(in crate::transport) struct ProbeGuard {
+    stop: Arc<AtomicBool>,
+    interrupt: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.interrupt.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[derive(Default)]
 pub(in crate::transport) struct DiscoveryCache {
     list: Vec<AgentBackendStatus>,
-    probe_epoch: u64,
-    // Keep the exact observed fingerprints, including in the ambiguous case
-    // where the public report only lists paths. Never resolve a supplied path.
-    candidates: std::collections::HashMap<BackendId, Vec<(PathBuf, Pin, bool)>>,
+    live: HashMap<BackendId, Arc<Live>>,
+    snapshots: HashMap<BackendId, Arc<Live>>,
+    candidates: HashMap<BackendId, Vec<(PathBuf, Pin, bool)>>,
+    refresh: Option<mpsc::SyncSender<Refresh>>,
+    sessions: HashMap<BackendId, turns::providers::NativeEvidence>,
+    inspected: Arc<std::sync::Condvar>,
+    interrupt: Arc<AtomicBool>,
 }
 record!(Selection, BackendId, id);
 pub(super) fn init(db: &Connection) -> Result<()> {
+    probe_cache::ensure_schema(db)?;
     for a in AGENTS {
         db.execute(
             "INSERT OR IGNORE INTO wire_drivers VALUES(?,?)",
@@ -145,31 +237,22 @@ fn status(
         steer_capability: SteerCapability::default(),
     }
 }
-impl DiscoveryCache {
-    pub(super) fn invalidate(&mut self) {
-        self.list.clear();
+impl Drop for DiscoveryCache {
+    fn drop(&mut self) {
+        self.interrupt.store(true, Ordering::Release);
+        for proof in self.live.values() {
+            proof.retire();
+        }
     }
 }
-struct PendingAgent {
-    idx: usize,
-    agent: Agent,
-    name: String,
-    id: BackendId,
-    selection: Option<Selection>,
-    host_search: bool,
-    previous: Option<AgentBackendStatus>,
-}
 
-struct InspectedAgent {
-    idx: usize,
-    name: String,
-    id: BackendId,
-    cand_rows: Vec<(PathBuf, Pin, bool)>,
-    ts: SafeU64,
-    installation: InstallationState,
-    selected_agent: Option<platform::AgentRef>,
-    probe_report: Option<platform::probe::ProbeReport>,
-    previous: Option<AgentBackendStatus>,
+impl DiscoveryCache {
+    pub(super) fn invalidate(&mut self) {
+        self.list.retain(|b| {
+            AGENTS.iter().any(|a| a.binary() == b.display_name)
+                || b.display_name.starts_with("Offline demo")
+        });
+    }
 }
 
 fn map_auth(auth: &platform::Auth) -> AuthState {
@@ -194,13 +277,30 @@ fn map_protocol(protocol: &platform::Protocol) -> ProtocolState {
     }
 }
 
+fn project(b: &mut AgentBackendStatus, report: &probe::ProbeReport) {
+    if let InstallationState::Available { version, .. } = &mut b.orthogonal.installation {
+        *version = report.version.clone();
+    }
+    b.orthogonal.auth = map_auth(&report.auth);
+    b.orthogonal.protocol = map_protocol(&report.protocol);
+    b.available_models = report.available_models.clone();
+    b.model_descriptors = b
+        .available_models
+        .iter()
+        .cloned()
+        .map(turns::selection::descriptor)
+        .collect();
+    b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+}
+
 fn build_dynamic_native_route(
     id: &BackendId,
-    agent_ref: &platform::AgentRef,
-    report: &platform::probe::ProbeReport,
+    live: &Arc<Live>,
     home: PathBuf,
     pin_home: bool,
 ) -> Option<Arc<turns::providers::Route>> {
+    let agent_ref = &live.installation;
+    let report = &live.report;
     let agent = agent_ref.agent();
     if !matches!(
         agent,
@@ -214,8 +314,7 @@ fn build_dynamic_native_route(
     let version = report.version.clone()?;
     let uuid = uuid::Uuid::try_parse(id.as_str()).ok()?;
     let pin = agent_ref.pin();
-    let probe_agent_ref = agent_ref.clone();
-    let probe_home = home.clone();
+    let evidence = live.clone();
     let expected_protocol = if agent == Agent::Agy {
         hex_core::ProtocolAxis::Acp
     } else {
@@ -223,16 +322,11 @@ fn build_dynamic_native_route(
     };
     let probe_version = version.clone();
     let probe = Arc::new(move || {
-        let live = platform::probe::probe_agent(&probe_agent_ref, &probe_home);
-        if live.auth != platform::Auth::Authenticated
-            || live.version.as_deref() != Some(probe_version.as_str())
-        {
-            return Err(Error::Denied);
-        }
+        require(evidence.current())?;
         Ok(turns::providers::NativeEvidence {
             pin,
             version: probe_version.clone(),
-            observed: live.observed,
+            observed: evidence.observed()?,
             auth: hex_agent::Auth::Authenticated,
             session_ready: hex_agent::Ready::Ready,
             protocol: expected_protocol,
@@ -246,6 +340,7 @@ fn build_dynamic_native_route(
         pin,
     };
     let dynamic = turns::providers::DynamicNative {
+        live: live.clone(),
         canonical_path: agent_ref.path().to_path_buf(),
         binary_sha256: agent_ref.binary_sha256(),
         verified_node: agent_ref
@@ -293,15 +388,17 @@ impl Kernel {
         } else {
             OsString::new()
         };
-        path.push(OsString::from(
-            ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-        ));
+        if self.host.home_dir_override.is_none() {
+            path.push(OsString::from(
+                ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            ));
+        }
         platform::inspect(a, &self.home()?, &path, profile, 1, pin)
     }
     fn project_steer_capability(&self, route: &turns::providers::Route) -> SteerCapability {
         match route.native() {
             None => SteerCapability::ActiveToolBoundary,
-            Some(Agent::Agy) => self
+            Some(Agent::Agy) if route.live_probe().is_none() => self
                 .turns
                 .acp_steer_capability(&route.id)
                 .unwrap_or(SteerCapability::CancelAndRequeue),
@@ -313,7 +410,17 @@ impl Kernel {
         route: &turns::providers::Route,
     ) -> Result<Option<QuotaSnapshot>> {
         let pool = uuid::Uuid::parse_str(&route.pool).map_err(|_| Error::Invalid)?;
+        // Subscription writers can live in another process. Read their
+        // committed snapshot for explicit usage queries and service routes.
         self.telemetry.refresh_subscription(pool)?;
+        self.cached_quota(route, pool)
+    }
+
+    fn cached_quota(
+        &self,
+        route: &turns::providers::Route,
+        pool: uuid::Uuid,
+    ) -> Result<Option<QuotaSnapshot>> {
         if let Some(sample) = self.telemetry.fresh_subscription(pool)? {
             let reset_at_ms = sample.reset_ms.map(safe).transpose()?;
             return Ok(Some(QuotaSnapshot {
@@ -336,302 +443,572 @@ impl Kernel {
         }
         Ok(None)
     }
-    pub(super) fn backends(&self, refresh: bool) -> Result<Vec<AgentBackendStatus>> {
-        if !refresh {
-            let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
-            if !cache.list.is_empty() {
-                let mut list = cache.list.clone();
-                drop(cache);
-                for backend in &mut list {
-                    if let Some(route) = self.providers.route(&backend.backend_id) {
-                        let (auth, version) = route.status();
-                        backend.orthogonal.auth = auth;
-                        if let InstallationState::Available { version: v, .. } =
-                            &mut backend.orthogonal.installation
-                        {
-                            *v = version
-                        }
-                        backend.ui_status =
-                            derive_backend_ui_status(&backend.orthogonal, None, false, None);
-                        backend.quota = self.quota_for(&route)?;
-                        backend.steer_capability = self.project_steer_capability(&route);
-                    }
-                }
-                return Ok(list);
-            }
-        }
-        self.scan(None)
-    }
-    // Only explicit probes change search scope. List and first snapshots
-    // revalidate pins, without rescanning unrelated programs on each wake.
-    pub(super) fn scan(&self, probe: Option<bool>) -> Result<Vec<AgentBackendStatus>> {
-        if probe.is_some() {
-            platform::probe::invalidate_cache();
-        }
-        let current_epoch = platform::probe::cache_epoch();
-        let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
-        let cache_stale = cache.probe_epoch != current_epoch;
+    pub(in crate::transport) fn start_probes(self: &Arc<Self>) -> Result<ProbeGuard> {
+        use probe::ProbeEvent;
+        let (inference, observer) = LAUNCH
+            .take()
+            .filter(|(root, ..)| root == &self.store.root)
+            .map(|(_, source, observer)| (Some(source), observer))
+            .unwrap_or_default();
+        let (tx, mut rx) = mpsc::sync_channel::<Refresh>(1);
         let drivers = self.store.db.call(|db| {
             let mut stmt = db.prepare("SELECT name,id FROM wire_drivers ORDER BY rowid")?;
-            stmt.query_map([], |r| {
+            let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     BackendId::new(r.get::<_, String>(1)?),
                 ))
-            })?
-            .map(|r| {
-                let (name, id) = r?;
-                let pin = Selection::find(db, &id)?;
-                Ok((name, id, pin))
+            })?;
+            rows.map(|row| {
+                let (name, id) = row?;
+                let selection = Selection::find(db, &id)?;
+                Ok((name, id, selection))
             })
             .collect::<Result<Vec<_>>>()
         })?;
-        let home = self.home()?;
-        let pin_home = self.host.home_dir_override.is_some();
-        let mut list = vec![];
-        let mut candidates = cache.candidates.clone();
-        let dynamic_enabled = self.providers.dynamic();
-        let mut pending_agents: Vec<PendingAgent> = Vec::new();
-        let mut retained_native: Vec<Arc<turns::providers::Route>> = Vec::new();
+        let mut jobs = Vec::new();
+        let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+        cache.refresh = Some(tx);
         for (name, id, selection) in drivers {
             if name.starts_with("live/") {
-                if let Some(route) = self.providers.route(&id) {
-                    let mut b = status(
-                        id,
-                        "Direct LLM",
-                        InstallationState::Available {
-                            resolved_path: None,
-                            version: None,
-                            binary_fingerprint: None,
-                        },
-                        self.epoch,
-                        false,
-                    );
-                    b.kind = BackendKind::DirectLlm;
-                    let (auth, version) = route.status();
-                    b.orthogonal.auth = auth;
-                    if let InstallationState::Available { version: v, .. } =
-                        &mut b.orthogonal.installation
-                    {
-                        *v = version
-                    }
-                    if let Some(engine) = route.native() {
-                        b.display_name = engine.binary().into();
-                        let acp = engine == Agent::Agy;
-                        b.kind = if acp {
-                            BackendKind::Acp
-                        } else {
-                            BackendKind::Cli
-                        };
-                        b.orthogonal.protocol = if acp {
-                            ProtocolState::Acp
-                        } else {
-                            ProtocolState::Cli
-                        };
-                    }
-                    b.quota = self.quota_for(&route)?;
-                    b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
-                    b.capabilities.streaming = true;
-                    b.capabilities.cancel_inflight = true;
-                    b.steer_capability = self.project_steer_capability(&route);
-                    b.available_models = vec![route.model.clone()];
-                    route.describe(&mut b);
-                    list.push(b);
-                }
                 continue;
             }
-            let previous = cache.list.iter().find(|b| b.backend_id == id);
-            if probe.is_none()
-                && selection.is_none()
-                && !cache_stale
-                && let Some(old) = previous
-            {
-                if let Some(route) = self.providers.route(&id)
-                    && route.native().is_some()
-                {
-                    retained_native.push(route);
-                }
-                list.push(old.clone());
-                continue;
-            }
-            let Some(a) = AGENTS.into_iter().find(|a| a.binary() == name) else {
+            let installation = if let Some(a) = AGENTS.into_iter().find(|a| a.binary() == name) {
+                jobs.push((a, id.clone()));
+                selection
+                    .and_then(|s| s.installation())
+                    .unwrap_or(InstallationState::Missing)
+            } else {
                 valid(matches!(name.as_str(), "offline" | "backup"))?;
-                list.push(status(
-                    id,
-                    &name,
+                InstallationState::Available {
+                    resolved_path: None,
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
+                    binary_fingerprint: None,
+                }
+            };
+            let demo = matches!(name.as_str(), "offline" | "backup");
+            cache
+                .list
+                .push(status(id, &name, installation, self.epoch, demo));
+        }
+        let mut template = cache.list.clone();
+        for row in &mut template {
+            if !row.display_name.starts_with("Offline demo") {
+                *row = status(
+                    row.backend_id.clone(),
+                    &row.display_name,
+                    InstallationState::Missing,
+                    self.epoch,
+                    false,
+                );
+            }
+        }
+        let interrupt = cache.interrupt.clone();
+        drop(cache);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let kernel = self.clone();
+            let stop = stop.clone();
+            let interrupt = interrupt.clone();
+            std::thread::Builder::new()
+                .name("backend-probes".into())
+                .spawn(move || {
+                    let mut request: Option<Refresh> = None;
+                    let mut wake = ProbeEvent::Startup;
+                    while !stop.load(Ordering::Acquire) {
+                        // A committed managed update replaces DiscoveryCache.
+                        // Reattach this same worker and retire its pre-update batch.
+                        {
+                            let Ok(mut cache) = kernel.backends.lock() else {
+                                return;
+                            };
+                            if cache.refresh.is_none() {
+                                wake = ProbeEvent::CacheInvalidated;
+                                let (tx, next) = mpsc::sync_channel(1);
+                                rx = next;
+                                request = None;
+                                cache.refresh = Some(tx);
+                                cache.interrupt = interrupt.clone();
+                                cache.list.clone_from(&template);
+                            }
+                            if request.is_none() {
+                                request = rx.try_recv().ok();
+                            }
+                            interrupt.store(false, Ordering::Release);
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                        }
+                        let explicit = request.as_ref();
+                        if explicit.is_some() {
+                            wake = ProbeEvent::ExplicitRequest;
+                            probe::invalidate_cache();
+                        }
+                        for route in kernel
+                            .providers
+                            .all()
+                            .into_iter()
+                            .filter(|r| r.explicit_native())
+                        {
+                            let sample = route.native_installation().and_then(|agent| {
+                                agent.verify_content()?;
+                                let value = route.session_sample()?;
+                                require(agent.current_identity())?;
+                                Ok(value)
+                            });
+                            if let Ok(mut cache) = kernel.backends.lock() {
+                                cache.sessions.remove(&route.id);
+                                if let Ok(value) = sample {
+                                    cache.sessions.insert(route.id.clone(), value);
+                                }
+                            }
+                            kernel.changes.notify();
+                        }
+                        let epoch = probe::cache_epoch();
+                        let started = Instant::now();
+                        let outcome = std::thread::scope(|scope| {
+                            let kernel = kernel.as_ref();
+                            let stop = interrupt.as_ref();
+                            let inference = inference.as_ref();
+                            let round = (epoch, wake, observer.as_ref());
+                            let mut handles = Vec::new();
+                            for (agent, id) in &jobs {
+                                handles.push(scope.spawn(move || {
+                                    kernel
+                                        .refresh_agent(*agent, id, explicit, round, stop, inference)
+                                }));
+                            }
+                            let mut result = Ok(());
+                            for handle in handles {
+                                result = result.and(handle.join().unwrap_or(Err(Error::Stopped)));
+                            }
+                            result
+                        });
+                        if let Some(request) = request.take() {
+                            let _ = request.done.send(outcome.map(|_| true));
+                        }
+                        let installed = match kernel.backends.lock() {
+                            Ok(cache) => cache.live.values().cloned().collect::<Vec<_>>(),
+                            Err(_) => return,
+                        };
+                        let until = installed
+                            .iter()
+                            .filter_map(|v| {
+                                v.observed()
+                                    .ok()
+                                    .map(|at| at + probe::refresh_interval(v.installation.agent()))
+                            })
+                            .min()
+                            .unwrap_or(started + probe::CACHE_TTL)
+                            .max(Instant::now() + Duration::from_millis(250));
+                        wake = ProbeEvent::Interrupted;
+                        while !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
+                            if Instant::now() >= until {
+                                wake = ProbeEvent::TimerPreRefresh;
+                                break;
+                            }
+                            if epoch != probe::cache_epoch() {
+                                wake = ProbeEvent::CacheInvalidated;
+                                break;
+                            }
+                            match rx.recv_timeout(Duration::from_millis(100)) {
+                                Ok(next) => {
+                                    request = Some(next);
+                                    break;
+                                }
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {
+                                    let mut refresh = false;
+                                    let mut expired = false;
+                                    for live in &installed {
+                                        expired |= live.expire_channel();
+                                        if !live.installation.current_identity() {
+                                            live.retire();
+                                            refresh = true;
+                                        }
+                                    }
+                                    if expired || refresh {
+                                        kernel.changes.notify();
+                                    }
+                                    if refresh {
+                                        wake = ProbeEvent::IdentityDrift;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })?
+        };
+        Ok(ProbeGuard {
+            stop,
+            interrupt,
+            worker: Some(worker),
+        })
+    }
+
+    pub(super) fn backends(&self, snapshot: bool) -> Result<Vec<AgentBackendStatus>> {
+        let (mut list, live, sessions) = {
+            let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+            // Rollback restores the original inode but changes its ctime.
+            // Re-inspect on the worker before classifying a managed release.
+            if !snapshot && self.host.update_release.is_some() {
+                let installs = cache
+                    .live
+                    .iter()
+                    .chain(&cache.snapshots)
+                    .map(|(id, v)| (id.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                drop(cache);
+                let stale = installs
+                    .into_iter()
+                    .filter(|(_, v)| !v.installation.current_identity())
+                    .collect::<Vec<_>>();
+                cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+                for (id, v) in stale {
+                    if cache
+                        .live
+                        .get(&id)
+                        .or_else(|| cache.snapshots.get(&id))
+                        .is_some_and(|r| Arc::ptr_eq(r, &v))
+                    {
+                        v.retire();
+                        cache.candidates.remove(&id);
+                        cache.interrupt.store(true, Ordering::Release);
+                    }
+                }
+            }
+            // Update checks need inspected installations, never a CLI response.
+            // ListBackends and the initial stream always have an immediate snapshot.
+            if !snapshot && cache.candidates.len() < AGENTS.len() {
+                cache = cache
+                    .inspected
+                    .clone()
+                    .wait_timeout_while(cache, Duration::from_secs(2), |v| {
+                        v.candidates.len() < AGENTS.len()
+                    })
+                    .map_err(|_| Error::Stopped)?
+                    .0;
+            }
+            let mut live = cache.snapshots.clone();
+            live.extend(cache.live.clone());
+            (cache.list.clone(), live, cache.sessions.clone())
+        };
+        for b in &mut list {
+            if let Some(observed) = live.get(&b.backend_id)
+                && (!observed.current() || !observed.installation.current_identity())
+            {
+                observed.retire();
+                *b = status(
+                    b.backend_id.clone(),
+                    &b.display_name,
+                    InstallationState::Missing,
+                    self.epoch,
+                    false,
+                );
+            }
+        }
+        for route in self.providers.all() {
+            let id = &route.id;
+            let engine = route.native();
+            let b = if let Some(b) = list.iter_mut().find(|b| b.backend_id == *id) {
+                if !live.get(id).is_some_and(|v| {
+                    v.current() && route.live_probe().is_some_and(|r| Arc::ptr_eq(r, v))
+                }) {
+                    continue;
+                }
+                b
+            } else {
+                if route.live_probe().is_some() {
+                    continue;
+                }
+                let mut b = status(
+                    id.clone(),
+                    engine.map_or("Direct LLM", Agent::binary),
                     InstallationState::Available {
                         resolved_path: None,
-                        version: Some(env!("CARGO_PKG_VERSION").into()),
+                        version: None,
                         binary_fingerprint: None,
                     },
                     self.epoch,
-                    true,
-                ));
-                continue;
+                    false,
+                );
+                if let Some(engine) = engine {
+                    b.orthogonal.protocol = if engine == Agent::Agy {
+                        ProtocolState::Acp
+                    } else {
+                        ProtocolState::Cli
+                    };
+                } else {
+                    b.kind = BackendKind::DirectLlm;
+                }
+                b.available_models = vec![route.model.clone()];
+                list.push(b);
+                list.last_mut().ok_or(Error::Stale)?
             };
-            let host_search =
-                probe.unwrap_or(false) || selection.as_ref().is_some_and(|s| s.host_search);
-            let idx = list.len();
-            list.push(status(
-                id.clone(),
-                &name,
-                InstallationState::Missing,
-                self.epoch,
-                false,
-            ));
-            pending_agents.push(PendingAgent {
-                idx,
-                agent: a,
-                name,
-                id,
-                selection,
-                host_search,
-                previous: previous.cloned(),
-            });
-        }
-        let inspected: Vec<Result<InspectedAgent>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = pending_agents
-                .into_iter()
-                .map(|pending| {
-                    let PendingAgent {
-                        idx,
-                        agent: a,
-                        name,
-                        id,
-                        selection,
-                        host_search,
-                        previous,
-                    } = pending;
-                    let probe_home = home.as_path();
-                    scope.spawn(move || -> Result<InspectedAgent> {
-                        let report =
-                            self.inspect_agent(a, &id, selection.map(|s| s.pin), host_search)?;
-                        let cand_rows: Vec<_> = (0..report.count())
-                            .filter_map(|i| {
-                                let r = report.candidate(i)?;
-                                Some((r.path().to_owned(), r.pin(), host_search))
-                            })
-                            .collect();
-                        let ts = safe(report.observed_at)?;
-                        let mut selected_agent = None;
-                        let installation = match report.installation {
-                            Installation::Missing => InstallationState::Missing,
-                            Installation::Blocked => InstallationState::Blocked {
-                                reason: "Signature or permissions check failed".into(),
-                            },
-                            Installation::Ambiguous => InstallationState::Ambiguous {
-                                candidate_paths: (0..report.count())
-                                    .filter_map(|i| {
-                                        report.candidate(i).map(|r| r.path().display().to_string())
-                                    })
-                                    .collect(),
-                                pinned_path: None,
-                            },
-                            Installation::Available => {
-                                let agent = report.selected()?;
-                                let state = InstallationState::Available {
-                                    resolved_path: Some(agent.path().display().to_string()),
-                                    version: None,
-                                    binary_fingerprint: Some(Sha256Hex::new(agent.fingerprint())),
-                                };
-                                selected_agent = Some(agent);
-                                state
-                            }
-                        };
-                        let probe_report = match &selected_agent {
-                            Some(agent_ref)
-                                if a != Agent::Devin && (probe.is_some() || dynamic_enabled) =>
-                            {
-                                Some(platform::probe::probe_agent(agent_ref, probe_home))
-                            }
-                            _ => None,
-                        };
-                        Ok(InspectedAgent {
-                            idx,
-                            name,
-                            id,
-                            cand_rows,
-                            ts,
-                            installation,
-                            selected_agent,
-                            probe_report,
-                            previous,
-                        })
+            let (auth, version) = if route.explicit_native() {
+                sessions
+                    .get(id)
+                    .filter(|e| e.observed.elapsed() < probe::CACHE_TTL)
+                    .map_or((AuthState::Unknown, None), |e| {
+                        (AuthState::Authenticated, Some(e.version.clone()))
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().map_err(|_| Error::Stopped)?)
-                .collect()
-        });
-        for item in inspected {
-            let InspectedAgent {
-                idx,
-                name,
-                id,
-                cand_rows,
-                ts,
-                installation,
-                selected_agent,
-                probe_report,
-                previous,
-            } = item?;
-            candidates.insert(id.clone(), cand_rows);
-            let mut b = if selected_agent.is_none()
-                && probe.is_none()
-                && !cache_stale
-                && let Some(old) = previous
-                && old.orthogonal.installation == installation
-            {
-                old
             } else {
-                status(id.clone(), &name, installation, ts, false)
+                route.status()
             };
-            if let (Some(agent_ref), Some(report)) = (selected_agent, probe_report) {
-                if let InstallationState::Available { version, .. } = &mut b.orthogonal.installation
-                {
-                    *version = report.version.clone();
-                }
-                b.orthogonal.auth = map_auth(&report.auth);
-                b.orthogonal.protocol = map_protocol(&report.protocol);
-                b.available_models = report.available_models.clone();
-                if dynamic_enabled
-                    && let Some(route) =
-                        build_dynamic_native_route(&id, &agent_ref, &report, home.clone(), pin_home)
-                {
-                    b.capabilities.streaming = true;
-                    b.capabilities.cancel_inflight = true;
-                    b.steer_capability = self.project_steer_capability(&route);
-                    b.quota = self.quota_for(&route)?;
-                    route.describe(&mut b);
-                    retained_native.push(route);
-                }
-                b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+            b.orthogonal.auth = auth;
+            if let InstallationState::Available { version: v, .. } = &mut b.orthogonal.installation
+            {
+                *v = version;
             }
-            list[idx] = b;
-        }
-        if dynamic_enabled {
-            self.providers.sync_native(retained_native)?;
-        }
-        for b in &mut list {
-            if b.model_descriptors.is_empty() {
-                b.model_descriptors = b
-                    .available_models
-                    .iter()
-                    .cloned()
-                    .map(turns::selection::descriptor)
-                    .collect();
+            b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+            // An explicitly installed L2 transport supports streaming even
+            // before its first auth sample. No execution rights follow from it.
+            let ready = route.live_probe().is_none() || auth == AuthState::Authenticated;
+            b.capabilities.streaming = ready;
+            b.capabilities.cancel_inflight = ready;
+            b.quota = if engine.is_some() {
+                self.cached_quota(&route, route.pool.parse().map_err(|_| Error::Invalid)?)?
+            } else {
+                self.quota_for(&route)?
+            };
+            b.steer_capability = if ready {
+                self.project_steer_capability(&route)
+            } else {
+                SteerCapability::Unsupported
+            };
+            if ready && let Some(proof) = route.live_probe().and_then(|v| v.handshake().ok()) {
+                b.capabilities.native_tools = proof.tools;
+                b.capabilities.mcp_injection = proof.mcp;
+                b.capabilities.session_resume = proof.resume;
+                if proof.acp {
+                    b.kind = BackendKind::Acp;
+                    b.orthogonal.protocol = ProtocolState::Acp;
+                }
+                if proof.steer && engine == Some(Agent::Codex) {
+                    b.steer_capability = SteerCapability::ActiveToolBoundary;
+                }
             }
-        }
-        cache.candidates = candidates;
-        cache.probe_epoch = current_epoch;
-        if cache.list != list {
-            cache.list = list.clone();
-            drop(cache);
-            self.changes.notify();
+            route.describe(b);
         }
         Ok(list)
+    }
+
+    // Only an explicit user request waits for a new search scope.
+    pub(super) fn scan(&self, probe: Option<bool>) -> Result<Vec<AgentBackendStatus>> {
+        if let Some(search) = probe {
+            let (done, reply) = mpsc::sync_channel(2);
+            {
+                let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+                cache
+                    .refresh
+                    .as_ref()
+                    .ok_or(Error::Stopped)?
+                    .try_send(Refresh {
+                        search,
+                        inspected: Default::default(),
+                        done,
+                    })
+                    .map_err(|_| Error::Exhausted)?;
+                cache.interrupt.store(true, Ordering::Release);
+            }
+            // Wait for all path decisions. Slow auth/model probes keep their
+            // full budgets and publish later on BackendStatus.
+            if !reply
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| Error::Timeout)??
+            {
+                match reply.recv_timeout(Duration::from_millis(1500)) {
+                    Ok(result) => {
+                        result?;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+        self.backends(false)
+    }
+
+    fn refresh_agent(
+        &self,
+        a: Agent,
+        id: &BackendId,
+        explicit: Option<&Refresh>,
+        (epoch, wake, observer): ProbeRound<'_>,
+        stop: &AtomicBool,
+        inference: Option<&InferenceSource>,
+    ) -> Result<()> {
+        let driver = id.clone();
+        let selection = self.store.db.call(move |db| Selection::find(db, &driver))?;
+        let search =
+            explicit.is_some_and(|v| v.search) || selection.as_ref().is_some_and(|s| s.host_search);
+        let inspection = self.inspect_agent(a, id, selection.map(|s| s.pin), search)?;
+        let rows = (0..inspection.count())
+            .filter_map(|i| {
+                let r = inspection.candidate(i)?;
+                Some((r.path().to_owned(), r.pin(), search))
+            })
+            .collect::<Vec<_>>();
+        let ts = safe(inspection.observed_at)?;
+        let mut selected = None;
+        let installation = match inspection.installation {
+            Installation::Missing => InstallationState::Missing,
+            Installation::Blocked => InstallationState::Blocked {
+                reason: "Signature or permissions check failed".into(),
+            },
+            Installation::Ambiguous => InstallationState::Ambiguous {
+                candidate_paths: rows
+                    .iter()
+                    .map(|(p, _, _)| p.display().to_string())
+                    .collect(),
+                pinned_path: None,
+            },
+            Installation::Available => {
+                let agent = inspection.selected()?;
+                let state = InstallationState::Available {
+                    resolved_path: Some(agent.path().display().to_string()),
+                    version: None,
+                    binary_fingerprint: Some(Sha256Hex::new(agent.fingerprint())),
+                };
+                selected = Some(agent);
+                state
+            }
+        };
+        let mut b = status(id.clone(), a.binary(), installation, ts, false);
+        {
+            let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+            require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
+            if explicit.is_some() || !cache.candidates.contains_key(id) {
+                if let Some(old) = cache.live.remove(id) {
+                    old.retire();
+                }
+                cache.snapshots.remove(id);
+                if let Some(agent) = &selected {
+                    cache.snapshots.insert(
+                        id.clone(),
+                        Arc::new(Live::new(agent.clone(), probe::unknown(), epoch)),
+                    );
+                }
+                if let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id) {
+                    *row = b.clone();
+                }
+                cache.candidates.insert(id.clone(), rows.clone());
+                cache.inspected.notify_all();
+            }
+            if let Some(r) = explicit
+                && r.inspected.fetch_add(1, Ordering::AcqRel) + 1 == AGENTS.len()
+            {
+                let _ = r.done.send(Ok(false));
+            }
+        }
+        let mut live = None;
+        let mut route = None;
+        if let Some(agent) = selected {
+            let key = probe_cache::Key::verified(&agent)?;
+            let observer = observer.filter(|o| o.key == key);
+            if let Some(o) = observer {
+                o.record(wake);
+            }
+            let lookup = key.clone();
+            let (snapshot, generation) = self
+                .store
+                .db
+                .write(move |db| Ok((lookup.load(db)?, probe_cache::reserve(db, a)?)))?;
+            if let Some(snapshot) = snapshot.filter(|_| explicit.is_none()) {
+                let mut projected = b.clone();
+                project(&mut projected, &snapshot);
+                if epoch == probe::cache_epoch() {
+                    let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+                    if !cache.live.contains_key(id) {
+                        cache.snapshots.insert(
+                            id.clone(),
+                            Arc::new(Live::new(agent.clone(), snapshot, epoch)),
+                        );
+                        if let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id) {
+                            *row = projected;
+                        }
+                    }
+                    drop(cache);
+                    self.changes.notify();
+                }
+            }
+            let report = if a != Agent::Devin && (explicit.is_some() || self.providers.dynamic()) {
+                probe::refresh(
+                    &agent,
+                    &self.home()?,
+                    stop,
+                    key.clone(),
+                    probe::refresh_interval(a),
+                    observer.map(|o| (o, generation)),
+                )
+            } else {
+                probe::unknown()
+            };
+            require(
+                epoch == probe::cache_epoch()
+                    && !stop.load(Ordering::Acquire)
+                    && agent.current_identity(),
+            )?;
+            let save = report.clone();
+            require(
+                self.store
+                    .db
+                    .write(move |db| key.publish(db, generation, &save))?,
+            )?;
+            project(&mut b, &report);
+            let mut current = Live::new(agent, report, epoch);
+            current.inference = inference.cloned();
+            let proof = Arc::new(current);
+            let previous = self
+                .backends
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .live
+                .get(id)
+                .cloned();
+            if let Some(old) = previous
+                && old.renew(&proof)?
+            {
+                return Ok(());
+            }
+            if self.providers.dynamic() {
+                route = build_dynamic_native_route(
+                    id,
+                    &proof,
+                    self.home()?,
+                    self.host.home_dir_override.is_some(),
+                );
+            }
+            live = Some(proof);
+        } else {
+            self.store.db.write(move |db| probe_cache::reserve(db, a))?;
+        }
+        let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+        require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
+        cache.snapshots.remove(id);
+        if let Some(old) = cache.live.remove(id) {
+            old.retire();
+        }
+        if let Some(proof) = live {
+            cache.live.insert(id.clone(), proof);
+        }
+        cache.candidates.insert(id.clone(), rows);
+        let row = cache
+            .list
+            .iter_mut()
+            .find(|b| b.backend_id == *id)
+            .ok_or(Error::Stale)?;
+        *row = b;
+        if self.providers.dynamic() {
+            let mut routes = self.providers.all();
+            routes.retain(|r| r.native().is_some() && r.id != *id);
+            routes.extend(route);
+            self.providers.sync_native(routes)?;
+        }
+        drop(cache);
+        self.changes.notify();
+        Ok(())
     }
     pub(super) fn guide(
         &self,
@@ -663,20 +1040,21 @@ impl Kernel {
                         rows.iter()
                             .find(|(path, _, _)| path.to_str() == Some(binary_path.as_str()))
                     })
+                    .cloned()
                     .ok_or(Error::Denied)?;
+                drop(cache);
                 let selected = self
-                    .inspect_agent(a, &backend_id, Some(*pin), *host_search)?
+                    .inspect_agent(a, &backend_id, Some(pin), host_search)?
                     .selected()?;
                 let selection = Selection {
                     id: backend_id.clone(),
                     pin: selected.pin(),
-                    host_search: *host_search,
+                    host_search,
+                    display: Some((selected.path().to_owned(), selected.identity_stamp())),
                 };
                 self.store.db.write(move |db| selection.save(db))?;
-                drop(cache);
-                platform::probe::invalidate_cache();
                 let current = self
-                    .backends(true)?
+                    .scan(Some(false))?
                     .into_iter()
                     .find(|b| b.backend_id == backend_id)
                     .ok_or(Error::Stale)?;
@@ -725,7 +1103,7 @@ impl Kernel {
                     Duration::from_secs(5),
                 )?;
                 platform::Host::new(&self.gate, runtime.session).publish(install, permit)?;
-                *self.backends.lock().map_err(|_| Error::Stopped)? = DiscoveryCache::default();
+                probe::invalidate_cache();
                 self.changes.notify();
                 GuideResult::InstallStarted {
                     backend_id,
@@ -800,7 +1178,7 @@ impl Kernel {
         redacted_fingerprint: String,
     ) -> Result<A> {
         let backend = self
-            .backends(true)?
+            .backends(false)?
             .into_iter()
             .find(|b| b.backend_id == backend_id)
             .ok_or(Error::Denied)?;

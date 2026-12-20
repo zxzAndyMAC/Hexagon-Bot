@@ -1,0 +1,436 @@
+//! Durable display evidence. Only a live, verified installation may bind a turn.
+use super::{Agent, AgentRef, Auth, Protocol, probe};
+use crate::{Error, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+pub fn ensure_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS probe_generations(
+           agent TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS probe_cache(
+           agent TEXT NOT NULL, canonical_path TEXT NOT NULL, binary_sha256 TEXT NOT NULL,
+           mtime_ns INTEGER NOT NULL, fingerprint TEXT NOT NULL, identity TEXT NOT NULL,
+           generation INTEGER NOT NULL, expires_ms INTEGER NOT NULL, report TEXT NOT NULL,
+           PRIMARY KEY(agent, canonical_path, binary_sha256, mtime_ns));
+         CREATE TABLE IF NOT EXISTS native_turns(
+           session TEXT NOT NULL, subject TEXT NOT NULL, backend TEXT NOT NULL,
+           scope TEXT NOT NULL, native_id TEXT, watermark INTEGER NOT NULL,
+           request TEXT NOT NULL UNIQUE, pending INTEGER NOT NULL,
+           PRIMARY KEY(session, subject, backend));",
+    )?;
+    Ok(())
+}
+
+fn clock() -> Result<i64> {
+    UNIX_EPOCH
+        .elapsed()
+        .map_err(|_| Error::Stale)?
+        .as_millis()
+        .try_into()
+        .map_err(|_| Error::Stale)
+}
+
+#[derive(Clone, Eq, PartialEq, Hash)]
+pub struct Key {
+    agent: Agent,
+    path: PathBuf,
+    binary: String,
+    mtime: i64,
+    fingerprint: String,
+    identity: String,
+}
+
+impl Key {
+    pub fn verified(agent: &AgentRef) -> Result<Self> {
+        agent.verify_content()?;
+        let meta = agent.path().symlink_metadata()?;
+        let mtime = meta
+            .mtime()
+            .checked_mul(1_000_000_000)
+            .and_then(|s| s.checked_add(meta.mtime_nsec()))
+            .ok_or(Error::Invalid)?;
+        if !agent.current_identity() {
+            return Err(Error::Stale);
+        }
+        Ok(Self {
+            agent: agent.agent(),
+            path: agent.path().to_owned(),
+            binary: agent.binary_sha256().to_hex(),
+            mtime,
+            fingerprint: agent.fingerprint(),
+            identity: agent.identity_stamp(),
+        })
+    }
+
+    pub fn load(&self, db: &Connection) -> Result<Option<probe::ProbeReport>> {
+        let now = clock()?;
+        let row = db.query_row(
+            "SELECT report,expires_ms FROM probe_cache JOIN probe_generations USING(agent,generation)
+             WHERE agent=? AND canonical_path=? AND binary_sha256=? AND mtime_ns=?
+             AND fingerprint=? AND identity=? AND expires_ms>? AND length(report)<=8192",
+            params![self.agent.binary(), self.path.to_str(), self.binary, self.mtime,
+                    self.fingerprint, self.identity, now],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        ).optional()?;
+        let Some((body, expires)) = row else {
+            return Ok(None);
+        };
+        let Some(age) = probe::CACHE_TTL.checked_sub(Duration::from_millis((expires - now) as u64))
+        else {
+            return Ok(None);
+        };
+        let Ok((version, auth, protocol, available_models)) =
+            serde_json::from_str::<(Option<String>, Auth, Protocol, Vec<String>)>(&body)
+        else {
+            return Ok(None);
+        };
+        if version
+            .as_ref()
+            .is_some_and(|v| v.len() > 64 || probe::parse_semver(v).as_ref() != Some(v))
+            || available_models.len() > 16
+            || !available_models.iter().all(|m| probe::valid_model_id(m))
+        {
+            return Ok(None);
+        }
+        Ok(Some(probe::ProbeReport {
+            legacy_codex: false,
+            version,
+            auth,
+            protocol,
+            available_models,
+            observed: Instant::now().checked_sub(age).ok_or(Error::Stale)?,
+        }))
+    }
+
+    pub fn publish(
+        &self,
+        db: &Connection,
+        generation: i64,
+        report: &probe::ProbeReport,
+    ) -> Result<bool> {
+        let Some(left) = probe::CACHE_TTL.checked_sub(report.observed.elapsed()) else {
+            return Ok(false);
+        };
+        let expires = clock()? + left.as_millis() as i64;
+        let body = serde_json::to_string(&(
+            &report.version,
+            &report.auth,
+            &report.protocol,
+            &report.available_models,
+        ))
+        .map_err(|_| Error::Invalid)?;
+        let changed = db.execute(
+            "INSERT INTO probe_cache SELECT ?,?,?,?,?,?,?,?,?
+             WHERE EXISTS (SELECT 1 FROM probe_generations WHERE agent=? AND generation=?)
+             ON CONFLICT DO UPDATE SET fingerprint=excluded.fingerprint, identity=excluded.identity,
+             generation=excluded.generation, expires_ms=excluded.expires_ms, report=excluded.report
+             WHERE probe_cache.generation < excluded.generation",
+            params![
+                self.agent.binary(),
+                self.path.to_str(),
+                self.binary,
+                self.mtime,
+                self.fingerprint,
+                self.identity,
+                generation,
+                expires,
+                body,
+                self.agent.binary(),
+                generation
+            ],
+        )?;
+        if changed == 1 {
+            db.execute(
+                "DELETE FROM probe_cache WHERE agent=? AND generation<?",
+                params![self.agent.binary(), generation],
+            )?;
+        }
+        Ok(changed == 1)
+    }
+}
+
+pub fn reserve(db: &Connection, agent: Agent) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO probe_generations VALUES(?,1) ON CONFLICT(agent)
+         DO UPDATE SET generation=generation+1 RETURNING generation",
+        [agent.binary()],
+        |r| r.get(0),
+    )?)
+}
+
+/// Only the launcher sees this challenge. The command protocol cannot mint leases.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InferenceTarget {
+    pub agent: Agent,
+    pub backend: String,
+    pub model: String,
+    pub session: String,
+    pub subject: String,
+    pub request: String,
+    pub protocol: hex_agent::live::NativeProtocol,
+    pub mode: hex_core::SessionPermissionMode,
+    pub binary: hex_core::ContentDigest,
+    pub installation: String,
+    pub root: (u64, u64),
+}
+
+#[derive(Clone)]
+pub struct InferenceLease {
+    target: std::sync::Arc<InferenceTarget>,
+    expires: Instant,
+    revoked: hex_agent::live::TurnCancel,
+}
+
+impl InferenceLease {
+    pub fn new(
+        target: &InferenceTarget,
+        expires: Instant,
+        revoked: hex_agent::live::TurnCancel,
+    ) -> Self {
+        Self {
+            target: std::sync::Arc::new(target.clone()),
+            expires,
+            revoked,
+        }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        Instant::now() < self.expires && !self.revoked.is_cancelled()
+    }
+}
+
+pub(crate) type InferenceSource =
+    std::sync::Arc<dyn Fn(&InferenceTarget) -> Option<InferenceLease> + Send + Sync>;
+
+/// A generation is retired on replacement, even if the next binary has the same path.
+pub struct Live {
+    pub(crate) installation: AgentRef,
+    pub(crate) report: probe::ProbeReport,
+    pub(crate) inference: Option<InferenceSource>,
+    epoch: u64,
+    retired: AtomicBool,
+    observed: std::sync::Mutex<Instant>,
+    negotiated: std::sync::Mutex<(u128, Handshake)>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Handshake {
+    pub channel: Option<InferenceLease>,
+    pub tools: bool,
+    pub resume: bool,
+    pub mcp: bool,
+    pub steer: bool,
+    pub acp: bool,
+}
+
+impl Live {
+    pub(crate) fn new(installation: AgentRef, report: probe::ProbeReport, epoch: u64) -> Self {
+        Self {
+            observed: std::sync::Mutex::new(report.observed),
+            installation,
+            report,
+            epoch,
+            retired: AtomicBool::new(false),
+            negotiated: Default::default(),
+            inference: None,
+        }
+    }
+
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        !self.retired.load(Ordering::Acquire)
+            && self.epoch == probe::cache_epoch()
+            && self
+                .observed
+                .lock()
+                .is_ok_and(|t| t.elapsed() < probe::CACHE_TTL)
+    }
+
+    pub(crate) fn observed(&self) -> Result<Instant> {
+        self.observed.lock().map(|v| *v).map_err(|_| Error::Stopped)
+    }
+
+    pub(crate) fn renew(&self, next: &Self) -> Result<bool> {
+        if !self.current()
+            || self.installation.pin() != next.installation.pin()
+            || self.installation.path() != next.installation.path()
+            || !self.installation.current_identity()
+            || self.report.legacy_codex != next.report.legacy_codex
+            || self.report.auth != next.report.auth
+            || self.report.version != next.report.version
+            || self.report.protocol != next.report.protocol
+            || self.report.available_models != next.report.available_models
+        {
+            return Ok(false);
+        }
+        let mut old = self.observed.lock().map_err(|_| Error::Stopped)?;
+        if *old > next.report.observed {
+            return Err(Error::Stale);
+        }
+        *old = next.report.observed;
+        Ok(true)
+    }
+
+    pub(crate) fn authorize(
+        &self,
+        target: &InferenceTarget,
+        generation: u128,
+    ) -> Result<Option<InferenceLease>> {
+        self.record(generation, Handshake::default())?;
+        let lease = self.inference.as_ref().and_then(|issue| issue(target));
+        Ok(lease.filter(|v| v.target.as_ref() == target && v.current()))
+    }
+
+    pub(crate) fn expire_channel(&self) -> bool {
+        let Ok(mut state) = self.negotiated.lock() else {
+            return false;
+        };
+        if state
+            .1
+            .channel
+            .as_ref()
+            .is_some_and(|lease| !lease.current())
+        {
+            state.1 = Handshake::default();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handshake(&self) -> Result<Handshake> {
+        if !self.current() {
+            return Err(Error::Stale);
+        }
+        let state = self.negotiated.lock().map_err(|_| Error::Stopped)?;
+        if !state
+            .1
+            .channel
+            .as_ref()
+            .is_some_and(InferenceLease::current)
+        {
+            return Err(Error::Stale);
+        }
+        Ok(state.1.clone())
+    }
+
+    pub(crate) fn record(&self, generation: u128, proof: Handshake) -> Result<()> {
+        if !self.current() {
+            return Err(Error::Stale);
+        }
+        let mut state = self.negotiated.lock().map_err(|_| Error::Stopped)?;
+        if state.0 <= generation {
+            *state = (generation, proof);
+        }
+        Ok(())
+    }
+}
+
+/// A pending row survives crashes. Only the turn that registered it can clear
+/// it, and only after A3 has closed stdin and confirmed the group is gone.
+#[derive(Clone)]
+pub(crate) struct Checkpoint {
+    pub session: String,
+    pub subject: String,
+    pub backend: String,
+    pub scope: String,
+    pub request: String,
+    pub through: i64,
+}
+
+impl Checkpoint {
+    pub fn resume(&self, db: &Connection) -> Result<Option<String>> {
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_turns WHERE session=? AND pending=1)",
+            [&self.session],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::OutcomeUnknown);
+        }
+        Ok(db
+            .query_row(
+                "SELECT n.native_id FROM native_turns n JOIN live_grants g ON n.request=g.request
+             JOIN backend_bindings b ON b.session_id=? AND b.bot_id=? AND b.backend_id=?
+             WHERE n.session=? AND n.subject=? AND n.backend=? AND n.scope=? AND n.pending=0
+               AND g.phase='completed' AND n.native_id IS NOT NULL
+               AND hex(b.native_session_id)=upper(replace(g.attempt,'-',''))
+               AND b.synced_through_seq BETWEEN n.watermark AND n.watermark+1
+               AND b.synced_through_seq+1=?",
+                params![
+                    uuid::Uuid::parse_str(&self.session).map_err(|_| Error::Invalid)?,
+                    uuid::Uuid::parse_str(&self.subject).map_err(|_| Error::Invalid)?,
+                    uuid::Uuid::parse_str(&self.backend).map_err(|_| Error::Invalid)?,
+                    self.session,
+                    self.subject,
+                    self.backend,
+                    self.scope,
+                    self.through
+                ],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn register(&self, db: &Connection, resume: Option<&str>) -> Result<()> {
+        if self.resume(db)?.as_deref() != resume {
+            return Err(Error::Stale);
+        }
+        if db.execute(
+            "INSERT INTO native_turns VALUES(?,?,?,?,?,?,?,1)
+             ON CONFLICT(session,subject,backend) DO UPDATE SET scope=excluded.scope,
+             native_id=excluded.native_id, watermark=excluded.watermark,
+             request=excluded.request,pending=1 WHERE native_turns.pending=0",
+            params![
+                self.session,
+                self.subject,
+                self.backend,
+                self.scope,
+                resume,
+                self.through,
+                self.request
+            ],
+        )? != 1
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn check(&self, db: &Connection) -> Result<()> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM native_turns n JOIN live_grants g ON g.request=n.request
+             WHERE n.request=? AND n.session=? AND n.subject=? AND n.backend=? AND n.scope=?
+               AND n.pending=1 AND g.phase='dispatched')",
+            params![
+                self.request,
+                self.session,
+                self.subject,
+                self.backend,
+                self.scope
+            ],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+
+    pub fn settle(&self, db: &Connection, id: Option<&str>) -> Result<()> {
+        if db.execute(
+            "UPDATE native_turns SET pending=0,native_id=? WHERE request=? AND pending=1",
+            params![id, self.request],
+        )? != 1
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}

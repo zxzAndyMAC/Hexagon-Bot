@@ -857,6 +857,12 @@ impl Host {
             .providers
             .route(&self.lane.active.summary.backend_id)
             .ok_or(Error::Denied)?;
+        if native
+            && self.lane.resources.root.is_some()
+            && let Some(plan) = self.native_plan(&route)?
+        {
+            return self.request_native(runtime, spec, driver.as_ref(), attr, plan);
+        }
         let mut observed = Observation::default();
         let result = runtime
             .open_live(self, driver.as_ref(), spec, attr, token)
