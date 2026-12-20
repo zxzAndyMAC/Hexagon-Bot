@@ -218,6 +218,8 @@ fn review(plan: &ProposedPlanCard, approved: bool) -> C {
         plan_id: plan.plan_id.clone(),
         approved,
         revision_note: (!approved).then(|| "Check line three".into()),
+        transition_to_mode: None,
+        host_approval_receipt_id: None,
     }
 }
 

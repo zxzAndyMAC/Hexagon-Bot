@@ -512,6 +512,14 @@ export type CapabilityOverrideMode = "inherit" | "force_enable" | "force_disable
 /**  Target capability mounted onto a single [`Bot`]. */
 export type CapabilityOverrideTarget = { kind: "skill"; skill_name: string } | { kind: "connector"; connector_id: ConnectorId } | { kind: "mcp_server"; server_id: McpServerId } | { kind: "mcp_tool"; server_id: McpServerId; tool_name: string };
 
+/**
+ *  Final conclusion reported by a completed GitHub check run (`P0-8`, `INV-ADE-28`).
+ * 
+ *  Only [`Self::Success`] may render as a green check status; failure, timeout, cancellation,
+ *  action-required, and unknown conclusions MUST NOT be flattened into success.
+ */
+export type CheckRunConclusion = "success" | "failure" | "neutral" | "cancelled" | "timed_out" | "action_required" | "skipped" | "stale" | "unknown";
+
 /**  Lifecycle state of a deduplicated CI check run. */
 export type CheckRunStatus = "cancelled" | "superseded" | "queued" | "in_progress" | "completed";
 
@@ -606,7 +614,14 @@ new_command_id?: CommandId | null } | { op: "prepare_service"; draft: ServiceDra
  *  Security boundary: MUST reject entries carrying `NeedsYouDetail::ToolApproval`; interactive
  *  harness tool approvals are settled exclusively via `CommandRequest::ResolveToolApproval`.
  */
-{ op: "resolve_needs_you"; item_id: NeedsYouEntryId; decision: NeedsYouDecision; note?: string | null; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "review_proposed_plan"; session_id: SessionId; plan_id: ProposedPlanId; approved: boolean; revision_note?: string | null } | 
+{ op: "resolve_needs_you"; item_id: NeedsYouEntryId; decision: NeedsYouDecision; note?: string | null; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "review_proposed_plan"; session_id: SessionId; plan_id: ProposedPlanId; approved: boolean; revision_note?: string | null; 
+/**  Optional target permission mode applied atomically on human plan approval (`P0-6`, `INV-ADE-02`/`INV-ADE-24`). */
+transition_to_mode?: SessionPermissionMode | null; 
+/**
+ *  Host-minted single-use human approval receipt required when `approved == true` and
+ *  `transition_to_mode` escalates to `WorkspaceAuto` or `FullAutonomy` (`INV-ADE-02`).
+ */
+host_approval_receipt_id?: ApprovalReceiptId | null } | 
 /**
  *  Reverts ONLY the working-tree file modifications produced by this specific turn.
  * 
@@ -731,12 +746,31 @@ retained_attachment_ids?: string[]; stashed_text?: string | null } | { op: "save
  *  Security boundary (fail-closed): requires a host-minted `host_approval_receipt_id` when
  *  importing MCP servers or overwriting conflicts.
  */
-{ op: "apply_ecosystem_import"; workspace_scope_id?: WorkspaceScopeId | null; selected_item_ids: string[]; overwrite_conflicts?: boolean; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "expand_slash_command"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null; command: string; raw_arguments?: string } | { op: "start_stt_model_download"; engine_id: SttEngineId } | { op: "cancel_stt_model_download"; engine_id: SttEngineId } | { op: "delete_stt_model"; engine_id: SttEngineId } | { op: "transcribe_voice"; audio_token: string; session_id?: SessionId | null; workspace_scope_id?: WorkspaceScopeId | null; engine_id: SttEngineId; language_hint?: string | null; ai_polish?: boolean } | { op: "cancel_voice_transcription"; audio_token: string };
+{ op: "apply_ecosystem_import"; workspace_scope_id?: WorkspaceScopeId | null; selected_item_ids: string[]; overwrite_conflicts?: boolean; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "expand_slash_command"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null; command: string; raw_arguments?: string } | { op: "start_stt_model_download"; engine_id: SttEngineId } | { op: "cancel_stt_model_download"; engine_id: SttEngineId } | { op: "delete_stt_model"; engine_id: SttEngineId } | { op: "transcribe_voice"; audio_token: string; session_id?: SessionId | null; workspace_scope_id?: WorkspaceScopeId | null; engine_id: SttEngineId; language_hint?: string | null; ai_polish?: boolean } | { op: "cancel_voice_transcription"; audio_token: string } | 
+/**
+ *  Creates a GitHub pull request from a bound worktree after explicit human approval (`P0-8`).
+ * 
+ *  Security boundary (fail-closed): ALWAYS requires a host-minted `host_approval_receipt_id`.
+ *  Renderer callers MUST NOT supply a receipt directly; forged receipts are rejected fail-closed.
+ */
+{ op: "create_git_hub_pull_request"; workspace_scope_id: WorkspaceScopeId; worktree_id: WorktreeId; title: string; body: string; base_branch: string; draft: boolean; host_approval_receipt_id?: ApprovalReceiptId | null } | 
+/**  Registers a bounded CI watch on a GitHub pull request (`auto_fix_max_attempts <= 2`, `P0-8`, `INV-ADE-28`). */
+{ op: "watch_git_hub_pull_request"; session_id: SessionId; account_scope: ScmAccountScope; repository: string; pr_number: SafeU64; auto_fix_max_attempts: number } | 
+/**  Phase 1 of three-phase chunked IDE write (`total_bytes <= 2,097,152 B`, `P0-10`, `INV-ADE-26`). */
+{ op: "begin_workspace_file_write"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; rel_path: string; total_bytes: SafeU64; expected_sha256?: Sha256Hex | null } | 
+/**  Phase 2 of three-phase chunked IDE write (Base64 chunk representing `1..=32,768` raw bytes, frame `<= 65,536 B`, `P0-10`, `INV-ADE-26`). */
+{ op: "append_workspace_file_chunk"; session_id: SessionId; upload_id: WorkspaceUploadId; offset_bytes: SafeU64; chunk_base64: string } | 
+/**  Phase 3 of three-phase chunked IDE write: verifies full SHA-256 & optional CAS baseline before atomic replace (`P0-10`, `INV-ADE-26`). */
+{ op: "commit_workspace_file_write"; session_id: SessionId; upload_id: WorkspaceUploadId; expected_sha256?: Sha256Hex | null; content_sha256: Sha256Hex } | 
+/**  Starts a session-scoped managed background dev server bound to a `RunRef` process group (`P0-3`, `INV-ADE-09`). */
+{ op: "start_managed_process"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; command: string; ready_pattern?: string | null; port_hint?: number | null; cwd_rel?: string | null } | 
+/**  Stops a session-owned managed background dev server after re-verifying `session_id` + `RunRef` ownership (`P0-3`, `INV-ADE-09`). */
+{ op: "stop_managed_process"; session_id: SessionId; proc_id: ManagedProcessId };
 
 /**  Acknowledgements returned on the `Command` channel. */
 export type CommandResponse = { op: "workspace_bound"; scope: WorkspaceScope } | { op: "workspace_unbound"; workspace_scope_id: WorkspaceScopeId } | { op: "session_created"; session: SessionSummary } | { op: "workspace_updated"; session_id: SessionId; workspace: WorkspaceScope; seq: SafeU64 } | { op: "message_accepted"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "turn_cancel_ack"; session_id: SessionId; turn_id: TurnId; cleanup: ProcessCleanupStatus } | { op: "turn_backend_switched"; session_id: SessionId; bot_id: BotId; new_attempt_epoch?: SafeU64 | null; applied_policy: MidTurnSwitchPolicy } | { op: "bot_saved"; bot: Bot } | { op: "bot_deleted"; bot_id: BotId } | { op: "bot_soul_updated"; bot_id: BotId; soul: Soul } | { op: "bot_soul_polished"; result: SoulPolishResult } | { op: "group_saved"; group: Group } | { op: "group_deleted"; group_id: GroupId } | { op: "fallback_chain_saved"; chain: FallbackChain } | { op: "fallback_chain_deleted"; chain_id: FallbackChainId } | { op: "compose_draft_started"; draft_id: DraftId } | { op: "compose_draft_confirmed"; created_bots: Bot[]; created_group?: Group | null; started_session?: SessionSummary | null } | { op: "composer_draft_cancelled"; draft_id: DraftId } | { op: "memory_saved"; entry: MemoryEntry } | { op: "memory_deleted"; result: DeleteMemoryResult } | { op: "memory_restored"; entry: MemoryEntry } | { op: "backends_probed"; backends: AgentBackendStatus[]; probed_at_ms: SafeU64 } | { op: "backend_guide_result"; result: GuideResult } | { op: "backend_credential_bound"; backend_id: BackendId; credential_handle_id: CredentialHandleId } | { op: "cua_emergency_stopped"; ack: CuaEmergencyStopAck } | { op: "cua_control_ack"; snapshot: CuaRunSnapshot } | { op: "cua_shortcut_acked"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "debug_logging_updated"; enabled: boolean } | { op: "debug_bundle_exported"; archive_path: string; bytes: SafeU64; redacted: boolean } | { op: "debug_logs_cleared"; freed_bytes: SafeU64 } | { op: "browser_session_opened"; session_id: SessionId; state: BrowserSessionLifecycleState; viewport: BrowserViewport } | { op: "browser_session_closed"; session_id: SessionId; state: BrowserSessionLifecycleState; cleanup: ProcessCleanupStatus } | { op: "browser_navigated"; session_id: SessionId; viewport: BrowserViewport; outcome_unknown: boolean } | { op: "browser_frame_captured"; frame: BrowserFrameSummary } | { op: "browser_element_annotated"; draft: BrowserAnnotationDraft } | { op: "browser_input_dispatched"; session_id: SessionId; frame_id: FrameId; dispatched: boolean; outcome_unknown: boolean } | { op: "worktree_created"; worktree: WorktreeSummary } | { op: "worktree_switched"; worktree: WorktreeSummary } | { op: "worktree_reclaimed"; worktree_id: WorktreeId; outcome: WorktreeReclaimOutcome } | { op: "scm_hook_plan_prepared"; plan: HookApprovalRequestSummary; requires_human_approval: boolean } | { op: "scm_hook_executed"; outcome: HookExecutionOutcome } | { op: "mcp_server_updated"; server: McpServerSummary } | { op: "bot_skill_binding_updated"; binding: SkillBindingSummary } | { op: "pty_session_started"; pty: PtySessionSummary } | { op: "pty_input_accepted"; pty_session_id: PtySessionId; accepted_bytes: SafeU64; lane: PtyInputLane } | { op: "pty_session_resized"; pty_session_id: PtySessionId; dimensions: PtyDimensions } | { op: "pty_session_terminated"; pty_session_id: PtySessionId; cleanup: ProcessCleanupStatus } | { op: "recovery_checkpoint_resolved"; entry: RecoveryCheckpointSummary; applied_decision: RecoveryHumanDecision } | { op: "service_prepared"; prepared: PreparedServiceDraft } | { op: "credential_enrollment_started"; challenge: CredentialEnrollmentChallenge } | { op: "service_saved"; service: ServiceView } | { op: "service_deleted"; service_id: ServiceId } | { op: "service_tested"; result: ServiceProbeResult } | { op: "background_utility_route_updated"; service_id?: ServiceId | null; model_id?: string | null } | { op: "turn_model_selected"; resolution: ResolvedModelSelection; handoff?: HandoffCapsule | null } | { op: "keep_awake_updated"; state: KeepAwakeState } | { op: "backend_update_prepared"; plan: BackendUpdatePlan } | { op: "backend_update_confirmed"; plan_id: BackendUpdatePlanId; backend_id: BackendId; started_at_ms: SafeU64 } | { op: "project_added"; project: ProjectEntry } | { op: "project_updated"; project: ProjectEntry } | { op: "project_removed"; project_id: ProjectId } | { op: "connector_auth_prepared"; plan: ConnectorAuthPlan } | { op: "connector_auth_completed"; connector: ConnectorView } | { op: "connector_disconnected"; connector_id: ConnectorId } | { op: "look_around_config_updated"; bot_id: BotId; config: LookAroundConfig } | { op: "look_around_triggered"; bot_id: BotId; run_ref_id: string; started_at_ms: SafeU64 } | { op: "look_around_suggestion_dispatched"; suggestion_id: LookAroundSuggestionId; session_id: SessionId; turn_id?: TurnId | null } | { op: "needs_you_resolved"; receipt: NeedsYouResolutionReceipt } | { op: "proposed_plan_reviewed"; plan: ProposedPlanCard } | { op: "turn_checkpoint_reverted"; session_id: SessionId; turn_id: TurnId; reverted_files: string[]; reverted_at_ms: SafeU64 } | { op: "session_context_compacted"; session_id: SessionId; before: ContextUsage; after: ContextUsage; compacted_at_ms: SafeU64 } | { op: "workspace_file_written"; result: WorkspaceFileWriteResult } | { op: "session_meta_updated"; summary: SessionSummary } | { op: "session_permission_mode_updated"; session_id: SessionId; mode: SessionPermissionMode } | { op: "session_handed_off"; summary: SessionSummary; capsule: HandoffCapsule } | { op: "tool_approval_resolved"; session_id: SessionId; approval_id: ToolApprovalId; resolution: ToolApprovalResolution; resolved_at_ms: SafeU64 } | { op: "context_policy_updated"; session_id: SessionId; auto_compact_threshold_pct?: number | null; working_budget_tokens?: SafeU64 | null } | { op: "avatar_updated"; target: AvatarTarget; avatar: AvatarSpec } | { op: "avatar_deleted"; target: AvatarTarget } | { op: "image_generation_route_updated"; route?: ModelRoute | null } | { op: "app_settings_updated"; settings: AppSettings } | { op: "mcp_server_added"; server: McpServerSummary } | { op: "mcp_server_removed"; server_id: McpServerId } | { op: "skill_created"; skill: SkillManifestSummary } | { op: "memories_deduped"; removed_count: number; merged_count: number; dry_run: boolean } | { op: "group_task_saved"; task: GroupTask } | { op: "group_task_comment_added"; comment: GroupTaskComment; task_rev: SafeU64 } | { op: "group_task_deleted"; task_id: GroupTaskId } | { op: "session_forked"; session: SessionSummary; source_session_id: SessionId; forked_at_seq: SafeU64 } | { op: "session_edited_and_regenerated"; branch_session: SessionSummary; source_session_id: SessionId; branched_before_seq: SafeU64; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "last_turn_retried"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "session_deleted"; session_id: SessionId } | { op: "turn_steered"; session_id: SessionId; turn_id: TurnId; disposition: SteerDisposition; steer_seq?: SafeU64 | null; reason?: string | null } | { op: "turn_hunk_reverted"; session_id: SessionId; turn_id: TurnId; rel_path: string; hunk_index: number; new_sha256: Sha256Hex; reverted_at_ms: SafeU64 } | { op: "session_draft_saved"; session_id: SessionId; updated_at_ms: SafeU64; attachment_count: number; 
 /**  `true` when empty text + empty stashed_text + 0 attachments deleted the SQLite draft row. */
-cleared?: boolean } | { op: "ui_resume_state_saved"; updated_at_ms: SafeU64 } | { op: "app_update_download_started"; target_version: string } | { op: "app_update_cancelled"; status: UpgradeStatusSnapshot } | { op: "app_update_restart_prepared"; target_version: string; binary_digest: Sha256Hex; snapshot_precheck: UpgradeSnapshotPrecheckSummary } | { op: "storage_cleaned"; freed_bytes: SafeU64; removed_files: number; summary: StorageSummary } | { op: "config_backup_imported"; applied_settings: boolean; bots_imported: number; groups_imported: number; services_imported: number } | { op: "ecosystem_imported"; imported_count: number; skipped_count: number; pending_keychain_bindings: string[] } | { op: "slash_command_expanded"; expanded_prompt: string; command: string; content_digest: Sha256Hex } | { op: "stt_model_download_started"; engine_id: SttEngineId } | { op: "stt_model_download_cancelled"; engine_id: SttEngineId } | { op: "stt_model_deleted"; engine_id: SttEngineId; freed_bytes: SafeU64 } | { op: "voice_transcribed"; result: VoiceTranscriptionResult } | { op: "voice_transcription_cancelled" };
+cleared?: boolean } | { op: "ui_resume_state_saved"; updated_at_ms: SafeU64 } | { op: "app_update_download_started"; target_version: string } | { op: "app_update_cancelled"; status: UpgradeStatusSnapshot } | { op: "app_update_restart_prepared"; target_version: string; binary_digest: Sha256Hex; snapshot_precheck: UpgradeSnapshotPrecheckSummary } | { op: "storage_cleaned"; freed_bytes: SafeU64; removed_files: number; summary: StorageSummary } | { op: "config_backup_imported"; applied_settings: boolean; bots_imported: number; groups_imported: number; services_imported: number } | { op: "ecosystem_imported"; imported_count: number; skipped_count: number; pending_keychain_bindings: string[] } | { op: "slash_command_expanded"; expanded_prompt: string; command: string; content_digest: Sha256Hex } | { op: "stt_model_download_started"; engine_id: SttEngineId } | { op: "stt_model_download_cancelled"; engine_id: SttEngineId } | { op: "stt_model_deleted"; engine_id: SttEngineId; freed_bytes: SafeU64 } | { op: "voice_transcribed"; result: VoiceTranscriptionResult } | { op: "voice_transcription_cancelled" } | { op: "git_hub_pull_request_created"; workspace_scope_id: WorkspaceScopeId; worktree_id: WorktreeId; repository: string; pr_number: SafeU64; url: string; head_ref: string; base_ref: string; draft: boolean; created_at_ms: SafeU64 } | { op: "git_hub_pull_request_watched"; session_id: SessionId; account_scope: ScmAccountScope; repository: string; pr_number: SafeU64; auto_fix_max_attempts: number; watch_generation: SafeU64; watched_at_ms: SafeU64 } | { op: "workspace_file_write_begun"; upload_id: WorkspaceUploadId; max_chunk_bytes: number; expires_at_ms: SafeU64 } | { op: "workspace_file_chunk_appended"; upload_id: WorkspaceUploadId; received_bytes: SafeU64 } | { op: "workspace_file_write_committed"; rel_path: string; sha256: Sha256Hex; bytes_written: SafeU64 } | { op: "managed_process_started"; process: ManagedProcessSummary; initial_log: string; ready: boolean } | { op: "managed_process_stopped"; session_id: SessionId; proc_id: ManagedProcessId; cleanup: ProcessCleanupStatus; stopped_at_ms: SafeU64 };
 
 /**  Target shape for View 2 AI one-sentence Describe-to-Assemble (`mod+G`). */
 export type ComposeDraftKind = "bot" | "group";
@@ -1106,6 +1140,8 @@ export type GitHubCheckRunSummary = {
 	attempt: number,
 	started_at_ms: SafeU64,
 	status: CheckRunStatus,
+	/**  Optional conclusion for completed check runs; defaults to `None` in legacy JSON payloads. */
+	conclusion?: CheckRunConclusion | null,
 };
 
 /**  Compact summary of a GitHub issue. */
@@ -1145,6 +1181,19 @@ export type GitHubSummaryPage = {
 	issues: GitHubIssueSummary[],
 	check_runs: GitHubCheckRunSummary[],
 	has_next_page: boolean,
+};
+
+/**
+ *  Authoritative Git remote coordinates parsed from a bound workspace (`P0-8`).
+ * 
+ *  Security boundary: exposes only normalized host, owner, repository name, and remote alias;
+ *  never carries embedded credentials, tokens, or local filesystem paths.
+ */
+export type GitRemoteInfo = {
+	host: string,
+	owner: string,
+	repo: string,
+	remote_name: string,
 };
 
 /**  Multi-bot free-form collaboration container. */
@@ -1431,6 +1480,45 @@ export type LookAroundSuggestionId = string;
 /**  Lifecycle state of a read-only Look-Around suggestion. */
 export type LookAroundSuggestionStatus = "pending" | "dispatched" | "dismissed";
 
+/**  Loopback TCP listening port associated with a session's managed process tree (`P0-3`, `INV-ADE-10`). */
+export type ManagedPortSummary = {
+	port: number,
+	host: string,
+	protocol: string,
+	session_id: SessionId,
+	proc_id?: ManagedProcessId | null,
+	run_ref_id?: string | null,
+	observed_at_ms: SafeU64,
+};
+
+/**  Nominal identifier for a daemon-managed session background process (`UuidV7`, `P0-3`). */
+export type ManagedProcessId = string;
+
+/**  Lifecycle state of a session-scoped managed background dev server (`P0-3`, `INV-ADE-09`). */
+export type ManagedProcessStatus = "starting" | "running" | "ready" | "stopping" | "exited" | "failed" | "terminated";
+
+/**
+ *  Non-authoritative wire summary for a managed background dev server (`P0-3`, `INV-ADE-09`).
+ * 
+ *  Security boundary: bound to `(session_id, workspace_scope_id, run_ref_id)` so cross-session
+ *  stop or log reads fail closed; never exposes raw host PIDs or secret environment values.
+ */
+export type ManagedProcessSummary = {
+	proc_id: ManagedProcessId,
+	session_id: SessionId,
+	workspace_scope_id: WorkspaceScopeId,
+	/**  Opaque `RunRef` correlation token bound to process-group ownership and generation. */
+	run_ref_id: string,
+	command_preview: string,
+	cwd_rel?: string | null,
+	status: ManagedProcessStatus,
+	port_hint?: number | null,
+	listening_ports?: number[],
+	exit_code?: number | null,
+	started_at_ms: SafeU64,
+	updated_at_ms: SafeU64,
+};
+
 /**  Host lifecycle control command for a centrally multiplexed MCP server slot. */
 export type McpServerControlAction = { kind: "enable"; secret_ref?: SecretRefDescriptor | null } | { kind: "disable" } | { kind: "wake" } | { kind: "reclaim" };
 
@@ -1502,6 +1590,8 @@ export type MemoryEntry = {
 	undo_deadline_ms?: SafeU64 | null,
 	created_at_ms: SafeU64,
 	updated_at_ms: SafeU64,
+	/**  Optional originating turn identifier for atomic rollback on `RevertTurnCheckpoint` (`P0-7`, `INV-ADE-23`). */
+	source_turn_id?: TurnId | null,
 };
 
 /**  Memory entry identifier (`UuidV7`). */
@@ -1701,6 +1791,8 @@ export type ProposedPlanCard = {
 	revision_note?: string | null,
 	created_at_ms: SafeU64,
 	updated_at_ms: SafeU64,
+	/**  Optional workspace scope binding so worktree switches within the same repo preserve the plan (`P0-6`, `INV-ADE-24`). */
+	workspace_scope_id?: WorkspaceScopeId | null,
 };
 
 /**  Identifier for a structured `ProposedPlanCard` (`UuidV7`). */
@@ -1714,6 +1806,8 @@ export type ProposedPlanStep = {
 	step_id: string,
 	summary: string,
 	completed: boolean,
+	/**  Optional redacted verification evidence recorded when the step completes (`P0-6`, `INV-ADE-24`). */
+	evidence_summary?: string | null,
 };
 
 /**  Structured protocol error payload carrying machine-readable code and recovery guidance. */
@@ -1791,6 +1885,10 @@ export type PtySessionSummary = {
 	dimensions: PtyDimensions,
 	state: PtySessionState,
 	started_at_ms: SafeU64,
+	/**  Optional human-readable terminal tab title (`P0-4`, additive default `None`). */
+	title?: string | null,
+	/**  When `true`, `OutputChunk.data` preserves safe display ANSI/SGR/CSI sequences (`P0-4`, `INV-ADE-13`). */
+	raw_ansi?: boolean,
 };
 
 /**  Append-only stream events emitted for a subscribed managed PTY session. */
@@ -1853,10 +1951,22 @@ export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspace
 /**  Exports a redacted Markdown transcript slice (`max_bytes <= MAX_MEDIA_CHUNK_BYTES`). */
 { op: "export_session_markdown"; session_id: SessionId; include_tool_summaries?: boolean; offset?: SafeU64 | null; max_bytes?: SafeU64 | null } | 
 /**  Returns an on-demand read-only snapshot of workspace instructions and `.hexignore` shield state. */
-{ op: "get_workspace_context_policy"; session_id: SessionId } | { op: "get_session_draft"; session_id: SessionId } | { op: "check_app_update" } | { op: "get_ui_resume_state" } | { op: "refresh_quota_windows"; backend_id?: BackendId | null } | { op: "get_storage_summary" } | { op: "query_audit_log"; filter?: AuditLogFilter; before_ms?: SafeU64 | null; limit: number } | { op: "export_config_backup" } | { op: "preview_config_backup_import"; payload_json: string; mode: ConfigImportMode } | { op: "scan_ecosystem_configs"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "list_slash_commands"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null } | { op: "list_stt_models" } | { op: "list_active_runs" };
+{ op: "get_workspace_context_policy"; session_id: SessionId } | { op: "get_session_draft"; session_id: SessionId } | { op: "check_app_update" } | { op: "get_ui_resume_state" } | { op: "refresh_quota_windows"; backend_id?: BackendId | null } | { op: "get_storage_summary" } | { op: "query_audit_log"; filter?: AuditLogFilter; before_ms?: SafeU64 | null; limit: number } | { op: "export_config_backup" } | { op: "preview_config_backup_import"; payload_json: string; mode: ConfigImportMode } | { op: "scan_ecosystem_configs"; workspace_scope_id?: WorkspaceScopeId | null } | { op: "list_slash_commands"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null } | { op: "list_stt_models" } | { op: "list_active_runs" } | 
+/**  Resolves authoritative Git remote coordinates for a bound workspace (`P0-8`). */
+{ op: "resolve_workspace_git_remote"; workspace_scope_id: WorkspaceScopeId } | 
+/**  Fetches redacted failure logs (`max_bytes <= 16 KiB`) for a failed GitHub CI check run (`P0-8`). */
+{ op: "fetch_git_hub_failed_check_logs"; account_scope: ScmAccountScope; repository: string; run_id: SafeU64; max_bytes?: number | null } | 
+/**  Reads a bounded chunk (`max_bytes <= 32 KiB`, file `<= 2 MiB`) from a bound workspace file (`P0-10`, `INV-ADE-26`). */
+{ op: "read_workspace_file_chunk"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; rel_path: string; offset_bytes: SafeU64; max_bytes: number } | 
+/**  Lists managed background dev server processes owned by `session_id` (`P0-3`, `INV-ADE-09`). */
+{ op: "list_managed_processes"; session_id: SessionId } | 
+/**  Reads incremental redacted logs (`max_bytes <= 16 KiB`) for a session-owned managed process (`P0-3`, `INV-ADE-10`). */
+{ op: "read_managed_process_log"; session_id: SessionId; proc_id: ManagedProcessId; cursor: SafeU64; max_bytes?: number | null } | 
+/**  Lists loopback TCP listening ports owned by `session_id`'s managed process tree (`P0-3`, `INV-ADE-10`). */
+{ op: "list_managed_ports"; session_id: SessionId };
 
 /**  Read-only `Query` channel responses paired 1:1 with [`QueryRequest`]. */
-export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot } | { op: "provider_preset_list"; revision: SafeU64; presets: ProviderPresetView[] } | { op: "service_list"; services: ServiceView[] } | { op: "service_detail"; service: ServiceView } | { op: "service_model_page"; page: ServiceModelPage } | { op: "agent_options"; options: BotAgentOptionsSnapshot } | { op: "quota_windows"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { op: "keep_awake"; state: KeepAwakeState } | { op: "backend_update_list"; updates: BackendUpdateInfo[] } | { op: "project_list"; projects: ProjectEntry[] } | { op: "connector_list"; connectors: ConnectorView[] } | { op: "look_around_suggestion_list"; suggestions: LookAroundSuggestion[] } | { op: "needs_you_list"; entries: NeedsYouEntry[] } | { op: "turn_diff"; diff: TurnDiffSnapshot } | { op: "workspace_files"; scope_id: WorkspaceScopeId; entries: WorkspaceFileEntry[] } | { op: "workspace_file_content"; file: WorkspaceFileContent } | { op: "attachment_preview_chunk"; preview_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "avatar_chunk"; avatar_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "app_settings"; settings: AppSettings } | { op: "group_task_list"; tasks: GroupTask[]; total_count: SafeU64; has_more: boolean } | { op: "group_task_detail"; task: GroupTask; comments: GroupTaskComment[]; has_more_comments: boolean } | { op: "history_search_results"; hits: HistorySearchHit[]; total_hits: SafeU64; has_more: boolean; elapsed_ms: SafeU64 } | { op: "session_markdown_chunk"; session_id: SessionId; suggested_filename: string; content_sha256: Sha256Hex; total_bytes: SafeU64; offset: SafeU64; markdown_chunk: string; next_offset?: SafeU64 | null; done: boolean } | { op: "workspace_context_policy"; policy: WorkspaceContextPolicySnapshot } | { op: "session_draft"; draft?: SessionDraft | null } | { op: "app_update_info"; info: AppUpdateAvailability } | { op: "ui_resume_state"; state: UiResumeState } | { op: "storage_summary"; summary: StorageSummary } | { op: "audit_log_page"; entries: AuditLogEntry[]; next_before_ms?: SafeU64 | null; has_more: boolean } | { op: "config_backup_exported"; backup: ConfigBackupExport } | { op: "config_backup_preview"; preview: ConfigImportPreview } | { op: "ecosystem_scan_result"; items: EcosystemImportItem[]; ai_conflict_hint?: string | null; scanned_at_ms: SafeU64 } | { op: "slash_command_catalog"; commands: SlashCommandEntry[] } | { op: "stt_model_list"; models: SttModelStatus[] } | { op: "active_run_list"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 };
+export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot } | { op: "provider_preset_list"; revision: SafeU64; presets: ProviderPresetView[] } | { op: "service_list"; services: ServiceView[] } | { op: "service_detail"; service: ServiceView } | { op: "service_model_page"; page: ServiceModelPage } | { op: "agent_options"; options: BotAgentOptionsSnapshot } | { op: "quota_windows"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { op: "keep_awake"; state: KeepAwakeState } | { op: "backend_update_list"; updates: BackendUpdateInfo[] } | { op: "project_list"; projects: ProjectEntry[] } | { op: "connector_list"; connectors: ConnectorView[] } | { op: "look_around_suggestion_list"; suggestions: LookAroundSuggestion[] } | { op: "needs_you_list"; entries: NeedsYouEntry[] } | { op: "turn_diff"; diff: TurnDiffSnapshot } | { op: "workspace_files"; scope_id: WorkspaceScopeId; entries: WorkspaceFileEntry[] } | { op: "workspace_file_content"; file: WorkspaceFileContent } | { op: "attachment_preview_chunk"; preview_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "avatar_chunk"; avatar_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "app_settings"; settings: AppSettings } | { op: "group_task_list"; tasks: GroupTask[]; total_count: SafeU64; has_more: boolean } | { op: "group_task_detail"; task: GroupTask; comments: GroupTaskComment[]; has_more_comments: boolean } | { op: "history_search_results"; hits: HistorySearchHit[]; total_hits: SafeU64; has_more: boolean; elapsed_ms: SafeU64 } | { op: "session_markdown_chunk"; session_id: SessionId; suggested_filename: string; content_sha256: Sha256Hex; total_bytes: SafeU64; offset: SafeU64; markdown_chunk: string; next_offset?: SafeU64 | null; done: boolean } | { op: "workspace_context_policy"; policy: WorkspaceContextPolicySnapshot } | { op: "session_draft"; draft?: SessionDraft | null } | { op: "app_update_info"; info: AppUpdateAvailability } | { op: "ui_resume_state"; state: UiResumeState } | { op: "storage_summary"; summary: StorageSummary } | { op: "audit_log_page"; entries: AuditLogEntry[]; next_before_ms?: SafeU64 | null; has_more: boolean } | { op: "config_backup_exported"; backup: ConfigBackupExport } | { op: "config_backup_preview"; preview: ConfigImportPreview } | { op: "ecosystem_scan_result"; items: EcosystemImportItem[]; ai_conflict_hint?: string | null; scanned_at_ms: SafeU64 } | { op: "slash_command_catalog"; commands: SlashCommandEntry[] } | { op: "stt_model_list"; models: SttModelStatus[] } | { op: "active_run_list"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 } | { op: "workspace_git_remote"; workspace_scope_id: WorkspaceScopeId; remote?: GitRemoteInfo | null } | { op: "git_hub_failed_check_logs"; account_scope: ScmAccountScope; repository: string; run_id: SafeU64; log_excerpt: string; truncated: boolean; redacted: boolean; fetched_at_ms: SafeU64 } | { op: "workspace_file_chunk"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; rel_path: string; chunk_base64: string; offset_bytes: SafeU64; chunk_bytes: number; total_bytes: SafeU64; sha256: Sha256Hex; eof: boolean } | { op: "managed_process_list"; session_id: SessionId; processes: ManagedProcessSummary[]; max_per_session: number } | { op: "managed_process_log"; session_id: SessionId; proc_id: ManagedProcessId; cursor: SafeU64; next_cursor: SafeU64; dropped_bytes: SafeU64; log_chunk: string; redacted: boolean; eof: boolean } | { op: "managed_port_list"; session_id: SessionId; ports: ManagedPortSummary[]; scanned_at_ms: SafeU64 };
 
 /**  Enforcement level of a subscription quota window (only authoritative `HardStop` may block). */
 export type QuotaEnforcement = "informational" | "soft_warn" | "hard_stop";
@@ -2738,6 +2848,9 @@ export type WorkspaceScope = { kind: "unbound" } | { kind: "git_repo"; scope_id:
 
 /**  Deterministic workspace scope identifier derived from `sha256(kind || canonical_path)`. */
 export type WorkspaceScopeId = string;
+
+/**  Opaque session-bound staged upload identifier for three-phase 2 MiB workspace writes (`P0-10`, `INV-ADE-26`). */
+export type WorkspaceUploadId = string;
 
 /**  Nominal identifier for a tracked Git checkout or managed worktree (`UuidV7`). */
 export type WorktreeId = string;

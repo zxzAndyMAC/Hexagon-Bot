@@ -51,7 +51,15 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
             ..
         }
         | TranscribeVoice { .. }
-        | CancelVoiceTranscription { .. } => Err(crate::denied()),
+        | CancelVoiceTranscription { .. }
+        | ReviewProposedPlan {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        // ADE-P0 (P0-8, INV-ADE-02): CreateGitHubPullRequest ALWAYS requires a host-minted
+        // human approval receipt via `hex_native_command`; renderer callers must never bypass
+        // native confirmation or forge `host_approval_receipt_id`.
+        | CreateGitHubPullRequest { .. } => Err(crate::denied()),
         _ => wire_command(command),
     }
 }
@@ -182,6 +190,48 @@ fn valid_audio_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
+fn valid_github_repo(repo: &str) -> bool {
+    if repo.is_empty()
+        || repo.len() > 201
+        || repo.chars().any(char::is_control)
+        || !crate::workspace::non_secret(repo)
+    {
+        return false;
+    }
+    let Some((owner, name)) = repo.split_once('/') else {
+        return false;
+    };
+    if name.contains('/') {
+        return false;
+    }
+    let valid_seg = |s: &str| {
+        (1..=100).contains(&s.len())
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    valid_seg(owner) && valid_seg(name)
+}
+
+fn valid_scm_scope(scope: &hex_protocol::ScmAccountScope) -> bool {
+    !scope.host.is_empty()
+        && scope.host.len() <= 253
+        && crate::workspace::public_text(&scope.host)
+        && crate::workspace::scm_account_id(&scope.account_id)
+}
+
+fn valid_chunk_base64(chunk_base64: &str) -> Option<u64> {
+    if chunk_base64.len() > hex_protocol::MAX_FILE_CHUNK_BASE64_BYTES {
+        return None;
+    }
+    crate::pair::chunk_len(chunk_base64)
+        .filter(|&len| (1..=u64::from(hex_protocol::MAX_FILE_CHUNK_BYTES)).contains(&len))
+}
+
+fn valid_optional_cwd_rel(cwd_rel: Option<&str>) -> bool {
+    cwd_rel.is_none_or(|p| p.is_empty() || valid_safe_rel_path(p))
+}
+
 fn validate_save_session_draft(
     session_id: &hex_protocol::SessionId,
     text: &str,
@@ -272,10 +322,17 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::BindBotSkill { .. }
         | C::UnbindBotSkill { .. }
         | C::StartPtySession { .. }
-        | C::WritePtyInput { .. }
         | C::ResizePtySession { .. }
         | C::TerminatePtySession { .. }
         | C::ResolveRecoveryCheckpoint { .. } => Ok(()),
+        C::WritePtyInput {
+            pty_session_id,
+            data,
+            ..
+        } => (valid_bounded_id(pty_session_id.as_str())
+            && data.len() <= hex_protocol::MAX_PTY_INPUT_BYTES)
+            .then_some(())
+            .ok_or_else(invalid),
         C::PrepareService { .. }
         | C::BeginCredentialEnrollment { .. }
         | C::CreateService { .. }
@@ -298,10 +355,24 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         | C::TriggerLookAround { .. }
         | C::DispatchLookAroundSuggestion { .. }
         | C::ResolveNeedsYou { .. }
-        | C::ReviewProposedPlan { .. }
         | C::RevertTurnCheckpoint { .. }
         | C::CompactSessionContext { .. }
         | C::WriteWorkspaceFile { .. } => Ok(()),
+        C::ReviewProposedPlan {
+            session_id,
+            plan_id,
+            approved,
+            transition_to_mode,
+            host_approval_receipt_id,
+            ..
+        } => (valid_bounded_id(session_id.as_str())
+            && valid_bounded_id(plan_id.as_str())
+            && (*approved || transition_to_mode.is_none())
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
         C::UpdateSessionMeta { .. }
         | C::SetSessionPermissionMode { .. }
         | C::HandoffSession { .. }
@@ -541,6 +612,112 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         C::CancelVoiceTranscription { audio_token } => valid_audio_token(audio_token)
             .then_some(())
             .ok_or_else(invalid),
+        C::CreateGitHubPullRequest {
+            workspace_scope_id,
+            worktree_id,
+            title,
+            body,
+            base_branch,
+            host_approval_receipt_id,
+            ..
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && valid_bounded_id(worktree_id.as_str())
+            && !title.trim().is_empty()
+            && title.len() <= hex_protocol::MAX_GITHUB_PR_TITLE_BYTES
+            && !title.chars().any(char::is_control)
+            && crate::workspace::non_secret(title)
+            && valid_draft_text(body, hex_protocol::MAX_GITHUB_PR_BODY_BYTES)
+            && crate::workspace::non_secret(body)
+            && crate::workspace::branch(base_branch)
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::WatchGitHubPullRequest {
+            session_id,
+            account_scope,
+            repository,
+            pr_number,
+            auto_fix_max_attempts,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_scm_scope(account_scope)
+            && valid_github_repo(repository)
+            && pr_number.get() >= 1
+            && *auto_fix_max_attempts <= hex_protocol::MAX_GITHUB_AUTO_FIX_ATTEMPTS)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::BeginWorkspaceFileWrite {
+            session_id,
+            workspace_scope_id,
+            rel_path,
+            total_bytes,
+            expected_sha256,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(workspace_scope_id.as_str())
+            && valid_safe_rel_path(rel_path)
+            && total_bytes.get() <= hex_protocol::MAX_CHUNKED_FILE_BYTES
+            && expected_sha256
+                .as_ref()
+                .is_none_or(|h| crate::pair::sha256_hex(h.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::AppendWorkspaceFileChunk {
+            session_id,
+            upload_id,
+            offset_bytes,
+            chunk_base64,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(upload_id.as_str())
+            && valid_chunk_base64(chunk_base64).is_some_and(|decoded| {
+                offset_bytes
+                    .checked_add(decoded)
+                    .is_some_and(|end| end.get() <= hex_protocol::MAX_CHUNKED_FILE_BYTES)
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CommitWorkspaceFileWrite {
+            session_id,
+            upload_id,
+            expected_sha256,
+            content_sha256,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(upload_id.as_str())
+            && expected_sha256
+                .as_ref()
+                .is_none_or(|h| crate::pair::sha256_hex(h.as_str()))
+            && crate::pair::sha256_hex(content_sha256.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::StartManagedProcess {
+            session_id,
+            workspace_scope_id,
+            command,
+            ready_pattern,
+            port_hint,
+            cwd_rel,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(workspace_scope_id.as_str())
+            && !command.trim().is_empty()
+            && command.len() <= hex_protocol::MAX_MANAGED_PROCESS_COMMAND_BYTES
+            && !command.chars().any(char::is_control)
+            && crate::workspace::non_secret(command)
+            && ready_pattern.as_deref().is_none_or(|p| {
+                !p.is_empty()
+                    && p.len() <= hex_protocol::MAX_MANAGED_PROCESS_READY_PATTERN_BYTES
+                    && !p.chars().any(char::is_control)
+                    && crate::workspace::non_secret(p)
+            })
+            && port_hint.is_none_or(|port| port >= 1024)
+            && valid_optional_cwd_rel(cwd_rel.as_deref()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::StopManagedProcess {
+            session_id,
+            proc_id,
+        } => (crate::approval::v7(session_id.as_str()) && valid_bounded_id(proc_id.as_str()))
+            .then_some(())
+            .ok_or_else(invalid),
     }
 }
 
@@ -755,6 +932,69 @@ impl Lane {
                     }
                     (Self::Query, request_id)
                 }
+                Q::ResolveWorkspaceGitRemote { workspace_scope_id } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::FetchGitHubFailedCheckLogs {
+                    account_scope,
+                    repository,
+                    run_id,
+                    max_bytes,
+                } => {
+                    if !valid_scm_scope(account_scope)
+                        || !valid_github_repo(repository)
+                        || run_id.get() < 1
+                        || !max_bytes.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_GITHUB_CHECK_LOG_BYTES).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ReadWorkspaceFileChunk {
+                    session_id,
+                    workspace_scope_id,
+                    rel_path,
+                    offset_bytes,
+                    max_bytes,
+                } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !valid_bounded_id(workspace_scope_id.as_str())
+                        || !valid_safe_rel_path(rel_path)
+                        || offset_bytes.get() > hex_protocol::MAX_CHUNKED_FILE_BYTES
+                        || !(1..=hex_protocol::MAX_FILE_CHUNK_BYTES).contains(max_bytes)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListManagedProcesses { session_id } | Q::ListManagedPorts { session_id } => {
+                    if !crate::approval::v7(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ReadManagedProcessLog {
+                    session_id,
+                    proc_id,
+                    cursor,
+                    max_bytes,
+                } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !valid_bounded_id(proc_id.as_str())
+                        || cursor.checked_add(1).is_none()
+                        || !max_bytes.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_MANAGED_PROCESS_LOG_READ_BYTES).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
             },
             _ => return Err(invalid()),
         };
@@ -767,8 +1007,14 @@ impl Lane {
             }
             _ => false,
         };
-        (lane == self && !id.as_str().trim().is_empty() && valid)
-            .then_some(id)
-            .ok_or_else(invalid)
+        if lane != self || id.as_str().trim().is_empty() || !valid {
+            return Err(invalid());
+        }
+        // INV-ADE-26: reject any outbound ClientFrame exceeding 65,536 B JSON payload before dispatch.
+        let encoded = crate::wire::encode(frame)?;
+        if encoded.len().saturating_sub(4) > hex_protocol::MAX_UDS_FRAME_BYTES {
+            return Err(invalid());
+        }
+        Ok(id)
     }
 }

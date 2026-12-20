@@ -87,6 +87,14 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                 | C::ApplyEcosystemImport {
                     host_approval_receipt_id: None,
                     ..
+                }
+                | C::CreateGitHubPullRequest {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::ReviewProposedPlan {
+                    host_approval_receipt_id: None,
+                    ..
                 },
             ..
         } => Ok(Intent::Command(Box::new(frame))),
@@ -125,6 +133,8 @@ pub enum Kind {
     PrepareAppUpdateRestart,
     ApplyConfigBackupImport,
     ApplyEcosystemImport,
+    CreateGitHubPullRequest,
+    ReviewProposedPlan,
 }
 #[derive(Serialize)]
 pub enum Request<'a> {
@@ -386,6 +396,7 @@ fn is_w34a_gated(c: &C) -> bool {
         C::PrepareAppUpdateRestart { .. }
             | C::ApplyConfigBackupImport { .. }
             | C::ApplyEcosystemImport { .. }
+            | C::CreateGitHubPullRequest { .. }
     )
 }
 
@@ -543,6 +554,91 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 body,
             })
         }
+        C::CreateGitHubPullRequest {
+            workspace_scope_id,
+            worktree_id,
+            title,
+            body: pr_body,
+            base_branch,
+            draft,
+            host_approval_receipt_id: None,
+        } => {
+            let QueryResponse::WorktreeList { worktrees, .. } = crate::bridge::query(
+                peer,
+                QueryRequest::ListWorktrees {
+                    workspace_scope_id: workspace_scope_id.clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            let tree = worktrees
+                .iter()
+                .find(|w| {
+                    &w.worktree_id == worktree_id && &w.workspace_scope_id == workspace_scope_id
+                })
+                .ok_or_else(denied)?;
+            if tree.lifecycle != WorktreeLifecycle::Active
+                || tree.head_oid.is_none()
+                || tree.branch_name == *base_branch
+            {
+                return Err(denied());
+            }
+            let QueryResponse::WorkspaceGitRemote {
+                remote: Some(remote),
+                ..
+            } = crate::bridge::query(
+                peer,
+                QueryRequest::ResolveWorkspaceGitRemote {
+                    workspace_scope_id: workspace_scope_id.clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            let resource = digest(&(
+                "CreateGitHubPullRequest",
+                workspace_scope_id,
+                worktree_id,
+                &remote.host,
+                &remote.owner,
+                &remote.repo,
+                &tree.branch_name,
+                &tree.head_oid,
+            ))?;
+            let decision = digest(&(
+                "CreateGitHubPullRequest",
+                workspace_scope_id,
+                worktree_id,
+                title,
+                pr_body,
+                base_branch,
+                draft,
+            ))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "Create GitHub Pull Request?\nRepository: {}/{}/{}\nWorktree: {} ({} -> {})\nDraft: {}\nTitle: {:?}\n{sig}",
+                remote.host,
+                remote.owner,
+                remote.repo,
+                worktree_id,
+                tree.branch_name,
+                base_branch,
+                lang.flag(*draft),
+                title,
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::CreateGitHubPullRequest,
+                target: worktree_id.as_str().to_owned(),
+                expected: hex(&resource),
+                resource,
+                decision,
+                body,
+            })
+        }
         _ => Err(denied()),
     }
 }
@@ -575,6 +671,10 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
             ..
         }
         | C::ApplyEcosystemImport {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::CreateGitHubPullRequest {
             host_approval_receipt_id,
             ..
         } => *host_approval_receipt_id = None,
@@ -616,6 +716,10 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
             ..
         }
         | C::ApplyEcosystemImport {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::CreateGitHubPullRequest {
             host_approval_receipt_id,
             ..
         } => *host_approval_receipt_id = Some(receipt),

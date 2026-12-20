@@ -468,6 +468,8 @@ impl Kernel {
                     dimensions,
                     state: PtySessionState::Running,
                     started_at_ms: now()?,
+                    title: None,
+                    raw_ansi: false,
                 };
                 let terminal = Terminal::managed(&cwd, dimensions)?;
                 let input = terminal.input()?;

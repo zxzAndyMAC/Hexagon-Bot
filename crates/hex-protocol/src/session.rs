@@ -456,6 +456,9 @@ pub struct ProposedPlanStep {
     pub step_id: String,
     pub summary: String,
     pub completed: bool,
+    /// Optional redacted verification evidence recorded when the step completes (`P0-6`, `INV-ADE-24`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_summary: Option<String>,
 }
 
 /// Review lifecycle state of a [`ProposedPlanCard`].
@@ -479,6 +482,9 @@ pub struct ProposedPlanCard {
     pub revision_note: Option<String>,
     pub created_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    /// Optional workspace scope binding so worktree switches within the same repo preserve the plan (`P0-6`, `INV-ADE-24`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_scope_id: Option<WorkspaceScopeId>,
 }
 
 /// Line classification inside a structured [`DiffHunk`].

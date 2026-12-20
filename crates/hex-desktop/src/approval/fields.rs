@@ -87,6 +87,19 @@ fn nullable(op: &str, path: &str, key: &str) -> bool {
                     "workspace_scope_id" | "host_approval_receipt_id"
                 )
                 | ("expand_slash_command", "workspace_scope_id" | "bot_id")
+                | (
+                    "review_proposed_plan",
+                    "transition_to_mode" | "host_approval_receipt_id"
+                )
+                | ("create_git_hub_pull_request", "host_approval_receipt_id")
+                | (
+                    "begin_workspace_file_write" | "commit_workspace_file_write",
+                    "expected_sha256"
+                )
+                | (
+                    "start_managed_process",
+                    "ready_pattern" | "port_hint" | "cwd_rel"
+                )
         ),
         ("/frame/command/state", "save_ui_resume_state") => {
             matches!(key, "active_session_id" | "split_session_id")

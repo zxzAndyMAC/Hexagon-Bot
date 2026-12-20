@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::ade_p0::{GitRemoteInfo, ManagedPortSummary, ManagedProcessId, ManagedProcessSummary};
 use crate::backend_telemetry::{
     AgentBackendStatus, BackendKind, BackendUpdateInfo, BackendUpdatePlan,
     BackendUpdateProgressEvent, BotAgentOptionsSnapshot, DebugLogStatus, GuideAction, GuideResult,
@@ -70,7 +71,7 @@ use crate::w34b_ops::{ActiveRunEntry, SttEngineId, SttModelStatus, VoiceTranscri
 use crate::workspace_ops::{
     ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
     NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry, WorkspaceFileContent,
-    WorkspaceFileEntry, WorkspaceFileWriteResult,
+    WorkspaceFileEntry, WorkspaceFileWriteResult, WorkspaceUploadId,
 };
 
 /// Read-only `Query` channel requests across Views 1-4.
@@ -356,6 +357,44 @@ pub enum QueryRequest {
     // Wave 3.4B: Dual-track voice STT model catalog & unified Active Runs projection
     ListSttModels,
     ListActiveRuns,
+
+    // ADE-CORE-P0: GitHub remote/log queries, 2 MiB chunked IDE reads, and managed dev server queries
+    /// Resolves authoritative Git remote coordinates for a bound workspace (`P0-8`).
+    ResolveWorkspaceGitRemote {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    /// Fetches redacted failure logs (`max_bytes <= 16 KiB`) for a failed GitHub CI check run (`P0-8`).
+    FetchGitHubFailedCheckLogs {
+        account_scope: ScmAccountScope,
+        repository: String,
+        run_id: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u32>,
+    },
+    /// Reads a bounded chunk (`max_bytes <= 32 KiB`, file `<= 2 MiB`) from a bound workspace file (`P0-10`, `INV-ADE-26`).
+    ReadWorkspaceFileChunk {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        offset_bytes: SafeU64,
+        max_bytes: u32,
+    },
+    /// Lists managed background dev server processes owned by `session_id` (`P0-3`, `INV-ADE-09`).
+    ListManagedProcesses {
+        session_id: SessionId,
+    },
+    /// Reads incremental redacted logs (`max_bytes <= 16 KiB`) for a session-owned managed process (`P0-3`, `INV-ADE-10`).
+    ReadManagedProcessLog {
+        session_id: SessionId,
+        proc_id: ManagedProcessId,
+        cursor: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u32>,
+    },
+    /// Lists loopback TCP listening ports owned by `session_id`'s managed process tree (`P0-3`, `INV-ADE-10`).
+    ListManagedPorts {
+        session_id: SessionId,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -599,6 +638,53 @@ pub enum QueryResponse {
     ActiveRunList {
         runs: Vec<ActiveRunEntry>,
         snapshot_at_ms: SafeU64,
+    },
+
+    // ADE-CORE-P0 Query Responses
+    WorkspaceGitRemote {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<GitRemoteInfo>,
+    },
+    GitHubFailedCheckLogs {
+        account_scope: ScmAccountScope,
+        repository: String,
+        run_id: SafeU64,
+        log_excerpt: String,
+        truncated: bool,
+        redacted: bool,
+        fetched_at_ms: SafeU64,
+    },
+    WorkspaceFileChunk {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        chunk_base64: String,
+        offset_bytes: SafeU64,
+        chunk_bytes: u32,
+        total_bytes: SafeU64,
+        sha256: Sha256Hex,
+        eof: bool,
+    },
+    ManagedProcessList {
+        session_id: SessionId,
+        processes: Vec<ManagedProcessSummary>,
+        max_per_session: u32,
+    },
+    ManagedProcessLog {
+        session_id: SessionId,
+        proc_id: ManagedProcessId,
+        cursor: SafeU64,
+        next_cursor: SafeU64,
+        dropped_bytes: SafeU64,
+        log_chunk: String,
+        redacted: bool,
+        eof: bool,
+    },
+    ManagedPortList {
+        session_id: SessionId,
+        ports: Vec<ManagedPortSummary>,
+        scanned_at_ms: SafeU64,
     },
 }
 
@@ -1057,6 +1143,13 @@ pub enum CommandRequest {
         plan_id: ProposedPlanId,
         approved: bool,
         revision_note: Option<String>,
+        /// Optional target permission mode applied atomically on human plan approval (`P0-6`, `INV-ADE-02`/`INV-ADE-24`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transition_to_mode: Option<SessionPermissionMode>,
+        /// Host-minted single-use human approval receipt required when `approved == true` and
+        /// `transition_to_mode` escalates to `WorkspaceAuto` or `FullAutonomy` (`INV-ADE-02`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     /// Reverts ONLY the working-tree file modifications produced by this specific turn.
     ///
@@ -1422,6 +1515,71 @@ pub enum CommandRequest {
     },
     CancelVoiceTranscription {
         audio_token: String,
+    },
+
+    // ADE-CORE-P0: GitHub PR/CI closure, 2 MiB three-phase chunked IDE writes, and managed dev server control
+    /// Creates a GitHub pull request from a bound worktree after explicit human approval (`P0-8`).
+    ///
+    /// Security boundary (fail-closed): ALWAYS requires a host-minted `host_approval_receipt_id`.
+    /// Renderer callers MUST NOT supply a receipt directly; forged receipts are rejected fail-closed.
+    CreateGitHubPullRequest {
+        workspace_scope_id: WorkspaceScopeId,
+        worktree_id: WorktreeId,
+        title: String,
+        body: String,
+        base_branch: String,
+        draft: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    /// Registers a bounded CI watch on a GitHub pull request (`auto_fix_max_attempts <= 2`, `P0-8`, `INV-ADE-28`).
+    WatchGitHubPullRequest {
+        session_id: SessionId,
+        account_scope: ScmAccountScope,
+        repository: String,
+        pr_number: SafeU64,
+        auto_fix_max_attempts: u8,
+    },
+    /// Phase 1 of three-phase chunked IDE write (`total_bytes <= 2,097,152 B`, `P0-10`, `INV-ADE-26`).
+    BeginWorkspaceFileWrite {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        total_bytes: SafeU64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<Sha256Hex>,
+    },
+    /// Phase 2 of three-phase chunked IDE write (Base64 chunk representing `1..=32,768` raw bytes, frame `<= 65,536 B`, `P0-10`, `INV-ADE-26`).
+    AppendWorkspaceFileChunk {
+        session_id: SessionId,
+        upload_id: WorkspaceUploadId,
+        offset_bytes: SafeU64,
+        chunk_base64: String,
+    },
+    /// Phase 3 of three-phase chunked IDE write: verifies full SHA-256 & optional CAS baseline before atomic replace (`P0-10`, `INV-ADE-26`).
+    CommitWorkspaceFileWrite {
+        session_id: SessionId,
+        upload_id: WorkspaceUploadId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_sha256: Option<Sha256Hex>,
+        content_sha256: Sha256Hex,
+    },
+    /// Starts a session-scoped managed background dev server bound to a `RunRef` process group (`P0-3`, `INV-ADE-09`).
+    StartManagedProcess {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ready_pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port_hint: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd_rel: Option<String>,
+    },
+    /// Stops a session-owned managed background dev server after re-verifying `session_id` + `RunRef` ownership (`P0-3`, `INV-ADE-09`).
+    StopManagedProcess {
+        session_id: SessionId,
+        proc_id: ManagedProcessId,
     },
 }
 
@@ -1861,6 +2019,53 @@ pub enum CommandResponse {
         result: VoiceTranscriptionResult,
     },
     VoiceTranscriptionCancelled,
+
+    // ADE-CORE-P0 Command Responses
+    GitHubPullRequestCreated {
+        workspace_scope_id: WorkspaceScopeId,
+        worktree_id: WorktreeId,
+        repository: String,
+        pr_number: SafeU64,
+        url: String,
+        head_ref: String,
+        base_ref: String,
+        draft: bool,
+        created_at_ms: SafeU64,
+    },
+    GitHubPullRequestWatched {
+        session_id: SessionId,
+        account_scope: ScmAccountScope,
+        repository: String,
+        pr_number: SafeU64,
+        auto_fix_max_attempts: u8,
+        watch_generation: SafeU64,
+        watched_at_ms: SafeU64,
+    },
+    WorkspaceFileWriteBegun {
+        upload_id: WorkspaceUploadId,
+        max_chunk_bytes: u32,
+        expires_at_ms: SafeU64,
+    },
+    WorkspaceFileChunkAppended {
+        upload_id: WorkspaceUploadId,
+        received_bytes: SafeU64,
+    },
+    WorkspaceFileWriteCommitted {
+        rel_path: String,
+        sha256: Sha256Hex,
+        bytes_written: SafeU64,
+    },
+    ManagedProcessStarted {
+        process: ManagedProcessSummary,
+        initial_log: String,
+        ready: bool,
+    },
+    ManagedProcessStopped {
+        session_id: SessionId,
+        proc_id: ManagedProcessId,
+        cleanup: ProcessCleanupStatus,
+        stopped_at_ms: SafeU64,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.

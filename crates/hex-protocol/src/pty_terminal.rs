@@ -6,6 +6,12 @@ use specta::Type;
 
 use crate::primitives::{ProcessCleanupStatus, PtySessionId, SafeU64, SessionId, WorkspaceScopeId};
 
+/// Maximum UTF-8 byte length accepted per `CommandRequest::WritePtyInput` write (`16 KiB`, `P0-4`, `INV-ADE-13`).
+///
+/// Widened from `512 B` to support interactive terminal paste while remaining strictly beneath
+/// the `65,536 B` UDS wire frame hard limit.
+pub const MAX_PTY_INPUT_BYTES: usize = 16 * 1024;
+
 /// Terminal grid dimensions in character cells (`cols x rows`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub struct PtyDimensions {
@@ -43,6 +49,12 @@ pub struct PtySessionSummary {
     pub dimensions: PtyDimensions,
     pub state: PtySessionState,
     pub started_at_ms: SafeU64,
+    /// Optional human-readable terminal tab title (`P0-4`, additive default `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When `true`, `OutputChunk.data` preserves safe display ANSI/SGR/CSI sequences (`P0-4`, `INV-ADE-13`).
+    #[serde(default)]
+    pub raw_ansi: bool,
 }
 
 /// Backpressure or truncation notice attached to an incremental PTY output chunk.
