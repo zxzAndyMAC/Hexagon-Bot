@@ -83,6 +83,7 @@ import { themeSlice, type ThemeSlice } from './storeTheme'
 import { createW3Slice, type W3Slice } from './storeW3'
 import { createBrowserCuaSlice, type BrowserCuaSlice } from './stores/browserCuaSlice'
 import { createWorktreeGitHubSlice, type WorktreeGitHubSlice } from './stores/worktreeGitHubSlice'
+import { createAdeP0Slice, reconcileSnapshotPlans, type AdeP0Slice } from './stores/adeP0Slice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -91,10 +92,12 @@ import {
 } from './stores/sessionControlSlice'
 export type { BrowserCuaSlice } from './stores/browserCuaSlice'
 export type {
+  CreateGitHubPrResult,
   GitHubFailedCheckLogState,
   GitHubPrWatchState,
   WorktreeGitHubSlice,
 } from './stores/worktreeGitHubSlice'
+export type { AdeP0Slice, ManagedProcessLogState, ReviewProposedPlanOptions } from './stores/adeP0Slice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -198,6 +201,19 @@ export type BindCredentialOutcome =
   | { ok: true }
   | { ok: false; error: ProtocolError }
 
+function applyMonotonicSnapshotPlans(
+  existingSnap: CanonicalSessionSnapshot | undefined,
+  incomingSnap: CanonicalSessionSnapshot,
+  planVersionById: Record<string, number>,
+): { snapshot: CanonicalSessionSnapshot; planVersionById: Record<string, number> } {
+  const reconciled = reconcileSnapshotPlans(existingSnap?.proposed_plans, incomingSnap.proposed_plans, planVersionById)
+  const snapshot =
+    reconciled.plans === incomingSnap.proposed_plans
+      ? incomingSnap
+      : { ...incomingSnap, proposed_plans: reconciled.plans }
+  return { snapshot, planVersionById: reconciled.planVersionById }
+}
+
 function isOverrideValidForSession(
   sessionId: SessionId,
   override: { backend_id: BackendId; model_id: string },
@@ -266,7 +282,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, W3Slice, BrowserCuaSlice, WorktreeGitHubSlice, WorkbenchIdeExtensions {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -580,6 +596,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   const browserCua = createBrowserCuaSlice(set, get, { subRef: subRegistry, pushErrorToast })
   const worktreeGitHub = createWorktreeGitHubSlice(set, get, { pushErrorToast })
+  const adeP0 = createAdeP0Slice(set, get, { pushErrorToast })
   const { invalidateBrowserSurface, resetBrowserState, applyCuaGlobalSnapshot } = browserCua
 
   const finalizeComposeDraftCancelled = (draftId: DraftId) => {
@@ -641,8 +658,15 @@ export const useAppStore = create<AppState>((set, get) => {
         const nextChains = chainsRes && chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : s.fallbackChains
         let nextCuaGlobal = s.cuaGlobalSnapshot
         let nextCua = s.cuaSnapshot
+        let nextPlanVersions = s.planVersionById
         if (activeSessionId && activeSessRes && activeSessRes.op === 'session_loaded') {
-          nextSnapshots[activeSessionId] = activeSessRes.snapshot
+          const mergedSnap = applyMonotonicSnapshotPlans(
+            s.snapshots[activeSessionId],
+            activeSessRes.snapshot,
+            nextPlanVersions,
+          )
+          nextSnapshots[activeSessionId] = mergedSnap.snapshot
+          nextPlanVersions = mergedSnap.planVersionById
           delete nextLiveTurns[activeSessionId]
           if (activeSessRes.snapshot.active_cua !== undefined) {
             nextCua = activeSessRes.snapshot.active_cua ?? nextCua
@@ -681,6 +705,7 @@ export const useAppStore = create<AppState>((set, get) => {
           backends: backendsRes && backendsRes.op === 'backend_list' ? backendsRes.backends : s.backends,
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
           snapshots: nextSnapshots,
+          planVersionById: nextPlanVersions,
           liveTurns: nextLiveTurns,
           cuaGlobalSnapshot: nextCuaGlobal,
           cuaSnapshot: nextCua,
@@ -735,6 +760,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ) as W3Slice & WorkbenchIdeExtensions),
     ...browserCua.slice,
     ...worktreeGitHub,
+    ...adeP0,
 
     client: initialClient,
     connected: false,
@@ -850,6 +876,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().resetVoiceTransient()
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
+      get().resetAdeP0Transient()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -925,10 +952,16 @@ export const useAppStore = create<AppState>((set, get) => {
         reclaimingWorktreeIds: {},
         worktreeReclaimNotice: null,
         gitRemoteByScope: {},
+        gitRemoteLoadedByScope: {},
+        githubHeadShaByScope: {},
         githubSummaryByScope: {},
         githubLoading: false,
         githubPrWatchByKey: {},
+        githubWatchPendingByKey: {},
         githubFailedCheckLogsByRunId: {},
+        githubCheckLogLoadingByRunId: {},
+        githubCheckLogErrorByRunId: {},
+        githubCreatingPrByWorktree: {},
         pendingHookPlan: null,
         lastHookOutcome: null,
         mcpServers: [],
@@ -1217,6 +1250,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().resetVoiceTransient()
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
+      get().resetAdeP0Transient()
       await client.dispose().catch(() => {})
     },
 
@@ -1718,7 +1752,10 @@ export const useAppStore = create<AppState>((set, get) => {
   selectSession: async (sessionId) => {
     const prevSessionId = get().activeSessionId
     if (prevSessionId && prevSessionId !== sessionId) void get().flushPendingDraftSave(prevSessionId)
-    if (prevSessionId !== sessionId) get().onVoiceSessionChange(sessionId)
+    if (prevSessionId !== sessionId) {
+      get().onVoiceSessionChange(sessionId)
+      get().onManagedProcSessionChanged(sessionId)
+    }
     const token = ++sessionLoadToken
     set({ activeSessionId: sessionId })
     if (get().activeView === 'chat') {
@@ -1744,13 +1781,15 @@ export const useAppStore = create<AppState>((set, get) => {
       if (res.op === 'session_loaded') {
         const snap = res.snapshot
         set((s) => {
+          const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], snap, s.planVersionById)
           const fromGlobal = s.cuaGlobalSnapshot
             ? (s.cuaGlobalSnapshot.active_runs.find((r) => r.session_id === sessionId) ??
                 s.cuaGlobalSnapshot.active_runs[0] ??
                 null)
             : s.cuaSnapshot
           return {
-            snapshots: { ...s.snapshots, [sessionId]: snap },
+            snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
+            planVersionById: mergedSnap.planVersionById,
             cuaSnapshot: snap.active_cua ?? fromGlobal,
             permissionModeBySession: snap.summary.permission_mode
               ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
@@ -2007,9 +2046,13 @@ export const useAppStore = create<AppState>((set, get) => {
               )
 
         const nextSnapshots = { ...s.snapshots }
+        let nextPlanVersions = s.planVersionById
         for (const r of reloadedSnaps) {
           if (r && r.op === 'session_loaded') {
-            nextSnapshots[r.snapshot.summary.session_id] = r.snapshot
+            const sid = r.snapshot.summary.session_id
+            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sid], r.snapshot, nextPlanVersions)
+            nextSnapshots[sid] = mergedSnap.snapshot
+            nextPlanVersions = mergedSnap.planVersionById
           }
         }
         // Ensure any cached snapshot still referencing the unbound workspace is updated consistently.
@@ -2028,6 +2071,7 @@ export const useAppStore = create<AppState>((set, get) => {
           boundWorkspacesLoaded: true,
           sessions: nextSessions,
           snapshots: nextSnapshots,
+          planVersionById: nextPlanVersions,
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
         }
       })
@@ -2144,10 +2188,14 @@ export const useAppStore = create<AppState>((set, get) => {
           limit: null,
         })
         if (loadRes.op === 'session_loaded') {
-          set((s) => ({
-            snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
-            sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
-          }))
+          set((s) => {
+            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], loadRes.snapshot, s.planVersionById)
+            return {
+              snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
+              planVersionById: mergedSnap.planVersionById,
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+            }
+          })
         }
         return true
       }
@@ -3492,6 +3540,19 @@ export const useAppStore = create<AppState>((set, get) => {
 
   requestConfirm: (confirmReq) => set({ confirmReq }),
   clearConfirm: () => set({ confirmReq: null }),
+  }
+})
+
+// INV-ADE-09: Ensure ANY path that changes or clears `activeSessionId` (including to `null` outside
+// `selectSession`, e.g. deleteSession) immediately clears session-scoped managed process state.
+useAppStore.subscribe((state, prev) => {
+  if (
+    state.activeSessionId !== prev.activeSessionId &&
+    (state.managedProcSessionId !== state.activeSessionId ||
+      state.managedProcesses.length > 0 ||
+      state.managedPorts.length > 0)
+  ) {
+    state.onManagedProcSessionChanged(state.activeSessionId)
   }
 })
 

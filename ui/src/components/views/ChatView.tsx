@@ -28,6 +28,7 @@ import { ChatWelcomeState } from '@/components/chat/ChatWelcomeState'
 import { ChatComposer } from '@/components/chat/ChatComposer'
 import { ScrollToBottomPill } from '@/components/chat/ScrollToBottomPill'
 import { SplitChatPane } from '@/components/chat/SplitChatPane'
+import { ProposedPlanCard } from '@/components/chat/ProposedPlanCard'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
 
 type ComposerPopover = 'target' | 'workspace' | 'backend' | null
@@ -78,6 +79,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const editAndRegenerate = useAppStore((s) => s.editAndRegenerate)
   const forkSession = useAppStore((s) => s.forkSession)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const reviewProposedPlan = useAppStore((s) => s.reviewProposedPlan)
   const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
 
   const splitLayout = useAppStore((s) => s.splitLayout)
@@ -141,6 +143,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const backendOverride = activeSessionId ? overrideBackendBySession[activeSessionId] : null
 
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
+  const proposedPlans = useMemo(() => snapshot?.proposed_plans ?? [], [snapshot?.proposed_plans])
   const workspace = snapshot?.summary.workspace ?? UNBOUND_WORKSPACE
   const target = snapshot?.summary.target
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
@@ -533,6 +536,20 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
                 />
+              )}
+
+              {proposedPlans.length > 0 && activeSessionId && (
+                <div data-slot="chat-proposed-plans" className="mt-2 flex flex-col gap-2">
+                  {proposedPlans.map((plan) => (
+                    <ProposedPlanCard
+                      key={plan.plan_id}
+                      plan={plan}
+                      sessionId={activeSessionId}
+                      readOnly={isSessionArchived}
+                      onReviewPlan={reviewProposedPlan}
+                    />
+                  ))}
+                </div>
               )}
 
               {inlineError && (

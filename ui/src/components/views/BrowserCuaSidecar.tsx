@@ -39,6 +39,11 @@ import { InlineError } from '@/components/ui/inline-error'
 import { Spinner } from '@/components/ui/spinner'
 import { CuaStopAckStrip } from './CuaStopAckStrip'
 import { WorktreeGitHubPanel } from './WorktreeGitHubPanel'
+import {
+  BrowserDiagnosticsPanel,
+  type BrowserDiagnosticsElementItem,
+} from '@/components/browser/BrowserDiagnosticsPanel'
+import { countBrowserDiagnosticIssues } from '@/stores/adeP0Slice'
 
 interface DemoPreviewElement {
   id: string
@@ -139,6 +144,7 @@ export function BrowserCuaSidecar() {
   const dispatchBrowserInput = useAppStore((s) => s.dispatchBrowserInput)
   const attachElementAnnotation = useAppStore((s) => s.attachElementAnnotation)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
+  const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const cuaSnapshot = useAppStore((s) => s.cuaSnapshot)
@@ -170,7 +176,6 @@ export function BrowserCuaSidecar() {
   const [pins, setPins] = useState<OverlayPin[]>([])
   const [note, setNote] = useState('')
   const [pageInputDraft, setPageInputDraft] = useState('')
-  const [devTab, setDevTab] = useState<'console' | 'network' | 'elements'>('console')
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
@@ -427,8 +432,36 @@ export function BrowserCuaSidecar() {
   }
 
   const lifecycleMeta = lifecycleBadgeMeta(browserLifecycle, t)
-  const consoleEntries = browserDiagnostics?.console ?? []
-  const networkEntries = browserDiagnostics?.network ?? []
+  const diagnosticIssueCount = countBrowserDiagnosticIssues(browserDiagnostics)
+  const diagElements: BrowserDiagnosticsElementItem[] =
+    pins.length > 0
+      ? pins.map((pin) => ({
+          id: `pin-${pin.id}`,
+          label: t('browser.annotatedPinLabel', { n: pin.id }),
+          selector: pin.selector,
+          domSnippet: pin.domSnippet,
+        }))
+      : isDemoMode && isReady
+        ? DEMO_PREVIEW_ELEMENTS.map((el) => ({
+            id: el.id,
+            label: el.label,
+            selector: el.cssSelector,
+            domSnippet: el.domSnippet,
+          }))
+        : []
+
+  const handleOpenDiagnosticFileInIde = (relPath: string, line?: number) => {
+    if (!activeSessionId || workspace.kind === 'unbound') return
+    void openWorkspaceFile(activeSessionId, workspace.scope_id, relPath, line)
+  }
+
+  const handleAttachDiagnosticsToDraft = (formattedBlock: string) => {
+    // INV-ADE-15: inserts bounded untrusted diagnostic data ONLY into composer draft.
+    // Strictly 0 sendMessage calls, 0 tool invocations, 0 auto-approvals.
+    insertComposerText(formattedBlock)
+    setActiveView('chat')
+    toastOk(t('browser.devtoolsSent'))
+  }
 
   return (
     <section
@@ -496,17 +529,27 @@ export function BrowserCuaSidecar() {
         >
           <Icon name="crosshair" size={14} />
         </IconButton>
-        <IconButton
-          label={t('browser.devtools')}
-          action="toggleDevTools"
-          size="sm"
-          on={devToolsOpen}
-          disabled={!activeSessionId}
-          data-browser-devtools-toggle
-          onClick={toggleDevTools}
-        >
-          <Icon name="terminal" size={14} />
-        </IconButton>
+        <div className="relative inline-flex shrink-0">
+          <IconButton
+            label={t('browser.devtools')}
+            action="toggleDevTools"
+            size="sm"
+            on={devToolsOpen}
+            disabled={!activeSessionId}
+            data-browser-devtools-toggle
+            onClick={toggleDevTools}
+          >
+            <Icon name="terminal" size={14} />
+          </IconButton>
+          {diagnosticIssueCount > 0 && activeSessionId && (
+            <span
+              data-browser-diagnostics-badge
+              className="pointer-events-none absolute -top-1 -right-1 inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-red-tint px-1 font-mono text-[9.5px] font-semibold text-red-ink tabular-nums"
+            >
+              {diagnosticIssueCount > 99 ? '99+' : diagnosticIssueCount}
+            </span>
+          )}
+        </div>
         <IconButton
           label={fullWidth ? t('browser.exitFullWidth') : t('browser.fullWidth')}
           action="toggleSidecarFullWidth"
@@ -1054,162 +1097,19 @@ export function BrowserCuaSidecar() {
             </Card>
           </div>
 
-          {/* Live Diagnostics Drawer (backed by get_browser_diagnostics) */}
+          {/* Live Diagnostics Drawer (backed by get_browser_diagnostics, P0-5) */}
           {devToolsOpen && (
-            <div
-              data-slot="browser-devtools"
-              className="flex min-h-[180px] max-h-[42%] shrink-0 flex-col border-t border-line bg-surface"
-            >
-              <div className="flex items-center justify-between border-b border-line-soft px-3 py-1.5">
-                <Segmented
-                  value={devTab}
-                  onValueChange={(v) => setDevTab(v as 'console' | 'network' | 'elements')}
-                  aria-label={t('browser.devtools')}
-                >
-                  <SegmentedItem value="console">{t('browser.devtoolsConsole')}</SegmentedItem>
-                  <SegmentedItem value="network">{t('browser.devtoolsNetwork')}</SegmentedItem>
-                  <SegmentedItem value="elements">{t('browser.devtoolsElements')}</SegmentedItem>
-                </Segmented>
-                <div className="flex items-center gap-1">
-                  <IconButton
-                    label={t('common.refresh')}
-                    size="sm"
-                    disabled={!isReady}
-                    onClick={() => void refreshBrowserDiagnostics(activeSessionId)}
-                  >
-                    <Icon name="refresh" size={13} />
-                  </IconButton>
-                  <IconButton label={t('common.close')} size="sm" onClick={toggleDevTools}>
-                    <Icon name="close" size={14} />
-                  </IconButton>
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-auto p-2.5 font-mono text-[12px]">
-                {devTab === 'console' && (
-                  <div className="flex flex-col gap-2">
-                    {consoleEntries.length === 0 ? (
-                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
-                        {t('browser.diagnosticsEmpty')}
-                      </div>
-                    ) : (
-                      consoleEntries.map((entry, idx) => {
-                        const rowId = `c${idx + 1}`
-                        return (
-                          <div
-                            key={`${rowId}-${entry.timestamp_ms}`}
-                            data-console-entry={rowId}
-                            className="flex items-start justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <span className={entry.level === 'error' ? 'text-red-ink' : 'text-orange-ink'}>
-                                [{entry.level}] {entry.text}
-                              </span>
-                            </div>
-                            <Button
-                              size="xs"
-                              data-devtools-send={rowId}
-                              onClick={() => sendDevToolsToAgent(entry.text, 'console', entry.text)}
-                            >
-                              {t('browser.sendToAgent')}
-                            </Button>
-                          </div>
-                        )
-                      })
-                    )}
-                  </div>
-                )}
-
-                {devTab === 'network' && (
-                  <div className="flex flex-col gap-2">
-                    {networkEntries.length === 0 ? (
-                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
-                        {t('browser.diagnosticsEmpty')}
-                      </div>
-                    ) : (
-                      networkEntries.map((req) => (
-                        <div
-                          key={req.request_id}
-                          data-network-entry={req.request_id}
-                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                        >
-                          <div className="flex min-w-0 flex-wrap items-center gap-2">
-                            <Badge variant="neutral">
-                              <Dot tone={(req.status ?? 0) >= 400 || req.failed_error ? 'err' : 'on'} />
-                              {req.status ?? 'ERR'}
-                            </Badge>
-                            <span className="text-ink">{req.method}</span>
-                            <span className="truncate text-ink-2">{req.origin}</span>
-                            {req.elapsed_ms != null && (
-                              <span className="text-ink-3 tabular-nums">{req.elapsed_ms}ms</span>
-                            )}
-                          </div>
-                          <Button
-                            size="xs"
-                            data-devtools-network-send={req.request_id}
-                            onClick={() =>
-                              sendDevToolsToAgent(
-                                `${req.method} ${req.origin} (${req.status ?? req.failed_error ?? 'err'})`,
-                                `network:${req.request_id}`,
-                                `${req.method} ${req.origin} -> ${req.status ?? req.failed_error ?? 'err'}`,
-                              )
-                            }
-                          >
-                            {t('browser.sendToAgent')}
-                          </Button>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )}
-
-                {devTab === 'elements' && (
-                  <div className="flex flex-col gap-2">
-                    {pins.length > 0 ? (
-                      pins.map((pin) => (
-                        <div
-                          key={pin.id}
-                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                        >
-                          <span className="truncate text-ink-2">{pin.domSnippet || pin.selector}</span>
-                          <Button
-                            size="xs"
-                            onClick={() =>
-                              sendDevToolsToAgent(
-                                t('browser.annotatedPinLabel', { n: pin.id }),
-                                pin.selector,
-                                pin.domSnippet,
-                              )
-                            }
-                          >
-                            {t('browser.sendToAgent')}
-                          </Button>
-                        </div>
-                      ))
-                    ) : isDemoMode && isReady ? (
-                      DEMO_PREVIEW_ELEMENTS.map((el) => (
-                        <div
-                          key={el.id}
-                          className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-inset px-2.5 py-2"
-                        >
-                          <span className="truncate text-ink-2">{el.domSnippet}</span>
-                          <Button
-                            size="xs"
-                            onClick={() => sendDevToolsToAgent(el.label, el.cssSelector, el.domSnippet)}
-                          >
-                            {t('browser.sendToAgent')}
-                          </Button>
-                        </div>
-                      ))
-                    ) : (
-                      <div className="py-3 text-center font-sans text-[12px] text-ink-3">
-                        {t('browser.diagnosticsEmpty')}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
+            <BrowserDiagnosticsPanel
+              diagnostics={browserDiagnostics}
+              isReady={isReady}
+              canOpenWorkspaceFile={Boolean(activeSessionId && workspace.kind !== 'unbound')}
+              elements={diagElements}
+              onRefresh={() => void refreshBrowserDiagnostics(activeSessionId)}
+              onClose={toggleDevTools}
+              onOpenFileInIde={handleOpenDiagnosticFileInIde}
+              onAttachEntryToDraft={sendDevToolsToAgent}
+              onAttachDiagnosticsToDraft={handleAttachDiagnosticsToDraft}
+            />
           )}
         </>
       )}

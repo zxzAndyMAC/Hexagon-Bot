@@ -479,20 +479,17 @@ export function handleDemoAdeP0Command(
     case 'create_git_hub_pull_request': {
       const wt = ctx.worktrees.find((w) => w.worktree_id === req.worktree_id)
       const headRef = wt?.branch_name ?? 'feat/demo'
+      if (wt && wt.branch_name === req.base_branch) {
+        fail('validation_failed', 'Source worktree branch cannot match base_branch')
+      }
       const ws = ctx.boundWorkspaces.find((b) => b.scope_id === req.workspace_scope_id)
-      const repoSlug = `demo-org/${ws?.display_name ?? 'workspace'}`
+      const repoSlug = `demo-org/${(ws?.display_name ?? 'workspace').replace(/[^A-Za-z0-9._-]/g, '-') || 'workspace-repo'}`
       const prNumber = 143
       return {
-        op: 'git_hub_pull_request_created',
-        workspace_scope_id: req.workspace_scope_id,
-        worktree_id: req.worktree_id,
-        repository: repoSlug,
-        pr_number: prNumber,
-        url: `https://github.com/${repoSlug}/pull/${prNumber}`,
-        head_ref: headRef,
-        base_ref: req.base_branch,
-        draft: req.draft,
-        created_at_ms: ts,
+        op: 'git_hub_pull_request_created', workspace_scope_id: req.workspace_scope_id,
+        worktree_id: req.worktree_id, repository: repoSlug, pr_number: prNumber,
+        url: `https://github.com/${repoSlug}/pull/${prNumber}`, head_ref: headRef,
+        base_ref: req.base_branch, draft: req.draft, created_at_ms: ts,
       }
     }
 

@@ -1,16 +1,16 @@
-// D16/D18 Git Worktree, GitHub PR/CI Summary & Fail-Closed SCM Hook Approval Panel.
+// D16/D18 + P0-8 Git Worktree, GitHub PR/CI Summary & Fail-Closed SCM Hook Approval Panel (<= 520L).
 // Progressive disclosure iron law: ONLY rendered when `workspace.kind === 'git_repo'`;
 // 100% hidden for `unbound` and plain `directory` workspaces.
-import { useEffect, useState } from 'react'
+// Zero hardcoded org names: resolves authoritative remote via `resolve_workspace_git_remote`.
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
-  CheckRunStatus,
   WorkspaceScope,
   WorktreeReclaimOutcome,
   WorktreeSummary,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { selectActiveWorktreeHeadOid } from '@/stores/worktreeGitHubSlice'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -25,8 +25,13 @@ import {
   DialogIcon,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { GitHubSummarySection } from '@/components/views/GitHubSummarySection'
+import { GitHubCreatePrDialog } from '@/components/views/GitHubCreatePrDialog'
 
-function formatReclaimNotice(outcome: WorktreeReclaimOutcome, t: (k: string, opts?: Record<string, unknown>) => string): string | null {
+function formatReclaimNotice(
+  outcome: WorktreeReclaimOutcome,
+  t: (k: string, opts?: Record<string, unknown>) => string,
+): string | null {
   switch (outcome.kind) {
     case 'transitioned':
       return null
@@ -44,24 +49,6 @@ function formatReclaimNotice(outcome: WorktreeReclaimOutcome, t: (k: string, opt
       return t('git.reclaimBlockedCrossVolume')
     case 'outcome_unknown':
       return t('git.reclaimOutcomeUnknown')
-  }
-}
-
-function checkStatusMeta(
-  status: CheckRunStatus,
-  t: (k: string) => string,
-): { dot: 'on' | 'info' | 'warn' | 'off'; label: string } {
-  switch (status) {
-    case 'completed':
-      return { dot: 'on', label: t('git.githubCheckCompleted') }
-    case 'in_progress':
-      return { dot: 'info', label: t('git.githubCheckInProgress') }
-    case 'queued':
-      return { dot: 'warn', label: t('git.githubCheckQueued') }
-    case 'cancelled':
-      return { dot: 'off', label: t('git.githubCheckCancelled') }
-    case 'superseded':
-      return { dot: 'off', label: t('git.githubCheckSuperseded') }
   }
 }
 
@@ -117,10 +104,7 @@ export function ScmHookApprovalDialog() {
                     </div>
                     <p className="text-[11.5px] text-ink-2">{hook.preview_summary}</p>
                     <div className="text-[11px] text-ink-3">{t('git.hookFileSha256')}</div>
-                    <code
-                      data-hook-file-sha256
-                      className="break-all font-mono text-[11px] text-ink-2"
-                    >
+                    <code data-hook-file-sha256 className="break-all font-mono text-[11px] text-ink-2">
                       {hook.identity.sha256}
                     </code>
                   </div>
@@ -129,13 +113,7 @@ export function ScmHookApprovalDialog() {
             </div>
 
             <DialogFooter>
-              <Button
-                size="sm"
-                variant="ghost"
-                data-hook-cancel-btn
-                disabled={executing}
-                onClick={clearPendingHookPlan}
-              >
+              <Button size="sm" variant="ghost" data-hook-cancel-btn disabled={executing} onClick={clearPendingHookPlan}>
                 {t('common.cancel')}
               </Button>
               <Button
@@ -176,41 +154,104 @@ export function WorktreeGitHubPanel({
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const reclaimingWorktreeIds = useAppStore((s) => s.reclaimingWorktreeIds)
   const worktreeReclaimNotice = useAppStore((s) => s.worktreeReclaimNotice)
-  const githubSummaryByScope = useAppStore((s) => s.githubSummaryByScope)
-  const githubLoading = useAppStore((s) => s.githubLoading)
+  const gitRemoteByScope = useAppStore((s) => s.gitRemoteByScope)
+  const gitRemoteLoadedByScope = useAppStore((s) => s.gitRemoteLoadedByScope)
+  const githubHeadShaByScope = useAppStore((s) => s.githubHeadShaByScope)
+
   const refreshWorktrees = useAppStore((s) => s.refreshWorktrees)
   const createManagedWorktree = useAppStore((s) => s.createManagedWorktree)
   const switchWorktreeBranch = useAppStore((s) => s.switchWorktreeBranch)
   const reclaimManagedWorktree = useAppStore((s) => s.reclaimManagedWorktree)
   const clearWorktreeReclaimNotice = useAppStore((s) => s.clearWorktreeReclaimNotice)
+  const resolveWorkspaceGitRemote = useAppStore((s) => s.resolveWorkspaceGitRemote)
   const fetchGitHubSummary = useAppStore((s) => s.fetchGitHubSummary)
   const prepareScmHookPlan = useAppStore((s) => s.prepareScmHookPlan)
 
   const [newBranch, setNewBranch] = useState('')
   const [switchingId, setSwitchingId] = useState<string | null>(null)
   const [switchBranchDraft, setSwitchBranchDraft] = useState('')
+  const [prDialogOpen, setPrDialogOpen] = useState(false)
+  const mountedRef = useRef(true)
+  const prLoadSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const gitWorkspace = workspace.kind === 'git_repo' ? workspace : null
   const scopeId = gitWorkspace?.scope_id ?? null
-  const safeRepoName = gitWorkspace
-    ? readableWorkspaceName(gitWorkspace, t('chat.workspaceBoundLabel'))
-    : ''
-  const repoSlug = gitWorkspace ? `hexagon-org/${safeRepoName}` : ''
+  const resolvedRemote = scopeId ? (gitRemoteByScope[scopeId] ?? null) : null
+  const remoteLoaded = scopeId ? Boolean(gitRemoteLoadedByScope[scopeId]) : false
+  const repoSlug = resolvedRemote ? `${resolvedRemote.owner}/${resolvedRemote.repo}` : null
+  const activeHeadSha = scopeId ? (githubHeadShaByScope[scopeId] ?? null) : null
 
-  useEffect(() => {
-    // W2-QA-FIX-UI (B2): clear stale local branch-switch/create drafts and any reclaim notice
-    // belonging to a different workspace scope whenever `scopeId` changes, then refresh worktrees.
+  // Reset local drafts & PR dialog open state whenever workspace scope changes.
+  const [syncedScopeId, setSyncedScopeId] = useState<string | null>(scopeId)
+  if (scopeId !== syncedScopeId) {
+    setSyncedScopeId(scopeId)
     setSwitchingId(null)
     setSwitchBranchDraft('')
     setNewBranch('')
+    setPrDialogOpen(false)
+  }
+
+  // Real hex-daemon returns check_runs: [] for pull_requests and pull_requests: [] for check_runs,
+  // so fetch both concurrently whenever an active commit_oid is available.
+  const fetchGitHubDualSummary = useCallback(
+    (targetScopeId: string, slug: string, commitOid: string | null) => {
+      const tasks: Promise<unknown>[] = [
+        fetchGitHubSummary(targetScopeId, slug, { kind: 'pull_requests', page: 1 }, 'user_initiated', commitOid),
+      ]
+      if (commitOid?.trim()) {
+        tasks.push(
+          fetchGitHubSummary(
+            targetScopeId,
+            slug,
+            { kind: 'check_runs', commit_oid: commitOid.trim(), page: 1 },
+            'user_initiated',
+            commitOid.trim(),
+          ),
+        )
+      }
+      return Promise.all(tasks)
+    },
+    [fetchGitHubSummary],
+  )
+
+  useEffect(() => {
     const notice = useAppStore.getState().worktreeReclaimNotice
     if (notice && notice.workspaceScopeId !== scopeId) {
       clearWorktreeReclaimNotice()
     }
     if (!scopeId) return
-    void refreshWorktrees(scopeId)
-    void fetchGitHubSummary(scopeId, repoSlug)
-  }, [scopeId, repoSlug, refreshWorktrees, fetchGitHubSummary, clearWorktreeReclaimNotice])
+
+    const capturedClient = useAppStore.getState().client
+    const seq = ++prLoadSeqRef.current
+    void (async () => {
+      const [wts, remote] = await Promise.all([
+        refreshWorktrees(scopeId),
+        resolveWorkspaceGitRemote(scopeId),
+      ])
+      if (!mountedRef.current || prLoadSeqRef.current !== seq || useAppStore.getState().client !== capturedClient) {
+        return
+      }
+      if (remote) {
+        const slug = `${remote.owner}/${remote.repo}`
+        const commitOid = selectActiveWorktreeHeadOid(wts, gitWorkspace?.branch)
+        await fetchGitHubDualSummary(scopeId, slug, commitOid)
+      }
+    })()
+  }, [
+    scopeId,
+    gitWorkspace?.branch,
+    refreshWorktrees,
+    resolveWorkspaceGitRemote,
+    fetchGitHubDualSummary,
+    clearWorktreeReclaimNotice,
+  ])
 
   // Hard progressive-disclosure guard: 100% hidden when workspace is not a Git repo!
   if (!gitWorkspace || !scopeId) {
@@ -218,16 +259,20 @@ export function WorktreeGitHubPanel({
   }
 
   const worktrees: WorktreeSummary[] = worktreesByScope[scopeId] ?? []
-  const githubSummary = githubSummaryByScope[scopeId] ?? null
+  const activeWorktrees = worktrees.filter((w) => w.lifecycle.kind === 'active')
   const scopedReclaimNotice =
     worktreeReclaimNotice && worktreeReclaimNotice.workspaceScopeId === scopeId
       ? worktreeReclaimNotice
       : null
-  const reclaimText = scopedReclaimNotice
-    ? formatReclaimNotice(scopedReclaimNotice.outcome, t)
-    : null
-
+  const reclaimText = scopedReclaimNotice ? formatReclaimNotice(scopedReclaimNotice.outcome, t) : null
   const primaryWorktree = worktrees[0] ?? null
+  const canCreatePr = Boolean(resolvedRemote && activeWorktrees.length > 0)
+  const effectiveCommitOid = activeHeadSha ?? selectActiveWorktreeHeadOid(worktrees, gitWorkspace.branch)
+
+  const handleManualGitHubRefresh = () => {
+    if (!repoSlug) return
+    void fetchGitHubDualSummary(scopeId, repoSlug, effectiveCommitOid)
+  }
 
   return (
     <div
@@ -267,13 +312,7 @@ export function WorktreeGitHubPanel({
             aria-label={t('git.createBranchPlaceholder')}
             className="h-7 flex-1 font-mono text-[11.5px]"
           />
-          <Button
-            size="xs"
-            variant="default"
-            type="submit"
-            disabled={!newBranch.trim()}
-            data-worktree-create-btn
-          >
+          <Button size="xs" variant="default" type="submit" disabled={!newBranch.trim()} data-worktree-create-btn>
             <Icon name="plus" size={12} />
             {t('git.createWorktree')}
           </Button>
@@ -319,9 +358,7 @@ export function WorktreeGitHubPanel({
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <Icon name="branch" size={12} className="shrink-0 text-ink-2" />
-                      <span className="truncate font-mono text-[12px] font-medium text-ink">
-                        {wt.branch_name}
-                      </span>
+                      <span className="truncate font-mono text-[12px] font-medium text-ink">{wt.branch_name}</span>
                       <Badge variant="neutral">
                         <Dot tone={isPrimary ? 'off' : 'info'} />
                         {isPrimary ? t('git.worktreePrimary') : t('git.worktreeManaged')}
@@ -359,7 +396,12 @@ export function WorktreeGitHubPanel({
                       onSubmit={(e) => {
                         e.preventDefault()
                         if (!switchBranchDraft.trim()) return
-                        void switchWorktreeBranch(wt.worktree_id, scopeId, switchBranchDraft.trim())
+                        void (async () => {
+                          const updated = await switchWorktreeBranch(wt.worktree_id, scopeId, switchBranchDraft.trim())
+                          if (updated && repoSlug) {
+                            await fetchGitHubDualSummary(scopeId, repoSlug, updated.head_oid ?? null)
+                          }
+                        })()
                         setSwitchingId(null)
                       }}
                     >
@@ -383,92 +425,19 @@ export function WorktreeGitHubPanel({
         )}
       </section>
 
-      {/* Section 2: GitHub PRs & CI Checks (with ETag 304 & remaining API budget) */}
-      <section className="flex flex-col gap-2" data-slot="github-summary-section">
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
-            <Icon name="diff" size={13} className="text-ink-2" />
-            <span>{t('git.sectionGitHub')}</span>
-          </div>
-          <Button
-            size="xs"
-            variant="ghost"
-            loading={githubLoading}
-            data-github-refresh-btn
-            onClick={() => void fetchGitHubSummary(scopeId, repoSlug)}
-          >
-            <Icon name="refresh" size={11} />
-            {t('git.githubRefresh')}
-          </Button>
-        </div>
-
-        {githubSummary ? (
-          <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] shadow-[inset_0_0_0_1px_var(--line-soft)]">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(githubSummary.not_modified_304 || githubSummary.etag_cache_hit) && (
-                <Badge variant="neutral" data-github-etag-304>
-                  {t('git.githubCache304')}
-                </Badge>
-              )}
-              {githubSummary.quota && (
-                <Badge variant="line" data-github-quota-budget>
-                  {t('git.githubQuotaRemaining', {
-                    remaining: githubSummary.quota.remaining,
-                    limit: githubSummary.quota.limit,
-                    pct: Math.round(
-                      githubSummary.quota.remaining_percent ??
-                        (githubSummary.quota.limit > 0
-                          ? (githubSummary.quota.remaining / githubSummary.quota.limit) * 100
-                          : 0),
-                    ),
-                  })}
-                </Badge>
-              )}
-            </div>
-
-            {githubSummary.pull_requests.slice(0, compact ? 2 : 5).map((pr) => (
-              <div
-                key={pr.number}
-                data-github-pr={pr.number}
-                className="flex items-center justify-between gap-2 rounded-[var(--r-xs)] bg-surface px-2 py-1.5"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium text-ink">
-                    #{pr.number} {pr.title}
-                  </div>
-                  {pr.head_ref && (
-                    <div className="truncate font-mono text-[10.5px] text-ink-3">
-                      {pr.head_ref} → {pr.base_ref ?? 'main'}
-                    </div>
-                  )}
-                </div>
-                <Badge variant="neutral">
-                  <Dot tone={pr.draft ? 'off' : 'on'} />
-                  {pr.draft ? t('git.githubPrDraft') : t('git.githubPrOpen')}
-                </Badge>
-              </div>
-            ))}
-
-            {githubSummary.check_runs.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pt-0.5" data-github-checks>
-                {githubSummary.check_runs.map((chk) => {
-                  const meta = checkStatusMeta(chk.status, t)
-                  return (
-                    <Badge key={chk.run_id} variant="neutral" data-github-check={chk.check_name}>
-                      <Dot tone={meta.dot} />
-                      {chk.check_name} · {meta.label}
-                    </Badge>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] text-ink-3">
-            {t('git.githubEmpty')}
-          </div>
-        )}
-      </section>
+      {/* Section 2: GitHub PRs, 9-state CheckRunConclusion Lamps, Failed Logs & PR Watch */}
+      <GitHubSummarySection
+        scopeId={scopeId}
+        compact={compact}
+        resolvedRemote={resolvedRemote}
+        remoteLoaded={remoteLoaded}
+        activeHeadSha={activeHeadSha}
+        canCreatePr={canCreatePr}
+        onOpenCreatePr={() => {
+          if (canCreatePr) setPrDialogOpen(true)
+        }}
+        onRefresh={handleManualGitHubRefresh}
+      />
 
       {/* Section 3: Repository Hooks (prepare_scm_hook_plan -> SHA-256 Dialog -> execute_approved_scm_hook) */}
       {primaryWorktree && (
@@ -503,6 +472,16 @@ export function WorktreeGitHubPanel({
           )}
         </section>
       )}
+
+      {/* Controlled Create Pull Request Dialog (INV-ADE-02) */}
+      <GitHubCreatePrDialog
+        open={prDialogOpen}
+        onOpenChange={setPrDialogOpen}
+        scopeId={scopeId}
+        resolvedRemote={resolvedRemote}
+        activeWorktrees={activeWorktrees}
+        onCreated={handleManualGitHubRefresh}
+      />
     </div>
   )
 }
