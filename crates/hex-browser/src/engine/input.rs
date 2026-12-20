@@ -1,0 +1,270 @@
+use super::*;
+
+impl BrowserSession {
+    /// Host overlay hit test. Never dispatches input, changes focus, or injects
+    /// markup. Reject cross-frame hits instead of mixing coordinate spaces.
+    pub fn annotate(&mut self, id: FrameId, point: ImagePoint, note: &str) -> Result<Annotation> {
+        let (x, y) = point.css(self.viewport)?;
+        let note = self.link.shared.filter.text(note).ok_or(Error::Denied)?;
+        let obs = self.validate(id)?;
+        let epoch = Some(obs.epoch);
+        // Blink converts document coordinates to frame coordinates internally.
+        // Input events and DOM box quads instead use viewport CSS pixels.
+        let page_x = obs.x.checked_add(x).ok_or(Error::Protocol)?;
+        let page_y = obs.y.checked_add(y).ok_or(Error::Protocol)?;
+        let hit = self.link.call(
+            "DOM.getNodeForLocation",
+            json!({"x":page_x,"y":page_y}),
+            epoch,
+        )?;
+        if hit["frameId"] != obs.document.frame {
+            return Err(Error::StaleFrame);
+        }
+        let backend = hit["backendNodeId"].as_u64().ok_or(Error::Protocol)?;
+        let node = json!({"backendNodeId":backend});
+        let model = self.link.call("DOM.getBoxModel", node.clone(), epoch)?;
+        let bbox = bounds(&model["model"]["border"], x, y)?;
+        let desc = self.link.call("DOM.describeNode", node, epoch)?;
+        let ax = self.link.call(
+            "Accessibility.getPartialAXTree",
+            json!({"backendNodeId":backend,"fetchRelatives":false}),
+            epoch,
+        )?;
+        self.validate(id)?;
+        let filter = &self.link.shared.filter;
+        let el = &desc["node"];
+        if el["backendNodeId"] != backend || el["nodeType"] != 1 {
+            return Err(Error::StaleFrame);
+        }
+        let tag = filter
+            .text(field(&el["localName"])?)
+            .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .ok_or(Error::Denied)?;
+        let mut attributes = Vec::new();
+        for pair in if el.get("attributes").is_some() {
+            attrs(el)?
+        } else {
+            Vec::new()
+        } {
+            if matches!(pair.0, "type" | "role" | "lang" | "dir")
+                && filter.safe(pair.0)
+                && let Some(value) = filter.text(pair.1)
+            {
+                attributes.push((pair.0.to_owned(), value));
+            }
+        }
+        let ax_node = ax["nodes"].as_array().and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node["backendDOMNodeId"] == backend && node["ignored"] == false)
+        });
+        let summary = |key: &str| {
+            ax_node
+                .and_then(|n| n[key]["value"].as_str())
+                .and_then(|s| filter.text(s))
+        };
+        let role = summary("role");
+        let name = summary("name");
+        let snippet = format!("{} {}", tag, name.as_deref().unwrap_or_default());
+        let core = ElementAnnotation::new(ElementAnnotationInput {
+            url: filter.origin(&obs.document.origin),
+            css_selector: tag.clone(),
+            fallback_locator: None,
+            dom_snippet: filter.text(&snippet).unwrap_or_default(),
+            bbox,
+            viewport_dpr_milli: self.viewport.dpr_milli,
+            cropped_png_ref: String::new(),
+            user_note: note,
+        });
+        Ok(Annotation {
+            core,
+            frame: id,
+            tag,
+            attributes,
+            role,
+            name,
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Protocol)?
+                .as_millis() as u64,
+            page_x,
+            page_y,
+        })
+    }
+
+    pub fn click(&mut self, id: FrameId, point: ImagePoint) -> Result<()> {
+        let (x, y) = point.css(self.viewport)?;
+        self.validate(id)?;
+        let event = |kind: &str| json!({"type":kind,"x":x,"y":y,"button":"left","clickCount":1});
+        self.write(
+            "Input.dispatchMouseEvent",
+            event("mousePressed"),
+            Some(id.document_epoch),
+        )?;
+        if self
+            .write(
+                "Input.dispatchMouseEvent",
+                event("mouseReleased"),
+                Some(id.document_epoch),
+            )
+            .is_err()
+        {
+            return self.unknown();
+        }
+        Ok(())
+    }
+
+    pub fn scroll(&mut self, id: FrameId, point: ImagePoint, dx: i32, dy: i32) -> Result<()> {
+        let (x, y) = point.css(self.viewport)?;
+        if dx.unsigned_abs() > 4096 || dy.unsigned_abs() > 4096 || (dx == 0 && dy == 0) {
+            return Err(Error::InvalidInput);
+        }
+        self.validate(id)?;
+        self.write(
+            "Input.dispatchMouseEvent",
+            json!({"type":"mouseWheel","x":x,"y":y,"deltaX":dx,"deltaY":dy}),
+            Some(id.document_epoch),
+        )?;
+        Ok(())
+    }
+
+    /// Only plain, focused, non-sensitive text controls in the main document.
+    pub fn insert_text(&mut self, id: FrameId, input: TextInput) -> Result<()> {
+        if input.0.is_empty()
+            || !self.link.shared.filter.safe(&input.0)
+            || (input.0.bytes().filter(u8::is_ascii_digit).count() >= 4
+                && input
+                    .0
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '-' || c.is_whitespace()))
+        {
+            return Err(Error::Denied);
+        }
+        self.validate(id)?;
+        let epoch = Some(id.document_epoch);
+        let doc = self
+            .link
+            .call("DOM.getDocument", json!({"depth":0}), epoch)?;
+        let root = doc["root"]["nodeId"].as_u64().ok_or(Error::Protocol)?;
+        let focused = self.link.call(
+            "DOM.querySelector",
+            json!({"nodeId":root,"selector":":focus"}),
+            epoch,
+        )?;
+        let node = focused["nodeId"]
+            .as_u64()
+            .filter(|n| *n != 0)
+            .ok_or(Error::Denied)?;
+        let desc = self
+            .link
+            .call("DOM.describeNode", json!({"nodeId":node}), epoch)?;
+        check_control(&self.link.shared.filter, &desc["node"])?;
+        self.validate(id)?;
+        let now = self.link.call(
+            "DOM.querySelector",
+            json!({"nodeId":root,"selector":":focus"}),
+            epoch,
+        )?;
+        if now["nodeId"] != node {
+            return Err(Error::Denied);
+        }
+        self.write("Input.insertText", json!({"text":input.0}), epoch)?;
+        Ok(())
+    }
+}
+
+fn check_control(f: &Filter, node: &Value) -> Result<()> {
+    if !matches!(node["localName"].as_str(), Some("input" | "textarea")) {
+        return Err(Error::Denied);
+    }
+    for (key, value) in attrs(node)? {
+        if !f.safe(key)
+            || !f.safe(value)
+            || [
+                "pin",
+                "cvv",
+                "cvc",
+                "card",
+                "auth",
+                "pass",
+                "otp",
+                "pwd",
+                "ssn",
+                "验证码",
+                "密码",
+            ]
+            .iter()
+            .any(|s| value.to_lowercase().contains(s))
+            || matches!(key, "readonly" | "disabled" | "hidden" | "inputmode")
+            || (key == "type" && !matches!(value, "text" | "search"))
+            || (key == "autocomplete" && value != "off")
+        {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(())
+}
+
+fn attrs(node: &Value) -> Result<Vec<(&str, &str)>> {
+    let values = node["attributes"].as_array().ok_or(Error::Protocol)?;
+    if !values.len().is_multiple_of(2) || values.len() > 512 {
+        return Err(Error::Denied);
+    }
+    values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| Ok((field(&pair[0])?, pair[1].as_str().ok_or(Error::Protocol)?)))
+        .collect()
+}
+
+impl ImagePoint {
+    fn css(self, viewport: Viewport) -> Result<(i64, i64)> {
+        fn axis(value: f64, extent: f64, size: u32) -> Result<i64> {
+            if !extent.is_finite() || !(0.0..extent).contains(&value) {
+                return Err(Error::InvalidInput);
+            }
+            let css = (value / extent * f64::from(size)).floor() as i64;
+            if css >= i64::from(size) {
+                return Err(Error::InvalidInput);
+            }
+            Ok(css)
+        }
+        Ok((
+            axis(self.x, self.width, viewport.width)?,
+            axis(self.y, self.height, viewport.height)?,
+        ))
+    }
+}
+
+fn bounds(quad: &Value, x: i64, y: i64) -> Result<CssBoundingBox> {
+    let coords = quad
+        .as_array()
+        .filter(|a| a.len() == 8)
+        .ok_or(Error::Protocol)?;
+    let axis = |i: usize, point: i64| -> Result<(i64, u64)> {
+        let mut min = i64::MAX;
+        let mut max = i64::MIN;
+        for v in coords.iter().skip(i).step_by(2) {
+            let n = v
+                .as_f64()
+                .filter(|n| n.abs() <= 1e9)
+                .ok_or(Error::Protocol)?;
+            let px = (n * 1000.0).round() as i64;
+            min = min.min(px);
+            max = max.max(px);
+        }
+        if !(min..max).contains(&(point * 1000)) {
+            return Err(Error::StaleFrame);
+        }
+        Ok((min, (max - min) as u64))
+    };
+    let (x_milli_px, width_milli_px) = axis(0, x)?;
+    let (y_milli_px, height_milli_px) = axis(1, y)?;
+    Ok(CssBoundingBox {
+        x_milli_px,
+        y_milli_px,
+        width_milli_px,
+        height_milli_px,
+    })
+}

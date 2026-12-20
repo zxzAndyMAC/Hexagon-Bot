@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 pub(crate) mod acp_steer;
 mod composer;
 mod discovery;
+pub mod github_http;
 mod image_gen;
 mod network;
 pub use image_gen::ImageGenBinding;
@@ -31,7 +32,7 @@ pub use transfer::*;
 #[cfg(unix)]
 mod native;
 #[cfg(unix)]
-pub use native::Installation;
+pub use native::{Installation, session::*};
 #[cfg(all(unix, test))]
 mod tests;
 use AgentError::{Denied, Stale, Unavailable};

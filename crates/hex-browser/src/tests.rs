@@ -654,9 +654,13 @@ fn rings_redact_at_ingress_and_on_export() {
     assert_eq!(view.network.len(), CAPACITY);
     assert_eq!(view.network[CAPACITY - 1].elapsed_ms, Some(500));
     assert_eq!(view.network[CAPACITY - 2].status, Some(200));
-    assert!(view.network.iter().all(|e| e.url.is_empty()));
+    assert!(
+        view.network
+            .iter()
+            .all(|e| { e.url == "https://example.test/private?token=[REDACTED]" })
+    );
     let printed = format!("{:?}{:?}", view.console, view.network);
-    for blocked in ["marker", "Cookie", "Bearer", "Authorization", "token"] {
+    for blocked in ["marker", "Cookie", "Bearer", "Authorization", "token=a"] {
         assert!(!printed.contains(blocked));
     }
     let mut changed = filter();
@@ -766,7 +770,7 @@ fn regression_redirects_close_each_hop_before_reusing_id() {
     assert_eq!(entries[2].status, None);
     assert_eq!(entries[2].failed_error.as_deref(), Some("aborted"));
     assert_eq!(entries[2].elapsed_ms, Some(500));
-    assert!(entries[2].url.is_empty());
+    assert_eq!(entries[2].url, "https://two.test/?token=[REDACTED]");
 }
 
 #[test]
@@ -1002,4 +1006,254 @@ fn regression_cancel_while_preparing_prevents_spawn() -> Result<()> {
     );
     assert!(seen.try_recv().is_err());
     gate.confirm()
+}
+
+#[test]
+fn diagnostics_keep_actionable_evidence_only() {
+    let f = filter();
+    let mut rings = Rings::default();
+    for text in [
+        "React missing key in private list",
+        "SyntaxError: Unexpected token <",
+        "before Authorization: Bearer abcd | after",
+        "before cOOkie: a=bc; b=d | after",
+        "before Set-Cookie: value=abc | after",
+        "before X-aPI-KEY: value123 after",
+        "before keychain:prod op://vault/field env:TOP SecretRef:reference after",
+        "before fix\u{1b}[31mture-marker after",
+        "before /api/todos?token=secret123 after",
+    ] {
+        rings.collect(
+            &f,
+            "Runtime.consoleAPICalled",
+            &json!({
+                "type":"warn","args":[{"type":"string","value":text}],"timestamp":1
+            }),
+        );
+    }
+    for split in 1.."fixture-marker".len() {
+        let (a, b) = "fixture-marker".split_at(split);
+        rings.collect(
+            &f,
+            "Runtime.consoleAPICalled",
+            &json!({
+                "type":"error", "timestamp":1, "args":[
+                    {"type":"string","value":format!("before {a}")},
+                    {"type":"string","value":format!("{b} after")}
+                ]
+            }),
+        );
+    }
+    rings.collect(&f, "Runtime.exceptionThrown", &json!({
+        "timestamp":3,"exceptionDetails":{
+            "exception":{"className":"SyntaxError","description":format!("Unexpected token {}", "界".repeat(500))},
+            "stackTrace":{"callFrames":[
+                {"url":"http://u:p@localhost:3000/src/main.tsx?x=a#hidden","lineNumber":8,"columnNumber":2},
+                {"url":"second","lineNumber":999,"columnNumber":999}
+            ]}
+        }
+    }));
+    for status in [404, 500] {
+        rings.collect(&f, "Network.requestWillBeSent", &json!({
+            "timestamp":1,"requestId":status.to_string(),"request":{
+                "method":"GET","url":"http://u:p@localhost:3000/api/todos?token=secret123&token=two&lang=en#hidden"
+            }
+        }));
+        rings.collect(
+            &f,
+            "Network.responseReceived",
+            &json!({
+                "timestamp":2,"requestId":status.to_string(),"response":{"status":status}
+            }),
+        );
+    }
+    let view = rings.export(&f);
+    assert_eq!(view.console[0].text, "React missing key in private list");
+    assert_eq!(view.console[1].text, "SyntaxError: Unexpected token <");
+    for e in view.console.iter().skip(2).take(view.console.len() - 3) {
+        assert!(
+            e.text.contains("before") && e.text.contains("after") && e.text.contains("[REDACTED]")
+        );
+    }
+    assert_eq!(
+        view.console[8].text,
+        "before /api/todos?token=[REDACTED] after"
+    );
+    let last = &view.console[view.console.len() - 1];
+    assert!(last.text.starts_with("SyntaxError: Unexpected token"));
+    assert!(
+        last.text
+            .ends_with("http://localhost:3000/src/main.tsx?x=[REDACTED]:9:3")
+    );
+    assert!(last.text.len() <= 1024);
+    assert_eq!(view.network.len(), 2);
+    for (e, code) in view.network.iter().zip([404, 500]) {
+        assert_eq!(e.status, Some(code));
+        assert_eq!(
+            e.url,
+            "http://localhost:3000/api/todos?token=[REDACTED]&token=[REDACTED]&lang=[REDACTED]"
+        );
+    }
+    let exported = format!("{:?}{:?}", view.console, view.network);
+    for secret in [
+        "secret123",
+        "fixture-",
+        "marker",
+        "abcd",
+        "a=bc",
+        "b=d",
+        "value123",
+        "value=abc",
+        "vault",
+        "TOP",
+        "prod",
+        "reference",
+        "u:p@",
+        "hidden",
+        "second",
+        "lang=en",
+        "token=two",
+    ] {
+        assert!(!exported.contains(secret));
+    }
+}
+
+#[test]
+fn dev_traffic_is_pinned_for_each_hop_and_revocation_closes_streams() -> Result<()> {
+    use std::{
+        cell::{Cell, RefCell},
+        net::{IpAddr, SocketAddr},
+        rc::Rc,
+    };
+    #[derive(Default)]
+    struct Registry {
+        evidence: Cell<Option<DevGrant>>,
+        addresses: RefCell<Vec<IpAddr>>,
+        proxy: Cell<bool>,
+        opens: Cell<usize>,
+        live: Cell<usize>,
+        bytes: Cell<usize>,
+    }
+    struct TestSocket(SocketAddr, Rc<Registry>);
+    impl Drop for TestSocket {
+        fn drop(&mut self) {
+            self.1.live.set(self.1.live.get() - 1);
+        }
+    }
+    impl DevSocket for TestSocket {
+        fn direct_peer(&self) -> Option<SocketAddr> {
+            (!self.1.proxy.get()).then_some(self.0)
+        }
+        fn submit(&mut self, _: DevHop, url: &str) -> Result<()> {
+            self.1.bytes.set(self.1.bytes.get() + url.len());
+            Ok(())
+        }
+    }
+    impl DevConnector for Rc<Registry> {
+        type Socket = TestSocket;
+        fn grant(&self, _: SessionId, _: &str) -> Option<DevGrant> {
+            self.evidence.get()
+        }
+        fn resolve_all(&self, _: &str) -> Result<Vec<IpAddr>> {
+            Ok(self.addresses.borrow().clone())
+        }
+        fn connect_direct(&mut self, address: SocketAddr) -> Result<Self::Socket> {
+            self.opens.set(self.opens.get() + 1);
+            self.live.set(self.live.get() + 1);
+            Ok(TestSocket(address, self.clone()))
+        }
+    }
+    let owner = id(9);
+    let registry = Rc::new(Registry::default());
+    let mut net = DevEgress::new(owner, registry.clone());
+    let origin = "http://localhost:3000";
+    for grant in [
+        None,
+        Some(DevGrant::Control),
+        Some(DevGrant::Owned(id(2), 1)),
+    ] {
+        registry.evidence.set(grant);
+        assert_eq!(net.register(origin), Err(Error::Denied));
+    }
+    registry.evidence.set(Some(DevGrant::Human(owner, 1)));
+    for raw in [
+        "http://localhost",
+        "http://127.1:3000",
+        "http://localhost:0",
+        "file:///tmp/a",
+        "http://10.0.0.1:3000",
+        "http://169.254.169.254:80",
+        "http://localhost:3000@evil.test",
+    ] {
+        assert_eq!(net.register(raw), Err(Error::Denied));
+    }
+    net.register(origin)?;
+    net.register("ws://127.0.0.1:3000")?;
+    net.register("https://[::1]:3000")?;
+    let ip = |s: &str| s.parse::<IpAddr>().map_err(|_| Error::Protocol);
+    let v4 = ip("127.0.0.1")?;
+    for hop in [
+        DevHop::Navigation,
+        DevHop::Redirect,
+        DevHop::Subresource,
+        DevHop::Retry,
+        DevHop::WebSocket,
+    ] {
+        let raw = if hop == DevHop::WebSocket {
+            "ws://127.0.0.1:3000"
+        } else {
+            origin
+        };
+        for bad in [
+            "169.254.169.254",
+            "10.0.0.1",
+            "::ffff:192.168.1.1",
+            "::2",
+            "127.0.0.2",
+        ] {
+            registry.addresses.replace(vec![v4, ip(bad)?]);
+            assert_eq!(net.dispatch(owner, hop, raw), Err(Error::Denied));
+        }
+        registry.addresses.replace(vec![v4]);
+        for other in [
+            "http://localhost:9222",
+            "https://localhost:3000",
+            "http://localhost:3001",
+            "http://169.254.169.254:80",
+            "http://localhost:3000.evil",
+        ] {
+            assert_eq!(net.dispatch(owner, hop, other), Err(Error::Denied));
+        }
+        assert_eq!(net.dispatch(id(2), hop, raw), Err(Error::Denied));
+    }
+    assert_eq!(registry.opens.get(), 0);
+    registry.proxy.set(true);
+    assert_eq!(
+        net.dispatch(owner, DevHop::Navigation, origin),
+        Err(Error::Denied)
+    );
+    assert_eq!((registry.bytes.get(), registry.live.get()), (0, 0));
+    registry.proxy.set(false);
+    net.dispatch(owner, DevHop::Navigation, origin)?;
+    registry.addresses.replace(vec![ip("::1")?]);
+    net.dispatch(owner, DevHop::Subresource, "https://[::1]:3000/style.css")?;
+    registry.addresses.replace(vec![ip("::ffff:127.0.0.1")?]);
+    net.dispatch(owner, DevHop::WebSocket, "ws://127.0.0.1:3000/hmr")?;
+    assert_eq!(registry.live.get(), 1);
+    let bytes = registry.bytes.get();
+    assert!(bytes > 0);
+    registry.addresses.replace(vec![ip("10.1.1.1")?]);
+    assert_eq!(
+        net.dispatch(owner, DevHop::Retry, origin),
+        Err(Error::Denied)
+    );
+    registry.evidence.set(Some(DevGrant::Human(owner, 2)));
+    assert_eq!(
+        net.dispatch(owner, DevHop::Redirect, origin),
+        Err(Error::Denied)
+    );
+    net.revoke();
+    assert_eq!((registry.live.get(), registry.bytes.get()), (0, bytes));
+    assert_eq!(net.register(origin), Err(Error::Denied));
+    Ok(())
 }

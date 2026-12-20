@@ -7,6 +7,7 @@
 //! this boundary. Only a locally authorized host may consume snapshot pixels.
 
 mod diagnostics;
+mod egress;
 mod engine;
 #[cfg(target_os = "macos")]
 mod managed;
@@ -15,6 +16,7 @@ mod tests;
 mod transport;
 
 pub use diagnostics::{ConsoleEntry, ConsoleSource, Diagnostics, NetworkEntry};
+pub use egress::{DevConnector, DevEgress, DevGrant, DevHop, DevSocket};
 pub use engine::BrowserSession;
 #[cfg(target_os = "macos")]
 pub use managed::BrowserDriver;

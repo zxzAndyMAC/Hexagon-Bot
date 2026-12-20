@@ -1,0 +1,998 @@
+use super::*;
+use crate::live::github_http::{GitHubHttpTransport, GitHubQuotas};
+use NativeProtocol::*;
+use c::{
+    SessionPermissionMode as Permission, ToolRiskClass as Risk,
+    scm_worktree::{AccountScope, RequestPriority::BackgroundPoll},
+};
+use std::{
+    fs, io,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    process::{Child, Command},
+    sync::{Mutex, atomic::AtomicUsize},
+};
+use tokio::sync::mpsc;
+
+const ENGINES: [NativeProtocol; 4] = [CodexAppServer, ClaudeStream, GeminiAcp, AgyAcp];
+const MODES: [Permission; 4] = [
+    Permission::ReadOnlyPlan,
+    Permission::ControlledApproval,
+    Permission::WorkspaceAuto,
+    Permission::FullAutonomy,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Response {
+    Human,
+    Deny,
+    Expired,
+    Changed,
+    Auto,
+    Downgrade,
+    Wait,
+    MissingBridge,
+}
+
+struct Broker {
+    _home: tempfile::TempDir,
+    host: Mutex<Host>,
+    spec: Mutex<Option<OpenSpec>>,
+    binding: NativeBinding,
+    guard: SecretRedactor,
+    response: Response,
+    acquired: AtomicBool,
+    revoked: AtomicBool,
+    launched: AtomicUsize,
+    active: AtomicBool,
+    reviews: AtomicUsize,
+    used: Mutex<std::collections::HashSet<c::ContentDigest>>,
+    waiting: Notify,
+    unresolved: AtomicBool,
+    args: Mutex<Vec<String>>,
+}
+
+impl NativeHost for Broker {
+    fn binding(&self) -> Result<NativeBinding> {
+        let mut binding = self.binding.clone();
+        if self.revoked.load(Ordering::Acquire) {
+            binding.generation += 1;
+            binding.requested = Permission::ReadOnlyPlan;
+        }
+        Ok(binding)
+    }
+
+    fn redactor(&self) -> &SecretRedactor {
+        &self.guard
+    }
+
+    fn register(&self, _: &NativeBinding, _: &TurnCancel) -> Result<()> {
+        if self.response == Response::MissingBridge || self.acquired.swap(true, Ordering::AcqRel) {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn launch(&self, binding: &NativeBinding, mut cmd: Command) -> Result<Child> {
+        assert!(self.acquired.load(Ordering::Acquire));
+        assert_eq!(cmd.get_current_dir(), Some(binding.root.as_path()));
+        assert!(cmd.get_envs().all(|(name, _)| matches!(
+            name.to_str(),
+            Some("HOME" | "TMPDIR" | "PATH" | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        )));
+        *self.args.lock().map_err(|_| Denied)? = cmd
+            .get_args()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        #[cfg(target_os = "macos")]
+        {
+            use std::{os::unix::process::CommandExt, process::Stdio};
+            let mut policy = format!(
+                "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"{}/pid\"))",
+                binding.private_home.display()
+            );
+            if binding.mode() != Permission::ReadOnlyPlan {
+                policy.push_str(&format!(
+                    "(allow file-write* (literal \"{}/approved\"))",
+                    binding.root.display()
+                ));
+            }
+            let mut confined = Command::new("/usr/bin/sandbox-exec");
+            confined
+                .arg("-p")
+                .arg(policy)
+                .arg(cmd.get_program())
+                .args(cmd.get_args())
+                .env_clear()
+                .envs(cmd.get_envs().filter_map(|(k, v)| v.map(|x| (k, x))))
+                .current_dir(&binding.root)
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            cmd = confined;
+        }
+        self.launched.fetch_add(1, Ordering::Release);
+        cmd.spawn().map_err(|_| Unavailable)
+    }
+
+    fn open_acp(&self, backend: AcpBackend) -> Result<(Session, Outbound)> {
+        let spec = self.spec.lock().map_err(|_| Denied)?.take().ok_or(Denied)?;
+        let mut port = self.host.lock().map_err(|_| Denied)?;
+        let session = backend.open(spec, &mut *port)?;
+        Ok((session, port.queue.pop_front().ok_or(Denied)?))
+    }
+
+    fn resume(&self, binding: &NativeBinding, id: &str) -> Result<()> {
+        (id == "bound1" && binding == &self.binding)
+            .then_some(())
+            .ok_or(Denied)
+    }
+
+    fn begin_turn(&self, binding: &NativeBinding, _: u64, prompt: c::ContentDigest) -> Result<()> {
+        if self.binding()? != *binding
+            || prompt != c::sha256(b"go")
+            || self.active.swap(true, Ordering::AcqRel)
+        {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn quiesce(&self, binding: &NativeBinding, _: u64) -> Result<()> {
+        if self.binding()? != *binding || !self.active.swap(false, Ordering::AcqRel) {
+            return Err(Stale);
+        }
+        Ok(())
+    }
+
+    fn classify(&self, _: &Value) -> Result<(Risk, bool)> {
+        Ok((Risk::WorkspaceWrite, false))
+    }
+
+    async fn review(&self, call: &NativeCall, _: &Value) -> Result<Option<NativeReceipt>> {
+        self.reviews.fetch_add(1, Ordering::AcqRel);
+        let mut receipt = NativeReceipt {
+            call: call.clone(),
+            expires: call.binding.expires,
+            authority: NativeAuthority::Human,
+        };
+        match self.response {
+            Response::Deny => return Ok(None),
+            Response::Expired => receipt.expires = Instant::now(),
+            Response::Changed => receipt.call.digest = c::sha256(b"other"),
+            Response::Auto => receipt.authority = NativeAuthority::Policy,
+            Response::Downgrade => self.revoked.store(true, Ordering::Release),
+            Response::Wait => {
+                self.waiting.notify_one();
+                std::future::pending::<()>().await;
+            }
+            _ => {}
+        }
+        Ok(Some(receipt))
+    }
+
+    fn consume(&self, receipt: NativeReceipt) -> Result<()> {
+        if receipt.call.binding != self.binding()?
+            || receipt.expires <= Instant::now()
+            || !self
+                .used
+                .lock()
+                .map_err(|_| Denied)?
+                .insert(receipt.call.digest)
+        {
+            return Err(Denied);
+        }
+        Ok(())
+    }
+
+    fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
+        self.active.store(false, Ordering::Release);
+        self.unresolved.store(unresolved, Ordering::Release);
+        if exit.is_some_and(|e| e.leader_reaped && e.group == Cleanup::Confirmed) {
+            self.acquired.store(false, Ordering::Release);
+        }
+    }
+}
+
+fn fixture(
+    protocol: NativeProtocol,
+    requested: Permission,
+    response: Response,
+    script: &str,
+) -> std::result::Result<(Installation, Broker), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let bin = home.join(".local/bin");
+    let private_home = home.join("private");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir(&private_home)?;
+    for path in [&home, &home.join(".local"), &bin, &private_home] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    fs::write(private_home.join("sentinel"), "untouched")?;
+    let engine = match protocol {
+        CodexAppServer | LegacyCodex => "codex",
+        GeminiAcp => "gemini",
+        ClaudeStream => "claude",
+        AgyAcp => "agy",
+    };
+    let path = bin.join(engine);
+    let program = format!("#!/bin/sh\nset -eu\n{script}\n");
+    fs::write(&path, &program)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    let binary = c::sha256(program.as_bytes());
+    let installation =
+        Installation::from_verified_path_with_home(engine, home, path, binary, None)?;
+    let Case { mut host, spec, .. } = setup(
+        Transport::Native(installation),
+        AcpBackend {
+            initialize_id: 1,
+            load_session: None,
+        },
+        true,
+        false,
+    )?;
+    let Some(Transport::Native(installation)) = host.transport.take() else {
+        return Err(Denied.into());
+    };
+    let root = host.dir.path().canonicalize()?;
+    fs::write(root.join("source.rs"), "sourceOK\n")?;
+    let meta = root.metadata()?;
+    let binding = NativeBinding {
+        session: spec.fence.token.session_id,
+        subject: spec.fence.token.bot_id,
+        root,
+        identity: (meta.dev(), meta.ino()),
+        generation: 1,
+        protocol,
+        private_home,
+        binary,
+        requested,
+        ancestor: Permission::FullAutonomy,
+        organization: Permission::FullAutonomy,
+        capability: Permission::FullAutonomy,
+        ade: None,
+        expires: Instant::now() + Duration::from_secs(10),
+    };
+    let mut guard = SecretRedactor::new();
+    guard.register_canary("fixture-marker");
+    Ok((
+        installation,
+        Broker {
+            _home: dir,
+            host: Mutex::new(host),
+            spec: Mutex::new(Some(spec)),
+            binding,
+            guard,
+            response,
+            acquired: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            launched: AtomicUsize::new(0),
+            reviews: AtomicUsize::new(0),
+            used: Mutex::default(),
+            waiting: Notify::new(),
+            unresolved: AtomicBool::new(false),
+            args: Mutex::default(),
+        },
+    ))
+}
+
+// Read real source and change a real file only after a positive protocol response.
+const START: &str = r#"
+read -r src < source.rs
+test "$src" = sourceOK
+recv() { IFS= read -r row || exit 0; case "$row" in *"$1"*) ;; *) exit 71 ;; esac; }
+emit() { printf '%s\n' "$1"; }
+effect() {
+    IFS= read -r answer || exit 72
+    case "$answer" in
+        *'"decision":"accept"'*|*'"behavior":"allow"'*|*'"optionId":"once"'*) echo ok >> approved ;;
+        *'"decision":"decline"'*|*'"behavior":"deny"'*|*'"outcome":"cancelled"'*) ;;
+        *) exit 73 ;;
+    esac
+}
+i=1
+"#;
+
+const CODEX: &str = r#"
+test "$1" = app-server
+recv initialize
+emit '{"id":1,"result":{"userAgent":"test"}}'
+recv initialized
+recv THREAD
+emit '{"id":2,"result":{"thread":{"id":"bound1"}}}'
+while :; do
+    recv turn/start
+    case "$row" in *'POLICY'*) ;; *) exit 74 ;; esac
+    case "$row" in *'SANDBOX'*) ;; *) exit 75 ;; esac
+    case "$row" in *workspaceWrite*) case "$row" in *'"writableRoots":["'"$PWD"'"]'*) ;; *) exit 76 ;; esac ;; esac
+    emit '{"id":'"$((i*2+1))"',"result":{"turn":{"id":"t"}}}'
+    if [ "$i" = 1 ]; then
+        recv turn/steer
+        case "$row" in *'"expectedTurnId":"t"'*) ;; *) exit 77 ;; esac
+        emit '{"id":4,"result":{"turnId":"t"}}'
+    fi
+    emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","changes":[{"path":"approved","diff":"+ok"}]}}}'
+    emit '{"method":"item/fileChange/requestApproval","id":"req'"$i"'","params":{"threadId":"bound1","turnId":"t","itemId":"file"}}'
+    effect
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"sourceOK fixture-"}}'
+    emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"\u001b[31mmarker done"}}'
+    emit '{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"completed"}}}'
+    i=$((i+1))
+done
+"#;
+
+const CLAUDE: &str = r#"
+while :; do
+    recv '"type":"user"'
+    emit '{"type":"system","subtype":"init","session_id":"bound1"}'
+    emit '{"type":"control_request","request_id":"req'"$i"'","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"approved"}}}'
+    effect
+    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sourceOK fixture-"}}}'
+    emit '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"\u001b[0mmarker done"}}}'
+    emit '{"type":"result","subtype":"success","is_error":false,"session_id":"bound1","result":"unused"}'
+    i=$((i+1))
+done
+"#;
+
+const ACP: &str = r#"
+recv initialize
+emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+recv THREAD
+case "$row" in *'"cwd":"'"$PWD"'"'*) ;; *) exit 78 ;; esac
+emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"bound1"}}'
+while :; do
+    recv session/prompt
+    emit '{"jsonrpc":"2.0","id":"req'"$i"'","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"update","rawInput":{"file":"approved"}},"options":[{"kind":"allow_always","optionId":"never"},{"kind":"allow_once","optionId":"once"}]}}'
+    effect
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sourceOK fixture-"}}}}'
+    emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\u001b[0mmarker done"}}}}'
+    emit '{"jsonrpc":"2.0","id":'"$((i+2))"',"result":{"stopReason":"end_turn"}}'
+    i=$((i+1))
+done
+"#;
+
+fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
+    let body = match protocol {
+        CodexAppServer => CODEX
+            .replace(
+                "THREAD",
+                if resume {
+                    "thread/resume"
+                } else {
+                    "thread/start"
+                },
+            )
+            .replace(
+                "POLICY",
+                match mode {
+                    Permission::ReadOnlyPlan | Permission::ControlledApproval => "untrusted",
+                    Permission::WorkspaceAuto => "on-request",
+                    Permission::FullAutonomy => "granular",
+                },
+            )
+            .replace(
+                "SANDBOX",
+                if mode == Permission::ReadOnlyPlan {
+                    "readOnly"
+                } else {
+                    "workspaceWrite"
+                },
+            ),
+        ClaudeStream => CLAUDE.into(),
+        GeminiAcp | AgyAcp => ACP.replace(
+            "THREAD",
+            if resume {
+                "session/load"
+            } else {
+                "session/new"
+            },
+        ),
+        LegacyCodex => String::new(),
+    };
+    let probe = if cfg!(target_os = "macos") {
+        r#"
+if (echo changed > source.rs); then exit 91; fi
+if (echo changed > "$HOME/sentinel"); then exit 92; fi
+"#
+    } else {
+        ""
+    };
+    format!("{START}\n{probe}\n{body}")
+}
+
+fn turn(steer: bool) -> Result<(NativeTurn, NativeResult)> {
+    let (request, sender, reply) = NativeTurn::prepare("go".into());
+    if steer {
+        sender
+            .try_send(SteerPayload {
+                steer_id: "s".into(),
+                text: "change".into(),
+            })
+            .map_err(|_| Denied)?;
+    }
+    Ok((request, reply))
+}
+
+fn unchanged(broker: &Broker) -> Check {
+    let b = &broker.binding;
+    assert_eq!(fs::read(b.root.join("source.rs"))?, b"sourceOK\n");
+    assert_eq!(fs::read(b.private_home.join("sentinel"))?, b"untouched");
+    assert_eq!(b.root.read_dir()?.count(), 1);
+    assert!(broker.used.lock().map_err(|_| Denied)?.is_empty());
+    Ok(())
+}
+
+async fn exchange(
+    installation: Installation,
+    host: &Broker,
+    resume: Option<&str>,
+    count: usize,
+) -> Result<Vec<NativeReply>> {
+    let cancel = TurnCancel::default();
+    let (tx, rx) = native_mailbox();
+    let mut replies = Vec::new();
+    for i in 0..count {
+        let (request, done) = turn(host.binding.protocol == CodexAppServer && i == 0)?;
+        tx.try_send(request).map_err(|_| Denied)?;
+        replies.push(done);
+    }
+    drop(tx);
+    let result = installation.serve(host, resume, rx, cancel.clone()).await;
+    if host.launched.load(Ordering::Acquire) != 0 {
+        assert!(!host.acquired.load(Ordering::Acquire));
+        assert!(!host.active.load(Ordering::Acquire));
+        clean(&cancel).map_err(|_| Unavailable)?;
+    }
+    result?;
+    replies
+        .into_iter()
+        .map(|mut r| r.try_recv().map_err(|_| Stale))
+        .collect()
+}
+
+#[test]
+fn ceilings_narrow_without_escalating_on_switch_or_fallback() -> Check {
+    let (_, mut broker) = fixture(ClaudeStream, MODES[3], Response::Human, "")?;
+    let b = &mut broker.binding;
+    for engine in ENGINES.into_iter().chain([LegacyCodex]) {
+        b.protocol = engine;
+        for requested in MODES {
+            b.requested = requested;
+            for ancestor in MODES {
+                b.ancestor = ancestor;
+                for organization in MODES {
+                    b.organization = organization;
+                    for cap in MODES {
+                        b.capability = cap;
+                        let effective = if engine == LegacyCodex {
+                            MODES[0]
+                        } else {
+                            requested.min(ancestor).min(organization).min(cap)
+                        };
+                        assert_eq!(b.mode(), effective);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
+    for engine in ENGINES {
+        for mode in MODES {
+            let resume = mode == Permission::ControlledApproval;
+            let response = if mode == Permission::WorkspaceAuto {
+                Response::Auto
+            } else {
+                Response::Human
+            };
+            let (installation, host) =
+                fixture(engine, mode, response, &script(engine, mode, resume))?;
+            let replies = exchange(installation, &host, resume.then_some("bound1"), 2).await?;
+            assert_eq!(host.launched.load(Ordering::Acquire), 1);
+            assert!(!host.unresolved.load(Ordering::Acquire));
+            assert_eq!(replies.len(), 2);
+            for reply in &replies {
+                assert_eq!(reply.native_id, "bound1");
+                assert_eq!(reply.text, "sourceOK [REDACTED] done");
+            }
+            if engine == CodexAppServer {
+                assert_eq!(
+                    replies[0].steering,
+                    vec![("s".into(), SteerDisposition::Injected)]
+                );
+            }
+            let args = host.args.lock().map_err(|_| Denied)?;
+            if engine == ClaudeStream {
+                assert!(
+                    args.iter()
+                        .all(|v| !v.is_empty() && v != "--no-session-persistence")
+                );
+                assert!(args.iter().any(|v| v == "--strict-mcp-config"));
+                assert_eq!(args.windows(2).any(|w| w == ["--resume", "bound1"]), resume);
+                assert_eq!(args.iter().any(|v| v == "Read,Grep,Glob"), mode == MODES[0]);
+            }
+            if engine == GeminiAcp {
+                assert!(args.iter().any(|v| v == "--experimental-acp"));
+            }
+            if mode == MODES[0] {
+                assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+                unchanged(&host)?;
+            } else {
+                assert_eq!(host.reviews.load(Ordering::Acquire), 2);
+                assert_eq!(host.used.lock().map_err(|_| Denied)?.len(), 2);
+                assert_eq!(fs::read(host.binding.root.join("approved"))?, b"ok\nok\n");
+                assert_eq!(
+                    fs::read(host.binding.private_home.join("sentinel"))?,
+                    b"untouched"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() -> Check {
+    for engine in ENGINES {
+        let mode = Permission::ControlledApproval;
+        let program = script(engine, mode, false);
+        for decision in [
+            Response::Deny,
+            Response::Expired,
+            Response::Changed,
+            Response::Auto,
+            Response::Downgrade,
+            Response::MissingBridge,
+        ] {
+            let (installation, host) = fixture(engine, mode, decision, &program)?;
+            let r = exchange(installation, &host, None, 1).await;
+            match decision {
+                Response::MissingBridge => {
+                    assert_eq!(r.err(), Some(Denied));
+                    assert_eq!(host.launched.load(Ordering::Acquire), 0);
+                }
+                Response::Downgrade => {
+                    assert_eq!(r.err(), Some(AgentError::UnknownWrite));
+                    assert!(host.unresolved.load(Ordering::Acquire));
+                }
+                _ => assert_eq!(r?.len(), 1),
+            }
+            unchanged(&host)?;
+        }
+        let (installation, host) = fixture(engine, mode, Response::Human, &program)?;
+        assert_eq!(
+            exchange(installation, &host, Some("foreign"), 1)
+                .await
+                .err(),
+            Some(Denied)
+        );
+        assert_eq!(host.launched.load(Ordering::Acquire), 0);
+        unchanged(&host)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancellation_during_review_and_exited_leader_reap_descendants() -> Check {
+    for exit in [false, true] {
+        let child = "sleep 30 &\necho $! > \"$HOME/pid\"\n";
+        let program = if exit {
+            format!("{child}read -r row\nexit 1")
+        } else {
+            format!("{child}{START}{CLAUDE}")
+        };
+        let (installation, host) = fixture(ClaudeStream, MODES[1], Response::Wait, &program)?;
+        let cancel = TurnCancel::default();
+        let (tx, rx) = mpsc::channel(1);
+        let (request, mut reply) = turn(false)?;
+        tx.try_send(request).map_err(|_| Denied)?;
+        let stop = async {
+            if !exit {
+                tokio::time::timeout(Duration::from_secs(3), host.waiting.notified()).await?;
+                cancel.cancel();
+                cancel.cancel();
+            }
+            Ok::<_, tokio::time::error::Elapsed>(())
+        };
+        let (run, stopped) =
+            tokio::join!(installation.serve(&host, None, rx, cancel.clone()), stop);
+        stopped?;
+        assert_eq!(run, Err(AgentError::UnknownWrite));
+        assert!(reply.try_recv().is_err());
+        assert!(host.unresolved.load(Ordering::Acquire));
+        clean(&cancel)?;
+        let pid = fs::read_to_string(host.binding.private_home.join("pid"))?;
+        let id = nix::unistd::Pid::from_raw(pid.trim().parse()?);
+        assert_eq!(
+            nix::sys::signal::kill(id, None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        unchanged(&host)?;
+    }
+    Ok(())
+}
+
+const PATH: &str = "/repos/a/b/pulls?page=1";
+
+fn github(
+    account: &str,
+    addr: std::net::SocketAddr,
+) -> Result<(GitHubHttpTransport, Arc<GitHubQuotas>, AccountScope)> {
+    let scope = AccountScope::new("api.github.com", account).map_err(|_| Denied)?;
+    let quotas = Arc::new(GitHubQuotas::default());
+    let mut client = GitHubHttpTransport::bind(
+        scope.clone(),
+        None,
+        Zeroizing::new("synthetic-only".into()),
+        quotas.clone(),
+    )?;
+    client.loopback(addr)?;
+    Ok((client, quotas, scope))
+}
+
+async fn github_server(
+    listener: &TcpListener,
+    status: u16,
+    headers: &str,
+    body: &str,
+) -> io::Result<String> {
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 2048];
+    while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = sock.read(&mut buf).await?;
+        if n == 0 || bytes.len() > 8192 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    let req = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    assert!(req.contains("authorization: bearer synthetic-only\r\n"));
+    sock.write_all(format!(
+        "HTTP/1.1 {status} Test\r\nConnection: close\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+        body.len()
+    ).as_bytes()).await?;
+    Ok(req)
+}
+
+#[test]
+fn domain_registration_uses_canonical_https_only() -> Check {
+    for (host, enterprise, ok) in [
+        ("github.com", None, true),
+        ("api.github.com", None, true),
+        ("github.com.evil.test", None, false),
+        ("ghe.test", Some("ghe.test"), true),
+        ("ghe.test", Some("other.test"), false),
+        ("127.0.0.1", Some("127.0.0.1"), false),
+        ("ghe.test@other.test", Some("ghe.test@other.test"), false),
+        ("local.test:9443", Some("local.test:9443"), false),
+    ] {
+        let scope = AccountScope::new(host, "acct")?;
+        let q = Arc::new(GitHubQuotas::default());
+        let r = GitHubHttpTransport::bind(
+            scope,
+            enterprise,
+            Zeroizing::new("synthetic-only".into()),
+            q,
+        );
+        assert_eq!(r.is_ok(), ok);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn authenticated_304_restores_reservation_and_preserves_secondary_backoff() -> Check {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (gh, quotas, account) = github("a", listener.local_addr()?)?;
+    let (other, _, _) = github("b", listener.local_addr()?)?;
+    let headers = "ETag: \"v1\"\r\nX-RateLimit-Limit: 100\r\nX-RateLimit-Remaining: 11\r\nX-RateLimit-Reset: 9999999999\r\n";
+    let (reply, request) = tokio::join!(
+        gh.send(PATH, None, None, BackgroundPoll),
+        github_server(&listener, 200, headers, "[]")
+    );
+    assert!(!request?.contains("if-none-match"));
+    let tag = reply?.etag.ok_or(Denied)?;
+    for (client, path) in [(&other, PATH), (&gh, "/repos/a/b/pulls?page=2")] {
+        assert_eq!(
+            client
+                .send(path, None, Some(&tag), BackgroundPoll)
+                .await
+                .err(),
+            Some(Denied)
+        );
+    }
+    let (reply, request) = tokio::join!(
+        gh.send(PATH, None, Some(&tag), BackgroundPoll),
+        github_server(&listener, 304, "ETag: \"v1\"\r\nRetry-After: 120\r\n", "")
+    );
+    assert!(request?.contains("if-none-match: \"v1\""));
+    let response = reply?;
+    assert_eq!(response.status, 304);
+    assert!(response.etag.is_none() && response.body.is_empty() && !response.next_page);
+    assert_eq!(
+        quotas
+            .core
+            .lock()
+            .await
+            .gate
+            .snapshot(&account)
+            .ok_or(Denied)?
+            .remaining,
+        11
+    );
+    assert_eq!(
+        gh.send(PATH, None, Some(&tag), BackgroundPoll).await.err(),
+        Some(AgentError::Budget)
+    );
+    let (reply, request) = tokio::join!(
+        other.send(PATH, None, None, BackgroundPoll),
+        github_server(&listener, 200, "", "[]")
+    );
+    assert_eq!(reply?.body, b"[]");
+    assert!(!request?.contains("if-none-match"));
+    let (reply, request) = tokio::join!(
+        gh.send("/graphql", Some("{}".into()), None, BackgroundPoll),
+        github_server(&listener, 200, "", "{}")
+    );
+    assert_eq!(reply?.body, b"{}");
+    assert!(request?.starts_with("post /graphql "));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_pollers_leave_the_interactive_reserve_intact() -> Check {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (gh, quotas, account) = github("a", listener.local_addr()?)?;
+    quotas.core.lock().await.gate.record_server_quota(
+        account.clone(),
+        100,
+        11,
+        LogicalTime::new(9_999_999_999),
+        LogicalTime::new(1),
+    );
+    let (a, b, req) = tokio::join!(
+        gh.send(PATH, None, None, BackgroundPoll),
+        gh.send(PATH, None, None, BackgroundPoll),
+        github_server(&listener, 200, "", "[]")
+    );
+    req?;
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(
+        gh.send(PATH, None, None, BackgroundPoll).await.err(),
+        Some(AgentError::Budget)
+    );
+    assert_eq!(
+        quotas
+            .core
+            .lock()
+            .await
+            .gate
+            .snapshot(&account)
+            .ok_or(Denied)?
+            .remaining,
+        10
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rate_limit_redirect_and_echo_fail_closed_without_followup_traffic() -> Check {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let destination = TcpListener::bind("127.0.0.1:0").await?;
+    for (status, headers) in [
+        (403, "X-RateLimit-Reset: 9999999999\r\n".to_owned()),
+        (429, "Retry-After: 120\r\n".to_owned()),
+        (
+            302,
+            format!("Location: http://{}/other\r\n", destination.local_addr()?),
+        ),
+        (200, String::new()),
+    ] {
+        let (client, _, _) = github("acct", listener.local_addr()?)?;
+        for path in [
+            "//evil.test/path",
+            "/repos/../x",
+            "/repos/%2e%2e/secret",
+            "https://other.test",
+        ] {
+            assert_eq!(
+                client.send(path, None, None, BackgroundPoll).await.err(),
+                Some(Denied)
+            );
+        }
+        let (result, req) = tokio::join!(
+            client.send(PATH, None, None, BackgroundPoll),
+            github_server(&listener, status, &headers, "synthetic-only")
+        );
+        req?;
+        if matches!(status, 403 | 429) {
+            let reply = result?;
+            assert_eq!(reply.status, status);
+            assert!(reply.body.is_empty());
+            assert_eq!(
+                client.send(PATH, None, None, BackgroundPoll).await.err(),
+                Some(AgentError::Budget)
+            );
+        } else {
+            let error = result.err().ok_or(Denied)?;
+            assert_eq!(error, Denied);
+            assert!(!format!("{error:?}{error}").contains("synthetic-only"));
+        }
+    }
+    for socket in [&listener, &destination] {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.accept())
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_spawn_after_root_replacement_or_prelaunch_cancel() -> Check {
+    for pre_cancel in [false, true] {
+        let (installation, host) = fixture(ClaudeStream, MODES[2], Response::Human, CLAUDE)?;
+        let cancel = TurnCancel::default();
+        let root = &host.binding.root;
+        let moved = host.binding.private_home.join("old-root");
+        if pre_cancel {
+            cancel.cancel();
+        } else {
+            fs::rename(root, &moved)?;
+            fs::create_dir(root)?;
+        }
+        let (_, rx) = mpsc::channel(1);
+        assert_eq!(
+            installation.serve(&host, None, rx, cancel).await,
+            Err(Stale)
+        );
+        assert_eq!(host.launched.load(Ordering::Acquire), 0);
+        assert!(!host.acquired.load(Ordering::Acquire));
+        if !pre_cancel {
+            assert_eq!(root.read_dir()?.count(), 0);
+            fs::remove_dir(root)?;
+            fs::rename(moved, root)?;
+        }
+        unchanged(&host)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_acp_load_capability_and_unbound_codex_item_are_denied() -> Check {
+    for engine in [AgyAcp, GeminiAcp] {
+        let body =
+            script(engine, MODES[1], true).replace("\"loadSession\":true", "\"loadSession\":false");
+        let (installation, host) = fixture(engine, MODES[1], Response::Human, &body)?;
+        assert_eq!(
+            exchange(installation, &host, Some("bound1"), 1).await.err(),
+            Some(AgentError::Incompatible)
+        );
+        assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+        unchanged(&host)?;
+    }
+    let body = script(CodexAppServer, MODES[1], false)
+        .replace("\"itemId\":\"file\"", "\"itemId\":\"other\"");
+    let (installation, host) = fixture(CodexAppServer, MODES[1], Response::Human, &body)?;
+    assert_eq!(exchange(installation, &host, None, 1).await?.len(), 1);
+    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+    unchanged(&host)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_blocks_shell_external_and_write_before_broker_and_limits_output() -> Check {
+    for tool in ["Write", "Bash", "mcp__ade__hex_proc_start", "Hook", "PTY"] {
+        let body =
+            script(ClaudeStream, MODES[0], false).replace("\"Edit\"", &format!("\"{tool}\""));
+        let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Human, &body)?;
+        let reply = exchange(installation, &host, None, 1).await?;
+        assert_eq!(reply[0].text, "sourceOK [REDACTED] done");
+        assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+        unchanged(&host)?;
+    }
+    let body =
+        script(ClaudeStream, MODES[0], false).replace("sourceOK fixture-", &"x".repeat(65537));
+    let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &body)?;
+    assert_eq!(
+        exchange(installation, &host, None, 1).await.err(),
+        Some(AgentError::UnknownWrite)
+    );
+    unchanged(&host)?;
+    Ok(())
+}
+
+#[test]
+fn receipt_consumption_serializes_across_32_contenders() -> Check {
+    let (_, host) = fixture(ClaudeStream, MODES[1], Response::Human, "")?;
+    let committed = AtomicUsize::new(0);
+    let start = std::sync::Barrier::new(32);
+    std::thread::scope(|scope| {
+        for _ in 0..32 {
+            scope.spawn(|| {
+                let receipt = NativeReceipt {
+                    call: NativeCall {
+                        binding: host.binding.clone(),
+                        turn: 1,
+                        digest: c::sha256(b"single-effect"),
+                        risk: Risk::WorkspaceWrite,
+                        verdict: c::ToolPermissionVerdict::RequireHumanApproval,
+                    },
+                    expires: host.binding.expires,
+                    authority: NativeAuthority::Human,
+                };
+                start.wait();
+                if host.consume(receipt).is_ok() {
+                    committed.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+        }
+    });
+    assert_eq!(committed.load(Ordering::Acquire), 1);
+    assert_eq!(host.used.lock().map_err(|_| Denied)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_canary_split_between_stream_frames_is_filtered_before_delivery() -> Check {
+    let marker = "fixture-marker";
+    let mut frames = String::new();
+    for i in 0..=marker.len() {
+        let (a, b) = marker.split_at(i);
+        for part in [format!("before {a}"), format!("\x1b[31m{b}\x1b[0m after ")] {
+            let data = json!({"type":"stream_event","event":{
+                "type":"content_block_delta","delta":{"type":"text_delta","text":part}
+            }});
+            frames.push_str(&format!("emit '{data}'\n"));
+        }
+    }
+    let program = format!(
+        r#"{START}
+recv user
+emit '{{"type":"system","subtype":"init","session_id":"bound1"}}'
+{frames}
+emit '{{"type":"result","session_id":"bound1","subtype":"success","is_error":false}}'
+recv unused
+"#
+    );
+    let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &program)?;
+    let replies = exchange(installation, &host, None, 1).await?;
+    assert_eq!(
+        replies[0].text,
+        "before [REDACTED] after ".repeat(marker.len() + 1)
+    );
+    unchanged(&host)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deadline_closes_the_pending_review_and_prevents_replay() -> Check {
+    let program = script(ClaudeStream, MODES[1], false);
+    let (installation, mut host) = fixture(ClaudeStream, MODES[1], Response::Wait, &program)?;
+    host.binding.expires = Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        exchange(installation, &host, None, 1).await.err(),
+        Some(AgentError::UnknownWrite)
+    );
+    assert_eq!(host.reviews.load(Ordering::Acquire), 1);
+    assert_eq!(host.launched.load(Ordering::Acquire), 1);
+    assert!(host.unresolved.load(Ordering::Acquire));
+    unchanged(&host)?;
+    Ok(())
+}

@@ -2,28 +2,23 @@
 use super::*;
 use crate::cli_selection::{Evidence, Product, Target, selection_args, valid_version};
 use CliVersion::{ClaudeStreamV1, CodexExecV1, GeminiStreamV1};
-use nix::{
-    errno::Errno,
-    sys::signal::{Signal, killpg},
-    unistd::{Pid, getpgid},
-};
+use session::{NativeBinding, NativeProtocol};
 use std::{
     fs::{File, Metadata},
     io::Read,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
-        process::{CommandExt, ExitStatusExt},
+        process::CommandExt,
     },
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::Instant,
+    process::{Command, Stdio},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{ChildStdin, ChildStdout},
-};
+mod claude_stream;
+mod codex_app_server;
 mod gemini;
 mod prepare;
+mod process;
+pub mod session;
 mod trust;
 #[cfg(test)]
 pub(super) use prepare::reserve_all;
@@ -292,12 +287,7 @@ impl Installation {
         }
         Ok(())
     }
-    fn command(
-        &self,
-        home: &Path,
-        cwd: &Path,
-        cli: Option<CliVersion>,
-    ) -> Result<(Command, Option<gemini::Policy>)> {
+    fn base_command(&self, home: &Path, cwd: &Path) -> Result<Command> {
         if !cwd.is_absolute() {
             return Err(Denied);
         }
@@ -342,6 +332,42 @@ impl Installation {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
+        Ok(cmd)
+    }
+
+    fn persistent_command(
+        &self,
+        home: &Path,
+        binding: &NativeBinding,
+        resume: Option<&str>,
+    ) -> Result<Command> {
+        use NativeProtocol::*;
+        if binding.protocol == LegacyCodex {
+            return Ok(self.command(home, &binding.root, Some(CodexExecV1))?.0);
+        }
+        let mut cmd = self.base_command(home, &binding.root)?;
+        if binding.protocol == CodexAppServer {
+            codex_app_server::configure(&mut cmd, &self.selection);
+        } else {
+            if binding.protocol == ClaudeStream {
+                claude_stream::configure(&mut cmd, binding, resume)?;
+            } else {
+                gemini::configure(&mut cmd, binding);
+            }
+            cmd.args(&self.selection);
+        }
+        Ok(cmd)
+    }
+
+    // Legacy profiles carry no workspace write grant. Persistent profiles use
+    // the same installation verification before the isolated host launch.
+    fn command(
+        &self,
+        home: &Path,
+        cwd: &Path,
+        cli: Option<CliVersion>,
+    ) -> Result<(Command, Option<gemini::Policy>)> {
+        let mut cmd = self.base_command(home, cwd)?;
         let mut policy = None;
         match (self.engine, cli) {
             (Engine::Codex, Some(CodexExecV1)) => {
@@ -398,249 +424,6 @@ impl Installation {
             _ => return Err(Denied),
         }
         Ok((cmd, policy))
-    }
-}
-
-struct Group {
-    child: Child,
-    id: Pid,
-    verified: bool,
-    cancel: TurnCancel,
-}
-impl Group {
-    fn start(cmd: &mut Command, cancel: TurnCancel) -> Result<Self> {
-        let child = cmd.spawn().map_err(|_| Unavailable)?;
-        let id = Pid::from_raw(child.id() as i32);
-        let verified = id.as_raw() > 1 && getpgid(Some(id)) == Ok(id);
-        let group = Self {
-            child,
-            id,
-            cancel,
-            verified,
-        };
-        if !verified {
-            return Err(Denied);
-        }
-        Ok(group)
-    }
-    fn owned(&self) -> bool {
-        // Darwin returns ESRCH for an exited leader even before wait. Its PID
-        // is still reserved, so the originally verified group cannot be reused.
-        // The host must leave SIGCHLD and exclusive wait ownership with us.
-        self.verified
-            && self.child.id() == self.id.as_raw() as u32
-            && match getpgid(Some(self.id)) {
-                Ok(id) => id == self.id,
-                Err(Errno::ESRCH) => true,
-                Err(_) => false,
-            }
-    }
-}
-impl Drop for Group {
-    fn drop(&mut self) {
-        self.child.stdin.take();
-        self.child.stdout.take();
-        // No wait/try_wait until the last signal: the child still owns its PID.
-        if self.owned() {
-            let _ = killpg(self.id, Signal::SIGTERM);
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if !self.owned() || killpg(self.id, Signal::SIGKILL).is_err() {
-            let _ = self.child.kill();
-        }
-        let until = Instant::now() + Duration::from_millis(600);
-        let mut status = None;
-        let group = loop {
-            if status.is_none() {
-                match self.child.try_wait() {
-                    Ok(s) => status = s,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break Cleanup::Unknown,
-                }
-            }
-            // A group probe can be inconclusive while descendants are exiting.
-            // After wait, only observe. Never signal again, even on an error.
-            let probe = if status.is_some() {
-                if !self.verified {
-                    break Cleanup::Unknown;
-                }
-                match killpg(self.id, None) {
-                    Err(Errno::ESRCH) => break Cleanup::Confirmed,
-                    Err(_) => Cleanup::Unknown,
-                    Ok(()) => Cleanup::Partial,
-                }
-            } else {
-                Cleanup::Unknown
-            };
-            if Instant::now() >= until {
-                break probe;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let _ = self.cancel.0.exit.set(GroupExit {
-            leader_reaped: status.is_some(),
-            code: status.and_then(|s| s.code()),
-            signal: status.and_then(|s| s.signal()),
-            group,
-        });
-    }
-}
-
-impl<H: LiveHost> LiveTurn<'_, H> {
-    pub(super) async fn native(
-        &mut self,
-        mut installation: Installation,
-        mut first: Outbound,
-        media: Media,
-        observed: &mut Observation,
-    ) -> Result<()> {
-        let cli = match &mut first {
-            Outbound::Cli { profile, stdin } if matches!(self.session.protocol, Protocol::Cli(p) if p == *profile) =>
-            {
-                media.append_text(stdin)?;
-                if !media.paths.is_empty() {
-                    let slot = self.lane.current_slot(self.session.dispatch())?;
-                    installation.attach_images(&slot.model_id, media.paths)?;
-                }
-                Some(*profile)
-            }
-            Outbound::Rpc(_) if self.session.awaiting_initialize() => None,
-            _ => return Err(Denied),
-        };
-        let cwd = self.host.workspace(&self.session.spec.run)?;
-        let mut prepared =
-            prepare::command(installation, cwd, self.lane.draft.is_some(), cli).await?;
-        let current = self.host.workspace(&self.session.spec.run)?;
-        if prepared.command.get_current_dir() != Some(Path::new(&current)) {
-            return Err(Denied);
-        }
-        self.check()?;
-        let mut group = Group::start(&mut prepared.command, self.cancel.clone())?;
-        let mut stdin = Some(
-            ChildStdin::from_std(group.child.stdin.take().ok_or(Unavailable)?)
-                .map_err(|_| Unavailable)?,
-        );
-        let mut stdout = ChildStdout::from_std(group.child.stdout.take().ok_or(Unavailable)?)
-            .map_err(|_| Unavailable)?;
-        let mut next = Some(first);
-        let mut buf = Zeroizing::new([0u8; 8192]);
-        let steer_notify = self.host.steer_notify();
-        let mut acp_steer_deadline: Option<tokio::time::Instant> = None;
-        loop {
-            while let Some(io) = next.take() {
-                self.check()?;
-                let input = stdin.as_mut().ok_or(Denied)?;
-                match io {
-                    Outbound::Cli {
-                        profile,
-                        stdin: prompt,
-                    } if cli == Some(profile) => {
-                        input
-                            .write_all(prompt.as_bytes())
-                            .await
-                            .map_err(|_| Unavailable)?;
-                        observed.prompted = true;
-                        stdin.take(); // One-shot CLI prompts end at EOF.
-                    }
-                    Outbound::Rpc(line) if cli.is_none() => {
-                        let rpc: Value = serde_json::from_slice(&line).map_err(|_| Denied)?;
-                        input.write_all(&line).await.map_err(|_| Unavailable)?;
-                        if rpc["method"] == "session/prompt" {
-                            observed.prompted = true;
-                        }
-                    }
-                    _ => return Err(Denied),
-                }
-                next = self.take()?;
-            }
-            self.flush_acp_steer_events(&mut acp_steer_deadline)?;
-            let steer_notified = steer_notify.as_ref().map(|n| n.notified());
-            tokio::pin!(steer_notified);
-            if let Some(fut) = steer_notified.as_mut().as_pin_mut() {
-                fut.enable();
-            }
-            if cli.is_none() {
-                self.try_dispatch_acp_steer(&mut stdin, &mut acp_steer_deadline)
-                    .await?;
-            }
-            let can_poll_steer = cli.is_none()
-                && steer_notify.is_some()
-                && self.session.acp_in_prompt_phase()
-                && self.session.steer_capability() == SteerCapability::OverlappingPrompt
-                && !self.session.acp_has_pending_steer();
-            let count = tokio::select! {
-                biased;
-                () = async {
-                    if let Some(dl) = acp_steer_deadline {
-                        tokio::time::sleep_until(dl).await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if acp_steer_deadline.is_some() => {
-                    acp_steer_deadline = None;
-                    if let Some((steer_id, disposition)) = self.session.expire_acp_steer_unknown() {
-                        let fence = self.session.dispatch().clone();
-                        self.host.resolve_steer(&fence, &steer_id, disposition)?;
-                    }
-                    continue;
-                }
-                () = async {
-                    if let Some(fut) = steer_notified.as_mut().as_pin_mut() {
-                        fut.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                }, if can_poll_steer => {
-                    self.try_dispatch_acp_steer(&mut stdin, &mut acp_steer_deadline)
-                        .await?;
-                    continue;
-                }
-                read_res = stdout.read(&mut *buf) => match read_res {
-                    Ok(n) => n,
-                    Err(_) => {
-                        if let Some((steer_id, disposition)) = self.session.expire_acp_steer_unknown() {
-                            let fence = self.session.dispatch().clone();
-                            let _ = self.host.resolve_steer(&fence, &steer_id, disposition);
-                        }
-                        return Err(Unavailable);
-                    }
-                }
-            };
-            if count == 0 {
-                self.eof()?;
-                self.flush_acp_steer_events(&mut acp_steer_deadline)?;
-                if self.session.terminal() != Some(&Stop::Completed) {
-                    return Ok(());
-                }
-                break;
-            }
-            self.feed(&buf[..count])?;
-            self.flush_acp_steer_events(&mut acp_steer_deadline)?;
-            if self.session.terminal().is_some() {
-                break;
-            }
-            next = self.take()?;
-            tokio::task::yield_now().await;
-        }
-        drop(stdin);
-        // Completion may precede CLI shutdown by seconds. Drain trailing bytes
-        // without dispatching them. Keep the PID reserved through the last signal.
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-            while let Ok(1..) = stdout.read(&mut *buf).await {
-                tokio::task::yield_now().await;
-            }
-            // On Darwin an exited, unreaped leader disappears from getpgid.
-            // EOF alone does not demonstrate process exit.
-            #[cfg(target_os = "macos")]
-            while getpgid(Some(group.id)) == Ok(group.id) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            #[cfg(not(target_os = "macos"))]
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        })
-        .await;
-        drop(group);
-        prepared.finish().await
     }
 }
 
