@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 pub(super) struct StagedImages {
     dir: tempfile::TempDir,
@@ -581,6 +582,19 @@ impl AgentHostPort for Host {
         {
             return Err(Denied);
         }
+        // Explicit host evidence is revocable between claim and dispatch, and
+        // again between ACP messages. Pair each sample with one queued frame.
+        if let Some(cwd) = &mut self.cwd {
+            let route = self
+                .rt
+                .providers
+                .route(&self.lane.active.summary.backend_id)
+                .ok_or(Denied)?;
+            if route.explicit_native() {
+                let sample = route.session_sample().map_err(|_| Denied)?;
+                cwd.samples.push_back((route, sample.observed));
+            }
+        }
         self.queue.push_back(io);
         Ok(())
     }
@@ -588,12 +602,105 @@ impl AgentHostPort for Host {
         Err(Denied)
     }
 }
-impl LiveHost for Host {
-    fn bind(&mut self, s: &agent::OpenSpec) -> agent::Result<Transport> {
-        if self.bound.as_ref() != Some(&s.fence)
-            || s.run.run_id() != self.run
-            || !self.current(&s.fence)
-        {
+impl Host {
+    // A3 has one outbound and binds its transport immediately before
+    // dequeue. Commit its durable grant and spend as part of binding.
+    // HTTP, legacy CLI and ACP follow-ups still commit at submission.
+    fn commit_submission(
+        &mut self,
+        route: std::sync::Arc<providers::Route>,
+        plan: Option<std::sync::Arc<native::NativePlan>>,
+    ) -> agent::Result<()> {
+        let lane = self.lane.clone();
+        let grant = self.grant().map_err(|_| Denied)?;
+        let cancel = self.token.clone();
+        self.rt
+            .providers
+            .observe(LoopbackStage::Claimed)
+            .map_err(|_| Denied)?;
+        let phase = if self.dispatched {
+            "dispatched"
+        } else {
+            "claimed"
+        };
+        let ledger = self.rt.ledger.clone();
+        let pool = route.pool.parse().map_err(|_| Denied)?;
+        let providers = self.rt.providers.clone();
+        // This is the final durable check before submission. No network work
+        // occurs on the SQLite writer, and no grant survives a lost CAS.
+        let outcome = self
+            .rt
+            .store
+            .db
+            .write(move |db| {
+                require(!cancel.is_cancelled())?;
+                if let Some(plan) = plan {
+                    require(
+                        std::sync::Arc::ptr_eq(&plan.route, &route)
+                            && plan.request == grant.request,
+                    )?;
+                    plan.check(db, &lane)?;
+                }
+                require(!db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_turns WHERE session=? AND pending=1)",
+                    [lane.active.session_id.as_str()],
+                    |r| r.get::<_, bool>(0),
+                )?)?;
+                // Recompute expiry after any wait for the main writer.
+                // This reads only memory and never calls the telemetry actor.
+                let quota = ledger.fresh_subscription(pool)?;
+                require(!quota.as_ref().is_some_and(|v| v.hard_skip))?;
+                if phase == "dispatched" {
+                    grant.advance(db, &lane, phase, "dispatched")?;
+                    require(!cancel.is_cancelled())?;
+                    return Ok(Ok(None));
+                }
+                let t = &lane.active.summary;
+                let (cost, price) = route.charge(
+                    &providers,
+                    route.native().is_some() && quota.is_some(),
+                    context::input_budget(db, &t.backend_id, &t.model_id)?,
+                    context::reserve(db, &t.backend_id, &t.model_id)?,
+                )?;
+                let visible = lane.utility.is_none() && lane.draft.is_none();
+                match spend::reserve(db, &grant.request, cost) {
+                    Err(Error::Rpc(ErrorCode::QuotaExhausted)) => {
+                        if visible {
+                            spend::halt(
+                                db,
+                                &lane.active,
+                                "The spend limit or an unknown price stopped this request.",
+                            )?;
+                        }
+                        return Ok(Err(()));
+                    }
+                    Err(e) => return Err(e),
+                    Ok(true) if visible => {
+                        spend::notice(db, &lane.active, "Approaching the daily spend limit.")?
+                    }
+                    _ => {}
+                }
+                grant.advance(db, &lane, phase, "dispatched")?;
+                require(!cancel.is_cancelled())?;
+                Ok(Ok(price))
+            })
+            .map_err(|_| Denied)?;
+        self.rt.changes.notify();
+        let price = outcome.map_err(|()| {
+            self.lane.halted = true;
+            Denied
+        })?;
+        if !self.dispatched {
+            self.price = price;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind_dispatch(
+        &mut self,
+        fence: &agent::TurnDispatch,
+    ) -> agent::Result<Transport> {
+        if self.bound.as_ref() != Some(fence) || !self.current(fence) {
             return Err(Denied);
         }
         let lane = self.lane.clone();
@@ -616,24 +723,63 @@ impl LiveHost for Host {
         if quota.is_some_and(|v| v.hard_skip) {
             return Err(Denied);
         }
-        self.rt
+        let transport = self
+            .rt
             .providers
             .bind_model(
                 &self.lane.active.summary.backend_id,
                 Some(self.lane.active.summary.model_id.as_str()),
                 &mut self.secret,
-                self.lane.effort(s.fence.slot),
+                self.lane.effort(fence.slot),
             )
             .map_err(|err| match err {
                 Error::Rpc(ErrorCode::BackendUnavailable) => agent::AgentError::Unavailable,
                 _ => Denied,
-            })
+            })?;
+        if let Some(plan) = self
+            .cwd
+            .as_ref()
+            .map(NativeDirectory::recheck)
+            .transpose()
+            .map_err(|_| Denied)?
+            .flatten()
+            .filter(|p| p.channel.is_some())
+        {
+            if self.dispatched
+                || self.queue.len() != 1
+                || !matches!(transport, Transport::Native(_))
+                || !std::sync::Arc::ptr_eq(&plan.route, &route)
+                || !self.current(fence)
+            {
+                return Err(Denied);
+            }
+            route.readiness().map_err(|_| Denied)?;
+            let start = Instant::now();
+            self.commit_submission(route, Some(plan.clone()))?;
+            crate::platform::probe::record_admission(start.elapsed());
+            self.dispatched = true;
+            plan.admitted.store(true, Ordering::Release);
+        }
+        Ok(transport)
+    }
+}
+
+impl LiveHost for Host {
+    fn bind(&mut self, s: &agent::OpenSpec) -> agent::Result<Transport> {
+        if s.run.run_id() != self.run {
+            return Err(Denied);
+        }
+        self.bind_dispatch(&s.fence)
     }
     fn take(
         &mut self,
         r: &agent::RunRef,
         f: &agent::TurnDispatch,
     ) -> agent::Result<Option<agent::Outbound>> {
+        let _timer = self
+            .cwd
+            .as_ref()
+            .map(|_| crate::platform::probe::DispatchTimer::start());
         if self.bound.as_ref() != Some(f) || r.run_id() != self.run || !self.current(f) {
             return Err(Denied);
         }
@@ -643,81 +789,45 @@ impl LiveHost for Host {
                 .providers
                 .route(&self.lane.active.summary.backend_id)
                 .ok_or(Denied)?;
-            route.readiness().map_err(|_| Denied)?;
-            let lane = self.lane.clone();
-            let grant = self.grant().map_err(|_| Denied)?;
-            let cancel = self.token.clone();
-            self.rt
-                .providers
-                .observe(LoopbackStage::Claimed)
-                .map_err(|_| Denied)?;
-            let phase = if self.dispatched {
-                "dispatched"
+            if route.explicit_native() {
+                let (sampled, at) = self
+                    .cwd
+                    .as_mut()
+                    .and_then(|cwd| cwd.samples.pop_front())
+                    .ok_or(Denied)?;
+                if !std::sync::Arc::ptr_eq(&sampled, &route)
+                    || at.elapsed() >= crate::platform::probe::CACHE_TTL
+                {
+                    return Err(Denied);
+                }
             } else {
-                "claimed"
-            };
-            let ledger = self.rt.ledger.clone();
-            let pool = route.pool.parse().map_err(|_| Denied)?;
+                route.readiness().map_err(|_| Denied)?;
+            }
             // Reject drift before charging and on each ACP follow-up. The agent
             // checks workspace once more immediately before spawning.
-            if let Some(cwd) = &self.cwd {
-                cwd.recheck().map_err(|_| Denied)?;
-            }
-            let providers = self.rt.providers.clone();
-            // This is the last host call before submission. No network work
-            // occurs on the SQLite writer, and no grant survives a lost CAS.
-            let outcome = self
-                .rt
-                .store
-                .db
-                .write(move |db| {
-                    require(!cancel.is_cancelled())?;
-                    // Recompute expiry after any wait for the main writer.
-                    // This reads only memory and never calls the telemetry actor.
-                    let quota = ledger.fresh_subscription(pool)?;
-                    require(!quota.as_ref().is_some_and(|v| v.hard_skip))?;
-                    if phase == "dispatched" {
-                        grant.advance(db, &lane, phase, "dispatched")?;
-                        require(!cancel.is_cancelled())?;
-                        return Ok(Ok(None));
-                    }
-                    let t = &lane.active.summary;
-                    let (cost, price) = route.charge(
-                        &providers,
-                        route.native().is_some() && quota.is_some(),
-                        context::input_budget(db, &t.backend_id, &t.model_id)?,
-                        context::reserve(db, &t.backend_id, &t.model_id)?,
-                    )?;
-                    let visible = lane.utility.is_none() && lane.draft.is_none();
-                    match spend::reserve(db, &grant.request, cost) {
-                        Err(Error::Rpc(ErrorCode::QuotaExhausted)) => {
-                            if visible {
-                                spend::halt(
-                                    db,
-                                    &lane.active,
-                                    "The spend limit or an unknown price stopped this request.",
-                                )?;
-                            }
-                            return Ok(Err(()));
-                        }
-                        Err(e) => return Err(e),
-                        Ok(true) if visible => {
-                            spend::notice(db, &lane.active, "Approaching the daily spend limit.")?
-                        }
-                        _ => {}
-                    }
-                    grant.advance(db, &lane, phase, "dispatched")?;
-                    require(!cancel.is_cancelled())?;
-                    Ok(Ok(price))
-                })
-                .map_err(|_| Denied)?;
-            self.rt.changes.notify();
-            let price = outcome.map_err(|()| {
-                self.lane.halted = true;
-                Denied
-            })?;
-            if !self.dispatched {
-                self.price = price;
+            let plan = self
+                .cwd
+                .as_ref()
+                .map(NativeDirectory::recheck)
+                .transpose()
+                .map_err(|_| Denied)?
+                .flatten();
+            if let Some(plan) = plan.as_ref().filter(|p| p.channel.is_some()) {
+                // This permit belongs only to the just-bound A3 request.
+                // Recheck the live fence, lease, workspace and installation.
+                if !plan.admitted.swap(false, Ordering::AcqRel)
+                    || !self.dispatched
+                    || plan.request != self.request_id.to_string()
+                    || !std::sync::Arc::ptr_eq(&plan.route, &route)
+                    || !plan.channel.as_ref().is_some_and(|v| v.current())
+                    || !route
+                        .live_probe()
+                        .is_some_and(|v| v.installation.current_identity())
+                {
+                    return Err(Denied);
+                }
+            } else {
+                self.commit_submission(route, plan)?;
             }
             // Admission belongs to the transport after dequeue, so cancellation can still fence queued work.
             let current = self.current(f);

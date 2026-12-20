@@ -848,6 +848,7 @@ fn serve_configured(
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let _probes = kernel.start_probes()?;
     let cli_endpoint = wire::cli_sock::bind(root)?;
     let (stop, wake) = UnixStream::pair()?;
     let mut last_sweep = Instant::now();

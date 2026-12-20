@@ -1,11 +1,12 @@
 //! Native CLI/ACP installation verification and host-attested selection binding.
 use super::*;
-use crate::platform::{Agent, Pin};
+use crate::platform::{Agent, Pin, probe_cache::Live};
 use hex_agent::cli_selection::{Evidence as CliEvidence, Product, Target, selection_args};
 use hex_agent::live::Installation;
 
 /// Fresh result from the authorized L2 provider-specific session probe.
 /// A successful launch or ACP initialize is not session evidence.
+#[derive(Clone)]
 pub struct NativeEvidence {
     pub pin: Pin,
     pub version: String,
@@ -41,6 +42,7 @@ impl NativeModel {
 }
 
 pub(in crate::transport::wire) struct DynamicNative {
+    pub live: Arc<Live>,
     pub canonical_path: std::path::PathBuf,
     pub binary_sha256: core::ContentDigest,
     pub verified_node: Option<(std::path::PathBuf, core::ContentDigest)>,
@@ -48,6 +50,7 @@ pub(in crate::transport::wire) struct DynamicNative {
     pub home: Option<std::path::PathBuf>,
 }
 
+#[derive(Clone)]
 pub struct NativeProfile {
     pub approved_version: String,
     pub probe: Arc<dyn Fn() -> Result<NativeEvidence> + Send + Sync>,
@@ -101,14 +104,13 @@ impl NativeProfile {
                 && e.session_ready == hex_agent::Ready::Ready
                 && Instant::now()
                     .checked_duration_since(e.observed)
-                    .is_some_and(|d| d < Duration::from_secs(30)),
+                    .is_some_and(|d| d < crate::platform::probe::CACHE_TTL),
         )?;
         Ok(e)
     }
 
-    pub(super) fn verify(&self) -> Result<Installation> {
-        let home = std::env::home_dir().ok_or(Error::Denied)?;
-        let frozen = match self.agent {
+    fn fixed(&self) -> Result<std::path::PathBuf> {
+        match self.agent {
             Agent::Codex => Installation::codex(),
             Agent::Claude => Installation::claude(),
             Agent::Gemini => Installation::gemini(),
@@ -116,6 +118,23 @@ impl NativeProfile {
             _ => return Err(Error::Denied),
         }
         .map_err(map_installation_error)?;
+        let launcher = std::env::home_dir()
+            .ok_or(Error::Denied)?
+            .join(".local/bin")
+            .join(self.agent.binary());
+        let resolved = launcher.canonicalize()?;
+        if self.agent == Agent::Claude
+            && resolved != launcher
+            && resolved.file_name() != Some(self.approved_version.as_ref())
+        {
+            return Err(Error::Denied);
+        }
+        Ok(resolved)
+    }
+
+    fn inspected(&self) -> Result<crate::platform::AgentRef> {
+        let resolved = self.fixed()?;
+        let home = std::env::home_dir().ok_or(Error::Denied)?;
         let inspected = crate::platform::inspect(
             self.agent,
             &home,
@@ -125,23 +144,30 @@ impl NativeProfile {
             Some(self.pin),
         )?
         .selected()?;
-        let resolved = home
-            .join(".local/bin")
-            .join(self.agent.binary())
-            .canonicalize()
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::NotFound {
-                    Error::Rpc(ErrorCode::BackendUnavailable)
-                } else {
-                    Error::Io(err)
-                }
-            })?;
         require(resolved == inspected.path())?;
-        Ok(frozen)
+        Ok(inspected)
+    }
+
+    pub(super) fn verify(&self) -> Result<Installation> {
+        let inspected = self.inspected()?;
+        let home = std::env::home_dir().ok_or(Error::Denied)?;
+        let resolved = inspected.path().to_owned();
+        Installation::from_verified_path_with_home(
+            self.agent.binary(),
+            home,
+            resolved,
+            inspected.binary_sha256(),
+            inspected
+                .verified_node()
+                .map(|n| (n.path.clone(), n.sha256)),
+        )
+        .map_err(map_installation_error)
     }
 
     pub(super) fn verify_with(&self, dynamic: Option<&DynamicNative>) -> Result<Installation> {
         if let Some(spec) = dynamic {
+            require(spec.live.current() && spec.live.installation.pin() == self.pin)?;
+            spec.live.installation.verify_content()?;
             if !matches!(
                 self.agent,
                 Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy
@@ -224,6 +250,34 @@ impl NativeProfile {
 }
 
 impl Route {
+    pub(in crate::transport::wire) fn explicit_native(&self) -> bool {
+        self.native().is_some() && self.dynamic_native.is_none()
+    }
+
+    pub(in crate::transport::wire) fn session_sample(&self) -> Result<NativeEvidence> {
+        let Binding::Native(profile, _) = &self.binding else {
+            return Err(Error::Denied);
+        };
+        profile.evidence()
+    }
+
+    pub(in crate::transport::wire) fn native_installation(
+        &self,
+    ) -> Result<crate::platform::AgentRef> {
+        if let Some(live) = self.live_probe() {
+            require(live.current())?;
+            return Ok(live.installation.clone());
+        }
+        let Binding::Native(p, _) = &self.binding else {
+            return Err(Error::Denied);
+        };
+        p.inspected()
+    }
+
+    pub(in crate::transport::wire) fn live_probe(&self) -> Option<&Arc<Live>> {
+        self.dynamic_native.as_ref().map(|spec| &spec.live)
+    }
+
     pub(in crate::transport::wire) fn native_dynamic(
         profile: NativeProfile,
         dynamic: DynamicNative,
@@ -287,11 +341,15 @@ impl Providers {
             (None, Some(_)) => return Err(Error::Denied),
             _ => None,
         };
-        let install = profile.verify()?;
+        let binary = proof.map(|p| p.target.binary);
+        profile.pin.preflight(
+            profile.agent,
+            profile.id.try_into()?,
+            &profile.fixed()?,
+            binary,
+        )?;
         let (model, selection) = if let Some((product, proof)) = verified_proof {
-            install
-                .with_selection(proof.target, None, Some(proof))
-                .map_err(|_| Error::Denied)?;
+            selection_args(proof.target, None, Some(proof)).map_err(|_| Error::Denied)?;
             let levels = supported_levels(proof);
             let spec = selection::levels(&levels);
             (
@@ -509,7 +567,16 @@ mod tests {
                 let canonical = p.canonicalize()?;
                 let sha = core::sha256(&std::fs::read(&canonical)?);
                 let id = Uuid::now_v7();
-                let pin = dummy_pin(agent, id)?;
+                let installation = crate::platform::inspect(
+                    agent,
+                    &home,
+                    std::ffi::OsStr::new(""),
+                    id.try_into()?,
+                    1,
+                    None,
+                )?
+                .selected()?;
+                let pin = installation.pin();
                 let profile = NativeProfile {
                     approved_version: version.into(),
                     probe: Arc::new(|| Err(Error::Denied)),
@@ -517,7 +584,20 @@ mod tests {
                     agent,
                     pin,
                 };
+                let report = crate::platform::probe::ProbeReport {
+                    legacy_codex: false,
+                    version: Some(version.to_owned()),
+                    auth: crate::platform::Auth::Authenticated,
+                    protocol: crate::platform::Protocol::Cli,
+                    available_models: models.iter().map(|s| (*s).to_owned()).collect(),
+                    observed: Instant::now(),
+                };
                 let dynamic = DynamicNative {
+                    live: Arc::new(Live::new(
+                        installation,
+                        report,
+                        crate::platform::probe::cache_epoch(),
+                    )),
                     canonical_path: canonical,
                     binary_sha256: sha,
                     verified_node: None,

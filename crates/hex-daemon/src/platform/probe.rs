@@ -1,6 +1,6 @@
 //! Controlled, bounded, read-only CLI/ACP auth, version, and model probe.
 use super::{Agent, AgentRef, Auth, Protocol};
-use crate::{Error, Result, ids::BackendId};
+use crate::{Error, Result};
 use Protocol::{Acp, Cli};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgid};
@@ -8,19 +8,97 @@ use serde_json::Value;
 use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use std::{collections::HashMap, io::Read, path::Path};
 
-pub const PROBE_TIMEOUT: Duration = Duration::from_millis(2_000);
+pub const PROBE_TIMEOUT: Duration = Duration::from_millis(4_000);
 pub const MAX_STREAM_BYTES: usize = 16 * 1024;
-const CACHE_TTL: Duration = Duration::from_secs(25);
+pub const AGY_TIMEOUT: Duration = Duration::from_millis(8_000);
+pub const CACHE_TTL: Duration = Duration::from_secs(25);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-type CacheMap = HashMap<(BackendId, [u8; 32], Agent), (Instant, ProbeReport)>;
+static TAKES: AtomicU64 = AtomicU64::new(0);
+static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
+static INLINE_PROBES: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static IN_TAKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Worker wakeups and actual single-flight calls, scoped to one host launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeEvent {
+    Startup,
+    TimerPreRefresh,
+    ExplicitRequest,
+    IdentityDrift,
+    CacheInvalidated,
+    Interrupted,
+    Started(i64, u64, Instant),      // generation, epoch, start
+    Finished(i64, Instant, Instant), // generation, end, observed
+}
+
+pub struct ProbeObserver {
+    pub key: super::probe_cache::Key,
+    pub events: std::sync::mpsc::SyncSender<ProbeEvent>,
+    pub lost: Arc<AtomicBool>,
+}
+impl ProbeObserver {
+    pub(crate) fn record(&self, event: ProbeEvent) {
+        if self.events.try_send(event).is_err() {
+            self.lost.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Cumulative native dispatch and inline probe counts, with peak latency since the last sample.
+pub fn dispatch_stats() -> (u64, Duration, u64) {
+    (
+        TAKES.load(Ordering::Acquire),
+        Duration::from_nanos(LONGEST_NS.swap(0, Ordering::AcqRel)),
+        INLINE_PROBES.load(Ordering::Acquire),
+    )
+}
+
+pub(crate) struct DispatchTimer(Instant);
+impl DispatchTimer {
+    pub(crate) fn start() -> Self {
+        IN_TAKE.set(true);
+        Self(Instant::now())
+    }
+}
+impl Drop for DispatchTimer {
+    fn drop(&mut self) {
+        IN_TAKE.set(false);
+        LONGEST_NS.fetch_max(self.0.elapsed().as_nanos() as u64, Ordering::Release);
+        TAKES.fetch_add(1, Ordering::Release);
+    }
+}
+// Reserve a probe timeout before expiry. A slow agy must not make every
+// other driver fork again while its own evidence still has time to live.
+pub fn refresh_interval(agent: Agent) -> Duration {
+    CACHE_TTL.saturating_sub(if agent == Agent::Agy {
+        AGY_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    })
+}
+
+static ADMISSION_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn admission_peak() -> Duration {
+    Duration::from_nanos(ADMISSION_NS.swap(0, Ordering::AcqRel))
+}
+
+pub(crate) fn record_admission(elapsed: Duration) {
+    ADMISSION_NS.fetch_max(elapsed.as_nanos() as u64, Ordering::Release);
+}
+
+type CacheMap = HashMap<(super::probe_cache::Key, std::path::PathBuf), Arc<OnceLock<ProbeReport>>>;
 static CACHE: OnceLock<Mutex<(u64, CacheMap)>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeReport {
+    pub legacy_codex: bool,
     pub version: Option<String>,
     pub auth: Auth,
     pub protocol: Protocol,
@@ -38,7 +116,7 @@ pub struct RunOutput {
 pub fn invalidate_cache() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
 }
-pub(crate) fn cache_epoch() -> u64 {
+pub fn cache_epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
 fn auth_if(ok: bool) -> Auth {
@@ -49,9 +127,20 @@ fn auth_if(ok: bool) -> Auth {
     }
 }
 
-fn read_cap(mut r: impl Read, done: &AtomicBool) -> Vec<u8> {
+fn read_cap(
+    mut r: impl Read + std::os::fd::AsFd,
+    done: &AtomicBool,
+    stop: &AtomicBool,
+    end: Instant,
+) -> Vec<u8> {
     let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
-    loop {
+    while Instant::now() < end && !stop.load(Ordering::Acquire) {
+        let slice = end.min(Instant::now() + Duration::from_millis(20));
+        match super::process::ready(&r, nix::poll::PollFlags::POLLIN, slice) {
+            Err(Error::Timeout) => continue,
+            Err(_) => break,
+            Ok(()) => {}
+        }
         match r.read(&mut buf) {
             Ok(n) if n > 0 => out.extend_from_slice(&buf[..n.min(MAX_STREAM_BYTES - out.len())]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -63,12 +152,22 @@ fn read_cap(mut r: impl Read, done: &AtomicBool) -> Vec<u8> {
 }
 
 pub fn run_bounded(cmd: &mut Command, home: &Path, timeout: Duration) -> Result<RunOutput> {
+    run(cmd, home, timeout, &AtomicBool::new(false))
+}
+
+fn run(cmd: &mut Command, home: &Path, timeout: Duration, stop: &AtomicBool) -> Result<RunOutput> {
+    if stop.load(Ordering::Acquire) {
+        return Err(Error::Stopped);
+    }
     cmd.current_dir("/").env_clear();
     cmd.env("HOME", home).env("NO_COLOR", "1");
     cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
     cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped());
     cmd.stderr(Stdio::piped()).process_group(0);
+    if IN_TAKE.get() {
+        INLINE_PROBES.fetch_add(1, Ordering::Release);
+    }
     let mut child = cmd.spawn()?;
     let pgid = Pid::from_raw(child.id() as i32);
     if pgid.as_raw() <= 1 || matches!(getpgid(Some(pgid)), Ok(g) if g != pgid) {
@@ -79,41 +178,66 @@ pub fn run_bounded(cmd: &mut Command, home: &Path, timeout: Duration) -> Result<
     let se = child.stderr.take().ok_or(Error::Invalid)?;
     let done = [AtomicBool::new(false), AtomicBool::new(false)];
     let eof = || done[0].load(Ordering::Acquire) && done[1].load(Ordering::Acquire);
-    let (exit, out, err) = std::thread::scope(|s| {
-        let t1 = s.spawn(|| read_cap(so, &done[0]));
-        let t2 = s.spawn(|| read_cap(se, &done[1]));
-        let (deadline, mut exit) = (Instant::now() + timeout, None);
-        loop {
-            exit = exit.or_else(|| child.try_wait().ok().flatten());
-            let left = deadline.saturating_duration_since(Instant::now());
-            if (exit.is_some() && eof()) || left.is_zero() {
+    let deadline = Instant::now() + timeout;
+    let (timed_out, out, err) = std::thread::scope(|s| {
+        let t1 = s.spawn(|| read_cap(so, &done[0], stop, deadline));
+        let t2 = s.spawn(|| read_cap(se, &done[1], stop, deadline));
+        // Retain exclusive wait ownership until the last group signal.
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            if eof() && exited(pgid) {
                 break;
             }
-            std::thread::sleep(left.min(Duration::from_millis(10)));
+            std::thread::sleep(Duration::from_millis(5));
         }
-        if exit.is_none() || !eof() {
-            if !matches!(getpgid(Some(pgid)), Ok(g) if g != pgid) {
+        let timed_out = Instant::now() >= deadline || stop.load(Ordering::Acquire);
+        if !matches!(getpgid(Some(pgid)), Ok(g) if g != pgid) {
+            if timed_out {
                 let _ = killpg(pgid, Signal::SIGTERM);
                 std::thread::sleep(Duration::from_millis(50));
-                let _ = killpg(pgid, Signal::SIGKILL);
-            } else {
+            }
+            if killpg(pgid, Signal::SIGKILL).is_err() {
                 let _ = child.kill();
             }
-            let _ = child.wait();
+        } else {
+            let _ = child.kill();
         }
         let j = |t: std::thread::ScopedJoinHandle<'_, Vec<u8>>| t.join().unwrap_or_default();
-        (exit, j(t1), j(t2))
+        (timed_out, j(t1), j(t2))
     });
+    let reaping = Instant::now() + Duration::from_millis(600);
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success() && !timed_out,
+            Ok(None) if Instant::now() < reaping => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && Instant::now() < reaping => {}
+            _ => return Err(Error::OutcomeUnknown),
+        }
+    };
     let r = hex_core::SecretRedactor::new();
     let stdout = r.redact_for_diagnostic(&String::from_utf8_lossy(&out));
     let stderr = r.redact_for_diagnostic(&String::from_utf8_lossy(&err));
-    let (timed_out, success) = (exit.is_none(), exit.is_some_and(|s| s.success()));
     Ok(RunOutput {
         timed_out,
         success,
         stdout,
         stderr,
     })
+}
+
+// Observe exit without reaping the leader before the final group signal.
+fn exited(pid: Pid) -> bool {
+    if getpgid(Some(pid)) == Err(nix::errno::Errno::ESRCH) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, state)| state.starts_with(['Z', 'X']))
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 pub fn parse_semver(text: &str) -> Option<String> {
@@ -206,14 +330,19 @@ pub fn parse_opencode_auth(success: bool, stdout: &str) -> Auth {
     };
     auth_if(success && stdout.lines().any(row))
 }
-fn probe_uncached(agent: &AgentRef, home: &Path) -> ProbeReport {
-    let mut rep = ProbeReport {
+pub(crate) fn unknown() -> ProbeReport {
+    ProbeReport {
+        legacy_codex: false,
         version: None,
         auth: Auth::Unknown,
         protocol: Protocol::Unknown,
         available_models: Vec::new(),
         observed: Instant::now(),
-    };
+    }
+}
+
+fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeReport {
+    let mut rep = unknown();
     let (args, proto, models) = match agent.agent() {
         Agent::Codex => ("login status", Cli, "default"),
         Agent::Claude => ("auth status --json", Cli, "default sonnet opus haiku"),
@@ -222,16 +351,24 @@ fn probe_uncached(agent: &AgentRef, home: &Path) -> ProbeReport {
         Agent::OpenCode => ("auth list", Acp, ""),
         Agent::Devin => return rep,
     };
+    let timeout = if agent.agent() == Agent::Agy {
+        AGY_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
     let run = |a: &str| {
         let mut c = agent.command().ok()?;
-        let r = run_bounded(c.args(a.split_whitespace()), home, PROBE_TIMEOUT).ok()?;
+        let r = run(c.args(a.split_whitespace()), home, timeout, stop).ok()?;
         (!r.timed_out).then_some(r)
     };
-    let Some(v) = run("--version") else {
+    let Some(v) = run("--version").filter(|v| v.success) else {
         return rep;
     };
-    let auth_out = (!args.is_empty()).then(|| run(args)).flatten();
     rep.version = parse_semver(&format!("{}\n{}", v.stdout, v.stderr));
+    if rep.version.is_none() {
+        return rep;
+    }
+    let auth_out = (!args.is_empty()).then(|| run(args)).flatten();
     let avail: Vec<_> = models.split_whitespace().map(str::to_owned).collect();
     (rep.auth, rep.available_models) = if args.is_empty() {
         let now = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64);
@@ -247,30 +384,65 @@ fn probe_uncached(agent: &AgentRef, home: &Path) -> ProbeReport {
     } else {
         return rep;
     };
+    if agent.agent() == Agent::Codex
+        && rep.auth == Auth::Authenticated
+        && let Some(help) = run("--help").filter(|out| out.success)
+    {
+        let has = |name: &str| {
+            help.stdout
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        rep.legacy_codex = has("exec") && !has("app-server");
+    }
     (rep.protocol, rep.observed) = (proto, Instant::now());
     rep
 }
 pub fn probe_agent(agent: &AgentRef, home: &Path) -> ProbeReport {
-    let (p, ep) = (agent.pin(), cache_epoch());
-    let key = (p.profile(), p.fingerprint_bytes(), agent.agent());
+    let Ok(key) = super::probe_cache::Key::verified(agent) else {
+        return unknown();
+    };
+    refresh(agent, home, &AtomicBool::new(false), key, CACHE_TTL, None)
+}
+
+pub(crate) fn refresh(
+    agent: &AgentRef,
+    home: &Path,
+    stop: &AtomicBool,
+    key: super::probe_cache::Key,
+    age: Duration,
+    trace: Option<(&ProbeObserver, i64)>,
+) -> ProbeReport {
+    let ep = cache_epoch();
     let store = CACHE.get_or_init(|| Mutex::new((0, HashMap::new())));
-    if let Ok(mut g) = store.lock() {
+    let slot = {
+        let Ok(mut g) = store.lock() else {
+            return unknown();
+        };
+        if ep != cache_epoch() {
+            return unknown();
+        }
         if g.0 != ep {
             *g = (ep, HashMap::new());
         }
-        g.1.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-        if let Some((_, rep)) = g.1.get(&key) {
-            return rep.clone();
-        }
+        let lookup = (key, home.to_owned());
+        g.1.retain(|k, slot| {
+            let ttl = if k == &lookup { age } else { CACHE_TTL };
+            slot.get().is_none_or(|r| r.observed.elapsed() < ttl)
+        });
+        Arc::clone(g.1.entry(lookup).or_default())
+    };
+    let report = slot.get_or_init(|| {
+        let Some((o, generation)) = trace else {
+            return probe_uncached(agent, home, stop);
+        };
+        o.record(ProbeEvent::Started(generation, ep, Instant::now()));
+        let r = probe_uncached(agent, home, stop);
+        o.record(ProbeEvent::Finished(generation, Instant::now(), r.observed));
+        r
+    });
+    if ep != cache_epoch() || stop.load(Ordering::Acquire) || agent.verify_content().is_err() {
+        return unknown();
     }
-    let rep = probe_uncached(agent, home);
-    if let Ok(mut g) = store.lock()
-        && cache_epoch() == ep
-    {
-        if g.0 != ep {
-            *g = (ep, HashMap::new());
-        }
-        g.1.insert(key, (rep.observed, rep.clone()));
-    }
-    rep
+    report.clone()
 }
