@@ -99,6 +99,11 @@ pub(in crate::transport::wire) fn assemble(
         tool_digests,
     );
 
+    let l = limits(db, inp.backend_id, inp.model_id)?;
+    let working = policy(db, &inp.session.session_id)?
+        .1
+        .unwrap_or(l.capacity())
+        .min(l.capacity());
     let ws_scope_id = turns::handoff::workspace(&inp.session.workspace)?.scope_id();
     let mut mems = collect_memories(db, inp.session, inp.bot)?;
     mems.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -106,10 +111,31 @@ pub(in crate::transport::wire) fn assemble(
     if let Some(ws) = inp.workspace_instructions.filter(|s| !s.trim().is_empty()) {
         l1_parts.push(ws.to_owned());
     }
-    let mut entry_versions = Vec::with_capacity(mems.len());
+    let mut entry_versions = Vec::with_capacity(mems.len().saturating_add(1));
     for (mid, rev, text) in mems {
         entry_versions.push((mid, rev, sha256(text.as_bytes())));
         l1_parts.push(text);
+    }
+    // Inject the approved plan anchor (`<= 2 KiB`) at the L1 tail so compaction and multi-turn
+    // history never drop the active goal or step progress (`P0-6`, `INV-ADE-24`).
+    let base_l1_tokens = super::cache::conservative_rendered_tokens(&l1_parts.join("\n\n"));
+    let fixed_tokens = estimate_tokens(l0.constitution_text())
+        .saturating_add(base_l1_tokens)
+        .saturating_add(l.tools)
+        .saturating_add(l.reserve);
+    let anchor_budget_bytes = (working.saturating_sub(fixed_tokens) as usize)
+        .saturating_mul(4)
+        .min(hex_core::plan_anchor::MAX_PLAN_ANCHOR_BYTES);
+    if let Some((anchor_text, plan_id, plan_rev)) =
+        w3_work::render_approved_plan_anchor(db, inp.session, anchor_budget_bytes)?
+    {
+        let anchor_mid = deterministic_plan_anchor_id(&plan_id)?;
+        entry_versions.push((
+            anchor_mid,
+            hex_core::Revision::new(plan_rev.saturating_add(1)),
+            sha256(anchor_text.as_bytes()),
+        ));
+        l1_parts.push(anchor_text);
     }
     let l1 = L1VersionedMemory::new(ws_scope_id, entry_versions, l1_parts.join("\n\n"));
 
@@ -136,11 +162,6 @@ pub(in crate::transport::wire) fn assemble(
         .iter()
         .filter_map(|r| r.tool_candidate.clone())
         .collect();
-    let l = limits(db, inp.backend_id, inp.model_id)?;
-    let working = policy(db, &inp.session.session_id)?
-        .1
-        .unwrap_or(l.capacity())
-        .min(l.capacity());
     let prefix_tokens = estimate_tokens(l0.constitution_text())
         .saturating_add(estimate_tokens(l1.rendered_block()))
         .saturating_add(l.tools);
@@ -238,6 +259,17 @@ pub(in crate::transport::wire) fn assemble(
         meta,
         masked_through_seq: report.masked_through_seq,
     })
+}
+
+fn deterministic_plan_anchor_id(plan_id: &ProposedPlanId) -> Result<hex_core::MemoryId> {
+    let d = sha256(format!("plan-anchor:{}", plan_id.as_str()).as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d.as_bytes()[..16]);
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(hex_core::MemoryId::from_uuid(
+        hex_core::UuidV7::try_from_bytes(b).map_err(|_| Error::Invalid)?,
+    ))
 }
 
 fn join_non_empty(a: &str, b: &str) -> String {

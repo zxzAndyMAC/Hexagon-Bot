@@ -1,7 +1,93 @@
 //! Summaries replace only a bot's visible prompt prefix, never the canonical timeline.
 use super::*;
+use hex_core::{
+    PrivacyShield, Revision, SecretRedactor, Seq,
+    condenser::{MAX_SUMMARY_BYTES, SummaryContext, validate_summary},
+    plan_anchor::{
+        MAX_PLAN_ANCHOR_BYTES, PlanCard as CorePlanCard, PlanStep as CorePlanStep,
+        PlanVersion as CorePlanVersion,
+    },
+};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+
+/// Hard timeout budget for online semantic compaction inference (`15s`, `P0-7`).
+pub const SEMANTIC_COMPACT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static COMPACT_DEADLINE_MS: AtomicU64 = AtomicU64::new(15_000);
+
+fn background_utility_backend(db: &Connection) -> Result<Option<BackendId>> {
+    Ok(db
+        .query_row(
+            "SELECT backend FROM background_utility_route WHERE singleton=1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(BackendId::new))
+}
+
+/// Unified online compaction route selector shared identically by automatic compaction and
+/// manual `CompactSessionContext` (`P0-7`, `INV-ADE-24`):
+/// 1. Prefer `background_utility_route` whenever configured.
+/// 2. Otherwise, in real production / enrolled service hosts (`providers.dynamic() == true`),
+///    fall back to the session/bot's active online non-native route (`selected(db, s, &bot)`).
+/// 3. Legacy `--loopback-v1` synthetic fixtures (`providers.dynamic() == false`) keep offline
+///    compaction when `background_utility_route` is unset.
+pub(in crate::transport::wire) fn resolve_online_backend(
+    db: &Connection,
+    s: &SessionSummary,
+    b: &BotId,
+    providers: &Providers,
+) -> Result<Option<BackendId>> {
+    if let Some(backend) = background_utility_backend(db)? {
+        return Ok(Some(backend));
+    }
+    if !providers.dynamic() {
+        return Ok(None);
+    }
+    let Ok(bot) = Bot::get(db, b) else {
+        return Ok(None);
+    };
+    let Ok(slot) = selected(db, s, &bot) else {
+        return Ok(None);
+    };
+    Ok(providers
+        .route(&slot.backend_id)
+        .filter(|route| route.native().is_none())
+        .map(|_| slot.backend_id))
+}
+
+pub(in crate::transport::wire) fn compact_deadline() -> Duration {
+    Duration::from_millis(COMPACT_DEADLINE_MS.load(Ordering::Acquire).max(1))
+}
+
+/// RAII guard overriding the online semantic compaction hard deadline (e.g. `120ms` in tests)
+/// and restoring the previous value (`15s` default) on drop.
+pub struct ScopedCompactDeadline(u64);
+
+impl ScopedCompactDeadline {
+    #[must_use]
+    pub fn set(deadline: Duration) -> Self {
+        let ms = deadline.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        let prev = COMPACT_DEADLINE_MS.swap(ms, Ordering::AcqRel);
+        Self(prev)
+    }
+}
+
+impl Drop for ScopedCompactDeadline {
+    fn drop(&mut self) {
+        COMPACT_DEADLINE_MS.store(self.0, Ordering::Release);
+    }
+}
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -12,9 +98,37 @@ pub(super) struct Digest {
     pub focus: String,
 }
 
+/// Structured 6-field semantic compaction JSON validated by A2 `hex_core::condenser::validate_summary`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::transport::wire) struct SemanticDigest {
+    pub goal: String,
+    pub approved_plan_ref: String,
+    pub architecture_decisions: Vec<String>,
+    pub touched_files: Vec<String>,
+    pub verified_tests: Vec<String>,
+    pub open_issues: Vec<String>,
+}
+
+/// Generation stamp captured before compaction and re-verified inside the commit transaction
+/// so stale or superseded results are discarded with 0 writes (`INV-ADE-24`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::transport::wire) struct CompactionStamp {
+    pub scope_id: String,
+    pub session_id: String,
+    pub bot_id: String,
+    pub workspace_generation: u64,
+    pub through_seq: u64,
+    pub masked_through_seq: Option<u64>,
+    pub plan_id: String,
+    pub plan_revision: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Transcript {
     previous: Digest,
+    previous_raw: Option<String>,
+    previous_semantic: Option<SemanticDigest>,
     lines: Vec<(&'static str, String)>,
     size: u64,
     units: u64,
@@ -38,7 +152,17 @@ pub(super) fn saved(db: &Connection, id: &SessionId, bot: &BotId) -> Result<Tran
         t.bytes = body.len() + 1;
         t.size = body.chars().count() as u64;
         t.units = units(&body);
-        t.previous = decode(body)?;
+        if let Ok(sem) = serde_json::from_str::<SemanticDigest>(&body) {
+            t.previous = Digest {
+                goal: sem.goal.clone(),
+                outcome: sem.verified_tests.join("; "),
+                focus: sem.open_issues.join("; "),
+            };
+            t.previous_semantic = Some(sem);
+            t.previous_raw = Some(body);
+        } else {
+            t.previous = decode(body)?;
+        }
     }
     t.legacy_history = t.through == 0 && t.previous.goal.is_empty();
     Ok(t)
@@ -203,7 +327,9 @@ impl Transcript {
             return Err(Error::Exhausted);
         }
         let mut lines = vec![];
-        if self.through != 0 || !self.previous.goal.is_empty() {
+        if let Some(raw) = &self.previous_raw {
+            lines.push(raw.clone());
+        } else if self.through != 0 || !self.previous.goal.is_empty() {
             lines.push(json(&self.previous)?);
         }
         lines.extend(
@@ -317,13 +443,55 @@ impl Transcript {
             outcome: last("assistant")
                 .as_deref()
                 .map_or_else(|| self.previous.outcome.clone(), |v| extract(v, hint)),
-            focus: evidence.as_deref().map_or_else(
-                || hint.unwrap_or(&self.previous.focus).to_owned(),
-                |v| extract(v, hint),
-            ),
+            focus: {
+                let mut base = evidence.as_deref().map_or_else(
+                    || hint.unwrap_or(&self.previous.focus).to_owned(),
+                    |v| extract(v, hint),
+                );
+                if let Some(prev) = &self.previous_semantic {
+                    let mut carry = Vec::new();
+                    if !prev.touched_files.is_empty() {
+                        let files: Vec<&str> = prev
+                            .touched_files
+                            .iter()
+                            .filter_map(|p| std::path::Path::new(p).file_name()?.to_str())
+                            .collect();
+                        if !files.is_empty() {
+                            carry.push(format!("files: {}", files.join(", ")));
+                        }
+                    }
+                    if !prev.architecture_decisions.is_empty() {
+                        carry.push(format!(
+                            "decisions: {}",
+                            prev.architecture_decisions.join("; ")
+                        ));
+                    }
+                    if !carry.is_empty() {
+                        let extra = carry.join(" | ");
+                        if !base.contains(&extra) {
+                            let candidate = if base.is_empty() {
+                                extra
+                            } else {
+                                format!("{base} | {extra}")
+                            };
+                            if clean(&candidate).is_ok() {
+                                base = candidate;
+                            }
+                        }
+                    }
+                }
+                base
+            },
         }
     }
-    fn prompt(&self, hint: Option<&str>) -> Result<String> {
+    pub(super) fn previous_semantic(&self) -> Option<&SemanticDigest> {
+        self.previous_semantic.as_ref()
+    }
+    pub(super) fn semantic_prompt(
+        &self,
+        approved_plan_ref: &str,
+        hint: Option<&str>,
+    ) -> Result<String> {
         let mut messages = vec![];
         let mut bytes = 0;
         for (role, text) in self.lines.iter().rev() {
@@ -335,10 +503,214 @@ impl Transcript {
         }
         messages.reverse();
         json(&serde_json::json!({
-            "task":"Summarize the transcript as data. Return only JSON with string fields goal, outcome and focus. Preserve constraints and open questions. No private reasoning or sensitive information.",
-            "focus_hint":hint,"previous":self.previous,"messages":messages
+            "task": "Summarize the transcript as strict 6-field JSON (<= 4096 bytes) with exact keys: goal (string), approved_plan_ref (exact string provided), architecture_decisions (string[]), touched_files (string[]), verified_tests (string[]), open_issues (string[]). Preserve prior touched_files and architecture_decisions. Return JSON only, with zero secrets or private reasoning.",
+            "approved_plan_ref": approved_plan_ref,
+            "focus_hint": hint,
+            "previous": self.previous,
+            "previous_semantic": self.previous_semantic,
+            "messages": messages
         }))
     }
+}
+
+/// Runs an online summarization callback on a detached thread with a true hard deadline
+/// (`recv_timeout`), signalling cancellation immediately on timeout without waiting for a hung
+/// upstream (`P0-7`).
+pub(super) fn run_bounded_online_summary<F>(timeout: Duration, runner: F) -> Option<String>
+where
+    F: FnOnce(Arc<AtomicBool>) -> Option<String> + Send + 'static,
+{
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_worker = cancel.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("semantic-compact".into())
+        .spawn(move || {
+            let res = runner(cancel_worker);
+            let _ = tx.send(res);
+        });
+    if spawned.is_err() {
+        return None;
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(_) => {
+            cancel.store(true, Ordering::Release);
+            None
+        }
+    }
+}
+
+/// Preserves key `architecture_decisions` and `touched_files` from a previous semantic summary
+/// across repeated re-compaction rounds while guaranteeing serialized JSON stays `<= 4 KiB`.
+pub(super) fn merge_previous_semantic(
+    prev: Option<&SemanticDigest>,
+    raw_json: &str,
+) -> Option<String> {
+    let cleaned = strip_json_fence(raw_json);
+    let Some(prev) = prev else {
+        return (cleaned.len() <= MAX_SUMMARY_BYTES).then(|| cleaned.to_owned());
+    };
+    let mut next: SemanticDigest = serde_json::from_str(cleaned).ok()?;
+    for decision in &prev.architecture_decisions {
+        if !decision.trim().is_empty() && !next.architecture_decisions.contains(decision) {
+            next.architecture_decisions.push(decision.clone());
+        }
+    }
+    for file in &prev.touched_files {
+        if !file.trim().is_empty() && !next.touched_files.contains(file) {
+            next.touched_files.push(file.clone());
+        }
+    }
+    loop {
+        let serialized = serde_json::to_string(&next).ok()?;
+        if serialized.len() <= MAX_SUMMARY_BYTES {
+            return Some(serialized);
+        }
+        if !next.open_issues.is_empty() {
+            next.open_issues.pop();
+        } else if !next.verified_tests.is_empty() {
+            next.verified_tests.pop();
+        } else if next.architecture_decisions.len() > prev.architecture_decisions.len() {
+            next.architecture_decisions.pop();
+        } else if next.touched_files.len() > prev.touched_files.len() {
+            next.touched_files.pop();
+        } else {
+            return None;
+        }
+    }
+}
+
+pub(in crate::transport::wire) fn capture_compaction_stamp(
+    db: &Connection,
+    s: &SessionSummary,
+    bot: &BotId,
+    through: u64,
+) -> Result<CompactionStamp> {
+    let scope_id = s
+        .workspace
+        .scope_id()
+        .map_or_else(|| "unbound".to_owned(), |id| id.as_str().to_owned());
+    let ws_gen = speculative::workspace_generation(db, s)?.max(0) as u64;
+    let masked = cache::read_masked_through_seq(db, &s.session_id)?.map(Seq::get);
+    let (plan_id, plan_revision) = match w3_work::latest_approved_plan(db, s)? {
+        Some((card, rev)) => (card.plan_id.as_str().to_owned(), rev),
+        None => (String::new(), 0),
+    };
+    Ok(CompactionStamp {
+        scope_id,
+        session_id: s.session_id.as_str().to_owned(),
+        bot_id: bot.as_str().to_owned(),
+        workspace_generation: ws_gen,
+        through_seq: through,
+        masked_through_seq: masked,
+        plan_id,
+        plan_revision,
+    })
+}
+
+fn strip_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .unwrap_or(trimmed);
+    stripped.trim()
+}
+
+/// Validates a 6-field JSON semantic summary against live DB state via A2 `validate_summary`.
+///
+/// Returns `Ok(Some(exact_json))` only when valid, `<= 4 KiB`, secret/privacy clean, and
+/// matching the live `(scope, session, bot, workspace_generation, through_seq, plan_anchor)`.
+pub(in crate::transport::wire) fn validate_semantic_against_db(
+    db: &Connection,
+    s: &SessionSummary,
+    bot: &BotId,
+    through: u64,
+    raw_json: &str,
+) -> Result<Option<String>> {
+    let cleaned = strip_json_fence(raw_json);
+    if cleaned.len() > MAX_SUMMARY_BYTES {
+        return Ok(None);
+    }
+    let stamp = capture_compaction_stamp(db, s, bot, through)?;
+    let plan_opt = w3_work::latest_approved_plan(db, s)?;
+    let shield = PrivacyShield::absent();
+    let redactor = SecretRedactor::new();
+
+    if let Some((card, rev)) = plan_opt {
+        let version = CorePlanVersion {
+            scope_id: stamp.scope_id.as_str(),
+            session_id: stamp.session_id.as_str(),
+            plan_id: card.plan_id.as_str(),
+            revision: Revision::new(rev.saturating_add(1)),
+        };
+        let core_card = CorePlanCard {
+            version,
+            approved: true,
+            title: card.title.as_str(),
+            steps: card
+                .steps
+                .iter()
+                .map(|st| CorePlanStep {
+                    step_id: st.step_id.as_str(),
+                    summary: st.summary.as_str(),
+                    completed: st.completed,
+                    evidence: st.evidence_summary.as_deref(),
+                })
+                .collect(),
+        };
+        let Ok(anchor) = core_card.anchor(version, MAX_PLAN_ANCHOR_BYTES) else {
+            return Ok(None);
+        };
+        let ctx = SummaryContext {
+            scope_id: stamp.scope_id.as_str(),
+            session_id: stamp.session_id.as_str(),
+            bot_id: stamp.bot_id.as_str(),
+            workspace_generation: stamp.workspace_generation,
+            through_seq: Seq::new(stamp.through_seq),
+            masked_through_seq: stamp.masked_through_seq.map(Seq::new),
+            anchor: Some(&anchor),
+        };
+        return Ok(validate_summary(cleaned, ctx, ctx, &shield, &redactor)
+            .ok()
+            .map(str::to_owned));
+    }
+
+    let ctx = SummaryContext {
+        scope_id: stamp.scope_id.as_str(),
+        session_id: stamp.session_id.as_str(),
+        bot_id: stamp.bot_id.as_str(),
+        workspace_generation: stamp.workspace_generation,
+        through_seq: Seq::new(stamp.through_seq),
+        masked_through_seq: stamp.masked_through_seq.map(Seq::new),
+        anchor: None,
+    };
+    Ok(validate_summary(cleaned, ctx, ctx, &shield, &redactor)
+        .ok()
+        .map(str::to_owned))
+}
+
+pub(in crate::transport::wire) fn save_semantic(
+    db: &Connection,
+    s: &SessionSummary,
+    b: &BotId,
+    through: u64,
+    validated_json: &str,
+) -> Result<()> {
+    valid(validated_json.len() <= MAX_SUMMARY_BYTES)?;
+    db.execute(
+        "INSERT OR REPLACE INTO context_summaries VALUES(?,?,?,?)",
+        params![
+            s.session_id.as_str(),
+            b.as_str(),
+            through as i64,
+            validated_json
+        ],
+    )?;
+    cache::save_masked_through_seq(db, &s.session_id, None)?;
+    Ok(())
 }
 
 pub(super) fn digest(
@@ -416,12 +788,121 @@ pub(super) fn automatic(
         return Ok(true);
     }
     let d = derive_offline_digest(db, s, t)?;
-    // A rejected derived summary must never roll back an already generated reply.
     if d.shrinks(t.size) {
         save(db, s, b, through, &d)?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Runs default production automatic compaction **completely outside** any SQLite write
+/// transaction by passing the host [`Kernel`] directly (zero process registries), using the
+/// unified [`resolve_online_backend`] selector (`background_utility_route` -> active online
+/// route), hard `recv_timeout(deadline)` cutoff (`15s` default) with `TurnHost` cancellation,
+/// and a short CAS write tx that discards with 0 writes on session/Plan drift (`P0-7`,
+/// `INV-ADE-24`).
+pub(super) fn automatic_with_kernel(
+    k: &Kernel,
+    session_id: &SessionId,
+    bot_id: &BotId,
+    through: u64,
+) -> Result<bool> {
+    let sid = session_id.clone();
+    let bid = bot_id.clone();
+    let providers = k.providers.clone();
+    let Some((s, t, captured, online_backend)) = k.store.db.call(move |db| {
+        let s = SessionSummary::get(db, &sid)?;
+        let t = read(db, &s, &bid, through, false)?;
+        if t.lines.is_empty() {
+            return Ok(None);
+        }
+        let captured = capture_compaction_stamp(db, &s, &bid, through)?;
+        let online_backend = resolve_online_backend(db, &s, &bid, &providers)?;
+        Ok(Some((s, t, captured, online_backend)))
+    })?
+    else {
+        return Ok(false);
+    };
+
+    if through == s.last_seq.get() {
+        let fast_sid = session_id.clone();
+        let fast_bid = bot_id.clone();
+        let activated = k.store.db.write(move |db| {
+            let live_s = SessionSummary::get(db, &fast_sid)?;
+            if live_s.last_seq.get() != through {
+                return Ok(false);
+            }
+            let live_t = read(db, &live_s, &fast_bid, through, false)?;
+            speculative::try_activate(db, &live_s, &fast_bid, &live_t, None)
+        })?;
+        if activated {
+            k.store.db.mark_reclaim_pending();
+            return Ok(true);
+        }
+    }
+
+    let deadline = compact_deadline();
+    let prior_through = t.through;
+    let prev_sem = t.previous_semantic().cloned();
+    let online_raw = if let Some(backend) = online_backend {
+        k.turn_host.running()?;
+        let prompt = t.semantic_prompt(&captured.plan_id, None)?;
+        let cancel = hex_agent::live::TurnCancel::default();
+        let cancel_for_infer = cancel.clone();
+        let providers = k.providers.clone();
+        match k.turn_host.utility(uuid::Uuid::now_v7(), cancel, || {
+            utility::infer_bounded(providers, backend, prompt, deadline, Some(cancel_for_infer))
+        }) {
+            Ok(text) => text,
+            Err(Error::Stopped) => return Err(Error::Stopped),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let host = k.turn_host.clone();
+    let commit_sid = session_id.clone();
+    let commit_bid = bot_id.clone();
+    let committed = k.store.db.write(move |db| {
+        host.running()?;
+        let live_s = SessionSummary::get(db, &commit_sid)?;
+        if live_s.is_running
+            || live_s.archived
+            || live_s.last_seq.get() != through
+            || saved(db, &commit_sid, &commit_bid)?.through != prior_through
+            || capture_compaction_stamp(db, &live_s, &commit_bid, through)? != captured
+        {
+            return Ok(false);
+        }
+        let live_t = read(db, &live_s, &commit_bid, through, false)?;
+        if let Some(ref raw) = online_raw
+            && let Some(merged) = merge_previous_semantic(prev_sem.as_ref(), raw)
+            && let Some(validated) =
+                validate_semantic_against_db(db, &live_s, &commit_bid, through, &merged)?
+            && (validated.chars().count() as u64) < live_t.size
+        {
+            save_semantic(db, &live_s, &commit_bid, through, &validated)?;
+            speculative::delete_bot_row(db, &commit_sid, &commit_bid)?;
+            return Ok(true);
+        }
+        let d = derive_offline_digest(db, &live_s, &live_t)?;
+        if d.shrinks(live_t.size) {
+            save(db, &live_s, &commit_bid, through, &d)?;
+            speculative::delete_bot_row(db, &commit_sid, &commit_bid)?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if committed {
+        k.store.db.mark_reclaim_pending();
+    }
+    Ok(committed)
+}
+
+enum ResolvedSummary {
+    Semantic(String),
+    Offline(Digest),
 }
 
 pub(in crate::transport::wire) fn compact(
@@ -432,6 +913,7 @@ pub(in crate::transport::wire) fn compact(
 ) -> Result<A> {
     let hint = focus(hint.as_deref())?;
     refresh_mcp(k, peer, &id)?;
+    let providers = k.providers.clone();
     let (s, group, inputs) = k.store.db.call(move |db| {
         let s = w3_work::idle(db, &id)?;
         let group = match &s.target {
@@ -443,7 +925,9 @@ pub(in crate::transport::wire) fn compact(
         let histories = read_many(db, &s, &bots, s.last_seq.get(), false)?;
         for (b, t) in bots.into_iter().zip(histories) {
             if !t.lines.is_empty() {
-                inputs.push((b, t));
+                let stamp = capture_compaction_stamp(db, &s, &b, s.last_seq.get())?;
+                let backend = resolve_online_backend(db, &s, &b, &providers)?;
+                inputs.push((b, t, stamp, backend));
             }
         }
         Ok((s, group, inputs))
@@ -454,7 +938,7 @@ pub(in crate::transport::wire) fn compact(
     if !inputs.is_empty() {
         let fast_sid = s.session_id.clone();
         let fast_hint = hint.map(str::to_owned);
-        let fast_bots: Vec<BotId> = inputs.iter().map(|(b, _)| b.clone()).collect();
+        let fast_bots: Vec<BotId> = inputs.iter().map(|(b, _, _, _)| b.clone()).collect();
         if let Some(ack) = k.store.db.write(move |db| {
             let cur = w3_work::idle(db, &fast_sid)?;
             if fast_hint.is_some() {
@@ -466,8 +950,8 @@ pub(in crate::transport::wire) fn compact(
             let mut stale = Vec::new();
             for bot in &fast_bots {
                 let t = read(db, &cur, bot, cur.last_seq.get(), false)?;
-                let (existed, digest) = speculative::validate_candidate(db, &cur, bot, &t, None)?;
-                if let Some(d) = digest {
+                let (existed, summary) = speculative::validate_candidate(db, &cur, bot, &t, None)?;
+                if let Some(d) = summary {
                     validated.push((bot.clone(), d));
                 } else if existed {
                     stale.push(bot.clone());
@@ -481,8 +965,15 @@ pub(in crate::transport::wire) fn compact(
             }
             db.execute_batch("SAVEPOINT speculative_fast_path;")?;
             let applied = (|| -> Result<Option<A>> {
-                for (bot, digest) in &validated {
-                    save(db, &cur, bot, cur.last_seq.get(), digest)?;
+                for (bot, candidate) in &validated {
+                    match candidate {
+                        speculative::CandidateSummary::Semantic(raw) => {
+                            save_semantic(db, &cur, bot, cur.last_seq.get(), raw)?;
+                        }
+                        speculative::CandidateSummary::Offline(digest) => {
+                            save(db, &cur, bot, cur.last_seq.get(), digest)?;
+                        }
+                    }
                     speculative::delete_bot_row(db, &fast_sid, bot)?;
                 }
                 let after = usage(db, &fast_sid)?;
@@ -523,28 +1014,66 @@ pub(in crate::transport::wire) fn compact(
             return Ok(ack);
         }
     }
-    let mut summaries = vec![];
-    for (bot, t) in inputs {
+    let mut summaries: Vec<(BotId, ResolvedSummary, u64, CompactionStamp)> = vec![];
+    let deadline = compact_deadline();
+    for (bot, t, stamp, online_backend) in inputs {
         k.turn_host.running()?;
-        let proposal = utility::infer(k, &s, group.clone(), t.prompt(hint)?)
-            .ok()
-            .flatten()
-            .and_then(|v| decode::<Digest>(v).ok())
-            .filter(|d| {
-                !d.goal.trim().is_empty()
-                    && !d.outcome.trim().is_empty()
-                    && (d.outcome == t.previous.outcome
-                        || t.lines.iter().any(|(role, _)| *role == "assistant"))
-                    && d.shrinks(t.size)
+        let prompt = t.semantic_prompt(&stamp.plan_id, hint)?;
+        let online_raw = if let Some(backend) = online_backend {
+            let cancel = hex_agent::live::TurnCancel::default();
+            let cancel_for_infer = cancel.clone();
+            let providers = k.providers.clone();
+            match k.turn_host.utility(uuid::Uuid::now_v7(), cancel, || {
+                utility::infer_bounded(providers, backend, prompt, deadline, Some(cancel_for_infer))
+            }) {
+                Ok(text) => text,
+                Err(Error::Stopped) => return Err(Error::Stopped),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let semantic = if let Some(ref raw) = online_raw
+            && let Some(merged) = merge_previous_semantic(t.previous_semantic(), raw)
+        {
+            let s_clone = s.clone();
+            let b_clone = bot.clone();
+            let through = s.last_seq.get();
+            k.store
+                .db
+                .call(move |db| {
+                    validate_semantic_against_db(db, &s_clone, &b_clone, through, &merged)
+                })?
+                .filter(|validated| (validated.chars().count() as u64) < t.size)
+        } else {
+            None
+        };
+        if let Some(validated_json) = semantic {
+            summaries.push((
+                bot,
+                ResolvedSummary::Semantic(validated_json),
+                t.through,
+                stamp,
+            ));
+        } else {
+            let legacy_online = online_raw
+                .and_then(|v| decode::<Digest>(v).ok())
+                .filter(|d| {
+                    !d.goal.trim().is_empty()
+                        && !d.outcome.trim().is_empty()
+                        && (d.outcome == t.previous.outcome
+                            || t.lines.iter().any(|(role, _)| *role == "assistant"))
+                        && d.shrinks(t.size)
+                });
+            let d = legacy_online.unwrap_or_else(|| {
+                let addresses = group
+                    .as_ref()
+                    .map_or(&[][..], |g| g.member_bot_ids.as_slice());
+                t.offline(hint, addresses)
             });
-        let d = proposal.unwrap_or_else(|| {
-            let addresses = group
-                .as_ref()
-                .map_or(&[][..], |g| g.member_bot_ids.as_slice());
-            t.offline(hint, addresses)
-        });
-        if d.shrinks(t.size) {
-            summaries.push((bot, d, t.through));
+            if d.shrinks(t.size) {
+                summaries.push((bot, ResolvedSummary::Offline(d), t.through, stamp));
+            }
         }
     }
     let host = k.turn_host.clone();
@@ -556,9 +1085,18 @@ pub(in crate::transport::wire) fn compact(
             require(Group::get(db, &g.group_id)? == g)?;
         }
         let before = usage(db, &session_id)?;
-        for (bot, d, prior) in summaries {
+        for (bot, resolved, prior, stamp) in summaries {
             require(saved(db, &session_id, &bot)?.through == prior)?;
-            save(db, &s, &bot, s.last_seq.get(), &d)?;
+            // Discard stale compaction if a newer plan was approved or workspace/seq advanced.
+            require(capture_compaction_stamp(db, &s, &bot, s.last_seq.get())? == stamp)?;
+            match resolved {
+                ResolvedSummary::Semantic(raw) => {
+                    save_semantic(db, &s, &bot, s.last_seq.get(), &raw)?;
+                }
+                ResolvedSummary::Offline(d) => {
+                    save(db, &s, &bot, s.last_seq.get(), &d)?;
+                }
+            }
         }
         let after = usage(db, &session_id)?;
         require(after.used_tokens < before.used_tokens)?;

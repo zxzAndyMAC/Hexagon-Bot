@@ -275,7 +275,92 @@ pub(super) fn refresh_instructions(
         }
         Ok(())
     })?;
+    let _ = automatic_with_kernel(k, id)?;
     Ok(prompt)
+}
+
+/// Host-level non-transactional automatic compaction entry point (`P0-7`, `INV-ADE-24`).
+///
+/// Inspects session pressure read-only, runs bounded online semantic compaction via `k.providers`
+/// and `k.turn_host` completely outside any SQLite write transaction (sharing the exact same
+/// `background_utility_route` -> active online route selector as `CompactSessionContext`), and
+/// commits via a short CAS write transaction (0 writes on session/Plan drift).
+///
+/// Invoked automatically on cold-start turn/session entry from `refresh_instructions`, and
+/// exported for B4 to wire into `turns/start.rs` (`admit_at`) and
+/// `turns/live/project/completion.rs` (`completed`).
+pub(in crate::transport::wire) fn automatic_with_kernel(
+    k: &Kernel,
+    id: &SessionId,
+) -> Result<bool> {
+    let sid = id.clone();
+    let candidates: Vec<(BotId, u64)> = k.store.db.call(move |db| {
+        if writable(db, &sid).is_err() {
+            return Ok(vec![]);
+        }
+        let Ok(s) = SessionSummary::get(db, &sid) else {
+            return Ok(vec![]);
+        };
+        if s.is_running || s.archived || s.last_seq.get() == 0 {
+            return Ok(vec![]);
+        }
+        let through = s.last_seq.get();
+        let bots = members(db, &s)?;
+        let histories = compact::read_many(db, &s, &bots, through, false)?;
+        let mut due = Vec::new();
+        for (bot_id, history) in bots.into_iter().zip(histories) {
+            if history.is_empty() {
+                continue;
+            }
+            let Ok(b) = Bot::get(db, &bot_id) else {
+                continue;
+            };
+            let Ok(slot) = selected(db, &s, &b) else {
+                continue;
+            };
+            let Ok(l) = limits(db, &slot.backend_id, &slot.model_id) else {
+                continue;
+            };
+            let (u0, mut status) = meter(db, &s, &b, &l, history.conversation(None), 0)?;
+            let working = u0
+                .working_budget_tokens
+                .map_or(l.capacity(), |w| w.get() as u32);
+            let (saved_bytes, _masked_seq) = cache::stage1_mask_savings(
+                db,
+                &s,
+                &bot_id,
+                through,
+                u0.used_tokens.get().min(u64::from(u32::MAX)) as u32,
+                working,
+            )?;
+            if saved_bytes > 0 {
+                let (conv, bytes) = history.conversation(None);
+                status = meter(
+                    db,
+                    &s,
+                    &b,
+                    &l,
+                    (
+                        conv.saturating_sub((saved_bytes / 4) as u64),
+                        bytes.saturating_sub(saved_bytes),
+                    ),
+                    0,
+                )?
+                .1;
+            }
+            if status != Pressure::Healthy {
+                due.push((bot_id, through));
+            }
+        }
+        Ok(due)
+    })?;
+    let mut compacted = false;
+    for (bot_id, through) in candidates {
+        if compact::automatic_with_kernel(k, id, &bot_id, through)? {
+            compacted = true;
+        }
+    }
+    Ok(compacted)
 }
 
 fn instruction_tokens(db: &Connection, id: &SessionId) -> Result<u64> {
