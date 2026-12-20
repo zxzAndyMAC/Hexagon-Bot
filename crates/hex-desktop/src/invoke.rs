@@ -39,6 +39,7 @@ pub(crate) struct Pending {
     cli: Gate,
     connector: Gate,
     voice: Gate,
+    pub(crate) guide: Gate,
     subscribe: Gate,
     unsubscribe: Gate,
 }
@@ -51,6 +52,7 @@ impl Default for Pending {
             cli: Gate::default(),
             connector: Gate::default(),
             voice: Gate::new(4),
+            guide: Gate::new(2),
             subscribe: Gate::new(streams::MAX_STREAMS),
             unsubscribe: Gate::new(streams::MAX_STREAMS),
         }
@@ -515,6 +517,210 @@ async fn open_external_https(
     }
 }
 
+const MAX_GUIDE_ID_BYTES: usize = 128;
+const MAX_GUIDE_CHUNK_BYTES: usize = 4_096;
+const MAX_GUIDE_URLS_PER_FRAME: usize = 8;
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GuideLoginStartArgs {
+    #[serde(alias = "backend_id")]
+    pub backend_id: hex_protocol::BackendId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct GuideLoginStarted {
+    pub session_id: String,
+    pub backend_id: hex_protocol::BackendId,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GuideLoginWriteArgs {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    pub input: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct GuideLoginCloseArgs {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+}
+
+pub(crate) fn probe_backends_frame() -> ClientFrame {
+    ClientFrame::Command {
+        request_id: uuid::Uuid::now_v7().to_string().into(),
+        command: CommandRequest::ProbeAllBackends {
+            include_login_shell_path: true,
+        },
+    }
+}
+
+pub(crate) fn validate_guide_id(raw: &str) -> Result<()> {
+    (v3::id(raw) && raw.len() <= MAX_GUIDE_ID_BYTES)
+        .then_some(())
+        .ok_or_else(invalid)
+}
+
+pub(crate) fn strip_ansi_and_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.next() {
+                Some('[') => {
+                    let _ = chars.by_ref().find(|c| ('@'..='~').contains(c));
+                }
+                Some(kind @ (']' | 'P' | 'X' | '^' | '_')) => {
+                    while let Some(c) = chars.next() {
+                        if (kind == ']' && c == '\x07')
+                            || (c == '\x1b' && chars.next_if_eq(&'\\').is_some())
+                        {
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='/').contains(&next) => {
+                    let _ = chars.by_ref().find(|c| ('0'..='~').contains(c));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.next_if_eq(&'\n').is_some() {
+                out.push('\n');
+            }
+        } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_https_urls(text: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    for token in text.split_whitespace() {
+        let candidate = token
+            .trim_start_matches(['(', '[', '<', '{', '"', '\'', '`'])
+            .trim_end_matches([')', ']', '>', '}', '"', '\'', '`', '.', ',', ';', '!', '?']);
+        if let Ok(parsed) = validate_external_https_url(candidate) {
+            let normalized = parsed.to_string();
+            if !urls.contains(&normalized) {
+                urls.push(normalized);
+                if urls.len() >= MAX_GUIDE_URLS_PER_FRAME {
+                    break;
+                }
+            }
+        }
+    }
+    urls
+}
+
+pub(crate) fn sanitize_guide_buffer(
+    pending: &mut zeroize::Zeroizing<Vec<u8>>,
+    force: bool,
+) -> Vec<(String, Vec<String>)> {
+    let split = match std::str::from_utf8(pending) {
+        Err(e) if !force && e.error_len().is_none() => e.valid_up_to(),
+        _ => pending.len(),
+    };
+    if split == 0 {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&pending[..split]).into_owned();
+    let tail = pending[split..].to_vec();
+    pending.fill(0);
+    pending.clear();
+    pending.extend_from_slice(&tail);
+    let cleaned = strip_ansi_and_controls(&raw);
+    let mut out = Vec::new();
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        let mut end = MAX_GUIDE_CHUNK_BYTES.min(rest.len());
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            break;
+        }
+        let part = &rest[..end];
+        out.push((part.to_owned(), extract_https_urls(part)));
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn emit_guide_event(window: &tauri::WebviewWindow, page: u64, event: events::GuideEvent) {
+    let state = window.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(window, &state, page) {
+        return;
+    }
+    match event {
+        events::GuideEvent::Output(payload) => {
+            if let Ok(audience) = state.listeners.audience(page, events::BACKEND_LOGIN_OUTPUT) {
+                let _ = state.listeners.emit(window, page, &audience, &payload);
+            }
+        }
+        events::GuideEvent::Exit(payload) => {
+            if let Ok(audience) = state.listeners.audience(page, events::BACKEND_LOGIN_EXIT) {
+                let _ = state.listeners.emit(window, page, &audience, &payload);
+            }
+        }
+    }
+}
+
+async fn backend_login_start(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: GuideLoginStartArgs,
+) -> Result<GuideLoginStarted> {
+    validate_guide_id(args.backend_id.as_str())?;
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let peer = state.host.bound().await?;
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let sink_window = view.clone();
+    let sink: events::GuideSink =
+        Arc::new(move |event| emit_guide_event(&sink_window, page, event));
+    state
+        .guide
+        .start_with_peer(page, args.backend_id, peer, sink)
+        .await
+}
+
+fn backend_login_write(
+    view: &tauri::WebviewWindow,
+    page: u64,
+    args: GuideLoginWriteArgs,
+) -> Result<()> {
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(view, &state, page) {
+        return Err(denied());
+    }
+    state
+        .guide
+        .write_session(page, &args.session_id, args.input)
+}
+
+fn backend_login_close(
+    view: &tauri::WebviewWindow,
+    page: u64,
+    args: GuideLoginCloseArgs,
+) -> Result<()> {
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(view, &state, page) {
+        return Err(denied());
+    }
+    state.guide.close_session(page, &args.session_id)
+}
+
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
     let handler: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
         tauri::generate_handler![protocol_version];
@@ -676,6 +882,48 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                 respond(invoke.resolver, interactive.enter(), |_| async move {
                     open_external_https(window, page, args).await
                 })
+            }
+            "hex_backend_login_start" => {
+                let args: GuideLoginStartArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(
+                    invoke.resolver,
+                    state.pending.guide.enter(),
+                    |_| async move { backend_login_start(window, page, args).await },
+                )
+            }
+            "hex_backend_login_write" => {
+                let args: GuideLoginWriteArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(
+                    invoke.resolver,
+                    state.pending.guide.enter(),
+                    |_| async move { backend_login_write(&window, page, args) },
+                )
+            }
+            "hex_backend_login_close" => {
+                let args: GuideLoginCloseArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(
+                    invoke.resolver,
+                    state.pending.guide.enter(),
+                    |_| async move { backend_login_close(&window, page, args) },
+                )
             }
             "hex_read_third_party_notices" => {
                 if empty(body).is_err() {

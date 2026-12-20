@@ -99,6 +99,8 @@ async fn inspect(peer: &Peer, io: &mut UnixStream, id: &BackendId) -> Result<()>
         "claude" => Agent::Claude,
         "opencode" => Agent::OpenCode,
         "devin" => Agent::Devin,
+        "agy" => Agent::Agy,
+        "gemini" => Agent::Gemini,
         _ => return Err(unsupported()),
     };
     let InstallationState::Available {

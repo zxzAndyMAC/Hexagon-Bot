@@ -15,6 +15,30 @@ pub const ATTACHMENTS: &str = "hex://attachments";
 pub const NAVIGATE: &str = "hex://navigate";
 pub const BOUND: &str = "hex://workspace-bound";
 pub const VOICE_LEVEL: &str = "hex://voice-level";
+pub(crate) const BACKEND_LOGIN_OUTPUT: &str = "hex://backend-login-output";
+pub(crate) const BACKEND_LOGIN_EXIT: &str = "hex://backend-login-exit";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendLoginOutputEvent {
+    pub session_id: String,
+    pub backend_id: hex_protocol::BackendId,
+    pub chunk: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendLoginExitEvent {
+    pub session_id: String,
+    pub backend_id: hex_protocol::BackendId,
+    pub reason: &'static str,
+}
+
+pub(crate) enum GuideEvent {
+    Output(BackendLoginOutputEvent),
+    Exit(BackendLoginExitEvent),
+}
+
+pub(crate) type GuideSink = Arc<dyn Fn(GuideEvent) + Send + Sync>;
 
 pub const MAX_LISTENERS: usize = 64;
 type Document = [u32; 4];
@@ -86,6 +110,7 @@ impl Desktop {
         let listeners = self.listeners.0.lock();
         self.streams.navigate();
         self.notifications.retire(self.page());
+        self.guide.close_all();
         let retire = self.listeners.1.lock().map_or(true, |mut ready| {
             ready.page = None;
             ready.ever
@@ -331,10 +356,17 @@ pub(crate) fn feedback(
     .map_err(|_| unavailable())
 }
 
-fn allowed(event: &str, target: &EventTarget) -> bool {
+pub(crate) fn allowed(event: &str, target: &EventTarget) -> bool {
     matches!(
         event,
-        SERVER | BOUND | NAVIGATE | ATTACHMENTS | MEDIA_START | VOICE_LEVEL
+        SERVER
+            | BOUND
+            | NAVIGATE
+            | ATTACHMENTS
+            | MEDIA_START
+            | VOICE_LEVEL
+            | BACKEND_LOGIN_OUTPUT
+            | BACKEND_LOGIN_EXIT
     ) && (target == &EventTarget::Any
         || target == &EventTarget::webview_window("main")
         || target == &EventTarget::labeled("main"))
