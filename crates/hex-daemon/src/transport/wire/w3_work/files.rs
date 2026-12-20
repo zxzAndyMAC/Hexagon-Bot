@@ -3,27 +3,29 @@ use nix::{
     dir::Dir,
     errno::Errno,
     fcntl::{AtFlags, OFlag, openat, renameat},
-    sys::stat::{Mode, SFlag, fstatat},
+    sys::stat::{Mode, SFlag, fstatat, mkdirat},
     unistd::{UnlinkatFlags, linkat, unlinkat},
 };
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Seek, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 const LIMIT: usize = 48 * 1024;
 pub(in crate::transport::wire) const HUNK_LIMIT: usize = 512 * 1024;
-pub(in crate::transport::wire) fn sha(text: &str) -> String {
+pub fn sha(text: &str) -> String {
     hex_core::sha256(text.as_bytes()).to_hex()
 }
 
-pub(in crate::transport::wire) fn check_shield(
-    shield: &hex_core::PrivacyShield,
-    path: &str,
-    is_dir: bool,
-) -> Result<()> {
+pub fn sha_bytes(bytes: &[u8]) -> String {
+    hex_core::sha256(bytes).to_hex()
+}
+
+pub fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
     match shield.evaluate(path, is_dir) {
         hex_core::PrivacyDecision::Allowed => Ok(()),
         hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath) => {
@@ -47,7 +49,7 @@ fn content_bounded(text: &str, limit: usize) -> Result<()> {
 fn content(text: &str) -> Result<()> {
     content_bounded(text, LIMIT)
 }
-pub(in crate::transport::wire) fn validate_rel_path(path: &str) -> Result<()> {
+pub fn validate_rel_path(path: &str) -> Result<()> {
     check_shield(&hex_core::PrivacyShield::absent(), path, false)
 }
 pub(super) fn validate(path: &str, text: &str) -> Result<()> {
@@ -84,7 +86,7 @@ fn open(parent: &File, name: &str, flags: OFlag) -> Result<File> {
 }
 
 #[derive(Clone)]
-pub(in crate::transport::wire) struct Root {
+pub struct Root {
     pub session: SessionId,
     pub scope: WorkspaceScopeId,
     pub generation: String,
@@ -226,7 +228,7 @@ impl Kernel {
 }
 
 impl Root {
-    pub(in crate::transport::wire) fn from_verified(
+    pub fn from_verified(
         session: SessionId,
         scope: WorkspaceScopeId,
         generation: String,
@@ -286,7 +288,7 @@ impl Root {
         Ok(())
     }
     // The open descriptor, not the name checked during selection, pins every ancestor.
-    pub(in crate::transport::wire) fn dir(&self, rel: Option<&str>) -> Result<File> {
+    pub fn dir(&self, rel: Option<&str>) -> Result<File> {
         let mut dir = File::open("/")?;
         for part in self
             .path
@@ -319,17 +321,17 @@ impl Root {
         }
         Ok(dir)
     }
-    pub(in crate::transport::wire) fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
+    pub fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
         validate(path, "")?;
         let (dir, name) = path
             .rsplit_once('/')
             .map_or((None, path), |(dir, n)| (Some(dir), n));
         Ok((self.dir(dir)?, name))
     }
-    pub(in crate::transport::wire) fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &std::path::Path {
         &self.path
     }
-    pub(in crate::transport::wire) fn shield(&self) -> Result<hex_core::PrivacyShield> {
+    pub fn shield(&self) -> Result<hex_core::PrivacyShield> {
         let root_fd = self.dir(None)?;
         Ok(workspace_policy::load_shield_at_dir(&root_fd))
     }
@@ -438,11 +440,56 @@ impl Root {
         self.text_bounded(path, LIMIT)
     }
     pub fn read(self, k: &Kernel, path: String, max: Option<u32>) -> Result<R> {
+        let journal_dir = crate::upgrade::data_root(&k.store.root).join("patch-journals");
         k.store.db.call(move |db| {
             self.check(db)?;
             let shield = self.shield()?;
             check_shield(&shield, &path, false)?;
-            let text = self.text(&path)?;
+            let _lease = self.acquire_write_lease()?;
+            if matches!(
+                self.recover_journal_locked(&journal_dir)?,
+                RecoveryOutcome::PausedConflict { .. }
+            ) {
+                return Err(Error::Stale);
+            }
+            let mut offset = 0u64;
+            let mut assembled = Vec::new();
+            let mut bound_total: Option<u64> = None;
+            let mut bound_sha: Option<String> = None;
+            loop {
+                let QueryResponse::WorkspaceFileChunk {
+                    chunk_base64,
+                    total_bytes,
+                    sha256,
+                    eof,
+                    ..
+                } = self.read_file_chunk_locked(&path, offset, MAX_FILE_CHUNK_BYTES, None)?
+                else {
+                    return Err(Error::Invalid);
+                };
+                valid(total_bytes.get() as usize <= LIMIT)?;
+                match bound_total {
+                    None => bound_total = Some(total_bytes.get()),
+                    Some(prev) if prev != total_bytes.get() => return Err(Error::Stale),
+                    Some(_) => {}
+                }
+                match &bound_sha {
+                    None => bound_sha = Some(sha256.into_inner()),
+                    Some(prev) if prev.as_str() != sha256.as_str() => return Err(Error::Stale),
+                    Some(_) => {}
+                }
+                if !chunk_base64.is_empty() {
+                    let part = crate::assets::chunks::decode_base64(&chunk_base64)?;
+                    assembled.extend_from_slice(&part);
+                    offset = offset.saturating_add(part.len() as u64);
+                }
+                if eof {
+                    break;
+                }
+            }
+            let digest = bound_sha.ok_or(Error::Invalid)?;
+            let text = String::from_utf8(assembled).map_err(|_| Error::Invalid)?;
+            content(&text)?;
             valid(
                 max.is_none_or(|n| n > 0 && text.len() <= n as usize)
                     && json(&text)?.len() + path.len() < MAX_FRAME - 1024,
@@ -450,7 +497,7 @@ impl Root {
             Ok(R::WorkspaceFileContent {
                 file: WorkspaceFileContent {
                     rel_path: path,
-                    sha256: sha(&text).into(),
+                    sha256: digest.into(),
                     size_bytes: safe(text.len() as u64)?,
                     content_utf8: text,
                     truncated: false,
@@ -471,6 +518,7 @@ impl Root {
             .admission
             .try_read()
             .map_err(|_| Error::Denied)?;
+        let journal_dir = crate::upgrade::data_root(&k.store.root).join("patch-journals");
         k.store.db.write(move |db| {
             self.check(db)?;
             context::writable(db, &self.session)?;
@@ -481,6 +529,13 @@ impl Root {
             } else {
                 let shield = self.shield()?;
                 check_shield(&shield, &path, false)?;
+            }
+            let _write_lease = self.acquire_write_lease()?;
+            if matches!(
+                self.recover_journal_locked(&journal_dir)?,
+                RecoveryOutcome::PausedConflict { .. }
+            ) {
+                return Err(Error::Stale);
             }
             let mut lock = expected
                 .as_ref()
@@ -511,12 +566,6 @@ impl Root {
             staged: None,
             limit: LIMIT,
         })
-    }
-    pub(in crate::transport::wire) fn lock_patch_target(
-        &self,
-        path: &str,
-    ) -> Result<(Locked, String)> {
-        self.lock_target(path, None)
     }
     pub(super) fn lock_hunk_target(
         &self,
@@ -654,6 +703,1445 @@ fn contents_bounded(mut file: &File, limit: usize) -> Result<String> {
 }
 fn contents(file: &File) -> Result<String> {
     contents_bounded(file, LIMIT)
+}
+
+// ============================================================================
+// ADE-CORE-P0: Shared Workspace Write Lease, Multi-File Transactional Patch
+// with Crash-Recoverable Journal (`INV-ADE-04`, `INV-ADE-05`), and 2 MiB
+// Chunked IDE Read/Write with CAS Conflict Preservation (`INV-ADE-26`, `INV-ADE-27`).
+// ============================================================================
+
+/// RAII guard holding the per-workspace exclusive write lease shared across
+/// `WriteWorkspaceFile`, `apply_patch` (single & batch), `CommitWorkspaceFileWrite`,
+/// hunk revert, and crash recovery.
+pub struct WorkspaceWriteLeaseGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+fn acquire_workspace_lease_slot(key: &str) -> Result<WorkspaceWriteLeaseGuard> {
+    static SLOTS: OnceLock<Mutex<HashMap<String, &'static Mutex<()>>>> = OnceLock::new();
+    let table = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let slot = {
+        let mut map = table.lock().map_err(|_| Error::Stopped)?;
+        if let Some(&existing) = map.get(key) {
+            existing
+        } else {
+            let leaked: &'static Mutex<()> = Box::leak(Box::new(Mutex::new(())));
+            map.insert(key.to_owned(), leaked);
+            leaked
+        }
+    };
+    let guard = slot.lock().map_err(|_| Error::Stopped)?;
+    Ok(WorkspaceWriteLeaseGuard { _guard: guard })
+}
+
+fn sync_dir_best_effort(dir: &File) -> Result<()> {
+    match dir.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    if let Err(e) = std::fs::create_dir_all(path)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(Error::Io(e));
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Err(Error::Denied);
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn write_atomic_private_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    ensure_private_dir(dir)?;
+    let dir_fd = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(dir)?;
+    let temp = format!(".hex-tmp-{}", fresh());
+    let mut file = open(
+        &dir_fd,
+        &temp,
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
+    )?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    renameat(&dir_fd, temp.as_str(), &dir_fd, name).map_err(|_| {
+        let _ = unlinkat(&dir_fd, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+        Error::Stale
+    })?;
+    sync_dir_best_effort(&dir_fd)?;
+    Ok(dir.join(name))
+}
+
+fn read_optional_file_pinned(
+    parent: &File,
+    name: &str,
+    limit: usize,
+) -> Result<Option<(String, u64, u64)>> {
+    match open(parent, name, OFlag::O_RDONLY) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.nlink() != 1 {
+                return Err(Error::Denied);
+            }
+            let text = contents_bounded(&file, limit)?;
+            Ok(Some((text, meta.dev(), meta.ino())))
+        }
+        Err(Error::Rpc(ErrorCode::NotFound)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_ancestors_shield(shield: &hex_core::PrivacyShield, rel_path: &str) -> Result<()> {
+    if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+        return Err(Error::Denied);
+    }
+    if let Some((parent, _)) = rel_path.rsplit_once('/') {
+        let mut cur = String::new();
+        for seg in parent.split('/') {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            check_shield(shield, &cur, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_protected_patch_path(rel_path: &str) -> bool {
+    rel_path
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".hexignore"))
+}
+
+fn save_conflict_candidate(
+    conflict_dir: &Path,
+    label: &str,
+    rel_path: &str,
+    content: &[u8],
+) -> Result<PathBuf> {
+    let safe_name: String = rel_path
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let filename = format!("conflict-{label}-{safe_name}");
+    write_atomic_private_file(conflict_dir, &filename, content)
+}
+
+/// Single operation inside a multi-file transactional patch batch (`P0-2`, `INV-ADE-05`).
+#[derive(Clone, Debug)]
+pub enum BatchFileOp {
+    Create {
+        rel_path: String,
+        content: String,
+    },
+    Modify {
+        rel_path: String,
+        hunks: Vec<hex_core::patch_engine::PatchHunk>,
+    },
+    Delete {
+        rel_path: String,
+    },
+}
+
+impl BatchFileOp {
+    pub fn rel_path(&self) -> &str {
+        match self {
+            Self::Create { rel_path, .. }
+            | Self::Modify { rel_path, .. }
+            | Self::Delete { rel_path } => rel_path,
+        }
+    }
+}
+
+/// Deterministic crash-injection boundary for testing `INV-ADE-05` recovery.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchCrashPoint {
+    AfterJournalPrepared,
+    MidPublish { after_files: usize },
+    BeforeJournalCleanup,
+}
+
+/// Execution options for `Root::execute_patch_batch`.
+#[derive(Clone, Debug, Default)]
+pub struct BatchExecOptions {
+    pub journal_dir: Option<PathBuf>,
+    #[cfg(test)]
+    pub crash_point: Option<BatchCrashPoint>,
+}
+
+/// Summary of a single applied file within a committed patch batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchAppliedFile {
+    pub rel_path: String,
+    pub op: String,
+    pub sha256: Option<String>,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// Result of a successfully committed multi-file patch batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchCommitResult {
+    pub receipt: String,
+    pub applied_files: Vec<BatchAppliedFile>,
+}
+
+/// Outcome of crash-recovering a workspace patch journal (`INV-ADE-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    Clean,
+    RolledBack,
+    RolledForward,
+    PausedConflict { backups: Vec<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum JournalPhase {
+    Prepared,
+    Publishing,
+    PausedConflict,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct JournalEntry {
+    rel_path: String,
+    op: String,
+    pre_content: Option<String>,
+    pre_sha256: Option<String>,
+    pre_dev_ino: Option<(u64, u64)>,
+    post_content: Option<String>,
+    post_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PatchJournal {
+    receipt: String,
+    workspace_directory: String,
+    phase: JournalPhase,
+    entries: Vec<JournalEntry>,
+    #[serde(default)]
+    conflict_backups: Vec<String>,
+}
+
+fn journal_filename(directory: &str) -> String {
+    let digest = sha(directory);
+    format!("patch-journal-{}.json", &digest[..16])
+}
+
+fn read_journal(journal_dir: &Path, directory: &str) -> Result<Option<PatchJournal>> {
+    let path = journal_dir.join(journal_filename(directory));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if !meta.is_file() || meta.nlink() != 1 || meta.len() > 16 * 1024 * 1024 {
+                return Err(Error::Denied);
+            }
+            let raw = std::fs::read(&path)?;
+            let parsed: PatchJournal = serde_json::from_slice(&raw).map_err(|_| Error::Invalid)?;
+            if parsed.workspace_directory != directory {
+                return Err(Error::Denied);
+            }
+            Ok(Some(parsed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+fn remove_journal(journal_dir: &Path, directory: &str) -> Result<()> {
+    let name = journal_filename(directory);
+    let dir_fd = match File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(journal_dir)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    match unlinkat(&dir_fd, name.as_str(), UnlinkatFlags::NoRemoveDir) {
+        Ok(()) | Err(Errno::ENOENT) => {
+            sync_dir_best_effort(&dir_fd)?;
+            Ok(())
+        }
+        Err(_) => Err(Error::OutcomeUnknown),
+    }
+}
+
+impl Root {
+    /// Acquires the per-workspace exclusive write lease shared by IDE writes,
+    /// multi-file patches, hunk reverts, and crash recovery (`INV-ADE-05`, `INV-ADE-27`).
+    pub fn acquire_write_lease(&self) -> Result<WorkspaceWriteLeaseGuard> {
+        acquire_workspace_lease_slot(&self.directory)
+    }
+
+    /// Walks from the pinned root FD, safely creating missing parent directories
+    /// segment-by-segment with `O_NOFOLLOW` + `PrivacyShield` (`INV-ADE-04`).
+    pub fn ensure_parent_dirs<'a>(
+        &self,
+        rel_path: &'a str,
+        shield: &hex_core::PrivacyShield,
+    ) -> Result<(File, &'a str)> {
+        validate_rel_path(rel_path)?;
+        if is_protected_patch_path(rel_path) {
+            return Err(Error::Denied);
+        }
+        check_ancestors_shield(shield, rel_path)?;
+        check_shield(shield, rel_path, false)?;
+        let (parent_rel, file_name) = rel_path
+            .rsplit_once('/')
+            .map_or((None, rel_path), |(d, n)| (Some(d), n));
+        let mut cur = self.dir(None)?;
+        if let Some(dir_rel) = parent_rel {
+            let mut accum = String::new();
+            for seg in dir_rel.split('/') {
+                if !accum.is_empty() {
+                    accum.push('/');
+                }
+                accum.push_str(seg);
+                check_shield(shield, &accum, true)?;
+                match open(&cur, seg, OFlag::O_DIRECTORY) {
+                    Ok(next) => cur = next,
+                    Err(Error::Rpc(ErrorCode::NotFound)) => {
+                        match mkdirat(&cur, seg, Mode::from_bits_truncate(0o755)) {
+                            Ok(()) | Err(Errno::EEXIST) => {}
+                            Err(_) => return Err(Error::Denied),
+                        }
+                        sync_dir_best_effort(&cur)?;
+                        cur = open(&cur, seg, OFlag::O_DIRECTORY)?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok((cur, file_name))
+    }
+
+    fn inspect_live_state(
+        &self,
+        rel_path: &str,
+        limit: usize,
+    ) -> Result<Option<(String, u64, u64)>> {
+        let (parent_rel, file_name) = rel_path
+            .rsplit_once('/')
+            .map_or((None, rel_path), |(d, n)| (Some(d), n));
+        let parent_fd = match self.dir(parent_rel) {
+            Ok(fd) => fd,
+            Err(Error::Rpc(ErrorCode::NotFound)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        read_optional_file_pinned(&parent_fd, file_name, limit)
+    }
+
+    /// Reads a managed workspace file under ONE unified lease + idempotent recovery (`INV-ADE-05`).
+    pub fn read_managed_text(&self, rel_path: &str, journal_dir: &Path) -> Result<Option<String>> {
+        let _lease = self.acquire_write_lease()?;
+        if matches!(
+            self.recover_journal_locked(journal_dir)?,
+            RecoveryOutcome::PausedConflict { .. }
+        ) {
+            return Err(Error::Stale);
+        }
+        let shield = self.shield()?;
+        check_ancestors_shield(&shield, rel_path)?;
+        check_shield(&shield, rel_path, false)?;
+        Ok(self
+            .inspect_live_state(rel_path, HUNK_LIMIT)?
+            .map(|(t, _, _)| t))
+    }
+
+    /// Idempotent crash recovery for a workspace patch journal (`INV-ADE-05`).
+    #[cfg(test)]
+    pub fn recover_patch_journal(&self, journal_dir: &Path) -> Result<RecoveryOutcome> {
+        let _lease = self.acquire_write_lease()?;
+        self.recover_journal_locked(journal_dir)
+    }
+
+    fn recover_journal_locked(&self, journal_dir: &Path) -> Result<RecoveryOutcome> {
+        let Some(mut journal) = read_journal(journal_dir, &self.directory)? else {
+            return Ok(RecoveryOutcome::Clean);
+        };
+        if journal.phase == JournalPhase::PausedConflict {
+            return Ok(RecoveryOutcome::PausedConflict {
+                backups: journal.conflict_backups,
+            });
+        }
+        if journal.phase == JournalPhase::Prepared {
+            remove_journal(journal_dir, &self.directory)?;
+            return Ok(RecoveryOutcome::RolledBack);
+        }
+        let shield = self.shield()?;
+        let mut any_post = false;
+        let mut drift_indices = Vec::new();
+        let mut need_publish = Vec::new();
+        for (idx, entry) in journal.entries.iter().enumerate() {
+            let live = self.inspect_live_state(&entry.rel_path, HUNK_LIMIT)?;
+            let live_sha = live.as_ref().map(|(t, _, _)| sha(t));
+            let matches_pre = live_sha == entry.pre_sha256;
+            let matches_post = live_sha == entry.post_sha256;
+            if matches_post {
+                any_post = true;
+            } else if matches_pre {
+                need_publish.push(idx);
+            } else {
+                drift_indices.push(idx);
+            }
+        }
+        if !drift_indices.is_empty() {
+            let mut backups = journal.conflict_backups.clone();
+            for idx in drift_indices {
+                let entry = &journal.entries[idx];
+                if let Some(post) = &entry.post_content {
+                    let saved = save_conflict_candidate(
+                        journal_dir,
+                        &journal.receipt[..12],
+                        &entry.rel_path,
+                        post.as_bytes(),
+                    )?;
+                    let s = saved.to_string_lossy().into_owned();
+                    if !backups.contains(&s) {
+                        backups.push(s);
+                    }
+                }
+            }
+            journal.phase = JournalPhase::PausedConflict;
+            journal.conflict_backups = backups.clone();
+            let raw = serde_json::to_vec(&journal).map_err(|_| Error::Invalid)?;
+            write_atomic_private_file(journal_dir, &journal_filename(&self.directory), &raw)?;
+            return Ok(RecoveryOutcome::PausedConflict { backups });
+        }
+        if !any_post {
+            remove_journal(journal_dir, &self.directory)?;
+            return Ok(RecoveryOutcome::RolledBack);
+        }
+        for idx in need_publish {
+            let entry = &journal.entries[idx];
+            self.publish_journal_entry(&shield, entry)?;
+        }
+        remove_journal(journal_dir, &self.directory)?;
+        Ok(RecoveryOutcome::RolledForward)
+    }
+
+    fn publish_journal_entry(
+        &self,
+        shield: &hex_core::PrivacyShield,
+        entry: &JournalEntry,
+    ) -> Result<()> {
+        match entry.op.as_str() {
+            "create" => {
+                let text = entry.post_content.as_deref().ok_or(Error::Invalid)?;
+                let (parent, name) = self.ensure_parent_dirs(&entry.rel_path, shield)?;
+                let temp = format!(".hex-batch-{}", fresh());
+                let mut f = open(
+                    &parent,
+                    &temp,
+                    OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
+                )?;
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                let linked = linkat(&parent, temp.as_str(), &parent, name, AtFlags::empty());
+                let _ = unlinkat(&parent, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+                linked.map_err(|_| Error::Stale)?;
+                sync_dir_best_effort(&parent)?;
+            }
+            "modify" => {
+                let text = entry.post_content.as_deref().ok_or(Error::Invalid)?;
+                let (parent, name) = self.parent(&entry.rel_path)?;
+                let temp = format!(".hex-batch-{}", fresh());
+                let mut f = open(
+                    &parent,
+                    &temp,
+                    OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
+                )?;
+                if let Ok(existing) = open(&parent, name, OFlag::O_RDONLY)
+                    && let Ok(meta) = existing.metadata()
+                {
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777));
+                }
+                f.write_all(text.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                if renameat(&parent, temp.as_str(), &parent, name).is_err() {
+                    let _ = unlinkat(&parent, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+                    return Err(Error::Stale);
+                }
+                sync_dir_best_effort(&parent)?;
+            }
+            "delete" => {
+                let (parent, name) = self.parent(&entry.rel_path)?;
+                let st = fstatat(&parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(|_| Error::Stale)?;
+                let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
+                if kind != SFlag::S_IFREG || st.st_nlink != 1 {
+                    return Err(Error::Denied);
+                }
+                unlinkat(&parent, name, UnlinkatFlags::NoRemoveDir).map_err(|_| Error::Stale)?;
+                sync_dir_best_effort(&parent)?;
+            }
+            _ => return Err(Error::Invalid),
+        }
+        Ok(())
+    }
+
+    /// Executes a transactional multi-file patch batch (`create` / `modify` / `delete`,
+    /// `1..=16` files) with full-batch preflight, shared exclusive write lease,
+    /// crash-recoverable journal, and external-conflict preservation (`INV-ADE-04`, `INV-ADE-05`).
+    pub fn execute_patch_batch(
+        &self,
+        mode: hex_core::SessionPermissionMode,
+        approval: hex_core::patch_engine::PatchApproval,
+        redactor: &hex_core::SecretRedactor,
+        ops: &[BatchFileOp],
+        opts: &BatchExecOptions,
+    ) -> Result<BatchCommitResult> {
+        if mode == hex_core::SessionPermissionMode::ReadOnlyPlan {
+            return Err(Error::Denied);
+        }
+        if ops.is_empty() || ops.len() > hex_core::patch_engine::MAX_PATCH_FILES {
+            return Err(Error::Invalid);
+        }
+        let shield = self.shield()?;
+        if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
+            return Err(Error::Denied);
+        }
+        // Phase 0: Full-batch preflight BEFORE any mutation or lease acquisition.
+        let mut pre_snapshots: Vec<Option<(String, u64, u64)>> = Vec::with_capacity(ops.len());
+        for op in ops {
+            let rel = op.rel_path();
+            validate_rel_path(rel)?;
+            if is_protected_patch_path(rel) {
+                return Err(Error::Denied);
+            }
+            check_ancestors_shield(&shield, rel)?;
+            check_shield(&shield, rel, false)?;
+            let live = self.inspect_live_state(rel, HUNK_LIMIT)?;
+            match op {
+                BatchFileOp::Create { content, .. } => {
+                    if live.is_some() {
+                        return Err(Error::Stale);
+                    }
+                    content_bounded(content, HUNK_LIMIT)?;
+                }
+                BatchFileOp::Modify { .. } => {
+                    if live.is_none() {
+                        return Err(Error::Rpc(ErrorCode::NotFound));
+                    }
+                }
+                BatchFileOp::Delete { .. } => {
+                    if live.is_none() {
+                        return Err(Error::Rpc(ErrorCode::NotFound));
+                    }
+                }
+            }
+            pre_snapshots.push(live);
+        }
+        let patch_files: Vec<hex_core::patch_engine::PatchFile<'_>> = ops
+            .iter()
+            .zip(pre_snapshots.iter())
+            .map(|(op, snap)| {
+                let current = snap.as_ref().map(|(t, _, _)| t.as_str());
+                let patch_op = match op {
+                    BatchFileOp::Create { content, .. } => {
+                        hex_core::patch_engine::PatchOp::Create(content.as_str())
+                    }
+                    BatchFileOp::Modify { hunks, .. } => hex_core::patch_engine::PatchOp::Modify {
+                        base: current.unwrap_or(""),
+                        hunks: hunks.as_slice(),
+                    },
+                    BatchFileOp::Delete { .. } => hex_core::patch_engine::PatchOp::Delete {
+                        base: current.unwrap_or(""),
+                    },
+                };
+                hex_core::patch_engine::PatchFile {
+                    path: op.rel_path(),
+                    op: patch_op,
+                    current,
+                    approval,
+                }
+            })
+            .collect();
+        let prepared = hex_core::patch_engine::preflight_patch_batch(
+            mode,
+            &shield,
+            redactor,
+            &patch_files,
+            None,
+        )
+        .map_err(|e| match e {
+            hex_core::patch_engine::BatchError::Permission
+            | hex_core::patch_engine::BatchError::Privacy(_)
+            | hex_core::patch_engine::BatchError::ProtectedPath => Error::Denied,
+            hex_core::patch_engine::BatchError::Conflict => Error::Stale,
+            _ => Error::Invalid,
+        })?;
+        for ch in &prepared.changes {
+            if let Some(text) = &ch.content
+                && text.len() > HUNK_LIMIT
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        let receipt_hex = prepared.receipt.to_hex();
+        let journal_dir = opts
+            .journal_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("hex-patch-journals"));
+        ensure_private_dir(&journal_dir)?;
+
+        // Phase 1: Acquire shared exclusive workspace write lease & verify no prior conflict.
+        let _lease = self.acquire_write_lease()?;
+        if matches!(
+            self.recover_journal_locked(&journal_dir)?,
+            RecoveryOutcome::PausedConflict { .. }
+        ) {
+            return Err(Error::Stale);
+        }
+
+        // Re-verify live states under lease before journaling.
+        let mut entries = Vec::with_capacity(ops.len());
+        let mut applied_files = Vec::with_capacity(ops.len());
+        for (idx, op) in ops.iter().enumerate() {
+            let rel = op.rel_path();
+            let live = self.inspect_live_state(rel, HUNK_LIMIT)?;
+            let expected_pre = pre_snapshots[idx].as_ref().map(|(t, _, _)| t.as_str());
+            if live.as_ref().map(|(t, _, _)| t.as_str()) != expected_pre {
+                if let Some(ch) = prepared.changes.iter().find(|c| c.path == rel)
+                    && let Some(post) = &ch.content
+                {
+                    let _ = save_conflict_candidate(
+                        &journal_dir,
+                        &receipt_hex[..12],
+                        rel,
+                        post.as_bytes(),
+                    );
+                }
+                return Err(Error::Stale);
+            }
+            let post_content = prepared
+                .changes
+                .iter()
+                .find(|c| c.path == rel)
+                .map(|c| c.content.clone())
+                .unwrap_or_else(|| match op {
+                    BatchFileOp::Create { content, .. } => Some(content.clone()),
+                    BatchFileOp::Modify { .. } => expected_pre.map(str::to_owned),
+                    BatchFileOp::Delete { .. } => None,
+                });
+            let (op_name, added, removed) = match op {
+                BatchFileOp::Create { content, .. } => {
+                    ("create", content.lines().count() as u32, 0)
+                }
+                BatchFileOp::Modify { hunks, .. } => {
+                    let mut a = 0u32;
+                    let mut r = 0u32;
+                    for h in hunks {
+                        let common = h
+                            .old_lines
+                            .iter()
+                            .filter(|l| h.new_lines.contains(l))
+                            .count();
+                        a = a.saturating_add(h.new_lines.len().saturating_sub(common) as u32);
+                        r = r.saturating_add(h.old_lines.len().saturating_sub(common) as u32);
+                    }
+                    ("modify", a, r)
+                }
+                BatchFileOp::Delete { .. } => (
+                    "delete",
+                    0,
+                    expected_pre.map_or(0, |t| t.lines().count() as u32),
+                ),
+            };
+            let post_sha256 = post_content.as_deref().map(sha);
+            entries.push(JournalEntry {
+                rel_path: rel.to_owned(),
+                op: op_name.to_owned(),
+                pre_content: live.as_ref().map(|(t, _, _)| t.clone()),
+                pre_sha256: live.as_ref().map(|(t, _, _)| sha(t)),
+                pre_dev_ino: live.as_ref().map(|(_, d, i)| (*d, *i)),
+                post_content,
+                post_sha256: post_sha256.clone(),
+            });
+            applied_files.push(BatchAppliedFile {
+                rel_path: rel.to_owned(),
+                op: op_name.to_owned(),
+                sha256: post_sha256,
+                added,
+                removed,
+            });
+        }
+
+        // Phase 2: Persist crash-recoverable Prepared journal.
+        let mut journal = PatchJournal {
+            receipt: receipt_hex.clone(),
+            workspace_directory: self.directory.clone(),
+            phase: JournalPhase::Prepared,
+            entries,
+            conflict_backups: Vec::new(),
+        };
+        let j_name = journal_filename(&self.directory);
+        let raw = serde_json::to_vec(&journal).map_err(|_| Error::Invalid)?;
+        write_atomic_private_file(&journal_dir, &j_name, &raw)?;
+        #[cfg(test)]
+        if opts.crash_point == Some(BatchCrashPoint::AfterJournalPrepared) {
+            return Err(Error::OutcomeUnknown);
+        }
+
+        // Phase 3: Advance journal to Publishing & publish atomically.
+        journal.phase = JournalPhase::Publishing;
+        let raw_pub = serde_json::to_vec(&journal).map_err(|_| Error::Invalid)?;
+        write_atomic_private_file(&journal_dir, &j_name, &raw_pub)?;
+
+        let mut published_idx = 0usize;
+        for entry in &journal.entries {
+            // Re-verify target right before publishing each entry.
+            let live = self.inspect_live_state(&entry.rel_path, HUNK_LIMIT)?;
+            let live_sha = live.as_ref().map(|(t, _, _)| sha(t));
+            let live_dev_ino = live.as_ref().map(|(_, d, i)| (*d, *i));
+            if live_sha != entry.pre_sha256 || live_dev_ino != entry.pre_dev_ino {
+                if let Some(post) = &entry.post_content {
+                    let saved = save_conflict_candidate(
+                        &journal_dir,
+                        &receipt_hex[..12],
+                        &entry.rel_path,
+                        post.as_bytes(),
+                    )?;
+                    journal
+                        .conflict_backups
+                        .push(saved.to_string_lossy().into_owned());
+                }
+                journal.phase = JournalPhase::PausedConflict;
+                let raw_c = serde_json::to_vec(&journal).map_err(|_| Error::Invalid)?;
+                let _ = write_atomic_private_file(&journal_dir, &j_name, &raw_c);
+                return Err(Error::Stale);
+            }
+            self.publish_journal_entry(&shield, entry)?;
+            published_idx += 1;
+            #[cfg(test)]
+            if let Some(BatchCrashPoint::MidPublish { after_files }) = opts.crash_point
+                && published_idx == after_files
+            {
+                return Err(Error::OutcomeUnknown);
+            }
+        }
+        let _ = published_idx;
+        #[cfg(test)]
+        if opts.crash_point == Some(BatchCrashPoint::BeforeJournalCleanup) {
+            return Err(Error::OutcomeUnknown);
+        }
+
+        // Phase 4: Remove journal on commit completion.
+        remove_journal(&journal_dir, &self.directory)?;
+        Ok(BatchCommitResult {
+            receipt: receipt_hex,
+            applied_files,
+        })
+    }
+
+    /// Reads a bounded chunk (`max_bytes <= 32 KiB`, file `<= 2 MiB`) from a bound workspace
+    /// file under the unified workspace lease with snapshot consistency (`P0-10`, `INV-ADE-05, 26`).
+    #[cfg(test)]
+    pub fn read_file_chunk(
+        &self,
+        rel_path: &str,
+        offset_bytes: u64,
+        max_bytes: u32,
+    ) -> Result<QueryResponse> {
+        self.read_file_chunk_with_journal_for_reader(
+            uuid::Uuid::nil(),
+            rel_path,
+            offset_bytes,
+            max_bytes,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn read_file_chunk_for_reader(
+        &self,
+        reader_id: uuid::Uuid,
+        rel_path: &str,
+        offset_bytes: u64,
+        max_bytes: u32,
+    ) -> Result<QueryResponse> {
+        self.read_file_chunk_with_journal_for_reader(
+            reader_id,
+            rel_path,
+            offset_bytes,
+            max_bytes,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn read_file_chunk_with_journal(
+        &self,
+        rel_path: &str,
+        offset_bytes: u64,
+        max_bytes: u32,
+        journal_dir: Option<&Path>,
+    ) -> Result<QueryResponse> {
+        self.read_file_chunk_with_journal_for_reader(
+            uuid::Uuid::nil(),
+            rel_path,
+            offset_bytes,
+            max_bytes,
+            journal_dir,
+        )
+    }
+
+    pub fn read_file_chunk_with_journal_for_reader(
+        &self,
+        reader_id: uuid::Uuid,
+        rel_path: &str,
+        offset_bytes: u64,
+        max_bytes: u32,
+        journal_dir: Option<&Path>,
+    ) -> Result<QueryResponse> {
+        let _lease = self.acquire_write_lease()?;
+        if let Some(dir) = journal_dir
+            && matches!(
+                self.recover_journal_locked(dir)?,
+                RecoveryOutcome::PausedConflict { .. }
+            )
+        {
+            return Err(Error::Stale);
+        }
+        self.read_file_chunk_locked(rel_path, offset_bytes, max_bytes, Some(reader_id))
+    }
+
+    fn read_file_chunk_locked(
+        &self,
+        rel_path: &str,
+        offset_bytes: u64,
+        max_bytes: u32,
+        track_reader: Option<uuid::Uuid>,
+    ) -> Result<QueryResponse> {
+        validate_rel_path(rel_path)?;
+        valid((1..=MAX_FILE_CHUNK_BYTES).contains(&max_bytes))?;
+        let shield = self.shield()?;
+        check_ancestors_shield(&shield, rel_path)?;
+        check_shield(&shield, rel_path, false)?;
+        let (parent, name) = self.parent(rel_path)?;
+        let mut file = open(&parent, name, OFlag::O_RDONLY)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(Error::Denied);
+        }
+        let total = meta.len();
+        if total > MAX_CHUNKED_FILE_BYTES || offset_bytes > total {
+            return Err(Error::Invalid);
+        }
+        let mut full = Vec::with_capacity(total as usize);
+        (&mut file)
+            .take(MAX_CHUNKED_FILE_BYTES + 1)
+            .read_to_end(&mut full)?;
+        if full.len() as u64 != total || full.len() as u64 > MAX_CHUNKED_FILE_BYTES {
+            return Err(Error::Invalid);
+        }
+        let full_text = std::str::from_utf8(&full).map_err(|_| Error::Invalid)?;
+        inspect(full_text)?;
+        let digest = sha_bytes(&full);
+        let start = usize::try_from(offset_bytes).map_err(|_| Error::Invalid)?;
+        let end = (start.saturating_add(max_bytes as usize)).min(full.len());
+        let eof = end == full.len();
+        if let Some(reader_id) = track_reader {
+            shared_chunked_uploads().verify_or_bind_read_snapshot(
+                ReadSnapshotKey {
+                    reader_id,
+                    session_id: self.session.clone(),
+                    scope_id: self.scope.clone(),
+                    rel_path: rel_path.to_owned(),
+                },
+                offset_bytes,
+                ReadSnapshot {
+                    total_bytes: total,
+                    sha256: digest.clone(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                },
+                eof,
+            )?;
+        }
+        let slice = &full[start..end];
+        let chunk_base64 = if slice.is_empty() {
+            String::new()
+        } else {
+            crate::assets::chunks::base64(slice)?
+        };
+        let resp = QueryResponse::WorkspaceFileChunk {
+            session_id: self.session.clone(),
+            workspace_scope_id: self.scope.clone(),
+            rel_path: rel_path.to_owned(),
+            chunk_base64,
+            offset_bytes: safe(offset_bytes)?,
+            chunk_bytes: slice.len() as u32,
+            total_bytes: safe(total)?,
+            sha256: Sha256Hex::new(digest),
+            eof,
+        };
+        let probe_frame = ServerFrame::QueryResult {
+            request_id: RequestId::new("r".repeat(64)),
+            result: resp.clone(),
+        };
+        validate_uds_frame_size(&probe_frame)?;
+        Ok(resp)
+    }
+}
+
+/// Orthogonal wire entry point for `Q::ReadWorkspaceFileChunk` dispatched from `wire/mod.rs` (`P0-10`).
+pub(in crate::transport::wire) fn chunked_query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
+    let Q::ReadWorkspaceFileChunk {
+        session_id,
+        workspace_scope_id,
+        rel_path,
+        offset_bytes,
+        max_bytes,
+    } = q
+    else {
+        return Err(Error::Invalid);
+    };
+    let root = Root::load(k, s, session_id, workspace_scope_id)?;
+    let r_chk = root.clone();
+    k.store.db.call(move |db| r_chk.check(db))?;
+    let journal_dir = crate::upgrade::data_root(&k.store.root).join("patch-journals");
+    root.read_file_chunk_with_journal_for_reader(
+        s.subject(),
+        &rel_path,
+        offset_bytes.get(),
+        max_bytes,
+        Some(&journal_dir),
+    )
+}
+
+/// Orthogonal wire entry point for three-phase 2 MiB IDE writes dispatched from `wire/mod.rs` (`P0-10`).
+pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C) -> Result<A> {
+    match c {
+        C::BeginWorkspaceFileWrite {
+            session_id,
+            workspace_scope_id,
+            rel_path,
+            total_bytes,
+            expected_sha256,
+        } => {
+            let root = Root::load(k, s, session_id.clone(), workspace_scope_id)?;
+            let check_root = root.clone();
+            let check_sid = session_id.clone();
+            k.store.db.call(move |db| {
+                check_root.check(db)?;
+                context::writable(db, &check_sid)?;
+                if SessionSummary::get(db, &check_sid)?.permission_mode
+                    == SessionPermissionMode::ReadOnlyPlan
+                {
+                    return Err(Error::Denied);
+                }
+                Ok(())
+            })?;
+            shared_chunked_uploads().begin(
+                session_id,
+                &root,
+                &rel_path,
+                total_bytes.get(),
+                expected_sha256,
+                now()?.get(),
+            )
+        }
+        C::AppendWorkspaceFileChunk {
+            session_id,
+            upload_id,
+            offset_bytes,
+            chunk_base64,
+        } => {
+            let sid_chk = session_id.clone();
+            k.store.db.call(move |db| {
+                context::writable(db, &sid_chk)?;
+                if SessionSummary::get(db, &sid_chk)?.permission_mode
+                    == SessionPermissionMode::ReadOnlyPlan
+                {
+                    return Err(Error::Denied);
+                }
+                Ok(())
+            })?;
+            shared_chunked_uploads().append(
+                &session_id,
+                &upload_id,
+                offset_bytes.get(),
+                &chunk_base64,
+                now()?.get(),
+            )
+        }
+        C::CommitWorkspaceFileWrite {
+            session_id,
+            upload_id,
+            expected_sha256,
+            content_sha256,
+        } => {
+            let _admission = k
+                .store
+                .scm
+                .admission
+                .try_read()
+                .map_err(|_| Error::Denied)?;
+            let sid_lookup = session_id.clone();
+            let scope = k.store.db.call(move |db| {
+                context::writable(db, &sid_lookup)?;
+                let sum = SessionSummary::get(db, &sid_lookup)?;
+                if sum.permission_mode == SessionPermissionMode::ReadOnlyPlan {
+                    return Err(Error::Denied);
+                }
+                sum.workspace.scope_id().cloned().ok_or(Error::Denied)
+            })?;
+            let root = Root::load(k, s, session_id.clone(), scope)?;
+            let r_chk = root.clone();
+            k.store.db.call(move |db| r_chk.check(db))?;
+            let conflict_dir = crate::upgrade::data_root(&k.store.root).join("ide-conflicts");
+            shared_chunked_uploads().commit_with_conflict_dir(ChunkedCommitRequest {
+                session_id: &session_id,
+                root: &root,
+                upload_id: &upload_id,
+                expected_sha256,
+                content_sha256: &content_sha256,
+                conflict_dir: &conflict_dir,
+                now_ms: now()?.get(),
+            })
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+/// Validates that a serialized server wire frame does not exceed `MAX_UDS_FRAME_BYTES` (`65,536 B`).
+pub fn validate_uds_frame_size(frame: &ServerFrame) -> Result<usize> {
+    let len = serde_json::to_vec(frame).map_err(|_| Error::Invalid)?.len();
+    if len > MAX_UDS_FRAME_BYTES {
+        return Err(Error::Rpc(ErrorCode::InvalidFrame));
+    }
+    Ok(len)
+}
+
+const MAX_STAGED_UPLOADS: usize = 8;
+const MAX_TOTAL_STAGED_BYTES: u64 = 4 * 1024 * 1024;
+const UPLOAD_TTL_MS: u64 = 300_000;
+
+struct StagedUpload {
+    session_id: SessionId,
+    scope_id: WorkspaceScopeId,
+    directory: String,
+    rel_path: String,
+    expected_sha256: Option<Sha256Hex>,
+    total_bytes: u64,
+    next_offset: u64,
+    expires_at_ms: u64,
+    buffer: Vec<u8>,
+}
+
+/// Bounded session-bound staging store for three-phase 2 MiB IDE chunked writes
+/// (`BeginWorkspaceFileWrite` -> `AppendWorkspaceFileChunk` -> `CommitWorkspaceFileWrite`).
+#[derive(Default)]
+pub struct ChunkedUploadStore {
+    inner: Mutex<ChunkedUploadState>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ReadSnapshotKey {
+    reader_id: uuid::Uuid,
+    session_id: SessionId,
+    scope_id: WorkspaceScopeId,
+    rel_path: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReadSnapshot {
+    total_bytes: u64,
+    sha256: String,
+    dev: u64,
+    ino: u64,
+}
+
+const MAX_READ_SNAPSHOTS: usize = 128;
+
+#[derive(Default)]
+struct ChunkedUploadState {
+    uploads: HashMap<WorkspaceUploadId, StagedUpload>,
+    conflict_backups: HashMap<WorkspaceUploadId, PathBuf>,
+    read_snapshots: HashMap<ReadSnapshotKey, ReadSnapshot>,
+}
+
+/// Shared process-wide chunked upload store consumable by B4 `transport/wire/mod.rs`.
+pub fn shared_chunked_uploads() -> &'static ChunkedUploadStore {
+    static STORE: OnceLock<ChunkedUploadStore> = OnceLock::new();
+    STORE.get_or_init(ChunkedUploadStore::default)
+}
+
+/// Parameters for committing a staged 2 MiB chunked IDE file write (`INV-ADE-26`, `INV-ADE-27`).
+pub struct ChunkedCommitRequest<'a> {
+    pub session_id: &'a SessionId,
+    pub root: &'a Root,
+    pub upload_id: &'a WorkspaceUploadId,
+    pub expected_sha256: Option<Sha256Hex>,
+    pub content_sha256: &'a Sha256Hex,
+    pub conflict_dir: &'a Path,
+    pub now_ms: u64,
+}
+
+impl ChunkedUploadStore {
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[cfg(test)]
+    pub fn active_count(&self) -> usize {
+        self.inner.lock().map_or(0, |s| s.uploads.len())
+    }
+
+    pub fn cleanup_session(&self, session_id: &SessionId) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.uploads.retain(|_, u| &u.session_id != session_id);
+            state
+                .read_snapshots
+                .retain(|k, _| &k.session_id != session_id);
+        }
+    }
+
+    pub fn cleanup_workspace(&self, scope_id: &WorkspaceScopeId) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.uploads.retain(|_, u| &u.scope_id != scope_id);
+            state.read_snapshots.retain(|k, _| &k.scope_id != scope_id);
+        }
+    }
+
+    fn verify_or_bind_read_snapshot(
+        &self,
+        key: ReadSnapshotKey,
+        offset_bytes: u64,
+        current: ReadSnapshot,
+        eof: bool,
+    ) -> Result<()> {
+        let mut state = self.inner.lock().map_err(|_| Error::Stopped)?;
+        if offset_bytes == 0 {
+            if eof {
+                state.read_snapshots.remove(&key);
+            } else {
+                if state.read_snapshots.len() >= MAX_READ_SNAPSHOTS
+                    && !state.read_snapshots.contains_key(&key)
+                {
+                    state.read_snapshots.clear();
+                }
+                state.read_snapshots.insert(key, current);
+            }
+            return Ok(());
+        }
+        // Fail-closed (`INV-ADE-26`): any `offset > 0` read MUST match an active snapshot
+        // bound by this reader at `offset == 0`. Missing (never bound, EOF-cleaned, or
+        // capacity-evicted) or drifted snapshots MUST fail closed with `Error::Stale`.
+        let Some(bound) = state.read_snapshots.get(&key) else {
+            return Err(Error::Stale);
+        };
+        if *bound != current {
+            state.read_snapshots.remove(&key);
+            return Err(Error::Stale);
+        }
+        if eof {
+            state.read_snapshots.remove(&key);
+        }
+        Ok(())
+    }
+
+    pub fn purge_expired(&self, now_ms: u64) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.uploads.retain(|_, u| u.expires_at_ms > now_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn conflict_backup_for(&self, upload_id: &WorkspaceUploadId) -> Option<PathBuf> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|s| s.conflict_backups.get(upload_id).cloned())
+    }
+
+    pub fn begin(
+        &self,
+        session_id: SessionId,
+        root: &Root,
+        rel_path: &str,
+        total_bytes: u64,
+        expected_sha256: Option<Sha256Hex>,
+        now_ms: u64,
+    ) -> Result<CommandResponse> {
+        if root.session != session_id {
+            return Err(Error::Denied);
+        }
+        if total_bytes > MAX_CHUNKED_FILE_BYTES {
+            return Err(Error::Invalid);
+        }
+        validate_rel_path(rel_path)?;
+        if rel_path == ".hexignore"
+            || rel_path
+                .split('/')
+                .any(|seg| seg.eq_ignore_ascii_case(".git"))
+        {
+            return Err(Error::Denied);
+        }
+        let shield = root.shield()?;
+        check_ancestors_shield(&shield, rel_path)?;
+        check_shield(&shield, rel_path, false)?;
+
+        let mut state = self.inner.lock().map_err(|_| Error::Stopped)?;
+        state.uploads.retain(|_, u| u.expires_at_ms > now_ms);
+        let staged_total: u64 = state.uploads.values().map(|u| u.total_bytes).sum();
+        if state.uploads.len() >= MAX_STAGED_UPLOADS
+            || staged_total.saturating_add(total_bytes) > MAX_TOTAL_STAGED_BYTES
+        {
+            return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+        }
+        let upload_id = WorkspaceUploadId::new(fresh());
+        let expires_at_ms = now_ms.saturating_add(UPLOAD_TTL_MS);
+        state.uploads.insert(
+            upload_id.clone(),
+            StagedUpload {
+                session_id,
+                scope_id: root.scope.clone(),
+                directory: root.directory.clone(),
+                rel_path: rel_path.to_owned(),
+                expected_sha256,
+                total_bytes,
+                next_offset: 0,
+                expires_at_ms,
+                buffer: Vec::with_capacity(total_bytes.min(65_536) as usize),
+            },
+        );
+        Ok(CommandResponse::WorkspaceFileWriteBegun {
+            upload_id,
+            max_chunk_bytes: MAX_FILE_CHUNK_BYTES,
+            expires_at_ms: safe(expires_at_ms)?,
+        })
+    }
+
+    pub fn append(
+        &self,
+        session_id: &SessionId,
+        upload_id: &WorkspaceUploadId,
+        offset_bytes: u64,
+        chunk_base64: &str,
+        now_ms: u64,
+    ) -> Result<CommandResponse> {
+        if chunk_base64.is_empty() || chunk_base64.len() > MAX_FILE_CHUNK_BASE64_BYTES {
+            return Err(Error::Invalid);
+        }
+        let decoded = crate::assets::chunks::decode_base64(chunk_base64)?;
+        if decoded.is_empty() || decoded.len() as u32 > MAX_FILE_CHUNK_BYTES {
+            return Err(Error::Invalid);
+        }
+        let mut state = self.inner.lock().map_err(|_| Error::Stopped)?;
+        state.uploads.retain(|_, u| u.expires_at_ms > now_ms);
+        let upload = state
+            .uploads
+            .get_mut(upload_id)
+            .ok_or(Error::Rpc(ErrorCode::NotFound))?;
+        if &upload.session_id != session_id {
+            return Err(Error::Denied);
+        }
+        if offset_bytes != upload.next_offset {
+            return Err(Error::Invalid);
+        }
+        let new_end = upload
+            .next_offset
+            .checked_add(decoded.len() as u64)
+            .ok_or(Error::Invalid)?;
+        if new_end > upload.total_bytes {
+            return Err(Error::Invalid);
+        }
+        upload.buffer.extend_from_slice(&decoded);
+        upload.next_offset = new_end;
+        Ok(CommandResponse::WorkspaceFileChunkAppended {
+            upload_id: upload_id.clone(),
+            received_bytes: safe(new_end)?,
+        })
+    }
+
+    pub fn commit_with_conflict_dir(
+        &self,
+        req: ChunkedCommitRequest<'_>,
+    ) -> Result<CommandResponse> {
+        let (rel_path, begin_expected_sha256, buffer) = {
+            let mut state = self.inner.lock().map_err(|_| Error::Stopped)?;
+            state.uploads.retain(|_, u| u.expires_at_ms > req.now_ms);
+            let Some(existing) = state.uploads.get(req.upload_id) else {
+                return Err(Error::Rpc(ErrorCode::NotFound));
+            };
+            if &existing.session_id != req.session_id
+                || existing.scope_id != req.root.scope
+                || existing.directory != req.root.directory
+                || req.root.session != *req.session_id
+            {
+                return Err(Error::Denied);
+            }
+            if existing.next_offset != existing.total_bytes {
+                return Err(Error::Invalid);
+            }
+            (
+                existing.rel_path.clone(),
+                existing.expected_sha256.clone(),
+                existing.buffer.clone(),
+            )
+        };
+        let retire_invalid = |store: &Self| {
+            if let Ok(mut st) = store.inner.lock() {
+                st.uploads.remove(req.upload_id);
+            }
+        };
+        let actual_digest = sha_bytes(&buffer);
+        if actual_digest != req.content_sha256.as_str() {
+            retire_invalid(self);
+            return Err(Error::Invalid);
+        }
+        let Ok(text) = String::from_utf8(buffer) else {
+            retire_invalid(self);
+            return Err(Error::Invalid);
+        };
+        if let Err(err) = content_bounded(&text, MAX_CHUNKED_FILE_BYTES as usize) {
+            retire_invalid(self);
+            return Err(err);
+        }
+        let shield = req.root.shield()?;
+        if let Err(err) = check_ancestors_shield(&shield, &rel_path)
+            .and_then(|()| check_shield(&shield, &rel_path, false))
+        {
+            retire_invalid(self);
+            return Err(err);
+        }
+
+        // Hold the workspace write lease across conflict preservation & atomic publish;
+        // NEVER remove staging before either durable conflict backup OR commit succeeds!
+        let _lease = req.root.acquire_write_lease()?;
+        {
+            let state = self.inner.lock().map_err(|_| Error::Stopped)?;
+            if !state.uploads.contains_key(req.upload_id) {
+                return Err(Error::Rpc(ErrorCode::NotFound));
+            }
+        }
+
+        let retire_conflict = |store: &Self, body: &str| -> Result<Error> {
+            let saved = save_conflict_candidate(
+                req.conflict_dir,
+                req.upload_id.as_str(),
+                &rel_path,
+                body.as_bytes(),
+            )?;
+            let mut st = store.inner.lock().map_err(|_| Error::Stopped)?;
+            st.conflict_backups.insert(req.upload_id.clone(), saved);
+            st.uploads.remove(req.upload_id);
+            Ok(Error::Stale)
+        };
+
+        // Immutable Begin CAS baseline (`INV-ADE-26, 27`): Commit may NEVER overwrite,
+        // inject, or weaken the `expected_sha256` bound at `BeginWorkspaceFileWrite`.
+        if let Some(commit_exp) = &req.expected_sha256 {
+            match &begin_expected_sha256 {
+                Some(begin_exp) if begin_exp == commit_exp => {}
+                _ => return Err(retire_conflict(self, &text)?),
+            }
+        }
+        if let Some(jdir) = req.conflict_dir.parent().map(|p| p.join("patch-journals"))
+            && jdir.is_dir()
+            && matches!(
+                req.root.recover_journal_locked(&jdir)?,
+                RecoveryOutcome::PausedConflict { .. }
+            )
+        {
+            return Err(retire_conflict(self, &text)?);
+        }
+        let (parent, name) = req.root.ensure_parent_dirs(&rel_path, &shield)?;
+
+        let existing = read_optional_file_pinned(&parent, name, MAX_CHUNKED_FILE_BYTES as usize);
+        let pinned_old = match (&begin_expected_sha256, existing) {
+            (Some(exp), Ok(Some((live_text, dev, ino)))) => {
+                if sha(&live_text) != exp.as_str() {
+                    return Err(retire_conflict(self, &text)?);
+                }
+                let Ok(f) = open(&parent, name, OFlag::O_RDONLY) else {
+                    return Err(retire_conflict(self, &text)?);
+                };
+                let meta = f.metadata()?;
+                if meta.dev() != dev || meta.ino() != ino || meta.nlink() != 1 {
+                    return Err(retire_conflict(self, &text)?);
+                }
+                Some(meta)
+            }
+            (Some(_), _) => return Err(retire_conflict(self, &text)?),
+            (None, Ok(Some(_))) => return Err(retire_conflict(self, &text)?),
+            (None, Ok(None)) => None,
+            (None, Err(e)) => return Err(e),
+        };
+
+        let temp = format!(".hex-ide-{}", fresh());
+        let mut staged = open(
+            &parent,
+            &temp,
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL,
+        )?;
+        if let Some(meta) = &pinned_old {
+            let _ = staged.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777));
+        }
+        staged.write_all(text.as_bytes())?;
+        staged.sync_all()?;
+        drop(staged);
+
+        if let Some(old_meta) = &pinned_old {
+            let live_recheck =
+                read_optional_file_pinned(&parent, name, MAX_CHUNKED_FILE_BYTES as usize);
+            let still_matches = matches!(
+                live_recheck,
+                Ok(Some((ref t, dev, ino)))
+                    if dev == old_meta.dev()
+                        && ino == old_meta.ino()
+                        && begin_expected_sha256
+                            .as_ref()
+                            .is_some_and(|e| sha(t) == e.as_str())
+            );
+            if !still_matches {
+                let _ = unlinkat(&parent, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+                return Err(retire_conflict(self, &text)?);
+            }
+            if renameat(&parent, temp.as_str(), &parent, name).is_err() {
+                let _ = unlinkat(&parent, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+                return Err(retire_conflict(self, &text)?);
+            }
+        } else {
+            let linked = linkat(&parent, temp.as_str(), &parent, name, AtFlags::empty());
+            let _ = unlinkat(&parent, temp.as_str(), UnlinkatFlags::NoRemoveDir);
+            if linked.is_err() {
+                return Err(retire_conflict(self, &text)?);
+            }
+        }
+        sync_dir_best_effort(&parent)?;
+        if let Ok(mut st) = self.inner.lock() {
+            st.uploads.remove(req.upload_id);
+        }
+
+        Ok(CommandResponse::WorkspaceFileWriteCommitted {
+            rel_path,
+            sha256: Sha256Hex::new(actual_digest),
+            bytes_written: safe(text.len() as u64)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -814,6 +2302,710 @@ mod races {
         }
         c.request(&Request::Shutdown)?;
         host.join().map_err(|_| "host")??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ade_p0_files_tests {
+    use super::*;
+    use hex_core::{
+        SecretRedactor, SessionPermissionMode as CoreMode,
+        patch_engine::{PatchApproval, PatchHunk},
+    };
+    use std::{fs, sync::Barrier, thread};
+
+    fn test_root(ws: &Path, session_id: SessionId) -> Result<Root> {
+        let canon = ws.canonicalize()?;
+        let scope_id = crate::memory::WorkspaceScope::resolve(Some(&canon))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let dir_fp = workspace::fingerprint(&canon)?;
+        Root::from_verified(
+            session_id,
+            WorkspaceScopeId::new(scope_id),
+            "gen-1".to_owned(),
+            dir_fp,
+            canon,
+        )
+    }
+
+    #[test]
+    fn inv_ade_05_multi_file_batch_preflight_crash_reopen_twice_and_conflict() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let ws = tmp.path().join("ws");
+        let jdir = tmp.path().join("journals");
+        fs::create_dir(&ws)?;
+        fs::write(ws.join("keep.txt"), "alpha\nbeta\n")?;
+        fs::write(ws.join("remove.txt"), "bye\n")?;
+        let root = test_root(&ws, SessionId::new(fresh()))?;
+        let redactor = SecretRedactor::new();
+
+        // 1. ReadOnlyPlan -> 0 mutations.
+        let ops_ro = vec![BatchFileOp::Create {
+            rel_path: "sub/new.txt".into(),
+            content: "hello\n".into(),
+        }];
+        assert!(matches!(
+            root.execute_patch_batch(
+                CoreMode::ReadOnlyPlan,
+                PatchApproval::None,
+                &redactor,
+                &ops_ro,
+                &BatchExecOptions {
+                    journal_dir: Some(jdir.clone()),
+                    crash_point: None
+                },
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(!ws.join("sub/new.txt").exists());
+
+        // 2. Preflight failure on 2nd op (duplicate/missing) -> 0 files published.
+        let bad_batch = vec![
+            BatchFileOp::Create {
+                rel_path: "a/first.txt".into(),
+                content: "ok\n".into(),
+            },
+            BatchFileOp::Delete {
+                rel_path: "does_not_exist.txt".into(),
+            },
+        ];
+        assert!(
+            root.execute_patch_batch(
+                CoreMode::WorkspaceAuto,
+                PatchApproval::Human,
+                &redactor,
+                &bad_batch,
+                &BatchExecOptions {
+                    journal_dir: Some(jdir.clone()),
+                    crash_point: None
+                },
+            )
+            .is_err()
+        );
+        assert!(!ws.join("a/first.txt").exists());
+
+        // 3. Crash after Prepared -> reopen twice -> rolled back (all-old) & idempotent!
+        let mixed = vec![
+            BatchFileOp::Create {
+                rel_path: "nested/created.txt".into(),
+                content: "fresh\n".into(),
+            },
+            BatchFileOp::Modify {
+                rel_path: "keep.txt".into(),
+                hunks: vec![PatchHunk {
+                    old_start_hint: None,
+                    old_lines: vec!["beta".into()],
+                    new_lines: vec!["BETA2".into()],
+                    anchor_hashes: vec![],
+                }],
+            },
+            BatchFileOp::Delete {
+                rel_path: "remove.txt".into(),
+            },
+        ];
+        assert!(matches!(
+            root.execute_patch_batch(
+                CoreMode::WorkspaceAuto,
+                PatchApproval::Human,
+                &redactor,
+                &mixed,
+                &BatchExecOptions {
+                    journal_dir: Some(jdir.clone()),
+                    crash_point: Some(BatchCrashPoint::AfterJournalPrepared),
+                },
+            ),
+            Err(Error::OutcomeUnknown)
+        ));
+        assert_eq!(
+            root.recover_patch_journal(&jdir)?,
+            RecoveryOutcome::RolledBack
+        );
+        assert_eq!(root.recover_patch_journal(&jdir)?, RecoveryOutcome::Clean);
+        assert!(!ws.join("nested/created.txt").exists());
+        assert_eq!(fs::read_to_string(ws.join("keep.txt"))?, "alpha\nbeta\n");
+        assert!(ws.join("remove.txt").exists());
+
+        // 4. Crash MidPublish (after file 1) -> reopen twice -> rolled forward (all-new) & idempotent!
+        assert!(matches!(
+            root.execute_patch_batch(
+                CoreMode::WorkspaceAuto,
+                PatchApproval::Human,
+                &redactor,
+                &mixed,
+                &BatchExecOptions {
+                    journal_dir: Some(jdir.clone()),
+                    crash_point: Some(BatchCrashPoint::MidPublish { after_files: 1 }),
+                },
+            ),
+            Err(Error::OutcomeUnknown)
+        ));
+        assert_eq!(
+            root.recover_patch_journal(&jdir)?,
+            RecoveryOutcome::RolledForward
+        );
+        assert_eq!(root.recover_patch_journal(&jdir)?, RecoveryOutcome::Clean);
+        assert_eq!(
+            fs::read_to_string(ws.join("nested/created.txt"))?,
+            "fresh\n"
+        );
+        assert_eq!(fs::read_to_string(ws.join("keep.txt"))?, "alpha\nBETA2\n");
+        assert!(!ws.join("remove.txt").exists());
+
+        // 5. External drift during MidPublish -> PausedConflict preserves BOTH sides, second reopen idempotent!
+        fs::write(ws.join("c1.txt"), "old1\n")?;
+        fs::write(ws.join("c2.txt"), "old2\n")?;
+        let drift_ops = vec![
+            BatchFileOp::Modify {
+                rel_path: "c1.txt".into(),
+                hunks: vec![PatchHunk {
+                    old_start_hint: None,
+                    old_lines: vec!["old1".into()],
+                    new_lines: vec!["new1".into()],
+                    anchor_hashes: vec![],
+                }],
+            },
+            BatchFileOp::Modify {
+                rel_path: "c2.txt".into(),
+                hunks: vec![PatchHunk {
+                    old_start_hint: None,
+                    old_lines: vec!["old2".into()],
+                    new_lines: vec!["new2".into()],
+                    anchor_hashes: vec![],
+                }],
+            },
+        ];
+        assert!(matches!(
+            root.execute_patch_batch(
+                CoreMode::WorkspaceAuto,
+                PatchApproval::Human,
+                &redactor,
+                &drift_ops,
+                &BatchExecOptions {
+                    journal_dir: Some(jdir.clone()),
+                    crash_point: Some(BatchCrashPoint::MidPublish { after_files: 1 }),
+                },
+            ),
+            Err(Error::OutcomeUnknown)
+        ));
+        fs::write(ws.join("c2.txt"), "EXTERNAL_USER_EDIT\n")?;
+        let first_rec = root.recover_patch_journal(&jdir)?;
+        let RecoveryOutcome::PausedConflict { backups } = first_rec else {
+            return Err(Error::Invalid);
+        };
+        assert!(!backups.is_empty());
+        assert_eq!(
+            fs::read_to_string(ws.join("c2.txt"))?,
+            "EXTERNAL_USER_EDIT\n"
+        );
+        let second_rec = root.recover_patch_journal(&jdir)?;
+        assert_eq!(
+            second_rec,
+            RecoveryOutcome::PausedConflict {
+                backups: backups.clone()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("c2.txt"))?,
+            "EXTERNAL_USER_EDIT\n"
+        );
+        assert!(fs::read_to_string(&backups[0])?.contains("new2"));
+        // Conflict-paused workspace MUST refuse ordinary managed read & chunked read (`INV-ADE-05`)!
+        assert!(matches!(
+            root.read_managed_text("c1.txt", &jdir),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            root.read_file_chunk_with_journal("c1.txt", 0, 1024, Some(&jdir)),
+            Err(Error::Stale)
+        ));
+        assert_eq!(
+            fs::read_to_string(ws.join("c2.txt"))?,
+            "EXTERNAL_USER_EDIT\n"
+        );
+
+        // 5. Mid-publish crash followed immediately by ordinary read_file_chunk_with_journal
+        // (WITHOUT calling recover_patch_journal manually!) observes strictly consistent state!
+        let tmp2 = tempfile::tempdir_in("/tmp")?;
+        let ws2 = tmp2.path().join("ws2");
+        let jdir2 = tmp2.path().join("j2");
+        fs::create_dir(&ws2)?;
+        fs::write(ws2.join("m1.txt"), "old1\n")?;
+        fs::write(ws2.join("m2.txt"), "old2\n")?;
+        let root2 = test_root(&ws2, SessionId::new(fresh()))?;
+        let crash_auto = root2.execute_patch_batch(
+            hex_core::SessionPermissionMode::WorkspaceAuto,
+            hex_core::patch_engine::PatchApproval::Human,
+            &redactor,
+            &[
+                BatchFileOp::Modify {
+                    rel_path: "m1.txt".into(),
+                    hunks: vec![PatchHunk {
+                        old_start_hint: None,
+                        old_lines: vec!["old1".into()],
+                        new_lines: vec!["new1".into()],
+                        anchor_hashes: vec![],
+                    }],
+                },
+                BatchFileOp::Modify {
+                    rel_path: "m2.txt".into(),
+                    hunks: vec![PatchHunk {
+                        old_start_hint: None,
+                        old_lines: vec!["old2".into()],
+                        new_lines: vec!["new2".into()],
+                        anchor_hashes: vec![],
+                    }],
+                },
+            ],
+            &BatchExecOptions {
+                journal_dir: Some(jdir2.clone()),
+                crash_point: Some(BatchCrashPoint::MidPublish { after_files: 1 }),
+            },
+        );
+        assert!(crash_auto.is_err());
+        let QueryResponse::WorkspaceFileChunk {
+            chunk_base64: b1, ..
+        } = root2.read_file_chunk_with_journal("m1.txt", 0, 1024, Some(&jdir2))?
+        else {
+            return Err(Error::Invalid);
+        };
+        let QueryResponse::WorkspaceFileChunk {
+            chunk_base64: b2, ..
+        } = root2.read_file_chunk_with_journal("m2.txt", 0, 1024, Some(&jdir2))?
+        else {
+            return Err(Error::Invalid);
+        };
+        let v1 = String::from_utf8(crate::assets::chunks::decode_base64(&b1)?)
+            .map_err(|_| Error::Invalid)?;
+        let v2 = String::from_utf8(crate::assets::chunks::decode_base64(&b2)?)
+            .map_err(|_| Error::Invalid)?;
+        assert!(
+            (v1 == "old1\n" && v2 == "old2\n") || (v1 == "new1\n" && v2 == "new2\n"),
+            "ordinary reader must never see mixed batch: m1={v1:?} m2={v2:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inv_ade_26_and_27_two_mib_chunked_roundtrip_bounds_and_cas_race() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let ws = tmp.path().join("ws");
+        let conflicts = tmp.path().join("conflicts");
+        fs::create_dir(&ws)?;
+        let sid_a = SessionId::new(fresh());
+        let sid_b = SessionId::new(fresh());
+        let root_a = test_root(&ws, sid_a.clone())?;
+        let store = ChunkedUploadStore::new();
+
+        // 1. Exact 2 MiB (2,097,152 B) roundtrip succeeds; 2,097,153 B rejected!
+        let max_len = MAX_CHUNKED_FILE_BYTES as usize;
+        let big = "a".repeat(max_len);
+        let big_sha = Sha256Hex::new(sha(&big));
+        assert!(
+            store
+                .begin(
+                    sid_a.clone(),
+                    &root_a,
+                    "big.txt",
+                    MAX_CHUNKED_FILE_BYTES + 1,
+                    None,
+                    1000
+                )
+                .is_err()
+        );
+
+        let CommandResponse::WorkspaceFileWriteBegun { upload_id, .. } = store.begin(
+            sid_a.clone(),
+            &root_a,
+            "big.txt",
+            MAX_CHUNKED_FILE_BYTES,
+            None,
+            1000,
+        )?
+        else {
+            return Err(Error::Invalid);
+        };
+        // Cross-session append rejected!
+        let first_b64 =
+            crate::assets::chunks::base64(&big.as_bytes()[..MAX_FILE_CHUNK_BYTES as usize])?;
+        assert!(matches!(
+            store.append(&sid_b, &upload_id, 0, &first_b64, 1001),
+            Err(Error::Denied)
+        ));
+        // Out-of-order offset rejected!
+        assert!(
+            store
+                .append(&sid_a, &upload_id, 32_768, &first_b64, 1001)
+                .is_err()
+        );
+
+        let mut off = 0u64;
+        for chunk in big.as_bytes().chunks(MAX_FILE_CHUNK_BYTES as usize) {
+            let b64 = crate::assets::chunks::base64(chunk)?;
+            store.append(&sid_a, &upload_id, off, &b64, 1002)?;
+            off += chunk.len() as u64;
+        }
+        // Duplicate chunk after full offset rejected!
+        assert!(
+            store
+                .append(&sid_a, &upload_id, 0, &first_b64, 1003)
+                .is_err()
+        );
+        let committed = store.commit_with_conflict_dir(ChunkedCommitRequest {
+            session_id: &sid_a,
+            root: &root_a,
+            upload_id: &upload_id,
+            expected_sha256: None,
+            content_sha256: &big_sha,
+            conflict_dir: &conflicts,
+            now_ms: 1004,
+        })?;
+        assert!(matches!(
+            committed,
+            CommandResponse::WorkspaceFileWriteCommitted { bytes_written, .. }
+                if bytes_written.get() == MAX_CHUNKED_FILE_BYTES
+        ));
+
+        // Read back full 2 MiB via chunked reader and verify every frame <= 65,536 B!
+        let mut rebuilt = Vec::new();
+        let mut r_off = 0u64;
+        loop {
+            let resp = root_a.read_file_chunk("big.txt", r_off, MAX_FILE_CHUNK_BYTES)?;
+            let frame = ServerFrame::QueryResult {
+                request_id: RequestId::new("req-2mib"),
+                result: resp.clone(),
+            };
+            assert!(validate_uds_frame_size(&frame)? <= MAX_UDS_FRAME_BYTES);
+            let QueryResponse::WorkspaceFileChunk {
+                chunk_base64,
+                sha256,
+                eof,
+                ..
+            } = resp
+            else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(sha256, big_sha);
+            let part = crate::assets::chunks::decode_base64(&chunk_base64)?;
+            rebuilt.extend_from_slice(&part);
+            r_off += part.len() as u64;
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(rebuilt.len(), max_len);
+        assert_eq!(sha_bytes(&rebuilt), big_sha.as_str());
+
+        // 2. Exact serialized UDS frame boundary: 65,536 B PASS, 65,537 B REJECT!
+        let sample_chunk = root_a.read_file_chunk("big.txt", 0, MAX_FILE_CHUNK_BYTES)?;
+        let base_frame = ServerFrame::QueryResult {
+            request_id: RequestId::new(String::new()),
+            result: sample_chunk.clone(),
+        };
+        let base_len = serde_json::to_vec(&base_frame)
+            .map_err(|_| Error::Invalid)?
+            .len();
+        let pad = MAX_UDS_FRAME_BYTES.saturating_sub(base_len);
+        let exact_ok = ServerFrame::QueryResult {
+            request_id: RequestId::new("r".repeat(pad)),
+            result: sample_chunk.clone(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&exact_ok)
+                .map_err(|_| Error::Invalid)?
+                .len(),
+            MAX_UDS_FRAME_BYTES
+        );
+        assert_eq!(validate_uds_frame_size(&exact_ok)?, MAX_UDS_FRAME_BYTES);
+        let exact_over = ServerFrame::QueryResult {
+            request_id: RequestId::new("r".repeat(pad + 1)),
+            result: sample_chunk,
+        };
+        assert_eq!(
+            serde_json::to_vec(&exact_over)
+                .map_err(|_| Error::Invalid)?
+                .len(),
+            MAX_UDS_FRAME_BYTES + 1
+        );
+        assert!(matches!(
+            validate_uds_frame_size(&exact_over),
+            Err(Error::Rpc(ErrorCode::InvalidFrame))
+        ));
+
+        // 3. Cross-chunk UTF-8 valid succeeds; invalid UTF-8 rejected with 0 writes!
+        let utf8_text = "prefix-界-suffix";
+        let split_at = 8; // splits 3-byte '界' across two chunks!
+        let CommandResponse::WorkspaceFileWriteBegun {
+            upload_id: u_ok, ..
+        } = store.begin(
+            sid_a.clone(),
+            &root_a,
+            "utf8.txt",
+            utf8_text.len() as u64,
+            None,
+            2000,
+        )?
+        else {
+            return Err(Error::Invalid);
+        };
+        let b1 = crate::assets::chunks::base64(&utf8_text.as_bytes()[..split_at])?;
+        let b2 = crate::assets::chunks::base64(&utf8_text.as_bytes()[split_at..])?;
+        store.append(&sid_a, &u_ok, 0, &b1, 2001)?;
+        store.append(&sid_a, &u_ok, split_at as u64, &b2, 2002)?;
+        store.commit_with_conflict_dir(ChunkedCommitRequest {
+            session_id: &sid_a,
+            root: &root_a,
+            upload_id: &u_ok,
+            expected_sha256: None,
+            content_sha256: &Sha256Hex::new(sha(utf8_text)),
+            conflict_dir: &conflicts,
+            now_ms: 2003,
+        })?;
+        assert_eq!(fs::read_to_string(ws.join("utf8.txt"))?, utf8_text);
+
+        let bad_utf8: [u8; 4] = [b'a', 0xff, 0xfe, b'b'];
+        let CommandResponse::WorkspaceFileWriteBegun {
+            upload_id: u_bad, ..
+        } = store.begin(sid_a.clone(), &root_a, "bad_utf8.txt", 4, None, 2010)?
+        else {
+            return Err(Error::Invalid);
+        };
+        let bad_b64 = crate::assets::chunks::base64(&bad_utf8)?;
+        store.append(&sid_a, &u_bad, 0, &bad_b64, 2011)?;
+        assert!(
+            store
+                .commit_with_conflict_dir(ChunkedCommitRequest {
+                    session_id: &sid_a,
+                    root: &root_a,
+                    upload_id: &u_bad,
+                    expected_sha256: None,
+                    content_sha256: &Sha256Hex::new(sha_bytes(&bad_utf8)),
+                    conflict_dir: &conflicts,
+                    now_ms: 2012,
+                })
+                .is_err()
+        );
+        assert!(!ws.join("bad_utf8.txt").exists());
+
+        // 4. Expiry cleanup clears stale staging!
+        let _ = store.begin(sid_a.clone(), &root_a, "expire.txt", 4, None, 3000)?;
+        assert_eq!(store.active_count(), 1);
+        store.purge_expired(3000 + UPLOAD_TTL_MS + 1);
+        assert_eq!(store.active_count(), 0);
+
+        // 5. INV-ADE-27: Concurrent CAS race against same baseline -> strictly 1 ok + 1 Conflict + backup!
+        fs::write(ws.join("shared.txt"), "base_v1\n")?;
+        let base_sha = Sha256Hex::new(sha("base_v1\n"));
+        let store_arc = std::sync::Arc::new(ChunkedUploadStore::new());
+        let barrier = std::sync::Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for idx in 0..2u8 {
+            let st = std::sync::Arc::clone(&store_arc);
+            let bar = std::sync::Arc::clone(&barrier);
+            let r = root_a.clone();
+            let sid = sid_a.clone();
+            let b_sha = base_sha.clone();
+            let cdir = conflicts.clone();
+            handles.push(thread::spawn(
+                move || -> (WorkspaceUploadId, String, Result<CommandResponse>) {
+                    let body = format!("writer_{idx}_content\n");
+                    let Ok(CommandResponse::WorkspaceFileWriteBegun { upload_id, .. }) = st.begin(
+                        sid.clone(),
+                        &r,
+                        "shared.txt",
+                        body.len() as u64,
+                        Some(b_sha.clone()),
+                        5000,
+                    ) else {
+                        return (WorkspaceUploadId::new("err"), body, Err(Error::Invalid));
+                    };
+                    let Ok(b64) = crate::assets::chunks::base64(body.as_bytes()) else {
+                        return (upload_id, body, Err(Error::Invalid));
+                    };
+                    if let Err(e) = st.append(&sid, &upload_id, 0, &b64, 5001) {
+                        return (upload_id, body, Err(e));
+                    }
+                    bar.wait();
+                    let res = st.commit_with_conflict_dir(ChunkedCommitRequest {
+                        session_id: &sid,
+                        root: &r,
+                        upload_id: &upload_id,
+                        expected_sha256: Some(b_sha),
+                        content_sha256: &Sha256Hex::new(sha(&body)),
+                        conflict_dir: &cdir,
+                        now_ms: 5002,
+                    });
+                    (upload_id, body, res)
+                },
+            ));
+        }
+        let mut ok_count = 0usize;
+        let mut conflict_count = 0usize;
+        for h in handles {
+            let (uid, body, res) = h.join().map_err(|_| Error::Stopped)?;
+            match res {
+                Ok(_) => ok_count += 1,
+                Err(Error::Stale) => {
+                    conflict_count += 1;
+                    let backup = store_arc.conflict_backup_for(&uid).ok_or(Error::Invalid)?;
+                    assert_eq!(fs::read_to_string(&backup)?, body);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        assert_eq!(ok_count, 1);
+        assert_eq!(conflict_count, 1);
+
+        // 6. Immutable Begin CAS baseline: Commit may NEVER swap or inject expected_sha256,
+        // and losing candidate bytes are durably preserved (and fail-closed on backup error!).
+        let live_shared = fs::read_to_string(ws.join("shared.txt"))?;
+        let live_sha = Sha256Hex::new(sha(&live_shared));
+        let CommandResponse::WorkspaceFileWriteBegun {
+            upload_id: u_swap, ..
+        } = store.begin(
+            sid_a.clone(),
+            &root_a,
+            "shared.txt",
+            8,
+            Some(Sha256Hex::new("0".repeat(64))),
+            6000,
+        )?
+        else {
+            return Err(Error::Invalid);
+        };
+        let body_swap = "swapped\n";
+        let swap_b64 = crate::assets::chunks::base64(body_swap.as_bytes())?;
+        store.append(&sid_a, &u_swap, 0, &swap_b64, 6001)?;
+        // Fault-injection: obstructed conflict_dir fails closed AND preserves staged upload!
+        let obstructed_dir = tmp.path().join("obstructed-conflicts");
+        fs::write(&obstructed_dir, "blocker")?;
+        assert!(matches!(
+            store.commit_with_conflict_dir(ChunkedCommitRequest {
+                session_id: &sid_a,
+                root: &root_a,
+                upload_id: &u_swap,
+                expected_sha256: Some(live_sha.clone()),
+                content_sha256: &Sha256Hex::new(sha(body_swap)),
+                conflict_dir: &obstructed_dir,
+                now_ms: 6002,
+            }),
+            Err(Error::Denied)
+        ));
+        assert_eq!(store.active_count(), 1);
+        assert!(store.conflict_backup_for(&u_swap).is_none());
+        // Retry against healthy conflict_dir: durably preserves exact bytes and retires staging!
+        assert!(matches!(
+            store.commit_with_conflict_dir(ChunkedCommitRequest {
+                session_id: &sid_a,
+                root: &root_a,
+                upload_id: &u_swap,
+                expected_sha256: Some(live_sha),
+                content_sha256: &Sha256Hex::new(sha(body_swap)),
+                conflict_dir: &conflicts,
+                now_ms: 6003,
+            }),
+            Err(Error::Stale)
+        ));
+        assert_eq!(store.active_count(), 0);
+        let swap_backup = store.conflict_backup_for(&u_swap).ok_or(Error::Invalid)?;
+        assert_eq!(fs::read_to_string(&swap_backup)?, body_swap);
+        assert_eq!(fs::read_to_string(ws.join("shared.txt"))?, live_shared);
+
+        // 7. Per-reader snapshot isolation + fail-closed missing/EOF/evicted bindings (`INV-ADE-26`):
+        let v1_body = "d".repeat(70_000);
+        let v2_body = "e".repeat(70_000);
+        fs::write(ws.join("drift.txt"), &v1_body)?;
+        let reader_1 = uuid::Uuid::now_v7();
+        let reader_2 = uuid::Uuid::now_v7();
+        let QueryResponse::WorkspaceFileChunk { eof: eof0, .. } =
+            root_a.read_file_chunk_for_reader(reader_1, "drift.txt", 0, MAX_FILE_CHUNK_BYTES)?
+        else {
+            return Err(Error::Invalid);
+        };
+        assert!(!eof0);
+        // Mutate file to V2 while reader_1 is mid-read; reader_2 starts at offset 0 (V2).
+        fs::write(ws.join("drift.txt"), &v2_body)?;
+        let QueryResponse::WorkspaceFileChunk { eof: r2_eof0, .. } =
+            root_a.read_file_chunk_for_reader(reader_2, "drift.txt", 0, MAX_FILE_CHUNK_BYTES)?
+        else {
+            return Err(Error::Invalid);
+        };
+        assert!(!r2_eof0);
+        // reader_1 MUST fail closed with Conflict (reader_2 did NOT overwrite reader_1's binding!).
+        assert!(matches!(
+            root_a.read_file_chunk_for_reader(
+                reader_1,
+                "drift.txt",
+                u64::from(MAX_FILE_CHUNK_BYTES),
+                MAX_FILE_CHUNK_BYTES
+            ),
+            Err(Error::Stale)
+        ));
+        // reader_2 finishes reading V2 cleanly to EOF!
+        let mut r2_off = u64::from(MAX_FILE_CHUNK_BYTES);
+        loop {
+            let QueryResponse::WorkspaceFileChunk {
+                chunk_bytes, eof, ..
+            } = root_a.read_file_chunk_for_reader(
+                reader_2,
+                "drift.txt",
+                r2_off,
+                MAX_FILE_CHUNK_BYTES,
+            )?
+            else {
+                return Err(Error::Invalid);
+            };
+            r2_off += u64::from(chunk_bytes);
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(r2_off, v2_body.len() as u64);
+        // Post-EOF and never-bound `offset > 0` MUST fail closed (`Error::Stale`)!
+        assert!(matches!(
+            root_a.read_file_chunk_for_reader(
+                reader_2,
+                "drift.txt",
+                u64::from(MAX_FILE_CHUNK_BYTES),
+                MAX_FILE_CHUNK_BYTES
+            ),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            root_a.read_file_chunk_for_reader(
+                uuid::Uuid::now_v7(),
+                "drift.txt",
+                u64::from(MAX_FILE_CHUNK_BYTES),
+                MAX_FILE_CHUNK_BYTES
+            ),
+            Err(Error::Stale)
+        ));
+        // Capacity eviction (`> MAX_READ_SNAPSHOTS`): evicted reader `offset > 0` fails closed!
+        let reader_victim = uuid::Uuid::now_v7();
+        let _ = root_a.read_file_chunk_for_reader(
+            reader_victim,
+            "drift.txt",
+            0,
+            MAX_FILE_CHUNK_BYTES,
+        )?;
+        for _ in 0..MAX_READ_SNAPSHOTS {
+            let _ = root_a.read_file_chunk_for_reader(
+                uuid::Uuid::now_v7(),
+                "drift.txt",
+                0,
+                MAX_FILE_CHUNK_BYTES,
+            )?;
+        }
+        assert!(matches!(
+            root_a.read_file_chunk_for_reader(
+                reader_victim,
+                "drift.txt",
+                u64::from(MAX_FILE_CHUNK_BYTES),
+                MAX_FILE_CHUNK_BYTES
+            ),
+            Err(Error::Stale)
+        ));
         Ok(())
     }
 }
