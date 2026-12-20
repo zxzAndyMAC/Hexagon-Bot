@@ -49,6 +49,10 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
         const res = await client.query({ op: 'list_active_runs' })
         if (get().client !== client || epoch !== runsEpoch || seq !== listSeq) return []
         if (res.op === 'active_run_list') {
+          const cur = get().activeRunsSnapshotAtMs
+          if (cur !== null && res.snapshot_at_ms < cur) {
+            return get().activeRuns
+          }
           set({
             activeRuns: res.runs,
             activeRunsSnapshotAtMs: res.snapshot_at_ms,
@@ -62,6 +66,8 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
     },
 
     applyActiveRunsChanged: (runs, snapshotAtMs) => {
+      const cur = get().activeRunsSnapshotAtMs
+      if (cur !== null && snapshotAtMs < cur) return
       set({
         activeRuns: runs,
         activeRunsSnapshotAtMs: snapshotAtMs,
@@ -81,10 +87,7 @@ export function createActiveRunsSlice<T extends W3Slice & W3SliceHost>(
             onEvent: (payload) => {
               if (get().client !== client || epoch !== runsEpoch) return
               if (payload.channel === 'active_runs_changed') {
-                set({
-                  activeRuns: payload.runs,
-                  activeRunsSnapshotAtMs: payload.snapshot_at_ms,
-                } as Partial<T>)
+                get().applyActiveRunsChanged(payload.runs, payload.snapshot_at_ms)
               }
             },
           },

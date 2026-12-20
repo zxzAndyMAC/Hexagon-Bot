@@ -395,9 +395,15 @@ export function ArtifactPreviewPane() {
             </div>
           </div>
         ) : activeArtifact.kind === 'csv' ? (
-          <ArtifactCsvView content={activeArtifact.content} searchQuery={csvSearch} onFallback={handleFallback} />
+          <ArtifactCsvView
+            key={activeArtifact.id}
+            content={activeArtifact.content}
+            searchQuery={csvSearch}
+            onFallback={handleFallback}
+          />
         ) : activeArtifact.kind === 'svg' ? (
           <ArtifactSvgCanvas
+            key={activeArtifact.id}
             svg={activeArtifact.content}
             title={activeArtifact.title}
             onExportSvg={(sanitized) =>
@@ -420,6 +426,7 @@ export function ArtifactPreviewPane() {
           />
         ) : activeArtifact.kind === 'mermaid' ? (
           <ArtifactMermaidView
+            key={activeArtifact.id}
             source={activeArtifact.content}
             title={activeArtifact.title}
             onFallback={handleFallback}
@@ -442,6 +449,7 @@ export function ArtifactPreviewPane() {
           />
         ) : (
           <ArtifactSandboxFrame
+            key={activeArtifact.id}
             content={activeArtifact.content}
             revision={activeArtifact.revision}
             title={activeArtifact.title}

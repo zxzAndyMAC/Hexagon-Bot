@@ -126,13 +126,6 @@ export interface WorkbenchTab {
   title?: string
 }
 
-export interface VoiceConfig {
-  activeModelId: string | null
-  languageHint: 'auto' | 'zh-en' | 'zh-CN' | 'en' | 'ja'
-  hotwords: string
-  aiPolishEnabled: boolean
-}
-
 export interface NotificationPrefs {
   muteTurn: boolean
   muteNeedsYou: boolean
@@ -370,7 +363,6 @@ export interface UiPrefsSlice {
   permissionModeBySession: Record<string, PermissionMode>
   reasoningEffortBySession: Record<string, string>
   groupReplyTargetBySession: Record<string, GroupReplyTarget>
-  voiceConfig: VoiceConfig
   recentMentionIds: string[]
   nativePromptPendingCount: number
   sidebarProjectFilterScopeId: WorkspaceScopeId | null
@@ -388,7 +380,6 @@ export interface UiPrefsSlice {
   setPermissionMode: (sessionId: string, mode: PermissionMode) => void
   setReasoningEffort: (sessionId: string, effort: string) => void
   setGroupReplyTarget: (sessionId: string, target: GroupReplyTarget) => void
-  updateVoiceConfig: (patch: Partial<VoiceConfig>) => void
   recordMentionUse: (id: string) => void
   beginNativePrompt: () => void
   endNativePrompt: () => void

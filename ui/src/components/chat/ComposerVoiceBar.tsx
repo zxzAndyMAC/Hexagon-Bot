@@ -289,6 +289,10 @@ export function ComposerVoiceBar({
   useEffect(() => {
     if (phase !== 'recording' && phase !== 'transcribing') return
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (typeof document !== 'undefined' && document.querySelector('[role="dialog"], [role="alertdialog"]')) {
+        return
+      }
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
@@ -305,6 +309,12 @@ export function ComposerVoiceBar({
         !e.ctrlKey &&
         !e.altKey
       ) {
+        const interactiveTarget =
+          (e.target instanceof Element ? e.target : null) ??
+          (typeof document !== 'undefined' && document.activeElement instanceof Element ? document.activeElement : null)
+        if (interactiveTarget?.closest('button, a, input, select, [role="button"], [role="menuitem"]')) {
+          return
+        }
         e.preventDefault()
         e.stopPropagation()
         void handleFinishRef.current()

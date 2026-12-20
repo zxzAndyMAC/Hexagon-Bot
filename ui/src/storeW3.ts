@@ -53,7 +53,6 @@ export type {
   SessionControlSlice,
   SessionSortMode,
   SettingsTab,
-  VoiceConfig,
   W3Slice,
   W3SliceHost,
   WorkbenchTab,
@@ -99,7 +98,6 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         suggRes,
         cliRes,
         appSettingsRes,
-        activeRunsRes,
       ] = await Promise.all([
         client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
         client.query({ op: 'list_provider_presets' }).catch(() => null),
@@ -112,7 +110,6 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
         client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
         client.query({ op: 'get_app_settings' }).catch(() => null),
-        client.query({ op: 'list_active_runs' }).catch(() => null),
       ])
       if (get().client !== client) return
       set({
@@ -136,11 +133,6 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
           appSettingsRes && appSettingsRes.op === 'app_settings' && appSettingsRes.settings.default_autonomy_tier
             ? appSettingsRes.settings.default_autonomy_tier
             : get().autonomyLevel,
-        activeRuns: activeRunsRes && activeRunsRes.op === 'active_run_list' ? activeRunsRes.runs : get().activeRuns,
-        activeRunsSnapshotAtMs:
-          activeRunsRes && activeRunsRes.op === 'active_run_list'
-            ? activeRunsRes.snapshot_at_ms
-            : get().activeRunsSnapshotAtMs,
       } as Partial<T>)
     },
   }

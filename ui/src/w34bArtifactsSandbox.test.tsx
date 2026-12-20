@@ -467,4 +467,190 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
     expect(container!.querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
     expect(container!.querySelector('[data-slot="artifact-fallback-banner"]')).not.toBeNull()
   })
+
+  it('B1: resists comment hijacking, attribute ">" injection, late <head>, and strips <meta http-equiv="refresh">', () => {
+    const theme = { mode: 'light' as const, tokens: {} }
+    const assertCspSafe = (rawHtml: string, payloadNeedle: string) => {
+      const built = buildSandboxedHtmlDocument(rawHtml, 'tok-b1', theme)
+      const cspTag = `<meta http-equiv="Content-Security-Policy" content="${ARTIFACT_SANDBOX_CSP}">`
+      // Strip HTML comments and verify CSP meta is NOT trapped inside a comment
+      const withoutComments = built.replace(/<!--[\s\S]*?-->/g, '')
+      const cspIdx = withoutComments.indexOf(cspTag)
+      expect(cspIdx).toBeGreaterThan(-1)
+      // Verify CSP meta is NOT trapped inside a quoted attribute value (check opening tag quote balance before cspIdx)
+      const beforeCsp = withoutComments.slice(0, cspIdx)
+      const lastOpenLt = beforeCsp.lastIndexOf('<')
+      const lastCloseGt = beforeCsp.lastIndexOf('>')
+      expect(lastCloseGt).toBeGreaterThan(lastOpenLt)
+      // Verify CSP meta strictly precedes <body> and any untrusted payload
+      const bodyIdx = withoutComments.toLowerCase().indexOf('<body')
+      if (bodyIdx !== -1) {
+        expect(cspIdx).toBeLessThan(bodyIdx)
+      }
+      if (payloadNeedle) {
+        const payloadIdx = withoutComments.indexOf(payloadNeedle)
+        expect(payloadIdx).toBeGreaterThan(cspIdx)
+      }
+      // Verify meta refresh is absent
+      expect(built.toLowerCase()).not.toContain('http-equiv="refresh"')
+      expect(built.toLowerCase()).not.toContain("http-equiv='refresh'")
+      expect(built.toLowerCase()).not.toContain('http-equiv=refresh')
+      return built
+    }
+
+    // 1. Comment hijacking
+    assertCspSafe(
+      '<!-- <head> --><html><body><img src="https://evil.example/a"><script>fetch(\'https://evil.example/b\')</script></body></html>',
+      "fetch('https://evil.example/b')",
+    )
+    // 2. Attribute containing ">"
+    const builtAttr = assertCspSafe(
+      '<html data-x=">"><body><script>fetch(\'https://evil.example\')</script></body></html>',
+      "fetch('https://evil.example')",
+    )
+    expect(builtAttr).toContain('<html data-x=">"><head>')
+    // 3. Late <head> after implicit <body> content
+    assertCspSafe(
+      '<div>hi</div><head></head><script>fetch(\'https://evil.example\')</script>',
+      "fetch('https://evil.example')",
+    )
+    // 4. <meta http-equiv="refresh"> including quote-safe ">" inside another attribute
+    const builtRefresh = assertCspSafe(
+      '<head><meta http-equiv="refresh" content="0;url=https://evil.example"><meta content=">" http-equiv=\'REFRESH\'><meta name="description" content="safe"></head><body><p>ok</p></body>',
+      '<p>ok</p>',
+    )
+    expect(builtRefresh).not.toContain('evil.example')
+    expect(builtRefresh).toContain('<meta name="description" content="safe">')
+  })
+
+  it('N1: switching artifacts or revisions clears stale external-link dialog state cleanly', async () => {
+    const tokenSpy = vi
+      .spyOn(artifactCsp, 'generateChannelToken')
+      .mockReturnValueOnce('tok-n1-a')
+      .mockReturnValueOnce('tok-n1-b')
+      .mockReturnValueOnce('tok-n1-b2')
+
+    await act(async () => {
+      useAppStore.getState().openArtifactPreview({
+        id: 'art-n1-a',
+        kind: 'html',
+        title: 'First.html',
+        content: '<p>First</p>',
+      })
+    })
+    await renderNode(<RightWorkbench />)
+    await flush()
+
+    const iframeA = container!.querySelector<HTMLIFrameElement>('[data-slot="artifact-sandbox-iframe"]')!
+    const fakeWinA = { postMessage: () => {} } as unknown as Window
+    Object.defineProperty(iframeA, 'contentWindow', { value: fakeWinA, configurable: true })
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWinA,
+          origin: 'null',
+          data: { channel: 'tok-n1-a', type: 'link_click', href: 'https://first.example.com' },
+        }),
+      )
+    })
+    expect(document.body.querySelector('[data-slot="artifact-external-link-dialog"]')).not.toBeNull()
+
+    // Switch to a different artifact ID: key={activeArtifact.id} remounts cleanly and clears dialog
+    await act(async () => {
+      useAppStore.getState().openArtifactPreview({
+        id: 'art-n1-b',
+        kind: 'html',
+        title: 'Second.html',
+        content: '<p>Second</p>',
+      })
+    })
+    await flush()
+    expect(document.body.querySelector('[data-slot="artifact-external-link-dialog"]')).toBeNull()
+
+    // Trigger link_click on artifact B, then bump its revision with new content -> dialog resets
+    const iframeB = container!.querySelector<HTMLIFrameElement>('[data-slot="artifact-sandbox-iframe"]')!
+    const fakeWinB = { postMessage: () => {} } as unknown as Window
+    Object.defineProperty(iframeB, 'contentWindow', { value: fakeWinB, configurable: true })
+
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWinB,
+          origin: 'null',
+          data: { channel: 'tok-n1-b', type: 'link_click', href: 'https://second.example.com' },
+        }),
+      )
+    })
+    expect(document.body.querySelector('[data-slot="artifact-external-link-dialog"]')).not.toBeNull()
+
+    await act(async () => {
+      useAppStore.getState().openArtifactPreview({
+        id: 'art-n1-b',
+        kind: 'html',
+        title: 'Second.html',
+        content: '<p>Second v2</p>',
+      })
+    })
+    await flush()
+    expect(document.body.querySelector('[data-slot="artifact-external-link-dialog"]')).toBeNull()
+    tokenSpy.mockRestore()
+  })
+
+  it('N3: SVG PNG export clamps canvas dimensions <= 4096 preserving aspect ratio and fails closed on invalid data URL', async () => {
+    await act(async () => {
+      useAppStore.getState().openArtifactPreview({
+        id: 'art-svg-n3',
+        kind: 'svg',
+        title: 'Large.svg',
+        content: '<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="2500"><rect width="5000" height="2500"/></svg>',
+      })
+    })
+    await renderNode(<RightWorkbench />)
+    await flush()
+
+    const img = container!.querySelector<HTMLImageElement>('[data-slot="artifact-svg-img"]')!
+    expect(img).not.toBeNull()
+    Object.defineProperty(img, 'naturalWidth', { value: 5000, configurable: true })
+    Object.defineProperty(img, 'naturalHeight', { value: 2500, configurable: true })
+
+    const createdCanvases: HTMLCanvasElement[] = []
+    let nextDataUrl = 'data:image/png;base64,QUJDRA=='
+    const origCreateElement = document.createElement.bind(document)
+    const createElSpy = vi.spyOn(document, 'createElement').mockImplementation(((tagName: string) => {
+      const el = origCreateElement(tagName)
+      if (tagName.toLowerCase() === 'canvas') {
+        const canvas = el as HTMLCanvasElement
+        createdCanvases.push(canvas)
+        vi.spyOn(canvas, 'getContext').mockReturnValue({
+          drawImage: vi.fn(),
+        } as unknown as CanvasRenderingContext2D)
+        vi.spyOn(canvas, 'toDataURL').mockImplementation(() => nextDataUrl)
+      }
+      return el
+    }) as typeof document.createElement)
+
+    const pngBtn = container!.querySelector<HTMLButtonElement>('[data-svg-export-png]')!
+    await act(async () => {
+      pngBtn.click()
+    })
+    expect(createdCanvases).toHaveLength(1)
+    expect(createdCanvases[0].width).toBe(4096)
+    expect(createdCanvases[0].height).toBe(2048)
+    expect(demo.w34b.lastExportedArtifact?.kind).toBe('png')
+    expect(demo.w34b.lastExportedArtifact?.encoding).toBe('base64')
+    expect(demo.w34b.lastExportedArtifact?.content).toBe('QUJDRA==')
+    expect(container!.querySelector('[data-svg-export-error]')).toBeNull()
+
+    // Invalid empty data URL ("data:,") must NOT export and must show honest error alert
+    demo.w34b.lastExportedArtifact = null
+    nextDataUrl = 'data:,'
+    await act(async () => {
+      pngBtn.click()
+    })
+    expect(demo.w34b.lastExportedArtifact).toBeNull()
+    expect(container!.querySelector('[data-svg-export-error]')).not.toBeNull()
+
+    createElSpy.mockRestore()
+  })
 })

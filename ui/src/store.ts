@@ -120,7 +120,6 @@ export type {
   QueuedComposerMessage,
   SessionSortMode,
   SettingsTab,
-  VoiceConfig,
   WorkbenchTab,
   WorkbenchTabKind,
 } from './storeW3'

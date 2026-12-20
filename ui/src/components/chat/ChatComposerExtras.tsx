@@ -1,16 +1,14 @@
 // D35 + D36 + P0-2 + D37 Slim Composer Controls (createPortal viewport-clamped menus, zero violet):
 // - Permission / Autonomy Shield Button (4 tiers, D37 caution orange/red ONLY on full_autonomy)
 // - Group Reply Target selector (`smart` / `all` / individual member Bot, D37 neutral selected state + Check)
-// - Voice Input Mic Button (guides cleanly to Settings > Voice Input when unconfigured — never fabricates STT)
 // - Quick Reply Reference bar (`ReplyReference`)
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronDown, Mic, Reply, Shield, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
+import { Check, ChevronDown, Reply, Shield, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
 import type { Bot, ReplyReference } from '@hexagon/protocol-ts'
 import type { GroupReplyTarget, PermissionMode } from '@/store'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
-import { toastInfo } from '@/toast'
 
 const PERMISSION_MODES: { id: PermissionMode; labelKey: string; descKey: string }[] = [
   { id: 'read_only_plan', labelKey: 'permission.readOnly', descKey: 'permission.readOnlyDesc' },
@@ -283,40 +281,6 @@ export function GroupReplyTargetControl({
           document.body,
         )}
     </div>
-  )
-}
-
-export function VoiceMicButton({
-  configuredModelId,
-  onOpenVoiceSettings,
-}: {
-  configuredModelId: string | null
-  onOpenVoiceSettings: () => void
-}) {
-  const { t } = useTranslation()
-  const handleClick = () => {
-    if (!configuredModelId) {
-      toastInfo(t('voice.notConfiguredToast'))
-      onOpenVoiceSettings()
-      return
-    }
-    toastInfo(t('voice.engineSelectedPendingRuntime', { model: configuredModelId }))
-  }
-
-  return (
-    <button
-      type="button"
-      data-voice-mic-btn
-      aria-label={t('voice.micAria')}
-      title={configuredModelId ? t('voice.micConfiguredTitle', { model: configuredModelId }) : t('voice.micUnconfiguredTitle')}
-      onClick={handleClick}
-      className="hx-focus relative inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
-    >
-      <Mic className="size-3.5" />
-      {configuredModelId && (
-        <span aria-hidden="true" className="absolute right-0.5 bottom-0.5 size-1.5 rounded-full bg-ink-2" />
-      )}
-    </button>
   )
 }
 

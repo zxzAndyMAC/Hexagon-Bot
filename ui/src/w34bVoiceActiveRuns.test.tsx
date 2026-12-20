@@ -471,4 +471,204 @@ describe('W34B Module 2: Unified Active Runs Projection across 3 existing surfac
 
     cancelSpy.mockRestore()
   })
+
+  it('B2: ComposerVoiceBar does not hijack Enter on focused buttons or Escape/Enter when a modal dialog is open', async () => {
+    const sessId = useAppStore.getState().sessions[0].session_id
+    await act(async () => {
+      await useAppStore.getState().selectSession(sessId)
+      await useAppStore.getState().updateVoiceSettings({
+        enabled_track: 'local',
+        active_engine: 'sense_voice_small_local',
+      })
+      await useAppStore.getState().requestSystemPermission('microphone')
+    })
+
+    const stopSpy = vi.spyOn(demo, 'stopAndTranscribeVoice')
+    const cancelSpy = vi.spyOn(demo, 'cancelVoiceCapture')
+
+    const taRef = createRef<HTMLTextAreaElement>()
+    await renderNode(
+      <ChatComposer
+        sessionId={sessId}
+        mac={true}
+        isTauriMode={false}
+        liveTurnActive={false}
+        workspace={{ kind: 'unbound' }}
+        observedWorkspacePaths={[]}
+        activeGroup={null}
+        activeGroupMembers={[]}
+        activeBackend={null}
+        activeModel="claude-sonnet-4-5"
+        backendPopoverOpen={false}
+        onBackendPopoverOpenChange={() => {}}
+        onPopoverCloseAutoFocus={() => {}}
+        textareaRef={taRef}
+        onOpenFilePicker={() => {}}
+        onSend={async () => {}}
+        onBackendSelect={() => {}}
+        onIngestCandidates={async () => {}}
+      />,
+    )
+    await act(async () => {
+      await useAppStore.getState().beginVoiceCapture(sessId)
+    })
+    await flush()
+    expect(useAppStore.getState().voiceCapturePhase).toBe('recording')
+
+    // 1. Focus [data-voice-cancel-btn] and press Enter -> must NOT trigger stopAndTranscribeVoice
+    const cancelBtn = container!.querySelector<HTMLButtonElement>('[data-voice-cancel-btn]')!
+    expect(cancelBtn).not.toBeNull()
+    cancelBtn.focus()
+    await act(async () => {
+      cancelBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    })
+    expect(stopSpy).not.toHaveBeenCalled()
+    expect(useAppStore.getState().voiceCapturePhase).toBe('recording')
+
+    // 2. When a [role="dialog"] is open, Escape and Enter must NOT trigger cancel or stop
+    const modal = document.createElement('div')
+    modal.setAttribute('role', 'dialog')
+    document.body.appendChild(modal)
+    try {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      })
+      expect(cancelSpy).not.toHaveBeenCalled()
+      expect(stopSpy).not.toHaveBeenCalled()
+      expect(useAppStore.getState().voiceCapturePhase).toBe('recording')
+    } finally {
+      modal.remove()
+    }
+
+    stopSpy.mockRestore()
+    cancelSpy.mockRestore()
+  })
+
+  it('B3: beginVoiceCapture deduplicates concurrent double-clicks and requestVoiceMicPermission aborts on session switch', async () => {
+    const sessions = useAppStore.getState().sessions
+    const sessA = sessions[0].session_id
+    const sessB = sessions[1]?.session_id ?? ('sess-b-race' as SessionId)
+
+    await act(async () => {
+      await useAppStore.getState().selectSession(sessA)
+      await useAppStore.getState().updateVoiceSettings({
+        enabled_track: 'local',
+        active_engine: 'sense_voice_small_local',
+      })
+    })
+
+    // 1. Double-click race: first beginVoiceCapture is awaiting startVoiceCapture
+    let resolveStart!: () => void
+    const startGate = new Promise<void>((resolve) => {
+      resolveStart = resolve
+    })
+    const startSpy = vi.spyOn(demo, 'startVoiceCapture').mockImplementation(async () => {
+      await startGate
+      return { started: true, sample_rate_hz: 16_000, max_duration_ms: 120_000 }
+    })
+    const cancelSpy = vi.spyOn(demo, 'cancelVoiceCapture')
+
+    let p1!: Promise<boolean>
+    let p2!: Promise<boolean>
+    await act(async () => {
+      p1 = useAppStore.getState().beginVoiceCapture(sessA)
+      p2 = useAppStore.getState().beginVoiceCapture(sessA)
+      resolveStart()
+      await Promise.all([p1, p2])
+    })
+
+    expect(await p1).toBe(true)
+    expect(await p2).toBe(false)
+    expect(startSpy).toHaveBeenCalledTimes(1)
+    expect(cancelSpy).toHaveBeenCalledTimes(0)
+    expect(useAppStore.getState().voiceCapturePhase).toBe('recording')
+
+    await act(async () => {
+      await useAppStore.getState().cancelVoiceCapture()
+    })
+    startSpy.mockClear()
+    cancelSpy.mockClear()
+
+    // 2. Cross-session race during TCC microphone permission request
+    let resolvePerm!: (row: { kind: 'microphone'; purpose: string; status: 'granted' }) => void
+    const permGate = new Promise<{ kind: 'microphone'; purpose: string; status: 'granted' }>((resolve) => {
+      resolvePerm = resolve
+    })
+    const reqPermSpy = vi
+      .spyOn(useAppStore.getState(), 'requestSystemPermission')
+      .mockImplementation((() => permGate) as typeof demo.query extends never ? never : () => Promise<never>)
+
+    let permPromise!: Promise<boolean>
+    await act(async () => {
+      permPromise = useAppStore.getState().requestVoiceMicPermission(sessA)
+      // Switch to sessB while TCC dialog is still pending
+      useAppStore.setState({ activeSessionId: sessB })
+      useAppStore.getState().onVoiceSessionChange(sessB)
+      resolvePerm({ kind: 'microphone', purpose: 'voice', status: 'granted' })
+      await permPromise
+    })
+
+    expect(await permPromise).toBe(false)
+    expect(startSpy).not.toHaveBeenCalled()
+    expect(useAppStore.getState().voiceCapturePhase).toBe('idle')
+
+    reqPermSpy.mockRestore()
+    startSpy.mockRestore()
+    cancelSpy.mockRestore()
+  })
+
+  it('N2: enforces monotonic snapshot_at_ms freshness and omits duplicate list_active_runs from refreshW3Core', async () => {
+    const sess = useAppStore.getState().sessions[0]
+    const baseTs = (useAppStore.getState().activeRunsSnapshotAtMs ?? Date.now()) + 10_000
+    const newerRun: ActiveRunEntry = {
+      session_id: sess.session_id,
+      turn_id: 'turn-fresh',
+      bot_id: useAppStore.getState().bots[0].bot_id,
+      group_id: null,
+      group_task_id: null,
+      session_title: sess.title,
+      current_tool_name: 'Read',
+      phase: 'tool_executing',
+      started_at_ms: baseTs - 500,
+      updated_at_ms: baseTs,
+    }
+
+    // Newer stream snapshot arrives at baseTs
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged([newerRun], baseTs)
+    })
+    expect(useAppStore.getState().activeRuns).toHaveLength(1)
+    expect(useAppStore.getState().activeRunsSnapshotAtMs).toBe(baseTs)
+
+    // Slower list_active_runs response with older snapshot_at_ms must NOT overwrite newer snapshot
+    const origQuery = demo.query.bind(demo)
+    const querySpy = vi.spyOn(demo, 'query').mockImplementation(async (req) => {
+      if (req.op === 'list_active_runs') {
+        return { op: 'active_run_list', runs: [], snapshot_at_ms: baseTs - 1_000 }
+      }
+      return origQuery(req)
+    })
+
+    await act(async () => {
+      await useAppStore.getState().refreshActiveRuns()
+    })
+    expect(useAppStore.getState().activeRuns).toHaveLength(1)
+    expect(useAppStore.getState().activeRunsSnapshotAtMs).toBe(baseTs)
+
+    // Older stream event must also be ignored
+    await act(async () => {
+      useAppStore.getState().applyActiveRunsChanged([], baseTs - 500)
+    })
+    expect(useAppStore.getState().activeRuns).toHaveLength(1)
+
+    // refreshW3Core must NOT issue a duplicate list_active_runs query
+    querySpy.mockClear()
+    await act(async () => {
+      await useAppStore.getState().refreshW3Core()
+    })
+    expect(querySpy.mock.calls.some(([req]) => req.op === 'list_active_runs')).toBe(false)
+
+    querySpy.mockRestore()
+  })
 })

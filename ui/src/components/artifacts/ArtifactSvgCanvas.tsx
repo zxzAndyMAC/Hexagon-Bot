@@ -13,6 +13,7 @@ import { sanitizeSvgMarkup } from './artifactCsp'
 const ZOOM_MIN = 25
 const ZOOM_MAX = 400
 const ZOOM_STEP = 25
+const MAX_PNG_EXPORT_DIM = 4096
 
 export interface ArtifactSvgCanvasProps {
   svg: string
@@ -35,6 +36,7 @@ export function ArtifactSvgCanvas({
   const [zoomPct, setZoomPct] = useState(100)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [checkerboard, setCheckerboard] = useState(true)
+  const [pngExportError, setPngExportError] = useState<string | null>(null)
   const dragOriginRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
 
@@ -87,19 +89,39 @@ export function ArtifactSvgCanvas({
 
   const handleExportPng = () => {
     if (!onExportPng || !imgRef.current) return
+    setPngExportError(null)
     const img = imgRef.current
-    const w = img.naturalWidth || img.width || 800
-    const h = img.naturalHeight || img.height || 600
+    const rawW = Math.max(1, img.naturalWidth || img.width || 800)
+    const rawH = Math.max(1, img.naturalHeight || img.height || 600)
+    const desiredW = rawW * 2
+    const desiredH = rawH * 2
+    const scale = Math.min(1, MAX_PNG_EXPORT_DIM / Math.max(desiredW, desiredH))
+    const canvasW = Math.max(1, Math.min(MAX_PNG_EXPORT_DIM, Math.round(desiredW * scale)))
+    const canvasH = Math.max(1, Math.min(MAX_PNG_EXPORT_DIM, Math.round(desiredH * scale)))
     const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, w * 2)
-    canvas.height = Math.max(1, h * 2)
+    canvas.width = canvasW
+    canvas.height = canvasH
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    ctx.scale(2, 2)
-    ctx.drawImage(img, 0, 0, w, h)
-    const dataUrl = canvas.toDataURL('image/png')
-    const base64 = dataUrl.replace(/^data:image\/png;base64,/, '')
-    if (base64) onExportPng(base64)
+    if (!ctx) {
+      setPngExportError(t('artifacts.fallbackSvgError'))
+      return
+    }
+    try {
+      ctx.drawImage(img, 0, 0, canvasW, canvasH)
+      const dataUrl = canvas.toDataURL('image/png')
+      if (!dataUrl.startsWith('data:image/png;base64,')) {
+        setPngExportError(t('artifacts.fallbackSvgError'))
+        return
+      }
+      const base64 = dataUrl.slice('data:image/png;base64,'.length)
+      if (!base64) {
+        setPngExportError(t('artifacts.fallbackSvgError'))
+        return
+      }
+      onExportPng(base64)
+    } catch {
+      setPngExportError(t('artifacts.fallbackSvgError'))
+    }
   }
 
   return (
@@ -182,6 +204,15 @@ export function ArtifactSvgCanvas({
       </div>
 
       {/* Interactive Pan/Zoom Canvas */}
+      {pngExportError && (
+        <div
+          role="alert"
+          data-svg-export-error
+          className="shrink-0 border-b border-line-soft border-l-2 border-l-[var(--orange)] bg-inset px-3 py-1.5 text-[11.5px] text-ink"
+        >
+          {pngExportError}
+        </div>
+      )}
       <div
         data-slot="artifact-svg-stage"
         data-checkerboard={checkerboard ? 'true' : 'false'}

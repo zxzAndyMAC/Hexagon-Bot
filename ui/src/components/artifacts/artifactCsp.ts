@@ -122,10 +122,38 @@ function serializeThemeVars(tokens: Record<string, string>): string {
     .join('')
 }
 
+const TAG_ATTRS = '(?:"[^"]*"|\'[^\']*\'|[^>"\'])*'
+const META_TAG_RE = new RegExp(`<meta(?:[\\s/]${TAG_ATTRS})?>`, 'gi')
+const BASE_TAG_RE = new RegExp(`<base(?:[\\s/]${TAG_ATTRS})?>`, 'gi')
+const HTML_ATTR_RE = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`/]+)))?/g
+
+const LEADING_PREFIX = `^(?:\\s|<!--[\\s\\S]*?-->)*(?:<!doctype(?:[\\s/]${TAG_ATTRS})?>(?:\\s|<!--[\\s\\S]*?-->)*)?`
+const OPEN_HTML_TAG = `<html(?:[\\s/]${TAG_ATTRS})?>`
+const OPEN_HEAD_TAG = `<head(?:[\\s/]${TAG_ATTRS})?>`
+const DOC_HTML_HEAD_RE = new RegExp(`^(${LEADING_PREFIX.slice(1)}${OPEN_HTML_TAG}(?:\\s|<!--[\\s\\S]*?-->)*${OPEN_HEAD_TAG})`, 'i')
+const DOC_HEAD_RE = new RegExp(`^(${LEADING_PREFIX.slice(1)}${OPEN_HEAD_TAG})`, 'i')
+const DOC_HTML_RE = new RegExp(`^(${LEADING_PREFIX.slice(1)}${OPEN_HTML_TAG})`, 'i')
+
+function isUnsafeMetaTag(metaTag: string): boolean {
+  const inner = metaTag.slice(5, -1)
+  HTML_ATTR_RE.lastIndex = 0
+  let match: RegExpExecArray | null = HTML_ATTR_RE.exec(inner)
+  while (match !== null) {
+    if (match[1].toLowerCase() === 'http-equiv') {
+      const value = (match[2] ?? match[3] ?? match[4] ?? '').trim().toLowerCase()
+      if (value === 'content-security-policy' || value === 'refresh') {
+        return true
+      }
+    }
+    match = HTML_ATTR_RE.exec(inner)
+  }
+  return false
+}
+
 function stripUnsafeMetaAndBase(rawHtml: string): string {
   return rawHtml
-    .replace(/<meta\b[^>]*http-equiv\s*=\s*['"]?content-security-policy['"]?[^>]*>/gi, '')
-    .replace(/<base\b[^>]*>/gi, '')
+    .replace(META_TAG_RE, (tag) => (isUnsafeMetaTag(tag) ? '' : tag))
+    .replace(BASE_TAG_RE, '')
 }
 
 export function buildSandboxedHtmlDocument(
@@ -138,11 +166,15 @@ export function buildSandboxedHtmlDocument(
   const themeCss = serializeThemeVars(initialTheme.tokens)
   const injectedHead = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${ARTIFACT_SANDBOX_CSP}"><style id="hx-sandbox-theme">:root{${themeCss}}html,body{margin:0;padding:12px;background:var(--surface,#fff);color:var(--ink,#18181b);font-family:var(--font,system-ui,sans-serif);box-sizing:border-box;}</style><script>(function(){var T=${tokenJson};function post(msg){try{window.parent.postMessage(Object.assign({channel:T},msg),'*');}catch(_){}}function reportHeight(){var h=Math.max(document.documentElement?document.documentElement.scrollHeight:0,document.body?document.body.scrollHeight:0);if(h>0)post({type:'resize',height:h});}window.addEventListener('message',function(ev){var d=ev.data;if(!d||d.channel!==T||d.type!=='theme_sync')return;if(d.mode==='dark'||d.mode==='light'){document.documentElement.setAttribute('data-theme',d.mode);}if(d.tokens&&typeof d.tokens==='object'){var ks=Object.keys(d.tokens);for(var i=0;i<ks.length;i++){var k=ks[i];if(k.indexOf('--')===0&&typeof d.tokens[k]==='string'){document.documentElement.style.setProperty(k,d.tokens[k]);}}}});document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href]'):null;if(!a)return;var href=a.getAttribute('href')||'';if(href.indexOf('#')===0)return;ev.preventDefault();post({type:'link_click',href:href});},true);window.hexagonExport=function(kind,filenameSuggested){post({type:'export_request',kind:kind,filenameSuggested:filenameSuggested});};window.addEventListener('load',function(){reportHeight();if(typeof ResizeObserver==='function'&&document.body){new ResizeObserver(reportHeight).observe(document.body);}});})();</script>`
 
-  if (/<head\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<head\b[^>]*>/i, (m) => `${m}${injectedHead}`)
+  const headMatch = DOC_HTML_HEAD_RE.exec(cleaned) ?? DOC_HEAD_RE.exec(cleaned)
+  if (headMatch) {
+    const splitAt = headMatch[0].length
+    return `${cleaned.slice(0, splitAt)}${injectedHead}${cleaned.slice(splitAt)}`
   }
-  if (/<html\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<html\b[^>]*>/i, (m) => `${m}<head>${injectedHead}</head>`)
+  const htmlMatch = DOC_HTML_RE.exec(cleaned)
+  if (htmlMatch) {
+    const splitAt = htmlMatch[0].length
+    return `${cleaned.slice(0, splitAt)}<head>${injectedHead}</head>${cleaned.slice(splitAt)}`
   }
   return `<!doctype html><html data-theme="${initialTheme.mode}"><head>${injectedHead}</head><body>${cleaned}</body></html>`
 }

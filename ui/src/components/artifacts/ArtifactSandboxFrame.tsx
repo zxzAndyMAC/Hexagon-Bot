@@ -90,6 +90,10 @@ export function ArtifactSandboxFrame({
     blobUrlRef.current = url
     queueMicrotask(() => {
       if (cancelled || !mountedRef.current) return
+      setPendingExternalUrl(null)
+      setOpeningExternal(false)
+      setDestroyedBlobUrl(null)
+      setFrameHeight(420)
       setSandboxSession({ channelToken: token, blobUrl: url })
     })
     return () => {
