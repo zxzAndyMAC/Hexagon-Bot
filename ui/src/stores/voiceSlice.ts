@@ -500,7 +500,7 @@ export function createVoiceSlice<T extends W3Slice & W3SliceHost>(
       set({ voiceCapturePhase: 'transcribing', voiceError: null } as Partial<T>)
 
       const snap = state.snapshots[sessionId]
-      const ws = snap?.summary.workspace
+      const ws = snap?.summary.workspace ?? state.sessions.find((s) => s.session_id === sessionId)?.workspace
       const workspaceScopeId = ws && ws.kind !== 'unbound' ? ws.scope_id : null
 
       try {

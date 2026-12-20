@@ -216,7 +216,7 @@ describe('W34B Module 1: Dual-Track Voice STT (5-state Composer loop + VoiceInpu
     })
     expect(document.body.querySelector('[data-slot="voice-unconfigured-popover"]')).toBeNull()
 
-    // Configure local engine
+    // Configure local engine and verify mic tooltip uses human display name (never raw snake_case enum)
     await act(async () => {
       await useAppStore.getState().updateVoiceSettings({
         enabled_track: 'local',
@@ -224,6 +224,8 @@ describe('W34B Module 1: Dual-Track Voice STT (5-state Composer loop + VoiceInpu
         ai_polish_enabled: true,
       })
     })
+    expect(micBtn.getAttribute('title')).not.toContain('sense_voice_small_local')
+    expect(micBtn.getAttribute('title')).toContain('SenseVoice')
 
     // State 2: TCC Microphone permission needed (default in Demo is not_determined)
     await act(async () => {

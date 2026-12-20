@@ -8,13 +8,23 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type 
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { ArrowRight, Check, Mic, RotateCcw, Settings, ShieldAlert, X } from 'lucide-react'
-import type { SessionId } from '@hexagon/protocol-ts'
+import type { SessionId, SttEngineId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { isComposingEvent } from '@/keymap'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 
 const BAR_WEIGHTS = [0.45, 0.72, 0.92, 0.64, 1.0, 0.85, 0.58, 0.96, 0.7, 0.5]
+
+const ENGINE_TITLE_KEY: Record<SttEngineId, string> = {
+  sense_voice_small_local: 'voice.modelSenseVoiceTitle',
+  whisper_large_v3_turbo_local: 'voice.modelWhisperLocalTitle',
+  apple_speech_analyzer: 'voice.modelAppleSpeechTitle',
+  groq_whisper_turbo: 'voice.modelGroqCloudTitle',
+  bailian_asr: 'voice.modelBailianCloudTitle',
+  open_ai_transcribe: 'voice.modelOpenAiCloudTitle',
+}
 
 function formatVoiceTimer(elapsedMs: number): string {
   const totalSec = Math.max(0, Math.floor(elapsedMs / 1000))
@@ -34,10 +44,16 @@ export function ComposerVoiceMicTrigger({
 }) {
   const { t } = useTranslation()
   const activeEngine = useAppStore((s) => s.appSettings.voice?.active_engine ?? null)
+  const sttModels = useAppStore((s) => s.sttModels)
   const phase = useAppStore((s) => s.voiceCapturePhase)
   const beginVoiceCapture = useAppStore((s) => s.beginVoiceCapture)
   const cancelVoiceCapture = useAppStore((s) => s.cancelVoiceCapture)
   const dismissVoiceOverlay = useAppStore((s) => s.dismissVoiceOverlay)
+
+  const engineLabel = activeEngine
+    ? sttModels.find((m) => m.engine_id === activeEngine)?.display_name ??
+      (ENGINE_TITLE_KEY[activeEngine] ? t(ENGINE_TITLE_KEY[activeEngine]) : null)
+    : null
 
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
@@ -101,7 +117,9 @@ export function ComposerVoiceMicTrigger({
         aria-pressed={isActive}
         title={
           activeEngine
-            ? t('voice.micConfiguredTitle', { model: activeEngine })
+            ? engineLabel
+              ? t('voice.micConfiguredTitle', { model: engineLabel })
+              : t('voice.micAria')
             : t('voice.micUnconfiguredTitle')
         }
         disabled={!sessionId}
@@ -263,6 +281,11 @@ export function ComposerVoiceBar({
     }
   }
 
+  const handleFinishRef = useRef<() => Promise<void>>(handleFinish)
+  useEffect(() => {
+    handleFinishRef.current = handleFinish
+  })
+
   useEffect(() => {
     if (phase !== 'recording' && phase !== 'transcribing') return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -273,15 +296,23 @@ export function ComposerVoiceBar({
         textareaRef.current?.focus()
         return
       }
-      if (phase === 'recording' && e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (
+        phase === 'recording' &&
+        e.key === 'Enter' &&
+        !isComposingEvent(e) &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey
+      ) {
         e.preventDefault()
         e.stopPropagation()
-        void handleFinish()
+        void handleFinishRef.current()
       }
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  })
+  }, [phase, textareaRef, cancelVoiceCapture])
 
   if (!sessionId) return null
 

@@ -154,6 +154,11 @@ const FORBIDDEN_SVG_TAGS = new Set([
   'object',
   'embed',
   'applet',
+  'animate',
+  'set',
+  'animatetransform',
+  'animatemotion',
+  'style',
   'audio',
   'video',
   'link',
@@ -221,24 +226,33 @@ export function sanitizeSvgMarkup(rawSvg: string): string {
   const rawTrimmed = rawSvg.trim()
   if (!rawTrimmed || !/<svg\b/i.test(rawTrimmed)) return ''
 
-  // Primary pass: DOMPurify SVG profile (full mXSS protection in WKWebView/Chromium).
-  const purified = DOMPurify.sanitize(rawTrimmed, {
+  // Primary pass: DOMPurify SVG profile (wrapped in a neutral <div> container so happy-dom preserves root <svg>,
+  // while still strictly fail-closed — NEVER falls back to unpurified rawTrimmed).
+  const purified = DOMPurify.sanitize(`<div>${rawTrimmed}</div>`, {
     USE_PROFILES: { svg: true, svgFilters: true },
-    FORBID_TAGS: ['script', 'foreignObject', 'iframe', 'object', 'embed'],
+    ADD_TAGS: ['div'],
+    FORBID_TAGS: [
+      'script',
+      'foreignObject',
+      'iframe',
+      'object',
+      'embed',
+      'animate',
+      'set',
+      'animateTransform',
+      'animateMotion',
+      'style',
+    ],
     FORBID_ATTR: ['onload', 'onerror', 'onclick', 'onmouseover', 'onfocus', 'onblur'],
   })
-  const purifiedStr = typeof purified === 'string' ? purified.trim() : ''
-
-  // Secondary defense-in-depth pass: strict XML SVG tree walk (also ensures intact <svg> root in happy-dom).
-  const candidate = /<svg\b/i.test(purifiedStr) ? purifiedStr : rawTrimmed
-  const cleaned = parseAndCleanSvgXml(candidate)
-  if (cleaned) return cleaned
-
-  if (!purifiedStr || !/<svg\b/i.test(purifiedStr)) return ''
-  if (!/\bxmlns\s*=/i.test(purifiedStr)) {
-    return purifiedStr.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"')
+  let purifiedStr = typeof purified === 'string' ? purified.trim() : ''
+  if (/^<div>[\s\S]*<\/div>$/i.test(purifiedStr)) {
+    purifiedStr = purifiedStr.slice(5, -6).trim()
   }
-  return purifiedStr
+  if (!purifiedStr || !/<svg\b/i.test(purifiedStr)) return ''
+
+  // Secondary defense-in-depth pass strictly over DOMPurify output only.
+  return parseAndCleanSvgXml(purifiedStr)
 }
 
 export interface ParsedCsvData {

@@ -1304,9 +1304,6 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetComposerQueueTransient()
       get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
-      await get().resetVoiceTransient()
-      await get().resetActiveRunsTransient()
-      get().resetArtifactsTransient()
       await get().unsubscribeGroupTasks()
       get().resetGroupTasksTransient()
       get().resetHistorySearchTransient()
@@ -1641,6 +1638,7 @@ export const useAppStore = create<AppState>((set, get) => {
         })
 
         void get().refreshW3Core()
+        void get().refreshActiveRuns()
         get().cacheBackendModelUsageReport(usageReport, get().usageDimension)
         void get().hydratePostRestartResume()
 

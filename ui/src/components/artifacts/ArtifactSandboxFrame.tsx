@@ -4,7 +4,7 @@
 // - 4 whitelisted channels: resize (16ms throttle + [120,4000] clamp), export_request (intent only),
 //   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero Blob reload).
 // - Tripwire: `load >= 2` on the same blobUrl immediately destroys iframe, revokes Blob URL, and falls back to source.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, ShieldAlert } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -57,47 +57,61 @@ export function ArtifactSandboxFrame({
   const pushToast = useAppStore((s) => s.pushToast)
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
+  const mountedRef = useRef(true)
   const loadCountRef = useRef(0)
   const lastHeightUpdateRef = useRef(0)
   const pendingHeightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastLinkClickAtRef = useRef(0)
   const blobUrlRef = useRef<string | null>(null)
 
+  const [sandboxSession, setSandboxSession] = useState<{ channelToken: string; blobUrl: string } | null>(null)
   const [destroyedBlobUrl, setDestroyedBlobUrl] = useState<string | null>(null)
   const [frameHeight, setFrameHeight] = useState(420)
   const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null)
   const [openingExternal, setOpeningExternal] = useState(false)
 
-  // Generate fresh cryptographic channelToken and sandboxed Blob URL per (content, revision) — theme toggles NEVER rebuild Blob.
-  const { channelToken, createdBlobUrl } = useMemo(() => {
-    void revision
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // StrictMode-safe Blob lifecycle: createObjectURL strictly inside useEffect and revoke in cleanup.
+  // Depends ONLY on [content, revision] so theme_sync NEVER rebuilds the Blob or reloads the iframe.
+  useEffect(() => {
+    let cancelled = false
+    loadCountRef.current = 0
     const token = generateChannelToken()
     const initialTheme = readHostThemeTokens()
     const htmlDoc = buildSandboxedHtmlDocument(content, token, initialTheme)
     const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' })
     const url = URL.createObjectURL(blob)
-    return { channelToken: token, createdBlobUrl: url }
-  }, [content, revision])
-
-  const activeBlobUrl = destroyedBlobUrl === createdBlobUrl ? null : createdBlobUrl
-
-  useEffect(() => {
-    loadCountRef.current = 0
-    blobUrlRef.current = createdBlobUrl
+    blobUrlRef.current = url
+    queueMicrotask(() => {
+      if (cancelled || !mountedRef.current) return
+      setSandboxSession({ channelToken: token, blobUrl: url })
+    })
     return () => {
+      cancelled = true
       if (pendingHeightTimerRef.current) {
         clearTimeout(pendingHeightTimerRef.current)
         pendingHeightTimerRef.current = null
       }
-      if (blobUrlRef.current === createdBlobUrl) {
+      if (blobUrlRef.current === url) {
         blobUrlRef.current = null
       }
-      URL.revokeObjectURL(createdBlobUrl)
+      URL.revokeObjectURL(url)
     }
-  }, [createdBlobUrl])
+  }, [content, revision])
+
+  const channelToken = sandboxSession?.channelToken ?? null
+  const activeBlobUrl =
+    sandboxSession && destroyedBlobUrl !== sandboxSession.blobUrl ? sandboxSession.blobUrl : null
 
   // Hot-sync D37 light/dark CSS tokens into iframe via postMessage (zero Blob rebuild / zero reload).
   useEffect(() => {
+    if (!channelToken) return
     const syncTheme = () => {
       const win = iframeRef.current?.contentWindow
       if (!win) return
@@ -117,6 +131,7 @@ export function ArtifactSandboxFrame({
 
   // Strict triple-verified postMessage receiver.
   useEffect(() => {
+    if (!channelToken) return
     const onMessage = (event: MessageEvent) => {
       const iframeWin = iframeRef.current?.contentWindow
       if (!iframeWin || event.source !== iframeWin) return
@@ -173,7 +188,7 @@ export function ArtifactSandboxFrame({
     loadCountRef.current += 1
     if (loadCountRef.current >= 2) {
       // Tripwire: same blobUrl loaded >= 2 times -> destroy iframe, revoke Blob URL, fallback to source.
-      const currentUrl = blobUrlRef.current ?? createdBlobUrl
+      const currentUrl = blobUrlRef.current ?? sandboxSession?.blobUrl ?? null
       blobUrlRef.current = null
       setDestroyedBlobUrl(currentUrl)
       if (currentUrl) URL.revokeObjectURL(currentUrl)
@@ -181,7 +196,7 @@ export function ArtifactSandboxFrame({
       return
     }
     const win = iframeRef.current?.contentWindow
-    if (win) {
+    if (win && channelToken) {
       try {
         win.postMessage({ channel: channelToken, type: 'theme_sync', ...readHostThemeTokens() }, '*')
       } catch {
@@ -193,18 +208,28 @@ export function ArtifactSandboxFrame({
   const handleConfirmExternalLink = async () => {
     if (!pendingExternalUrl) return
     const target = pendingExternalUrl
-    setOpeningExternal(true)
-    try {
-      if (!client.openExternalHttps) {
-        pushToast({ tone: 'err', text: t('artifacts.externalLinkUnavailable') })
+    const capturedClient = client
+    if (!capturedClient.openExternalHttps) {
+      if (capturedClient.mode !== 'tauri') {
+        pushToast({ tone: 'info', text: t('artifacts.externalLinkUnavailable') })
+        setPendingExternalUrl(null)
         return
       }
-      await client.openExternalHttps(target)
+      pushToast({ tone: 'err', text: t('artifacts.externalLinkUnavailable') })
+      return
+    }
+    setOpeningExternal(true)
+    try {
+      await capturedClient.openExternalHttps(target)
+      if (!mountedRef.current || useAppStore.getState().client !== capturedClient) return
       setPendingExternalUrl(null)
     } catch {
+      if (!mountedRef.current || useAppStore.getState().client !== capturedClient) return
       pushToast({ tone: 'err', text: t('artifacts.externalLinkFailed') })
     } finally {
-      setOpeningExternal(false)
+      if (mountedRef.current && useAppStore.getState().client === capturedClient) {
+        setOpeningExternal(false)
+      }
     }
   }
 
@@ -225,7 +250,6 @@ export function ArtifactSandboxFrame({
           <iframe
             ref={iframeRef}
             data-slot="artifact-sandbox-iframe"
-            data-channel-token={channelToken}
             title={title}
             sandbox={ARTIFACT_IFRAME_SANDBOX}
             referrerPolicy="no-referrer"

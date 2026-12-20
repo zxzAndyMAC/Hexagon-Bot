@@ -448,7 +448,9 @@ export function ArtifactPreviewPane() {
             viewportMode={htmlViewport}
             isResizing={isWorkbenchResizing}
             onFallback={handleFallback}
-            onExportRequest={(kind, filenameSuggested) => handleExportHostContent(kind, filenameSuggested)}
+            onExportRequest={(_kind, filenameSuggested) =>
+              handleExportHostContent('html', suggestedFilename(filenameSuggested || activeArtifact.title, 'html'))
+            }
           />
         )}
       </div>

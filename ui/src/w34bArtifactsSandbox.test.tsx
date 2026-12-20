@@ -1,5 +1,5 @@
 // Wave 3.4B Module 3 Tests: Interactive Artifact Sandbox Preview (5 types + strict CSP + postMessage triple verification + Tripwire + Blob revoke).
-import { act, type ReactNode } from 'react'
+import { act, StrictMode, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from './i18n'
@@ -18,6 +18,7 @@ import {
   sanitizeSvgMarkup,
   validateExternalHttpsHref,
 } from './components/artifacts/artifactCsp'
+import * as artifactCsp from './components/artifacts/artifactCsp'
 
 const mermaidInitMock = vi.fn()
 const mermaidRenderMock = vi.fn()
@@ -124,11 +125,22 @@ describe('W34B Artifact Sandbox CSP & Utility Invariants', () => {
     expect(validateExternalHttpsHref('https://user:pass@example.com')).toBeNull()
     expect(validateExternalHttpsHref('file:///etc/passwd')).toBeNull()
 
-    const cleanSvg = sanitizeSvgMarkup('<svg><script>alert(1)</script><foreignObject><b>x</b></foreignObject><circle r="5" onload="alert(2)"/></svg>')
+    const cleanSvg = sanitizeSvgMarkup(
+      '<svg viewBox="0 0 20 20"><circle r="5" onload="alert(2)"/><animate attributeName="r" to="10"/><set attributeName="x" to="1"/><animateTransform type="rotate"/><animateMotion path="M0,0"/><style>svg{fill:red}</style><use href="https://evil.example/x.svg#id"/><script>alert(1)</script><foreignObject><b>x</b></foreignObject></svg>',
+    )
     expect(cleanSvg).toContain('<circle')
     expect(cleanSvg).not.toContain('<script')
     expect(cleanSvg).not.toContain('foreignObject')
     expect(cleanSvg).not.toContain('onload')
+    expect(cleanSvg).not.toContain('<animate')
+    expect(cleanSvg).not.toContain('<set')
+    expect(cleanSvg).not.toContain('<style')
+    expect(cleanSvg).not.toContain('https://evil.example')
+
+    // Fail-closed: non-SVG or stripped malicious input returns empty string (never raw fallback).
+    expect(sanitizeSvgMarkup('<div><script>alert(1)</script></div>')).toBe('')
+    expect(sanitizeSvgMarkup('<img src="x" onerror="alert(1)"/>')).toBe('')
+    expect(sanitizeSvgMarkup('plain text without svg')).toBe('')
 
     expect(parseRfc4180Csv('a,b\n1,2').ok).toBe(true)
     expect(parseRfc4180Csv('a,b\n"unclosed,2').ok).toBe(false)
@@ -209,12 +221,14 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
       useAppStore.getState().openArtifactPreview({
         title: 'diagram.svg',
         kind: 'svg',
-        content: '<svg viewBox="0 0 10 10"><script>evil()</script><rect width="10" height="10"/></svg>',
+        content: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/><script>evil()</script></svg>',
       })
     })
+    await flush()
     const svgImg = container!.querySelector<HTMLImageElement>('[data-slot="artifact-svg-img"]')!
     expect(svgImg).not.toBeNull()
     expect(svgImg.getAttribute('src')).toMatch(/^blob:/)
+    expect(revokedUrls).not.toContain(svgImg.getAttribute('src'))
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('[data-svg-zoom-in]')!.click()
     })
@@ -255,7 +269,14 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
     expect(container!.querySelector('[data-slot="artifact-fallback-banner"]')).not.toBeNull()
   })
 
-  it('enforces HTML sandbox postMessage triple verification, theme_sync without Blob reload, link_click 5s cooldown & Cancel-default AlertDialog, pointer-events-none during resize, and load>=2 Tripwire', async () => {
+  it('enforces StrictMode-safe Blob lifecycle, hidden channelToken, postMessage triple verification, HTML-only export coercion, theme_sync without Blob reload, link_click 5s cooldown & Cancel-focused AlertDialog, pointer-events-none during resize, and load>=2 Tripwire', async () => {
+    const generatedTokens: string[] = []
+    const tokenSpy = vi.spyOn(artifactCsp, 'generateChannelToken').mockImplementation(() => {
+      const tok = `tok-strict-${generatedTokens.length + 1}`
+      generatedTokens.push(tok)
+      return tok
+    })
+
     const hostHtml = '<div>Host Owned Content</div>'
     await act(async () => {
       useAppStore.getState().openArtifactPreview({
@@ -264,15 +285,26 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
         content: hostHtml,
       })
     })
-    await renderNode(<RightWorkbench />)
+    await renderNode(
+      <StrictMode>
+        <RightWorkbench />
+      </StrictMode>,
+    )
+    await flush()
 
     const iframe = container!.querySelector<HTMLIFrameElement>('[data-slot="artifact-sandbox-iframe"]')!
     expect(iframe).not.toBeNull()
     expect(iframe.getAttribute('sandbox')).toBe('allow-scripts')
     expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer')
+    // Plaintext channelToken MUST NEVER be exposed in host DOM attributes.
+    expect(iframe.getAttribute('data-channel-token')).toBeNull()
     const initialBlobSrc = iframe.getAttribute('src')!
-    const channelToken = iframe.dataset.channelToken!
     expect(initialBlobSrc).toMatch(/^blob:/)
+    // Under StrictMode double-mount, the mounted iframe's Blob URL must still be live (not revoked!).
+    expect(revokedUrls).not.toContain(initialBlobSrc)
+    const channelToken = generatedTokens[generatedTokens.length - 1]!
+    expect(channelToken).toBeTruthy()
+    tokenSpy.mockRestore()
 
     // Stub contentWindow for deterministic MessageEvent source & postMessage inspection
     const postedToIframe: unknown[] = []
@@ -321,7 +353,7 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
     })
     expect(iframe.style.height).toBe('4000px')
 
-    // 3. Valid export_request uses HOST content only (ignores forged iframe content)
+    // 3. Valid export_request uses HOST content only AND coerces mismatched kind ('png') to 'html' UTF-8 (never Png + Utf8!)
     await act(async () => {
       window.dispatchEvent(
         new MessageEvent('message', {
@@ -330,13 +362,16 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
           data: {
             channel: channelToken,
             type: 'export_request',
-            kind: 'html',
-            filenameSuggested: 'safe.html',
+            kind: 'png',
+            filenameSuggested: 'forged.png',
             content: '<script>forged()</script>',
           },
         }),
       )
     })
+    expect(demo.w34b.lastExportedArtifact?.kind).toBe('html')
+    expect(demo.w34b.lastExportedArtifact?.encoding).toBe('utf8')
+    expect(demo.w34b.lastExportedArtifact?.filenameSuggested).toMatch(/\.html$/)
     expect(demo.w34b.lastExportedArtifact?.content).toBe(hostHtml)
 
     // 4. theme_sync updates via postMessage with ZERO Blob rebuild
@@ -384,7 +419,10 @@ describe('W34B Module 3: 5 Artifact Types, Launcher, Chat Link, PostMessage Secu
     const dialog = document.body.querySelector('[data-slot="artifact-external-link-dialog"]')
     expect(dialog).not.toBeNull()
     expect(dialog!.querySelector('[data-artifact-pending-url]')?.textContent).toBe('https://docs.hexagon.dev/guide')
-    expect(dialog!.querySelector('[data-artifact-link-cancel]')).not.toBeNull()
+    await flush()
+    const cancelBtn = dialog!.querySelector<HTMLButtonElement>('[data-artifact-link-cancel]')!
+    expect(cancelBtn).not.toBeNull()
+    expect(document.activeElement).toBe(cancelBtn)
 
     // Confirm opens external HTTPS via client
     await act(async () => {

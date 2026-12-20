@@ -31,26 +31,35 @@ export function ArtifactSvgCanvas({
 }: ArtifactSvgCanvasProps) {
   const { t } = useTranslation()
   const sanitizedSvg = useMemo(() => sanitizeSvgMarkup(svg), [svg])
-  const blobUrl = useMemo(() => {
-    if (!sanitizedSvg) return null
-    const blob = new Blob([sanitizedSvg], { type: 'image/svg+xml;charset=utf-8' })
-    return URL.createObjectURL(blob)
-  }, [sanitizedSvg])
+  const [blobUrl, setBlobUrl] = useState<string | null>(null)
   const [zoomPct, setZoomPct] = useState(100)
   const [pan, setPan] = useState({ x: 0, y: 0 })
   const [checkerboard, setCheckerboard] = useState(true)
   const dragOriginRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const imgRef = useRef<HTMLImageElement | null>(null)
 
+  // StrictMode-safe Blob lifecycle: allocate in useEffect and revoke on cleanup.
   useEffect(() => {
-    if (!blobUrl) {
+    let cancelled = false
+    if (!sanitizedSvg) {
+      queueMicrotask(() => {
+        if (!cancelled) setBlobUrl(null)
+      })
       onFallback?.(t('artifacts.fallbackSvgError'))
-      return
+      return () => {
+        cancelled = true
+      }
     }
+    const blob = new Blob([sanitizedSvg], { type: 'image/svg+xml;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    queueMicrotask(() => {
+      if (!cancelled) setBlobUrl(url)
+    })
     return () => {
-      URL.revokeObjectURL(blobUrl)
+      cancelled = true
+      URL.revokeObjectURL(url)
     }
-  }, [blobUrl, onFallback, t])
+  }, [sanitizedSvg, onFallback, t])
 
   const clampZoom = (next: number) => Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, Math.round(next)))
 
