@@ -1,8 +1,9 @@
 // Wave 3.2B-1 Persistent Group Task Detail & Comments Pane (D37 neutral + D40).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowLeft, Check, FileCode2, MessageCircle, Pencil, Reply, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Check, FileCode2, LocateFixed, MessageCircle, Pencil, Reply, Square, Trash2, X } from 'lucide-react'
 import type {
+  ActiveRunEntry,
   Bot,
   GroupTask,
   GroupTaskCommentId,
@@ -30,11 +31,13 @@ function formatTime(tsMs: number): string {
 export function GroupTaskDetailPane({
   task,
   memberBots,
+  activeRun = null,
   onBack,
   onClose,
 }: {
   task: GroupTask
   memberBots: Bot[]
+  activeRun?: ActiveRunEntry | null
   onBack: () => void
   onClose: () => void
 }) {
@@ -43,7 +46,17 @@ export function GroupTaskDetailPane({
   const updateGroupTask = useAppStore((s) => s.updateGroupTask)
   const addGroupTaskComment = useAppStore((s) => s.addGroupTaskComment)
   const deleteGroupTask = useAppStore((s) => s.deleteGroupTask)
+  const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
+  const stopActiveRun = useAppStore((s) => s.stopActiveRun)
   const commentState = useAppStore((s) => s.groupTaskCommentsByTask[task.task_id])
+  const [confirmStopRun, setConfirmStopRun] = useState(false)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (!activeRun) return
+    const id = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [activeRun])
 
   const [editingTitle, setEditingTitle] = useState(false)
   const [titleDraft, setTitleDraft] = useState(task.title)
@@ -181,6 +194,58 @@ export function GroupTaskDetailPane({
 
       {/* Scrollable Body */}
       <div className="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3">
+        {activeRun && (
+          <div
+            data-slot="group-task-active-run-bar"
+            className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span aria-hidden="true" className="size-1.5 shrink-0 animate-hx-pulse rounded-full bg-accent-strong" />
+              <span
+                className="min-w-0 truncate font-mono text-[11px] text-ink"
+                title={activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`)}
+              >
+                {activeRun.current_tool_name ?? t(`activeRuns.phase.${activeRun.phase}`)}
+              </span>
+              <span className="shrink-0 font-mono text-[10.5px] text-ink-3 tabular-nums">
+                {(() => {
+                  const s = Math.max(0, Math.floor((nowMs - activeRun.started_at_ms) / 1000))
+                  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
+                })()}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                size="xs"
+                variant="ghost"
+                data-task-detail-locate-run
+                onClick={() => {
+                  void jumpToActiveRun(activeRun)
+                  onClose()
+                }}
+              >
+                <LocateFixed className="size-3" />
+                <span>{t('activeRuns.locateMessage')}</span>
+              </Button>
+              <Button
+                size="xs"
+                variant={confirmStopRun ? 'danger' : 'ghost'}
+                data-task-detail-stop-run
+                onClick={() => {
+                  if (confirmStopRun) {
+                    setConfirmStopRun(false)
+                    void stopActiveRun(activeRun.session_id)
+                  } else {
+                    setConfirmStopRun(true)
+                  }
+                }}
+              >
+                <Square className="size-2.5 fill-current" />
+                <span>{confirmStopRun ? t('activeRuns.confirmStopShort') : t('activeRuns.stopTask')}</span>
+              </Button>
+            </div>
+          </div>
+        )}
         {/* Editable Title */}
         <div>
           {editingTitle ? (

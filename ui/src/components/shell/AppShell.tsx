@@ -62,6 +62,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const sidecarFullWidth = useAppStore((s) => s.sidecarFullWidth)
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
   const toggleSidecarFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
+  const setWorkbenchResizing = useAppStore((s) => s.setWorkbenchResizing)
   const focusMode = useAppStore((s) => s.focusMode)
   const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const createNewSession = useAppStore((s) => s.createNewSession)
@@ -412,7 +413,9 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
               onDrag={(r) => {
                 if (!r.full) setSidecarWidth(r.width)
               }}
+              onDragStateChange={setWorkbenchResizing}
               onCommit={(r) => {
+                setWorkbenchResizing(false)
                 if (r.full) toggleSidecarFullWidth()
                 else setSidecarWidth(r.width)
               }}

@@ -38,6 +38,7 @@ import { applyDemoPromptCacheDefaults, applyDemoSteerCapabilityDefaults, demoSha
 import { DemoW33aController } from './demoW33a'
 import { DemoW33bController } from './demoW33b'
 import { DemoW34aController } from './demo/w34aHandlers'
+import { DemoW34bController } from './demoW34bHandlers'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -103,6 +104,7 @@ export class DemoW3Controller {
   public readonly w33a: DemoW33aController
   public readonly w33b: DemoW33bController
   public readonly w34a: DemoW34aController
+  public readonly w34b: DemoW34bController
 
   constructor(host: DemoW3HostContext) {
     this.host = host
@@ -139,6 +141,11 @@ export class DemoW3Controller {
       getUpgradeStatus: host.getUpgradeStatus,
       setUpgradeStatus: host.setUpgradeStatus,
       bumpDaemonEpoch: host.bumpDaemonEpoch,
+    })
+    this.w34b = new DemoW34bController({
+      nowMs: host.nowMs,
+      emit: host.emit,
+      getSystemPermissions: () => this.systemPermissions,
     })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
@@ -252,7 +259,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33b.handleQuery(req) ?? this.w34a.handleQuery(req)
+        return this.w33b.handleQuery(req) ?? this.w34a.handleQuery(req) ?? this.w34b.handleQuery(req)
     }
   }
 
@@ -526,6 +533,9 @@ export class DemoW3Controller {
         if (p.preferred_terminal != null) {
           next.preferred_terminal = p.preferred_terminal.op === 'set' ? p.preferred_terminal.value : null
         }
+        if (p.voice !== undefined) {
+          next.voice = p.voice ? { ...p.voice } : undefined
+        }
         this.appSettings = next
         return { op: 'app_settings_updated', settings: { ...next } }
       }
@@ -617,7 +627,12 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33b.handleCommand(req) ?? this.w33a.handleCommand(req) ?? this.w34a.handleCommand(req)
+        return (
+          this.w33b.handleCommand(req) ??
+          this.w33a.handleCommand(req) ??
+          this.w34a.handleCommand(req) ??
+          this.w34b.handleCommand(req)
+        )
     }
   }
 
@@ -689,5 +704,6 @@ export class DemoW3Controller {
 
   dispose(): void {
     this.w34a.dispose()
+    this.w34b.dispose()
   }
 }

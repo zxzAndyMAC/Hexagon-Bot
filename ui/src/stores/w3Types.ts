@@ -100,7 +100,7 @@ export type SessionSortMode = 'recent' | 'category' | 'project' | 'status'
 export type EnginesSubTab = 'usage' | 'engines'
 export type EnginesFilterKey = 'all' | 'ready' | 'action_needed' | 'acp' | 'cli' | 'direct'
 export type EnginesViewMode = 'grid' | 'list'
-export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal'
+export type WorkbenchTabKind = 'launcher' | 'ide' | 'diff' | 'browser' | 'worktree' | 'terminal' | 'artifact'
 export type SettingsTab =
   | 'providers'
   | 'voice'
@@ -538,6 +538,9 @@ import type { WorkspacePolicySlice } from './workspacePolicySlice'
 import type { UpgradeOpsSlice } from './upgradeOpsSlice'
 import type { SettingsOpsSlice } from './settingsOpsSlice'
 import type { SlashCommandsSlice } from './slashCommandsSlice'
+import type { VoiceSlice } from './voiceSlice'
+import type { ActiveRunsSlice } from './activeRunsSlice'
+import type { ArtifactsSlice } from './artifactsSlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
@@ -554,6 +557,9 @@ export type W3Slice = ServicesSlice &
   WorkspacePolicySlice &
   UpgradeOpsSlice &
   SettingsOpsSlice &
-  SlashCommandsSlice & {
+  SlashCommandsSlice &
+  VoiceSlice &
+  ActiveRunsSlice &
+  ArtifactsSlice & {
     refreshW3Core: () => Promise<void>
   }

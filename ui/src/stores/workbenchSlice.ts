@@ -647,6 +647,12 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       set((s) => {
         const existing = kind !== 'launcher' ? s.workbenchTabs.find((tb) => tb.kind === kind) : undefined
         if (existing) {
+          if (title && existing.title !== title) {
+            const nextTabs = s.workbenchTabs.map((tb) => (tb.id === existing.id ? { ...tb, title } : tb))
+            writeW3Storage('workbenchTabs', nextTabs)
+            writeW3Storage('activeWorkbenchTabId', existing.id)
+            return { workbenchTabs: nextTabs, activeWorkbenchTabId: existing.id, sidecarOpen: true } as Partial<T>
+          }
           writeW3Storage('activeWorkbenchTabId', existing.id)
           return { activeWorkbenchTabId: existing.id, sidecarOpen: true } as Partial<T>
         }

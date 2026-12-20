@@ -1304,6 +1304,9 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetComposerQueueTransient()
       get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
+      await get().resetVoiceTransient()
+      await get().resetActiveRunsTransient()
+      get().resetArtifactsTransient()
       await get().unsubscribeGroupTasks()
       get().resetGroupTasksTransient()
       get().resetHistorySearchTransient()
@@ -1312,6 +1315,9 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetUpgradeOpsTransient()
       get().resetSettingsOpsTransient()
       get().resetSlashCommandsTransient()
+      await get().resetVoiceTransient()
+      await get().resetActiveRunsTransient()
+      get().resetArtifactsTransient()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1532,6 +1538,19 @@ export const useAppStore = create<AppState>((set, get) => {
               { sinceSeq: null },
             )
             .catch(() => null),
+          client
+            .subscribe(
+              { kind: 'active_runs' },
+              {
+                onEvent: (payload) => {
+                  if (payload.channel === 'active_runs_changed') {
+                    get().applyActiveRunsChanged(payload.runs, payload.snapshot_at_ms)
+                  }
+                },
+              },
+              { sinceSeq: null },
+            )
+            .catch(() => null),
         ])
         for (const sub of w3Subs) {
           if (sub) subRegistry.global.push(sub)
@@ -1662,6 +1681,9 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetComposerQueueTransient()
       get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
+      await get().resetVoiceTransient()
+      await get().resetActiveRunsTransient()
+      get().resetArtifactsTransient()
       await client.dispose().catch(() => {})
     },
 
@@ -2983,6 +3005,7 @@ export const useAppStore = create<AppState>((set, get) => {
   selectSession: async (sessionId) => {
     const prevSessionId = get().activeSessionId
     if (prevSessionId && prevSessionId !== sessionId) void get().flushPendingDraftSave(prevSessionId)
+    if (prevSessionId !== sessionId) get().onVoiceSessionChange(sessionId)
     const token = ++sessionLoadToken
     set({ activeSessionId: sessionId })
     if (get().activeView === 'chat') {

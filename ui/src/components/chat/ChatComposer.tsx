@@ -25,7 +25,8 @@ import { ComposerMentionPopover, ComposerPasteCapsules, ComposerPathPopover, typ
 import { ComposerSlashPopover } from './ComposerSlashPopover'
 import { ContextRingTrigger } from './ContextWindowPopover'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
-import { GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar, VoiceMicButton } from './ChatComposerExtras'
+import { GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar } from './ChatComposerExtras'
+import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule } from './ComposerVoiceBar'
 
 const COMPOSER_MIN_HEIGHT = 44
 const COMPOSER_MAX_HEIGHT = 220
@@ -103,7 +104,6 @@ export function ChatComposer(props: ChatComposerProps) {
   const steerInFlight = useAppStore((s) => (sessionId ? Boolean(s.steeringInFlightBySession[sessionId]) : false))
   const pendingDiffAnnotations = useAppStore((s) => (sessionId ? s.pendingDiffAnnotationsBySession[sessionId] : undefined)) ?? []
   const sendShortcutMode = useAppStore((s) => s.appSettings.send_shortcut_mode ?? 'enter')
-  const voiceModelId = useAppStore((s) => s.voiceConfig.activeModelId)
   const activeMediaBatchId = useAppStore((s) => s.activeMediaBatchId)
   const rejectedNotices = useAppStore((s) => (sessionId ? s.rejectedAttachmentsBySession[sessionId] : undefined)) ?? []
   const recentMentionIds = useAppStore((s) => s.recentMentionIds)
@@ -142,6 +142,9 @@ export function ChatComposer(props: ChatComposerProps) {
   const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
   const expandSlashCommand = useAppStore((s) => s.expandSlashCommand)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const onVoiceDraftEdited = useAppStore((s) => s.onVoiceDraftEdited)
+  const revertVoicePolishToRaw = useAppStore((s) => s.revertVoicePolishToRaw)
+  const dismissVoicePolish = useAppStore((s) => s.dismissVoicePolish)
   const directBotId = useAppStore((s) => {
     if (!sessionId) return null
     const target = s.sessions.find((item) => item.session_id === sessionId)?.target
@@ -276,6 +279,7 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const updateDraft = (val: string) => {
     if (!sessionId) return
+    onVoiceDraftEdited(sessionId)
     resetPromptHistoryCursor(sessionId)
     setSessionDraft(sessionId, val)
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val)
@@ -384,6 +388,7 @@ export function ChatComposer(props: ChatComposerProps) {
   }
 
   const submitSend = async () => {
+    dismissVoicePolish()
     const mentions = [...selectedMentions]
     setSelectedMentions([])
     setMentionQuery(null)
@@ -459,6 +464,16 @@ export function ChatComposer(props: ChatComposerProps) {
           </button>
         </div>
       )}
+
+      <ComposerVoicePolishCapsule
+        sessionId={sessionId}
+        onAfterToggle={(sel) => {
+          restoreFocusRef.current = true
+          pendingSelRef.current = { start: sel.selectionStart, end: sel.selectionEnd }
+          savedSelRef.current = { start: sel.selectionStart, end: sel.selectionEnd }
+          setSelectionSeq((n) => n + 1)
+        }}
+      />
 
       <div
         data-composer
@@ -668,6 +683,18 @@ export function ChatComposer(props: ChatComposerProps) {
             const hasMod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey
             if (hasMod && !e.altKey && !e.shiftKey) {
               const k = e.key.toLowerCase()
+              if (k === 'z' && sessionId) {
+                const reverted = revertVoicePolishToRaw(sessionId)
+                if (reverted) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  restoreFocusRef.current = true
+                  pendingSelRef.current = { start: reverted.selectionStart, end: reverted.selectionEnd }
+                  savedSelRef.current = { start: reverted.selectionStart, end: reverted.selectionEnd }
+                  setSelectionSeq((n) => n + 1)
+                  return
+                }
+              }
               if (k === 'b') { e.preventDefault(); e.stopPropagation(); applyEdit(toggleWrapSelection(draft, selStart, selEnd, '**')); return }
               if (k === 'i') { e.preventDefault(); e.stopPropagation(); applyEdit(toggleWrapSelection(draft, selStart, selEnd, '*')); return }
               if (k === 'e') { e.preventDefault(); e.stopPropagation(); applyEdit(toggleCodeFormatting(draft, selStart, selEnd)); return }
@@ -684,6 +711,18 @@ export function ChatComposer(props: ChatComposerProps) {
           placeholder={t('chat.composerPlaceholder')}
           aria-label={t('chat.composerPlaceholder')}
           className="w-full resize-none border-0 bg-transparent text-[14px] leading-[1.55] text-ink outline-none placeholder:text-ink-3"
+        />
+
+        <ComposerVoiceBar
+          sessionId={sessionId}
+          textareaRef={textareaRef}
+          savedSelRef={savedSelRef}
+          onInsertApplied={(sel) => {
+            restoreFocusRef.current = true
+            pendingSelRef.current = { start: sel.selectionStart, end: sel.selectionEnd }
+            savedSelRef.current = { start: sel.selectionStart, end: sel.selectionEnd }
+            setSelectionSeq((n) => n + 1)
+          }}
         />
 
         {/* Strict 1:1 Single-Row Bottom Toolbar */}
@@ -742,7 +781,11 @@ export function ChatComposer(props: ChatComposerProps) {
               />
             )}
 
-            <VoiceMicButton configuredModelId={voiceModelId} onOpenVoiceSettings={() => openSettingsOnTab('voice')} />
+            <ComposerVoiceMicTrigger
+              sessionId={sessionId}
+              onOpenVoiceSettings={() => openSettingsOnTab('voice')}
+              onFocusComposer={() => textareaRef.current?.focus()}
+            />
 
             {liveTurnActive ? (
               <button

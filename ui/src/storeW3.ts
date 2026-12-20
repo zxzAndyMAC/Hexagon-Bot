@@ -15,6 +15,9 @@ import { createWorkspacePolicySlice } from './stores/workspacePolicySlice'
 import { createUpgradeOpsSlice } from './stores/upgradeOpsSlice'
 import { createSettingsOpsSlice } from './stores/settingsOpsSlice'
 import { createSlashCommandsSlice } from './stores/slashCommandsSlice'
+import { createVoiceSlice } from './stores/voiceSlice'
+import { createActiveRunsSlice } from './stores/activeRunsSlice'
+import { createArtifactsSlice } from './stores/artifactsSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
 export type { SplitLayoutMode, SplitPaneSlice } from './stores/splitPaneSlice'
@@ -32,6 +35,9 @@ export type {
 } from './stores/upgradeOpsSlice'
 export type { EcosystemImportSummary, SettingsOpsSlice } from './stores/settingsOpsSlice'
 export type { SlashCommandsSlice } from './stores/slashCommandsSlice'
+export type { VoiceCapturePhase, VoiceInsertionOutcome, VoiceReversiblePolish, VoiceSlice } from './stores/voiceSlice'
+export type { ActiveRunsSlice } from './stores/activeRunsSlice'
+export type { ArtifactItem, ArtifactKind, ArtifactsSlice, ArtifactViewMode, OpenArtifactInput } from './stores/artifactsSlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,
@@ -75,6 +81,9 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createUpgradeOpsSlice(set, get),
     ...createSettingsOpsSlice(set, get),
     ...createSlashCommandsSlice(set, get),
+    ...createVoiceSlice(set, get),
+    ...createActiveRunsSlice(set, get),
+    ...createArtifactsSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client
@@ -90,6 +99,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         suggRes,
         cliRes,
         appSettingsRes,
+        activeRunsRes,
       ] = await Promise.all([
         client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
         client.query({ op: 'list_provider_presets' }).catch(() => null),
@@ -102,6 +112,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
         client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
         client.query({ op: 'get_app_settings' }).catch(() => null),
+        client.query({ op: 'list_active_runs' }).catch(() => null),
       ])
       if (get().client !== client) return
       set({
@@ -125,6 +136,11 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
           appSettingsRes && appSettingsRes.op === 'app_settings' && appSettingsRes.settings.default_autonomy_tier
             ? appSettingsRes.settings.default_autonomy_tier
             : get().autonomyLevel,
+        activeRuns: activeRunsRes && activeRunsRes.op === 'active_run_list' ? activeRunsRes.runs : get().activeRuns,
+        activeRunsSnapshotAtMs:
+          activeRunsRes && activeRunsRes.op === 'active_run_list'
+            ? activeRunsRes.snapshot_at_ms
+            : get().activeRunsSnapshotAtMs,
       } as Partial<T>)
     },
   }

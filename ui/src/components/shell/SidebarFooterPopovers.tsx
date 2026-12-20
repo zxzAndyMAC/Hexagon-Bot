@@ -2,11 +2,13 @@
 import type { CSSProperties, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Check, Globe, Languages, Pin, PinOff, RefreshCw, Settings, ShieldAlert, Terminal } from 'lucide-react'
+import { ArrowUpRight, Check, Globe, Languages, Pin, PinOff, RefreshCw, Settings, ShieldAlert, Square, Terminal } from 'lucide-react'
 import type {
+  ActiveRunEntry,
   AgentBackendStatus,
   KeepAwakeMode,
   QuotaWindow,
+  SessionId,
   UsageAttributionDimension,
   UsageReport,
 } from '@hexagon/protocol-ts'
@@ -276,16 +278,30 @@ export function KeepAwakeMenuPortal({
   pos,
   popRef,
   awakeMode,
+  activeRuns = [],
+  nowMs = 0,
+  onJumpToRun,
+  onStopRun,
   onSelect,
 }: {
   open: boolean
   pos: CSSProperties | null
   popRef: RefObject<HTMLDivElement | null>
   awakeMode: KeepAwakeMode
+  activeRuns?: ActiveRunEntry[]
+  nowMs?: number
+  onJumpToRun?: (run: ActiveRunEntry) => void
+  onStopRun?: (sessionId: SessionId) => void
   onSelect: (mode: KeepAwakeMode) => void
 }) {
   const { t } = useTranslation()
   if (!open || !pos || typeof document === 'undefined') return null
+
+  const formatElapsed = (startedAtMs: number): string => {
+    const refMs = nowMs > 0 ? nowMs : startedAtMs
+    const secs = Math.max(0, Math.floor((refMs - startedAtMs) / 1000))
+    return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`
+  }
 
   return createPortal(
     <div
@@ -322,6 +338,64 @@ export function KeepAwakeMenuPortal({
           {awakeMode === opt.mode && <Check className="mt-0.5 size-3.5 shrink-0 text-ink" />}
         </button>
       ))}
+      {activeRuns.length > 0 && (
+        <div className="mt-1.5 border-t border-line-soft pt-1.5" data-keep-awake-active-runs>
+          <div className="flex flex-col gap-0.5">
+            {activeRuns.slice(0, 3).map((run) => {
+              const tool = run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`)
+              return (
+                <div
+                  key={`${run.session_id}:${run.turn_id}`}
+                  data-keep-awake-run-row={run.session_id}
+                  className="flex items-center justify-between gap-1 rounded-[6px] px-1.5 py-1 text-[11px] hover:bg-hover"
+                >
+                  <button
+                    type="button"
+                    data-keep-awake-run-jump={run.session_id}
+                    onClick={() => onJumpToRun?.(run)}
+                    title={`${run.session_title} · ${tool}`}
+                    className="hx-focus flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                  >
+                    <span className="size-1.5 shrink-0 animate-hx-pulse rounded-full bg-accent-strong" aria-hidden="true" />
+                    <span className="min-w-0 truncate text-ink">{run.session_title}</span>
+                    <span className="shrink-0 font-mono text-[10px] text-ink-3">· {tool}</span>
+                  </button>
+                  <span className="shrink-0 font-mono text-[10px] text-ink-3 tabular-nums">
+                    {formatElapsed(run.started_at_ms)}
+                  </span>
+                  <button
+                    type="button"
+                    data-keep-awake-run-open={run.session_id}
+                    aria-label={t('activeRuns.locateMessage')}
+                    title={t('activeRuns.locateMessage')}
+                    onClick={() => onJumpToRun?.(run)}
+                    className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover-2 hover:text-ink"
+                  >
+                    <ArrowUpRight className="size-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-keep-awake-run-stop={run.session_id}
+                    aria-label={t('activeRuns.cancelRun')}
+                    title={t('activeRuns.cancelRun')}
+                    onClick={() => onStopRun?.(run.session_id)}
+                    className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover-2 hover:text-red-ink"
+                  >
+                    <Square className="size-2.5 fill-current" />
+                  </button>
+                </div>
+              )
+            })}
+          </div>
+          <div
+            data-keep-awake-summary
+            className="mt-1 truncate px-2 py-0.5 text-[10.5px] font-medium text-ink-2"
+            title={t('keepAwake.keepingAliveCount', { count: activeRuns.length })}
+          >
+            {t('keepAwake.keepingAliveCount', { count: activeRuns.length })}
+          </div>
+        </div>
+      )}
     </div>,
     document.body,
   )

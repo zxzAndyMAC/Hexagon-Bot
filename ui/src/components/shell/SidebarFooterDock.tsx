@@ -26,6 +26,9 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const setEnginesActiveTab = useAppStore((s) => s.setEnginesActiveTab)
   const keepAwakeState = useAppStore((s) => s.keepAwakeState)
   const setKeepAwakeMode = useAppStore((s) => s.setKeepAwakeMode)
+  const activeRuns = useAppStore((s) => s.activeRuns)
+  const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
+  const stopActiveRun = useAppStore((s) => s.stopActiveRun)
   const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
   const upgradeStatus = useAppStore((s) => s.upgradeStatus)
   const ptyDrawerOpen = useAppStore((s) => s.ptyDrawerOpen)
@@ -47,6 +50,13 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const [quotaPos, setQuotaPos] = useState<CSSProperties | null>(null)
   const [awakeTipPos, setAwakeTipPos] = useState<CSSProperties | null>(null)
   const [menuPos, setMenuPos] = useState<CSSProperties | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    if (activeRuns.length === 0 || (!awakeTipOpen && openMenu !== 'awake')) return
+    const id = setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [activeRuns.length, awakeTipOpen, openMenu])
 
   const quotaRef = useRef<HTMLButtonElement | null>(null)
   const quotaPopRef = useRef<HTMLDivElement | null>(null)
@@ -161,7 +171,12 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
       ? `${isEstimated ? '~' : ''}${usageMicroCard.live_tok_per_sec.toFixed(1)} tok/s`
       : t('sidebar.usageCardIdle')
   const awakeMode: KeepAwakeMode = keepAwakeState?.mode ?? 'auto_while_active'
-  const awakeActive = Boolean(keepAwakeState?.active_assertion || awakeMode === 'always_on')
+  const awakeAutoPulse = activeRuns.length > 0 && awakeMode === 'auto_while_active'
+  const awakeActive = Boolean(keepAwakeState?.active_assertion || awakeMode === 'always_on' || awakeAutoPulse)
+  const formatRunElapsed = (startedAtMs: number): string => {
+    const secs = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000))
+    return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`
+  }
   const { vendorWindows, globalSpendWarn } = partitionQuotaWindows(quotaWindows)
   const appVersion = upgradeStatus?.current_version ?? '0.2.0'
 
@@ -282,6 +297,12 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
             >
               A
             </span>
+          ) : awakeAutoPulse ? (
+            <span
+              data-keep-awake-active-pulse
+              aria-hidden="true"
+              className="absolute right-1 bottom-1 size-[5px] animate-hx-pulse rounded-full bg-ink"
+            />
           ) : awakeActive ? (
             <span aria-hidden="true" className="absolute right-1 bottom-1 size-[5px] rounded-full bg-ink" />
           ) : null}
@@ -361,6 +382,29 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
                   : t('keepAwake.modeAuto')}
             </div>
             <div className="mt-0.5 text-ink-3">{t('keepAwake.tooltipNote')}</div>
+            {activeRuns.length > 0 && (
+              <div className="mt-2 flex flex-col gap-1 border-t border-line-soft pt-1.5" data-keep-awake-tip-runs>
+                {activeRuns.slice(0, 3).map((run) => {
+                  const tool = run.current_tool_name ?? t(`activeRuns.phase.${run.phase}`)
+                  return (
+                    <div
+                      key={`${run.session_id}:${run.turn_id}`}
+                      className="flex items-center justify-between gap-1.5 text-[10.5px] text-ink-2"
+                    >
+                      <span className="min-w-0 truncate">
+                        {run.session_title} · {tool}
+                      </span>
+                      <span className="shrink-0 font-mono text-ink-3 tabular-nums">
+                        {formatRunElapsed(run.started_at_ms)}
+                      </span>
+                    </div>
+                  )
+                })}
+                <div className="pt-0.5 text-[10.5px] font-medium text-ink">
+                  {t('keepAwake.keepingAliveCount', { count: activeRuns.length })}
+                </div>
+              </div>
+            )}
           </div>,
           document.body,
         )}
@@ -370,6 +414,15 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
         pos={menuPos}
         popRef={popRef}
         awakeMode={awakeMode}
+        activeRuns={activeRuns}
+        nowMs={nowMs}
+        onJumpToRun={(run) => {
+          setOpenMenu(null)
+          void jumpToActiveRun(run)
+        }}
+        onStopRun={(sid) => {
+          void stopActiveRun(sid)
+        }}
         onSelect={(mode) => {
           void setKeepAwakeMode(mode)
           setOpenMenu(null)
