@@ -2,6 +2,9 @@
 //! dual-bounded spool summarization for Hexagon (`crates/hex-core`).
 //! Reuses `crate::prompt_trigger`, `crate::telemetry::TokenCounts`, and `crate::id::Seq`.
 
+mod semantic;
+pub use semantic::*;
+
 use crate::id::Seq;
 use crate::markdown_export::strip_host_home_prefixes;
 use crate::privacy_shield::is_zero_width_or_bidi;

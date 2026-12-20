@@ -1,6 +1,9 @@
 //! Pure zero-dependency four-level patch engine with fail-closed ambiguity checks,
 //! optional hashline anchors, CRLF/LF preservation, and strict L1 single-hunk revert.
 
+mod batch;
+pub use batch::*;
+
 use core::fmt;
 
 const MAX_AMBIGUOUS_REPORTED_LINES: usize = 8;
