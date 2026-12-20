@@ -81,6 +81,16 @@ impl AcpSteerState {
         Some(self.capability)
     }
 
+    // Persistent prompts and steering share a single monotonically increasing ID space.
+    pub(super) fn reserve_id(&mut self) -> Result<u64> {
+        let rpc_id = self.next_rpc_id;
+        self.next_rpc_id = self
+            .next_rpc_id
+            .checked_add(1)
+            .ok_or(AgentError::InvalidFrame)?;
+        Ok(rpc_id)
+    }
+
     /// Builds one `_session/steering` JSON-RPC request when `OverlappingPrompt` is active.
     pub(crate) fn start_steer(
         &mut self,
@@ -98,11 +108,7 @@ impl AcpSteerState {
         if !clean_conversation_text(text, redactor) {
             return Err(AgentError::Denied);
         }
-        let rpc_id = self.next_rpc_id;
-        self.next_rpc_id = self
-            .next_rpc_id
-            .checked_add(1)
-            .ok_or(AgentError::InvalidFrame)?;
+        let rpc_id = self.reserve_id()?;
         let frame = rpc(json!({
             "jsonrpc": "2.0",
             "id": rpc_id,

@@ -44,3 +44,229 @@ impl Drop for Policy {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+
+use super::session::{NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, identifier};
+use crate::wire::{Acp, Phase};
+use hex_core::{SessionPermissionMode, ToolRiskClass};
+use serde_json::json;
+
+pub(super) fn configure(command: &mut Command, binding: &NativeBinding) {
+    if binding.protocol == NativeProtocol::GeminiAcp {
+        let mode = if binding.mode() == SessionPermissionMode::ReadOnlyPlan {
+            "plan"
+        } else {
+            "default"
+        };
+        command.args([
+            "--experimental-acp",
+            "--approval-mode",
+            mode,
+            "--extensions",
+            "none",
+        ]);
+    } else {
+        command.args([
+            "acp",
+            "--sandbox",
+            "--disable-telemetry",
+            "--log-file",
+            "/dev/null",
+        ]);
+    }
+}
+
+fn frame(io: Outbound) -> Result<Value> {
+    let Outbound::Rpc(line) = io else {
+        return Err(Denied);
+    };
+    serde_json::from_slice(&line).map_err(|_| AgentError::InvalidFrame)
+}
+
+pub(super) struct PersistentAcp {
+    wire: Acp,
+    prompt: Value,
+}
+
+impl<H: NativeHost> Run<'_, H> {
+    async fn handshake_response(&mut self, id: u64) -> Result<Value> {
+        loop {
+            let v = self.read().await?;
+            if v["jsonrpc"] != "2.0" {
+                return Err(AgentError::Incompatible);
+            }
+            if v.get("method").is_none() {
+                if v["id"] != id {
+                    return Err(Stale);
+                }
+                return Ok(v);
+            }
+            // No permission requests while loading a transcript. Do not
+            // forward replayed text or tool events to the next turn.
+            if let Some(id) = v.get("id") {
+                self.send(json!({"jsonrpc":"2.0","id":id,
+                    "result":{"outcome":{"outcome":"cancelled"}}}))
+                    .await?;
+            }
+        }
+    }
+
+    pub(super) async fn acp_open(&mut self, resume: Option<&str>) -> Result<PersistentAcp> {
+        let (session, init) = self.host().open_acp(AcpBackend {
+            initialize_id: 1,
+            load_session: resume.map(str::to_owned),
+        })?;
+        if session.dispatch().token.session_id != self.binding().session
+            || session.dispatch().token.bot_id != self.binding().subject
+            || !session.awaiting_initialize()
+        {
+            return Err(Denied);
+        }
+        let Protocol::Acp(mut wire) = session.protocol else {
+            return Err(Denied);
+        };
+        if wire.session.as_deref() != resume {
+            return Err(Stale);
+        }
+        self.send(frame(init)?).await?;
+        let result = self.handshake_response(1).await?;
+        let mut harness = crate::harness::Harness::default();
+        let (_, next) = wire.receive(&result, "", &mut harness, self.guard())?;
+        let mut open = frame(next.ok_or(Denied)?)?;
+        let cwd = open["params"]["cwd"].as_str().ok_or(Denied)?;
+        if Path::new(cwd).canonicalize().map_err(|_| Stale)? != self.binding().root {
+            return Err(Stale);
+        }
+        open["params"]["cwd"] = json!(self.binding().root);
+        if let Some((path, _)) = &self.binding().ade {
+            // stdio is ACP v1's mandatory MCP transport. Never advertise fs/terminal.
+            open["params"]["mcpServers"] = json!([{
+                "name":"ade","command":path,"args":[],"env":[]
+            }]);
+        }
+        self.send(open).await?;
+        let result = self.handshake_response(2).await?;
+        let (_, next) = wire.receive(&result, "", &mut harness, self.guard())?;
+        if wire.phase != Phase::Prompt {
+            return Err(Denied);
+        }
+        self.id = identifier(&json!(wire.session))?.to_owned();
+        Ok(PersistentAcp {
+            wire,
+            prompt: frame(next.ok_or(Denied)?)?,
+        })
+    }
+
+    async fn acp_permission(&mut self, v: &Value) -> Result<()> {
+        let p = &v["params"];
+        let call = &p["toolCall"];
+        let id = &v["id"];
+        let floor = match call["kind"].as_str() {
+            Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
+            Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
+            Some("execute") => ToolRiskClass::CommandExec,
+            Some("delete") => ToolRiskClass::DestructiveMutation,
+            _ => ToolRiskClass::ExternalSideEffect,
+        };
+        let mut outcome = json!({"outcome":"cancelled"});
+        if p["sessionId"] == self.id
+            && identifier(&call["toolCallId"]).is_ok()
+            && call["rawInput"].is_object()
+            && let Some(options) = p["options"].as_array()
+            && let Some(option) = options.iter().find(|o| o["kind"] == "allow_once")
+            && let Ok(selected) = identifier(&option["optionId"])
+            && options.iter().filter(|o| o["optionId"] == selected).count() == 1
+            && self.permit(id, p, floor).await?
+        {
+            outcome = json!({"outcome":"selected","optionId":selected});
+        }
+        self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
+            .await
+    }
+
+    pub(super) async fn acp_turn(
+        &mut self,
+        turn: &mut NativeTurn,
+        state: &mut PersistentAcp,
+    ) -> Result<()> {
+        let wire = &mut state.wire;
+        // wire::Acp owns one prompt slot (id 3). Translate the external IDs so
+        // delayed replies can never complete another prompt on this process.
+        let id = if self.sequence == 0 {
+            3
+        } else {
+            wire.steer.reserve_id()?
+        };
+        self.sequence = id;
+        let mut prompt = state.prompt.clone();
+        prompt["id"] = json!(id);
+        prompt["params"]["prompt"][0]["text"] = json!(turn.prompt);
+        self.send(prompt).await?;
+        let mut harness = crate::harness::Harness::default();
+        let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
+        let mut deadline = None;
+        loop {
+            let mut v = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(t) = deadline {
+                        tokio::time::sleep_until(t).await;
+                    }
+                }, if deadline.is_some() => {
+                    wire.steer.expire_pending_into_settled();
+                    self.steering.extend(wire.steer.drain_settled());
+                    deadline = None;
+                    continue;
+                }
+                next = turn.steer.recv(), if listen && !wire.steer.has_pending() => {
+                    let Some(s) = next else {
+                        listen = false;
+                        continue;
+                    };
+                    if self.steering.len() >= 64 || s.steer_id.len() > 256 || s.text.len() > 65536 {
+                        return Err(Denied);
+                    }
+                    let out = wire.steer.start_steer(&self.id, s.steer_id, &s.text, self.guard())?;
+                    self.send(frame(out)?).await?;
+                    deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ACP_STEER_GRACE_MS));
+                    continue;
+                }
+                incoming = self.read() => incoming?,
+            };
+            if v["jsonrpc"] != "2.0" {
+                return Err(AgentError::Incompatible);
+            }
+            if v["method"] == "session/request_permission" && v.get("id").is_some() {
+                self.acp_permission(&v).await?;
+                continue;
+            }
+            if v.get("method").is_none() {
+                if v["id"] == id {
+                    v["id"] = json!(3);
+                } else if wire.steer.handle_response(&v) {
+                    self.steering.extend(wire.steer.drain_settled());
+                    if !wire.steer.has_pending() {
+                        deadline = None;
+                    }
+                    continue;
+                } else {
+                    return Err(Stale);
+                }
+            }
+            let (events, next) = wire.receive(&v, "", &mut harness, self.guard())?;
+            if let Some(out) = next {
+                self.send(frame(out)?).await?;
+            }
+            for event in events {
+                match event {
+                    Payload::Delta(_, text) => self.delta(&Value::String(text))?,
+                    Payload::Terminal(Stop::Completed) => {
+                        self.steering.extend(wire.steer.drain_settled());
+                        return Ok(());
+                    }
+                    Payload::Terminal(_) => return Err(Unavailable),
+                    _ => {}
+                }
+            }
+        }
+    }
+}

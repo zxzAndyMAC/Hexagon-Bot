@@ -6,6 +6,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+mod ade_p0;
 mod blocking;
 mod d25;
 mod effort;

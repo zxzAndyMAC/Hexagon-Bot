@@ -1,3 +1,5 @@
+mod redaction;
+
 use crate::{BrowserError, Result};
 use hex_core::SecretRedactor;
 use percent_encoding::percent_decode_str;
@@ -28,7 +30,7 @@ pub struct ConsoleEntry {
 pub struct NetworkEntry {
     pub request_id: String,
     pub method: String,
-    /// Only the origin is retained. No path, credentials, query or fragment.
+    /// Diagnostic URL with path and query names. Never used for dispatch.
     pub url: String,
     pub status: Option<u16>,
     pub mime: Option<String>,
@@ -43,9 +45,8 @@ pub struct Diagnostics {
 
 pub(super) struct Filter(pub SecretRedactor);
 impl Filter {
-    // Scan complete strings before any transformation. Reject ambiguous nested
-    // encodings and labels even when core doesn't recognize a short credential.
-    fn allowed(&self, raw: &str) -> bool {
+    // Conservative input/annotation checks are separate from diagnostic rendering.
+    fn allowed_input(&self, raw: &str) -> bool {
         if self.0.inspect(raw).is_err() || raw.chars().any(char::is_control) {
             return false;
         }
@@ -87,7 +88,7 @@ impl Filter {
 
     pub fn safe(&self, s: &str) -> bool {
         s.len() <= 1024
-            && self.allowed(s)
+            && self.allowed_input(s)
             && !s.contains(['%', '?', '#', '@', '\\'])
             && !s.contains("://")
     }
@@ -103,14 +104,14 @@ impl Filter {
                 .is_none_or(|(_, rest)| rest.starts_with(['/', '?', '#']))
             || s.contains(['\\', '@'])
             || s.chars().any(char::is_whitespace)
-            || !self.allowed(s)
+            || !self.allowed_input(s)
         {
             return Err(BrowserError::InvalidInput);
         }
         let decoded = percent_decode_str(s)
             .decode_utf8()
             .map_err(|_| BrowserError::InvalidInput)?;
-        if decoded.contains(['%', '@', '\\']) || !self.allowed(&decoded) {
+        if decoded.contains(['%', '@', '\\']) || !self.allowed_input(&decoded) {
             return Err(BrowserError::Denied);
         }
         let u = Url::parse(s).map_err(|_| BrowserError::InvalidInput)?;
@@ -118,7 +119,7 @@ impl Filter {
             || !u.username().is_empty()
             || u.password().is_some()
             || u.port() == Some(0)
-            || !self.allowed(u.as_str())
+            || !self.allowed_input(u.as_str())
         {
             return Err(BrowserError::Denied);
         }
@@ -129,7 +130,7 @@ impl Filter {
         self.destination(raw)
             .ok()
             .map(|url| url.origin().ascii_serialization())
-            .filter(|s| self.allowed(s))
+            .filter(|s| self.allowed_input(s))
             .unwrap_or_default()
     }
 }
@@ -166,8 +167,7 @@ impl Hop {
     }
 }
 
-// No remote property reads, previews, descriptions, stack traces or formatting
-// substitutions. Reject the whole message on an ambiguous or sensitive part.
+// Only primitive arguments. Never read remote properties or expand previews.
 fn console_text(filter: &Filter, args: &Value) -> Option<String> {
     let args = args
         .as_array()
@@ -177,7 +177,7 @@ fn console_text(filter: &Filter, args: &Value) -> Option<String> {
     for arg in args {
         let value = &arg["value"];
         let part = match arg["type"].as_str()? {
-            "string" => filter.text(value.as_str()?)?,
+            "string" => value.as_str()?.to_owned(),
             "boolean" => value.as_bool()?.to_string(),
             "number" if value.is_number() => value.to_string(),
             "number" => match arg["unserializableValue"].as_str()? {
@@ -194,17 +194,20 @@ fn console_text(filter: &Filter, args: &Value) -> Option<String> {
             joined.push(' ');
         }
         joined.push_str(&part);
-        if joined.len() > 1024 {
+        if joined.len() > 65536 {
             return None;
         }
         compact.push_str(part.trim());
     }
-    // Both the rendered message and the same pieces without separators must
-    // pass, including credentials/canaries split over several arguments.
-    if !filter.safe(&compact) {
-        return None;
+    // Render the compact form when a credential crosses an argument boundary.
+    let safe = filter.message(&compact);
+    if safe != compact {
+        if safe == "[REDACTED]" || safe == "Message omitted" {
+            return None;
+        }
+        return Some(safe);
     }
-    filter.text(&joined)
+    Some(joined)
 }
 
 #[derive(Default)]
@@ -227,6 +230,20 @@ impl Rings {
                     &entry["text"],
                     &entry["timestamp"],
                     entry["source"].as_str(),
+                );
+            }
+            "Runtime.exceptionThrown" => {
+                let details = &params["exceptionDetails"];
+                let text = filter.exception(details);
+                push(
+                    &mut self.console,
+                    ConsoleEntry {
+                        level: "error".into(),
+                        text,
+                        source: ConsoleSource::BrowserLog,
+                        category: Some("exception".into()),
+                        timestamp_ms: params["timestamp"].as_f64().unwrap_or_default() as u64,
+                    },
                 );
             }
             "Runtime.consoleAPICalled" => {
@@ -264,12 +281,7 @@ impl Rings {
         ) else {
             return;
         };
-        // Browser security diagnostics often include a full resource URL.
-        // Keep a fixed summary if the message cannot safely be reproduced.
-        let text = f
-            .text(text)
-            .or_else(|| f.text("Message omitted"))
-            .unwrap_or_default();
+        let text = f.message(text);
         push(
             &mut self.console,
             ConsoleEntry {
@@ -310,10 +322,7 @@ impl Rings {
                 "Network.responseReceived" => hop.response(f, &p["response"]),
                 "Network.loadingFailed" => {
                     hop.terminal = true;
-                    hop.entry.failed_error = p["errorText"]
-                        .as_str()
-                        .and_then(|s| f.text(s))
-                        .or_else(|| f.text("Details omitted"));
+                    hop.entry.failed_error = p["errorText"].as_str().map(|s| f.message(s));
                 }
                 "Network.loadingFinished" => hop.terminal = true,
                 _ => {}
@@ -345,7 +354,7 @@ impl Rings {
         let Some(verb) = req["method"].as_str().and_then(|s| f.text(s)) else {
             return;
         };
-        let url = f.origin(req["url"].as_str().unwrap_or_default());
+        let url = f.diagnostic_url(req["url"].as_str().unwrap_or_default());
         push(
             &mut self.network,
             Hop {
@@ -372,7 +381,7 @@ impl Rings {
                 .console
                 .iter()
                 .filter(|e| {
-                    f.safe(&e.text)
+                    f.0.inspect(&e.text).is_ok()
                         && f.safe(&e.level)
                         && e.category.as_deref().is_none_or(|s| f.safe(s))
                 })
@@ -385,9 +394,11 @@ impl Rings {
                 .filter(|e| {
                     f.safe(&e.request_id)
                         && f.safe(&e.method)
-                        && (e.url.is_empty() || f.origin(&e.url) == e.url)
+                        && f.0.inspect(&e.url).is_ok()
                         && e.mime.as_deref().is_none_or(|s| f.safe(s))
-                        && e.failed_error.as_deref().is_none_or(|s| f.safe(s))
+                        && e.failed_error
+                            .as_deref()
+                            .is_none_or(|s| f.0.inspect(s).is_ok())
                 })
                 .cloned()
                 .collect(),
