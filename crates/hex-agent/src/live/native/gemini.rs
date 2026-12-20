@@ -8,34 +8,38 @@ use std::{
 const DENY_TOOLS: &[u8] = b"[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n";
 
 /// Keep the additional policy outside the empty workspace until group cleanup.
-pub(super) struct Policy(PathBuf);
+pub(in crate::live) struct Policy(PathBuf);
 
 impl Policy {
-    pub(super) fn attach(cmd: &mut Command) -> Result<Self> {
-        let root = std::env::temp_dir();
-        let mode = root.metadata().map_err(|_| Denied)?.mode();
-        // --policy splits on commas. Shared directories must protect the entry.
-        if !root.is_absolute()
-            || root.to_str().ok_or(Denied)?.contains(',')
-            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
-        {
-            return Err(Denied);
+    pub(super) fn attach(cmd: &mut Command, mode: SessionPermissionMode) -> Result<Self> {
+        if mode == SessionPermissionMode::ReadOnlyPlan {
+            let root = std::env::temp_dir();
+            let permissions = root.metadata().map_err(|_| Denied)?.mode();
+            // --policy splits on commas. Shared directories must protect the entry.
+            if !root.is_absolute()
+                || root.to_str().ok_or(Denied)?.contains(',')
+                || (permissions & 0o022 != 0 && permissions & 0o1000 == 0)
+            {
+                return Err(Denied);
+            }
+            let nonce = RandomState::new().hash_one(std::process::id());
+            let path = root.join(format!("hex-gemini-{nonce:016x}.toml"));
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o400)
+                .open(&path)
+                .map_err(|_| Denied)?;
+            let policy = Self(path);
+            file.write_all(DENY_TOOLS).map_err(|_| Denied)?;
+            if file.metadata().map_err(|_| Denied)?.mode() & 0o777 != 0o400 {
+                return Err(Denied);
+            }
+            cmd.arg("--policy").arg(&policy.0);
+            Ok(policy)
+        } else {
+            Err(Denied)
         }
-        let nonce = RandomState::new().hash_one(std::process::id());
-        let path = root.join(format!("hex-gemini-{nonce:016x}.toml"));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o400)
-            .open(&path)
-            .map_err(|_| Denied)?;
-        let policy = Self(path);
-        file.write_all(DENY_TOOLS).map_err(|_| Denied)?;
-        if file.metadata().map_err(|_| Denied)?.mode() & 0o777 != 0o400 {
-            return Err(Denied);
-        }
-        cmd.arg("--policy").arg(&policy.0);
-        Ok(policy)
     }
 }
 
@@ -268,5 +272,26 @@ impl<H: NativeHost> Run<'_, H> {
                 }
             }
         }
+    }
+}
+
+pub(super) fn relay(cmd: &mut Command, home: &Path, url: &str, relay: &inference_relay::Relay) {
+    if relay.scope.protocol == NativeProtocol::GeminiAcp {
+        if !cmd.get_args().any(|arg| arg == "--model") {
+            cmd.arg("--model").arg(&relay.scope.model);
+        }
+        cmd.env("GOOGLE_GEMINI_BASE_URL", url)
+            .env("GEMINI_API_KEY", relay.token.as_str());
+    } else {
+        // Fixture only. Agy has no supported channel for passing a relay credential.
+        cmd.args([
+            "--no-server",
+            "--cloud_code_endpoint",
+            url,
+            "--app-data-dir",
+        ])
+        .arg(home.join("agy-data"))
+        .arg("--gemini-dir")
+        .arg(home.join(".gemini"));
     }
 }

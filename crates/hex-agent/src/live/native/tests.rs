@@ -43,10 +43,20 @@ fn codex_command_preserves_fixed_flags_and_stdin() -> Check {
         "--json",
     ];
     let plain = Installation::pin_in(Engine::Codex, &home)?;
-    let (cmd, _) = plain.command(&home, &home, Some(CodexExecV1))?;
+    let (cmd, _) = plain.command(
+        &home,
+        &home,
+        Some(CodexExecV1),
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
     assert!(cmd.get_args().eq(original.into_iter().chain(["-"])));
     let selected = plain.with_selection(target(), Some(High), Some(&proof))?;
-    let (cmd, _) = selected.command(&home, &home, Some(CodexExecV1))?;
+    let (cmd, _) = selected.command(
+        &home,
+        &home,
+        Some(CodexExecV1),
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
     assert!(cmd.get_args().eq(original.into_iter().chain([
         "--model",
         "demo-1",
@@ -54,17 +64,35 @@ fn codex_command_preserves_fixed_flags_and_stdin() -> Check {
         "model_reasoning_effort=\"high\"",
         "-"
     ])));
-    assert!(selected.command(&home, &home, None).is_err());
+    assert!(
+        selected
+            .command(&home, &home, None, SessionPermissionMode::ReadOnlyPlan)
+            .is_err()
+    );
     let model_only =
         Installation::pin_in(Engine::Codex, &home)?.with_selection(target(), None, Some(&proof))?;
-    let (cmd, _) = model_only.command(&home, &home, Some(CodexExecV1))?;
+    let (cmd, _) = model_only.command(
+        &home,
+        &home,
+        Some(CodexExecV1),
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
     assert!(
         cmd.get_args()
             .eq(original.into_iter().chain(["--model", "demo-1", "-"]))
     );
     fs::rename(&selected.path, home.join("previous"))?;
     fs::write(&selected.path, b"fixture")?;
-    assert!(selected.command(&home, &home, Some(CodexExecV1)).is_err());
+    assert!(
+        selected
+            .command(
+                &home,
+                &home,
+                Some(CodexExecV1),
+                SessionPermissionMode::ReadOnlyPlan
+            )
+            .is_err()
+    );
     Ok(())
 }
 
@@ -132,13 +160,18 @@ fn selection_requires_the_installed_codex_and_independent_evidence() -> Check {
         );
     }
     let agy = Installation::pin_in(Engine::Agy, &home)?;
-    assert!(agy.command(&home, &home, None)?.0.get_args().eq([
-        "acp",
-        "--sandbox",
-        "--disable-telemetry",
-        "--log-file",
-        "/dev/null"
-    ]));
+    assert!(
+        agy.command(&home, &home, None, SessionPermissionMode::ReadOnlyPlan)?
+            .0
+            .get_args()
+            .eq([
+                "acp",
+                "--sandbox",
+                "--disable-telemetry",
+                "--log-file",
+                "/dev/null"
+            ])
+    );
     assert!(agy.with_selection(target(), None, Some(&proof)).is_err());
     let gemini = Target {
         product: Product::Gemini,
@@ -171,7 +204,12 @@ fn codex_accepts_only_matching_model_and_staged_image_argv() -> Check {
     let path = crate::attachments::staged(root.clone(), digest, "image/png")?;
     assert!(codex.attach_images("wrong", vec![path.clone()]).is_err());
     codex.attach_images("demo-1", vec![path.clone()])?;
-    let (command, _) = codex.command(&base, &base, Some(CodexExecV1))?;
+    let (command, _) = codex.command(
+        &base,
+        &base,
+        Some(CodexExecV1),
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
     let args: Vec<_> = command.get_args().collect();
     assert_eq!(args[args.len() - 3], "--image");
     assert_eq!(
@@ -240,10 +278,28 @@ fn stream_installations_require_fixed_paths_modes_and_interpreters() -> Check {
         let pinned = pin()?;
         assert_eq!(pinned.path, path);
         fs::rename(&other, &path)?;
-        assert!(pinned.command(&home, &home, Some(wire)).is_err());
+        assert!(
+            pinned
+                .command(
+                    &home,
+                    &home,
+                    Some(wire),
+                    SessionPermissionMode::ReadOnlyPlan
+                )
+                .is_err()
+        );
         let pinned = pin()?;
         executable(&path, SCRIPT, 0o775)?;
-        assert!(pinned.command(&home, &home, Some(wire)).is_err());
+        assert!(
+            pinned
+                .command(
+                    &home,
+                    &home,
+                    Some(wire),
+                    SessionPermissionMode::ReadOnlyPlan
+                )
+                .is_err()
+        );
     }
     Ok(())
 }
@@ -293,11 +349,25 @@ fn claude_version_link_rejects_wrong_evidence_or_retargeting() -> Check {
         levels: &[],
     };
     let pinned = pin()?.with_selection(target, None, Some(&proof))?;
-    let (command, _) = pinned.command(&home, &home, Some(ClaudeStreamV1))?;
+    let (command, _) = pinned.command(
+        &home,
+        &home,
+        Some(ClaudeStreamV1),
+        SessionPermissionMode::ReadOnlyPlan,
+    )?;
     assert_eq!(command.get_program(), versions.join(target.version));
     fs::remove_file(&link)?;
     point_to("2.1.249")?;
-    assert!(pinned.command(&home, &home, Some(ClaudeStreamV1)).is_err());
+    assert!(
+        pinned
+            .command(
+                &home,
+                &home,
+                Some(ClaudeStreamV1),
+                SessionPermissionMode::ReadOnlyPlan
+            )
+            .is_err()
+    );
     Ok(())
 }
 
@@ -382,7 +452,11 @@ fn exact_stream_product_version_digest_model_and_effort_are_required() -> Check 
             Some(GeminiStreamV1),
         ] {
             if cli != Some(wire) {
-                assert!(selected.command(&home, &home, cli).is_err());
+                assert!(
+                    selected
+                        .command(&home, &home, cli, SessionPermissionMode::ReadOnlyPlan)
+                        .is_err()
+                );
             }
         }
         let before = pin()?;
@@ -390,7 +464,16 @@ fn exact_stream_product_version_digest_model_and_effort_are_required() -> Check 
         fs::rename(&path, &moved)?;
         std::os::unix::fs::symlink(&moved, &path)?;
         assert!(before.with_selection(target, None, Some(&proof)).is_err());
-        assert!(selected.command(&home, &home, Some(wire)).is_err());
+        assert!(
+            selected
+                .command(
+                    &home,
+                    &home,
+                    Some(wire),
+                    SessionPermissionMode::ReadOnlyPlan
+                )
+                .is_err()
+        );
     }
     Ok(())
 }

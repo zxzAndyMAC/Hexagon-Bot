@@ -43,7 +43,12 @@ pub(super) async fn command(
             check_workspace(Path::new(&cwd))?;
         }
         let home = std::env::home_dir().ok_or(Denied)?;
-        let (command, policy) = installation.command(&home, Path::new(&cwd), cli)?;
+        let (command, policy) = installation.command(
+            &home,
+            Path::new(&cwd),
+            cli,
+            SessionPermissionMode::ReadOnlyPlan,
+        )?;
         #[cfg(test)]
         if let Some(pause) = installation.before_ready {
             pause();

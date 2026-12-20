@@ -956,6 +956,28 @@ impl AgentRef {
 /// the literal subtree. Skip only its ancestors in the sensitive-name match,
 /// so path text is never interpolated into a regular expression or SBPL.
 pub fn native_sandbox_policy(root: &Path) -> Result<String> {
+    native_sandbox_policy_with_relay(root, None)
+}
+
+pub fn native_sandbox_policy_with_relay(
+    root: &Path,
+    relay: Option<&hex_agent::live::inference_relay::Relay>,
+) -> Result<String> {
+    let port = relay
+        .map(|r| r.active_port())
+        .transpose()
+        .map_err(|_| Error::Denied)?;
+    sandbox_policy(root, port)
+}
+
+fn sandbox_policy(root: &Path, relay_port: Option<u16>) -> Result<String> {
+    let network = match relay_port {
+        None => String::new(),
+        Some(port @ 1024..) => {
+            format!(r#" (allow network-outbound (remote tcp "localhost:{port}"))"#)
+        }
+        Some(_) => return Err(Error::Denied),
+    };
     let parent = root.parent().ok_or(Error::Denied)?;
     if root.canonicalize()?.as_os_str() != root.as_os_str() || !root.is_dir() {
         return Err(Error::Denied);
@@ -978,7 +1000,7 @@ pub fn native_sandbox_policy(root: &Path) -> Result<String> {
                 (require-any (regex #"^{ancestors}(/[^/]+)*/(\.[^/]+|credentials\..*|secrets\..*|service-account\.json|terraform\.tfstate.*|id_[^/]+)(/|$)")
                     (regex #"\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|ppk|age|gpg|asc)$"))))
             (allow file-read* file-write* (subpath (param "PRIVATE")))
-            (allow sysctl-read)"#
+            (allow sysctl-read){network}"#
     ))
 }
 
@@ -990,6 +1012,7 @@ impl AgentRef {
         binding: &hex_agent::live::NativeBinding,
         cmd: std::process::Command,
         staging: &tempfile::TempDir,
+        relay: Option<&hex_agent::live::inference_relay::Relay>,
     ) -> crate::Result<std::process::Command> {
         use crate::Error::Denied;
         use std::{os::unix::process::CommandExt, process::Stdio};
@@ -1057,7 +1080,7 @@ impl AgentRef {
         if interpreter.canonicalize()? != interpreter {
             return Err(Denied);
         }
-        let policy = native_sandbox_policy(&binding.root)?;
+        let policy = native_sandbox_policy_with_relay(&binding.root, relay)?;
         let mut sandbox = Command::new("/usr/bin/sandbox-exec");
         for (name, path) in [
             ("PROGRAM", program),
@@ -1088,6 +1111,158 @@ impl AgentRef {
         if binding.protocol == hex_agent::live::NativeProtocol::ClaudeStream {
             sandbox.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
+        if let Some(relay) = relay {
+            relay
+                .configure(&mut sandbox, &binding.private_home)
+                .map_err(|_| Denied)?;
+        }
         Ok(sandbox)
     }
+}
+
+// This sink never forwards or authenticates. Inspect only the first request line.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "B4b D23 only: one explicitly authorized offline Agy observation"]
+fn agy_confined_offline_observation() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        os::unix::{fs::PermissionsExt, process::CommandExt},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let home = env::home_dir().ok_or(Error::Denied)?.canonicalize()?;
+    let source = PathBuf::from(env::var_os("HEX_B4B_AGY_BINARY").ok_or(Error::Denied)?);
+    let verified = verify_candidate(Agent::Agy, &home, &source, false)?;
+    if verified.trust_tier != TrustTier::SignedMachO || !source.ends_with("agy") {
+        return Err(Error::Denied.into());
+    }
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let base = tmp.path().canonicalize()?;
+    let program = base.join("agy");
+    fs::copy(&source, &program)?;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o500))?;
+    if open_and_read_file(&program, None)?.1 != verified.binary_sha256 {
+        return Err(Error::Stale.into());
+    }
+    let root = base.join("empty");
+    let private = base.join("private");
+    for dir in [&root, &private] {
+        fs::create_dir(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(dir.symlink_metadata()?.permissions().mode() & 0o777, 0o700);
+        assert!(dir.read_dir()?.next().is_none());
+    }
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    for (name, path) in [
+        ("ROOT", &root),
+        ("PRIVATE", &private),
+        ("PROGRAM", &program),
+        ("SCRIPT", &program),
+        ("INTERPRETER", &program),
+    ] {
+        cmd.arg("-D").arg(format!("{name}={}", path.display()));
+    }
+    let mut child = cmd
+        .arg("-p")
+        .arg(sandbox_policy(&root, Some(addr.port()))?)
+        .arg(program)
+        .args(["acp", "--sandbox", "--no-server", "--cloud_code_endpoint"])
+        .arg(format!("http://{addr}"))
+        .arg("--app-data-dir")
+        .arg(private.join("agy-data"))
+        .arg("--gemini-dir")
+        .arg(private.join(".gemini"))
+        .args(["--disable-telemetry", "--log-file", "/dev/null"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("HOME", &private)
+        .env("TMPDIR", &private)
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    let mut input = child.stdin.take().ok_or(Error::Stopped)?;
+    let output = child.stdout.take().ok_or(Error::Stopped)?;
+    let outcome = std::thread::scope(|scope| {
+        let acp = scope.spawn(move || -> Option<&'static str> {
+            let mut lines = BufReader::new(output.take(65536)).lines();
+            let mut session = Value::Null;
+            for (id, method) in [(1, "initialize"), (2, "session/new"), (3, "session/prompt")] {
+                let params = match id {
+                    1 => json!({"protocolVersion":1,"clientCapabilities":{}}),
+                    2 => json!({"cwd":root,"mcpServers":[]}),
+                    _ => json!({"sessionId":session,"prompt":[{"type":"text","text":"Reply OK"}]}),
+                };
+                let rpc = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+                writeln!(input, "{rpc}").ok()?;
+                loop {
+                    let v: Value = serde_json::from_str(&lines.next()?.ok()?).ok()?;
+                    if v["id"] != id || v.get("method").is_some() {
+                        continue;
+                    }
+                    if let Some(e) = v.get("error") {
+                        return Some(if e["code"] == -32000 {
+                            "ACP authentication required"
+                        } else {
+                            "ACP rejected before inference"
+                        });
+                    }
+                    if id == 2 {
+                        session = v["result"]["sessionId"].clone();
+                        session.as_str()?;
+                    }
+                    break;
+                }
+            }
+            None
+        });
+        let until = Instant::now() + Duration::from_secs(12);
+        let mut observed = None;
+        while Instant::now() < until {
+            if let Ok((mut stream, _)) = listener.accept() {
+                if stream
+                    .set_read_timeout(Some(Duration::from_secs(1)))
+                    .is_ok()
+                {
+                    let mut line = zeroize::Zeroizing::new(Vec::new());
+                    let _ = BufReader::new((&mut stream).take(512)).read_until(b'\n', &mut line);
+                    observed = Some(
+                        if line.starts_with(b"POST /v1internal:")
+                            && line.ends_with(b" HTTP/1.1\r\n")
+                        {
+                            "Cloud Code HTTP/1.1 POST observed, authorization unproven"
+                        } else {
+                            "other transport or operation observed"
+                        },
+                    );
+                }
+                break;
+            }
+            if acp.is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        child.wait()?;
+        let result = acp.join().map_err(|_| Error::Stopped)?;
+        Ok::<_, Error>(
+            observed
+                .or(result)
+                .unwrap_or("no inference request observed"),
+        )
+    })?;
+    writeln!(
+        std::io::stderr(),
+        "Agy offline probe: {outcome}. Lease denied."
+    )?;
+    Ok(())
 }
