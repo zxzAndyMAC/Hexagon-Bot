@@ -2,10 +2,11 @@
 use super::*;
 use hex_agent::PromptTurnRole;
 use hex_core::{
-    CacheRegressionSignal, ContentDigest, MemoryId as CoreMemoryId, PromptCacheKey, Revision, Seq,
-    TokenCounts,
+    CacheRegressionSignal, ContentDigest, MemoryId as CoreMemoryId, MemoryScope as CoreMemoryScope,
+    PromptCacheKey, Revision, Seq, TimestampMs, TokenCounts,
     condenser::{
-        MaskCandidate, ObservationMasker, compute_cache_hit_rate_bps, evaluate_cache_regression,
+        MaskCandidate, MemoryCandidate, ObservationKind, ObservationMasker,
+        compute_cache_hit_rate_bps, evaluate_cache_regression, select_memories,
     },
     sha256,
 };
@@ -270,7 +271,7 @@ pub(super) fn read_visible_l2(
                 tool_receipts,
                 ..
             } if &bot_id == bot => {
-                let cand = extract_tool_candidate(seq, &tool_receipts);
+                let cand = extract_tool_candidate(seq, &tool_receipts, &text);
                 if text.trim().is_empty() && cand.is_none() {
                     continue;
                 }
@@ -319,47 +320,218 @@ pub(super) fn read_visible_l2(
     Ok(rows)
 }
 
+fn stable_uuid_v7(raw: &str) -> Result<hex_core::UuidV7> {
+    if let Ok(id) = raw.parse::<hex_core::UuidV7>() {
+        return Ok(id);
+    }
+    let d = sha256(raw.as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d.as_bytes()[..16]);
+    b[6] = (b[6] & 0x0f) | 0x70;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    hex_core::UuidV7::try_from_bytes(b).map_err(|_| Error::Invalid)
+}
+
 pub(super) fn collect_memories(
     db: &Connection,
     s: &SessionSummary,
     bot: &Bot,
 ) -> Result<Vec<(CoreMemoryId, Revision, String)>> {
-    let mut out = Vec::new();
+    struct MatchedMemory {
+        id_str: String,
+        core_id: CoreMemoryId,
+        scope: CoreMemoryScope,
+        pinned: bool,
+        updated_at_ms: u64,
+        tokens: u32,
+        content: String,
+    }
+
+    let mut matched_entries = Vec::new();
     for m in MemoryEntry::all(db)?
         .into_iter()
         .filter(|m| m.tombstoned_at_ms.is_none())
     {
-        let matched = match &m.scope {
-            MemoryScope::Workspace { scope_id } => s.workspace.scope_id() == Some(scope_id),
-            MemoryScope::GroupConvention { group_id } => {
-                matches!(&s.target, SessionTarget::GroupChat { group_id: id } if id == group_id)
+        let core_scope = match &m.scope {
+            MemoryScope::Workspace { scope_id } if s.workspace.scope_id() == Some(scope_id) => {
+                CoreMemoryScope::Workspace(hex_core::WorkspaceScopeId::from_digest(sha256(
+                    scope_id.as_str().as_bytes(),
+                )))
             }
-            MemoryScope::BotExperience { bot_id } => bot_id == &bot.bot_id,
-            MemoryScope::UserPreference => true,
+            MemoryScope::GroupConvention { group_id } if matches!(&s.target, SessionTarget::GroupChat { group_id: id } if id == group_id) => {
+                CoreMemoryScope::GroupConvention(hex_core::GroupId::from_uuid(stable_uuid_v7(
+                    group_id.as_str(),
+                )?))
+            }
+            MemoryScope::BotExperience { bot_id } if bot_id == &bot.bot_id => {
+                CoreMemoryScope::BotExperience(hex_core::BotId::from_uuid(stable_uuid_v7(
+                    bot_id.as_str(),
+                )?))
+            }
+            MemoryScope::UserPreference => CoreMemoryScope::UserPreference,
+            _ => continue,
         };
-        if !matched {
-            continue;
-        }
         clean(&m.content)?;
-        let mid = match m.memory_id.as_str().parse::<CoreMemoryId>() {
-            Ok(id) => id,
-            Err(_) => {
-                let d = sha256(m.memory_id.as_str().as_bytes());
-                let mut b = [0u8; 16];
-                b.copy_from_slice(&d.as_bytes()[..16]);
-                b[6] = (b[6] & 0x0f) | 0x70;
-                b[8] = (b[8] & 0x3f) | 0x80;
-                CoreMemoryId::from_uuid(
-                    hex_core::UuidV7::try_from_bytes(b).map_err(|_| Error::Invalid)?,
-                )
-            }
-        };
-        out.push((mid, Revision::new(m.updated_at_ms.get().max(1)), m.content));
+        let core_id = CoreMemoryId::from_uuid(stable_uuid_v7(m.memory_id.as_str())?);
+        let tokens = conservative_rendered_tokens(&m.content);
+        matched_entries.push(MatchedMemory {
+            id_str: m.memory_id.as_str().to_owned(),
+            core_id,
+            scope: core_scope,
+            pinned: m.pinned,
+            updated_at_ms: m.updated_at_ms.get(),
+            tokens,
+            content: m.content,
+        });
     }
-    Ok(out)
+
+    // Enforce hard `<= 2,048` rendered token ceiling strictly ordered by
+    // `pinned > Workspace > Group > Bot > User` + `updated_at DESC` (`P0-7`, `INV-ADE-24`).
+    let candidates: Vec<MemoryCandidate<'_>> = matched_entries
+        .iter()
+        .map(|entry| MemoryCandidate {
+            id: entry.id_str.as_str(),
+            scope: entry.scope,
+            pinned: entry.pinned,
+            updated_at: TimestampMs::new(entry.updated_at_ms),
+            tokens: entry.tokens,
+        })
+        .collect();
+    let ordered_ids: Vec<String> = select_memories(candidates)
+        .into_iter()
+        .map(|item| item.id.to_owned())
+        .collect();
+
+    let mut by_id: std::collections::HashMap<String, MatchedMemory> = matched_entries
+        .into_iter()
+        .map(|e| (e.id_str.clone(), e))
+        .collect();
+    let mut selected = Vec::with_capacity(ordered_ids.len());
+    for id in ordered_ids {
+        if let Some(entry) = by_id.remove(&id) {
+            selected.push(entry);
+        }
+    }
+    // Enforce provable mathematical upper bound: exact UTF-8 byte length of the final
+    // `\n\n`-joined rendered block MUST satisfy `rendered.len() <= MAX_MEMORY_TOKENS` (2,048).
+    // Because every byte-level BPE token encodes >= 1 UTF-8 byte, `actual_tokens(rendered) <=
+    // rendered.len() <= 2,048` holds unconditionally (`P0-7`, `INV-ADE-24`).
+    while !selected.is_empty() {
+        let rendered = selected
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if rendered.len() <= hex_core::condenser::MAX_MEMORY_TOKENS as usize {
+            break;
+        }
+        selected.pop();
+    }
+
+    Ok(selected
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.core_id,
+                Revision::new(entry.updated_at_ms.max(1)),
+                entry.content,
+            )
+        })
+        .collect())
 }
 
-fn extract_tool_candidate(seq: u64, receipts: &[ToolReceiptSummary]) -> Option<MaskCandidate> {
+/// Provably conservative token upper bound for rendered L1 memory text (`P0-7`, `INV-ADE-24`).
+///
+/// Uses exact UTF-8 byte length (`rendered.len()`): for every byte-level BPE tokenizer, each
+/// token encodes at least 1 UTF-8 byte, so `actual_tokens(rendered) <= rendered.len() <= 2,048`
+/// is mathematically guaranteed without external tokenizer dependencies.
+pub(in crate::transport::wire) fn conservative_rendered_tokens(rendered: &str) -> u32 {
+    rendered.len().min(u32::MAX as usize) as u32
+}
+
+/// Classifies an L2 observation so human diff comments, key failure diagnostics, approved plan
+/// receipts, and human decisions set `retain_across_windows = true` (`P0-7`).
+pub(in crate::transport::wire) fn classify_observation(
+    receipts: &[ToolReceiptSummary],
+    prefix_text: &str,
+) -> ObservationKind {
+    if prefix_text.contains("@diff-comment") || prefix_text.contains("[diff_annotation]") {
+        return ObservationKind::HumanDiffComment;
+    }
+    for r in receipts {
+        if r.summary.contains("@diff-comment") || r.summary.contains("[diff_annotation]") {
+            return ObservationKind::HumanDiffComment;
+        }
+        if matches!(
+            &r.payload,
+            Some(ToolReceiptPayload::Approval {
+                resolution: Some(_),
+                ..
+            })
+        ) {
+            return ObservationKind::HumanDecision;
+        }
+        if matches!(
+            r.tool_name.as_str(),
+            "propose_plan" | "plan_update_step" | "hex_plan_update_step"
+        ) && r.status == ToolExecutionStatus::Committed
+        {
+            return ObservationKind::ApprovedPlanReceipt;
+        }
+        if matches!(
+            r.status,
+            ToolExecutionStatus::Failed | ToolExecutionStatus::OutcomeUnknown
+        ) {
+            return ObservationKind::KeyFailureDiagnostic;
+        }
+        if let Some(ToolReceiptPayload::Bash {
+            exit_code: Some(code),
+            ..
+        }) = &r.payload
+            && *code != 0
+        {
+            return ObservationKind::KeyFailureDiagnostic;
+        }
+        if is_key_failure_diagnostic_text(&r.summary) {
+            return ObservationKind::KeyFailureDiagnostic;
+        }
+        if let Some(p) = &r.payload {
+            let text = match p {
+                ToolReceiptPayload::Bash { stderr_tail, .. } => stderr_tail.as_deref(),
+                ToolReceiptPayload::Mcp { output_summary, .. } => output_summary.as_deref(),
+                ToolReceiptPayload::Explore { excerpt, .. } => excerpt.as_deref(),
+                ToolReceiptPayload::FileEdit { diff_excerpt, .. } => diff_excerpt.as_deref(),
+                ToolReceiptPayload::Approval { .. } => None,
+            };
+            if text.is_some_and(is_key_failure_diagnostic_text) {
+                return ObservationKind::KeyFailureDiagnostic;
+            }
+        }
+    }
+    if prefix_text.contains("[approved plan ") {
+        return ObservationKind::ApprovedPlanReceipt;
+    }
+    ObservationKind::Ordinary
+}
+
+fn is_key_failure_diagnostic_text(text: &str) -> bool {
+    [
+        "Runtime.exceptionThrown",
+        "SyntaxError:",
+        "AssertionError",
+        "error[E",
+        "test result: FAILED",
+        "HTTP 500",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn extract_tool_candidate(
+    seq: u64,
+    receipts: &[ToolReceiptSummary],
+    prefix_text: &str,
+) -> Option<MaskCandidate> {
     let first = receipts.first()?;
     let mut parts = Vec::new();
     for r in receipts {
@@ -412,12 +584,305 @@ fn extract_tool_candidate(seq: u64, receipts: &[ToolReceiptSummary]) -> Option<M
                 .and_then(|d| d.as_str().get(..16))
                 .map(str::to_owned)
         });
-    Some(MaskCandidate {
+    let mut candidate = MaskCandidate {
         seq: Seq::new(seq),
         tool_name: first.tool_name.clone(),
         target_label: first.affected_target.clone().unwrap_or_default(),
         raw_text,
         spool_ref,
         retain_across_windows: false,
-    })
+    };
+    candidate.retain_observation(classify_observation(receipts, prefix_text));
+    Some(candidate)
+}
+
+#[cfg(test)]
+mod ade_p0_tests {
+    use super::*;
+    use hex_core::condenser::MAX_MEMORY_TOKENS;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn collect_memories_enforces_2048_token_cap_with_deterministic_priority() -> TestResult {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE wire_records(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));",
+        )?;
+        let scope_id = WorkspaceScopeId::new(format!("dir-{}", "a".repeat(64)));
+        let group_id = GroupId::new(fresh());
+        let bot_id = BotId::new(fresh());
+        let ts = SafeU64::from_u32(1000);
+        let session = SessionSummary {
+            session_id: SessionId::new(fresh()),
+            host_id: ExecutionHostId::local(),
+            title: "budget".into(),
+            target: SessionTarget::GroupChat {
+                group_id: group_id.clone(),
+            },
+            workspace: WorkspaceScope::Directory {
+                scope_id: scope_id.clone(),
+                dir_hash: Sha256Hex::new("a".repeat(64)),
+                display_name: "ws".into(),
+            },
+            last_seq: SafeU64::ZERO,
+            is_running: false,
+            active_cua_state: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            pinned: false,
+            archived: false,
+            is_instant: false,
+            has_needs_you: false,
+            permission_mode: SessionPermissionMode::ControlledApproval,
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+        };
+        let bot = Bot {
+            bot_id: bot_id.clone(),
+            display_name: "B".into(),
+            color_token: "blue".into(),
+            soul: Soul {
+                markdown: "soul".into(),
+                soul_rev: SafeU64::from_u32(1),
+                estimated_tokens: 1,
+                updated_at_ms: ts,
+            },
+            fallback_chain_id: FallbackChainId::new(fresh()),
+            tool_permissions: ToolPermissionProfile::StandardWorkspace,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            default_workspace_id: None,
+            capability_overrides: vec![],
+            estimated_mcp_context_tokens: 0,
+            look_around: LookAroundConfig::default(),
+            avatar: None,
+        };
+
+        // Create 6 memories of ~650 UTF-8 bytes each (~3,910 bytes total >> 2,048 byte cap):
+        // 1 pinned UserPreference, 2 Workspace, 1 Group, 1 Bot, 1 unpinned User.
+        let chunk = |tag: &str| {
+            format!(
+                "{tag} {}",
+                "deterministic workspace memory entry line ".repeat(15)
+            )
+        };
+        let entries = vec![
+            (
+                MemoryScope::UserPreference,
+                true,
+                100u64,
+                chunk("PINNED_USER"),
+            ),
+            (
+                MemoryScope::Workspace {
+                    scope_id: scope_id.clone(),
+                },
+                false,
+                500,
+                chunk("WS_NEW"),
+            ),
+            (
+                MemoryScope::Workspace {
+                    scope_id: scope_id.clone(),
+                },
+                false,
+                200,
+                chunk("WS_OLD"),
+            ),
+            (
+                MemoryScope::GroupConvention { group_id },
+                false,
+                900,
+                chunk("GROUP_NEW"),
+            ),
+            (
+                MemoryScope::BotExperience { bot_id },
+                false,
+                950,
+                chunk("BOT_NEW"),
+            ),
+            (
+                MemoryScope::UserPreference,
+                false,
+                999,
+                chunk("USER_UNPINNED"),
+            ),
+        ];
+        for (scope, pinned, updated, content) in entries {
+            MemoryEntry {
+                memory_id: MemoryId::new(fresh()),
+                scope,
+                kind: MemoryKind::Convention,
+                source: MemorySource::Manual,
+                content,
+                provenance: None,
+                confidence: 1.0,
+                pinned,
+                supersedes: None,
+                tombstoned_at_ms: None,
+                undo_deadline_ms: None,
+                created_at_ms: SafeU64::new(updated)?,
+                updated_at_ms: SafeU64::new(updated)?,
+                source_turn_id: None,
+            }
+            .save(&db)?;
+        }
+
+        let collected = collect_memories(&db, &session, &bot)?;
+        let rendered = collected
+            .iter()
+            .map(|(_, _, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        // Independent assertion on raw UTF-8 byte length (no self-validation via estimator):
+        // for any byte-level BPE tokenizer, `actual_tokens(rendered) <= rendered.len() <= 2,048`.
+        assert!(rendered.len() <= MAX_MEMORY_TOKENS as usize);
+        assert_eq!(collected.len(), 3);
+        let texts: Vec<&str> = collected.iter().map(|(_, _, t)| t.as_str()).collect();
+        assert!(texts[0].starts_with("PINNED_USER"));
+        assert!(texts[1].starts_with("WS_NEW"));
+        assert!(texts[2].starts_with("WS_OLD"));
+        assert!(!texts.iter().any(|t| t.starts_with("USER_UNPINNED")));
+
+        // Exact separator boundary test (`1023 + 2 ("\n\n") + 1023 == 2048` fits; `+1` drops #2):
+        db.execute("DELETE FROM wire_records WHERE kind='MemoryEntry'", [])?;
+        let mk_exact = |prefix: &str, bytes: usize| {
+            let mut s = format!("{prefix} ");
+            while s.len() + 2 <= bytes {
+                s.push_str("a ");
+            }
+            while s.len() < bytes {
+                s.push('a');
+            }
+            s
+        };
+        let pinned_exact = mk_exact("EXACT_A", 1023);
+        let ws_exact = mk_exact("EXACT_B", 1023);
+        assert_eq!(pinned_exact.len(), 1023);
+        assert_eq!(ws_exact.len(), 1023);
+        let save_mem = |scope: MemoryScope, pinned: bool, ts: u64, content: String| -> Result<()> {
+            MemoryEntry {
+                memory_id: MemoryId::new(fresh()),
+                scope,
+                kind: MemoryKind::Convention,
+                source: MemorySource::Manual,
+                content,
+                provenance: None,
+                confidence: 1.0,
+                pinned,
+                supersedes: None,
+                tombstoned_at_ms: None,
+                undo_deadline_ms: None,
+                created_at_ms: safe(ts)?,
+                updated_at_ms: safe(ts)?,
+                source_turn_id: None,
+            }
+            .save(&db)
+        };
+        save_mem(MemoryScope::UserPreference, true, 100, pinned_exact)?;
+        save_mem(
+            MemoryScope::Workspace {
+                scope_id: scope_id.clone(),
+            },
+            false,
+            200,
+            ws_exact,
+        )?;
+        let exact_fit = collect_memories(&db, &session, &bot)?;
+        let exact_rendered = exact_fit
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert_eq!(exact_fit.len(), 2);
+        assert_eq!(exact_rendered.len(), 2_048);
+
+        // Push 1 byte over (`1024 + 2 + 1023 == 2049 > 2048`) -> separator overflow drops #2!
+        db.execute("DELETE FROM wire_records WHERE kind='MemoryEntry'", [])?;
+        save_mem(
+            MemoryScope::UserPreference,
+            true,
+            100,
+            mk_exact("OVER_A", 1024),
+        )?;
+        save_mem(
+            MemoryScope::Workspace { scope_id },
+            false,
+            200,
+            mk_exact("OVER_B", 1023),
+        )?;
+        let overflow_fit = collect_memories(&db, &session, &bot)?;
+        let overflow_rendered = overflow_fit
+            .iter()
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert_eq!(overflow_fit.len(), 1);
+        assert_eq!(overflow_rendered.len(), 1024);
+        assert!(overflow_rendered.starts_with("OVER_A"));
+        assert!(overflow_rendered.len() <= MAX_MEMORY_TOKENS as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn observation_classification_retains_critical_entries_across_windows() {
+        let mk = |name: &str, status: ToolExecutionStatus, summary: &str, payload| {
+            vec![ToolReceiptSummary {
+                call_id: "c1".into(),
+                tool_name: name.into(),
+                tier: ToolExecutionTier::ReadChip,
+                status,
+                summary: summary.into(),
+                digest: None,
+                affected_target: None,
+                payload,
+            }]
+        };
+        let ordinary = mk("read_file", ToolExecutionStatus::Committed, "ok", None);
+        assert_eq!(
+            classify_observation(&ordinary, "reading"),
+            ObservationKind::Ordinary
+        );
+        assert_eq!(
+            classify_observation(&ordinary, "@diff-comment check bounds"),
+            ObservationKind::HumanDiffComment
+        );
+        let failed = mk("run_shell", ToolExecutionStatus::Failed, "exit 1", None);
+        assert_eq!(
+            classify_observation(&failed, ""),
+            ObservationKind::KeyFailureDiagnostic
+        );
+        let plan = mk(
+            "plan_update_step",
+            ToolExecutionStatus::Committed,
+            "step 1",
+            None,
+        );
+        assert_eq!(
+            classify_observation(&plan, ""),
+            ObservationKind::ApprovedPlanReceipt
+        );
+        let decision = mk(
+            "apply_patch",
+            ToolExecutionStatus::Committed,
+            "approved",
+            Some(ToolReceiptPayload::Approval {
+                approval_id: ToolApprovalId::new("a1"),
+                tool_name: "apply_patch".into(),
+                target: "src/lib.rs".into(),
+                tier: AutonomyTier::L2,
+                requires_host_approval_receipt: false,
+                resolution: Some(ToolApprovalResolution::ApprovedOnce),
+                guardian_verdict: None,
+                guardian_source: None,
+                guardian_risk_note: None,
+            }),
+        );
+        assert_eq!(
+            classify_observation(&decision, ""),
+            ObservationKind::HumanDecision
+        );
+    }
 }

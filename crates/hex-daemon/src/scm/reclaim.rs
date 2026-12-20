@@ -1,4 +1,494 @@
 use super::*;
+use hex_core::{MAX_HEXIGNORE_BYTES, PrivacyShield, scm_worktree::reclaim_status_allows};
+use std::{collections::BTreeSet, io::Read, os::unix::fs::OpenOptionsExt};
+
+const MAX_RECLAIM_WALK_ENTRIES: usize = 100_000;
+const MAX_RECLAIM_WALK_DEPTH: usize = 32;
+const REGENERABLE_BUILD_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".turbo",
+    ".vite",
+];
+
+fn load_worktree_shield(root: &Path) -> Result<PrivacyShield> {
+    let path = root.join(".hexignore");
+    let meta = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PrivacyShield::absent()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || path.canonicalize()? != path {
+        return Err(Error::Denied);
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    let opened = file.metadata()?;
+    if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) || !opened.is_file() {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_HEXIGNORE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HEXIGNORE_BYTES {
+        return Err(Error::Denied);
+    }
+    let content = String::from_utf8(bytes).map_err(|_| Error::Denied)?;
+    PrivacyShield::from_hexignore(&content).map_err(|_| Error::Denied)
+}
+
+fn is_sensitive_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".env")
+        || matches!(
+            lower.as_str(),
+            ".git" | ".hexignore" | ".gitignore" | ".htpasswd" | "auth.json"
+        )
+        || [
+            "credential",
+            "private_key",
+            "password",
+            "secret",
+            "keychain",
+            "api_key",
+            "api_token",
+        ]
+        .iter()
+        .any(|&marker| lower.contains(marker))
+}
+
+fn matches_keep_dir(trimmed_rel: &str, keep_dirs: &[String]) -> bool {
+    for raw_keep in keep_dirs {
+        let keep = raw_keep.trim_matches('/');
+        if keep.is_empty() {
+            continue;
+        }
+        if trimmed_rel == keep
+            || trimmed_rel
+                .strip_prefix(keep)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || keep
+                .strip_prefix(trimmed_rel)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_known_regenerable_file(build_dir: &str, rel_inside: &str, file_name: &str) -> bool {
+    if is_sensitive_filename(file_name) {
+        return false;
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    // Reject backup/editor/database/private-key files unconditionally in every build directory.
+    if matches!(
+        ext.as_deref(),
+        Some(
+            "bak"
+                | "orig"
+                | "swp"
+                | "swo"
+                | "save"
+                | "old"
+                | "note"
+                | "notes"
+                | "pem"
+                | "key"
+                | "p12"
+                | "pfx"
+                | "sqlite"
+                | "sqlite3"
+                | "db"
+                | "csv"
+                | "docx"
+                | "pdf"
+        )
+    ) {
+        return false;
+    }
+    match build_dir {
+        "target" => {
+            if matches!(
+                lower_name.as_str(),
+                "cachedir.tag" | ".rustc_info.json" | ".cargo-lock" | "invoked.timestamp"
+            ) {
+                return true;
+            }
+            if matches!(
+                ext.as_deref(),
+                Some(
+                    "d" | "rlib"
+                        | "rmeta"
+                        | "o"
+                        | "a"
+                        | "so"
+                        | "dylib"
+                        | "dll"
+                        | "exe"
+                        | "pdb"
+                        | "bc"
+                        | "ll"
+                        | "mir"
+                        | "bin"
+                        | "json"
+                        | "toml"
+                        | "lock"
+                        | "class"
+                        | "jar"
+                        | "war"
+                        | "pom"
+                        | "stamp"
+                        | "dep"
+                        | "wasm"
+                        | "js"
+                        | "ts"
+                        | "map"
+                        | "css"
+                        | "html"
+                        | "rs"
+                        | "c"
+                        | "h"
+                        | "inc"
+                )
+            ) {
+                return true;
+            }
+            // Extensionless Cargo binaries / fingerprint markers only inside known Cargo subdirs.
+            ext.is_none()
+                && !file_name.starts_with('.')
+                && rel_inside.split('/').any(|seg| {
+                    matches!(
+                        seg,
+                        "debug"
+                            | "release"
+                            | "deps"
+                            | "build"
+                            | "incremental"
+                            | ".fingerprint"
+                            | "examples"
+                    )
+                })
+        }
+        "node_modules" => {
+            if matches!(
+                lower_name.as_str(),
+                ".package-lock.json"
+                    | ".modules.yaml"
+                    | ".yarn-integrity"
+                    | "license"
+                    | "notice"
+                    | "changelog"
+            ) {
+                return true;
+            }
+            // Require files inside a package or metadata subdir (reject loose top-level files).
+            rel_inside.contains('/')
+                && matches!(
+                    ext.as_deref(),
+                    Some(
+                        "js" | "mjs"
+                            | "cjs"
+                            | "ts"
+                            | "mts"
+                            | "cts"
+                            | "jsx"
+                            | "tsx"
+                            | "json"
+                            | "map"
+                            | "node"
+                            | "wasm"
+                            | "css"
+                            | "scss"
+                            | "less"
+                            | "svg"
+                            | "png"
+                            | "woff"
+                            | "woff2"
+                            | "ttf"
+                            | "eot"
+                            | "md"
+                            | "txt"
+                            | "yml"
+                            | "yaml"
+                            | "flow"
+                            | "html"
+                            | "xml"
+                            | "sh"
+                            | "cmd"
+                            | "ps1"
+                    )
+                )
+        }
+        "build" | "dist" | ".next" | ".nuxt" | ".vite" | ".turbo" => {
+            if matches!(
+                lower_name.as_str(),
+                "build_id" | "cachedir.tag" | "trace" | "package.json"
+            ) {
+                return true;
+            }
+            matches!(
+                ext.as_deref(),
+                Some(
+                    "js" | "mjs"
+                        | "cjs"
+                        | "ts"
+                        | "jsx"
+                        | "tsx"
+                        | "css"
+                        | "scss"
+                        | "map"
+                        | "html"
+                        | "json"
+                        | "wasm"
+                        | "svg"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "webp"
+                        | "ico"
+                        | "woff"
+                        | "woff2"
+                        | "ttf"
+                        | "gz"
+                        | "br"
+                        | "zst"
+                        | "hash"
+                        | "log"
+                        | "tsbuildinfo"
+                        | "rsc"
+                        | "meta"
+                        | "bin"
+                        | "o"
+                        | "a"
+                        | "so"
+                        | "dylib"
+                        | "class"
+                        | "jar"
+                        | "pyc"
+                        | "pyo"
+                        | "whl"
+                )
+            )
+        }
+        "__pycache__" => matches!(ext.as_deref(), Some("pyc" | "pyo")),
+        ".pytest_cache" => {
+            matches!(lower_name.as_str(), "cachedir.tag" | "readme.md")
+                || (rel_inside.starts_with("v/") && !file_name.starts_with('.'))
+        }
+        ".venv" => {
+            matches!(lower_name.as_str(), "pyvenv.cfg" | "cachedir.tag")
+                || rel_inside.split('/').any(|seg| {
+                    matches!(
+                        seg,
+                        "bin"
+                            | "lib"
+                            | "lib64"
+                            | "include"
+                            | "share"
+                            | "Scripts"
+                            | "Lib"
+                            | "Include"
+                    )
+                }) && matches!(
+                    ext.as_deref(),
+                    Some(
+                        "py" | "pyc"
+                            | "pyo"
+                            | "pyi"
+                            | "pth"
+                            | "so"
+                            | "dylib"
+                            | "dll"
+                            | "pyd"
+                            | "json"
+                            | "toml"
+                            | "cfg"
+                            | "ini"
+                            | "txt"
+                            | "dist-info"
+                            | "egg-info"
+                            | "sh"
+                            | "csh"
+                            | "fish"
+                            | "ps1"
+                            | "bat"
+                    ) | None
+                )
+        }
+        _ => false,
+    }
+}
+
+fn prove_regenerable_subtree(
+    root: &Path,
+    raw_entry: &str,
+    shield: &PrivacyShield,
+    keep_dirs: &[String],
+) -> Result<bool> {
+    let trimmed = raw_entry.trim_end_matches('/');
+    let rel = Path::new(trimmed);
+    if trimmed.is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    if matches_keep_dir(trimmed, keep_dirs) {
+        return Ok(false);
+    }
+    let dir_part = if raw_entry.ends_with('/') {
+        trimmed
+    } else {
+        let Some((parent, _)) = trimmed.rsplit_once('/') else {
+            return Ok(false);
+        };
+        parent
+    };
+    let Some((build_idx, build_dir)) = dir_part
+        .split('/')
+        .enumerate()
+        .find(|(_, seg)| REGENERABLE_BUILD_DIRS.contains(seg))
+    else {
+        return Ok(false);
+    };
+    let target = root.join(rel);
+    let meta = match target.symlink_metadata() {
+        Ok(m) => m,
+        Err(_) => return Ok(false),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let is_dir = meta.is_dir();
+    if is_dir != raw_entry.ends_with('/') {
+        return Ok(false);
+    }
+    if !shield.evaluate(trimmed, is_dir).is_allowed()
+        || trimmed.split('/').any(is_sensitive_filename)
+    {
+        return Ok(false);
+    }
+    if !is_dir {
+        let rel_inside = trimmed
+            .split('/')
+            .skip(build_idx + 1)
+            .collect::<Vec<_>>()
+            .join("/");
+        let Some(name) = Path::new(trimmed).file_name().and_then(|n| n.to_str()) else {
+            return Ok(false);
+        };
+        return Ok(is_known_regenerable_file(build_dir, &rel_inside, name));
+    }
+    let initial_inside = trimmed
+        .split('/')
+        .skip(build_idx + 1)
+        .collect::<Vec<_>>()
+        .join("/");
+    let mut stack: Vec<(PathBuf, String, String, usize)> =
+        vec![(target, trimmed.to_owned(), initial_inside, 0)];
+    let mut visited = 0usize;
+    while let Some((dir_path, rel_prefix, inside_prefix, depth)) = stack.pop() {
+        if depth > MAX_RECLAIM_WALK_DEPTH {
+            return Ok(false);
+        }
+        let entries = match fs::read_dir(&dir_path) {
+            Ok(iter) => iter,
+            Err(_) => return Ok(false),
+        };
+        for item in entries {
+            visited = visited.saturating_add(1);
+            if visited > MAX_RECLAIM_WALK_ENTRIES {
+                return Ok(false);
+            }
+            let Ok(entry) = item else {
+                return Ok(false);
+            };
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                return Ok(false);
+            };
+            if is_sensitive_filename(name) {
+                return Ok(false);
+            }
+            let child_path = entry.path();
+            let Ok(child_meta) = child_path.symlink_metadata() else {
+                return Ok(false);
+            };
+            if child_meta.file_type().is_symlink() {
+                return Ok(false);
+            }
+            let child_is_dir = child_meta.is_dir();
+            let child_rel = format!("{rel_prefix}/{name}");
+            if matches_keep_dir(&child_rel, keep_dirs)
+                || !shield.evaluate(&child_rel, child_is_dir).is_allowed()
+            {
+                return Ok(false);
+            }
+            let child_inside = if inside_prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{inside_prefix}/{name}")
+            };
+            if child_is_dir {
+                stack.push((child_path, child_rel, child_inside, depth + 1));
+            } else if !is_known_regenerable_file(build_dir, &child_inside, name) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Evaluates `git status --porcelain --untracked-files=all --ignored --ignore-submodules=none`
+/// against `hexagon.json`'s `keep_ignored_dirs` (strict priority) and A2 [`reclaim_status_allows`]
+/// after positively proving every candidate build-artifact subtree contains zero unknown user files.
+///
+/// Fail-closed (`INV-ADE-12`): any `keep_ignored_dirs` match, modified/staged/untracked source,
+/// dirty submodule, `.env`, unknown user file inside a build dir (e.g., `build/notes.bak`),
+/// symlink, or unreadable subtree returns `Ok(false)`.
+pub fn check_reclaim_status_clean(root: &Path, status: &str) -> Result<bool> {
+    if status.is_empty() {
+        return Ok(true);
+    }
+    let repo_cfg = hooks::load_repo_setup_config(root)?;
+    let shield = load_worktree_shield(root)?;
+    let mut regenerable: BTreeSet<&str> = BTreeSet::new();
+    for line in status.split_terminator('\n') {
+        let Some(raw) = line.strip_prefix("!! ") else {
+            return Ok(false);
+        };
+        if raw.is_empty()
+            || raw.trim() != raw
+            || raw.contains('"')
+            || raw.contains(" -> ")
+            || raw.chars().any(char::is_control)
+        {
+            return Ok(false);
+        }
+        if !prove_regenerable_subtree(root, raw, &shield, &repo_cfg.keep_ignored_dirs)? {
+            return Ok(false);
+        }
+        regenerable.insert(raw);
+    }
+    Ok(reclaim_status_allows(status, &regenerable, &shield))
+}
 /// The implementation always performs rename itself. A fault injector can
 /// force the stricter placement path or veto the syscall, never replace it.
 pub trait RenameObserver {
@@ -201,19 +691,19 @@ impl Worktrees<'_> {
         let result = (|| {
             observer.before_rename()?;
             self.verify(c)?;
+            let status_output = git(
+                path,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignored",
+                    "--ignore-submodules=none",
+                ],
+            )?;
             if git(path, &["rev-parse", "HEAD"])? != head
                 || git(path, &["symbolic-ref", "--short", "HEAD"])? != branch
-                || !git(
-                    path,
-                    &[
-                        "status",
-                        "--porcelain",
-                        "--untracked-files=all",
-                        "--ignored",
-                        "--ignore-submodules=none",
-                    ],
-                )?
-                .is_empty()
+                || !check_reclaim_status_clean(path, &status_output)?
                 || workspace::fingerprint(path)? != c.identity
                 || workspace::fingerprint(&admin)? != admin_id
                 || self.busy(c)?

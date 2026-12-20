@@ -248,6 +248,8 @@ impl Kernel {
                     outcome,
                 })
             }
+            C::CreateGitHubPullRequest { .. } => github::create_pull_request_command(self, s, c),
+            C::WatchGitHubPullRequest { .. } => github::watch_pull_request(self, s, c),
             _ => Err(Error::Invalid),
         }
     }
@@ -368,7 +370,11 @@ impl Tree {
                 if git.inspect(&self.checkout)?.1 == *setup_label {
                     Action::ReviewSetup
                 } else if git.selected(&self.checkout)? {
-                    Action::Setup(setup_label.into())
+                    if setup_label == "hexagon.json" {
+                        Action::SetupFromConfig
+                    } else {
+                        Action::Setup(setup_label.into())
+                    }
                 } else {
                     return Err(Error::Denied);
                 }
@@ -536,11 +542,14 @@ impl Kernel {
                 let outcome = match git.execute(&tree.checkout, plan, |invocation| {
                     tree.checkout.invoke(invocation)
                 }) {
-                    Ok(()) if approved => H::ExecutedApproved {
+                    Ok(ref out) if out.succeeded() && approved => H::ExecutedApproved {
                         plan_id,
                         combined_digest: expected_combined_digest,
                     },
-                    Ok(()) => H::ExecutedWithHooksDisabled,
+                    Ok(ref out) if out.succeeded() => H::ExecutedWithHooksDisabled,
+                    Ok(out) => H::OutcomeUnknown {
+                        detail: out.diagnostic_detail(),
+                    },
                     Err(Error::Denied) => H::RejectedToctouMismatch {
                         detail: "Plan or checkout no longer valid".into(),
                     },

@@ -27,7 +27,7 @@ use std::{
 use uuid::Uuid;
 mod reclaim;
 pub(crate) use reclaim::Reaper;
-pub use reclaim::RenameObserver;
+pub use reclaim::{RenameObserver, check_reclaim_status_clean};
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS managed_worktrees(
@@ -107,6 +107,45 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
         .map_err(|_| Error::Invalid)?
         .trim_end_matches('\n')
         .to_owned())
+}
+fn git_run(path: &Path, args: &[&str]) -> Result<()> {
+    let mut cmd = command(path);
+    if matches!(args.first(), Some(&"switch" | &"worktree" | &"status"))
+        && !args.starts_with(&["worktree", "list"])
+    {
+        let config = command(path)
+            .args([
+                "config",
+                "--includes",
+                "--get-regexp",
+                "^(hook\\.|filter\\.|submodule\\..*\\.update)",
+            ])
+            .output()?;
+        if config.status.code() != Some(1) || !config.stderr.is_empty() {
+            return Err(Error::Denied);
+        }
+    }
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "credential.helper=",
+    ])
+    .args(args)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+    crate::platform::RunRef::launch(&mut cmd, true)
+        .map_err(|_| Error::Denied)?
+        .finish_hook(Duration::from_secs(30))
+        .map_err(|_| Error::Denied)
 }
 fn branch(path: &Path, name: &str) -> Result<()> {
     if name.starts_with('-')
@@ -758,7 +797,7 @@ impl<'a> Worktrees<'a> {
             } else {
                 vec!["worktree", "add", "-b", name, "--", dst, &commit]
             };
-            git(&source.path, &args)?;
+            git_run(&source.path, &args)?;
             let directory = workspace::fingerprint(path)?;
             let admin = git(path, &["rev-parse", "--absolute-git-dir"])?;
             let identity = workspace::fingerprint(Path::new(&admin))?;
@@ -777,9 +816,23 @@ impl<'a> Worktrees<'a> {
     }
 }
 mod hooks;
-pub use hooks::{Action, HookPlan, Invocation};
+pub use hooks::{
+    Action, DEFAULT_HOOK_TIMEOUT_SECS, HookExecOutput, HookPlan, Invocation,
+    MAX_HOOK_OUTPUT_TAIL_BYTES, MAX_HOOK_TIMEOUT_SECS, MIN_HOOK_TIMEOUT_SECS, SetupHookConfig,
+    build_hook_env, load_repo_setup_config,
+};
 mod github;
+pub(crate) use github::hosts_compatible;
 pub use github::*;
+pub mod pr_watch;
+pub use pr_watch::{
+    PrWatchBinding, PrWatchEvent, PrWatchWakeIntent, RegisterPrWatchRequest, WatchEventOutcome,
+};
+pub mod remote;
+pub use remote::{
+    MAX_REMOTE_URL_BYTES, REMOTE_RESOLVE_TIMEOUT, parse_git_remote_url, resolve_named_remote,
+    resolve_origin_remote,
+};
 pub mod shadow_checkpoint;
 pub(crate) mod shadow_diff;
 mod shadow_git;

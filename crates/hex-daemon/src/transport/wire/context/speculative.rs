@@ -1,12 +1,242 @@
 //! SQLite-persistent speculative pre-compaction (`speculative_compactions`).
 //! Survives daemon restart; activates in `< 5ms` with 0 LLM calls when all 4 invariants hold.
+pub use super::compact::{SEMANTIC_COMPACT_TIMEOUT, ScopedCompactDeadline};
 use super::{cache, compact};
 use crate::transport::wire::turns::outbox::{self, EnqueueJob, OutboxLane};
-use crate::transport::wire::{Record, decode};
+use crate::transport::wire::{Record, decode, w3_work};
 use crate::{Error, Result};
 use hex_protocol::{BotId, SessionId, SessionSummary};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
+
+const KIND_SPEC_PLAN_FP: &str = "SpecPlanFp";
+
+pub(super) enum CandidateSummary {
+    Semantic(String),
+    Offline(compact::Digest),
+}
+
+fn spec_plan_key(session_id: &SessionId, bot_id: &BotId) -> String {
+    format!("{}/{}", session_id.as_str(), bot_id.as_str())
+}
+
+/// Deterministic fingerprint of the session's active approved plan (`plan_id:rev` or `""`).
+pub(in crate::transport::wire) fn approved_plan_fingerprint(
+    db: &Connection,
+    s: &SessionSummary,
+) -> Result<String> {
+    Ok(match w3_work::latest_approved_plan(db, s)? {
+        Some((card, rev)) => format!("{}:{}", card.plan_id.as_str(), rev),
+        None => String::new(),
+    })
+}
+
+fn save_plan_fp(db: &Connection, session_id: &SessionId, bot_id: &BotId, fp: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)
+         ON CONFLICT(kind, id) DO UPDATE SET body=excluded.body",
+        params![KIND_SPEC_PLAN_FP, spec_plan_key(session_id, bot_id), fp],
+    )?;
+    Ok(())
+}
+
+fn load_plan_fp(db: &Connection, session_id: &SessionId, bot_id: &BotId) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+            params![KIND_SPEC_PLAN_FP, spec_plan_key(session_id, bot_id)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+/// Public helper for persistence tests: reads the active approved plan fingerprint (`plan_id:rev` or `""`).
+pub fn current_plan_fingerprint(db: &Connection, session_id: &SessionId) -> Result<String> {
+    let s = SessionSummary::get(db, session_id)?;
+    approved_plan_fingerprint(db, &s)
+}
+
+/// Public entry point forwarding a `TimelineEntry` (such as a B2 `plan_update_step` receipt)
+/// through the authoritative `w3_work::observe` path (`P0-6`, `INV-ADE-24`).
+pub fn observe_plan_step_receipt(
+    db: &Connection,
+    session_id: &SessionId,
+    entry: &hex_protocol::TimelineEntry,
+) -> Result<()> {
+    let s = SessionSummary::get(db, session_id)?;
+    w3_work::observe(db, &s, entry)
+}
+
+/// Public entry point invoking CAS-guarded `w3_work::update_plan_step` (`P0-6`, `INV-ADE-24`).
+pub fn update_plan_step_cas(
+    db: &Connection,
+    session_id: &SessionId,
+    plan_id: &hex_protocol::ProposedPlanId,
+    expected_revision: u64,
+    step_id: &str,
+    completed: bool,
+    evidence_summary: &str,
+) -> Result<(hex_protocol::ProposedPlanCard, u64, bool)> {
+    w3_work::update_plan_step(
+        db,
+        session_id,
+        plan_id,
+        expected_revision,
+        step_id,
+        completed,
+        evidence_summary,
+    )
+}
+
+/// Reads the session's active approved plan card and authoritative `w3_plans.epoch` (`P0-6`).
+pub fn approved_plan_state(
+    db: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<(hex_protocol::ProposedPlanCard, u64)>> {
+    let s = SessionSummary::get(db, session_id)?;
+    w3_work::latest_approved_plan(db, &s)
+}
+
+/// Renders the session's default `L1` approved plan anchor directly from `w3_plans.epoch` (`P0-6`).
+pub fn render_plan_anchor_for_session(
+    db: &Connection,
+    session_id: &SessionId,
+    budget_bytes: usize,
+) -> Result<Option<(String, hex_protocol::ProposedPlanId, u64)>> {
+    let s = SessionSummary::get(db, session_id)?;
+    w3_work::render_approved_plan_anchor(db, &s, budget_bytes)
+}
+
+/// Parameters for [`generate_with_online_fallback`].
+pub struct OnlineSpeculativeRequest<'a> {
+    pub session_id: &'a SessionId,
+    pub bot_id: &'a BotId,
+    pub expected_seq: u64,
+    pub expected_ws_gen: i64,
+    pub now_ms: u64,
+    pub timeout: Duration,
+}
+
+/// Generates a speculative compaction preferring online 6-field semantic summarization with a
+/// hard timeout (`15s` default) outside any SQLite write tx, preserving prior `touched_files`
+/// and `architecture_decisions` across re-compaction rounds, and smoothly degrading to
+/// `derive_offline_digest` only when offline or timed out (`P0-7`, `INV-ADE-24`).
+pub fn generate_with_online_fallback<F>(
+    db: &mut Connection,
+    req: OnlineSpeculativeRequest<'_>,
+    online_summarizer: Option<F>,
+) -> Result<bool>
+where
+    F: FnOnce(String, Arc<AtomicBool>) -> Option<String> + Send + 'static,
+{
+    let OnlineSpeculativeRequest {
+        session_id,
+        bot_id,
+        expected_seq,
+        expected_ws_gen,
+        now_ms,
+        timeout,
+    } = req;
+    let s = SessionSummary::get(db, session_id)?;
+    let ws = workspace_generation(db, &s)?;
+    if s.is_running || s.archived || s.last_seq.get() != expected_seq || ws != expected_ws_gen {
+        return Ok(false);
+    }
+    let plan_fp = approved_plan_fingerprint(db, &s)?;
+    let transcript = compact::read(db, &s, bot_id, expected_seq, false)?;
+    if transcript.is_empty() {
+        return Ok(false);
+    }
+    let captured = compact::capture_compaction_stamp(db, &s, bot_id, expected_seq)?;
+    if let Some(run_online) = online_summarizer {
+        let prompt = transcript.semantic_prompt(&captured.plan_id, None)?;
+        if let Some(raw) =
+            compact::run_bounded_online_summary(timeout, move |cancel| run_online(prompt, cancel))
+        {
+            if persist_semantic_tx(
+                db,
+                SemanticSpeculativeInput {
+                    session_id,
+                    bot_id,
+                    expected_seq,
+                    expected_ws_gen,
+                    expected_plan_fp: &plan_fp,
+                    raw_semantic_json: &raw,
+                    now_ms,
+                },
+            )? {
+                return Ok(true);
+            }
+            // If drift occurred (e.g., Plan approved mid-compaction), discard with 0 writes!
+            let live_s = SessionSummary::get(db, session_id)?;
+            if live_s.last_seq.get() != expected_seq
+                || workspace_generation(db, &live_s)? != expected_ws_gen
+                || approved_plan_fingerprint(db, &live_s)? != plan_fp
+            {
+                return Ok(false);
+            }
+        }
+    }
+    // Re-check plan fingerprint before offline fallback so mid-compaction plan approval discards.
+    let live_s = SessionSummary::get(db, session_id)?;
+    if approved_plan_fingerprint(db, &live_s)? != plan_fp {
+        return Ok(false);
+    }
+    generate_and_persist(
+        db,
+        session_id,
+        bot_id,
+        expected_seq,
+        expected_ws_gen,
+        now_ms,
+    )
+}
+
+/// Input parameters for persisting a 6-field semantic speculative compaction (`INV-ADE-24`).
+pub struct SemanticSpeculativeInput<'a> {
+    pub session_id: &'a SessionId,
+    pub bot_id: &'a BotId,
+    pub expected_seq: u64,
+    pub expected_ws_gen: i64,
+    pub expected_plan_fp: &'a str,
+    pub raw_semantic_json: &'a str,
+    pub now_ms: u64,
+}
+
+/// Validates and persists a 6-field semantic speculative compaction inside an `IMMEDIATE` tx,
+/// discarding with 0 writes when a newer Plan was approved or session/workspace drifted.
+pub fn persist_semantic_tx(
+    db: &mut Connection,
+    input: SemanticSpeculativeInput<'_>,
+) -> Result<bool> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let cur = SessionSummary::get(&tx, input.session_id)?;
+    if cur.is_running
+        || cur.archived
+        || cur.last_seq.get() != input.expected_seq
+        || workspace_generation(&tx, &cur)? != input.expected_ws_gen
+        || approved_plan_fingerprint(&tx, &cur)? != input.expected_plan_fp
+    {
+        return Ok(false);
+    }
+    let captured = compact::capture_compaction_stamp(&tx, &cur, input.bot_id, input.expected_seq)?;
+    let persisted = persist_semantic_in_tx(
+        &tx,
+        input.session_id,
+        input.bot_id,
+        &captured,
+        input.raw_semantic_json,
+        input.now_ms,
+    )?;
+    if persisted {
+        tx.commit()?;
+    }
+    Ok(persisted)
+}
 
 #[derive(Deserialize)]
 struct SpeculativeJobPayload {
@@ -185,6 +415,7 @@ pub fn generate_in_tx(
     if s.is_running || s.archived || s.last_seq.get() != expected_seq || ws != expected_ws_gen {
         return Ok(false);
     }
+    let plan_fp = approved_plan_fingerprint(db, &s)?;
     let transcript = compact::read(db, &s, bot_id, expected_seq, false)?;
     if transcript.is_empty() {
         return Ok(false);
@@ -200,6 +431,7 @@ pub fn generate_in_tx(
     if cur.is_running
         || cur.last_seq.get() != expected_seq
         || workspace_generation(db, &cur)? != expected_ws_gen
+        || approved_plan_fingerprint(db, &cur)? != plan_fp
     {
         return Ok(false);
     }
@@ -215,18 +447,76 @@ pub fn generate_in_tx(
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
         params![sid, bid, seq, ws, masked, body, chars, ts],
     )?;
+    save_plan_fp(db, session_id, bot_id, &plan_fp)?;
     Ok(true)
 }
 
-/// Read-only 4-condition validation of a persisted speculative row (zero writes).
-/// Returns `(row_existed, Option<Digest>)` so callers can clean stale rows atomically.
+/// Persists a speculative 6-field semantic compaction inside the caller's `IMMEDIATE` tx,
+/// discarding with 0 writes if a newer Plan was approved or session/workspace generation drifted.
+pub(in crate::transport::wire) fn persist_semantic_in_tx(
+    db: &Connection,
+    session_id: &SessionId,
+    bot_id: &BotId,
+    captured: &compact::CompactionStamp,
+    raw_semantic_json: &str,
+    now_ms: u64,
+) -> Result<bool> {
+    let cur = SessionSummary::get(db, session_id)?;
+    if cur.is_running || cur.archived || cur.last_seq.get() != captured.through_seq {
+        return Ok(false);
+    }
+    if compact::capture_compaction_stamp(db, &cur, bot_id, captured.through_seq)? != *captured {
+        return Ok(false);
+    }
+    let transcript = compact::read(db, &cur, bot_id, captured.through_seq, false)?;
+    if transcript.is_empty() {
+        return Ok(false);
+    }
+    let Some(merged) =
+        compact::merge_previous_semantic(transcript.previous_semantic(), raw_semantic_json)
+    else {
+        return Ok(false);
+    };
+    let Some(validated) =
+        compact::validate_semantic_against_db(db, &cur, bot_id, captured.through_seq, &merged)?
+    else {
+        return Ok(false);
+    };
+    let chars = validated.chars().count() as u64;
+    if chars >= transcript.size() {
+        return Ok(false);
+    }
+    let ws = workspace_generation(db, &cur)?;
+    let masked = cache::read_masked_through_seq(db, session_id)?.map_or(0, |q| q.get()) as i64;
+    let plan_fp = approved_plan_fingerprint(db, &cur)?;
+    db.execute(
+        "INSERT OR REPLACE INTO speculative_compactions(session_id,bot_id,source_through_seq,
+         workspace_generation,masked_through_seq,digest_json,summary_chars,created_at_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            session_id.as_str(),
+            bot_id.as_str(),
+            captured.through_seq as i64,
+            ws,
+            masked,
+            validated,
+            chars as i64,
+            now_ms as i64
+        ],
+    )?;
+    save_plan_fp(db, session_id, bot_id, &plan_fp)?;
+    Ok(true)
+}
+
+/// Read-only validation of a persisted speculative row (zero writes), including approved-plan
+/// generation stability (`INV-ADE-24`).
 pub(super) fn validate_candidate(
     db: &Connection,
     s: &SessionSummary,
     bot_id: &BotId,
     transcript: &compact::Transcript,
     focus_hint: Option<&str>,
-) -> Result<(bool, Option<compact::Digest>)> {
+) -> Result<(bool, Option<CandidateSummary>)> {
     let (sid, bid) = (s.session_id.as_str(), bot_id.as_str());
     let row = db
         .query_row(
@@ -246,15 +536,28 @@ pub(super) fn validate_candidate(
     let Some((src_seq, ws_gen, digest_json, summary_chars)) = row else {
         return Ok((false, None));
     };
+    let live_plan_fp = approved_plan_fingerprint(db, s)?;
+    let stored_plan_fp = load_plan_fp(db, &s.session_id, bot_id)?.unwrap_or_default();
     let ok = focus_hint.is_none()
         && src_seq == s.last_seq.get() as i64
         && ws_gen == workspace_generation(db, s)?
+        && stored_plan_fp == live_plan_fp
         && summary_chars >= 0
         && (summary_chars as u64) < transcript.size();
-    let parsed = ok
-        .then(|| decode::<compact::Digest>(digest_json).ok())
-        .flatten()
-        .filter(|d| d.shrinks(transcript.size()));
+    if !ok {
+        return Ok((true, None));
+    }
+    if digest_json.contains("\"approved_plan_ref\"")
+        && let Some(validated) =
+            compact::validate_semantic_against_db(db, s, bot_id, s.last_seq.get(), &digest_json)?
+        && (validated.chars().count() as u64) < transcript.size()
+    {
+        return Ok((true, Some(CandidateSummary::Semantic(validated))));
+    }
+    let parsed = decode::<compact::Digest>(digest_json)
+        .ok()
+        .filter(|d| d.shrinks(transcript.size()))
+        .map(CandidateSummary::Offline);
     Ok((true, parsed))
 }
 
@@ -266,6 +569,10 @@ pub(super) fn delete_bot_row(
     db.execute(
         "DELETE FROM speculative_compactions WHERE session_id=?1 AND bot_id=?2",
         params![session_id.as_str(), bot_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM wire_records WHERE kind=?1 AND id=?2",
+        params![KIND_SPEC_PLAN_FP, spec_plan_key(session_id, bot_id)],
     )?;
     Ok(())
 }
@@ -285,7 +592,7 @@ pub fn try_activate_tx(
     Ok(hit)
 }
 
-/// Core 4-condition atomic activation check (caller holds an `IMMEDIATE` transaction).
+/// Core atomic activation check (caller holds an `IMMEDIATE` transaction).
 pub(super) fn try_activate(
     db: &Connection,
     s: &SessionSummary,
@@ -298,14 +605,28 @@ pub(super) fn try_activate(
         return Ok(false);
     }
     delete_bot_row(db, &s.session_id, bot_id)?;
-    let Some(digest) = parsed else {
+    let Some(candidate) = parsed else {
         return Ok(false);
     };
-    compact::save(db, s, bot_id, s.last_seq.get(), &digest)?;
+    match candidate {
+        CandidateSummary::Semantic(raw) => {
+            compact::save_semantic(db, s, bot_id, s.last_seq.get(), &raw)?;
+        }
+        CandidateSummary::Offline(digest) => {
+            compact::save(db, s, bot_id, s.last_seq.get(), &digest)?;
+        }
+    }
     Ok(true)
 }
 
 pub fn invalidate_session(db: &Connection, session_id: &SessionId) -> Result<usize> {
+    if db.table_exists(None, "wire_records")? {
+        let prefix = format!("{}/%", session_id.as_str());
+        db.execute(
+            "DELETE FROM wire_records WHERE kind=?1 AND id LIKE ?2",
+            params![KIND_SPEC_PLAN_FP, prefix],
+        )?;
+    }
     Ok(db.execute(
         "DELETE FROM speculative_compactions WHERE session_id=?",
         [session_id.as_str()],

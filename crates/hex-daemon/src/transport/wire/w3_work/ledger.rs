@@ -75,44 +75,212 @@ fn uid(id: &str) -> Result<Uuid> {
 }
 
 fn pending(db: &Connection, id: &SessionId, plan: &ProposedPlanId) -> Result<ProposedPlanCard> {
-    idle(db, id)?;
-    let card: ProposedPlanCard = decode(
-        db.query_row(
-            "SELECT body FROM w3_plans WHERE session=? AND plan=?",
+    let session = idle(db, id)?;
+    let current_scope = session.workspace.scope_id();
+    let current_gen = current_scope.and_then(|sc| workspace::generation(db, sc).ok());
+    let (row_gen, body): (Option<String>, String) = db
+        .query_row(
+            "SELECT generation, body FROM w3_plans WHERE session=? AND plan=?",
             params![id.as_str(), plan.as_str()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?
-        .ok_or(Error::Denied)?,
-    )?;
+        .ok_or(Error::Denied)?;
+    let card: ProposedPlanCard = decode(body)?;
     require(
         card.session_id == *id
             && card.plan_id == *plan
-            && card.status == ProposedPlanStatus::Pending,
+            && card.status == ProposedPlanStatus::Pending
+            && plan_matches_scope(
+                &card,
+                row_gen.as_deref(),
+                current_scope,
+                current_gen.as_deref(),
+            ),
     )?;
     Ok(card)
 }
 
-pub(super) fn review(
-    k: &Kernel,
-    s: &Session,
-    id: SessionId,
-    plan_id: ProposedPlanId,
+const KIND_PLAN_REVIEW_RECEIPT: &str = "B3PlanReviewReceipt";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StoredPlanReviewReceipt {
+    app: Uuid,
+    epoch: SafeU64,
+    target: String,
+    expected: String,
+    resource: [u8; 32],
+    decision: [u8; 32],
+    expires_at_ms: SafeU64,
+}
+
+fn permission_mode_rank(mode: SessionPermissionMode) -> u8 {
+    match mode {
+        SessionPermissionMode::ReadOnlyPlan => 0,
+        SessionPermissionMode::ControlledApproval => 1,
+        SessionPermissionMode::WorkspaceAuto => 2,
+        SessionPermissionMode::FullAutonomy => 3,
+    }
+}
+
+fn is_mode_escalation(current: SessionPermissionMode, target: SessionPermissionMode) -> bool {
+    permission_mode_rank(target) > permission_mode_rank(current)
+}
+
+fn consume_stored_plan_receipt(
+    db: &Connection,
+    receipt_id: &ApprovalReceiptId,
+    app: Uuid,
+    epoch: SafeU64,
+    binding: &PlanReviewApprovalBinding,
+) -> Result<()> {
+    let raw: String = db
+        .query_row(
+            "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+            params![KIND_PLAN_REVIEW_RECEIPT, receipt_id.as_str()],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?;
+    let stored: StoredPlanReviewReceipt = decode(raw)?;
+    require(
+        stored.app == app
+            && stored.epoch == epoch
+            && stored.expires_at_ms > now()?
+            && stored.target == binding.target
+            && stored.expected == binding.expected
+            && stored.resource == binding.resource
+            && stored.decision == binding.decision,
+    )?;
+    let deleted = db.execute(
+        "DELETE FROM wire_records WHERE kind=?1 AND id=?2",
+        params![KIND_PLAN_REVIEW_RECEIPT, receipt_id.as_str()],
+    )?;
+    require(deleted == 1)?;
+    Ok(())
+}
+
+/// Byte-aligned approval binding for `CommandRequest::ReviewProposedPlan`
+/// (exact mirror of `crates/hex-desktop/src/approval/review.rs::proposed_plan`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::transport::wire) struct PlanReviewApprovalBinding {
+    pub target: String,
+    pub expected: String,
+    pub resource: [u8; 32],
+    pub decision: [u8; 32],
+}
+
+pub(in crate::transport::wire) fn review_plan_approval_binding(
+    session: &SessionSummary,
+    plan: &ProposedPlanCard,
     approved: bool,
-    note: Option<String>,
-) -> Result<A> {
+    revision_note: &Option<String>,
+    transition_to_mode: &Option<SessionPermissionMode>,
+) -> Result<PlanReviewApprovalBinding> {
+    let resource = receipts::digest(&(
+        &session.session_id,
+        &plan.plan_id,
+        &session.target,
+        &session.workspace,
+        session.permission_mode,
+        plan.updated_at_ms,
+    ))?;
+    let decision = receipts::digest(&(
+        "ReviewProposedPlan",
+        &session.session_id,
+        &plan.plan_id,
+        approved,
+        revision_note,
+        transition_to_mode,
+    ))?;
+    Ok(PlanReviewApprovalBinding {
+        target: plan.plan_id.to_string(),
+        expected: plan.updated_at_ms.to_string(),
+        resource,
+        decision,
+    })
+}
+
+pub(super) struct ReviewPlanInput {
+    pub session_id: SessionId,
+    pub plan_id: ProposedPlanId,
+    pub approved: bool,
+    pub note: Option<String>,
+    pub transition_to_mode: Option<SessionPermissionMode>,
+    pub host_approval_receipt_id: Option<ApprovalReceiptId>,
+}
+
+pub(super) fn review(k: &Kernel, s: &Session, input: ReviewPlanInput) -> Result<A> {
+    let ReviewPlanInput {
+        session_id: id,
+        plan_id,
+        approved,
+        note,
+        transition_to_mode,
+        host_approval_receipt_id,
+    } = input;
     if let Some(text) = &note {
         valid(text.len() <= 1024 && !text.trim().is_empty() && json(text)?.len() <= 2048)?;
         inspect(text)?;
     }
+    if !approved && (transition_to_mode.is_some() || host_approval_receipt_id.is_some()) {
+        return Err(Error::Denied);
+    }
     let app = k.gate.application(s)?;
     let generation = k.gate.local_generation(s)?;
-    let (mut card, scope) = k.store.db.call(move |db| {
-        Ok((
-            pending(db, &id, &plan_id)?,
-            SessionSummary::get(db, &id)?.workspace.scope_id().cloned(),
-        ))
+    let (mut card, prior_session) = k.store.db.call({
+        let id = id.clone();
+        let plan_id = plan_id.clone();
+        move |db| {
+            let card = pending(db, &id, &plan_id)?;
+            let mut session = SessionSummary::get(db, &id)?;
+            sessions::project_labels(db, std::slice::from_mut(&mut session))?;
+            Ok((card, session))
+        }
     })?;
+    let upgrade = approved
+        && transition_to_mode
+            .is_some_and(|mode| is_mode_escalation(prior_session.permission_mode, mode));
+    // Fail-closed (`INV-ADE-02`): EVERY upward permission mode escalation across the 4-tier order
+    // (`ReadOnlyPlan < ControlledApproval < WorkspaceAuto < FullAutonomy`) strictly requires a
+    // single-use host approval receipt; non-escalating reviews must not supply one.
+    if upgrade != host_approval_receipt_id.is_some() {
+        return Err(Error::Denied);
+    }
+    if upgrade {
+        let binding = review_plan_approval_binding(
+            &prior_session,
+            &card,
+            approved,
+            &note,
+            &transition_to_mode,
+        )?;
+        valid(
+            !binding.target.is_empty()
+                && !binding.expected.is_empty()
+                && binding.resource != [0u8; 32]
+                && binding.decision != [0u8; 32],
+        )?;
+    }
+    let review_cmd = C::ReviewProposedPlan {
+        session_id: id,
+        plan_id,
+        approved,
+        revision_note: note.clone(),
+        transition_to_mode,
+        host_approval_receipt_id: host_approval_receipt_id.clone(),
+    };
+    let grant = match host_approval_receipt_id.as_ref() {
+        Some(receipt) => match k.take_grant(s, receipt) {
+            Ok(g) => Some(g),
+            Err(Error::Denied) => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    let epoch = k.epoch;
+    let scope = prior_session.workspace.scope_id().cloned();
+    let prior_mode = prior_session.permission_mode;
     let mut batch = None;
     if approved && let (Some(host), Some(scope)) = (&k.host.turn_edit, scope) {
         let root = Root::load(k, s, card.session_id.clone(), scope)?;
@@ -157,6 +325,25 @@ pub(super) fn review(
     require(k.gate.local_generation(s)? == generation)?;
     dispatch(k, false, move |db| {
         require(pending(db, &card.session_id, &card.plan_id)? == card)?;
+        let mut live_session = SessionSummary::get(db, &card.session_id)?;
+        require(!live_session.archived && live_session.permission_mode == prior_mode)?;
+        if upgrade {
+            if let Some(grant) = grant {
+                grant.consume(db, &review_cmd)?;
+            } else {
+                let receipt_id = host_approval_receipt_id.as_ref().ok_or(Error::Denied)?;
+                let mut projected = live_session.clone();
+                sessions::project_labels(db, std::slice::from_mut(&mut projected))?;
+                let live_binding = review_plan_approval_binding(
+                    &projected,
+                    &card,
+                    approved,
+                    &note,
+                    &transition_to_mode,
+                )?;
+                consume_stored_plan_receipt(db, receipt_id, app, epoch, &live_binding)?;
+            }
+        }
         let ledger = if let Some((root, attempt, edits)) = batch {
             let turn = card.turn_id.clone().ok_or(Error::Invalid)?;
             Some(TurnCheckpointLedger::reserve(
@@ -172,10 +359,33 @@ pub(super) fn review(
         };
         card.revision_note = note;
         card.updated_at_ms = now()?;
+        if card.workspace_scope_id.is_none() {
+            card.workspace_scope_id = live_session.workspace.scope_id().cloned();
+        }
         db.execute(
             "UPDATE w3_plans SET body=? WHERE plan=?",
             params![json(&card)?, card.plan_id.as_str()],
         )?;
+        if approved {
+            let plan_epoch = db
+                .query_row(
+                    "SELECT epoch FROM w3_plans WHERE plan=?",
+                    [card.plan_id.as_str()],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .and_then(|e| u64::try_from(e).ok())
+                .unwrap_or(0);
+            persist_approved_plan_state(db, &card, plan_epoch)?;
+            context::speculative::invalidate_session(db, &card.session_id)?;
+            if let Some(target_mode) = transition_to_mode
+                && target_mode != live_session.permission_mode
+            {
+                sessions::clear_permissions(db, &mut live_session)?;
+                live_session.permission_mode = target_mode;
+                sessions::persist(db, &mut live_session)?;
+            }
+        }
         Ok((A::ProposedPlanReviewed { plan: card }, ledger))
     })
 }
@@ -200,6 +410,16 @@ fn dispatch(
                 Error::Database(_) => Error::OutcomeUnknown,
                 other => other,
             })?;
+            if undo && rejection.is_none() {
+                let report =
+                    notes::rollback_turn_memories(&tx, &ledger.root.session, &ledger.turn)?;
+                notes::emit_rollback_conflict_notice(
+                    &tx,
+                    &ledger.root.session,
+                    &ledger.turn,
+                    &report,
+                )?;
+            }
             tx.commit().map_err(|_| Error::OutcomeUnknown)?;
             if let Some(error) = rejection {
                 return Err(error);
@@ -335,6 +555,7 @@ impl TurnCheckpointLedger {
             return Err(Error::OutcomeUnknown);
         }
         let mut edits = Vec::new();
+        let mut reconciled_reverted = false;
         for (e, state, receipt) in rows {
             files::validate(&e.path, &e.before)?;
             files::validate(&e.path, &e.after)?;
@@ -369,12 +590,22 @@ impl TurnCheckpointLedger {
                     }
                     e.record(db, &turn, receipt, applied)?;
                     if !applied {
+                        if state == "reverting" {
+                            reconciled_reverted = true;
+                        }
                         continue;
                     }
                 }
                 _ => return Err(Error::OutcomeUnknown),
             }
             edits.push(e);
+        }
+        // Crash-reopen idempotent memory rollback compensation: if files were restored on disk
+        // before crash while the undo commit had not yet finalized, compensate turn memories
+        // idempotently without double-rollback on repeated reopens (`INV-ADE-23`).
+        if reconciled_reverted && edits.is_empty() {
+            let report = notes::rollback_turn_memories(db, &root.session, &turn)?;
+            notes::emit_rollback_conflict_notice(db, &root.session, &turn, &report)?;
         }
         Ok(Self {
             root,
@@ -677,6 +908,8 @@ pub(super) fn revert(k: &Kernel, s: &Session, id: SessionId, turn: TurnId) -> Re
             "UPDATE w3_edits SET state='reverted' WHERE session=? AND turn=? AND state='applied'",
             params![sid.as_str(), tid.as_str()],
         )?;
+        let report = notes::rollback_turn_memories(db, &sid, &tid)?;
+        notes::emit_rollback_conflict_notice(db, &sid, &tid, &report)?;
         Ok(Some(ack))
     })?;
     if let Some(ack) = shadow_ack {
@@ -791,3 +1024,267 @@ pub(super) fn revert_w3_edit_hunk(
 
 #[cfg(test)]
 mod interrupted;
+
+#[cfg(test)]
+mod ade_p0_ledger_tests {
+    use super::*;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn four_tier_mode_escalation_covers_read_only_to_controlled_approval() {
+        use SessionPermissionMode::*;
+        let modes = [
+            ReadOnlyPlan,
+            ControlledApproval,
+            WorkspaceAuto,
+            FullAutonomy,
+        ];
+        for (i, &from) in modes.iter().enumerate() {
+            for (j, &to) in modes.iter().enumerate() {
+                assert_eq!(
+                    is_mode_escalation(from, to),
+                    j > i,
+                    "expected escalation({from:?} -> {to:?}) == {}",
+                    j > i
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_same_plan_receipt_allows_exactly_one_commit() -> TestResult {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let db_path = tmp.path().join("concurrent_receipt.sqlite");
+        let app = Uuid::now_v7();
+        let epoch = SafeU64::from_u32(1);
+        let receipt_id = ApprovalReceiptId::new(fresh());
+        let binding = PlanReviewApprovalBinding {
+            target: "plan-1".into(),
+            expected: "100".into(),
+            resource: [0x11; 32],
+            decision: [0x22; 32],
+        };
+        {
+            let conn = Connection::open(&db_path)?;
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            conn.execute_batch(
+                "CREATE TABLE wire_records(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));
+                 CREATE TABLE mode_state(id INTEGER PRIMARY KEY, mode TEXT NOT NULL, changes INTEGER NOT NULL);",
+            )?;
+            let stored = StoredPlanReviewReceipt {
+                app,
+                epoch,
+                target: binding.target.clone(),
+                expected: binding.expected.clone(),
+                resource: binding.resource,
+                decision: binding.decision,
+                expires_at_ms: SafeU64::new(now()?.get() + 60_000)?,
+            };
+            conn.execute(
+                "INSERT INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                params![
+                    KIND_PLAN_REVIEW_RECEIPT,
+                    receipt_id.as_str(),
+                    json(&stored)?
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO mode_state(id, mode, changes) VALUES(1, 'ReadOnlyPlan', 0)",
+                [],
+            )?;
+        }
+
+        let threads = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let wins = Arc::new(AtomicUsize::new(0));
+        let losses = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let path = db_path.clone();
+            let bar = barrier.clone();
+            let w = wins.clone();
+            let l = losses.clone();
+            let rid = receipt_id.clone();
+            let b = binding.clone();
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                let mut conn = Connection::open(&path)?;
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
+                bar.wait();
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                match consume_stored_plan_receipt(&tx, &rid, app, epoch, &b) {
+                    Ok(()) => {
+                        tx.execute(
+                            "UPDATE mode_state SET mode='ControlledApproval', changes=changes+1 WHERE id=1",
+                            [],
+                        )?;
+                        tx.commit()?;
+                        w.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(Error::Denied) => {
+                        l.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(other) => return Err(other),
+                }
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().map_err(|_| "thread panic")??;
+        }
+        assert_eq!(wins.load(Ordering::SeqCst), 1);
+        assert_eq!(losses.load(Ordering::SeqCst), threads - 1);
+
+        let conn = Connection::open(&db_path)?;
+        let (mode, changes): (String, i64) =
+            conn.query_row("SELECT mode, changes FROM mode_state WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        assert_eq!(mode, "ControlledApproval");
+        assert_eq!(changes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn crash_reopen_twice_idempotently_compensates_turn_memories_and_exposes_conflicts()
+    -> TestResult {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE wire_records(kind TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(kind, id));
+             CREATE TABLE wire_timeline(session TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session, seq));
+             CREATE TABLE session_handoffs(command TEXT PRIMARY KEY, parent TEXT NOT NULL UNIQUE, digest TEXT NOT NULL, response TEXT NOT NULL);",
+        )?;
+        let sid = SessionId::new(fresh());
+        let tid = TurnId::new(fresh());
+        let ts = now()?;
+        let session = SessionSummary {
+            session_id: sid.clone(),
+            host_id: ExecutionHostId::local(),
+            title: "Crash Reopen".into(),
+            target: SessionTarget::DirectBot {
+                bot_id: BotId::new(fresh()),
+            },
+            workspace: WorkspaceScope::Unbound,
+            last_seq: SafeU64::from_u32(0),
+            is_running: false,
+            active_cua_state: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            pinned: false,
+            archived: false,
+            is_instant: false,
+            has_needs_you: false,
+            permission_mode: SessionPermissionMode::ControlledApproval,
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+        };
+        session.save(&db)?;
+
+        let updated_id = MemoryId::new(fresh());
+        let unaudited_id = MemoryId::new(fresh());
+        let prev_updated = MemoryEntry {
+            memory_id: updated_id.clone(),
+            scope: MemoryScope::UserPreference,
+            kind: MemoryKind::Preference,
+            source: MemorySource::Manual,
+            content: "before turn".into(),
+            provenance: None,
+            confidence: 1.0,
+            pinned: false,
+            supersedes: None,
+            tombstoned_at_ms: None,
+            undo_deadline_ms: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            source_turn_id: None,
+        };
+        prev_updated.save(&db)?;
+
+        let created = notes::record_turn_memory(
+            &db,
+            notes::TurnMemoryWrite {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                memory_id: None,
+                scope: MemoryScope::UserPreference,
+                kind: MemoryKind::Convention,
+                content: "created during turn".into(),
+                provenance: None,
+                confidence: 0.9,
+            },
+        )?;
+        let created_id = created.memory_id.clone();
+        let updated = notes::record_turn_memory(
+            &db,
+            notes::TurnMemoryWrite {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                memory_id: Some(updated_id.clone()),
+                scope: MemoryScope::UserPreference,
+                kind: MemoryKind::Preference,
+                content: "updated during turn".into(),
+                provenance: None,
+                confidence: 0.9,
+            },
+        )?;
+        let written_ts = updated.updated_at_ms;
+        let unaudited = MemoryEntry {
+            memory_id: unaudited_id.clone(),
+            scope: MemoryScope::UserPreference,
+            kind: MemoryKind::Convention,
+            source: MemorySource::AutoDistilled,
+            content: "no audit row".into(),
+            provenance: None,
+            confidence: 0.8,
+            pinned: false,
+            supersedes: None,
+            tombstoned_at_ms: None,
+            undo_deadline_ms: None,
+            created_at_ms: written_ts,
+            updated_at_ms: written_ts,
+            source_turn_id: Some(tid.clone()),
+        };
+        unaudited.save(&db)?;
+
+        // Reopen #1 after crash (file restored on disk before undo commit finalized):
+        let first = notes::rollback_turn_memories(&db, &sid, &tid)?;
+        notes::emit_rollback_conflict_notice(&db, &sid, &tid, &first)?;
+        assert!(!first.already_rolled_back);
+        assert_eq!(first.deleted_ids, vec![created_id.clone()]);
+        assert_eq!(first.restored_ids, vec![updated_id.clone()]);
+        assert_eq!(first.conflicts.len(), 1);
+        assert_eq!(first.conflicts[0].memory_id, unaudited_id);
+        assert_eq!(
+            first.conflicts[0].reason,
+            notes::MemoryRollbackConflictReason::MissingAuditEvidence
+        );
+        assert!(MemoryEntry::find(&db, &created_id)?.is_none());
+        let restored = MemoryEntry::find(&db, &updated_id)?.ok_or("restored missing")?;
+        assert_eq!(restored.content, "before turn");
+        assert!(restored.updated_at_ms > written_ts);
+        assert!(MemoryEntry::find(&db, &unaudited_id)?.is_some());
+
+        // Reopen #2 after another crash: strictly idempotent (0 mutations, 0 duplicate notices).
+        let second = notes::rollback_turn_memories(&db, &sid, &tid)?;
+        notes::emit_rollback_conflict_notice(&db, &sid, &tid, &second)?;
+        assert!(second.already_rolled_back);
+        assert!(second.deleted_ids.is_empty());
+        assert!(second.restored_ids.is_empty());
+        assert_eq!(second.conflicts.len(), 1);
+        let after_second = MemoryEntry::find(&db, &updated_id)?.ok_or("restored missing")?;
+        assert_eq!(after_second.updated_at_ms, restored.updated_at_ms);
+        let notice_count: i64 = db.query_row(
+            "SELECT count(*) FROM wire_timeline WHERE session=?",
+            [sid.as_str()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(notice_count, 1);
+        Ok(())
+    }
+}

@@ -1,10 +1,279 @@
 use super::*;
-use hex_core::{SecretRedactor, autonomy_hooks::*, sha256};
-use std::{io::Read, os::unix::fs::OpenOptionsExt, time::Instant};
+use hex_core::{
+    PrivacyShield, SecretRedactor, autonomy_hooks::*, sha256, shell_env_policy::ShellEnvPolicy,
+};
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
+    sys::signal::{Signal, killpg},
+    unistd::{Pid, getpgid},
+};
+use serde::Deserialize;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Read,
+    os::{
+        fd::AsFd,
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
+    time::Instant,
+};
+
+/// Default worktree setup / push hook wall-clock timeout (`120s`, `P0-9`).
+pub const DEFAULT_HOOK_TIMEOUT_SECS: u64 = 120;
+/// Minimum configurable hook timeout in `hexagon.json` (`30s`).
+pub const MIN_HOOK_TIMEOUT_SECS: u64 = 30;
+/// Maximum configurable hook timeout in `hexagon.json` (`300s`).
+pub const MAX_HOOK_TIMEOUT_SECS: u64 = 300;
+/// Hard UTF-8 byte ceiling on combined redacted `stdout + stderr` tail returned per hook (`8 KiB`).
+pub const MAX_HOOK_OUTPUT_TAIL_BYTES: usize = 8 * 1024;
+const MAX_HEXAGON_CONFIG_BYTES: usize = 16 * 1024;
+
+/// Minimal repository-root `hexagon.json` setup hook configuration (`P0-9`).
+///
+/// Security boundary: configuring a script path here NEVER bypasses SHA-256 human approval
+/// or `(dev, ino, sha256)` pre-execution verification (`INV-ADE-11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetupHookConfig {
+    pub setup_script_rel_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+    pub keep_ignored_dirs: Vec<String>,
+}
+
+impl Default for SetupHookConfig {
+    fn default() -> Self {
+        Self {
+            setup_script_rel_path: None,
+            timeout_secs: DEFAULT_HOOK_TIMEOUT_SECS,
+            keep_ignored_dirs: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSetupHookConfig {
+    setup_script_rel_path: Option<String>,
+    timeout_secs: Option<u64>,
+    keep_ignored_dirs: Option<Vec<String>>,
+}
+
+/// Redacted, bounded output captured from an executed hook (`P0-9`, `INV-ADE-08`).
+///
+/// Returned for success, non-zero failure, and timeout outcomes with combined
+/// `stdout_tail.len() + stderr_tail.len() <= MAX_HOOK_OUTPUT_TAIL_BYTES` (`8 KiB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookExecOutput {
+    pub stdout_tail: String,
+    pub stderr_tail: String,
+    pub truncated: bool,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub group_reaped: bool,
+}
+
+impl HookExecOutput {
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        !self.timed_out && self.group_reaped && self.exit_code == Some(0)
+    }
+
+    /// Formats a bounded (`<= 8 KiB`), redacted diagnostic summary for host surfaces.
+    #[must_use]
+    pub fn diagnostic_detail(&self) -> String {
+        let status = if self.timed_out {
+            "timed_out".to_owned()
+        } else if !self.group_reaped {
+            "group_unconfirmed".to_owned()
+        } else if let Some(code) = self.exit_code {
+            format!("exit_code={code}")
+        } else {
+            "terminated".to_owned()
+        };
+        let header = format!("hook {status}");
+        let mut body = String::new();
+        if !self.stderr_tail.is_empty() {
+            body.push_str("\nstderr:\n");
+            body.push_str(&self.stderr_tail);
+        }
+        if !self.stdout_tail.is_empty() {
+            body.push_str("\nstdout:\n");
+            body.push_str(&self.stdout_tail);
+        }
+        let body_cap = MAX_HOOK_OUTPUT_TAIL_BYTES.saturating_sub(header.len());
+        let (bounded_body, _) = tail_utf8_bytes(&body, body_cap);
+        let detail = format!("{header}{bounded_body}");
+        let redactor = SecretRedactor::new();
+        if redactor.inspect(&detail).is_ok() {
+            detail
+        } else {
+            format!("hook {status} [REDACTED]")
+        }
+    }
+}
+
+/// Loads and validates optional repository-root `hexagon.json` (`O_NOFOLLOW`, `<= 16 KiB`).
+pub fn load_repo_setup_config(repo_root: &Path) -> Result<SetupHookConfig> {
+    load_repo_setup_config_with_digest(repo_root).map(|(cfg, _)| cfg)
+}
+
+fn load_repo_setup_config_with_digest(
+    repo_root: &Path,
+) -> Result<(SetupHookConfig, Option<String>)> {
+    let config_path = repo_root.join("hexagon.json");
+    let meta = match config_path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((SetupHookConfig::default(), None));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || config_path.canonicalize()? != config_path {
+        return Err(Error::Denied);
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&config_path)?;
+    let opened = file.metadata()?;
+    if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) || !opened.is_file() {
+        return Err(Error::Denied);
+    }
+    let mut bytes = Vec::new();
+    file.take((MAX_HEXAGON_CONFIG_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HEXAGON_CONFIG_BYTES {
+        return Err(Error::Invalid);
+    }
+    let raw: RawSetupHookConfig = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
+    let timeout_secs = match raw.timeout_secs {
+        Some(secs) if (MIN_HOOK_TIMEOUT_SECS..=MAX_HOOK_TIMEOUT_SECS).contains(&secs) => secs,
+        Some(_) => return Err(Error::Invalid),
+        None => DEFAULT_HOOK_TIMEOUT_SECS,
+    };
+    let shield = PrivacyShield::absent();
+    let setup_script_rel_path = match raw.setup_script_rel_path {
+        Some(rel) => {
+            let trimmed = rel.trim();
+            let pb = PathBuf::from(trimmed);
+            if trimmed.is_empty()
+                || pb.is_absolute()
+                || pb
+                    .components()
+                    .any(|p| !matches!(p, std::path::Component::Normal(_)))
+                || !shield.evaluate(trimmed, false).is_allowed()
+            {
+                return Err(Error::Denied);
+            }
+            Some(pb)
+        }
+        None => None,
+    };
+    let mut keep_ignored_dirs = Vec::new();
+    if let Some(dirs) = raw.keep_ignored_dirs {
+        if dirs.len() > 32 {
+            return Err(Error::Invalid);
+        }
+        for entry in dirs {
+            let trimmed = entry.trim().trim_end_matches('/');
+            let pb = Path::new(trimmed);
+            if trimmed.is_empty()
+                || pb.is_absolute()
+                || pb
+                    .components()
+                    .any(|p| !matches!(p, std::path::Component::Normal(_)))
+                || !shield.evaluate(trimmed, true).is_allowed()
+            {
+                return Err(Error::Denied);
+            }
+            keep_ignored_dirs.push(trimmed.to_owned());
+        }
+    }
+    Ok((
+        SetupHookConfig {
+            setup_script_rel_path,
+            timeout_secs,
+            keep_ignored_dirs,
+        },
+        Some(sha256(&bytes).to_hex()),
+    ))
+}
+
+/// Builds a sanitized toolchain environment for hook execution via A2 [`ShellEnvPolicy`] (`INV-ADE-07`).
+pub fn build_hook_env(
+    host_env: &[(&str, &str)],
+    extra_trusted_dirs: &[&str],
+) -> Result<BTreeMap<String, String>> {
+    let mut trusted_owned: Vec<String> = Vec::new();
+    for &dir in extra_trusted_dirs {
+        if !dir.is_empty() && !trusted_owned.iter().any(|d| d == dir) {
+            trusted_owned.push(dir.to_owned());
+        }
+    }
+    for std_dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        if !trusted_owned.iter().any(|d| d == std_dir) {
+            trusted_owned.push(std_dir.to_owned());
+        }
+    }
+    if let Some((_, home)) = host_env.iter().find(|(k, _)| *k == "HOME")
+        && home.starts_with('/')
+    {
+        for suffix in [".cargo/bin", "go/bin", ".volta/bin", ".local/bin"] {
+            let candidate = format!("{}/{suffix}", home.trim_end_matches('/'));
+            if !trusted_owned.iter().any(|d| d == &candidate) {
+                trusted_owned.push(candidate);
+            }
+        }
+        let nvm_root = Path::new(home).join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(&nvm_root) {
+            for entry in entries.flatten().take(16) {
+                let bin = entry.path().join("bin");
+                if let Some(s) = bin.to_str()
+                    && bin.is_dir()
+                    && !trusted_owned.iter().any(|d| d == s)
+                {
+                    trusted_owned.push(s.to_owned());
+                }
+            }
+        }
+    }
+    let trusted_refs: Vec<&str> = trusted_owned.iter().map(String::as_str).collect();
+    let approved_keys = [
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "GOMODCACHE",
+        "NVM_DIR",
+        "VOLTA_HOME",
+        "PYENV_ROOT",
+        "VIRTUAL_ENV",
+        "LANG",
+        "LC_ALL",
+    ];
+    let approved_values: Vec<(&str, &str)> = host_env
+        .iter()
+        .copied()
+        .filter(|(k, _)| approved_keys.contains(k))
+        .collect();
+    let redactor = SecretRedactor::new();
+    let policy = ShellEnvPolicy {
+        trusted_path_dirs: &trusted_refs,
+        approved_values: &approved_values,
+        approved_docker_host: None,
+        redactor: &redactor,
+    };
+    policy.rebuild(host_env).map_err(|_| Error::Denied)
+}
+
 #[derive(Clone, Debug)]
 pub enum Action {
     Push(String),
     Setup(PathBuf),
+    /// Uses `setup_script_rel_path` from repo-root `hexagon.json`, still subject to SHA-256 approval.
+    SetupFromConfig,
     /// A UI checkout label names a review, never an executable path.
     ReviewSetup,
 }
@@ -41,7 +310,7 @@ impl HookPlan {
     }
 }
 /// Trusted adapter receives separate '-c' values, never a shell command.
-/// Setup bytes are the verified bytes, not a filename to reopen.
+/// Setup and push hook bytes are the verified bytes, never reopened by repository path.
 pub struct Invocation {
     /// Hook-only switches. Human approval may release these and only these.
     context: String,
@@ -49,8 +318,15 @@ pub struct Invocation {
     pub mandatory_config: &'static [&'static str],
     pub setup: Option<Vec<u8>>,
     pub remote: Option<String>,
+    pub timeout: Duration,
+    verified_git_hooks: Vec<(String, Vec<u8>, bool)>,
+    verified_custom_hooks: Vec<(String, Vec<u8>, bool)>,
 }
-fn snapshot(path: &Path, kind: HookKind, label: String) -> Result<Option<(HookSnapshot, Vec<u8>)>> {
+fn snapshot(
+    path: &Path,
+    kind: HookKind,
+    label: String,
+) -> Result<Option<(HookSnapshot, Vec<u8>, bool)>> {
     let m = match path.symlink_metadata() {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -83,6 +359,7 @@ fn snapshot(path: &Path, kind: HookKind, label: String) -> Result<Option<(HookSn
         .filter(|c| !c.is_control())
         .take(120)
         .collect();
+    let executable = (meta.mode() & 0o111) != 0;
     Ok(Some((
         HookSnapshot {
             kind,
@@ -91,10 +368,13 @@ fn snapshot(path: &Path, kind: HookKind, label: String) -> Result<Option<(HookSn
             preview_summary,
         },
         bytes,
+        executable,
     )))
 }
 fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
     let mut hooks = vec![];
+    let root = &c.path;
+    let (repo_cfg, cfg_digest) = load_repo_setup_config_with_digest(root)?;
     let mut cmd = Invocation {
         context: String::new(),
         mandatory_config: &[
@@ -107,8 +387,10 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
         config: vec![],
         setup: None,
         remote: None,
+        timeout: Duration::from_secs(repo_cfg.timeout_secs),
+        verified_git_hooks: vec![],
+        verified_custom_hooks: vec![],
     };
-    let root = &c.path;
     let common = PathBuf::from(git(
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -199,6 +481,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             git(root, &["rev-parse", "HEAD"])?,
             git(root, &["symbolic-ref", "HEAD"])?,
             sha256(data.as_bytes()).to_hex(),
+            cfg_digest,
         ))
         .map_err(|_| Error::Invalid)?,
     )
@@ -217,10 +500,18 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             ("post-checkout", HookKind::PostCheckout),
             ("reference-transaction", HookKind::ReferenceTransaction),
         ] {
-            if let Some((entry, _)) =
+            if let Some((entry, bytes, executable)) =
                 snapshot(&dir.join(file), kind, format!("{index}/{file}/{tag}"))?
             {
-                hooks.push(entry)
+                hooks.push(entry);
+                if !cmd
+                    .verified_git_hooks
+                    .iter()
+                    .any(|(name, _, _)| name == file)
+                {
+                    cmd.verified_git_hooks
+                        .push((file.to_owned(), bytes, executable));
+                }
             }
         }
     }
@@ -228,11 +519,12 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
         return Err(Error::Denied);
     }
     for (key, path) in custom {
-        hooks.push(
+        let (entry, bytes, executable) =
             snapshot(&path, HookKind::CustomConfigHook, format!("{key}/{tag}"))?
-                .ok_or(Error::Denied)?
-                .0,
-        );
+                .ok_or(Error::Denied)?;
+        hooks.push(entry);
+        cmd.verified_custom_hooks
+            .push((key.to_owned(), bytes, executable));
     }
     match action {
         Action::Push(remote) => {
@@ -250,6 +542,17 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             // No implicit script discovery or execution from a branch name.
             // An empty repository inventory is still a valid SHA-256 preview.
         }
+        Action::SetupFromConfig => {
+            let script = repo_cfg.setup_script_rel_path.ok_or(Error::Denied)?;
+            let (entry, bytes, _) = snapshot(
+                &root.join(&script),
+                HookKind::WorktreeSetup,
+                format!("setup/{tag}"),
+            )?
+            .ok_or(Error::Denied)?;
+            hooks.push(entry);
+            cmd.setup = Some(bytes);
+        }
         Action::Setup(script) => {
             if script.is_absolute()
                 || script
@@ -258,7 +561,7 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
             {
                 return Err(Error::Denied);
             }
-            let (entry, bytes) = snapshot(
+            let (entry, bytes, _) = snapshot(
                 &root.join(script),
                 HookKind::WorktreeSetup,
                 format!("setup/{tag}"),
@@ -308,6 +611,8 @@ impl Worktrees<'_> {
             match PushHookGate::evaluate_inventory(&observed, plan.enabled) {
                 HookGateDecision::RunWithHooksDisabled { git_config_arg } => {
                     cmd.setup = None;
+                    cmd.verified_git_hooks.clear();
+                    cmd.verified_custom_hooks.clear();
                     cmd.config.push(
                         git_config_arg
                             .strip_prefix("-c ")
@@ -338,10 +643,80 @@ impl HookPlan {
 }
 impl Checkout {
     // The only wire execution boundary. Keep mandatory Git policy separate
-    // from hook toggles and pass it to Git AND to verified setup bytes.
-    pub(crate) fn invoke(&self, cmd: Invocation) -> Result<()> {
+    // from hook toggles and pass it to Git AND to verified setup/push hook bytes.
+    pub(crate) fn invoke(&self, cmd: Invocation) -> Result<HookExecOutput> {
+        self.invoke_captured(cmd)
+    }
+
+    /// Executes an approved hook invocation with sanitized toolchain env (`ShellEnvPolicy`),
+    /// isolated `HOME`, immutable staged push hook bytes, configurable timeout (`120s` default),
+    /// PGID cleanup, and redacted combined `stdout + stderr` tail (`<= 8 KiB`).
+    pub fn invoke_captured(&self, cmd: Invocation) -> Result<HookExecOutput> {
+        self.invoke_captured_with_env(cmd, None, &[])
+    }
+
+    /// Testable entry point allowing explicit host environment and trusted toolchain directory
+    /// overrides while enforcing the exact same [`ShellEnvPolicy`] and PGID guarantees.
+    pub fn invoke_captured_with_env(
+        &self,
+        mut cmd: Invocation,
+        explicit_env: Option<&[(&str, &str)]>,
+        extra_trusted_dirs: &[&str],
+    ) -> Result<HookExecOutput> {
         use std::io::{Seek, Write};
+        let mut staged_hooks_dir: Option<tempfile::TempDir> = None;
         let mut process = if let Some(remote) = cmd.remote {
+            let hooks_disabled = cmd
+                .config
+                .iter()
+                .any(|pair| pair.eq_ignore_ascii_case("core.hooksPath=/dev/null"));
+            if !hooks_disabled {
+                // Stage verified push hooks into an isolated 0700 dir with 0500 read+exec files
+                // so Git NEVER re-reads `.git/hooks/*` or custom hook paths after verification.
+                if cmd.verified_git_hooks.is_empty() && cmd.verified_custom_hooks.is_empty() {
+                    cmd.config.push("core.hooksPath=/dev/null".to_owned());
+                } else {
+                    let dir = tempfile::Builder::new()
+                        .prefix("hex-git-hooks-")
+                        .tempdir_in("/tmp")?;
+                    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+                    if cmd.verified_git_hooks.is_empty() {
+                        cmd.config.push("core.hooksPath=/dev/null".to_owned());
+                    } else {
+                        for (name, bytes, executable) in &cmd.verified_git_hooks {
+                            let target = dir.path().join(name);
+                            let mut f = fs::File::options()
+                                .create_new(true)
+                                .write(true)
+                                .custom_flags(nix::libc::O_NOFOLLOW)
+                                .open(&target)?;
+                            f.write_all(bytes)?;
+                            drop(f);
+                            let mode = if *executable { 0o500 } else { 0o400 };
+                            fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+                        }
+                        let dir_str = dir.path().to_str().ok_or(Error::Invalid)?;
+                        cmd.config.push(format!("core.hooksPath={dir_str}"));
+                    }
+                    for (idx, (key, bytes, executable)) in
+                        cmd.verified_custom_hooks.iter().enumerate()
+                    {
+                        let target = dir.path().join(format!("custom_{idx}"));
+                        let mut f = fs::File::options()
+                            .create_new(true)
+                            .write(true)
+                            .custom_flags(nix::libc::O_NOFOLLOW)
+                            .open(&target)?;
+                        f.write_all(bytes)?;
+                        drop(f);
+                        let mode = if *executable { 0o500 } else { 0o400 };
+                        fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+                        let path_str = target.to_str().ok_or(Error::Invalid)?;
+                        cmd.config.push(format!("{key}={path_str}"));
+                    }
+                    staged_hooks_dir = Some(dir);
+                }
+            }
             let mut git = command(&self.path);
             git.args(["push", "--", &remote]);
             git
@@ -358,10 +733,45 @@ impl Checkout {
             shell
         } else {
             // Setup with hooks disabled is deliberately skipped.
-            return Ok(());
+            return Ok(HookExecOutput {
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                truncated: false,
+                exit_code: Some(0),
+                timed_out: false,
+                group_reaped: true,
+            });
         };
+
+        let host_pairs: Vec<(String, String)> = match explicit_env {
+            Some(pairs) => pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            None => std::env::vars().collect(),
+        };
+        let mut env_refs: Vec<(&str, &str)> = host_pairs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let fallback_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+        if !env_refs.iter().any(|(k, _)| *k == "PATH") {
+            env_refs.push(("PATH", fallback_path));
+        }
+        let sanitized_env = build_hook_env(&env_refs, extra_trusted_dirs)?;
+
+        // Isolate HOME so hook scripts cannot read ~/.ssh, ~/.aws, or ~/.netrc (`INV-ADE-07`).
+        let isolated_home = tempfile::Builder::new()
+            .prefix("hex-hook-home-")
+            .tempdir_in("/tmp")?;
+        fs::set_permissions(isolated_home.path(), fs::Permissions::from_mode(0o700))?;
+
+        process.env_clear();
+        for (k, v) in &sanitized_env {
+            process.env(k, v);
+        }
         process
-            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", isolated_home.path())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -370,7 +780,7 @@ impl Checkout {
                 (cmd.mandatory_config.len() + cmd.config.len()).to_string(),
             )
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (i, pair) in cmd
             .config
             .iter()
@@ -383,8 +793,266 @@ impl Checkout {
                 .env(format!("GIT_CONFIG_KEY_{i}"), k)
                 .env(format!("GIT_CONFIG_VALUE_{i}"), v);
         }
-        crate::platform::RunRef::launch(&mut process, true)
-            .map_err(|_| Error::OutcomeUnknown)?
-            .finish_hook(Duration::from_secs(30))
+        let out = run_hook_process(&mut process, cmd.timeout);
+        drop(staged_hooks_dir);
+        out
     }
+}
+
+/// Incremental bounded ring buffer that keeps only the trailing `<= cap` sanitized bytes
+/// during execution so noisy hooks never cause unbounded memory growth.
+struct BoundedOutputRing {
+    buf: VecDeque<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl BoundedOutputRing {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(cap.min(4096)),
+            cap,
+            truncated: false,
+        }
+    }
+
+    fn push_chunk(&mut self, bytes: &[u8]) {
+        if bytes.len() >= self.cap {
+            self.buf.clear();
+            let tail = &bytes[bytes.len() - self.cap..];
+            self.buf.extend(tail.iter().copied());
+            self.truncated = true;
+            return;
+        }
+        let next_len = self.buf.len().saturating_add(bytes.len());
+        if next_len > self.cap {
+            let excess = next_len - self.cap;
+            let _ = self.buf.drain(..excess);
+            self.truncated = true;
+        }
+        self.buf.extend(bytes.iter().copied());
+    }
+
+    fn into_redacted_string(self) -> (String, bool) {
+        let raw: Vec<u8> = self.buf.into_iter().collect();
+        let text = String::from_utf8_lossy(&raw);
+        let redactor = SecretRedactor::new();
+        let line_redacted = text
+            .split('\n')
+            .map(|line| redactor.redact_for_diagnostic(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let full_redacted = if redactor.inspect(&line_redacted).is_ok() {
+            line_redacted
+        } else {
+            redactor.redact_for_diagnostic(&line_redacted)
+        };
+        let cleaned: String = full_redacted
+            .chars()
+            .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+            .collect();
+        (cleaned, self.truncated)
+    }
+}
+
+fn run_hook_process(process: &mut Command, timeout: Duration) -> Result<HookExecOutput> {
+    let mut child = process
+        .process_group(0)
+        .spawn()
+        .map_err(|_| Error::OutcomeUnknown)?;
+    let group = Pid::from_raw(child.id() as i32);
+    if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::OutcomeUnknown);
+    }
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let mut stdout_ring = BoundedOutputRing::new(MAX_HOOK_OUTPUT_TAIL_BYTES);
+    let mut stderr_ring = BoundedOutputRing::new(MAX_HOOK_OUTPUT_TAIL_BYTES);
+    let mut timed_out = false;
+    let deadline = Instant::now() + timeout;
+    let mut buf = zeroize::Zeroizing::new([0u8; 4096]);
+
+    while stdout.is_some() || stderr.is_some() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            timed_out = true;
+            break;
+        }
+        let ms = left.as_nanos().div_ceil(1_000_000).min(1_000) as u16;
+        let ready = match (&stdout, &stderr) {
+            (Some(out), Some(err)) => {
+                let mut fds = [
+                    PollFd::new(out.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(err.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (fds[0].revents(), fds[1].revents()),
+                }
+            }
+            (Some(out), None) => {
+                let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (fds[0].revents(), None),
+                }
+            }
+            (None, Some(err)) => {
+                let mut fds = [PollFd::new(err.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (None, fds[0].revents()),
+                }
+            }
+            (None, None) => break,
+        };
+
+        if let (Some(rev), Some(pipe)) = (ready.0, stdout.as_mut())
+            && !read_pipe_chunk(pipe, &mut buf, &mut stdout_ring, rev)
+        {
+            stdout = None;
+        }
+        if let (Some(rev), Some(pipe)) = (ready.1, stderr.as_mut())
+            && !read_pipe_chunk(pipe, &mut buf, &mut stderr_ring, rev)
+        {
+            stderr = None;
+        }
+    }
+
+    drop(stdout);
+    drop(stderr);
+    let (leader_exit, group_reaped) = finish_and_reap_group(&mut child, group, timed_out, deadline);
+    let (out_clean, out_trunc) = stdout_ring.into_redacted_string();
+    let (err_clean, err_trunc) = stderr_ring.into_redacted_string();
+    let (stdout_tail, stderr_tail, truncated) = bound_combined_tails(
+        out_clean,
+        out_trunc,
+        err_clean,
+        err_trunc,
+        MAX_HOOK_OUTPUT_TAIL_BYTES,
+    );
+
+    Ok(HookExecOutput {
+        stdout_tail,
+        stderr_tail,
+        truncated,
+        exit_code: leader_exit.and_then(|s| s.code()),
+        timed_out,
+        group_reaped,
+    })
+}
+
+fn read_pipe_chunk(
+    pipe: &mut impl Read,
+    buf: &mut [u8; 4096],
+    ring: &mut BoundedOutputRing,
+    revents: PollFlags,
+) -> bool {
+    if revents.contains(PollFlags::POLLIN) {
+        match pipe.read(buf) {
+            Ok(0) => false,
+            Ok(n) => {
+                ring.push_chunk(&buf[..n]);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => true,
+            Err(_) => false,
+        }
+    } else {
+        !revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+    }
+}
+
+fn tail_utf8_bytes(s: &str, cap: usize) -> (String, bool) {
+    if s.len() <= cap {
+        return (s.to_owned(), false);
+    }
+    let mut start = s.len().saturating_sub(cap);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    (s[start..].to_owned(), true)
+}
+
+fn bound_combined_tails(
+    stdout: String,
+    out_trunc: bool,
+    stderr: String,
+    err_trunc: bool,
+    cap: usize,
+) -> (String, String, bool) {
+    if stdout.len() + stderr.len() <= cap {
+        return (stdout, stderr, out_trunc || err_trunc);
+    }
+    let err_cap = stderr
+        .len()
+        .min(cap / 2)
+        .max(cap.saturating_sub(stdout.len()));
+    let out_cap = cap.saturating_sub(err_cap);
+    let (out_trimmed, t1) = tail_utf8_bytes(&stdout, out_cap);
+    let (err_trimmed, t2) = tail_utf8_bytes(&stderr, err_cap);
+    let redactor = SecretRedactor::new();
+    let mut out_safe = if redactor.inspect(&out_trimmed).is_ok() {
+        out_trimmed
+    } else {
+        "[REDACTED]".to_owned()
+    };
+    let mut err_safe = if redactor.inspect(&err_trimmed).is_ok() {
+        err_trimmed
+    } else {
+        "[REDACTED]".to_owned()
+    };
+    if out_safe.len() + err_safe.len() > cap {
+        let allowed_out = cap.saturating_sub(err_safe.len());
+        let (trimmed, _) = tail_utf8_bytes(&out_safe, allowed_out);
+        out_safe = trimmed;
+        if out_safe.len() + err_safe.len() > cap {
+            let (trimmed_err, _) = tail_utf8_bytes(&err_safe, cap.saturating_sub(out_safe.len()));
+            err_safe = trimmed_err;
+        }
+    }
+    (out_safe, err_safe, out_trunc || err_trunc || t1 || t2)
+}
+
+fn finish_and_reap_group(
+    child: &mut std::process::Child,
+    group: Pid,
+    timed_out: bool,
+    deadline: Instant,
+) -> (Option<std::process::ExitStatus>, bool) {
+    let mut exit = None;
+    if !timed_out {
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit = Some(status);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+    }
+    // Always reap the entire process group so no background descendants survive (`INV-ADE-11`).
+    let _ = killpg(group, Signal::SIGTERM);
+    if exit.is_none() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = killpg(group, Signal::SIGKILL);
+    if exit.is_none() {
+        let _ = child.kill();
+        exit = child.wait().ok();
+    }
+    let until = Instant::now() + Duration::from_millis(600);
+    while killpg(group, None) != Err(Errno::ESRCH) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let confirmed = exit.is_some() && killpg(group, None) == Err(Errno::ESRCH);
+    (exit, confirmed)
 }
