@@ -625,6 +625,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 plan_id,
                 approved,
                 revision_note,
+                ..
             },
             A::ProposedPlanReviewed { plan: p },
         ) => {

@@ -10,6 +10,7 @@
 //!   [`SafeU64`] (`<= MAX_SAFE_JS_INTEGER = 2^53 - 1`, exported as TS `number`); UUIDv7 IDs
 //!   and SHA-256 digests export as `string`.
 
+pub mod ade_p0;
 pub mod backend_telemetry;
 pub mod bot_group;
 pub mod cua_browser;
@@ -28,6 +29,7 @@ pub mod w34_ops;
 pub mod w34b_ops;
 pub mod workspace_ops;
 
+pub use ade_p0::*;
 pub use backend_telemetry::*;
 pub use bot_group::*;
 pub use cua_browser::*;
@@ -107,6 +109,13 @@ pub fn protocol_types() -> specta::Types {
         .register::<VoiceTranscriptionResult>()
         .register::<ActiveRunPhase>()
         .register::<ActiveRunEntry>()
+        .register::<CheckRunConclusion>()
+        .register::<GitRemoteInfo>()
+        .register::<WorkspaceUploadId>()
+        .register::<ManagedProcessId>()
+        .register::<ManagedProcessStatus>()
+        .register::<ManagedProcessSummary>()
+        .register::<ManagedPortSummary>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

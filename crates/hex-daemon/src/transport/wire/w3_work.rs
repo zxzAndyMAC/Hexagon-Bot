@@ -134,6 +134,7 @@ pub(super) fn observe(db: &Connection, s: &SessionSummary, entry: &TimelineEntry
                         step_id: n,
                         summary: summary.into(),
                         completed: false,
+                        evidence_summary: None,
                     }
                 })
                 .collect();
@@ -153,6 +154,7 @@ pub(super) fn observe(db: &Connection, s: &SessionSummary, entry: &TimelineEntry
                 revision_note: None,
                 created_at_ms: entry.timestamp_ms,
                 updated_at_ms: entry.timestamp_ms,
+                workspace_scope_id: None,
             };
             let body = json(&plan)?;
             if body.len() > 8192 {
@@ -255,6 +257,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             plan_id,
             approved,
             revision_note,
+            ..
         } => ledger::review(k, s, session_id, plan_id, approved, revision_note),
         C::RevertTurnCheckpoint {
             session_id,

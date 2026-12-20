@@ -251,6 +251,8 @@ data: [DONE]
         plan_id: plan.plan_id,
         approved: true,
         revision_note: None,
+        transition_to_mode: None,
+        host_approval_receipt_id: None,
     });
     let revert = cmd(C::RevertTurnCheckpoint {
         session_id: id.clone(),

@@ -164,6 +164,24 @@ pub enum CheckRunStatus {
     Completed,
 }
 
+/// Final conclusion reported by a completed GitHub check run (`P0-8`, `INV-ADE-28`).
+///
+/// Only [`Self::Success`] may render as a green check status; failure, timeout, cancellation,
+/// action-required, and unknown conclusions MUST NOT be flattened into success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunConclusion {
+    Success,
+    Failure,
+    Neutral,
+    Cancelled,
+    TimedOut,
+    ActionRequired,
+    Skipped,
+    Stale,
+    Unknown,
+}
+
 /// Compact summary of a GitHub pull request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct GitHubPullRequestSummary {
@@ -198,6 +216,9 @@ pub struct GitHubCheckRunSummary {
     pub attempt: u32,
     pub started_at_ms: SafeU64,
     pub status: CheckRunStatus,
+    /// Optional conclusion for completed check runs; defaults to `None` in legacy JSON payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<CheckRunConclusion>,
 }
 
 /// Account-scoped `QuotaReserveGate` visibility including remaining quota percentage.

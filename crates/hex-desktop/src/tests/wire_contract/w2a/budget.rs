@@ -65,31 +65,68 @@ async fn reject_large_reply(
 #[tokio::test]
 async fn whole_utf8_envelopes_stop_at_64k() -> Test {
     let mut report = String::new();
+    // P0-4 / INV-ADE-13: WritePtyInput enforces MAX_PTY_INPUT_BYTES (16,384 B) before dispatch,
+    // while wire::encode still enforces the 65,536 B UDS frame hard limit on any frame.
     let (write, over) = boundary(
-        "WritePtyInput",
-        |data| ClientFrame::Command {
+        "SendMessage",
+        |text| ClientFrame::Command {
             request_id: "r".into(),
-            command: input(data),
+            command: C::SendMessage {
+                session_id: "s".into(),
+                text,
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: None,
+                override_model_id: None,
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
         },
         &mut report,
     )?;
+    let pty_at_limit = ClientFrame::Command {
+        request_id: "r-pty".into(),
+        command: input("a".repeat(MAX_PTY_INPUT_BYTES)),
+    };
+    let pty_over_limit = ClientFrame::Command {
+        request_id: "r-pty".into(),
+        command: input("a".repeat(MAX_PTY_INPUT_BYTES + 1)),
+    };
     let m = mock()?;
     let d = desktop(&m);
     let ack = ServerFrame::CommandAck {
         request_id: "r".into(),
+        result: A::MessageAccepted {
+            session_id: "s".into(),
+            user_entry_seq: 1.into(),
+            dispatched_turn_ids: vec![],
+        },
+    };
+    let pty_ack = ServerFrame::CommandAck {
+        request_id: "r-pty".into(),
         result: A::PtyInputAccepted {
             pty_session_id: "p".into(),
-            accepted_bytes: 1.into(),
+            accepted_bytes: (MAX_PTY_INPUT_BYTES as u32).into(),
             lane: PtyInputLane::Express,
         },
     };
     let ((), server) = tokio::join!(
         async {
             assert_eq!(d.request(Lane::Command, over).await, Err(invalid()));
+            assert_eq!(
+                d.request(Lane::Command, pty_over_limit).await,
+                Err(invalid())
+            );
             assert!(m.peer.live());
             assert_eq!(
                 d.request(Lane::Command, write.clone()).await,
                 Ok(ack.clone())
+            );
+            assert_eq!(
+                d.request(Lane::Command, pty_at_limit.clone()).await,
+                Ok(pty_ack.clone())
             );
         },
         async {
@@ -98,6 +135,10 @@ async fn whole_utf8_envelopes_stop_at_64k() -> Test {
             assert_eq!(read(&mut io).await?, write);
             send(&mut io, &ack).await?;
             m.held.lock().await.push(io);
+            let mut pty_io = m.accept(true).await?;
+            assert_eq!(read(&mut pty_io).await?, pty_at_limit);
+            send(&mut pty_io, &pty_ack).await?;
+            m.held.lock().await.push(pty_io);
             Test::Ok(())
         }
     );

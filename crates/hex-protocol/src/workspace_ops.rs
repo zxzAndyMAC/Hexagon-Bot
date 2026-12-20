@@ -7,6 +7,7 @@
 //!   secrets or bearer material.
 //! - Sensitive approvals inside `ResolveNeedsYou` require a host-minted [`ApprovalReceiptId`].
 
+use core::fmt;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -255,4 +256,60 @@ pub struct WorkspaceFileWriteResult {
     pub rel_path: String,
     pub sha256: Sha256Hex,
     pub bytes_written: SafeU64,
+}
+
+/// Maximum raw file size supported by the 2 MiB chunked IDE read/write protocol (`2,097,152 B`, `P0-10`, `INV-ADE-26`).
+pub const MAX_CHUNKED_FILE_BYTES: u64 = 2_097_152;
+
+/// Maximum raw byte length transferred per chunked IDE read/write frame (`32,768 B`, `P0-10`, `INV-ADE-26`).
+///
+/// Base64-encoded (`<= 43,692` ASCII bytes) plus JSON framing stays strictly beneath
+/// [`MAX_UDS_FRAME_BYTES`] (`65,536 B`) regardless of file content or split UTF-8 sequences.
+pub const MAX_FILE_CHUNK_BYTES: u32 = 32_768;
+
+/// Maximum padded Base64 ASCII byte length representing [`MAX_FILE_CHUNK_BYTES`] (`43,692 B`).
+pub const MAX_FILE_CHUNK_BASE64_BYTES: usize = 43_692;
+
+/// Hard serialized JSON wire frame upper bound on the local UDS transport (`65,536 B`, `INV-ADE-26`).
+pub const MAX_UDS_FRAME_BYTES: usize = 65_536;
+
+/// Opaque session-bound staged upload identifier for three-phase 2 MiB workspace writes (`P0-10`, `INV-ADE-26`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Type)]
+#[serde(transparent)]
+#[specta(transparent)]
+pub struct WorkspaceUploadId(String);
+
+impl WorkspaceUploadId {
+    #[must_use]
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl From<String> for WorkspaceUploadId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for WorkspaceUploadId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Display for WorkspaceUploadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }

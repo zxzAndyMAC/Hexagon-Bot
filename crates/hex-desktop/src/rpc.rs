@@ -340,6 +340,148 @@ pub fn query(q: &Q, s: &S) -> bool {
             models.len() <= 16 && models.iter().all(valid_stt_model_status)
         }
         (Q::ListActiveRuns, S::ActiveRunList { runs, .. }) => valid_active_runs(runs),
+        (
+            Q::ResolveWorkspaceGitRemote { workspace_scope_id },
+            S::WorkspaceGitRemote {
+                workspace_scope_id: wid,
+                remote,
+            },
+        ) => {
+            workspace_scope_id == wid
+                && remote.as_ref().is_none_or(|r| {
+                    !r.host.is_empty()
+                        && workspace::public_text(&r.host)
+                        && !r.owner.is_empty()
+                        && workspace::public_text(&r.owner)
+                        && !r.repo.is_empty()
+                        && workspace::public_text(&r.repo)
+                        && !r.remote_name.is_empty()
+                        && workspace::public_text(&r.remote_name)
+                })
+        }
+        (
+            Q::FetchGitHubFailedCheckLogs {
+                account_scope,
+                repository,
+                run_id,
+                max_bytes,
+            },
+            S::GitHubFailedCheckLogs {
+                account_scope: acct,
+                repository: repo,
+                run_id: rid,
+                log_excerpt,
+                redacted,
+                ..
+            },
+        ) => {
+            account_scope == acct
+                && repository == repo
+                && run_id == rid
+                && *redacted
+                && (log_excerpt.len() as u64)
+                    <= u64::from(max_bytes.unwrap_or(MAX_GITHUB_CHECK_LOG_BYTES))
+        }
+        (
+            Q::ReadWorkspaceFileChunk {
+                session_id,
+                workspace_scope_id,
+                rel_path,
+                offset_bytes,
+                max_bytes,
+            },
+            S::WorkspaceFileChunk {
+                session_id: sid,
+                workspace_scope_id: wid,
+                rel_path: path,
+                chunk_base64,
+                offset_bytes: actual_offset,
+                chunk_bytes,
+                total_bytes,
+                sha256,
+                eof,
+            },
+        ) => {
+            session_id == sid
+                && workspace_scope_id == wid
+                && rel_path == path
+                && offset_bytes == actual_offset
+                && *chunk_bytes <= *max_bytes
+                && *chunk_bytes <= MAX_FILE_CHUNK_BYTES
+                && total_bytes.get() <= MAX_CHUNKED_FILE_BYTES
+                && sha256_hex(sha256.as_str())
+                && if *chunk_bytes == 0 {
+                    chunk_base64.is_empty() && *eof && offset_bytes == total_bytes
+                } else {
+                    chunk_len(chunk_base64).is_some_and(|n| {
+                        n == u64::from(*chunk_bytes)
+                            && offset_bytes.checked_add(n).is_some_and(|end| {
+                                end <= *total_bytes && *eof == (end == *total_bytes)
+                            })
+                    })
+                }
+        }
+        (
+            Q::ListManagedProcesses { session_id },
+            S::ManagedProcessList {
+                session_id: sid,
+                processes,
+                max_per_session,
+            },
+        ) => {
+            session_id == sid
+                && *max_per_session <= MAX_MANAGED_PROCESSES_PER_SESSION
+                && processes.len() <= *max_per_session as usize
+                && processes.iter().all(|p| {
+                    &p.session_id == sid
+                        && id(p.proc_id.as_str())
+                        && id(p.workspace_scope_id.as_str())
+                        && id(&p.run_ref_id)
+                        && workspace::non_secret(&p.command_preview)
+                        && p.listening_ports.iter().all(|&port| port >= 1)
+                })
+        }
+        (
+            Q::ReadManagedProcessLog {
+                session_id,
+                proc_id,
+                cursor,
+                max_bytes,
+            },
+            S::ManagedProcessLog {
+                session_id: sid,
+                proc_id: pid,
+                cursor: actual_cursor,
+                next_cursor,
+                log_chunk,
+                redacted,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && proc_id == pid
+                && cursor == actual_cursor
+                && *next_cursor >= *actual_cursor
+                && *redacted
+                && (log_chunk.len() as u64)
+                    <= u64::from(max_bytes.unwrap_or(MAX_MANAGED_PROCESS_LOG_READ_BYTES))
+        }
+        (
+            Q::ListManagedPorts { session_id },
+            S::ManagedPortList {
+                session_id: sid,
+                ports,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && ports.iter().all(|p| {
+                    &p.session_id == sid
+                        && p.port >= 1
+                        && matches!(p.host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+                        && p.proc_id.as_ref().is_none_or(|pid| id(pid.as_str()))
+                })
+        }
         _ => false,
     }
 }
@@ -767,6 +909,132 @@ pub fn command(c: &C, a: &A) -> bool {
             valid_voice_transcription(result)
         }
         (C::CancelVoiceTranscription { .. }, A::VoiceTranscriptionCancelled) => true,
+        (
+            C::CreateGitHubPullRequest {
+                workspace_scope_id,
+                worktree_id,
+                base_branch,
+                draft,
+                ..
+            },
+            A::GitHubPullRequestCreated {
+                workspace_scope_id: wid,
+                worktree_id: wtid,
+                repository,
+                pr_number,
+                url,
+                base_ref,
+                draft: actual_draft,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && worktree_id == wtid
+                && pr_number.get() >= 1
+                && base_branch == base_ref
+                && draft == actual_draft
+                && !repository.is_empty()
+                && url.starts_with("https://")
+                && workspace::non_secret(url)
+        }
+        (
+            C::WatchGitHubPullRequest {
+                session_id,
+                account_scope,
+                repository,
+                pr_number,
+                auto_fix_max_attempts,
+            },
+            A::GitHubPullRequestWatched {
+                session_id: sid,
+                account_scope: acct,
+                repository: repo,
+                pr_number: num,
+                auto_fix_max_attempts: max_att,
+                watch_generation,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && account_scope == acct
+                && repository == repo
+                && pr_number == num
+                && auto_fix_max_attempts == max_att
+                && *max_att <= MAX_GITHUB_AUTO_FIX_ATTEMPTS
+                && watch_generation.get() >= 1
+        }
+        (
+            C::BeginWorkspaceFileWrite { .. },
+            A::WorkspaceFileWriteBegun {
+                upload_id,
+                max_chunk_bytes,
+                ..
+            },
+        ) => id(upload_id.as_str()) && (1..=MAX_FILE_CHUNK_BYTES).contains(max_chunk_bytes),
+        (
+            C::AppendWorkspaceFileChunk {
+                upload_id,
+                offset_bytes,
+                chunk_base64,
+                ..
+            },
+            A::WorkspaceFileChunkAppended {
+                upload_id: uid,
+                received_bytes,
+            },
+        ) => {
+            upload_id == uid
+                && received_bytes.get() <= MAX_CHUNKED_FILE_BYTES
+                && chunk_len(chunk_base64).is_some_and(|n| {
+                    offset_bytes
+                        .checked_add(n)
+                        .is_some_and(|end| *received_bytes >= end)
+                })
+        }
+        (
+            C::CommitWorkspaceFileWrite { content_sha256, .. },
+            A::WorkspaceFileWriteCommitted {
+                sha256,
+                bytes_written,
+                ..
+            },
+        ) => {
+            content_sha256 == sha256
+                && sha256_hex(sha256.as_str())
+                && bytes_written.get() <= MAX_CHUNKED_FILE_BYTES
+        }
+        (
+            C::StartManagedProcess {
+                session_id,
+                workspace_scope_id,
+                ..
+            },
+            A::ManagedProcessStarted {
+                process,
+                initial_log,
+                ..
+            },
+        ) => {
+            session_id == &process.session_id
+                && workspace_scope_id == &process.workspace_scope_id
+                && id(process.proc_id.as_str())
+                && id(&process.run_ref_id)
+                && workspace::non_secret(&process.command_preview)
+                && process.listening_ports.iter().all(|&port| port >= 1)
+                && workspace::non_secret(initial_log)
+                && (initial_log.len() as u64) <= u64::from(MAX_MANAGED_PROCESS_LOG_READ_BYTES)
+        }
+        (
+            C::StopManagedProcess {
+                session_id,
+                proc_id,
+            },
+            A::ManagedProcessStopped {
+                session_id: sid,
+                proc_id: pid,
+                ..
+            },
+        ) => session_id == sid && proc_id == pid,
         _ => false,
     }
 }

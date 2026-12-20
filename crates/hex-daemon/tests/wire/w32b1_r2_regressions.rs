@@ -494,6 +494,8 @@ fn w32b1_r2_path3_plan_ledger_and_resolve_workspace_target_dir_whitelist() -> Te
             plan_id: plan.plan_id.clone(),
             approved: true,
             revision_note: None,
+            transition_to_mode: None,
+            host_approval_receipt_id: None,
         })?,
         Err(ErrorCode::Unauthorized)
     );
@@ -527,6 +529,8 @@ fn w32b1_r2_path3_plan_ledger_and_resolve_workspace_target_dir_whitelist() -> Te
             plan_id: plan.plan_id,
             approved: true,
             revision_note: None,
+            transition_to_mode: None,
+            host_approval_receipt_id: None,
         })?,
         Err(ErrorCode::Unauthorized)
     );

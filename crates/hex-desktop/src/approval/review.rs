@@ -20,6 +20,7 @@ pub(crate) fn handles(c: &C) -> bool {
         c,
         C::ResolveToolApproval { .. }
             | C::SetSessionPermissionMode { .. }
+            | C::ReviewProposedPlan { .. }
             | C::UpdateAppSettings { .. }
             | C::AddMcpServer { .. }
             | C::CreateSkill { .. }
@@ -67,6 +68,7 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
     match c {
         C::ResolveToolApproval { .. } => tool(peer, c).await,
         C::SetSessionPermissionMode { .. } => session(peer, c).await,
+        C::ReviewProposedPlan { .. } => proposed_plan(peer, c).await,
         C::UpdateAppSettings { .. } => settings(peer, c).await,
         C::AddMcpServer { .. } => mcp(peer, c).await,
         C::CreateSkill { .. } => skill(peer, c).await,
@@ -183,6 +185,83 @@ async fn session(peer: &Peer, c: &C) -> Result<Option<Review>> {
         digest(&resource)?,
         digest(&("SetSessionPermissionMode", session_id, mode))?,
         format!("{}\n{resource:?} → {mode:?}", lang.session_action()),
+    )?))
+}
+async fn proposed_plan(peer: &Peer, c: &C) -> Result<Option<Review>> {
+    let C::ReviewProposedPlan {
+        session_id,
+        plan_id,
+        approved,
+        revision_note,
+        transition_to_mode,
+        host_approval_receipt_id: None,
+    } = c
+    else {
+        return Err(denied());
+    };
+    let Some(target_mode) = transition_to_mode else {
+        return Ok(None);
+    };
+    if !*approved
+        || !matches!(
+            target_mode,
+            SessionPermissionMode::WorkspaceAuto | SessionPermissionMode::FullAutonomy
+        )
+    {
+        return Ok(None);
+    }
+    let lang = native::text::current();
+    let S::SessionLoaded { snapshot } = query(
+        peer,
+        Q::LoadSession {
+            session_id: session_id.clone(),
+            since_seq: None,
+            limit: Some(0),
+        },
+    )
+    .await?
+    else {
+        return Err(denied());
+    };
+    let s = &snapshot.summary;
+    if s.archived {
+        return Err(denied());
+    }
+    if s.permission_mode == *target_mode || s.permission_mode == SessionPermissionMode::FullAutonomy
+    {
+        return Ok(None);
+    }
+    let plan = snapshot
+        .proposed_plans
+        .iter()
+        .find(|p| &p.plan_id == plan_id && &p.session_id == session_id)
+        .ok_or_else(denied)?;
+    let resource = (
+        &s.session_id,
+        &plan.plan_id,
+        &s.target,
+        &s.workspace,
+        s.permission_mode,
+        plan.updated_at_ms,
+    );
+    Ok(Some(Review::new(
+        Kind::ReviewProposedPlan,
+        plan_id.to_string(),
+        plan.updated_at_ms.to_string(),
+        digest(&resource)?,
+        digest(&(
+            "ReviewProposedPlan",
+            session_id,
+            plan_id,
+            approved,
+            revision_note,
+            transition_to_mode,
+        ))?,
+        format!(
+            "{}\nPlan: {:?} ({plan_id})\n{resource:?} → {target_mode:?}",
+            lang.session_action(),
+            plan.title,
+        ),
     )?))
 }
 async fn settings(peer: &Peer, c: &C) -> Result<Option<Review>> {
@@ -423,6 +502,10 @@ pub(super) async fn authorize<F: Future<Output = Result<()>>>(
             ..
         }
         | C::SetSessionPermissionMode {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::ReviewProposedPlan {
             host_approval_receipt_id: id,
             ..
         }

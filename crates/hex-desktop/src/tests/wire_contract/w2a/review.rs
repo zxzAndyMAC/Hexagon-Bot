@@ -374,7 +374,18 @@ async fn review_partial_write_retired_before_ack() -> Test {
     let state = desktop(&m);
     let request = ClientFrame::Command {
         request_id: "partial".into(),
-        command: input("x".repeat(63 * 1024)),
+        command: C::SendMessage {
+            session_id: "s".into(),
+            text: "x".repeat(63 * 1024),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        },
     };
     let bytes = wire::encode(&request).map_err(|_| "frame")?;
     let (result, server) = tokio::join!(state.request(Lane::Command, request), async {

@@ -6,7 +6,7 @@ use specta::Type;
 
 use crate::primitives::{
     BackendId, BotId, ConnectorId, DraftId, FallbackChainId, GroupId, McpServerId, MemoryId,
-    ProtocolError, SafeU64, Sha256Hex, WorkspaceScopeId,
+    ProtocolError, SafeU64, Sha256Hex, TurnId, WorkspaceScopeId,
 };
 
 /// Default memory undo toast window in milliseconds (`5s` per Z0-SPEC).
@@ -348,6 +348,9 @@ pub struct MemoryEntry {
     pub undo_deadline_ms: Option<SafeU64>,
     pub created_at_ms: SafeU64,
     pub updated_at_ms: SafeU64,
+    /// Optional originating turn identifier for atomic rollback on `RevertTurnCheckpoint` (`P0-7`, `INV-ADE-23`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_turn_id: Option<TurnId>,
 }
 
 /// Result of tombstoning a memory entry with its 5-second undo window.

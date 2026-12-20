@@ -1047,6 +1047,8 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "settings.rs",
         "upgrade_recovery.rs",
         "w34_ops.rs",
+        "w34b_ops.rs",
+        "ade_p0.rs",
         "group_tasks.rs",
         "search_policy.rs",
         "frames.rs",
@@ -1492,6 +1494,7 @@ fn d16_d18_worktree_github_and_hook_toctou_roundtrip() -> TestResult {
                     attempt: 2,
                     started_at_ms: ts,
                     status: CheckRunStatus::Completed,
+                    conclusion: Some(CheckRunConclusion::Success),
                 }],
                 has_next_page: false,
             }),
@@ -1883,6 +1886,8 @@ fn d18_pty_express_lane_and_osc7501_stream_roundtrip() -> TestResult {
                 dimensions: dims,
                 state: PtySessionState::Running,
                 started_at_ms: ts,
+                title: None,
+                raw_ansi: false,
             },
         },
     })?;
@@ -3636,17 +3641,20 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
                 step_id: "s1".to_owned(),
                 summary: "Add 7 protocol groups to hex-protocol".to_owned(),
                 completed: true,
+                evidence_summary: None,
             },
             ProposedPlanStep {
                 step_id: "s2".to_owned(),
                 summary: "Regenerate zero-drift TypeScript bindings".to_owned(),
                 completed: false,
+                evidence_summary: None,
             },
         ],
         status: ProposedPlanStatus::Approved,
         revision_note: None,
         created_at_ms: ts,
         updated_at_ms: ts,
+        workspace_scope_id: None,
     };
     let _ = roundtrip(&plan_card)?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -3656,6 +3664,8 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
             plan_id,
             approved: true,
             revision_note: Some("Looks crisp".to_owned()),
+            transition_to_mode: None,
+            host_approval_receipt_id: None,
         },
     })?;
     let _ = roundtrip(&ServerFrame::CommandAck {
@@ -3813,6 +3823,7 @@ fn w3_group7_conversation_working_state_roundtrip() -> TestResult {
         revision_note: None,
         created_at_ms: ts,
         updated_at_ms: ts,
+        workspace_scope_id: None,
     });
     let _ = roundtrip(&decoded_snap)?;
     Ok(())
@@ -7638,6 +7649,497 @@ fn w34b_voice_stt_and_active_runs_contracts_compat_and_bounds() -> TestResult {
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing W34B symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ade_p0_contracts_compat_bounds_and_zero_proxy() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MIN_SUPPORTED_PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_CHUNKED_FILE_BYTES, 2_097_152);
+    assert_eq!(MAX_FILE_CHUNK_BYTES, 32_768);
+    assert_eq!(MAX_FILE_CHUNK_BASE64_BYTES, 43_692);
+    assert_eq!(MAX_UDS_FRAME_BYTES, 65_536);
+    assert_eq!(MAX_PTY_INPUT_BYTES, 16_384);
+    assert_eq!(MAX_GITHUB_CHECK_LOG_BYTES, 16_384);
+    assert_eq!(MAX_GITHUB_AUTO_FIX_ATTEMPTS, 2);
+    assert_eq!(MAX_MANAGED_PROCESSES_PER_SESSION, 4);
+    assert_eq!(MAX_MANAGED_PROCESS_LOG_RING_BYTES, 262_144);
+    assert_eq!(MAX_MANAGED_PROCESS_LOG_READ_BYTES, 16_384);
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e10");
+    let scope_id = WorkspaceScopeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e11");
+    let worktree_id = WorktreeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e12");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e13");
+    let plan_id = ProposedPlanId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e14");
+    let receipt_id = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e15");
+    let upload_id = WorkspaceUploadId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e16");
+    let proc_id = ManagedProcessId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e17");
+    let sha_a = Sha256Hex::new("a".repeat(64));
+    let sha_b = Sha256Hex::new("b".repeat(64));
+    let ts = SafeU64::new(1_765_700_000_000)?;
+    let account_scope = ScmAccountScope {
+        host: "github.com".to_owned(),
+        account_id: "acct-1".to_owned(),
+    };
+
+    // 1. Legacy JSON backward compatibility (`#[serde(default)]` additive fields omitted).
+    let legacy_check_run: GitHubCheckRunSummary = from_str(
+        r#"{"run_id":9001,"pipeline_id":"ci","trigger_event":"pull_request","check_name":"lint","attempt":1,"started_at_ms":1765700000000,"status":"completed"}"#,
+    )?;
+    assert_eq!(legacy_check_run.conclusion, None);
+    let legacy_check_json = roundtrip(&legacy_check_run)?;
+    assert!(!legacy_check_json.contains("conclusion"));
+
+    let legacy_pty: PtySessionSummary = from_str(
+        r#"{"pty_session_id":"p-1","session_id":null,"workspace_scope_id":null,"dimensions":{"cols":80,"rows":24},"state":"running","started_at_ms":1765700000000}"#,
+    )?;
+    assert_eq!(legacy_pty.title, None);
+    assert!(!legacy_pty.raw_ansi);
+    let legacy_pty_json = roundtrip(&legacy_pty)?;
+    assert!(!legacy_pty_json.contains("\"title\""));
+
+    let interactive_pty = PtySessionSummary {
+        title: Some("zsh · dev".to_owned()),
+        raw_ansi: true,
+        ..legacy_pty
+    };
+    let interactive_pty_json = roundtrip(&interactive_pty)?;
+    assert!(interactive_pty_json.contains("\"raw_ansi\":true"));
+
+    let legacy_memory: MemoryEntry = from_str(
+        r#"{"memory_id":"m-1","scope":{"kind":"user_preference"},"kind":"convention","source":"manual","content":"Use cargo test","provenance":null,"confidence":1.0,"pinned":true,"supersedes":null,"tombstoned_at_ms":null,"undo_deadline_ms":null,"created_at_ms":10,"updated_at_ms":20}"#,
+    )?;
+    assert_eq!(legacy_memory.source_turn_id, None);
+    let turn_memory = MemoryEntry {
+        source_turn_id: Some(turn_id),
+        ..legacy_memory
+    };
+    let turn_memory_json = roundtrip(&turn_memory)?;
+    assert!(turn_memory_json.contains("source_turn_id"));
+
+    let legacy_review: CommandRequest = from_str(
+        r#"{"op":"review_proposed_plan","session_id":"s-1","plan_id":"p-1","approved":true,"revision_note":null}"#,
+    )?;
+    assert!(matches!(
+        legacy_review,
+        CommandRequest::ReviewProposedPlan {
+            transition_to_mode: None,
+            host_approval_receipt_id: None,
+            ..
+        }
+    ));
+    let mode_review = CommandRequest::ReviewProposedPlan {
+        session_id: session_id.clone(),
+        plan_id: plan_id.clone(),
+        approved: true,
+        revision_note: None,
+        transition_to_mode: Some(SessionPermissionMode::WorkspaceAuto),
+        host_approval_receipt_id: Some(receipt_id.clone()),
+    };
+    let mode_review_json = roundtrip(&mode_review)?;
+    assert!(mode_review_json.contains("\"transition_to_mode\":\"workspace_auto\""));
+    assert!(mode_review_json.contains("\"host_approval_receipt_id\""));
+
+    let legacy_plan_card: ProposedPlanCard = from_str(
+        r#"{"plan_id":"p-legacy","session_id":"s-1","turn_id":null,"title":"Legacy Plan","steps":[{"step_id":"s1","summary":"Read repo","completed":true}],"status":"approved","revision_note":null,"created_at_ms":10,"updated_at_ms":20}"#,
+    )?;
+    assert_eq!(legacy_plan_card.workspace_scope_id, None);
+    assert_eq!(legacy_plan_card.steps[0].evidence_summary, None);
+    let legacy_plan_json = roundtrip(&legacy_plan_card)?;
+    assert!(!legacy_plan_json.contains("workspace_scope_id"));
+    assert!(!legacy_plan_json.contains("evidence_summary"));
+
+    let enriched_plan_card = ProposedPlanCard {
+        plan_id,
+        session_id: session_id.clone(),
+        turn_id: None,
+        title: "Anchored Plan".to_owned(),
+        steps: vec![ProposedPlanStep {
+            step_id: "s1".to_owned(),
+            summary: "Run tests".to_owned(),
+            completed: true,
+            evidence_summary: Some("cargo test exit 0".to_owned()),
+        }],
+        status: ProposedPlanStatus::Approved,
+        revision_note: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        workspace_scope_id: Some(scope_id.clone()),
+    };
+    let enriched_plan_json = roundtrip(&enriched_plan_card)?;
+    assert!(enriched_plan_json.contains("\"workspace_scope_id\""));
+    assert!(enriched_plan_json.contains("\"evidence_summary\":\"cargo test exit 0\""));
+
+    // 2. All 9 `CheckRunConclusion` states roundtrip with exact snake_case tags.
+    let all_conclusions = [
+        (CheckRunConclusion::Success, "\"success\""),
+        (CheckRunConclusion::Failure, "\"failure\""),
+        (CheckRunConclusion::Neutral, "\"neutral\""),
+        (CheckRunConclusion::Cancelled, "\"cancelled\""),
+        (CheckRunConclusion::TimedOut, "\"timed_out\""),
+        (CheckRunConclusion::ActionRequired, "\"action_required\""),
+        (CheckRunConclusion::Skipped, "\"skipped\""),
+        (CheckRunConclusion::Stale, "\"stale\""),
+        (CheckRunConclusion::Unknown, "\"unknown\""),
+    ];
+    for (conclusion, expected_json) in all_conclusions {
+        let encoded = roundtrip(&conclusion)?;
+        assert_eq!(encoded, expected_json);
+        let summary = GitHubCheckRunSummary {
+            run_id: SafeU64::from_u32(42),
+            pipeline_id: "ci".to_owned(),
+            trigger_event: "pull_request".to_owned(),
+            check_name: "unit".to_owned(),
+            attempt: 1,
+            started_at_ms: ts,
+            status: CheckRunStatus::Completed,
+            conclusion: Some(conclusion),
+        };
+        let _ = roundtrip(&summary)?;
+    }
+
+    // 3. P0-8 GitHub closure, P0-10 2 MiB chunked IDE, and P0-3 Managed Dev Server roundtrips.
+    let queries = [
+        QueryRequest::ResolveWorkspaceGitRemote {
+            workspace_scope_id: scope_id.clone(),
+        },
+        QueryRequest::FetchGitHubFailedCheckLogs {
+            account_scope: account_scope.clone(),
+            repository: "acme/web".to_owned(),
+            run_id: SafeU64::from_u32(77),
+            max_bytes: Some(MAX_GITHUB_CHECK_LOG_BYTES),
+        },
+        QueryRequest::ReadWorkspaceFileChunk {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/app.tsx".to_owned(),
+            offset_bytes: SafeU64::ZERO,
+            max_bytes: MAX_FILE_CHUNK_BYTES,
+        },
+        QueryRequest::ListManagedProcesses {
+            session_id: session_id.clone(),
+        },
+        QueryRequest::ReadManagedProcessLog {
+            session_id: session_id.clone(),
+            proc_id: proc_id.clone(),
+            cursor: SafeU64::ZERO,
+            max_bytes: Some(MAX_MANAGED_PROCESS_LOG_READ_BYTES),
+        },
+        QueryRequest::ListManagedPorts {
+            session_id: session_id.clone(),
+        },
+    ];
+    for q in &queries {
+        let wire = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("req-ade-p0-q"),
+            query: q.clone(),
+        })?;
+        assert!(wire.len() <= MAX_UDS_FRAME_BYTES);
+    }
+
+    let managed_proc = ManagedProcessSummary {
+        proc_id: proc_id.clone(),
+        session_id: session_id.clone(),
+        workspace_scope_id: scope_id.clone(),
+        run_ref_id: "runref-01".to_owned(),
+        command_preview: "npm run dev".to_owned(),
+        cwd_rel: Some("ui".to_owned()),
+        status: ManagedProcessStatus::Ready,
+        port_hint: Some(5173),
+        listening_ports: vec![5173],
+        exit_code: None,
+        started_at_ms: ts,
+        updated_at_ms: ts,
+    };
+    for status in [
+        ManagedProcessStatus::Starting,
+        ManagedProcessStatus::Running,
+        ManagedProcessStatus::Ready,
+        ManagedProcessStatus::Stopping,
+        ManagedProcessStatus::Exited,
+        ManagedProcessStatus::Failed,
+        ManagedProcessStatus::Terminated,
+    ] {
+        let _ = roundtrip(&status)?;
+    }
+
+    let query_responses = [
+        QueryResponse::WorkspaceGitRemote {
+            workspace_scope_id: scope_id.clone(),
+            remote: Some(GitRemoteInfo {
+                host: "github.com".to_owned(),
+                owner: "acme".to_owned(),
+                repo: "web".to_owned(),
+                remote_name: "origin".to_owned(),
+            }),
+        },
+        QueryResponse::GitHubFailedCheckLogs {
+            account_scope: account_scope.clone(),
+            repository: "acme/web".to_owned(),
+            run_id: SafeU64::from_u32(77),
+            log_excerpt: "error[E0308]: mismatched types".to_owned(),
+            truncated: false,
+            redacted: true,
+            fetched_at_ms: ts,
+        },
+        QueryResponse::WorkspaceFileChunk {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/app.tsx".to_owned(),
+            chunk_base64: "QQ==".to_owned(),
+            offset_bytes: SafeU64::ZERO,
+            chunk_bytes: 1,
+            total_bytes: SafeU64::new(MAX_CHUNKED_FILE_BYTES)?,
+            sha256: sha_a.clone(),
+            eof: false,
+        },
+        QueryResponse::ManagedProcessList {
+            session_id: session_id.clone(),
+            processes: vec![managed_proc.clone()],
+            max_per_session: MAX_MANAGED_PROCESSES_PER_SESSION,
+        },
+        QueryResponse::ManagedProcessLog {
+            session_id: session_id.clone(),
+            proc_id: proc_id.clone(),
+            cursor: SafeU64::ZERO,
+            next_cursor: SafeU64::from_u32(128),
+            dropped_bytes: SafeU64::ZERO,
+            log_chunk: "VITE ready on http://localhost:5173\n".to_owned(),
+            redacted: true,
+            eof: false,
+        },
+        QueryResponse::ManagedPortList {
+            session_id: session_id.clone(),
+            ports: vec![ManagedPortSummary {
+                port: 5173,
+                host: "127.0.0.1".to_owned(),
+                protocol: "tcp".to_owned(),
+                session_id: session_id.clone(),
+                proc_id: Some(proc_id.clone()),
+                run_ref_id: Some("runref-01".to_owned()),
+                observed_at_ms: ts,
+            }],
+            scanned_at_ms: ts,
+        },
+    ];
+    for qr in &query_responses {
+        let wire = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("req-ade-p0-qr"),
+            result: qr.clone(),
+        })?;
+        assert!(wire.len() <= MAX_UDS_FRAME_BYTES);
+    }
+
+    // 4. Max-size 32 KiB Base64 chunk (32,768 raw B -> 43,691 'A' + '=' = 43,692 B) stays strictly beneath 64 KiB UDS frame limit.
+    let mut max_chunk_b64 = "A".repeat(MAX_FILE_CHUNK_BASE64_BYTES - 1);
+    max_chunk_b64.push('=');
+    assert_eq!(max_chunk_b64.len(), MAX_FILE_CHUNK_BASE64_BYTES);
+    let max_append_frame = ClientFrame::Command {
+        request_id: RequestId::new("req-chunk-max"),
+        command: CommandRequest::AppendWorkspaceFileChunk {
+            session_id: session_id.clone(),
+            upload_id: upload_id.clone(),
+            offset_bytes: SafeU64::new(MAX_CHUNKED_FILE_BYTES - u64::from(MAX_FILE_CHUNK_BYTES))?,
+            chunk_base64: max_chunk_b64.clone(),
+        },
+    };
+    let max_append_wire = roundtrip(&max_append_frame)?;
+    assert!(
+        max_append_wire.len() < MAX_UDS_FRAME_BYTES,
+        "max 32 KiB AppendWorkspaceFileChunk frame = {} B must stay < 64 KiB",
+        max_append_wire.len()
+    );
+
+    let max_read_chunk_frame = ServerFrame::QueryResult {
+        request_id: RequestId::new("req-read-chunk-max"),
+        result: QueryResponse::WorkspaceFileChunk {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/large.ts".to_owned(),
+            chunk_base64: max_chunk_b64,
+            offset_bytes: SafeU64::new(MAX_CHUNKED_FILE_BYTES - u64::from(MAX_FILE_CHUNK_BYTES))?,
+            chunk_bytes: MAX_FILE_CHUNK_BYTES,
+            total_bytes: SafeU64::new(MAX_CHUNKED_FILE_BYTES)?,
+            sha256: sha_a.clone(),
+            eof: true,
+        },
+    };
+    let max_read_chunk_wire = roundtrip(&max_read_chunk_frame)?;
+    assert!(
+        max_read_chunk_wire.len() < MAX_UDS_FRAME_BYTES,
+        "max 32 KiB WorkspaceFileChunk frame = {} B must stay < 64 KiB",
+        max_read_chunk_wire.len()
+    );
+
+    // 5. All new CommandRequest / CommandResponse variants roundtrip cleanly.
+    let commands = [
+        CommandRequest::CreateGitHubPullRequest {
+            workspace_scope_id: scope_id.clone(),
+            worktree_id: worktree_id.clone(),
+            title: "feat: complete P0 closure".to_owned(),
+            body: "Summary of verified changes.".to_owned(),
+            base_branch: "main".to_owned(),
+            draft: true,
+            host_approval_receipt_id: Some(receipt_id),
+        },
+        CommandRequest::WatchGitHubPullRequest {
+            session_id: session_id.clone(),
+            account_scope: account_scope.clone(),
+            repository: "acme/web".to_owned(),
+            pr_number: SafeU64::from_u32(128),
+            auto_fix_max_attempts: MAX_GITHUB_AUTO_FIX_ATTEMPTS,
+        },
+        CommandRequest::BeginWorkspaceFileWrite {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/large.ts".to_owned(),
+            total_bytes: SafeU64::new(MAX_CHUNKED_FILE_BYTES)?,
+            expected_sha256: Some(sha_a.clone()),
+        },
+        CommandRequest::CommitWorkspaceFileWrite {
+            session_id: session_id.clone(),
+            upload_id: upload_id.clone(),
+            expected_sha256: Some(sha_a.clone()),
+            content_sha256: sha_b.clone(),
+        },
+        CommandRequest::StartManagedProcess {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            command: "npm run dev".to_owned(),
+            ready_pattern: Some("Local:".to_owned()),
+            port_hint: Some(5173),
+            cwd_rel: Some("ui".to_owned()),
+        },
+        CommandRequest::StopManagedProcess {
+            session_id: session_id.clone(),
+            proc_id: proc_id.clone(),
+        },
+    ];
+    for c in &commands {
+        let wire = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("req-ade-p0-c"),
+            command: c.clone(),
+        })?;
+        assert!(wire.len() <= MAX_UDS_FRAME_BYTES);
+    }
+
+    let command_responses = [
+        CommandResponse::GitHubPullRequestCreated {
+            workspace_scope_id: scope_id,
+            worktree_id,
+            repository: "acme/web".to_owned(),
+            pr_number: SafeU64::from_u32(128),
+            url: "https://github.com/acme/web/pull/128".to_owned(),
+            head_ref: "feat/p0".to_owned(),
+            base_ref: "main".to_owned(),
+            draft: true,
+            created_at_ms: ts,
+        },
+        CommandResponse::GitHubPullRequestWatched {
+            session_id: session_id.clone(),
+            account_scope,
+            repository: "acme/web".to_owned(),
+            pr_number: SafeU64::from_u32(128),
+            auto_fix_max_attempts: MAX_GITHUB_AUTO_FIX_ATTEMPTS,
+            watch_generation: SafeU64::from_u32(1),
+            watched_at_ms: ts,
+        },
+        CommandResponse::WorkspaceFileWriteBegun {
+            upload_id: upload_id.clone(),
+            max_chunk_bytes: MAX_FILE_CHUNK_BYTES,
+            expires_at_ms: ts,
+        },
+        CommandResponse::WorkspaceFileChunkAppended {
+            upload_id,
+            received_bytes: SafeU64::from_u32(MAX_FILE_CHUNK_BYTES),
+        },
+        CommandResponse::WorkspaceFileWriteCommitted {
+            rel_path: "src/large.ts".to_owned(),
+            sha256: sha_b,
+            bytes_written: SafeU64::new(MAX_CHUNKED_FILE_BYTES)?,
+        },
+        CommandResponse::ManagedProcessStarted {
+            process: managed_proc,
+            initial_log: "starting dev server...\n".to_owned(),
+            ready: true,
+        },
+        CommandResponse::ManagedProcessStopped {
+            session_id,
+            proc_id,
+            cleanup: ProcessCleanupStatus::Confirmed,
+            stopped_at_ms: ts,
+        },
+    ];
+    for cr in &command_responses {
+        let wire = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("req-ade-p0-cr"),
+            result: cr.clone(),
+        })?;
+        assert!(wire.len() <= MAX_UDS_FRAME_BYTES);
+    }
+
+    // 6. D15 SafeU64 overflow fails closed on new ADE-P0 frames.
+    assert!(
+        from_str::<QueryRequest>(
+            r#"{"op":"fetch_git_hub_failed_check_logs","account_scope":{"host":"github.com","account_id":"a"},"repository":"o/r","run_id":9007199254740992}"#
+        )
+        .is_err()
+    );
+    assert!(
+        from_str::<CommandRequest>(
+            r#"{"op":"begin_workspace_file_write","session_id":"s","workspace_scope_id":"w","rel_path":"a.txt","total_bytes":9007199254740992}"#
+        )
+        .is_err()
+    );
+
+    // 7. TypeScript bindings contain all ADE-P0 symbols and strictly zero `proxy`.
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy fields"
+    );
+    for symbol in [
+        "export type CheckRunConclusion =",
+        "export type GitRemoteInfo =",
+        "export type WorkspaceUploadId = string;",
+        "export type ManagedProcessId = string;",
+        "export type ManagedProcessStatus =",
+        "export type ManagedProcessSummary =",
+        "export type ManagedPortSummary =",
+        r#"op: "resolve_workspace_git_remote""#,
+        r#"op: "fetch_git_hub_failed_check_logs""#,
+        r#"op: "read_workspace_file_chunk""#,
+        r#"op: "list_managed_processes""#,
+        r#"op: "read_managed_process_log""#,
+        r#"op: "list_managed_ports""#,
+        r#"op: "workspace_git_remote""#,
+        r#"op: "git_hub_failed_check_logs""#,
+        r#"op: "workspace_file_chunk""#,
+        r#"op: "managed_process_list""#,
+        r#"op: "managed_process_log""#,
+        r#"op: "managed_port_list""#,
+        r#"op: "create_git_hub_pull_request""#,
+        r#"op: "watch_git_hub_pull_request""#,
+        r#"op: "begin_workspace_file_write""#,
+        r#"op: "append_workspace_file_chunk""#,
+        r#"op: "commit_workspace_file_write""#,
+        r#"op: "start_managed_process""#,
+        r#"op: "stop_managed_process""#,
+        r#"op: "git_hub_pull_request_created""#,
+        r#"op: "git_hub_pull_request_watched""#,
+        r#"op: "workspace_file_write_begun""#,
+        r#"op: "workspace_file_chunk_appended""#,
+        r#"op: "workspace_file_write_committed""#,
+        r#"op: "managed_process_started""#,
+        r#"op: "managed_process_stopped""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing ADE-P0 symbol `{symbol}`"
         );
     }
 

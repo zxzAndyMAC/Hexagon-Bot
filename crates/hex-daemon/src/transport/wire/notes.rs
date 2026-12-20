@@ -101,6 +101,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
                     undo_deadline_ms: None,
                     created_at_ms: old.map_or(ts, |m| m.created_at_ms),
                     updated_at_ms: ts,
+                    source_turn_id: None,
                 },
             )
         }

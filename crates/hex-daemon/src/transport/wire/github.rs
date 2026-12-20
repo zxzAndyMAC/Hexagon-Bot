@@ -236,6 +236,7 @@ fn checks(v: &Value) -> Result<Vec<GitHubCheckRunSummary>> {
                     S::InProgress => CheckRunStatus::InProgress,
                     S::Completed => CheckRunStatus::Completed,
                 },
+                conclusion: None,
             })
         })
         .collect()

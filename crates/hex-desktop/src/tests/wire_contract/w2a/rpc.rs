@@ -860,6 +860,8 @@ async fn managed_pty_preserves_short_utf8_write_and_lane() -> Test {
         dimensions,
         state: PtySessionState::Running,
         started_at_ms: 1.into(),
+        title: None,
+        raw_ansi: false,
     };
     let started = |pty| A::PtySessionStarted { pty };
     command_pair(

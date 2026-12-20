@@ -48,6 +48,11 @@ pub fn probe(frame: &ClientFrame) -> bool {
 // W34B §1.1–§1.2: ListSttModels, StartSttModelDownload, CancelSttModelDownload, DeleteSttModel,
 // CancelVoiceTranscription, ListActiveRuns MUST NOT enter execution(); ONLY TranscribeVoice
 // enters the 30s execution() bucket.
+// ADE-P0: ResolveWorkspaceGitRemote, ReadWorkspaceFileChunk, BeginWorkspaceFileWrite,
+// AppendWorkspaceFileChunk, ListManagedProcesses, ReadManagedProcessLog, ListManagedPorts,
+// StopManagedProcess, and WatchGitHubPullRequest stay on the 10s read/control bucket
+// (`wire::LIMIT`). CreateGitHubPullRequest, FetchGitHubFailedCheckLogs, CommitWorkspaceFileWrite,
+// and StartManagedProcess enter the 30s execution() bucket.
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
@@ -58,7 +63,8 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | QueryRequest::CheckAppUpdate
                     | QueryRequest::RefreshQuotaWindows { .. }
                     | QueryRequest::PreviewConfigBackupImport { .. }
-                    | QueryRequest::ScanEcosystemConfigs { .. },
+                    | QueryRequest::ScanEcosystemConfigs { .. }
+                    | QueryRequest::FetchGitHubFailedCheckLogs { .. },
                 ..
             } | ClientFrame::Command {
                 command: ConfirmBackendUpdate { .. }
@@ -81,7 +87,10 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | CleanStorage { .. }
                     | ApplyConfigBackupImport { .. }
                     | ApplyEcosystemImport { .. }
-                    | TranscribeVoice { .. },
+                    | TranscribeVoice { .. }
+                    | CreateGitHubPullRequest { .. }
+                    | CommitWorkspaceFileWrite { .. }
+                    | StartManagedProcess { .. },
                 ..
             }
         )

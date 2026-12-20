@@ -13,10 +13,12 @@ import type {
   DiffAnnotationRef,
   GroupId,
   GroupTaskId,
+  ManagedProcessId,
   QueryRequest,
   ReplyTarget,
   RequestId,
   SafeU64,
+  ScmAccountScope,
   ServerFrame,
   SessionId,
   Sha256Hex,
@@ -30,6 +32,8 @@ import type {
   UiResumeState,
   VoiceSettings,
   WorkspaceScopeId,
+  WorkspaceUploadId,
+  WorktreeId,
 } from "./bindings";
 
 /** Current wire protocol version (must match `hex_protocol::PROTOCOL_VERSION`). */
@@ -136,6 +140,23 @@ export const MAX_VOICE_TRANSCRIPT_BYTES = 16_384 as const;
 export const MAX_VOICE_LANGUAGE_HINT_BYTES = 16 as const;
 export const MAX_ACTIVE_RUNS = 64 as const;
 export const MAX_ACTIVE_RUNS_FRAME_BYTES = 16_384 as const;
+
+// ADE-CORE-P0 operational bounds (P0-3 / P0-4 / P0-8 / P0-10)
+export const MAX_CHUNKED_FILE_BYTES = 2_097_152 as const;
+export const MAX_FILE_CHUNK_BYTES = 32_768 as const;
+export const MAX_FILE_CHUNK_BASE64_BYTES = 43_692 as const;
+export const MAX_UDS_FRAME_BYTES = 65_536 as const;
+export const MAX_PTY_INPUT_BYTES = 16_384 as const;
+export const MAX_GITHUB_CHECK_LOG_BYTES = 16_384 as const;
+export const MAX_GITHUB_AUTO_FIX_ATTEMPTS = 2 as const;
+export const MAX_GITHUB_PR_TITLE_BYTES = 256 as const;
+export const MAX_GITHUB_PR_BODY_BYTES = 32_768 as const;
+export const MAX_MANAGED_PROCESSES_PER_SESSION = 4 as const;
+export const MAX_MANAGED_PROCESS_LOG_RING_BYTES = 262_144 as const;
+export const MAX_MANAGED_PROCESS_LOG_READ_BYTES = 16_384 as const;
+export const MAX_MANAGED_PROCESS_COMMAND_BYTES = 4_096 as const;
+export const MAX_MANAGED_PROCESS_READY_PATTERN_BYTES = 256 as const;
+
 export const VOICE_LANGUAGE_HINTS = [
   "auto",
   "zh",
@@ -152,6 +173,83 @@ export const VOICE_LANGUAGE_HINTS = [
 
 const VOICE_LANGUAGE_HINT_SET: ReadonlySet<string> = new Set(VOICE_LANGUAGE_HINTS);
 const VOICE_AUDIO_TOKEN_RE = /^[A-Za-z0-9_-]{1,256}$/;
+const GITHUB_REPO_SLUG_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
+const CREDENTIAL_PREFIX_RE = /(?:^|[^a-z0-9_-])(?:sk-|ghp_|github_pat_|xoxb-|xoxp-)/i;
+const CREDENTIAL_MARKER_RE =
+  /(?:api[_ -]?key|authorization:|bearer |token=|password=|secret=|-----begin )/i;
+
+/** Validates padded standard Base64 without allocating a decoded buffer; returns raw byte count or `null`. */
+export function decodedBase64ByteLength(input: string): number | null {
+  if (input.length === 0 || input.length % 4 !== 0 || input.length > MAX_FILE_CHUNK_BASE64_BYTES) {
+    return null;
+  }
+  let padding = 0;
+  if (input.endsWith("==")) {
+    const prev = input[input.length - 3];
+    if (prev !== "A" && prev !== "Q" && prev !== "g" && prev !== "w") {
+      return null;
+    }
+    padding = 2;
+  } else if (input.endsWith("=")) {
+    const prev = input[input.length - 2];
+    if (prev === undefined || !"AEIMQUYcgkosw048".includes(prev)) {
+      return null;
+    }
+    padding = 1;
+  }
+  const body = input.slice(0, input.length - padding);
+  if (!/^[A-Za-z0-9+/]+$/.test(body)) {
+    return null;
+  }
+  return (input.length / 4) * 3 - padding;
+}
+
+/** Returns true iff `slug` is a valid `owner/repo` GitHub slug without traversal segments. */
+export function isValidGitHubRepoSlug(slug: string): boolean {
+  if (!GITHUB_REPO_SLUG_RE.test(slug)) {
+    return false;
+  }
+  const [owner, repo] = slug.split("/");
+  return (
+    owner !== undefined &&
+    repo !== undefined &&
+    owner !== "." &&
+    owner !== ".." &&
+    repo !== "." &&
+    repo !== ".."
+  );
+}
+
+/** Fail-closed check rejecting obvious plaintext credential markers in wire DTO strings. */
+export function containsPlaintextCredential(text: string): boolean {
+  return CREDENTIAL_PREFIX_RE.test(text) || CREDENTIAL_MARKER_RE.test(text);
+}
+
+function assertValidScmAccountScope(scope: ScmAccountScope, fieldPrefix: string): void {
+  if (
+    scope.host.trim().length === 0 ||
+    utf8ByteLength(scope.host) > 253 ||
+    hasAnyControlChar(scope.host) ||
+    scope.host.includes("/") ||
+    scope.host.includes("\\") ||
+    containsPlaintextCredential(scope.host)
+  ) {
+    throw new RangeError(`Invalid ${fieldPrefix}.host`);
+  }
+  if (
+    scope.account_id.trim().length === 0 ||
+    scope.account_id !== scope.account_id.trim() ||
+    scope.account_id === "." ||
+    scope.account_id === ".." ||
+    scope.account_id.includes("=") ||
+    scope.account_id.includes("/") ||
+    scope.account_id.includes("\\") ||
+    hasAnyControlChar(scope.account_id) ||
+    containsPlaintextCredential(scope.account_id)
+  ) {
+    throw new RangeError(`Invalid ${fieldPrefix}.account_id`);
+  }
+}
 
 export function isValidVoiceLanguageHint(hint: string): boolean {
   return (
@@ -859,6 +957,231 @@ export function createActiveRunsSubscribeFrame(
   return createSubscribeFrame(subscriptionId, { kind: "active_runs" }, sinceSeq);
 }
 
+/** Builds a `resolve_workspace_git_remote` query frame (`P0-8`). */
+export function createResolveWorkspaceGitRemoteFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "resolve_workspace_git_remote",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+/** Builds a `fetch_git_hub_failed_check_logs` query frame (`P0-8`, `max_bytes <= 16 KiB`). */
+export function createFetchGitHubFailedCheckLogsFrame(
+  requestId: RequestId,
+  accountScope: ScmAccountScope,
+  repository: string,
+  runId: SafeU64,
+  maxBytes?: number | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "fetch_git_hub_failed_check_logs",
+    account_scope: accountScope,
+    repository,
+    run_id: assertSafeU64(runId, "run_id"),
+    ...(maxBytes !== undefined && maxBytes !== null ? { max_bytes: maxBytes } : {}),
+  });
+}
+
+/** Builds a `create_git_hub_pull_request` command frame (`P0-8`, host approval required). */
+export function createGitHubPullRequestFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  worktreeId: WorktreeId,
+  title: string,
+  body: string,
+  baseBranch: string,
+  draft: boolean,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "create_git_hub_pull_request",
+    workspace_scope_id: workspaceScopeId,
+    worktree_id: worktreeId,
+    title,
+    body,
+    base_branch: baseBranch,
+    draft,
+  });
+}
+
+/** Builds a `watch_git_hub_pull_request` command frame (`P0-8`, `auto_fix_max_attempts <= 2`). */
+export function createWatchGitHubPullRequestFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  accountScope: ScmAccountScope,
+  repository: string,
+  prNumber: SafeU64,
+  autoFixMaxAttempts: number,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "watch_git_hub_pull_request",
+    session_id: sessionId,
+    account_scope: accountScope,
+    repository,
+    pr_number: assertSafeU64(prNumber, "pr_number"),
+    auto_fix_max_attempts: autoFixMaxAttempts,
+  });
+}
+
+/** Builds a `read_workspace_file_chunk` query frame (`P0-10`, `max_bytes <= 32 KiB`). */
+export function createReadWorkspaceFileChunkFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  offsetBytes: SafeU64,
+  maxBytes: number,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "read_workspace_file_chunk",
+    session_id: sessionId,
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    offset_bytes: assertSafeU64(offsetBytes, "offset_bytes"),
+    max_bytes: maxBytes,
+  });
+}
+
+/** Builds a `begin_workspace_file_write` command frame (`P0-10`, `total_bytes <= 2 MiB`). */
+export function createBeginWorkspaceFileWriteFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  totalBytes: SafeU64,
+  expectedSha256?: Sha256Hex | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "begin_workspace_file_write",
+    session_id: sessionId,
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    total_bytes: assertSafeU64(totalBytes, "total_bytes"),
+    ...(expectedSha256 !== undefined && expectedSha256 !== null
+      ? { expected_sha256: expectedSha256 }
+      : {}),
+  });
+}
+
+/** Builds an `append_workspace_file_chunk` command frame (`P0-10`, decoded chunk `<= 32 KiB`). */
+export function createAppendWorkspaceFileChunkFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  uploadId: WorkspaceUploadId,
+  offsetBytes: SafeU64,
+  chunkBase64: string,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "append_workspace_file_chunk",
+    session_id: sessionId,
+    upload_id: uploadId,
+    offset_bytes: assertSafeU64(offsetBytes, "offset_bytes"),
+    chunk_base64: chunkBase64,
+  });
+}
+
+/** Builds a `commit_workspace_file_write` command frame (`P0-10`). */
+export function createCommitWorkspaceFileWriteFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  uploadId: WorkspaceUploadId,
+  contentSha256: Sha256Hex,
+  expectedSha256?: Sha256Hex | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "commit_workspace_file_write",
+    session_id: sessionId,
+    upload_id: uploadId,
+    content_sha256: contentSha256,
+    ...(expectedSha256 !== undefined && expectedSha256 !== null
+      ? { expected_sha256: expectedSha256 }
+      : {}),
+  });
+}
+
+/** Builds a `list_managed_processes` query frame (`P0-3`). */
+export function createListManagedProcessesFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_managed_processes",
+    session_id: sessionId,
+  });
+}
+
+/** Builds a `read_managed_process_log` query frame (`P0-3`, `max_bytes <= 16 KiB`). */
+export function createReadManagedProcessLogFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  procId: ManagedProcessId,
+  cursor: SafeU64,
+  maxBytes?: number | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "read_managed_process_log",
+    session_id: sessionId,
+    proc_id: procId,
+    cursor: assertSafeU64(cursor, "cursor"),
+    ...(maxBytes !== undefined && maxBytes !== null ? { max_bytes: maxBytes } : {}),
+  });
+}
+
+/** Builds a `list_managed_ports` query frame (`P0-3`). */
+export function createListManagedPortsFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_managed_ports",
+    session_id: sessionId,
+  });
+}
+
+/** Builds a `start_managed_process` command frame (`P0-3`). */
+export function createStartManagedProcessFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  workspaceScopeId: WorkspaceScopeId,
+  command: string,
+  options?: {
+    readyPattern?: string | null;
+    portHint?: number | null;
+    cwdRel?: string | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "start_managed_process",
+    session_id: sessionId,
+    workspace_scope_id: workspaceScopeId,
+    command,
+    ...(options?.readyPattern !== undefined && options.readyPattern !== null
+      ? { ready_pattern: options.readyPattern }
+      : {}),
+    ...(options?.portHint !== undefined && options.portHint !== null
+      ? { port_hint: options.portHint }
+      : {}),
+    ...(options?.cwdRel !== undefined && options.cwdRel !== null
+      ? { cwd_rel: options.cwdRel }
+      : {}),
+  });
+}
+
+/** Builds a `stop_managed_process` command frame (`P0-3`). */
+export function createStopManagedProcessFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  procId: ManagedProcessId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "stop_managed_process",
+    session_id: sessionId,
+    proc_id: procId,
+  });
+}
+
 /** Runtime envelope check for `ClientFrame`. */
 export function isClientFrame(value: unknown): value is ClientFrame {
   if (typeof value !== "object" || value === null) {
@@ -992,6 +1315,78 @@ export function encodeClientFrame(frame: ClientFrame): string {
       }
       if (frame.query.bot_id !== undefined && frame.query.bot_id !== null) {
         assertValidSessionIdField(frame.query.bot_id, "list_slash_commands.bot_id");
+      }
+    } else if (frame.query.op === "resolve_workspace_git_remote") {
+      assertValidSessionIdField(
+        frame.query.workspace_scope_id,
+        "resolve_workspace_git_remote.workspace_scope_id",
+      );
+    } else if (frame.query.op === "fetch_git_hub_failed_check_logs") {
+      assertValidScmAccountScope(
+        frame.query.account_scope,
+        "fetch_git_hub_failed_check_logs.account_scope",
+      );
+      if (!isValidGitHubRepoSlug(frame.query.repository)) {
+        throw new RangeError("Invalid fetch_git_hub_failed_check_logs.repository");
+      }
+      assertSafeU64(frame.query.run_id, "fetch_git_hub_failed_check_logs.run_id");
+      if (frame.query.run_id < 1) {
+        throw new RangeError("Invalid fetch_git_hub_failed_check_logs.run_id: must be >= 1");
+      }
+      if (frame.query.max_bytes !== undefined && frame.query.max_bytes !== null) {
+        if (
+          !Number.isInteger(frame.query.max_bytes) ||
+          frame.query.max_bytes < 1 ||
+          frame.query.max_bytes > MAX_GITHUB_CHECK_LOG_BYTES
+        ) {
+          throw new RangeError(
+            `Invalid fetch_git_hub_failed_check_logs.max_bytes: expected integer in [1, ${MAX_GITHUB_CHECK_LOG_BYTES}]`,
+          );
+        }
+      }
+    } else if (frame.query.op === "read_workspace_file_chunk") {
+      assertValidSessionIdField(frame.query.session_id, "read_workspace_file_chunk.session_id");
+      assertValidSessionIdField(
+        frame.query.workspace_scope_id,
+        "read_workspace_file_chunk.workspace_scope_id",
+      );
+      if (!isSafeRelativeDiffPath(frame.query.rel_path)) {
+        throw new RangeError("Invalid read_workspace_file_chunk.rel_path");
+      }
+      assertSafeU64(frame.query.offset_bytes, "read_workspace_file_chunk.offset_bytes");
+      if (frame.query.offset_bytes > MAX_CHUNKED_FILE_BYTES) {
+        throw new RangeError(
+          `Invalid read_workspace_file_chunk.offset_bytes: exceeds ${MAX_CHUNKED_FILE_BYTES}`,
+        );
+      }
+      if (
+        !Number.isInteger(frame.query.max_bytes) ||
+        frame.query.max_bytes < 1 ||
+        frame.query.max_bytes > MAX_FILE_CHUNK_BYTES
+      ) {
+        throw new RangeError(
+          `Invalid read_workspace_file_chunk.max_bytes: expected integer in [1, ${MAX_FILE_CHUNK_BYTES}]`,
+        );
+      }
+    } else if (
+      frame.query.op === "list_managed_processes" ||
+      frame.query.op === "list_managed_ports"
+    ) {
+      assertValidSessionIdField(frame.query.session_id, `${frame.query.op}.session_id`);
+    } else if (frame.query.op === "read_managed_process_log") {
+      assertValidSessionIdField(frame.query.session_id, "read_managed_process_log.session_id");
+      assertValidSessionIdField(frame.query.proc_id, "read_managed_process_log.proc_id");
+      assertSafeU64(frame.query.cursor, "read_managed_process_log.cursor");
+      if (frame.query.max_bytes !== undefined && frame.query.max_bytes !== null) {
+        if (
+          !Number.isInteger(frame.query.max_bytes) ||
+          frame.query.max_bytes < 1 ||
+          frame.query.max_bytes > MAX_MANAGED_PROCESS_LOG_READ_BYTES
+        ) {
+          throw new RangeError(
+            `Invalid read_managed_process_log.max_bytes: expected integer in [1, ${MAX_MANAGED_PROCESS_LOG_READ_BYTES}]`,
+          );
+        }
       }
     }
   }
@@ -1343,9 +1738,209 @@ export function encodeClientFrame(frame: ClientFrame): string {
         frame.command.audio_token,
         "cancel_voice_transcription.audio_token",
       );
+    } else if (frame.command.op === "write_pty_input") {
+      assertValidSessionIdField(frame.command.pty_session_id, "write_pty_input.pty_session_id");
+      if (utf8ByteLength(frame.command.data) > MAX_PTY_INPUT_BYTES) {
+        throw new RangeError(
+          `write_pty_input.data exceeds MAX_PTY_INPUT_BYTES (${MAX_PTY_INPUT_BYTES} B)`,
+        );
+      }
+    } else if (frame.command.op === "review_proposed_plan") {
+      assertValidSessionIdField(frame.command.session_id, "review_proposed_plan.session_id");
+      assertValidSessionIdField(frame.command.plan_id, "review_proposed_plan.plan_id");
+      if (
+        !frame.command.approved &&
+        frame.command.transition_to_mode !== undefined &&
+        frame.command.transition_to_mode !== null
+      ) {
+        throw new RangeError(
+          "review_proposed_plan.transition_to_mode is only permitted when approved is true",
+        );
+      }
+      if (
+        frame.command.host_approval_receipt_id !== undefined &&
+        frame.command.host_approval_receipt_id !== null
+      ) {
+        assertValidSessionIdField(
+          frame.command.host_approval_receipt_id,
+          "review_proposed_plan.host_approval_receipt_id",
+        );
+      }
+    } else if (frame.command.op === "create_git_hub_pull_request") {
+      assertValidSessionIdField(
+        frame.command.workspace_scope_id,
+        "create_git_hub_pull_request.workspace_scope_id",
+      );
+      assertValidSessionIdField(
+        frame.command.worktree_id,
+        "create_git_hub_pull_request.worktree_id",
+      );
+      if (
+        frame.command.title.trim().length === 0 ||
+        utf8ByteLength(frame.command.title) > MAX_GITHUB_PR_TITLE_BYTES ||
+        hasAnyControlChar(frame.command.title) ||
+        containsPlaintextCredential(frame.command.title)
+      ) {
+        throw new RangeError("Invalid create_git_hub_pull_request.title");
+      }
+      if (
+        utf8ByteLength(frame.command.body) > MAX_GITHUB_PR_BODY_BYTES ||
+        hasIllegalDraftControlChar(frame.command.body) ||
+        containsPlaintextCredential(frame.command.body)
+      ) {
+        throw new RangeError("Invalid create_git_hub_pull_request.body");
+      }
+      if (
+        frame.command.base_branch.trim().length === 0 ||
+        frame.command.base_branch.startsWith("-") ||
+        frame.command.base_branch.includes("..") ||
+        hasAnyControlChar(frame.command.base_branch)
+      ) {
+        throw new RangeError("Invalid create_git_hub_pull_request.base_branch");
+      }
+    } else if (frame.command.op === "watch_git_hub_pull_request") {
+      assertValidSessionIdField(
+        frame.command.session_id,
+        "watch_git_hub_pull_request.session_id",
+      );
+      assertValidScmAccountScope(
+        frame.command.account_scope,
+        "watch_git_hub_pull_request.account_scope",
+      );
+      if (!isValidGitHubRepoSlug(frame.command.repository)) {
+        throw new RangeError("Invalid watch_git_hub_pull_request.repository");
+      }
+      assertSafeU64(frame.command.pr_number, "watch_git_hub_pull_request.pr_number");
+      if (frame.command.pr_number < 1) {
+        throw new RangeError("Invalid watch_git_hub_pull_request.pr_number: must be >= 1");
+      }
+      if (
+        !Number.isInteger(frame.command.auto_fix_max_attempts) ||
+        frame.command.auto_fix_max_attempts < 0 ||
+        frame.command.auto_fix_max_attempts > MAX_GITHUB_AUTO_FIX_ATTEMPTS
+      ) {
+        throw new RangeError(
+          `Invalid watch_git_hub_pull_request.auto_fix_max_attempts: expected integer in [0, ${MAX_GITHUB_AUTO_FIX_ATTEMPTS}]`,
+        );
+      }
+    } else if (frame.command.op === "begin_workspace_file_write") {
+      assertValidSessionIdField(
+        frame.command.session_id,
+        "begin_workspace_file_write.session_id",
+      );
+      assertValidSessionIdField(
+        frame.command.workspace_scope_id,
+        "begin_workspace_file_write.workspace_scope_id",
+      );
+      if (!isSafeRelativeDiffPath(frame.command.rel_path)) {
+        throw new RangeError("Invalid begin_workspace_file_write.rel_path");
+      }
+      assertSafeU64(frame.command.total_bytes, "begin_workspace_file_write.total_bytes");
+      if (frame.command.total_bytes > MAX_CHUNKED_FILE_BYTES) {
+        throw new RangeError(
+          `begin_workspace_file_write.total_bytes exceeds MAX_CHUNKED_FILE_BYTES (${MAX_CHUNKED_FILE_BYTES} B)`,
+        );
+      }
+      if (
+        frame.command.expected_sha256 !== undefined &&
+        frame.command.expected_sha256 !== null &&
+        !isValidSha256Hex(frame.command.expected_sha256)
+      ) {
+        throw new RangeError("Invalid begin_workspace_file_write.expected_sha256");
+      }
+    } else if (frame.command.op === "append_workspace_file_chunk") {
+      assertValidSessionIdField(
+        frame.command.session_id,
+        "append_workspace_file_chunk.session_id",
+      );
+      assertValidSessionIdField(
+        frame.command.upload_id,
+        "append_workspace_file_chunk.upload_id",
+      );
+      assertSafeU64(frame.command.offset_bytes, "append_workspace_file_chunk.offset_bytes");
+      const decodedBytes = decodedBase64ByteLength(frame.command.chunk_base64);
+      if (decodedBytes === null || decodedBytes < 1 || decodedBytes > MAX_FILE_CHUNK_BYTES) {
+        throw new RangeError(
+          `Invalid append_workspace_file_chunk.chunk_base64: decoded bytes must be in [1, ${MAX_FILE_CHUNK_BYTES}]`,
+        );
+      }
+      if (frame.command.offset_bytes + decodedBytes > MAX_CHUNKED_FILE_BYTES) {
+        throw new RangeError(
+          `append_workspace_file_chunk exceeds MAX_CHUNKED_FILE_BYTES (${MAX_CHUNKED_FILE_BYTES} B)`,
+        );
+      }
+    } else if (frame.command.op === "commit_workspace_file_write") {
+      assertValidSessionIdField(
+        frame.command.session_id,
+        "commit_workspace_file_write.session_id",
+      );
+      assertValidSessionIdField(
+        frame.command.upload_id,
+        "commit_workspace_file_write.upload_id",
+      );
+      if (
+        frame.command.expected_sha256 !== undefined &&
+        frame.command.expected_sha256 !== null &&
+        !isValidSha256Hex(frame.command.expected_sha256)
+      ) {
+        throw new RangeError("Invalid commit_workspace_file_write.expected_sha256");
+      }
+      if (!isValidSha256Hex(frame.command.content_sha256)) {
+        throw new RangeError("Invalid commit_workspace_file_write.content_sha256");
+      }
+    } else if (frame.command.op === "start_managed_process") {
+      assertValidSessionIdField(frame.command.session_id, "start_managed_process.session_id");
+      assertValidSessionIdField(
+        frame.command.workspace_scope_id,
+        "start_managed_process.workspace_scope_id",
+      );
+      if (
+        frame.command.command.trim().length === 0 ||
+        utf8ByteLength(frame.command.command) > MAX_MANAGED_PROCESS_COMMAND_BYTES ||
+        hasAnyControlChar(frame.command.command) ||
+        containsPlaintextCredential(frame.command.command)
+      ) {
+        throw new RangeError("Invalid start_managed_process.command");
+      }
+      if (frame.command.ready_pattern !== undefined && frame.command.ready_pattern !== null) {
+        if (
+          frame.command.ready_pattern.length === 0 ||
+          utf8ByteLength(frame.command.ready_pattern) > MAX_MANAGED_PROCESS_READY_PATTERN_BYTES ||
+          hasAnyControlChar(frame.command.ready_pattern) ||
+          containsPlaintextCredential(frame.command.ready_pattern)
+        ) {
+          throw new RangeError("Invalid start_managed_process.ready_pattern");
+        }
+      }
+      if (frame.command.port_hint !== undefined && frame.command.port_hint !== null) {
+        if (
+          !Number.isInteger(frame.command.port_hint) ||
+          frame.command.port_hint < 1024 ||
+          frame.command.port_hint > 65_535
+        ) {
+          throw new RangeError("Invalid start_managed_process.port_hint");
+        }
+      }
+      if (
+        frame.command.cwd_rel !== undefined &&
+        frame.command.cwd_rel !== null &&
+        frame.command.cwd_rel.length > 0 &&
+        !isSafeRelativeDiffPath(frame.command.cwd_rel)
+      ) {
+        throw new RangeError("Invalid start_managed_process.cwd_rel");
+      }
+    } else if (frame.command.op === "stop_managed_process") {
+      assertValidSessionIdField(frame.command.session_id, "stop_managed_process.session_id");
+      assertValidSessionIdField(frame.command.proc_id, "stop_managed_process.proc_id");
     }
   }
-  return JSON.stringify(frame);
+  const encoded = JSON.stringify(frame);
+  if (utf8ByteLength(encoded) > MAX_UDS_FRAME_BYTES) {
+    throw new RangeError(
+      `Encoded ClientFrame exceeds MAX_UDS_FRAME_BYTES (${MAX_UDS_FRAME_BYTES} B)`,
+    );
+  }
+  return encoded;
 }
 
 function normalizeContextUsageInPlace(value: unknown): void {
