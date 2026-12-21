@@ -1,6 +1,7 @@
 //! Native CLI/ACP dispatch and per-turn driver state.
 mod approval;
 mod host;
+mod private_dir;
 
 use super::*;
 use crate::platform::{
@@ -13,7 +14,7 @@ use approval::{Approved, Policy, policy};
 pub(super) use host::NativeDirectory;
 use std::{
     fs::Permissions,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -68,7 +69,8 @@ struct NativeRun {
     root: w3_work::files::Root,
     installation: AgentRef,
     staging: tempfile::TempDir,
-    home_identity: (u64, u64),
+    private: private_dir::Private,
+    anchor: private_dir::Anchor,
     route: Arc<providers::Route>,
     binding: NativeBinding,
     policy: Policy,
@@ -226,20 +228,11 @@ impl Host {
             .as_bytes(),
         )
         .to_hex();
-        let private_home = self
-            .rt
-            .store
-            .root
-            .canonicalize()?
-            .join(format!("native-{scope}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&private_home) {
-            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err.into()),
-            _ => {}
-        }
-        let private_meta = private_home.symlink_metadata()?;
-        require(private_meta.is_dir() && private_meta.mode() & 0o777 == 0o700)?;
-        let home_identity = (private_meta.dev(), private_meta.ino());
-        let scope = core::sha256(json(&(scope, home_identity))?.as_bytes()).to_hex();
+        let anchor = private_dir::Anchor::open(&self.rt.store.root, path)?;
+        let scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
+        let private = private_dir::Private::new(protocol == CodexAppServer)?;
+        let private_home = private.path();
+        require(!private_home.starts_with(path))?;
         let checkpoint = Checkpoint {
             session: self.lane.active.session_id.to_string(),
             subject: self.lane.active.summary.bot_id.to_string(),
@@ -310,7 +303,8 @@ impl Host {
             root,
             installation,
             staging,
-            home_identity,
+            private,
+            anchor,
             route: route.clone(),
             binding,
             policy: rights,
@@ -329,6 +323,10 @@ impl Host {
             wake: Mutex::new(None),
         };
         let result = bridge.serve(install, prompt);
+        let result = bridge.private.finish(result).and_then(|reply| {
+            bridge.anchor.verify(&self.rt.store.root)?;
+            Ok(reply)
+        });
         if result.is_err()
             && let Some(proof) = route.live_probe()
         {

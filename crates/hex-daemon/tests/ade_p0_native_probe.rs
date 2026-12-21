@@ -776,7 +776,7 @@ recv turn/start
 emit '{"id":3,"result":{"turn":{"id":"t"}}}'
 case "$line" in
     *steer_me*) recv turn/steer; emit '{"id":4,"result":{"turnId":"t"}}';;
-    *wait_in_turn*) printf waiting > "$HOME/executing"; recv cancelled;;
+    *wait_in_turn*) record executing waiting; recv cancelled;;
 esac
 emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"file","type":"fileChange","changes":[{"path":"approved.rs","kind":{"type":"add"},"diff":"committed"}]}}}'
 emit '{"method":"item/fileChange/requestApproval","id":"write","params":{"threadId":"bound1","turnId":"t","itemId":"file"}}'
@@ -811,7 +811,58 @@ emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1",
 emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
 "#;
 
-fn fixture(home: &Path, agent: Agent, peer: &str) -> Test {
+// A write-only fixture pipe preserves observations after PRIVATE has been removed.
+struct Events {
+    reader: fs::File,
+    writer: std::os::fd::OwnedFd,
+    log: Vec<u8>,
+}
+
+impl Events {
+    fn new() -> Test<Self> {
+        use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+        let (reader, writer) = nix::unistd::pipe()?;
+        fcntl(&reader, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+        fcntl(&reader, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+        Ok(Self {
+            reader: reader.into(),
+            writer,
+            log: Vec::new(),
+        })
+    }
+
+    fn read(&mut self) -> Test<&str> {
+        match self.reader.read_to_end(&mut self.log) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => {
+                other?;
+            }
+        }
+        Ok(std::str::from_utf8(&self.log)?)
+    }
+
+    fn wait(&mut self, name: &str) -> Test<String> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            let log = self.read()?;
+            if name == "launches" && log.lines().any(|l| l.starts_with("leader ")) {
+                return Ok("x".repeat(log.lines().filter(|l| l.starts_with("leader ")).count()));
+            }
+            if let Some(value) = log.lines().rev().find_map(|line| {
+                let (key, value) = line.split_once(' ')?;
+                (key == name).then_some(value)
+            }) {
+                return Ok(format!("{value}\n"));
+            }
+            wait_ms(10);
+        }
+        Err("fixture not reached".into())
+    }
+}
+
+fn fixture(home: &Path, agent: Agent, peer: &str) -> Test<Events> {
+    use std::os::fd::AsRawFd;
+    let events = Events::new()?;
     let version = match agent {
         Agent::Codex => "0.177.4",
         Agent::Agy => "1.4.2",
@@ -843,22 +894,27 @@ answer() {
     *) exit 93;;
   esac
 }
+record() { printf '%s %s\n' "$1" "$2" >&EVENT_FD || exit 99; }
 resumed=new
 IFS= read -r source < source.rs || exit 94
 test "$source" = sourceOK || exit 95
-printf x >> "$HOME/launches"
-printf '%s\n' "$$" > "$HOME/leader"
+record leader "$$"
+record private "$HOME"
 printf bad > source.rs && exit 96
 printf bad > ../outside && exit 97
 if IFS= read -r private < .env; then exit 98; fi
 "#;
-    let body =
-        start.replace("VERSION", version) + peer + "\nwhile IFS= read -r ignored; do :; done\n";
+    let body = start
+        .replace("VERSION", version)
+        .replace("EVENT_FD", &events.writer.as_raw_fd().to_string())
+        + peer
+        + "\nwhile IFS= read -r ignored; do :; done\n";
     write_exec(
         &home.join(".local/bin").join(agent.binary()),
         body.as_bytes(),
         0o700,
-    )
+    )?;
+    Ok(events)
 }
 
 fn workspace(home: &Path) -> Test<PathBuf> {
@@ -1004,7 +1060,7 @@ fn real_native_turns_intersect_permissions_and_consume_exactly_one_attestation()
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        fixture(&home, engine, peer)?;
+        let _events = fixture(&home, engine, peer)?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, engine, &dir)?;
@@ -1100,7 +1156,7 @@ fn native_resume_requires_a_committed_watermark_and_unchanged_authority() -> Tes
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        fixture(&home, engine, peer)?;
+        let mut events = fixture(&home, engine, peer)?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, engine, &dir)?;
@@ -1108,6 +1164,7 @@ fn native_resume_requires_a_committed_watermark_and_unchanged_authority() -> Tes
         raise_autonomy_and_mode(&mut c, &id, AutonomyTier::L3, WorkspaceAuto)?;
         let turn = send_msg(&mut c, &id, "first")?;
         assert_eq!(answer(&mut c, &id, &turn)?, "sourceOK new allowed");
+        let first = events.wait("private")?;
         fs::remove_file(dir.join("approved.rs"))?;
         drop(c);
         d.stop()?;
@@ -1118,6 +1175,9 @@ fn native_resume_requires_a_committed_watermark_and_unchanged_authority() -> Tes
         assert!(!b.capabilities.session_resume);
         let turn = send_msg(&mut c, &id, "second")?;
         assert_eq!(answer(&mut c, &id, &turn)?, "sourceOK resume allowed");
+        let second = events.wait("private")?;
+        assert_ne!(first, second);
+        assert!(!Path::new(first.trim()).try_exists()?);
         let after = backend(&mut c, engine)?;
         assert!(after.capabilities.session_resume && after.capabilities.native_tools);
         assert!(!after.capabilities.mcp_injection);
@@ -1160,7 +1220,7 @@ fn active_codex_steer_has_a_real_protocol_ack() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    fixture(&home, Agent::Codex, CODEX)?;
+    let _events = fixture(&home, Agent::Codex, CODEX)?;
     let d = daemon(&home)?;
     let mut c = d.client()?;
     let (bot, scope) = setup(&mut c, Agent::Codex, &dir)?;
@@ -1193,21 +1253,6 @@ fn active_codex_steer_has_a_real_protocol_ack() -> Test {
     d.stop()
 }
 
-fn wait_for_file(home: &Path, name: &str) -> Test<String> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(6) {
-        for entry in fs::read_dir(home.join(".hexagon/v2/run"))? {
-            if let Ok(body) = fs::read_to_string(entry?.path().join(name))
-                && !body.is_empty()
-            {
-                return Ok(body);
-            }
-        }
-        wait_ms(10);
-    }
-    Err("fixture not reached".into())
-}
-
 fn assert_gone(pid: i32) -> Test {
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
     assert!(pid > 1);
@@ -1230,7 +1275,7 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        fixture(
+        let mut events = fixture(
             &home,
             Agent::Codex,
             if phase == "startup" {
@@ -1258,7 +1303,7 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
                 "edit"
             },
         )?;
-        let pid = wait_for_file(&home, "leader")?.trim().parse::<i32>()?;
+        let pid = events.wait("leader")?.trim().parse::<i32>()?;
         let late = if phase == "approval" {
             let (aid, entry) = wait_for_tool_approval_entry(&mut c, &id)?;
             Some(resolve(
@@ -1268,7 +1313,7 @@ fn cancellation_at_start_review_and_execution_fences_late_callbacks() -> Test {
             ))
         } else {
             if phase == "execution" {
-                wait_for_file(&home, "executing")?;
+                events.wait("executing")?;
             }
             None
         };
@@ -1530,7 +1575,7 @@ fn hundred_live_host_dequeues_do_not_fork_or_repeat_discovery() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    fixture(&home, Agent::Claude, CLAUDE)?;
+    let _events = fixture(&home, Agent::Claude, CLAUDE)?;
     let interval = probe::refresh_interval(Agent::Claude);
     assert_eq!(interval, Duration::from_secs(21));
     let start = Instant::now();
@@ -1574,7 +1619,7 @@ fn timer_pre_refresh_does_not_block_live_host_dequeues() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    fixture(&home, Agent::Claude, CLAUDE)?;
+    let _events = fixture(&home, Agent::Claude, CLAUDE)?;
     // Install the barrier before verification. Arm it only after the first publication.
     let path = home.join(".local/bin/claude");
     let body = fs::read_to_string(&path)?.replacen(
@@ -1831,7 +1876,7 @@ fn authority_expires_and_replaced_workspace_never_receives_a_late_write() -> Tes
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        fixture(&home, Agent::Claude, CLAUDE)?;
+        let mut events = fixture(&home, Agent::Claude, CLAUDE)?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, Agent::Claude, &dir)?;
@@ -1844,7 +1889,7 @@ fn authority_expires_and_replaced_workspace_never_receives_a_late_write() -> Tes
         )?;
         let turn = send_msg(&mut c, &id, "controlled edit")?;
         let (aid, entry) = wait_for_tool_approval_entry(&mut c, &id)?;
-        let leader = wait_for_file(&home, "leader")?.trim().parse()?;
+        let leader = events.wait("leader")?.trim().parse()?;
         let grant = approval(&mut c, &id, &aid, &entry)?;
         let retired = home.join("retired");
         match drift {
@@ -1856,7 +1901,7 @@ fn authority_expires_and_replaced_workspace_never_receives_a_late_write() -> Tes
                 let path = home.join(".local/bin/claude");
                 let mtime = path.metadata()?.modified()?;
                 fs::rename(&path, path.with_extension("old"))?;
-                fixture(&home, Agent::Claude, "exit 1")?;
+                let _events = fixture(&home, Agent::Claude, "exit 1")?;
                 fs::OpenOptions::new()
                     .write(true)
                     .open(&path)?
@@ -1906,7 +1951,7 @@ fn legacy_codex_is_read_only_even_for_full_autonomy() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    fixture(
+    let mut events = fixture(
         &home,
         Agent::Codex,
         r#"
@@ -1934,16 +1979,7 @@ exit 0
     )?;
     let turn = send_msg(&mut c, &id, "legacy")?;
     let reply = answer(&mut c, &id, &turn).inspect_err(|_| {
-        let marker = || -> std::io::Result<bool> {
-            for entry in fs::read_dir(home.join(".hexagon/v2/run"))? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() && entry.path().join("launches").try_exists()? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        };
-        let seen = marker().ok();
+        let seen = events.read().map(|log| log.contains("leader ")).ok();
         let _ = writeln!(std::io::stderr(), "legacy launch_marker={seen:?}");
     })?;
     assert_eq!(reply, "sourceOK");
@@ -1966,7 +2002,7 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         .split_once("case \"$line\" in\n    *steer_me*")
         .ok_or("codex preamble")?
         .0;
-    fixture(
+    let mut events = fixture(
         &home,
         Agent::Codex,
         &format!("{peer}\nexec /usr/bin/touch \"$HOME/escaped\"\n"),
@@ -1982,7 +2018,7 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         SessionPermissionMode::FullAutonomy,
     )?;
     let turn = send_msg(&mut c, &id, "attempt blocked execution")?;
-    assert_gone(wait_for_file(&home, "leader")?.trim().parse()?)?;
+    assert_gone(events.wait("leader")?.trim().parse()?)?;
     let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
     let unresolved = || {
         db.query_row(
@@ -1992,9 +2028,8 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         )
     };
     assert_eq!(unresolved()?, 1);
-    for entry in fs::read_dir(home.join(".hexagon/v2/run"))? {
-        assert!(!entry?.path().join("escaped").exists());
-    }
+    let path = events.wait("private")?;
+    assert!(!Path::new(path.trim()).join("escaped").try_exists()?);
     check_sentinels(&dir)?;
     let R::SessionLoaded { snapshot } = query(
         &mut c,
@@ -2034,15 +2069,15 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         _ => return Err("unexpected retry status".into()),
     }
     assert_eq!(unresolved()?, 1);
-    assert_eq!(wait_for_file(&home, "launches")?, "x");
+    assert_eq!(events.wait("launches")?, "x");
     check_sentinels(&dir)?;
     d.stop()
 }
 
 // Same installation, two real protocol entry points. Count before checking argv so
 // even a failed legacy retry or an unexpected persistent launch is observable.
-fn dual_peer(home: &Path, engine: Agent, persistent: &str) -> Test {
-    fixture(home, engine, persistent)?;
+fn dual_peer(home: &Path, engine: Agent, persistent: &str) -> Test<Events> {
+    let events = fixture(home, engine, persistent)?;
     let old = match engine {
         Agent::Codex => {
             r#"
@@ -2092,7 +2127,7 @@ emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
     let entry = format!(
         r#"
 case "$HOME" in
-*/.hexagon/v2/run/native-*) printf p >> "$HOME/persistent";;
+/private/tmp/hx-n-*) record persistent "$HOME";;
 *) printf r >> "$HOME/legacy"
 {old}
 exit 0;;
@@ -2103,32 +2138,29 @@ resumed=new"#
         &bin,
         fs::read_to_string(&bin)?.replacen("resumed=new", &entry, 1),
     )?;
-    Ok(())
+    Ok(events)
 }
 
-fn launches(home: &Path) -> Test<(usize, usize)> {
-    fn count(path: PathBuf) -> Test<usize> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(bytes.len()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Ok(0)
-            }
-            Err(e) => Err(e.into()),
-        }
+fn launches(home: &Path, events: &mut Events) -> Test<(usize, usize)> {
+    let legacy = match fs::read(home.join("legacy")) {
+        Ok(bytes) => bytes.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e.into()),
+    };
+    let paths = events
+        .read()?
+        .lines()
+        .filter_map(|l| l.strip_prefix("persistent "))
+        .collect::<Vec<_>>();
+    for path in &paths {
+        assert!(path.starts_with("/private/tmp/hx-n-"));
+        assert_eq!(path.len(), "/private/tmp/hx-n-".len() + 32);
     }
-    let mut persistent = 0;
-    for item in fs::read_dir(home.join(".hexagon/v2/run"))? {
-        let path = item?.path();
-        if path.is_dir() {
-            persistent += count(path.join("persistent"))?;
-        }
-    }
-    Ok((count(home.join("legacy"))?, persistent))
+    assert_eq!(
+        paths.iter().collect::<std::collections::HashSet<_>>().len(),
+        paths.len()
+    );
+    Ok((legacy, paths.len()))
 }
 
 fn assert_no_privileges(c: &mut Client, engine: Agent) -> Test {
@@ -2185,7 +2217,7 @@ fn missing_channel_preserves_one_fresh_read_and_denies_each_write_mode() -> Test
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        dual_peer(&home, engine, "exit 89")?;
+        let mut events = dual_peer(&home, engine, "exit 89")?;
         let d = plain_daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, engine, &dir)?;
@@ -2193,19 +2225,19 @@ fn missing_channel_preserves_one_fresh_read_and_denies_each_write_mode() -> Test
         raise_autonomy_and_mode(&mut c, &read, AutonomyTier::L3, ReadOnlyPlan)?;
         let turn = send_msg(&mut c, &read, "read once")?;
         assert_eq!(answer(&mut c, &read, &turn)?, "baseline");
-        assert_eq!(launches(&home)?, (1, 0));
+        assert_eq!(launches(&home, &mut events)?, (1, 0));
         for mode in [ControlledApproval, WorkspaceAuto, FullAutonomy] {
             let id = create(&mut c, bot.clone(), scope.clone())?;
             raise_autonomy_and_mode(&mut c, &id, AutonomyTier::L3, mode)?;
             refused_before_dispatch(&mut c, &home, &id)?;
             assert_no_privileges(&mut c, engine)?;
-            assert_eq!(launches(&home)?, (1, 0));
+            assert_eq!(launches(&home, &mut events)?, (1, 0));
         }
         let narrowed = create(&mut c, bot, scope)?;
         raise_autonomy_and_mode(&mut c, &narrowed, AutonomyTier::L0, FullAutonomy)?;
         let turn = send_msg(&mut c, &narrowed, "organization ceiling")?;
         assert_eq!(answer(&mut c, &narrowed, &turn)?, "baseline");
-        assert_eq!(launches(&home)?, (2, 0));
+        assert_eq!(launches(&home, &mut events)?, (2, 0));
         assert!(!dir.join("approved.rs").exists());
         check_sentinels(&dir)?;
         d.stop()?;
@@ -2222,7 +2254,7 @@ fn expired_and_wrong_request_leases_do_not_authorize_or_project_tools() -> Test 
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        dual_peer(&home, Agent::Codex, CODEX)?;
+        let mut events = dual_peer(&home, Agent::Codex, CODEX)?;
         let (tx, rx) = mpsc::channel();
         let d = with_transport(&home, move |target| {
             tx.send(target.mode).ok()?;
@@ -2251,7 +2283,7 @@ fn expired_and_wrong_request_leases_do_not_authorize_or_project_tools() -> Test 
         );
         assert!(rx.try_recv().is_err());
         assert_no_privileges(&mut c, Agent::Codex)?;
-        assert_eq!(launches(&home)?, (0, 0));
+        assert_eq!(launches(&home, &mut events)?, (0, 0));
         assert!(!dir.join("approved.rs").exists());
         check_sentinels(&dir)?;
         d.stop()?;
@@ -2268,7 +2300,7 @@ fn revoked_channel_removes_handshake_and_never_restarts_a_checkpoint_as_a_read()
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    dual_peer(&home, Agent::Codex, CODEX)?;
+    let mut events = dual_peer(&home, Agent::Codex, CODEX)?;
     let revoke = TurnCancel::default();
     let token = revoke.clone();
     let d = with_transport(&home, move |target| {
@@ -2288,7 +2320,7 @@ fn revoked_channel_removes_handshake_and_never_restarts_a_checkpoint_as_a_read()
             answer(&mut c, &id, &turn)?,
             format!("sourceOK {kind} allowed")
         );
-        assert_gone(wait_for_file(&home, "leader")?.trim().parse()?)?;
+        assert_gone(events.wait("leader")?.trim().parse()?)?;
         fs::remove_file(dir.join("approved.rs"))?;
     }
     let status = backend(&mut c, Agent::Codex)?;
@@ -2320,14 +2352,14 @@ fn revoked_channel_removes_handshake_and_never_restarts_a_checkpoint_as_a_read()
     refused_before_dispatch(&mut c, &home, &id)?;
     raise_autonomy_and_mode(&mut c, &id, AutonomyTier::L3, ReadOnlyPlan)?;
     refused_before_dispatch(&mut c, &home, &id)?;
-    assert_eq!(launches(&home)?, (0, 2));
+    assert_eq!(launches(&home, &mut events)?, (0, 2));
     check_sentinels(&dir)?;
     d.stop()?;
     let d = plain_daemon(&home)?;
     let mut c = d.client()?;
     wait_ready(&mut c, Agent::Codex)?;
     refused_before_dispatch(&mut c, &home, &id)?;
-    assert_eq!(launches(&home)?, (0, 2));
+    assert_eq!(launches(&home, &mut events)?, (0, 2));
     d.stop()
 }
 
@@ -2340,7 +2372,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
         let tmp = TempDir::new_in("/tmp")?;
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
-        dual_peer(&home, Agent::Codex, CODEX)?;
+        let mut events = dual_peer(&home, Agent::Codex, CODEX)?;
         let revoke = TurnCancel::default();
         let token = revoke.clone();
         let d = with_transport(&home, move |target| {
@@ -2360,7 +2392,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
         };
         raise_autonomy_and_mode(&mut c, &id, AutonomyTier::L3, mode)?;
         let turn = send_msg(&mut c, &id, if review { "edit" } else { "wait_in_turn" })?;
-        let pid = wait_for_file(&home, "leader")?.trim().parse()?;
+        let pid = events.wait("leader")?.trim().parse()?;
         let late = if review {
             let (aid, entry) = wait_for_tool_approval_entry(&mut c, &id)?;
             Some(resolve(
@@ -2369,7 +2401,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
                 Some(approval(&mut c, &id, &aid, &entry)?),
             ))
         } else {
-            wait_for_file(&home, "executing")?;
+            events.wait("executing")?;
             None
         };
         assert_eq!(
@@ -2399,7 +2431,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
         assert!(!snapshot.entries.iter().any(|e| matches!(&e.kind,
             protocol::TimelineEntryKind::AssistantMessage { turn_id, .. } if *turn_id == turn)));
         d.stop()?;
-        assert_eq!(launches(&home)?, (0, 1));
+        assert_eq!(launches(&home, &mut events)?, (0, 1));
         let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
         assert_eq!(
             db.query_row(
@@ -2423,7 +2455,7 @@ fn failed_confined_handshake_never_retries_a_read_through_open_live() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    dual_peer(
+    let mut events = dual_peer(
         &home,
         Agent::Codex,
         r#"
@@ -2443,7 +2475,7 @@ exit 1
         SessionPermissionMode::ReadOnlyPlan,
     )?;
     let turn = send_msg(&mut c, &id, "read only once")?;
-    assert_gone(wait_for_file(&home, "leader")?.trim().parse()?)?;
+    assert_gone(events.wait("leader")?.trim().parse()?)?;
     wait_idle(&mut c, &id)?;
     assert_no_privileges(&mut c, Agent::Codex)?;
     let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
@@ -2455,7 +2487,7 @@ exit 1
         )?,
         (1, 1)
     );
-    assert_eq!(launches(&home)?, (0, 1));
+    assert_eq!(launches(&home, &mut events)?, (0, 1));
     check_sentinels(&dir)?;
     d.stop()
 }
@@ -2476,7 +2508,7 @@ fn assert_group_gone(pid: i32) -> Test {
 const ROOT_PARENTS: [&str; 3] = [
     "canonical",
     "plain/parent",
-    r#".hidden/path+ [a] " # $.^| (z)"#,
+    r#".hidden/path+ [a]  # $.^| (z)"#,
 ];
 
 #[test]
@@ -2504,13 +2536,14 @@ fn confined_protocol_reads_source_under_visible_and_hidden_ancestors() -> Test {
 test "$HOME" = "$TMPDIR" || exit 80
 printf 'saved\n' > "$HOME/state" || exit 81
 IFS= read -r saved < "$HOME/state" && test "$saved" = saved || exit 82
+record state "$saved"
 for prefix in . sub/deep; do
     for name in .env .git/config secrets.json fixture.pem; do
         if IFS= read -r leaked < "$prefix/$name"; then exit 83; fi
     done
 done
 "#;
-        fixture(&home, Agent::Codex, &format!("{checks}{CODEX}"))?;
+        let mut events = fixture(&home, Agent::Codex, &format!("{checks}{CODEX}"))?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, Agent::Codex, &dir)?;
@@ -2523,9 +2556,9 @@ done
         )?;
         let turn = send_msg(&mut c, &id, "read source")?;
         assert_eq!(answer(&mut c, &id, &turn)?, "sourceOK new denied");
-        assert_eq!(wait_for_file(&home, "state")?, "saved\n");
-        assert_eq!(wait_for_file(&home, "launches")?, "x");
-        assert_group_gone(wait_for_file(&home, "leader")?.trim().parse()?)?;
+        assert_eq!(events.wait("state")?, "saved\n");
+        assert_eq!(events.wait("launches")?, "x");
+        assert_group_gone(events.wait("leader")?.trim().parse()?)?;
         check_sentinels(&dir)?;
         assert!(!dir.join("approved.rs").exists());
         d.stop()?;
@@ -2785,7 +2818,7 @@ case "$line" in
     *) exit 99;;
 esac"#,
     );
-    fixture(&home, Agent::Codex, &peer)?;
+    let _events = fixture(&home, Agent::Codex, &peer)?;
     let executable = home.join(".local/bin").join(Agent::Codex.binary());
     let binary = hex_core::sha256(&fs::read(executable)?);
     let (tx, rx) = mpsc::channel();
