@@ -227,12 +227,8 @@ impl NativeRun {
             }
             policy(db, &lane)
         })?;
-        let home = self.binding.private_home.symlink_metadata()?;
-        require(
-            home.is_dir()
-                && home.mode() & 0o777 == 0o700
-                && (home.dev(), home.ino()) == self.home_identity,
-        )?;
+        self.anchor.verify(&self.rt.store.root)?;
+        self.private.verify()?;
         // Custom exclusion rules cannot be expressed by the static sandbox profile.
         require(matches!(
             self.root.shield()?.state(),
@@ -285,6 +281,19 @@ impl NativeHost for NativeRun {
         Ok(self.binding.clone())
     }
 
+    fn codex_relay_model(&self) -> agent::Result<Option<&str>> {
+        let Some(plan) = &self.channel.relay_plan else {
+            return Ok(None);
+        };
+        if !plan.started.load(Ordering::Acquire)
+            || !self.channel.current()
+            || plan.model.trim().is_empty()
+        {
+            return Err(Denied);
+        }
+        Ok(Some(&plan.model))
+    }
+
     fn redactor(&self) -> &core::SecretRedactor {
         &self.redactor
     }
@@ -317,6 +326,11 @@ impl NativeHost for NativeRun {
             self.parent.clone(),
             self.active.clone(),
         )?;
+        if binding.protocol == NativeProtocol::CodexAppServer
+            && self.codex_relay_model()?.is_some() != relay.is_some()
+        {
+            return Err(Denied);
+        }
         if let Some(handle) = relay.clone() {
             self.guard
                 .register_revoker(Box::new(move || handle.cancel()));
@@ -330,6 +344,9 @@ impl NativeHost for NativeRun {
             .map_err(|_| Denied)?;
         if self.binding()? != *binding || !self.channel.current() {
             return Err(Denied);
+        }
+        if relay.is_some() {
+            self.private.configured().map_err(|_| Denied)?;
         }
         sandbox.spawn().map_err(|_| agent::AgentError::Unavailable)
     }

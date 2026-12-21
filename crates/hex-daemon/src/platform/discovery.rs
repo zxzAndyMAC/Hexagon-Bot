@@ -952,9 +952,7 @@ impl AgentRef {
     }
 }
 
-/// Seatbelt profile for a canonical workspace. The ROOT parameter constrains
-/// the literal subtree. Skip only its ancestors in the sensitive-name match,
-/// so path text is never interpolated into a regular expression or SBPL.
+/// ROOT binds the workspace subtree. Strict parents get only literal metadata access.
 pub fn native_sandbox_policy(root: &Path) -> Result<String> {
     native_sandbox_policy_with_relay(root, None)
 }
@@ -963,14 +961,42 @@ pub fn native_sandbox_policy_with_relay(
     root: &Path,
     relay: Option<&hex_agent::live::inference_relay::Relay>,
 ) -> Result<String> {
+    native_launch_policy(root, None, relay)
+}
+
+/// Only the final PROGRAM, SCRIPT and INTERPRETER bindings participate in path lookup.
+pub fn native_launch_policy(
+    root: &Path,
+    roles: Option<[&Path; 3]>,
+    relay: Option<&hex_agent::live::inference_relay::Relay>,
+) -> Result<String> {
     let port = relay
         .map(|r| r.active_port())
         .transpose()
         .map_err(|_| Error::Denied)?;
-    sandbox_policy(root, port)
+    sandbox_policy(root, port, roles)
 }
 
-fn sandbox_policy(root: &Path, relay_port: Option<u16>) -> Result<String> {
+fn checked_parent(path: &Path) -> Result<&Path> {
+    let parent = path.parent().ok_or(Error::Denied)?;
+    let depth = parent.components().skip(1).count();
+    let text = path.to_str().ok_or(Error::Denied)?;
+    if depth > 64
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | '\u{2028}' | '\u{2029}'))
+        || path.canonicalize()?.as_os_str() != path.as_os_str()
+    {
+        return Err(Error::Denied);
+    }
+    Ok(parent)
+}
+
+fn sandbox_policy(
+    root: &Path,
+    relay_port: Option<u16>,
+    roles: Option<[&Path; 3]>,
+) -> Result<String> {
     let network = match relay_port {
         None => String::new(),
         Some(port @ 1024..) => {
@@ -978,18 +1004,38 @@ fn sandbox_policy(root: &Path, relay_port: Option<u16>) -> Result<String> {
         }
         Some(_) => return Err(Error::Denied),
     };
-    let parent = root.parent().ok_or(Error::Denied)?;
-    if root.canonicalize()?.as_os_str() != root.as_os_str() || !root.is_dir() {
+    let parent = checked_parent(root)?;
+    if Path::new("/private/tmp").starts_with(root) || !root.is_dir() {
         return Err(Error::Denied);
     }
+    let mut seen = HashSet::from(["/", "/private", "/private/tmp"]);
+    let mut metadata = String::new();
+    let mut parents = vec![parent];
+    for file in roles.into_iter().flatten() {
+        let dir = checked_parent(file)?;
+        if !file.is_file() {
+            return Err(Error::Denied);
+        }
+        parents.push(dir);
+    }
+    for dir in parents {
+        for path in dir.ancestors() {
+            let path = path.to_str().ok_or(Error::Denied)?;
+            if seen.insert(path) {
+                metadata.push_str(&format!(
+                    r#" (allow file-read-metadata (literal "{path}"))"#
+                ));
+            }
+        }
+    }
     let ancestors = "/[^/]+".repeat(parent.components().skip(1).count());
-    // dyld needs the root vnode itself during cache discovery, never its subtree.
     Ok(format!(
         r#"(version 1)
             (deny default)
             (allow process-exec (literal (param "PROGRAM")) (literal (param "INTERPRETER")))
             (allow file-read-data (literal "/"))
             (allow file-read-metadata (literal "/") (subpath (param "ROOT")))
+            (allow file-read-metadata (literal "/private") (literal "/private/tmp")){metadata}
             (allow file-read* file-map-executable
                 (literal (param "PROGRAM")) (literal (param "SCRIPT")) (literal (param "INTERPRETER"))
                 (subpath "/usr/lib") (subpath "/System/Library")
@@ -1002,6 +1048,17 @@ fn sandbox_policy(root: &Path, relay_port: Option<u16>) -> Result<String> {
             (allow file-read* file-write* (subpath (param "PRIVATE")))
             (allow sysctl-read){network}"#
     ))
+}
+
+// Only this pinned build was measured. Shared objects are not preference domains.
+const CODEX_0_177_4_SHA256: &str =
+    "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53";
+
+fn codex_sync_rules() -> String {
+    let uid = nix::unistd::geteuid().as_raw();
+    format!(
+        r#" (allow file-read-metadata (literal "/etc")) (allow ipc-posix-shm-read-data (ipc-posix-name "apple.cfprefs.{uid}v1")) (allow ipc-posix-shm-read-data (ipc-posix-name "apple.cfprefs.daemonv1")) (allow mach-lookup (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent"))"#
+    )
 }
 
 // Even approved native operations are committed by the daemon. A CLI can
@@ -1077,10 +1134,24 @@ impl AgentRef {
             } else {
                 return Err(Denied);
             };
-        if interpreter.canonicalize()? != interpreter {
-            return Err(Denied);
+        let mut policy = native_launch_policy(
+            &binding.root,
+            Some([program, script.as_path(), interpreter]),
+            relay,
+        )?;
+        let codex_sync = relay.is_some()
+            && self.agent() == Agent::Codex
+            && binding.protocol == hex_agent::live::NativeProtocol::CodexAppServer
+            && self.trust_tier() == TrustTier::SignedMachO
+            && self.verified_node().is_none()
+            && binding.binary.to_hex() == CODEX_0_177_4_SHA256
+            && cmd
+                .get_args()
+                .take(3)
+                .eq(["app-server", "--listen", "stdio://"].map(OsStr::new));
+        if codex_sync {
+            policy.push_str(&codex_sync_rules());
         }
-        let policy = native_sandbox_policy_with_relay(&binding.root, relay)?;
         let mut sandbox = Command::new("/usr/bin/sandbox-exec");
         for (name, path) in [
             ("PROGRAM", program),
@@ -1111,10 +1182,21 @@ impl AgentRef {
         if binding.protocol == hex_agent::live::NativeProtocol::ClaudeStream {
             sandbox.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
+        if binding.protocol == hex_agent::live::NativeProtocol::CodexAppServer {
+            sandbox.env("CODEX_HOME", binding.private_home.join(".codex"));
+        }
         if let Some(relay) = relay {
             relay
                 .configure(&mut sandbox, &binding.private_home)
                 .map_err(|_| Denied)?;
+            // Only the Codex relay configurator supplies this key after env_clear.
+            if codex_sync
+                && !sandbox.get_envs().any(|(key, value)| {
+                    key == "HEX_RELAY_TOKEN" && value.is_some_and(|v| !v.is_empty())
+                })
+            {
+                return Err(Denied);
+            }
         }
         Ok(sandbox)
     }
@@ -1170,7 +1252,11 @@ fn agy_confined_offline_observation() -> std::result::Result<(), Box<dyn std::er
     }
     let mut child = cmd
         .arg("-p")
-        .arg(sandbox_policy(&root, Some(addr.port()))?)
+        .arg(sandbox_policy(
+            &root,
+            Some(addr.port()),
+            Some([program.as_path(); 3]),
+        )?)
         .arg(program)
         .args(["acp", "--sandbox", "--no-server", "--cloud_code_endpoint"])
         .arg(format!("http://{addr}"))
@@ -1265,4 +1351,10 @@ fn agy_confined_offline_observation() -> std::result::Result<(), Box<dyn std::er
         "Agy offline probe: {outcome}. Lease denied."
     )?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn relay_contract_codex_metadata_ab() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    super::relay_contract::codex_ab(AgentRef::confined)
 }

@@ -52,8 +52,8 @@ macro_rules! tier1 {
         use super::{
             A, AppKey, Arc, C, CODEX, Client, ErrorKind, HostServices, Instant, Ipv4Addr, KEY,
             NativeProtocol, Path, PathBuf, Q, R, Request, SessionId, TcpListener, TcpStream, Test,
-            TurnId, Uuid, WAIT, Write, command, directory, fs, load_session, query, relay_port,
-            thread, upstream,
+            TurnId, Uuid, WAIT, Write, command, directory, fs, load_session, peer_request, query,
+            thread,
         };
         use crate::{
             Error,
@@ -654,7 +654,11 @@ macro_rules! tier1 {
         }
 
         fn roundtrip(change: Change) -> Test {
+            if super::isolated(None)? {
+                return Ok(());
+            }
             let lab = Lab::new()?;
+            let listeners = super::Listeners::baseline(&lab.up, None)?;
             let bin = lab.home.join(".local/bin/codex");
             fs::write(&bin, CODEX)?;
             fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
@@ -669,8 +673,11 @@ macro_rules! tier1 {
                 let until = Instant::now() + WAIT;
                 lab.up.set_nonblocking(true)?;
                 if approved {
-                    let mut request = upstream(&lab.up)?;
-                    let (relay, lease) = held.recv_timeout(WAIT)?;
+                    let (mut request, peer) = peer_request(&lab.up)?;
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    let (relay, lease) = held.recv_timeout(remaining)?;
+                    assert_eq!(relay.active_port()?, peer.port);
+                    listeners.live(peer.port, until)?;
                     assert!(lease.current() && !lease.revoked.is_cancelled());
                     assert!(lease.expires > until);
                     assert_eq!(lease.target.binary, hex_core::sha256(CODEX.as_bytes()));
@@ -689,21 +696,10 @@ macro_rules! tier1 {
                         };
                         assert!(active.turn_id == turn && active.state == TurnState::Streaming);
                         let port = relay.active_port()?;
-                        let mut ports = vec![];
-                        for entry in fs::read_dir(&lab.run)? {
-                            let entry = entry?;
-                            if entry.file_name().as_encoded_bytes().starts_with(b"native-")
-                                && entry.file_type()?.is_dir()
-                            {
-                                let file = entry.path().join(".codex/config.toml");
-                                let config = fs::read_to_string(file)?;
-                                assert!(!config.contains(KEY));
-                                ports.push(relay_port(&config)?);
-                            }
-                        }
-                        assert_eq!(ports, [port]);
+                        assert_eq!(peer.port, port);
                         let addr = (Ipv4Addr::LOCALHOST, port).into();
-                        let witness = TcpStream::connect_timeout(&addr, WAIT)?;
+                        let remaining = until.saturating_duration_since(Instant::now());
+                        let witness = TcpStream::connect_timeout(&addr, remaining)?;
                         for peer in [&request, &witness] {
                             peer.set_nonblocking(true)?;
                             assert!(matches!(
@@ -719,11 +715,7 @@ macro_rules! tier1 {
                             peer.set_read_timeout(Some(remaining))?;
                             assert_eq!(peer.peek(&mut [0])?, 0);
                         }
-                        let remaining = until.saturating_duration_since(Instant::now());
-                        assert!(matches!(
-                            TcpStream::connect_timeout(&addr, remaining),
-                            Err(e) if e.kind() == ErrorKind::ConnectionRefused
-                        ));
+                        listeners.closed(until)?;
                         assert!(Instant::now() < until && until < lease.expires);
                         assert!(matches!(
                             lab.up.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock
@@ -740,6 +732,9 @@ macro_rules! tier1 {
                         })?;
                         // The listener has already closed while this strong reference survives.
                         assert_eq!(relay.port(), port);
+                        peer.reaped(until)?;
+                        listeners.closed(until)?;
+                        assert_eq!(super::pending_connections(&lab.up)?, 0);
                         drop(relay);
                         return Ok(());
                     }
@@ -764,6 +759,7 @@ macro_rules! tier1 {
                     thread::yield_now();
                 }
                 assert!(held.try_recv().is_err());
+                listeners.closed(until)?;
                 assert!(matches!(lab.up.accept(), Err(e) if e.kind() == ErrorKind::WouldBlock));
                 Ok(())
             })?;

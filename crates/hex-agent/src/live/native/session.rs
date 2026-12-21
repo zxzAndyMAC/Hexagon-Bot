@@ -101,6 +101,10 @@ pub struct NativeReceipt {
 pub trait NativeHost: Sync {
     /// Recheck CheckedRoot, all ancestor ceilings, capabilities and generation.
     fn binding(&self) -> Result<NativeBinding>;
+    /// None is reserved for hosts without a Codex inference relay.
+    fn codex_relay_model(&self) -> Result<Option<&str>> {
+        Ok(None)
+    }
     fn redactor(&self) -> &SecretRedactor;
     /// Exclusive registration before launch. Reject quarantined generations.
     fn register(&self, binding: &NativeBinding, cancel: &TurnCancel) -> Result<()>;

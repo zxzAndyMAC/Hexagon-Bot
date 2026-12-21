@@ -34,6 +34,33 @@ fn sandbox(binding: &NativeBinding) -> Value {
     }
 }
 
+const RELAY_PROVIDER: &str = "hex_relay";
+
+fn verify_relay_thread(binding: &NativeBinding, model: &str, result: &Value) -> Result<()> {
+    let policy = &result["sandbox"];
+    let expected = sandbox(binding);
+    let root = binding.root.to_str().ok_or(Stale)?;
+    if model.trim().is_empty()
+        || result["model"].as_str() != Some(model)
+        || result["modelProvider"] != RELAY_PROVIDER
+        || result["cwd"].as_str() != Some(root)
+        || result["approvalPolicy"] != approval(binding.mode())
+        || !policy.is_object()
+        || expected
+            .as_object()
+            .ok_or(Stale)?
+            .iter()
+            .any(|(key, value)| policy.get(key) != Some(value))
+        || (binding.mode() == Mode::ReadOnlyPlan
+            && policy
+                .get("writableRoots")
+                .is_some_and(|roots| !roots.as_array().is_some_and(Vec::is_empty)))
+    {
+        return Err(Stale);
+    }
+    Ok(())
+}
+
 fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
@@ -49,6 +76,11 @@ impl<H: NativeHost> Run<'_, H> {
     async fn response(&mut self, id: u64) -> Result<Value> {
         loop {
             let mut v = self.read().await?;
+            if matches!(v["method"].as_str(), Some("configWarning" | "error"))
+                && self.host().codex_relay_model()?.is_some()
+            {
+                return Err(Stale);
+            }
             if v.get("method").is_some() {
                 if v.get("id").is_some() {
                     self.send(
@@ -91,6 +123,9 @@ impl<H: NativeHost> Run<'_, H> {
         let rpc = self.request(method, params).await?;
         let result = self.response(rpc).await?;
         let id = identifier(&result["thread"]["id"])?;
+        if let Some(model) = self.host().codex_relay_model()? {
+            verify_relay_thread(self.binding(), model, &result)?;
+        }
         let policy = &result["sandbox"];
         if resume.is_some_and(|expected| expected != id)
             || result
@@ -276,8 +311,8 @@ pub(super) fn relay(
         .map_err(|_| Denied)?;
     let config = format!(
         r#"model = "{}"
-model_provider = "hex_relay"
-[model_providers.hex_relay]
+model_provider = "{RELAY_PROVIDER}"
+[model_providers.{RELAY_PROVIDER}]
 name = "Hexagon"
 base_url = "{url}/v1"
 wire_api = "responses"
