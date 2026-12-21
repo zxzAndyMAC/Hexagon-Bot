@@ -1,4 +1,8 @@
 use super::*;
+use crate::platform::{
+    Agent,
+    relay_authority::{self, RelayAuthority, Snapshot},
+};
 mod target;
 use target::Target;
 mod generation;
@@ -11,6 +15,7 @@ pub(super) use minimal::{events, minimal_binding};
 pub(super) use warning::spend_warning;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
+    relay_authority::ensure_schema(db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS services(id TEXT PRIMARY KEY, body TEXT NOT NULL, key_ref TEXT);
         CREATE TABLE IF NOT EXISTS service_models(service TEXT NOT NULL, model TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(service,model));
         CREATE TABLE IF NOT EXISTS route_bindings(service TEXT NOT NULL, model TEXT NOT NULL, backend TEXT UNIQUE NOT NULL, PRIMARY KEY(service,model));
@@ -368,6 +373,11 @@ record!(ServicePool, ServiceId, service);
 record!(ServiceChangedEvent, ServiceId, service_id);
 fn publish(db: &Connection, v: &ServiceView, kind: ServiceChangeKind) -> Result<()> {
     let deleted = kind == ServiceChangeKind::Deleted;
+    if deleted || !v.enabled || kind == ServiceChangeKind::Updated {
+        relay_authority::revoke_service(db, v.id.as_str(), None, now()?.get())?;
+    } else if let ServiceTestState::Verified { model_id, .. } = &v.test_state {
+        relay_authority::revoke_service(db, v.id.as_str(), Some(model_id), now()?.get())?;
+    }
     if deleted || !matches!(v.test_state, ServiceTestState::Verified { .. }) {
         minimal::invalidate(db, &v.id)?;
     }
@@ -543,6 +553,58 @@ fn probe(k: &Kernel, s: &Session, id: String, model: Option<String>) -> Result<A
     t.checkpoint(k, s, &id, None, Some(state))?;
     Ok(A::ServiceTested { result })
 }
+fn relay_snapshot(db: &Connection) -> Result<Snapshot> {
+    relay_authority::load(db, |db, body| {
+        let view = minimal::project(db, decode(body)?)?;
+        let family = api(view.protocol)?;
+        Ok((view, family))
+    })
+}
+
+pub(in crate::transport) fn load_relay_authority(
+    store: &Store,
+    providers: Providers,
+) -> Result<RelayAuthority> {
+    let snapshot = store.db.call(|db| relay_snapshot(db))?;
+    Ok(RelayAuthority::new(snapshot, move |binding| {
+        let id = BackendId::new(&binding.backend);
+        providers.dynamic()
+            && providers.route(&id).is_some_and(|route| {
+                route.api == binding.api
+                    && route.model == binding.model
+                    && route.cache_key_endpoint() == Some(binding.endpoint.as_str())
+                    && providers.valid_now(&id).is_ok()
+            })
+    }))
+}
+
+pub(in crate::transport) fn change_binding(
+    k: &Kernel,
+    agent: Agent,
+    approval: Option<(ServiceView, String)>,
+) -> Result<()> {
+    let authority = k.relay_authority.clone();
+    k.store.db.call(move |db| {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some((view, model)) = &approval {
+            require(get(&tx, &view.id)? == *view)?;
+            require(
+                matches!(&view.test_state, ServiceTestState::Verified { model_id, .. }
+                if model_id == model),
+            )?;
+        }
+        let pair = approval.as_ref().map(|(v, m)| (v, m.as_str()));
+        relay_authority::set_binding(&tx, agent, pair, now()?.get())?;
+        let next = relay_snapshot(&tx)?;
+        if approval.is_some() && !authority.available(&next, agent) {
+            return Err(Error::Denied);
+        }
+        authority.publish(next, || Ok(tx.commit()?))
+    })?;
+    k.changes.notify();
+    Ok(())
+}
+
 fn publish_routes<T>(
     cache: &Mutex<DiscoveryCache>,
     commit: impl FnOnce() -> Result<T>,
@@ -557,11 +619,12 @@ fn write<T: Send + 'static>(
     f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let providers = k.providers.clone();
+    let authority = k.relay_authority.clone();
     let value = publish_routes(&k.backends, || {
         k.store.db.call(move |db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let result = f(&tx)?;
-            providers.commit(tx)?;
+            authority.publish(relay_snapshot(&tx)?, || providers.commit(tx))?;
             Ok(result)
         })
     })?;
@@ -865,6 +928,18 @@ pub(super) fn routes(
     }
     Ok(routes)
 }
+#[cfg(all(test, target_os = "macos"))]
+impl crate::transport::RelayControl {
+    // Supply only the catalog result normally fetched from a paid upstream.
+    pub(crate) fn replace_draft_model(&self, id: &ServiceDraftId) -> Result<()> {
+        let kernel = self.0.upgrade().ok_or(Error::Stopped)?;
+        let mut drafts = kernel.drafts.lock().map_err(|_| Error::Stopped)?;
+        let draft = drafts.get_mut(id.as_str()).ok_or(Error::Invalid)?;
+        draft.models = vec![turns::selection::descriptor("replacement".into())];
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

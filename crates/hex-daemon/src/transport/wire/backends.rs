@@ -450,10 +450,21 @@ impl Kernel {
             Some(_) => (None, None),
             None => {
                 let kernel = Arc::downgrade(self);
-                let source =
-                    platform::relay_issuer::default_source(&self.store.root, move |t, g| {
-                        kernel.upgrade()?.relay_plan(t, g)
-                    });
+                let host = kernel.clone();
+                #[cfg(all(test, target_os = "macos"))]
+                let fixture = crate::transport::relay_fixture::UPSTREAM.take();
+                let source = platform::relay_issuer::default_source(
+                    &self.store.root,
+                    move |t| host.upgrade()?.relay_authority.authorize(t),
+                    move |t, g| {
+                        let plan = kernel.upgrade()?.relay_plan(t, g)?;
+                        #[cfg(all(test, target_os = "macos"))]
+                        if let Some(peer) = &fixture {
+                            return peer.redirect(&kernel, g, plan);
+                        }
+                        Some(plan)
+                    },
+                );
                 (Some(source), None)
             }
         };
@@ -1216,5 +1227,25 @@ impl Kernel {
             b.orthogonal.auth = AuthState::Configured;
             b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl crate::transport::RelayControl {
+    // Reproduce a probe observing the rename gap without racing the timer.
+    pub(crate) fn cache_missing(&self, agent: Agent) -> Result<()> {
+        let kernel = self.0.upgrade().ok_or(Error::Stopped)?;
+        let mut cache = kernel.backends.lock().map_err(|_| Error::Stopped)?;
+        let row = cache
+            .list
+            .iter_mut()
+            .find(|b| b.display_name == agent.binary())
+            .ok_or(Error::Invalid)?;
+        let id = row.backend_id.clone();
+        row.orthogonal.installation = InstallationState::Missing;
+        cache.live.remove(&id);
+        cache.snapshots.remove(&id);
+        cache.candidates.insert(id, vec![]);
+        Ok(())
     }
 }

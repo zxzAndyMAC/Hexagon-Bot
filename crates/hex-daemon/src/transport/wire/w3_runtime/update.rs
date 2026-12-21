@@ -685,6 +685,7 @@ pub(super) fn confirm(
             fs::remove_file(&old)?;
             sync_dirs()?;
             require(identity(&r.destination)? == r.original)?;
+            *k.backends.lock().map_err(|_| Error::Stopped)? = Default::default();
             rolled_back = true;
             let _ = fs::remove_dir(&backup);
             return Err(e);

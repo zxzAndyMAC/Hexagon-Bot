@@ -14,6 +14,7 @@ pub use discovery::*;
 pub mod probe;
 pub mod probe_cache;
 mod process;
+pub(crate) mod relay_authority;
 pub mod relay_issuer;
 mod startup;
 use crate::auth::{AuthGate, Authorized, Op, Session};
@@ -47,6 +48,12 @@ pub use secrets::*;
 mod relay_contract {
     use crate as hex_daemon;
     include!("../../tests/ade_p0_inference_relay.rs");
+
+    mod tier1 {
+        use crate as hex_daemon;
+        include!("../../tests/ade_p0_tier1_grant_wire.rs");
+        tier1!(host);
+    }
 
     impl ServiceGrant {
         pub(crate) fn offline_plan(

@@ -426,6 +426,7 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "services",
         "service_models",
         "route_bindings",
+        "native_relay_bindings",
         "background_utility_route",
         "w3_context",
         "w3_plans",
