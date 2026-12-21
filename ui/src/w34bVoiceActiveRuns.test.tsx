@@ -14,7 +14,7 @@ import { VoiceInputTab } from './components/settings/VoiceInputTab'
 import { SidebarSessionsList } from './components/shell/SidebarSessionsList'
 import { GroupTasksDrawer } from './components/chat/GroupTasksDrawer'
 import { SidebarFooterDock } from './components/shell/SidebarFooterDock'
-import { parseVoiceHotwordsInput } from './stores/voiceSlice'
+import { CLOUD_STT_ENGINES, parseVoiceHotwordsInput, trackForSttEngine } from './stores/voiceSlice'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -375,6 +375,57 @@ describe('W34B Module 1: Dual-Track Voice STT (5-state Composer loop + VoiceInpu
     const parsed = parseVoiceHotwordsInput(raw60)
     expect(parsed).toHaveLength(50)
     expect(parsed.filter((w) => w === 'Hexagon')).toHaveLength(1)
+  })
+
+  it('pairs doubao_asr exhaustively across cloud helpers, bridge validation, settings tab, and mic tooltip', async () => {
+    expect(CLOUD_STT_ENGINES.has('doubao_asr')).toBe(true)
+    expect(trackForSttEngine('doubao_asr')).toBe('cloud')
+
+    const bridge: TauriBridge = {
+      invoke: async <T,>(cmd: string): Promise<T> => {
+        if (cmd === 'hex_voice_stop_and_transcribe') {
+          return {
+            raw_text: 'doubao ok',
+            polished_text: null,
+            used_polish: false,
+            fallback_reason: null,
+            engine_id: 'doubao_asr',
+            duration_ms: 900,
+            latency_ms: 110,
+          } as T
+        }
+        return undefined as T
+      },
+      listen: async () => () => {},
+    }
+    const transport = new TauriTransport(bridge)
+    const tx = await transport.stopAndTranscribeVoice({
+      sessionId: 'sess-doubao',
+      engineId: 'doubao_asr',
+      aiPolish: false,
+    })
+    expect(tx.engine_id).toBe('doubao_asr')
+    await transport.dispose()
+
+    await renderNode(<VoiceInputTab />)
+    await flush()
+    const cloudCard = container!.querySelector<HTMLButtonElement>('[data-voice-track-card="cloud"]')!
+    await act(async () => {
+      cloudCard.click()
+    })
+    const doubaoBtn = container!.querySelector<HTMLButtonElement>('[data-voice-engine-select="doubao_asr"]')
+    expect(doubaoBtn).not.toBeNull()
+    await act(async () => {
+      doubaoBtn!.click()
+    })
+    expect(useAppStore.getState().appSettings.voice?.active_engine).toBe('doubao_asr')
+
+    const sid = useAppStore.getState().sessions[0].session_id
+    const { node } = renderComposer(sid)
+    await renderNode(node)
+    const micBtn = container!.querySelector<HTMLButtonElement>('[data-voice-mic-btn]')!
+    expect(micBtn.getAttribute('title')).not.toContain('doubao_asr')
+    expect(micBtn.getAttribute('title')).toContain('Doubao ASR')
   })
 })
 

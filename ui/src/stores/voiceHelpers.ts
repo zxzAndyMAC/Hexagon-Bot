@@ -82,6 +82,7 @@ export const CLOUD_STT_ENGINES = new Set<SttEngineId>([
   'groq_whisper_turbo',
   'bailian_asr',
   'open_ai_transcribe',
+  'doubao_asr',
 ])
 
 export function trackForSttEngine(engineId: SttEngineId): VoiceTrack {

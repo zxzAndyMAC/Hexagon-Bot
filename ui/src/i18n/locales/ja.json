@@ -1432,6 +1432,8 @@
     "modelAppleSpeechDesc": "macOS 26+ 標準オンデバイスエンジン（ダウンロード不要）。",
     "modelBailianCloudTitle": "Alibaba Bailian ASR",
     "modelBailianCloudDesc": "低コスト（~$0.015/h）の多言語クラウド音声認識。",
+    "modelDoubaoCloudTitle": "Volcengine Doubao ASR",
+    "modelDoubaoCloudDesc": "Volcengine OpenSpeech V3 による高精度クラウド音声認識。",
     "modelNotInstalled": "未ダウンロード",
     "modelReady": "準備完了",
     "downloadAndVerify": "ダウンロード＆検証（{{size}}）",

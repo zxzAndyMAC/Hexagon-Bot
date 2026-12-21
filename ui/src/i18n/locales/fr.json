@@ -1432,6 +1432,8 @@
     "modelAppleSpeechDesc": "Moteur natif macOS 26+ sans téléchargement.",
     "modelBailianCloudTitle": "Alibaba Bailian ASR",
     "modelBailianCloudDesc": "ASR cloud économique (~0,015 $/h) CN/EN.",
+    "modelDoubaoCloudTitle": "Volcengine Doubao ASR",
+    "modelDoubaoCloudDesc": "Reconnaissance vocale cloud haute précision via Volcengine OpenSpeech V3.",
     "modelNotInstalled": "Non téléchargé",
     "modelReady": "Prêt",
     "downloadAndVerify": "Télécharger ({{size}})",

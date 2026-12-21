@@ -1432,6 +1432,8 @@
     "modelAppleSpeechDesc": "macOS 26+ 系统原生端侧识别，零下载即用。",
     "modelBailianCloudTitle": "阿里云百炼 ASR",
     "modelBailianCloudDesc": "高性价比（~$0.015/h）中英混说云端识别。",
+    "modelDoubaoCloudTitle": "火山引擎豆包 ASR",
+    "modelDoubaoCloudDesc": "基于火山引擎 OpenSpeech V3 的高精度云端语音识别。",
     "modelNotInstalled": "未下载",
     "modelReady": "已就绪",
     "downloadAndVerify": "下载并校验（{{size}}）",

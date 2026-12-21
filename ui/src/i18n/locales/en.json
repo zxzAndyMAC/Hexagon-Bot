@@ -1432,6 +1432,8 @@
     "modelAppleSpeechDesc": "Built-in macOS 26+ on-device engine with zero model download.",
     "modelBailianCloudTitle": "Alibaba Bailian ASR",
     "modelBailianCloudDesc": "Low-cost (~$0.015/h) CN/EN mixed cloud speech recognition.",
+    "modelDoubaoCloudTitle": "Volcengine Doubao ASR",
+    "modelDoubaoCloudDesc": "High-accuracy cloud speech recognition via Volcengine OpenSpeech V3.",
     "modelNotInstalled": "Not downloaded",
     "modelReady": "Ready",
     "downloadAndVerify": "Download & verify ({{size}})",
