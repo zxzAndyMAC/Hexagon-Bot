@@ -85,6 +85,13 @@ const CLOUD_ENGINES: CloudEngineMeta[] = [
     descKey: 'voice.modelOpenAiCloudDesc',
     providerMatchTokens: ['openai', 'open-ai'],
   },
+  {
+    engineId: 'doubao_asr',
+    iconKey: 'volcengine',
+    titleKey: 'voice.modelDoubaoCloudTitle',
+    descKey: 'voice.modelDoubaoCloudDesc',
+    providerMatchTokens: ['volcengine', 'doubao'],
+  },
 ]
 
 function hasConfiguredCloudKey(services: ServiceView[], tokens: string[]): boolean {

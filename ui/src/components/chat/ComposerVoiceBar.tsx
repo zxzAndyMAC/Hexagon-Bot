@@ -24,6 +24,7 @@ const ENGINE_TITLE_KEY: Record<SttEngineId, string> = {
   groq_whisper_turbo: 'voice.modelGroqCloudTitle',
   bailian_asr: 'voice.modelBailianCloudTitle',
   open_ai_transcribe: 'voice.modelOpenAiCloudTitle',
+  doubao_asr: 'voice.modelDoubaoCloudTitle',
 }
 
 function formatVoiceTimer(elapsedMs: number): string {

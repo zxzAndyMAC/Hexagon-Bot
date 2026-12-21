@@ -88,6 +88,15 @@ function makeInitialSttModels(): SttModelStatus[] {
       idle_unload_in_secs: null,
       available_on_host: true,
     },
+    {
+      engine_id: 'doubao_asr',
+      display_name: 'Volcengine Doubao ASR',
+      approx_bytes: 0,
+      phase: { kind: 'ready', installed_bytes: 0 },
+      worker_warm: false,
+      idle_unload_in_secs: null,
+      available_on_host: true,
+    },
   ]
 }
 
