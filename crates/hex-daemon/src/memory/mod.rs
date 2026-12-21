@@ -6,7 +6,17 @@ pub struct MemoryScope {
 }
 use crate::{Error, Result};
 use ring::digest::{SHA256, digest};
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, process::Command};
+use std::{
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+mod scope_cache;
+
+static GIT_SPAWN_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkspaceScope {
@@ -25,6 +35,11 @@ pub(crate) fn path_digest(path: &Path) -> Result<hex_core::ContentDigest> {
 }
 
 impl WorkspaceScope {
+    #[doc(hidden)]
+    pub fn git_spawn_count() -> u64 {
+        GIT_SPAWN_COUNT.load(Ordering::Relaxed)
+    }
+
     pub fn resolve(cwd: Option<&Path>) -> Result<Self> {
         let Some(cwd) = cwd else {
             return Ok(Self::Unbound);
@@ -36,6 +51,14 @@ impl WorkspaceScope {
         if !root.is_dir() {
             return Err(Error::Invalid);
         }
+        if let Some(cached) = scope_cache::lookup(&root) {
+            return Ok(cached);
+        }
+        if scope_cache::is_definitely_non_git(&root) {
+            return Ok(Self::Directory(*path_digest(&root)?.as_bytes()));
+        }
+        let cached_at = std::time::SystemTime::now();
+        GIT_SPAWN_COUNT.fetch_add(1, Ordering::Relaxed);
         let mut child = Command::new("/usr/bin/git")
             .env_clear()
             .env("LC_ALL", "C")
@@ -59,6 +82,7 @@ impl WorkspaceScope {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    scope_cache::evict(&root);
                     return Err(Error::Timeout);
                 }
             }
@@ -73,7 +97,10 @@ impl WorkspaceScope {
                     marker = Some((candidate, meta));
                     break;
                 }
-                _ => return Err(Error::Invalid),
+                _ => {
+                    scope_cache::evict(&root);
+                    return Err(Error::Invalid);
+                }
             }
         }
         if out.status.success() {
@@ -90,18 +117,27 @@ impl WorkspaceScope {
             let git = next()?;
             if !common.is_dir() || !git.is_dir() || paths.next().is_some() || !out.stderr.is_empty()
             {
+                scope_cache::evict(&root);
                 return Err(Error::Invalid);
             }
             // Git can silently skip an empty nested .git and discover a
             // parent instead. Gitfiles (linked trees) are resolved by Git.
-            if let Some((marker, meta)) = marker
+            if let Some((marker_path, meta)) = &marker
                 && meta.is_dir()
-                && marker.canonicalize()? != git
+                && marker_path.canonicalize()? != git
             {
+                scope_cache::evict(&root);
                 return Err(Error::Invalid);
             }
-            return Ok(Self::GitRepo(*path_digest(&common)?.as_bytes()));
+            let digest = *path_digest(&common)?.as_bytes();
+            if let Some((marker_path, _)) = &marker {
+                scope_cache::store(&root, marker_path, &git, &common, digest, cached_at);
+            } else {
+                scope_cache::evict(&root);
+            }
+            return Ok(Self::GitRepo(digest));
         }
+        scope_cache::evict(&root);
         // "not a git repository: <path>" also describes a broken gitfile.
         // A dangling or empty .git can even produce the ordinary miss.
         let miss = out.stderr == b"fatal: not a git repository (or any of the parent directories): .git\n"

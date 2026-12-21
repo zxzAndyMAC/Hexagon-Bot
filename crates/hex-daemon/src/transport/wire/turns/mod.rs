@@ -63,6 +63,7 @@ pub(in crate::transport) struct Engine {
     cancel_table: live::CancelTable,
     approvals: live::tools::LiveApprovalBroker,
     acp_capabilities: live::steer::AcpCapabilityRegistry,
+    drain_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     queue: Option<std::sync::Arc<mpsc::SyncSender<Job>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
@@ -105,9 +106,27 @@ fn drain_speculative_outbox(store: &Store, worker_id: &str, max_jobs: usize) {
     for _ in 0..max_jobs {
         let Ok(ts) = now() else { break };
         let wid = worker_id.to_owned();
+        let now_ms = ts.get();
         let drained = store
             .db
-            .write(move |db| context::speculative::drain_next_in_tx(db, &wid, ts.get(), 4))
+            .call(move |db| {
+                let has_work: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM daemon_outbox
+                            WHERE (state='queued' AND lane='speculative_compact')
+                               OR (state='leased' AND lease_expires_at_ms <= ?1)
+                        )",
+                    )?
+                    .query_row([now_ms as i64], |r| r.get(0))?;
+                if !has_work {
+                    return Ok(false);
+                }
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let done = context::speculative::drain_next_in_tx(&tx, &wid, now_ms, 4)?;
+                tx.commit()?;
+                Ok(done)
+            })
             .unwrap_or(false);
         if !drained {
             break;
@@ -161,6 +180,8 @@ impl Engine {
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let tx = std::sync::Arc::new(tx);
         let relay = std::sync::Arc::downgrade(&tx);
+        let drain_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_drain_pending = std::sync::Arc::clone(&drain_pending);
         let worker = thread::Builder::new()
             .name("offline-driver".into())
             .spawn(move || {
@@ -183,6 +204,7 @@ impl Engine {
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(Job::DrainOutbox) => {
+                            worker_drain_pending.store(false, std::sync::atomic::Ordering::Release);
                             running.collect();
                             if lanes.is_empty()
                                 && !worker_cancel_ref.has_active()
@@ -374,13 +396,20 @@ impl Engine {
             cancel_table,
             approvals,
             acp_capabilities,
+            drain_pending,
             queue: Some(tx),
             worker: Some(worker),
         })
     }
     pub(super) fn wake_outbox(&self) {
-        if let Some(q) = &self.queue {
-            let _ = q.try_send(Job::DrainOutbox);
+        if let Some(q) = &self.queue
+            && !self
+                .drain_pending
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            && q.try_send(Job::DrainOutbox).is_err()
+        {
+            self.drain_pending
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
     pub(super) fn push_patrol_fyi(

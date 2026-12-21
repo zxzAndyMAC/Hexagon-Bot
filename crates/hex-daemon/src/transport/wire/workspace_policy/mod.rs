@@ -10,9 +10,20 @@ use nix::{
     fcntl::{AtFlags, OFlag, openat},
     sys::stat::{Mode, SFlag, fstatat},
 };
-use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
+mod cache;
 mod instructions;
+pub(in crate::transport::wire) use cache::{
+    FastSessionInstructions, evict_session as evict_session_hint,
+    try_fast as try_fast_session_instructions,
+};
 use instructions::discover_instructions;
 
 const MAX_SCAN_DEPTH: usize = 6;
@@ -69,12 +80,12 @@ pub(super) fn load_shield_at_dir(root_fd: &File) -> PrivacyShield {
     }
 }
 
-pub(super) fn open_scope_root(
+fn open_scope_root_meta(
     k: &Kernel,
     s: &Session,
     session_id: &SessionId,
     scope: &WorkspaceScopeId,
-) -> Result<(File, PrivacyShield)> {
+) -> Result<(File, String, PathBuf, String)> {
     let owner = match k.owner(s, Some(session_id.clone()), Some(scope.clone())) {
         Ok(owner) => owner,
         Err(Error::Denied | Error::Stale) => return Err(Error::Denied),
@@ -96,13 +107,15 @@ pub(super) fn open_scope_root(
     let fd_fp = workspace::directory_fingerprint(&path, &dir_fd.metadata()?)?;
     let sid = session_id.clone();
     let scope_id = scope.clone();
+    let gen_check = generation.clone();
+    let fp_check = fd_fp.clone();
     k.store.db.call(move |db| {
         workspace::check_session(db, sid.as_str(), &scope_id)?;
-        turns::admission::open(db, &generation)?;
-        if !workspace::selected(db, &scope_id, &generation, &fd_fp)?
+        turns::admission::open(db, &gen_check)?;
+        if !workspace::selected(db, &scope_id, &gen_check, &fp_check)?
             || db.query_row(
                 "SELECT count(*) FROM workspace_paths WHERE generation=?",
-                [&generation],
+                [&gen_check],
                 |r| r.get::<_, u32>(0),
             )? != 1
         {
@@ -110,8 +123,77 @@ pub(super) fn open_scope_root(
         }
         Ok(())
     })?;
+    Ok((dir_fd, generation, path, fd_fp))
+}
+
+pub(super) fn open_scope_root(
+    k: &Kernel,
+    s: &Session,
+    session_id: &SessionId,
+    scope: &WorkspaceScopeId,
+) -> Result<(File, PrivacyShield)> {
+    let (dir_fd, _, _, _) = open_scope_root_meta(k, s, session_id, scope)?;
     let shield = load_shield_at_dir(&dir_fd);
     Ok((dir_fd, shield))
+}
+
+pub(in crate::transport::wire) enum FastDbCheck {
+    ConfirmedIdle,
+    ConfirmedNeedsCompact(String),
+    Drift,
+}
+
+pub(in crate::transport::wire) fn confirm_session_db(
+    db: &Connection,
+    sid: &SessionId,
+    scope: &WorkspaceScopeId,
+    generation: &str,
+    dir_fp: &str,
+) -> Result<FastDbCheck> {
+    use rusqlite::OptionalExtension;
+    let mut stmt = db.prepare_cached(
+        "SELECT
+            json_extract(s.body, '$.workspace.scope_id') = ?2,
+            coalesce(json_extract(s.body, '$.is_running'), 0),
+            coalesce(json_extract(s.body, '$.archived'), 0),
+            coalesce(json_extract(s.body, '$.last_seq'), 0),
+            EXISTS(SELECT 1 FROM workspace_sessions JOIN workspace_bindings USING(generation)
+                   WHERE id=?1 AND scope=?2 AND generation=?3),
+            NOT EXISTS(SELECT 1 FROM wire_records WHERE kind='Closing' AND id=?3),
+            EXISTS(SELECT 1 FROM workspace_paths WHERE generation=?3 AND directory=?4),
+            (SELECT count(*) FROM workspace_paths WHERE generation=?3),
+            s.body
+         FROM wire_records s WHERE s.kind='SessionSummary' AND s.id=?1",
+    )?;
+    let row = stmt
+        .query_row(
+            rusqlite::params![sid.as_str(), scope.as_str(), generation, dir_fp],
+            |r| {
+                Ok((
+                    r.get::<_, Option<bool>>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, u32>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((scope_ok, running, archived, last_seq, bound, open, selected, count, body)) = row
+    else {
+        return Ok(FastDbCheck::Drift);
+    };
+    if scope_ok != Some(true) || !bound || !open || !selected || count != 1 {
+        return Ok(FastDbCheck::Drift);
+    }
+    if running || archived || last_seq <= 0 {
+        return Ok(FastDbCheck::ConfirmedIdle);
+    }
+    Ok(FastDbCheck::ConfirmedNeedsCompact(body))
 }
 
 pub(super) fn shield_for_session(
@@ -235,14 +317,45 @@ pub(super) fn load_session_instructions(
         Ok(summary.workspace.scope_id().cloned())
     })?;
     let Some(scope) = scope else {
+        cache::evict_session(k, session_id);
         return Ok((0, None));
     };
-    let (root_fd, shield) = match open_scope_root(k, s, session_id, &scope) {
-        Ok(pair) => pair,
-        Err(Error::Denied | Error::Stale) => return Ok((0, None)),
+    let (root_fd, generation, path, dir_fp) = match open_scope_root_meta(k, s, session_id, &scope) {
+        Ok(tuple) => tuple,
+        Err(Error::Denied | Error::Stale) => {
+            cache::evict_session(k, session_id);
+            return Ok((0, None));
+        }
         Err(err) => return Err(err),
     };
+    let cached_at = SystemTime::now();
+    let stamps_before = cache::snapshot_stamps(&root_fd);
+    let shield = load_shield_at_dir(&root_fd);
     let discovered = discover_instructions(&root_fd, &shield)?;
+    let stamps_after = cache::snapshot_stamps(&root_fd);
+    let clean_discovery = !matches!(shield.state(), HexignoreState::Error { .. })
+        && discovered.files.iter().all(|f| {
+            !matches!(
+                f.status,
+                InstructionFileStatus::BlockedUnsafeFile
+                    | InstructionFileStatus::BlockedSecretRedaction
+            )
+        });
+    if clean_discovery
+        && let (Some(before), Some(after)) = (stamps_before, stamps_after)
+        && before == after
+    {
+        cache::store(
+            k,
+            session_id,
+            (scope, generation, path, dir_fp),
+            before,
+            cached_at,
+            (discovered.total_tokens, discovered.prompt_text.as_deref()),
+        );
+    } else {
+        cache::evict(k, session_id, Some((&scope, &generation, &dir_fp)));
+    }
     Ok((discovered.total_tokens, discovered.prompt_text))
 }
 
