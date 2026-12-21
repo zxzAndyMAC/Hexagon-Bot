@@ -17,7 +17,9 @@ fn compare(input: &Value, typed: &Value, op: &str, path: &str) -> bool {
                 return path == "/frame/command"
                     && matches!(
                         (op, key.as_str()),
-                        ("send_message", "attachment_tokens") | ("add_mcp_server", "secret_refs")
+                        ("send_message", "attachment_tokens")
+                            | ("add_mcp_server", "secret_refs")
+                            | ("extend_hiring_offer", "capability_overrides")
                     );
             }
             v.is_null() && nullable(op, path, key)
@@ -100,7 +102,38 @@ fn nullable(op: &str, path: &str, key: &str) -> bool {
                     "start_managed_process",
                     "ready_pattern" | "port_hint" | "cwd_rel"
                 )
+                | (
+                    "start_hiring_session",
+                    "workspace_scope_id" | "target_group_id" | "preferred_backend_id"
+                )
+                | ("send_interview_turn", "voice_audio_token")
+                | ("swap_hiring_candidate", "note")
+                | ("request_hiring_peer_review", "focus_question")
+                | (
+                    "extend_hiring_offer",
+                    "display_name"
+                        | "work_soul_override"
+                        | "persona"
+                        | "target_group_id"
+                        | "fallback_chain_id"
+                )
+                | ("update_bot_persona", "expected_persona_rev" | "persona")
+                | ("save_speech_config", "receipt_id")
+                | ("test_speech_route", "tts_resource_id" | "speaker_id")
         ),
+        ("/frame/command/patch", "save_speech_config") => matches!(
+            key,
+            "tts_engine" | "doubao_config" | "allow_local_tts_fallback"
+        ),
+        ("/frame/command/patch/doubao_config", "save_speech_config") => {
+            matches!(key, "asr_resource_id" | "default_speaker_id")
+        }
+        ("/frame/command/persona", "extend_hiring_offer" | "update_bot_persona") => {
+            key == "voice_profile"
+        }
+        ("/frame/command/persona/voice_profile", "extend_hiring_offer" | "update_bot_persona") => {
+            matches!(key, "doubao_resource_id" | "speaker_id" | "tone_hint")
+        }
         ("/frame/command/state", "save_ui_resume_state") => {
             matches!(key, "active_session_id" | "split_session_id")
         }

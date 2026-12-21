@@ -16,7 +16,25 @@ use std::{
 use zeroize::Zeroizing;
 
 #[derive(Default)]
-pub struct Grants(Mutex<VecDeque<Grant>>);
+pub struct Grants {
+    entries: Mutex<VecDeque<Grant>>,
+    speech: Mutex<VecDeque<SpeechGrant>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SpeechGrant {
+    page: u64,
+    started: Instant,
+    challenge: SpeechCredentialChallenge,
+}
+
+impl SpeechGrant {
+    fn valid(&self, page: u64) -> bool {
+        self.page == page
+            && self.started.elapsed() < Duration::from_secs(300)
+            && current(self.challenge.expires_at_ms)
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Grant {
@@ -34,6 +52,14 @@ pub enum Binding {
         stored: Option<(CredentialEnrollmentChallenge, String)>,
     },
     Connector(ConnectorAuthPlan),
+}
+
+/// Non-secret receipt returned to WebView JS by `hex_speech_enroll_credential`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpeechEnrollResult {
+    pub credential_receipt_id: CredentialReceiptId,
+    pub provider: SpeechCredentialProvider,
+    pub fingerprint_redacted: String,
 }
 
 impl Grant {
@@ -65,9 +91,9 @@ impl Grant {
         else {
             return false;
         };
-        matches!(frame,ServerFrame::CommandAck{result:CommandResponse::ServiceSaved{service},..}
-            if service.protocol==prepared.protocol && stored.as_ref().is_none_or(|(_,registered)|
-                matches!(&service.key_state,ServiceKeyState::Stored{fingerprint_redacted} if fingerprint_redacted==registered)))
+        matches!(frame, ServerFrame::CommandAck { result: CommandResponse::ServiceSaved { service }, .. }
+            if service.protocol == prepared.protocol && stored.as_ref().is_none_or(|(_, registered)|
+                matches!(&service.key_state, ServiceKeyState::Stored { fingerprint_redacted } if fingerprint_redacted == registered)))
     }
 
     pub fn matches(&self, c: &CommandRequest) -> bool {
@@ -127,7 +153,7 @@ impl Grants {
     }
 
     pub fn store(&self, grant: Grant) -> Result<()> {
-        let mut entries = self.0.lock().map_err(|_| denied())?;
+        let mut entries = self.entries.lock().map_err(|_| denied())?;
         if !grant.valid(grant.page) || entries.iter().any(|g| g.id() == grant.id()) {
             return Err(denied());
         }
@@ -145,7 +171,7 @@ impl Grants {
         id: &str,
         read: impl FnOnce(Option<&Grant>) -> T,
     ) -> Result<T> {
-        let entries = self.0.lock().map_err(|_| denied())?;
+        let entries = self.entries.lock().map_err(|_| denied())?;
         let grant = entries.iter().find(|g| g.id() == id);
         if grant.is_some_and(|g| !g.valid(page) || !matches!(g.binding, Binding::Draft { .. })) {
             return Err(denied());
@@ -154,12 +180,42 @@ impl Grants {
     }
 
     pub fn take(&self, page: u64, id: &str) -> Result<Grant> {
-        let mut entries = self.0.lock().map_err(|_| denied())?;
+        let mut entries = self.entries.lock().map_err(|_| denied())?;
         let pos = entries
             .iter()
             .position(|g| g.id() == id && g.valid(page))
             .ok_or_else(denied)?;
         entries.remove(pos).ok_or_else(denied)
+    }
+
+    pub fn remember_speech(&self, page: u64, challenge: SpeechCredentialChallenge) -> Result<()> {
+        let grant = SpeechGrant {
+            page,
+            started: Instant::now(),
+            challenge,
+        };
+        let mut entries = self.speech.lock().map_err(|_| denied())?;
+        if !grant.valid(page)
+            || entries
+                .iter()
+                .any(|g| g.challenge.challenge_id == grant.challenge.challenge_id)
+        {
+            return Err(denied());
+        }
+        if entries.len() == 16 {
+            entries.pop_front();
+        }
+        entries.push_back(grant);
+        Ok(())
+    }
+
+    pub fn take_speech(&self, page: u64, id: &str) -> Result<SpeechCredentialChallenge> {
+        let mut entries = self.speech.lock().map_err(|_| denied())?;
+        let pos = entries
+            .iter()
+            .position(|g| g.challenge.challenge_id.as_str() == id && g.valid(page))
+            .ok_or_else(denied)?;
+        entries.remove(pos).map(|g| g.challenge).ok_or_else(denied)
     }
 }
 
@@ -188,6 +244,61 @@ pub(crate) fn verify(
         return Err(denied());
     }
     Ok(())
+}
+
+pub(crate) fn verify_speech(
+    provider: SpeechCredentialProvider,
+    challenge_id: &SpeechChallengeId,
+    c: &SpeechCredentialChallenge,
+) -> Result<()> {
+    if c.keychain_service != "dev.hexagon.daemon"
+        || c.provider != provider
+        || &c.challenge_id != challenge_id
+        || !approval::v7(c.credential_receipt_id.as_str())
+        || !current(c.expires_at_ms)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+/// Deposits a speech provider API key strictly via native prompt + private authenticated UDS
+/// AEAD control lane into OS Keychain, returning ONLY `CredentialReceiptId` + redacted fingerprint.
+pub async fn enroll_speech<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+    state: &Desktop,
+    peer: &Peer,
+    page: u64,
+    provider: SpeechCredentialProvider,
+    challenge_id: SpeechChallengeId,
+    live: impl Fn() -> bool + Sync,
+    prompt: impl FnOnce(String) -> F,
+) -> Result<SpeechEnrollResult> {
+    let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
+    let c = peer.grants.take_speech(page, challenge_id.as_str())?;
+    verify_speech(provider, &challenge_id, &c)?;
+    let valid = || live() && state.page() == page && future(c.expires_at_ms);
+    if !valid() {
+        return Err(denied());
+    }
+    let provider_tag = serde_json::to_string(&c.provider).map_err(|_| denied())?;
+    let body = format!(
+        "Enroll speech provider credential ({provider_tag})\nReceipt: {}",
+        c.credential_receipt_id
+    );
+    let secret = prompt(body).await?;
+    let fingerprint_redacted = deposit(
+        peer,
+        c.credential_receipt_id.as_str(),
+        approval::digest(&c)?,
+        secret,
+        &valid,
+    )
+    .await?;
+    Ok(SpeechEnrollResult {
+        credential_receipt_id: c.credential_receipt_id,
+        provider: c.provider,
+        fingerprint_redacted,
+    })
 }
 
 pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
@@ -403,7 +514,7 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     }
     let _permit = state.permit(&frame)?;
     let reply = Lane::Command.authorized(peer, &frame, None, &valid).await?;
-    if !matches!(&reply,ServerFrame::CommandAck{result:CommandResponse::ConnectorAuthCompleted{connector},..} if connector.kind==plan.kind)
+    if !matches!(&reply, ServerFrame::CommandAck { result: CommandResponse::ConnectorAuthCompleted { connector }, .. } if connector.kind == plan.kind)
     {
         return Err(crate::bridge::unconfirmed());
     }

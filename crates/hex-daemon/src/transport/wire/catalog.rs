@@ -124,6 +124,7 @@ pub(super) fn save_bot(
         }),
         estimated_mcp_context_tokens: old.as_ref().map_or(0, |b| b.estimated_mcp_context_tokens),
         avatar: old.as_ref().and_then(|b| b.avatar.clone()),
+        persona: old.as_ref().and_then(|b| b.persona.clone()),
         look_around: settings
             .look_around
             .unwrap_or_else(|| old.map_or_else(LookAroundConfig::default, |b| b.look_around)),

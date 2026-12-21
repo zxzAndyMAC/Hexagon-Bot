@@ -17,12 +17,15 @@ static os_unfair_lock gLock = OS_UNFAIR_LOCK_INIT;
 static AVAudioEngine *gEngine = nil;
 static AVAudioConverter *gConverter = nil;
 static AVAudioFormat *gTargetFormat = nil;
+static AVAudioPlayerNode *gSharedPlayerNode = nil;
+static AVAudioFormat *gSharedPlayerFormat = nil;
 static id gConfigObserver = nil;
 static NSMutableData *gPcmData = nil;
 static NSMutableData *gFinishedPcm = nil;
 static uint64_t gMaxPcmBytes = 0;
 static uint64_t gGeneration = 0;
 static BOOL gActive = NO;
+static BOOL gVoiceProcessingEnabled = NO;
 static BOOL gCapReached = NO;
 static _Atomic(uint8_t) gCurrentRms = 0;
 
@@ -53,30 +56,81 @@ static void wipeMutableData(NSMutableData *data) {
 }
 
 // Detaches AVAudioEngine resources under caller-held gLock and returns objects to tear down outside lock.
-static void detachEngineLocked(AVAudioEngine **outEngine, id *outObserver) {
+static void detachEngineLocked(
+    AVAudioEngine **outEngine,
+    id *outObserver,
+    AVAudioPlayerNode **outSharedPlayer
+) {
     *outEngine = gEngine;
     *outObserver = gConfigObserver;
+    *outSharedPlayer = gSharedPlayerNode;
     gEngine = nil;
     gConverter = nil;
     gConfigObserver = nil;
+    gSharedPlayerNode = nil;
+    gSharedPlayerFormat = nil;
     gActive = NO;
+    gVoiceProcessingEnabled = NO;
     atomic_store_explicit(&gCurrentRms, 0, memory_order_release);
 }
 
-static void teardownEngineObjects(AVAudioEngine *engine, id observer) {
+static void teardownEngineObjects(
+    AVAudioEngine *engine,
+    id observer,
+    AVAudioPlayerNode *sharedPlayer
+) {
     if (observer) {
         [NSNotificationCenter.defaultCenter removeObserver:observer];
+    }
+    if (sharedPlayer) {
+        [sharedPlayer stop];
+        [sharedPlayer reset];
     }
     if (engine) {
         [engine.inputNode removeTapOnBus:0];
         [engine stop];
     }
+    if (sharedPlayer && engine && sharedPlayer.engine == engine) {
+        [engine detachNode:sharedPlayer];
+    }
 }
 
 // Runs exclusively on audioControlQueue() with gLock NOT held across CoreAudio HAL calls.
-static BOOL installTapAndStartOnControlQueue(uint64_t gen, AVAudioEngine *engine, AVAudioFormat *targetFormat) {
+// W35 AEC invariant: setVoiceProcessingEnabled MUST only be toggled while `[engine stop]` holds.
+static BOOL installTapAndStartOnControlQueue(
+    uint64_t gen,
+    AVAudioEngine *engine,
+    AVAudioFormat *targetFormat,
+    BOOL enableVoiceProcessing
+) {
     AVAudioInputNode *input = engine.inputNode;
     if (!input) return NO;
+
+    if (engine.isRunning) {
+        [engine stop];
+    }
+    if (enableVoiceProcessing) {
+        NSError *vpError = nil;
+        if (![input setVoiceProcessingEnabled:YES error:&vpError] || vpError != nil) {
+            return NO;
+        }
+    }
+
+    AVAudioPlayerNode *sharedPlayer = nil;
+    AVAudioFormat *sharedFormat = nil;
+    os_unfair_lock_lock(&gLock);
+    if (gActive && gGeneration == gen && gEngine == engine) {
+        sharedPlayer = gSharedPlayerNode;
+        sharedFormat = gSharedPlayerFormat;
+    }
+    os_unfair_lock_unlock(&gLock);
+    if (sharedPlayer && sharedFormat) {
+        if (sharedPlayer.engine != engine) {
+            [engine attachNode:sharedPlayer];
+        }
+        [engine connect:sharedPlayer to:engine.mainMixerNode format:sharedFormat];
+    }
+
     AVAudioFormat *hwFormat = [input outputFormatForBus:0];
     if (!hwFormat || hwFormat.sampleRate <= 0.0 || hwFormat.channelCount == 0) {
         return NO;
@@ -175,12 +229,13 @@ static BOOL installTapAndStartOnControlQueue(uint64_t gen, AVAudioEngine *engine
             dispatch_async(audioControlQueue(), ^{
                 AVAudioEngine *oldEngine = nil;
                 id oldObserver = nil;
+                AVAudioPlayerNode *oldPlayer = nil;
                 os_unfair_lock_lock(&gLock);
                 if (gGeneration == gen && gActive) {
-                    detachEngineLocked(&oldEngine, &oldObserver);
+                    detachEngineLocked(&oldEngine, &oldObserver, &oldPlayer);
                 }
                 os_unfair_lock_unlock(&gLock);
-                teardownEngineObjects(oldEngine, oldObserver);
+                teardownEngineObjects(oldEngine, oldObserver, oldPlayer);
             });
         }
     }];
@@ -203,6 +258,7 @@ static void handleConfigurationChange(uint64_t gen) {
     dispatch_async(audioControlQueue(), ^{
         AVAudioEngine *engine = nil;
         AVAudioFormat *target = nil;
+        BOOL enableVp = NO;
         os_unfair_lock_lock(&gLock);
         if (!gActive || gGeneration != gen || gCapReached || !gEngine || !gTargetFormat) {
             os_unfair_lock_unlock(&gLock);
@@ -210,21 +266,23 @@ static void handleConfigurationChange(uint64_t gen) {
         }
         engine = gEngine;
         target = gTargetFormat;
+        enableVp = gVoiceProcessingEnabled;
         os_unfair_lock_unlock(&gLock);
 
         [engine.inputNode removeTapOnBus:0];
         [engine stop];
 
-        BOOL restarted = installTapAndStartOnControlQueue(gen, engine, target);
+        BOOL restarted = installTapAndStartOnControlQueue(gen, engine, target, enableVp);
         if (!restarted) {
             AVAudioEngine *failedEngine = nil;
             id failedObserver = nil;
+            AVAudioPlayerNode *failedPlayer = nil;
             os_unfair_lock_lock(&gLock);
             if (gActive && gGeneration == gen && gEngine == engine) {
-                detachEngineLocked(&failedEngine, &failedObserver);
+                detachEngineLocked(&failedEngine, &failedObserver, &failedPlayer);
             }
             os_unfair_lock_unlock(&gLock);
-            teardownEngineObjects(failedEngine, failedObserver);
+            teardownEngineObjects(failedEngine, failedObserver, failedPlayer);
         }
     });
 }
@@ -232,18 +290,25 @@ static void handleConfigurationChange(uint64_t gen) {
 @implementation HexagonAudio
 
 + (int)start:(uint64_t)maxPcmBytes {
+    return [self start:maxPcmBytes voiceProcessing:0];
+}
+
++ (int)start:(uint64_t)maxPcmBytes voiceProcessing:(int)enableAec {
     @autoreleasepool {
         if (maxPcmBytes == 0 || maxPcmBytes > kMaxPcmHardLimit) {
             return 0;
         }
 
         // Synchronize teardown + start through serial control queue to prevent audio-device races.
+        // Stop-before-switch: any existing engine is always stopped and torn down before toggling AEC.
+        BOOL useVp = enableAec != 0;
         __block int ok = 0;
         dispatch_sync(audioControlQueue(), ^{
             AVAudioEngine *oldEngine = nil;
             id oldObserver = nil;
+            AVAudioPlayerNode *oldPlayer = nil;
             os_unfair_lock_lock(&gLock);
-            detachEngineLocked(&oldEngine, &oldObserver);
+            detachEngineLocked(&oldEngine, &oldObserver, &oldPlayer);
             wipeMutableData(gPcmData);
             gPcmData = nil;
             wipeMutableData(gFinishedPcm);
@@ -251,7 +316,7 @@ static void handleConfigurationChange(uint64_t gen) {
             gCapReached = NO;
             gMaxPcmBytes = 0;
             os_unfair_lock_unlock(&gLock);
-            teardownEngineObjects(oldEngine, oldObserver);
+            teardownEngineObjects(oldEngine, oldObserver, oldPlayer);
 
             AVAudioFormat *target = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatInt16
                                                                      sampleRate:kTargetSampleRate
@@ -270,6 +335,7 @@ static void handleConfigurationChange(uint64_t gen) {
             gMaxPcmBytes = maxPcmBytes;
             gCapReached = NO;
             gActive = YES;
+            gVoiceProcessingEnabled = useVp;
             os_unfair_lock_unlock(&gLock);
 
             id observer = [NSNotificationCenter.defaultCenter
@@ -286,23 +352,115 @@ static void handleConfigurationChange(uint64_t gen) {
             }
             os_unfair_lock_unlock(&gLock);
 
-            BOOL started = installTapAndStartOnControlQueue(gen, engine, target);
+            BOOL started = installTapAndStartOnControlQueue(gen, engine, target, useVp);
             if (!started) {
                 AVAudioEngine *failEngine = nil;
                 id failObserver = nil;
+                AVAudioPlayerNode *failPlayer = nil;
                 os_unfair_lock_lock(&gLock);
-                detachEngineLocked(&failEngine, &failObserver);
+                detachEngineLocked(&failEngine, &failObserver, &failPlayer);
                 wipeMutableData(gPcmData);
                 gPcmData = nil;
                 gTargetFormat = nil;
                 gMaxPcmBytes = 0;
                 os_unfair_lock_unlock(&gLock);
-                teardownEngineObjects(failEngine, failObserver);
+                teardownEngineObjects(failEngine, failObserver, failPlayer);
                 return;
             }
             ok = 1;
         });
         return ok;
+    }
+}
+
++ (int)voiceProcessingEnabled {
+    os_unfair_lock_lock(&gLock);
+    int enabled = (gActive && gVoiceProcessingEnabled) ? 1 : 0;
+    os_unfair_lock_unlock(&gLock);
+    return enabled;
+}
+
++ (int)attachSharedPlayerNode:(AVAudioPlayerNode *)player format:(AVAudioFormat *)format {
+    @autoreleasepool {
+        if (!player || !format) return 0;
+        __block int attached = 0;
+        dispatch_sync(audioControlQueue(), ^{
+            AVAudioEngine *engine = nil;
+            AVAudioFormat *target = nil;
+            uint64_t gen = 0;
+            os_unfair_lock_lock(&gLock);
+            if (gActive && gVoiceProcessingEnabled && !gCapReached && gEngine != nil && gTargetFormat != nil) {
+                engine = gEngine;
+                target = gTargetFormat;
+                gen = gGeneration;
+                gSharedPlayerNode = player;
+                gSharedPlayerFormat = format;
+            }
+            os_unfair_lock_unlock(&gLock);
+            if (!engine) return;
+
+            [engine.inputNode removeTapOnBus:0];
+            [engine stop];
+            if (installTapAndStartOnControlQueue(gen, engine, target, YES)) {
+                attached = 1;
+            } else {
+                os_unfair_lock_lock(&gLock);
+                if (gSharedPlayerNode == player) {
+                    gSharedPlayerNode = nil;
+                    gSharedPlayerFormat = nil;
+                }
+                os_unfair_lock_unlock(&gLock);
+            }
+        });
+        return attached;
+    }
+}
+
++ (void)detachSharedPlayerNode:(AVAudioPlayerNode *)player {
+    @autoreleasepool {
+        if (!player) return;
+        dispatch_sync(audioControlQueue(), ^{
+            AVAudioEngine *engine = nil;
+            AVAudioFormat *target = nil;
+            uint64_t gen = 0;
+            BOOL shouldResumeCapture = NO;
+            BOOL enableVp = NO;
+            os_unfair_lock_lock(&gLock);
+            if (gSharedPlayerNode == player) {
+                engine = gEngine;
+                target = gTargetFormat;
+                gen = gGeneration;
+                shouldResumeCapture = gActive && !gCapReached && gEngine != nil && gTargetFormat != nil;
+                enableVp = gVoiceProcessingEnabled;
+                gSharedPlayerNode = nil;
+                gSharedPlayerFormat = nil;
+            }
+            os_unfair_lock_unlock(&gLock);
+
+            [player stop];
+            [player reset];
+            if (engine && player.engine == engine) {
+                BOOL wasRunning = engine.isRunning;
+                if (wasRunning) {
+                    [engine.inputNode removeTapOnBus:0];
+                    [engine stop];
+                }
+                [engine detachNode:player];
+                if (shouldResumeCapture && target != nil) {
+                    if (!installTapAndStartOnControlQueue(gen, engine, target, enableVp)) {
+                        AVAudioEngine *failEngine = nil;
+                        id failObserver = nil;
+                        AVAudioPlayerNode *failPlayer = nil;
+                        os_unfair_lock_lock(&gLock);
+                        if (gActive && gGeneration == gen && gEngine == engine) {
+                            detachEngineLocked(&failEngine, &failObserver, &failPlayer);
+                        }
+                        os_unfair_lock_unlock(&gLock);
+                        teardownEngineObjects(failEngine, failObserver, failPlayer);
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -344,9 +502,10 @@ static void handleConfigurationChange(uint64_t gen) {
         dispatch_sync(audioControlQueue(), ^{
             AVAudioEngine *oldEngine = nil;
             id oldObserver = nil;
+            AVAudioPlayerNode *oldPlayer = nil;
             os_unfair_lock_lock(&gLock);
             ++gGeneration;
-            detachEngineLocked(&oldEngine, &oldObserver);
+            detachEngineLocked(&oldEngine, &oldObserver, &oldPlayer);
             wipeMutableData(gFinishedPcm);
             gFinishedPcm = gPcmData;
             gPcmData = nil;
@@ -355,7 +514,7 @@ static void handleConfigurationChange(uint64_t gen) {
             gCapReached = NO;
             totalLen = (uint64_t)gFinishedPcm.length;
             os_unfair_lock_unlock(&gLock);
-            teardownEngineObjects(oldEngine, oldObserver);
+            teardownEngineObjects(oldEngine, oldObserver, oldPlayer);
         });
         return totalLen;
     }
@@ -393,13 +552,14 @@ static void handleConfigurationChange(uint64_t gen) {
         dispatch_sync(audioControlQueue(), ^{
             AVAudioEngine *oldEngine = nil;
             id oldObserver = nil;
+            AVAudioPlayerNode *oldPlayer = nil;
             os_unfair_lock_lock(&gLock);
             if (gActive) {
                 gCapReached = YES;
-                detachEngineLocked(&oldEngine, &oldObserver);
+                detachEngineLocked(&oldEngine, &oldObserver, &oldPlayer);
             }
             os_unfair_lock_unlock(&gLock);
-            teardownEngineObjects(oldEngine, oldObserver);
+            teardownEngineObjects(oldEngine, oldObserver, oldPlayer);
         });
     }
 }
@@ -409,9 +569,10 @@ static void handleConfigurationChange(uint64_t gen) {
         dispatch_sync(audioControlQueue(), ^{
             AVAudioEngine *oldEngine = nil;
             id oldObserver = nil;
+            AVAudioPlayerNode *oldPlayer = nil;
             os_unfair_lock_lock(&gLock);
             ++gGeneration;
-            detachEngineLocked(&oldEngine, &oldObserver);
+            detachEngineLocked(&oldEngine, &oldObserver, &oldPlayer);
             wipeMutableData(gPcmData);
             gPcmData = nil;
             wipeMutableData(gFinishedPcm);
@@ -420,7 +581,7 @@ static void handleConfigurationChange(uint64_t gen) {
             gMaxPcmBytes = 0;
             gCapReached = NO;
             os_unfair_lock_unlock(&gLock);
-            teardownEngineObjects(oldEngine, oldObserver);
+            teardownEngineObjects(oldEngine, oldObserver, oldPlayer);
         });
     }
 }

@@ -191,6 +191,7 @@ impl Streams {
                 StreamTopic::GroupTasks { group_id } => {
                     group_id.as_ref().is_none_or(|g| crate::v3::id(g.as_str()))
                 }
+                StreamTopic::Hiring { hiring_id } => crate::v3::id(hiring_id.as_str()),
                 StreamTopic::UsageMicroCard
                 | StreamTopic::BackendStatus
                 | StreamTopic::CuaGlobalStatus
@@ -608,6 +609,20 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
             crate::v3::id(event.task_id.as_str())
                 && crate::v3::id(event.group_id.as_str())
                 && group_id.as_ref().is_none_or(|id| id == &event.group_id)
+        }
+        (StreamTopic::Hiring { hiring_id: id }, StreamPayload::HiringEvent { event }) => {
+            use hex_protocol::HiringStreamEvent as H;
+            let (owner, inner) = match event {
+                H::PreStudyProgress { hiring_id, seq, .. }
+                | H::PreStudyFinished { hiring_id, seq, .. }
+                | H::CandidateReady { hiring_id, seq, .. }
+                | H::InterviewDelta { hiring_id, seq, .. }
+                | H::InterviewDone { hiring_id, seq, .. }
+                | H::PeerReviewVerdict { hiring_id, seq, .. }
+                | H::TtsStateChanged { hiring_id, seq, .. }
+                | H::SessionError { hiring_id, seq, .. } => (hiring_id, *seq),
+            };
+            id == owner && seq == inner
         }
         (StreamTopic::UsageMicroCard, StreamPayload::UsageMicroCard { .. })
         | (StreamTopic::BackendStatus, StreamPayload::BackendUpdated { .. }) => true,

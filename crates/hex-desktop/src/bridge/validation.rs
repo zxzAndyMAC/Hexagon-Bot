@@ -232,6 +232,52 @@ fn valid_optional_cwd_rel(cwd_rel: Option<&str>) -> bool {
     cwd_rel.is_none_or(|p| p.is_empty() || valid_safe_rel_path(p))
 }
 
+fn valid_speaker_id(raw: &str) -> bool {
+    !raw.trim().is_empty()
+        && raw.len() <= hex_protocol::MAX_SPEAKER_ID_BYTES
+        && !raw.chars().any(char::is_control)
+        && crate::workspace::non_secret(raw)
+}
+
+fn valid_persona_overlay(persona: &hex_protocol::PersonaOverlay) -> bool {
+    persona.validate()
+        && crate::workspace::non_secret(&persona.style_markdown)
+        && persona.voice_profile.as_ref().is_none_or(|vp| {
+            vp.speaker_id.as_deref().is_none_or(valid_speaker_id)
+                && vp
+                    .tone_hint
+                    .as_deref()
+                    .is_none_or(crate::workspace::non_secret)
+        })
+}
+
+fn valid_doubao_speech_config(cfg: &hex_protocol::DoubaoSpeechConfig) -> bool {
+    cfg.asr_resource_id.as_deref().is_none_or(valid_speaker_id)
+        && cfg
+            .default_speaker_id
+            .as_deref()
+            .is_none_or(valid_speaker_id)
+}
+
+/// Fail-closed validator for private UDS downlink [`hex_protocol::VoiceSynthChunk`] frames.
+pub fn validate_voice_synth_chunk(chunk: &hex_protocol::VoiceSynthChunk) -> Result<()> {
+    if !chunk.validate_bounds() {
+        return Err(invalid());
+    }
+    if chunk.pcm_byte_len == 0 {
+        return (chunk.is_final && chunk.pcm_base64.is_empty())
+            .then_some(())
+            .ok_or_else(invalid);
+    }
+    let decoded = crate::pair::chunk_len(&chunk.pcm_base64).ok_or_else(invalid)?;
+    if decoded != u64::from(chunk.pcm_byte_len)
+        || decoded > hex_protocol::MAX_VOICE_SYNTH_PCM_BYTES as u64
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn validate_save_session_draft(
     session_id: &hex_protocol::SessionId,
     text: &str,
@@ -718,6 +764,123 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         } => (crate::approval::v7(session_id.as_str()) && valid_bounded_id(proc_id.as_str()))
             .then_some(())
             .ok_or_else(invalid),
+        C::StartHiringSession {
+            role_intent,
+            workspace_scope_id,
+            target_group_id,
+            preferred_backend_id,
+        } => (!role_intent.trim().is_empty()
+            && valid_draft_text(role_intent, hex_protocol::MAX_HIRING_ROLE_INTENT_BYTES)
+            && crate::workspace::non_secret(role_intent)
+            && workspace_scope_id
+                .as_ref()
+                .is_none_or(|w| valid_bounded_id(w.as_str()))
+            && target_group_id
+                .as_ref()
+                .is_none_or(|g| valid_bounded_id(g.as_str()))
+            && preferred_backend_id
+                .as_ref()
+                .is_none_or(|b| valid_bounded_id(b.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SendInterviewTurn {
+            hiring_id,
+            text,
+            voice_audio_token,
+            ..
+        } => (valid_bounded_id(hiring_id.as_str())
+            && (!text.trim().is_empty() || voice_audio_token.is_some())
+            && valid_draft_text(text, hex_protocol::MAX_HIRING_INTERVIEW_TURN_BYTES)
+            && voice_audio_token.as_deref().is_none_or(valid_audio_token))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SwapHiringCandidate {
+            hiring_id,
+            negative_tags,
+            note,
+        } => (valid_bounded_id(hiring_id.as_str())
+            && negative_tags.len() <= 6
+            && note.as_deref().is_none_or(|n| {
+                valid_draft_text(n, hex_protocol::MAX_HIRING_SWAP_NOTE_BYTES)
+                    && crate::workspace::non_secret(n)
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RequestHiringPeerReview {
+            hiring_id,
+            reviewer_bot_ids,
+            focus_question,
+        } => {
+            let ids: Vec<String> = reviewer_bot_ids
+                .iter()
+                .map(|b| b.as_str().to_owned())
+                .collect();
+            (valid_bounded_id(hiring_id.as_str())
+                && (1..=hex_protocol::MAX_HIRING_PEER_REVIEWERS).contains(&reviewer_bot_ids.len())
+                && unique_bounded_ids(&ids)
+                && focus_question.as_deref().is_none_or(|q| {
+                    valid_draft_text(q, hex_protocol::MAX_HIRING_FOCUS_QUESTION_BYTES)
+                        && crate::workspace::non_secret(q)
+                }))
+            .then_some(())
+            .ok_or_else(invalid)
+        }
+        C::ExtendHiringOffer {
+            command_id,
+            hiring_id,
+            display_name,
+            work_soul_override,
+            persona,
+            target_group_id,
+            fallback_chain_id,
+            ..
+        } => (valid_bounded_id(command_id.as_str())
+            && valid_bounded_id(hiring_id.as_str())
+            && display_name.as_deref().is_none_or(|n| {
+                !n.trim().is_empty()
+                    && n.len() <= 128
+                    && !n.chars().any(char::is_control)
+                    && crate::workspace::non_secret(n)
+            })
+            && work_soul_override
+                .as_deref()
+                .is_none_or(|s| valid_draft_text(s, 32 * 1024) && crate::workspace::non_secret(s))
+            && persona.as_ref().is_none_or(valid_persona_overlay)
+            && target_group_id
+                .as_ref()
+                .is_none_or(|g| valid_bounded_id(g.as_str()))
+            && fallback_chain_id
+                .as_ref()
+                .is_none_or(|c| valid_bounded_id(c.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CancelHiringSession { hiring_id, .. } => valid_bounded_id(hiring_id.as_str())
+            .then_some(())
+            .ok_or_else(invalid),
+        C::UpdateBotPersona {
+            bot_id, persona, ..
+        } => (valid_bounded_id(bot_id.as_str())
+            && persona.as_ref().is_none_or(valid_persona_overlay))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::PrepareSpeechCredential { .. } => Ok(()),
+        C::SaveSpeechConfig { receipt_id, patch } => (receipt_id
+            .as_ref()
+            .is_none_or(|r| crate::approval::v7(r.as_str()))
+            && patch
+                .doubao_config
+                .as_ref()
+                .is_none_or(valid_doubao_speech_config))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::TestSpeechRoute { speaker_id, .. } => speaker_id
+            .as_deref()
+            .is_none_or(valid_speaker_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::CancelVoiceSynthesis { session_id, .. } => valid_bounded_id(session_id)
+            .then_some(())
+            .ok_or_else(invalid),
     }
 }
 
@@ -879,7 +1042,9 @@ impl Lane {
                 | Q::GetStorageSummary
                 | Q::ExportConfigBackup
                 | Q::ListSttModels
-                | Q::ListActiveRuns => (Self::Query, request_id),
+                | Q::ListActiveRuns
+                | Q::GetActiveHiringSession
+                | Q::GetSpeechConfig => (Self::Query, request_id),
                 Q::RefreshQuotaWindows { backend_id } => {
                     if !backend_id
                         .as_ref()

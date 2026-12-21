@@ -24,7 +24,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(io::stdout(), "cargo:rustc-link-lib=framework={framework}")?;
         }
         writeln!(io::stdout(), "cargo:rerun-if-changed=src/permission_wait.h")?;
-        for name in ["drag", "native", "permissions", "files", "audio"] {
+        for name in [
+            "drag",
+            "native",
+            "permissions",
+            "files",
+            "audio",
+            "speech_out",
+        ] {
             let source = format!("src/{name}.m");
             writeln!(io::stdout(), "cargo:rerun-if-changed={source}")?;
             let arch = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {

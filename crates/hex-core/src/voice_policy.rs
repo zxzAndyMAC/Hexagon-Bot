@@ -58,12 +58,15 @@ pub enum SttEngineKind {
     GroqWhisperTurbo,
     BailianAsr,
     OpenAiTranscribe,
+    DoubaoAsr,
 }
 impl SttEngineKind {
     pub const fn track(self) -> VoiceTrackKind {
         use SttEngineKind as E;
         match self {
-            E::GroqWhisperTurbo | E::BailianAsr | E::OpenAiTranscribe => VoiceTrackKind::Cloud,
+            E::GroqWhisperTurbo | E::BailianAsr | E::OpenAiTranscribe | E::DoubaoAsr => {
+                VoiceTrackKind::Cloud
+            }
             _ => VoiceTrackKind::Local,
         }
     }
