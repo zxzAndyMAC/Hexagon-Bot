@@ -237,11 +237,7 @@ impl Ticket {
                 proposal.check(s, &bot)?
             }
         };
-        let (current, verdict) = decision(
-            settings::load(db)?.default_autonomy_tier,
-            s.permission_mode,
-            risk,
-        );
+        let (current, verdict) = decision_for_session(db, s, risk)?;
         // Only the host's live broker can create this ticket. Ordinary proposals
         // cannot select native_write, including via an agent-supplied call id.
         let expected_human = tool_name == "native_write"

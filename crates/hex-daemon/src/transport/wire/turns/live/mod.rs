@@ -268,6 +268,8 @@ impl Workers {
             if let Err(error) = run_result {
                 let code = match error {
                     Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
+                    Error::Rpc(ErrorCode::Conflict) => ErrorCode::Conflict,
+                    Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
                     _ => ErrorCode::BackendUnavailable,
                 };
                 worker.fail(host.lane, code)
@@ -363,6 +365,7 @@ struct Host {
     work_root: Option<w3_work::files::Root>,
     mcp_lazy: bool,
     shadow: tools::patch_tool::TurnShadowTracker,
+    shadow_boundary: Option<TurnShadowBoundary>,
     round_index: u32,
     images: Option<port::StagedImages>,
     counts: core::TokenCounts,
@@ -371,6 +374,1171 @@ struct Host {
     actual: Option<u64>,
     imported: Option<core::HandoffCapsule>,
 }
+struct WorktreeWriteRegistry {
+    active: std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+    released: std::sync::Condvar,
+}
+
+impl WorktreeWriteRegistry {
+    fn global() -> &'static Self {
+        static REG: std::sync::OnceLock<WorktreeWriteRegistry> = std::sync::OnceLock::new();
+        REG.get_or_init(|| Self {
+            active: std::sync::Mutex::new(std::collections::HashSet::new()),
+            released: std::sync::Condvar::new(),
+        })
+    }
+
+    fn acquire(&self, key: (u64, u64), cancel: &TurnCancel) -> Result<WorktreeWriteGuard> {
+        let mut active = self.active.lock().map_err(|_| Error::Stopped)?;
+        while active.contains(&key) {
+            if cancel.is_cancelled() {
+                return Err(Error::Stale);
+            }
+            let (guard, _) = self
+                .released
+                .wait_timeout(active, Duration::from_millis(25))
+                .map_err(|_| Error::Stopped)?;
+            active = guard;
+        }
+        if cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        active.insert(key);
+        Ok(WorktreeWriteGuard { key })
+    }
+
+    fn release(&self, key: (u64, u64)) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&key);
+            self.released.notify_all();
+        }
+    }
+}
+
+struct WorktreeWriteGuard {
+    key: (u64, u64),
+}
+
+impl Drop for WorktreeWriteGuard {
+    fn drop(&mut self) {
+        WorktreeWriteRegistry::global().release(self.key);
+    }
+}
+
+static SHADOW_PRE_CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHADOW_POST_CAPTURES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static SHADOW_INTERRUPTED_RECORDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+const KIND_TURN_SHADOW_INTERRUPTED: &str = "TurnShadowInterrupted";
+const KIND_TURN_SHADOW_RECONCILED: &str = "TurnShadowReconciled";
+const KIND_TURN_SHADOW_RECONCILE_CONFLICT: &str = "TurnShadowReconcileConflict";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum ShadowTurnState {
+    Pending,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct InterruptedShadowRecord {
+    state: ShadowTurnState,
+    session_id: SessionId,
+    turn_id: TurnId,
+    workspace_scope_id: Option<WorkspaceScopeId>,
+    root_identity: String,
+    workspace_dir: String,
+    generation: Option<String>,
+    pre_checkpoint_ref: String,
+    pre_tree_sha: String,
+    #[serde(default)]
+    opaque_exec_occurred: bool,
+    attributed_post_digests: Option<std::collections::BTreeMap<String, Option<String>>>,
+    reason: Option<String>,
+    started_at_ms: SafeU64,
+    interrupted_at_ms: Option<SafeU64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReconciledShadowRecord {
+    session_id: SessionId,
+    turn_id: TurnId,
+    workspace_scope_id: Option<WorkspaceScopeId>,
+    root_identity: String,
+    generation: Option<String>,
+    pre_checkpoint_ref: String,
+    pre_tree_sha: String,
+    reverted_files: Vec<String>,
+    reconciled_at_ms: SafeU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReconcileConflictRecord {
+    session_id: SessionId,
+    turn_id: TurnId,
+    stored_root_identity: String,
+    observed_root_identity: Option<String>,
+    stored_generation: Option<String>,
+    observed_generation: Option<String>,
+    pre_checkpoint_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preserved_path: Option<String>,
+    detail: String,
+    recorded_at_ms: SafeU64,
+}
+
+/// Returns monotonic `(pre_captures, post_captures, interrupted_records)` counters
+/// across all unified turn-boundary Shadow Checkpoints (`INV-ADE-21, 22`).
+pub fn shadow_checkpoint_counters() -> (usize, usize, usize) {
+    (
+        SHADOW_PRE_CAPTURES.load(std::sync::atomic::Ordering::Acquire),
+        SHADOW_POST_CAPTURES.load(std::sync::atomic::Ordering::Acquire),
+        SHADOW_INTERRUPTED_RECORDS.load(std::sync::atomic::Ordering::Acquire),
+    )
+}
+
+/// Marks the active turn's `Pending` shadow record as having executed an opaque command
+/// (`run_shell`, `hex_proc_start`, or native CLI) and clears `attributed_post_digests = None`
+/// STRICTLY BEFORE spawning the process so reopen stays fail-closed (`INV-ADE-22`).
+pub(super) fn mark_turn_shadow_opaque_exec(store: &Store, turn_id: &TurnId) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let key = turn_id.as_str().to_owned();
+    store.db.write(move |db| {
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = existing else {
+            return Ok(());
+        };
+        let mut rec: InterruptedShadowRecord = decode(raw)?;
+        if rec.state != ShadowTurnState::Pending {
+            return Ok(());
+        }
+        rec.opaque_exec_occurred = true;
+        rec.attributed_post_digests = None;
+        let updated = json(&rec)?;
+        let updated_rows = db.execute(
+            "UPDATE wire_records SET body=?1 WHERE kind=?2 AND id=?3",
+            rusqlite::params![updated, KIND_TURN_SHADOW_INTERRUPTED, key],
+        )?;
+        if updated_rows != 1 {
+            return Err(Error::OutcomeUnknown);
+        }
+        Ok(())
+    })
+}
+
+/// Durably merges cryptographically attributed post-write file states (`Some(sha256)` for
+/// created/modified files, `None` for deletions) into the active turn's `Pending` shadow
+/// record immediately upon managed-write commit (`INV-ADE-22`). No-op if the turn is tainted
+/// by an opaque shell/process/CLI execution (`opaque_exec_occurred == true`).
+pub(super) fn record_turn_shadow_managed_writes(
+    store: &Store,
+    turn_id: &TurnId,
+    writes: &[(String, Option<String>)],
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    if writes.is_empty() {
+        return Ok(());
+    }
+    let key = turn_id.as_str().to_owned();
+    let entries = writes.to_vec();
+    store.db.write(move |db| {
+        let existing: Option<String> = db
+            .query_row(
+                "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = existing else {
+            return Ok(());
+        };
+        let mut rec: InterruptedShadowRecord = decode(raw)?;
+        if rec.state != ShadowTurnState::Pending || rec.opaque_exec_occurred {
+            return Ok(());
+        }
+        let map = rec
+            .attributed_post_digests
+            .get_or_insert_with(Default::default);
+        for (rel, digest) in entries {
+            map.insert(rel, digest);
+        }
+        let updated = json(&rec)?;
+        let updated_rows = db.execute(
+            "UPDATE wire_records SET body=?1 WHERE kind=?2 AND id=?3",
+            rusqlite::params![updated, KIND_TURN_SHADOW_INTERRUPTED, key],
+        )?;
+        if updated_rows != 1 {
+            return Err(Error::OutcomeUnknown);
+        }
+        Ok(())
+    })
+}
+
+fn run_hardened_git_readonly(git_dir: &std::path::Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_DIR", git_dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "credential.helper=",
+        ])
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::Invalid);
+    }
+    Ok(out.stdout)
+}
+
+fn read_pre_tree_blobs(
+    git_dir: &std::path::Path,
+    pre_tree_sha: &str,
+) -> Result<std::collections::BTreeMap<String, (u32, String)>> {
+    let raw = run_hardened_git_readonly(git_dir, &["ls-tree", "-r", "-z", pre_tree_sha])?;
+    let mut map = std::collections::BTreeMap::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let text = std::str::from_utf8(entry).map_err(|_| Error::Invalid)?;
+        let (meta, rel) = text.split_once('\t').ok_or(Error::Invalid)?;
+        let mut parts = meta.split_whitespace();
+        let mode_str = parts.next().ok_or(Error::Invalid)?;
+        let kind = parts.next().ok_or(Error::Invalid)?;
+        let oid = parts.next().ok_or(Error::Invalid)?;
+        if kind == "blob" {
+            let mode = if mode_str == "100755" { 0o755 } else { 0o644 };
+            map.insert(rel.to_owned(), (mode, oid.to_owned()));
+        }
+    }
+    Ok(map)
+}
+
+fn load_reconcile_shield(root: &std::path::Path) -> Result<core::PrivacyShield> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let hexignore = root.join(".hexignore");
+    match std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&hexignore)
+    {
+        Ok(f) => {
+            if !f.metadata()?.is_file() {
+                return Err(Error::Denied);
+            }
+            let mut buf = Vec::new();
+            f.take((core::MAX_HEXIGNORE_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if buf.len() > core::MAX_HEXIGNORE_BYTES {
+                return Err(Error::Denied);
+            }
+            let text = String::from_utf8(buf).map_err(|_| Error::Denied)?;
+            core::PrivacyShield::from_hexignore(&text).map_err(|_| Error::Denied)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(core::PrivacyShield::absent()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn walk_workspace_digests(
+    dir: &std::path::Path,
+    prefix: &str,
+    shield: &core::PrivacyShield,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name_os = entry.file_name();
+        let name = name_os.to_str().ok_or(Error::Denied)?;
+        if name == ".git" || name.starts_with(".hex-write-setaside-") {
+            continue;
+        }
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Denied);
+        }
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            if core::is_index_noise_dir(name) || !shield.evaluate(&rel, true).is_allowed() {
+                continue;
+            }
+            walk_workspace_digests(&path, &rel, shield, out)?;
+        } else if meta.is_file() {
+            if !shield.evaluate(&rel, false).is_allowed() {
+                continue;
+            }
+            let file = std::fs::File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&path)?;
+            if !file.metadata()?.is_file() {
+                return Err(Error::Denied);
+            }
+            let mut buf = Vec::new();
+            file.take(crate::scm::MAX_SHADOW_FILE_BYTES.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if (buf.len() as u64) > crate::scm::MAX_SHADOW_FILE_BYTES {
+                return Err(Error::Denied);
+            }
+            out.insert(rel, core::sha256(&buf).to_hex());
+        }
+    }
+    Ok(())
+}
+
+type PreTreeBlobs = std::collections::BTreeMap<String, (u32, String)>;
+type WorkingTreeDiffs = std::collections::BTreeMap<String, Option<String>>;
+
+fn inspect_workspace_diffs_against_pre(
+    git_dir: &std::path::Path,
+    live_root: &std::path::Path,
+    pre_tree_sha: &str,
+) -> Result<(PreTreeBlobs, WorkingTreeDiffs)> {
+    let pre_blobs = read_pre_tree_blobs(git_dir, pre_tree_sha)?;
+    let shield = load_reconcile_shield(live_root)?;
+    let mut live_files = std::collections::BTreeMap::new();
+    walk_workspace_digests(live_root, "", &shield, &mut live_files)?;
+    let mut diffs = std::collections::BTreeMap::new();
+    for (rel, (_, blob_oid)) in &pre_blobs {
+        let pre_bytes = run_hardened_git_readonly(git_dir, &["cat-file", "blob", blob_oid])?;
+        let pre_sha = core::sha256(&pre_bytes).to_hex();
+        match live_files.get(rel) {
+            None => {
+                diffs.insert(rel.clone(), None);
+            }
+            Some(cur_sha) if cur_sha != &pre_sha => {
+                diffs.insert(rel.clone(), Some(cur_sha.clone()));
+            }
+            Some(_) => {}
+        }
+    }
+    for (rel, cur_sha) in &live_files {
+        if !pre_blobs.contains_key(rel) {
+            diffs.insert(rel.clone(), Some(cur_sha.clone()));
+        }
+    }
+    Ok((pre_blobs, diffs))
+}
+
+fn validate_safe_rel_path(live_root: &std::path::Path, rel: &str) -> Result<std::path::PathBuf> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\0')
+        || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
+    {
+        return Err(Error::Denied);
+    }
+    let mut cur = live_root.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        if let Ok(meta) = cur.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            return Err(Error::Denied);
+        }
+    }
+    Ok(cur)
+}
+
+fn read_live_file_sha256_nofollow(target: &std::path::Path) -> Result<Option<String>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return Err(Error::Denied),
+        Ok(_) => {}
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(target)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Denied);
+    }
+    let mut buf = Vec::new();
+    file.take(crate::scm::MAX_SHADOW_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if (buf.len() as u64) > crate::scm::MAX_SHADOW_FILE_BYTES {
+        return Err(Error::Denied);
+    }
+    Ok(Some(core::sha256(&buf).to_hex()))
+}
+
+#[cfg(test)]
+type BeforePublishHook<'a> = &'a dyn Fn(&str) -> Result<()>;
+#[cfg(test)]
+type AfterQuarantineHook<'a> = &'a dyn Fn(&str, &std::path::Path, &std::path::Path) -> Result<()>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct ReconcileTestHooks<'a> {
+    before_publish: Option<BeforePublishHook<'a>>,
+    after_quarantine: Option<AfterQuarantineHook<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuarantineRestoreOutcome {
+    Restored,
+    PreservedConflict {
+        preserved_path: std::path::PathBuf,
+        reason: String,
+    },
+}
+
+#[derive(Debug)]
+enum RevertFailure {
+    Conflict {
+        preserved_path: Option<std::path::PathBuf>,
+        reason: String,
+    },
+    Other(Error),
+}
+
+impl From<Error> for RevertFailure {
+    fn from(err: Error) -> Self {
+        Self::Other(err)
+    }
+}
+
+impl From<std::io::Error> for RevertFailure {
+    fn from(err: std::io::Error) -> Self {
+        Self::Other(err.into())
+    }
+}
+
+/// Lossless, non-clobbering restore of a quarantined file back to `target` (`INV-ADE-22`).
+/// Uses ONLY kernel-atomic `hard_link` (never clobbering `rename`, never deleting on
+/// `AlreadyExists` or any other I/O error). Unlinks `quarantine` ONLY after `hard_link`
+/// succeeds; otherwise preserves `quarantine` intact on disk and returns its exact path.
+fn restore_quarantined_file(
+    quarantine: &std::path::Path,
+    target: &std::path::Path,
+) -> QuarantineRestoreOutcome {
+    match std::fs::hard_link(quarantine, target) {
+        Ok(()) => match std::fs::remove_file(quarantine) {
+            Ok(()) => QuarantineRestoreOutcome::Restored,
+            Err(err) => QuarantineRestoreOutcome::PreservedConflict {
+                preserved_path: quarantine.to_path_buf(),
+                reason: format!("hard_link_restored_but_quarantine_unlink_failed: {err}"),
+            },
+        },
+        Err(err) => QuarantineRestoreOutcome::PreservedConflict {
+            preserved_path: quarantine.to_path_buf(),
+            reason: err.to_string(),
+        },
+    }
+}
+
+fn prepare_reconcile_staged_file(
+    git_dir: &std::path::Path,
+    parent: &std::path::Path,
+    mode: u32,
+    blob_oid: &str,
+) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let bytes = run_hardened_git_readonly(git_dir, &["cat-file", "blob", blob_oid])?;
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".hex-reconcile-tmp-")
+        .tempfile_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+fn revert_verified_attributed_writes(
+    git_dir: &std::path::Path,
+    live_root: &std::path::Path,
+    expected_root_identity: &str,
+    pre_blobs: &PreTreeBlobs,
+    attributed: &WorkingTreeDiffs,
+    #[cfg(test)] hooks: Option<&ReconcileTestHooks<'_>>,
+) -> std::result::Result<Vec<String>, RevertFailure> {
+    let mut reverted = Vec::with_capacity(attributed.len());
+    for (rel, expected_disk) in attributed {
+        let initial_target = validate_safe_rel_path(live_root, rel)?;
+        let parent = initial_target.parent().ok_or(Error::Invalid)?.to_path_buf();
+        match (pre_blobs.get(rel), expected_disk) {
+            (Some((mode, blob_oid)), None) => {
+                // Recreate path: prepare & sync Pre bytes FIRST, then run final root+target
+                // re-verification and atomic `persist_noclobber` (`EEXIST` -> Conflict).
+                let tmp = prepare_reconcile_staged_file(git_dir, &parent, *mode, blob_oid)?;
+                #[cfg(test)]
+                if let Some(hook) = hooks.and_then(|h| h.before_publish) {
+                    hook(rel)?;
+                }
+                if workspace::fingerprint(live_root)? != expected_root_identity {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "root_identity_drift_before_recreate".to_owned(),
+                    });
+                }
+                let target = validate_safe_rel_path(live_root, rel)?;
+                if read_live_file_sha256_nofollow(&target)?.is_some() {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "recreate_target_appeared_concurrently".to_owned(),
+                    });
+                }
+                match tmp.persist_noclobber(&target) {
+                    Ok(_) => reverted.push(rel.clone()),
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "recreate_noclobber_exists".to_owned(),
+                        });
+                    }
+                    Err(e) => return Err(e.error.into()),
+                }
+            }
+            (Some((mode, blob_oid)), Some(expected_sha)) => {
+                // Replace path: prepare & sync Pre bytes FIRST, then run final root+target
+                // re-verification + quarantine re-hash + `persist_noclobber` so no concurrent
+                // human edit can ever be silently overwritten (`INV-ADE-22`).
+                let tmp = prepare_reconcile_staged_file(git_dir, &parent, *mode, blob_oid)?;
+                #[cfg(test)]
+                if let Some(hook) = hooks.and_then(|h| h.before_publish) {
+                    hook(rel)?;
+                }
+                if workspace::fingerprint(live_root)? != expected_root_identity {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "root_identity_drift_before_replace".to_owned(),
+                    });
+                }
+                let target = validate_safe_rel_path(live_root, rel)?;
+                if read_live_file_sha256_nofollow(&target)?.as_deref()
+                    != Some(expected_sha.as_str())
+                {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "replace_target_digest_drift".to_owned(),
+                    });
+                }
+                let quarantine = parent.join(format!(
+                    ".hex-reconcile-q-{}-{}.tmp",
+                    std::process::id(),
+                    uid()
+                ));
+                match std::fs::rename(&target, &quarantine) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "replace_target_vanished".to_owned(),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                #[cfg(test)]
+                if let Some(hook) = hooks.and_then(|h| h.after_quarantine) {
+                    hook(rel, &quarantine, &target)?;
+                }
+                let q_sha = read_live_file_sha256_nofollow(&quarantine);
+                if !matches!(q_sha.as_ref(), Ok(Some(s)) if s == expected_sha) {
+                    return match restore_quarantined_file(&quarantine, &target) {
+                        QuarantineRestoreOutcome::Restored => Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "replace_quarantine_digest_drift_restored".to_owned(),
+                        }),
+                        QuarantineRestoreOutcome::PreservedConflict {
+                            preserved_path,
+                            reason,
+                        } => Err(RevertFailure::Conflict {
+                            preserved_path: Some(preserved_path),
+                            reason: format!("replace_quarantine_digest_drift_preserved: {reason}"),
+                        }),
+                    };
+                }
+                match tmp.persist_noclobber(&target) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&quarantine);
+                        reverted.push(rel.clone());
+                    }
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        drop(e.file);
+                        let _ = std::fs::remove_file(&quarantine);
+                        return Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "replace_target_recreated_concurrently".to_owned(),
+                        });
+                    }
+                    Err(e) => {
+                        let io_err = e.error;
+                        drop(e.file);
+                        return match restore_quarantined_file(&quarantine, &target) {
+                            QuarantineRestoreOutcome::Restored => {
+                                Err(RevertFailure::Other(io_err.into()))
+                            }
+                            QuarantineRestoreOutcome::PreservedConflict {
+                                preserved_path,
+                                reason,
+                            } => Err(RevertFailure::Conflict {
+                                preserved_path: Some(preserved_path),
+                                reason: format!(
+                                    "replace_publish_failed_quarantine_preserved: {io_err}; {reason}"
+                                ),
+                            }),
+                        };
+                    }
+                }
+            }
+            (None, Some(expected_sha)) => {
+                // Delete path: re-verify live root `dev:ino` + target `O_NOFOLLOW` SHA-256,
+                // quarantine via same-dir rename, re-verify quarantined SHA-256, then delete.
+                #[cfg(test)]
+                if let Some(hook) = hooks.and_then(|h| h.before_publish) {
+                    hook(rel)?;
+                }
+                if workspace::fingerprint(live_root)? != expected_root_identity {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "root_identity_drift_before_delete".to_owned(),
+                    });
+                }
+                let target = validate_safe_rel_path(live_root, rel)?;
+                if read_live_file_sha256_nofollow(&target)?.as_deref()
+                    != Some(expected_sha.as_str())
+                {
+                    return Err(RevertFailure::Conflict {
+                        preserved_path: None,
+                        reason: "delete_target_digest_drift".to_owned(),
+                    });
+                }
+                let quarantine = parent.join(format!(
+                    ".hex-reconcile-q-{}-{}.tmp",
+                    std::process::id(),
+                    uid()
+                ));
+                match std::fs::rename(&target, &quarantine) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "delete_target_vanished".to_owned(),
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                #[cfg(test)]
+                if let Some(hook) = hooks.and_then(|h| h.after_quarantine) {
+                    hook(rel, &quarantine, &target)?;
+                }
+                let q_sha = read_live_file_sha256_nofollow(&quarantine);
+                if !matches!(q_sha.as_ref(), Ok(Some(s)) if s == expected_sha) {
+                    return match restore_quarantined_file(&quarantine, &target) {
+                        QuarantineRestoreOutcome::Restored => Err(RevertFailure::Conflict {
+                            preserved_path: None,
+                            reason: "delete_quarantine_digest_drift_restored".to_owned(),
+                        }),
+                        QuarantineRestoreOutcome::PreservedConflict {
+                            preserved_path,
+                            reason,
+                        } => Err(RevertFailure::Conflict {
+                            preserved_path: Some(preserved_path),
+                            reason: format!("delete_quarantine_digest_drift_preserved: {reason}"),
+                        }),
+                    };
+                }
+                std::fs::remove_file(&quarantine)?;
+                reverted.push(rel.clone());
+            }
+            (None, None) => {
+                return Err(RevertFailure::Conflict {
+                    preserved_path: None,
+                    reason: "unexpected_empty_diff_entry".to_owned(),
+                });
+            }
+        }
+    }
+    reverted.sort();
+    Ok(reverted)
+}
+
+fn persist_reconcile_conflict(
+    store: &Store,
+    rec: &InterruptedShadowRecord,
+    observed_root_identity: Option<String>,
+    observed_generation: Option<String>,
+    preserved_path: Option<String>,
+    detail: String,
+) -> Result<()> {
+    let mut conflict = ReconcileConflictRecord {
+        session_id: rec.session_id.clone(),
+        turn_id: rec.turn_id.clone(),
+        stored_root_identity: rec.root_identity.clone(),
+        observed_root_identity,
+        stored_generation: rec.generation.clone(),
+        observed_generation,
+        pre_checkpoint_ref: rec.pre_checkpoint_ref.clone(),
+        preserved_path,
+        detail,
+        recorded_at_ms: now()?,
+    };
+    let tid = rec.turn_id.as_str().to_owned();
+    store.db.write(move |db| {
+        use rusqlite::OptionalExtension;
+        let existing_raw: Option<String> = db
+            .query_row(
+                "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_RECONCILE_CONFLICT, tid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = existing_raw {
+            let existing: ReconcileConflictRecord = decode(raw)?;
+            if let Some(existing_path) = existing.preserved_path {
+                match &conflict.preserved_path {
+                    None => {
+                        conflict.preserved_path = Some(existing_path.clone());
+                        if !conflict.detail.contains(&existing_path) {
+                            conflict.detail =
+                                format!("{}; preserved_path={existing_path}", conflict.detail);
+                        }
+                    }
+                    Some(new_path) if new_path != &existing_path => {
+                        if !conflict.detail.contains(&existing_path) {
+                            conflict.detail = format!(
+                                "{}; prior_preserved_path={existing_path}",
+                                conflict.detail
+                            );
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let body = json(&conflict)?;
+        db.execute(
+            "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![KIND_TURN_SHADOW_RECONCILE_CONFLICT, tid, body],
+        )?;
+        Ok(())
+    })
+}
+
+/// Reconciles persisted `Pending` and `Interrupted` turn shadow records on daemon reopen
+/// strictly outside any SQLite write transaction (`INV-ADE-19, 22`) with zero data loss:
+/// - Verifies LIVE directory identity (`dev:ino:path_digest`) AND LIVE `workspace_bindings.generation`.
+/// - Compares the live working tree read-only against `pre_tree_sha` (never synthesizing Post).
+/// - Clean `Pre` match or 100% verified `attributed_post_digests` match -> reverts ONLY verified
+///   attributed writes, rolls back turn memories, records LIVE-verified audit, and lifts isolation.
+/// - Any root/generation mismatch, unattributed partial write, or external human edit -> preserves
+///   all disk content untouched (0 bytes reverted), records explicit `Conflict`, and maintains
+///   same-root isolation fail-closed!
+pub(in crate::transport::wire) fn reconcile_interrupted_shadow_checkpoints(
+    store: &Store,
+) -> Result<()> {
+    reconcile_interrupted_shadow_checkpoints_with_hooks(
+        store,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn reconcile_interrupted_shadow_checkpoints_with_hooks(
+    store: &Store,
+    #[cfg(test)] hooks: Option<&ReconcileTestHooks<'_>>,
+) -> Result<()> {
+    let rows: Vec<(String, String)> = store.db.call(|db| {
+        let mut stmt = db.prepare("SELECT id, body FROM wire_records WHERE kind=?1")?;
+        let out = stmt
+            .query_map([KIND_TURN_SHADOW_INTERRUPTED], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(out)
+    })?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let v2_root = crate::upgrade::data_root(&store.root).to_path_buf();
+    for (key, raw) in rows {
+        let rec: InterruptedShadowRecord = decode(raw)?;
+        let ws_path = std::path::Path::new(&rec.workspace_dir);
+        let live_canonical = match ws_path.canonicalize() {
+            Ok(p) => p,
+            Err(err) => {
+                persist_reconcile_conflict(
+                    store,
+                    &rec,
+                    None,
+                    None,
+                    None,
+                    format!("workspace_unreadable: {err}"),
+                )?;
+                continue;
+            }
+        };
+        let live_root_identity = match workspace::fingerprint(&live_canonical) {
+            Ok(fp) => fp,
+            Err(err) => {
+                persist_reconcile_conflict(
+                    store,
+                    &rec,
+                    None,
+                    None,
+                    None,
+                    format!("root_fingerprint_failed: {err:?}"),
+                )?;
+                continue;
+            }
+        };
+        let scope_for_gen = rec.workspace_scope_id.clone();
+        let live_generation: Option<String> = store.db.call(move |db| {
+            Ok(scope_for_gen
+                .as_ref()
+                .and_then(|sc| workspace::generation(db, sc).ok()))
+        })?;
+        if live_root_identity != rec.root_identity || live_generation != rec.generation {
+            persist_reconcile_conflict(
+                store,
+                &rec,
+                Some(live_root_identity),
+                live_generation,
+                None,
+                "root_identity_or_generation_mismatch".to_owned(),
+            )?;
+            continue;
+        }
+        let shadow =
+            match crate::scm::ShadowCheckpointStore::open_existing(&v2_root, &live_canonical) {
+                Ok(Some(s)) => s,
+                _ => {
+                    persist_reconcile_conflict(
+                        store,
+                        &rec,
+                        Some(live_root_identity),
+                        live_generation,
+                        None,
+                        "shadow_store_missing".to_owned(),
+                    )?;
+                    continue;
+                }
+            };
+        let (pre_blobs, actual_diffs) = match inspect_workspace_diffs_against_pre(
+            shadow.git_dir(),
+            &live_canonical,
+            &rec.pre_tree_sha,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                persist_reconcile_conflict(
+                    store,
+                    &rec,
+                    Some(live_root_identity),
+                    live_generation,
+                    None,
+                    format!("pre_diff_inspection_failed: {err:?}"),
+                )?;
+                continue;
+            }
+        };
+        let expected_effective: Option<WorkingTreeDiffs> = if rec.opaque_exec_occurred {
+            None
+        } else if let Some(ref raw_expected) = rec.attributed_post_digests {
+            let mut filtered = WorkingTreeDiffs::new();
+            for (rel, post_opt) in raw_expected {
+                let pre_sha = match pre_blobs.get(rel) {
+                    Some((_, blob_oid)) => {
+                        let bytes = run_hardened_git_readonly(
+                            shadow.git_dir(),
+                            &["cat-file", "blob", blob_oid],
+                        )
+                        .ok();
+                        bytes.map(|b| core::sha256(&b).to_hex())
+                    }
+                    None => None,
+                };
+                if post_opt.as_deref() != pre_sha.as_deref() {
+                    filtered.insert(rel.clone(), post_opt.clone());
+                }
+            }
+            Some(filtered)
+        } else {
+            None
+        };
+        let reverted_files = if actual_diffs.is_empty() {
+            Vec::new()
+        } else if let Some(ref expected) = expected_effective
+            && actual_diffs == *expected
+        {
+            match revert_verified_attributed_writes(
+                shadow.git_dir(),
+                &live_canonical,
+                &live_root_identity,
+                &pre_blobs,
+                expected,
+                #[cfg(test)]
+                hooks,
+            ) {
+                Ok(files) => {
+                    let clean_after = inspect_workspace_diffs_against_pre(
+                        shadow.git_dir(),
+                        &live_canonical,
+                        &rec.pre_tree_sha,
+                    )
+                    .is_ok_and(|(_, rem)| rem.is_empty());
+                    if !clean_after {
+                        persist_reconcile_conflict(
+                            store,
+                            &rec,
+                            Some(live_root_identity),
+                            live_generation,
+                            None,
+                            "post_revert_not_clean".to_owned(),
+                        )?;
+                        continue;
+                    }
+                    files
+                }
+                Err(RevertFailure::Conflict {
+                    preserved_path,
+                    reason,
+                }) => {
+                    let preserved_str = preserved_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned());
+                    let detail = match &preserved_str {
+                        Some(p) => {
+                            format!("publish_time_drift_preserved: {reason} (preserved_path={p})")
+                        }
+                        None => format!("publish_time_drift_preserved: {reason}"),
+                    };
+                    persist_reconcile_conflict(
+                        store,
+                        &rec,
+                        Some(live_root_identity),
+                        live_generation,
+                        preserved_str,
+                        detail,
+                    )?;
+                    continue;
+                }
+                Err(RevertFailure::Other(err)) => {
+                    persist_reconcile_conflict(
+                        store,
+                        &rec,
+                        Some(live_root_identity),
+                        live_generation,
+                        None,
+                        format!("attributed_revert_failed: {err:?}"),
+                    )?;
+                    continue;
+                }
+            }
+        } else {
+            let detail = if expected_effective.is_none() {
+                "unattributed_partial_writes_preserved"
+            } else {
+                "external_edit_drift_preserved"
+            };
+            persist_reconcile_conflict(
+                store,
+                &rec,
+                Some(live_root_identity),
+                live_generation,
+                None,
+                detail.to_owned(),
+            )?;
+            continue;
+        };
+
+        let audit = ReconciledShadowRecord {
+            session_id: rec.session_id.clone(),
+            turn_id: rec.turn_id.clone(),
+            workspace_scope_id: rec.workspace_scope_id.clone(),
+            root_identity: live_root_identity,
+            generation: live_generation,
+            pre_checkpoint_ref: rec.pre_checkpoint_ref.clone(),
+            pre_tree_sha: rec.pre_tree_sha.clone(),
+            reverted_files,
+            reconciled_at_ms: now()?,
+        };
+        let audit_body = json(&audit)?;
+        let sid = rec.session_id.clone();
+        let tid = rec.turn_id.clone();
+        store.db.write(move |db| {
+            let _ = notes::rollback_turn_memories(db, &sid, &tid)?;
+            db.execute(
+                "DELETE FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+            )?;
+            db.execute(
+                "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                rusqlite::params![KIND_TURN_SHADOW_RECONCILED, tid.as_str(), audit_body],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn root_has_unreconciled_shadow(
+    db: &rusqlite::Connection,
+    root_identity: &str,
+    workspace_dir: &str,
+    workspace_scope_id: Option<&WorkspaceScopeId>,
+) -> Result<bool> {
+    let mut stmt = db.prepare("SELECT body FROM wire_records WHERE kind=?1")?;
+    let rows = stmt
+        .query_map([KIND_TURN_SHADOW_INTERRUPTED], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for raw in rows {
+        if let Ok(rec) = serde_json::from_str::<InterruptedShadowRecord>(&raw)
+            && (rec.root_identity == root_identity
+                || rec.workspace_dir == workspace_dir
+                || (workspace_scope_id.is_some()
+                    && rec.workspace_scope_id.as_ref() == workspace_scope_id))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Unified turn-boundary Shadow Checkpoint holding per-worktree write serialization
+/// strictly outside any SQLite transaction (`P0-7`, `INV-ADE-18, 21, 22`).
+struct TurnShadowBoundary {
+    _write_guard: WorktreeWriteGuard,
+    store: crate::scm::ShadowCheckpointStore,
+    pre: crate::scm::ShadowPreTurnCapture,
+    workspace_scope_id: Option<WorkspaceScopeId>,
+    root_identity: String,
+    workspace_dir: String,
+    generation: Option<String>,
+    started_at_ms: SafeU64,
+}
+
+struct BeginShadowSpec<'a> {
+    v2_root: &'a std::path::Path,
+    canonical: &'a std::path::Path,
+    store_db: &'a Store,
+    session_id: &'a SessionId,
+    turn_id: &'a TurnId,
+    workspace_scope_id: Option<WorkspaceScopeId>,
+    opaque_exec_occurred: bool,
+    cancel: &'a TurnCancel,
+}
+
+impl TurnShadowBoundary {
+    fn begin(spec: BeginShadowSpec<'_>) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = spec.canonical.symlink_metadata()?;
+        if !meta.is_dir() {
+            return Err(Error::Denied);
+        }
+        // Acquire WorktreeWriteGuard FIRST, then re-check SQLite for any Pending/Interrupted
+        // record on this root BEFORE capture_pre_turn (eliminating queued-writer TOCTOU!).
+        let write_guard =
+            WorktreeWriteRegistry::global().acquire((meta.dev(), meta.ino()), spec.cancel)?;
+        let root_identity = workspace::fingerprint(spec.canonical)?;
+        let workspace_dir = spec.canonical.to_string_lossy().into_owned();
+        let root_check = root_identity.clone();
+        let dir_check = workspace_dir.clone();
+        let scope_check = spec.workspace_scope_id.clone();
+        let (isolated, generation) = spec.store_db.db.call(move |db| {
+            let iso =
+                root_has_unreconciled_shadow(db, &root_check, &dir_check, scope_check.as_ref())?;
+            let generation = scope_check
+                .as_ref()
+                .and_then(|sc| workspace::generation(db, sc).ok());
+            Ok((iso, generation))
+        })?;
+        if isolated {
+            drop(write_guard);
+            return Err(Error::Rpc(ErrorCode::Conflict));
+        }
+
+        let shadow_store = crate::scm::ShadowCheckpointStore::open(spec.v2_root, spec.canonical)?;
+        let pre = shadow_store.capture_pre_turn()?;
+        SHADOW_PRE_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        // Immediately persist durable `Pending` Pre record BEFORE returning (strictly before
+        // any tool, `run_shell`, or native CLI write executes) (`INV-ADE-21, 22`).
+        let started_at_ms = now()?;
+        let pending = InterruptedShadowRecord {
+            state: ShadowTurnState::Pending,
+            session_id: spec.session_id.clone(),
+            turn_id: spec.turn_id.clone(),
+            workspace_scope_id: spec.workspace_scope_id.clone(),
+            root_identity: root_identity.clone(),
+            workspace_dir: workspace_dir.clone(),
+            generation: generation.clone(),
+            pre_checkpoint_ref: pre.commit_oid.clone(),
+            pre_tree_sha: pre.tree_oid.clone(),
+            opaque_exec_occurred: spec.opaque_exec_occurred,
+            attributed_post_digests: None,
+            reason: None,
+            started_at_ms,
+            interrupted_at_ms: None,
+        };
+        let key = spec.turn_id.as_str().to_owned();
+        let body = json(&pending)?;
+        spec.store_db.db.write(move |db| {
+            db.execute(
+                "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key, body],
+            )?;
+            Ok(())
+        })?;
+
+        Ok(Self {
+            _write_guard: write_guard,
+            store: shadow_store,
+            pre,
+            workspace_scope_id: spec.workspace_scope_id,
+            root_identity,
+            workspace_dir,
+            generation,
+            started_at_ms,
+        })
+    }
+
+    fn capture_post(&self, turn_id: &str) -> Result<crate::scm::ShadowPostTurnCapture> {
+        let post = self.store.capture_post_turn(turn_id, &self.pre)?;
+        SHADOW_POST_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(post)
+    }
+}
+
 struct Entropy([u8; 32]);
 impl core::Entropy for Entropy {
     fn fill_bytes(&mut self, dest: &mut [u8]) {
@@ -414,6 +1582,7 @@ impl Host {
             work_root: None,
             mcp_lazy: false,
             shadow: Default::default(),
+            shadow_boundary: None,
             round_index: 0,
             images: None,
             rt,
@@ -468,6 +1637,7 @@ impl Host {
             self.cwd = None;
             self.work_root = None;
             self.mcp_lazy = false;
+            self.finish_turn_shadow_checkpoint(false, "attempt_reset")?;
             self.round_index = 0;
             self.images = None;
             self.bound = None;
@@ -840,6 +2010,151 @@ impl Host {
         }
         Ok(())
     }
+    fn begin_turn_shadow_checkpoint(&mut self, native: bool) -> Result<()> {
+        let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
+        if !regular {
+            return Ok(());
+        }
+        let workspace_path = if let Some(root) = self.work_root.as_ref() {
+            Some(root.path().to_path_buf())
+        } else if let Some(root) = self.lane.resources.root.as_ref() {
+            Some(
+                root.to_work_root(self.lane.active.session_id.clone())?
+                    .path()
+                    .to_path_buf(),
+            )
+        } else {
+            None
+        };
+        let Some(ws_path) = workspace_path else {
+            return Ok(());
+        };
+        let sid = self.lane.active.session_id.clone();
+        let (mode, workspace_scope_id) = self.rt.store.db.call(move |db| {
+            let mode = approval::effective_session_permission(db, &sid)?;
+            if mode == core::SessionPermissionMode::ReadOnlyPlan {
+                return Ok((mode, None));
+            }
+            let session = SessionSummary::get(db, &sid)?;
+            Ok((mode, session.workspace.scope_id().cloned()))
+        })?;
+        if mode == core::SessionPermissionMode::ReadOnlyPlan {
+            return Ok(());
+        }
+        let canonical = ws_path.canonicalize()?;
+        let v2_root = crate::upgrade::data_root(&self.rt.store.root).to_path_buf();
+        let boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            v2_root: &v2_root,
+            canonical: &canonical,
+            store_db: &self.rt.store,
+            session_id: &self.lane.active.session_id,
+            turn_id: &self.lane.active.turn_id,
+            workspace_scope_id,
+            opaque_exec_occurred: native,
+            cancel: &self.token,
+        })?;
+        self.shadow.set_host_managed(true);
+        self.shadow_boundary = Some(boundary);
+        Ok(())
+    }
+
+    fn clear_pending_shadow_record(&self) -> Result<()> {
+        let key = self.lane.active.turn_id.as_str().to_owned();
+        self.rt.store.db.write(move |db| {
+            db.execute(
+                "DELETE FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn record_shadow_interrupted(&self, boundary: &TurnShadowBoundary, reason: &str) -> Result<()> {
+        let key = self.lane.active.turn_id.as_str().to_owned();
+        let reason_owned = reason.to_owned();
+        let interrupted_at_ms = now()?;
+        let fallback = InterruptedShadowRecord {
+            state: ShadowTurnState::Interrupted,
+            session_id: self.lane.active.session_id.clone(),
+            turn_id: self.lane.active.turn_id.clone(),
+            workspace_scope_id: boundary.workspace_scope_id.clone(),
+            root_identity: boundary.root_identity.clone(),
+            workspace_dir: boundary.workspace_dir.clone(),
+            generation: boundary.generation.clone(),
+            pre_checkpoint_ref: boundary.pre.commit_oid.clone(),
+            pre_tree_sha: boundary.pre.tree_oid.clone(),
+            opaque_exec_occurred: true,
+            attributed_post_digests: None,
+            reason: Some(reason_owned.clone()),
+            started_at_ms: boundary.started_at_ms,
+            interrupted_at_ms: Some(interrupted_at_ms),
+        };
+        self.rt.store.db.write(move |db| {
+            use rusqlite::OptionalExtension;
+            let existing: Option<String> = db
+                .query_row(
+                    "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                    rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut record = existing
+                .and_then(|raw| serde_json::from_str::<InterruptedShadowRecord>(&raw).ok())
+                .unwrap_or(fallback);
+            record.state = ShadowTurnState::Interrupted;
+            record.reason = Some(reason_owned);
+            record.interrupted_at_ms = Some(interrupted_at_ms);
+            let body = json(&record)?;
+            db.execute(
+                "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key, body],
+            )?;
+            Ok(())
+        })?;
+        SHADOW_INTERRUPTED_RECORDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Unified turn-boundary checkpoint finalization (`INV-ADE-21, 22`).
+    ///
+    /// - When `writer_quiesced == true` (all writers / child process groups reaped and write
+    ///   authority revoked), captures Post once and clears the `Pending` record strictly BEFORE
+    ///   releasing `WorktreeWriteGuard`; if Post fails, transitions `Pending -> Interrupted`
+    ///   while still holding `WorktreeWriteGuard` and fails closed (`Error::OutcomeUnknown`).
+    /// - When `writer_quiesced == false` (unconfirmed exit, teardown timeout, or error abort),
+    ///   NEVER invokes `capture_post_turn`; holds `WorktreeWriteGuard` until the record is
+    ///   durably transitioned `Pending -> Interrupted`, then releases it.
+    pub(super) fn finish_turn_shadow_checkpoint(
+        &mut self,
+        writer_quiesced: bool,
+        reason: &str,
+    ) -> Result<()> {
+        self.shadow.set_host_managed(false);
+        let Some(boundary) = self.shadow_boundary.take() else {
+            return Ok(());
+        };
+        if !writer_quiesced {
+            let persist_res = self.record_shadow_interrupted(&boundary, reason);
+            drop(boundary);
+            persist_res?;
+            return Ok(());
+        }
+        match boundary.capture_post(self.lane.active.turn_id.as_str()) {
+            Ok(_) => {
+                let clear_res = self.clear_pending_shadow_record();
+                drop(boundary);
+                clear_res?;
+                Ok(())
+            }
+            Err(_) => {
+                let persist_res = self.record_shadow_interrupted(&boundary, "post_capture_failed");
+                drop(boundary);
+                persist_res?;
+                Err(Error::OutcomeUnknown)
+            }
+        }
+    }
+
     fn request(
         &mut self,
         runtime: &mut agent::TurnRuntime,
@@ -851,6 +2166,29 @@ impl Host {
             attr,
             native,
         } = self.prepare(runtime, prompt)?;
+        // Unified turn-boundary Pre checkpoint strictly BEFORE any tool/shell/native CLI writes (`INV-ADE-21`).
+        // Pre failure aborts fail-closed with 0 writes.
+        self.begin_turn_shadow_checkpoint(native)?;
+        let outcome = self.run_request_within_shadow(runtime, spec, driver, attr, native);
+        if self.shadow_boundary.is_some() {
+            let unknown = self
+                .unknown_side_effect
+                .load(std::sync::atomic::Ordering::Acquire);
+            let direct_quiesced = !native && !unknown;
+            self.finish_turn_shadow_checkpoint(direct_quiesced, "early_abort")
+                .map_err(|_| Error::OutcomeUnknown)?;
+        }
+        outcome
+    }
+
+    fn run_request_within_shadow(
+        &mut self,
+        runtime: &mut agent::TurnRuntime,
+        spec: agent::OpenSpec,
+        driver: Box<dyn agent::AgentDriver>,
+        attr: agent::Attribution,
+        native: bool,
+    ) -> Result<agent::Stop> {
         let token = self.token.clone();
         let route = self
             .rt
@@ -861,7 +2199,22 @@ impl Host {
             && self.lane.resources.root.is_some()
             && let Some(plan) = self.native_plan(&route)?
         {
-            return self.request_native(runtime, spec, driver.as_ref(), attr, plan);
+            let res = self.request_native(runtime, spec, driver.as_ref(), attr, plan);
+            return match res {
+                Ok(stop) => {
+                    self.finish_turn_shadow_checkpoint(true, "native_completed")?;
+                    Ok(stop)
+                }
+                Err(err) => {
+                    if self
+                        .finish_turn_shadow_checkpoint(false, "native_unconfirmed_or_failed")
+                        .is_err()
+                    {
+                        return Err(Error::OutcomeUnknown);
+                    }
+                    Err(err)
+                }
+            };
         }
         let mut observed = Observation::default();
         let result = runtime
@@ -875,18 +2228,64 @@ impl Host {
             route.observed(false);
             self.rt.changes.notify();
         }
-        if let Some(audit) = observed.effort {
-            require(audit.requested == audit.encoded)?;
+        let unknown = self
+            .unknown_side_effect
+            .load(std::sync::atomic::Ordering::Acquire);
+        if let Some(audit) = observed.effort
+            && audit.requested != audit.encoded
+        {
+            if self
+                .finish_turn_shadow_checkpoint(!native && !unknown, "effort_mismatch")
+                .is_err()
+            {
+                return Err(Error::OutcomeUnknown);
+            }
+            return Err(Error::Denied);
         }
+        let mut native_quiesced = !native && !unknown;
         if native {
-            let group = self.token.group_exit().ok_or(Error::OutcomeUnknown)?;
-            require(
-                group.leader_reaped
-                    && group.group == agent::live::Cleanup::Confirmed
-                    && group.code == Some(0),
-            )?;
+            let Some(group) = self.token.group_exit() else {
+                self.finish_turn_shadow_checkpoint(false, "native_missing_group_exit")
+                    .map_err(|_| Error::OutcomeUnknown)?;
+                return Err(Error::OutcomeUnknown);
+            };
+            if !(group.leader_reaped
+                && group.group == agent::live::Cleanup::Confirmed
+                && group.code == Some(0))
+            {
+                if self
+                    .finish_turn_shadow_checkpoint(false, "native_cleanup_unconfirmed")
+                    .is_err()
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
+                return Err(Error::Denied);
+            }
+            native_quiesced = !unknown;
         }
-        result.map_err(|_| Error::Stopped)
+        match result {
+            Ok(stop) => {
+                let quiesced = native_quiesced && (!native || stop == agent::Stop::Completed);
+                self.finish_turn_shadow_checkpoint(
+                    quiesced,
+                    if quiesced {
+                        "turn_completed"
+                    } else {
+                        "turn_non_completed"
+                    },
+                )?;
+                Ok(stop)
+            }
+            Err(_) => {
+                if self
+                    .finish_turn_shadow_checkpoint(!native && !unknown, "turn_stopped")
+                    .is_err()
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
+                Err(Error::Stopped)
+            }
+        }
     }
 }
 
@@ -932,4 +2331,513 @@ struct Prepared {
     driver: Box<dyn agent::AgentDriver>,
     attr: agent::Attribution,
     native: bool,
+}
+
+#[cfg(test)]
+mod shadow_publish_recheck_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn list_reconcile_leftovers(dir: &std::path::Path) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if name.starts_with(".hex-reconcile-") {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn reopen_publish_time_recheck_aborts_on_concurrent_edit_without_overwriting() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let v2_root = tmp.path().join("v2");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&v2_root)?;
+        std::fs::create_dir_all(&ws)?;
+        std::fs::set_permissions(&v2_root, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(ws.join("doc.txt"), "original pre content\n")?;
+
+        let canonical = ws.canonicalize()?;
+        let root_identity = workspace::fingerprint(&canonical)?;
+        let store = crate::scm::ShadowCheckpointStore::open(&v2_root, &canonical)?;
+        let pre = store.capture_pre_turn()?;
+
+        // Attributed write commits to doc.txt
+        let attr_bytes = b"attributed write v1\n";
+        std::fs::write(canonical.join("doc.txt"), attr_bytes)?;
+        let mut expected = WorkingTreeDiffs::new();
+        expected.insert(
+            "doc.txt".to_owned(),
+            Some(core::sha256(attr_bytes).to_hex()),
+        );
+
+        let (pre_blobs, actual_diffs) =
+            inspect_workspace_diffs_against_pre(store.git_dir(), &canonical, &pre.tree_oid)?;
+        assert_eq!(actual_diffs, expected);
+
+        // Concurrent human edit arrives STRICTLY AFTER temp file prepare+sync_all()
+        // and BEFORE final verification + publish!
+        let ws_for_hook = canonical.clone();
+        let saw_staged_tmp = AtomicBool::new(false);
+        let hook = |rel: &str| -> Result<()> {
+            assert_eq!(rel, "doc.txt");
+            let staged = list_reconcile_leftovers(&ws_for_hook)?;
+            assert!(
+                staged.iter().any(|n| n.starts_with(".hex-reconcile-tmp-")),
+                "temp file must already be prepared & synced before hook fires: {staged:?}"
+            );
+            saw_staged_tmp.store(true, Ordering::Release);
+            std::fs::write(ws_for_hook.join("doc.txt"), "concurrent human edit\n")?;
+            Ok(())
+        };
+
+        let hooks = ReconcileTestHooks {
+            before_publish: Some(&hook),
+            after_quarantine: None,
+        };
+        let res = revert_verified_attributed_writes(
+            store.git_dir(),
+            &canonical,
+            &root_identity,
+            &pre_blobs,
+            &expected,
+            Some(&hooks),
+        );
+        assert!(saw_staged_tmp.load(Ordering::Acquire));
+        assert!(matches!(res, Err(RevertFailure::Conflict { .. })));
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("doc.txt"))?,
+            "concurrent human edit\n",
+            "publish-time re-verification MUST abort without overwriting concurrent edit"
+        );
+        assert!(
+            list_reconcile_leftovers(&canonical)?.is_empty(),
+            "conflict abort must leave 0 temp/quarantine files"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_publish_time_recheck_aborts_delete_on_concurrent_edit() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let v2_root = tmp.path().join("v2");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&v2_root)?;
+        std::fs::create_dir_all(&ws)?;
+        std::fs::set_permissions(&v2_root, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(ws.join("base.txt"), "base\n")?;
+
+        let canonical = ws.canonicalize()?;
+        let root_identity = workspace::fingerprint(&canonical)?;
+        let store = crate::scm::ShadowCheckpointStore::open(&v2_root, &canonical)?;
+        let pre = store.capture_pre_turn()?;
+
+        // Interrupted turn created `created.txt` (absent in Pre)
+        let created_bytes = b"created by turn\n";
+        std::fs::write(canonical.join("created.txt"), created_bytes)?;
+        let mut expected = WorkingTreeDiffs::new();
+        expected.insert(
+            "created.txt".to_owned(),
+            Some(core::sha256(created_bytes).to_hex()),
+        );
+
+        let (pre_blobs, actual_diffs) =
+            inspect_workspace_diffs_against_pre(store.git_dir(), &canonical, &pre.tree_oid)?;
+        assert_eq!(actual_diffs, expected);
+
+        let ws_for_hook = canonical.clone();
+        let hook = |rel: &str| -> Result<()> {
+            assert_eq!(rel, "created.txt");
+            std::fs::write(
+                ws_for_hook.join("created.txt"),
+                "concurrent human edit on created\n",
+            )?;
+            Ok(())
+        };
+
+        let hooks = ReconcileTestHooks {
+            before_publish: Some(&hook),
+            after_quarantine: None,
+        };
+        let res = revert_verified_attributed_writes(
+            store.git_dir(),
+            &canonical,
+            &root_identity,
+            &pre_blobs,
+            &expected,
+            Some(&hooks),
+        );
+        assert!(matches!(res, Err(RevertFailure::Conflict { .. })));
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("created.txt"))?,
+            "concurrent human edit on created\n",
+            "delete path MUST NOT delete concurrently edited file"
+        );
+        assert!(
+            list_reconcile_leftovers(&canonical)?.is_empty(),
+            "delete conflict abort must leave 0 temp/quarantine files"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_publish_time_recheck_aborts_recreate_on_concurrent_file() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let v2_root = tmp.path().join("v2");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&v2_root)?;
+        std::fs::create_dir_all(&ws)?;
+        std::fs::set_permissions(&v2_root, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(ws.join("deleted.txt"), "pre content\n")?;
+
+        let canonical = ws.canonicalize()?;
+        let root_identity = workspace::fingerprint(&canonical)?;
+        let store = crate::scm::ShadowCheckpointStore::open(&v2_root, &canonical)?;
+        let pre = store.capture_pre_turn()?;
+
+        // Interrupted turn deleted `deleted.txt`
+        std::fs::remove_file(canonical.join("deleted.txt"))?;
+        let mut expected = WorkingTreeDiffs::new();
+        expected.insert("deleted.txt".to_owned(), None);
+
+        let (pre_blobs, actual_diffs) =
+            inspect_workspace_diffs_against_pre(store.git_dir(), &canonical, &pre.tree_oid)?;
+        assert_eq!(actual_diffs, expected);
+
+        let ws_for_hook = canonical.clone();
+        let saw_staged_tmp = AtomicBool::new(false);
+        let hook = |rel: &str| -> Result<()> {
+            assert_eq!(rel, "deleted.txt");
+            let staged = list_reconcile_leftovers(&ws_for_hook)?;
+            assert!(staged.iter().any(|n| n.starts_with(".hex-reconcile-tmp-")));
+            saw_staged_tmp.store(true, Ordering::Release);
+            std::fs::write(ws_for_hook.join("deleted.txt"), "human recreated file\n")?;
+            Ok(())
+        };
+
+        let hooks = ReconcileTestHooks {
+            before_publish: Some(&hook),
+            after_quarantine: None,
+        };
+        let res = revert_verified_attributed_writes(
+            store.git_dir(),
+            &canonical,
+            &root_identity,
+            &pre_blobs,
+            &expected,
+            Some(&hooks),
+        );
+        assert!(saw_staged_tmp.load(Ordering::Acquire));
+        assert!(matches!(res, Err(RevertFailure::Conflict { .. })));
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("deleted.txt"))?,
+            "human recreated file\n",
+            "recreate path MUST NOT clobber concurrently created file"
+        );
+        assert!(
+            list_reconcile_leftovers(&canonical)?.is_empty(),
+            "recreate conflict abort must leave 0 temp/quarantine files"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shadow_attribution_and_opaque_exec_fail_closed_on_sqlite_read_and_zero_row_update()
+    -> Result<()> {
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let store = Store::open(dir.path())?;
+
+        let turn_id = TurnId::new("t-failclosed-1");
+        let rec = InterruptedShadowRecord {
+            state: ShadowTurnState::Pending,
+            session_id: SessionId::new("s-failclosed-1"),
+            turn_id: turn_id.clone(),
+            workspace_scope_id: None,
+            root_identity: "1:2:abc".into(),
+            workspace_dir: "/tmp/ws".into(),
+            generation: Some("g1".into()),
+            pre_checkpoint_ref: "a".repeat(40),
+            pre_tree_sha: "b".repeat(40),
+            opaque_exec_occurred: false,
+            attributed_post_digests: None,
+            reason: None,
+            started_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+            interrupted_at_ms: None,
+        };
+        let raw_body = json(&rec)?;
+        let tid_key = turn_id.as_str().to_owned();
+        store.db.write(move |db| {
+            db.execute(
+                "INSERT INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, tid_key, raw_body],
+            )?;
+            // Trigger makes UPDATE silently affect 0 rows while preserving the Pending row.
+            db.execute_batch(
+                "CREATE TRIGGER test_zero_row_shadow_update \
+                 BEFORE UPDATE ON wire_records \
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )?;
+            Ok(())
+        })?;
+
+        // 1. Zero-row UPDATE must fail closed (`Err(Error::OutcomeUnknown)`), NOT `Ok(())`,
+        //    and the existing `Pending` row must remain intact!
+        let attr_zero = record_turn_shadow_managed_writes(
+            &store,
+            &turn_id,
+            &[("doc.txt".to_owned(), Some("deadbeef".to_owned()))],
+        );
+        assert!(
+            matches!(attr_zero, Err(Error::OutcomeUnknown)),
+            "0-row UPDATE on attribution must fail closed, got {attr_zero:?}"
+        );
+        let opaque_zero = mark_turn_shadow_opaque_exec(&store, &turn_id);
+        assert!(
+            matches!(opaque_zero, Err(Error::OutcomeUnknown)),
+            "0-row UPDATE on opaque exec must fail closed, got {opaque_zero:?}"
+        );
+
+        let tid_check = turn_id.as_str().to_owned();
+        let still_pending: String = store.db.call(move |db| {
+            Ok(db.query_row(
+                "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, tid_check],
+                |r| r.get(0),
+            )?)
+        })?;
+        assert!(
+            still_pending.contains("\"Pending\""),
+            "existing Pending record must remain intact after failed attribution update"
+        );
+
+        // 2. Real SQLite read error (`DROP TABLE wire_records`) must propagate as
+        //    `Err(Error::Database(_))` (NEVER silently converted to `Ok(())`)!
+        store.db.write(|db| {
+            db.execute_batch("DROP TABLE wire_records;")?;
+            Ok(())
+        })?;
+        let attr_read_err = record_turn_shadow_managed_writes(
+            &store,
+            &turn_id,
+            &[("doc.txt".to_owned(), Some("deadbeef".to_owned()))],
+        );
+        assert!(
+            matches!(attr_read_err, Err(Error::Database(_))),
+            "SQLite read error on attribution must propagate Err, got {attr_read_err:?}"
+        );
+        let opaque_read_err = mark_turn_shadow_opaque_exec(&store, &turn_id);
+        assert!(
+            matches!(opaque_read_err, Err(Error::Database(_))),
+            "SQLite read error on opaque exec must propagate Err, got {opaque_read_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_quarantine_occupied_target_preserves_both_edits_and_maintains_isolation() -> Result<()>
+    {
+        // Test BOTH replace AND delete paths end-to-end through real SQLite reopen reconciliation
+        // when quarantine receives external edit A AND target is concurrently occupied by edit B.
+        for is_delete_path in [false, true] {
+            let tmp = tempfile::tempdir_in("/tmp")?;
+            let store_root = tmp.path().join("run");
+            let ws = tmp.path().join("ws");
+            std::fs::create_dir_all(&store_root)?;
+            std::fs::create_dir_all(&ws)?;
+            std::fs::set_permissions(&store_root, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&ws, std::fs::Permissions::from_mode(0o700))?;
+            if is_delete_path {
+                std::fs::write(ws.join("base.txt"), "base\n")?;
+            } else {
+                std::fs::write(ws.join("doc.txt"), "pre content\n")?;
+            }
+            let store = Store::open(&store_root)?;
+            let v2_root = crate::upgrade::data_root(&store.root).to_path_buf();
+            let canonical = ws.canonicalize()?;
+            let root_identity = workspace::fingerprint(&canonical)?;
+            let shadow = crate::scm::ShadowCheckpointStore::open(&v2_root, &canonical)?;
+            let pre = shadow.capture_pre_turn()?;
+
+            let rel_name = if is_delete_path {
+                "created.txt"
+            } else {
+                "doc.txt"
+            };
+            let attr_bytes = b"attributed turn write\n";
+            std::fs::write(canonical.join(rel_name), attr_bytes)?;
+            let mut attr_map = WorkingTreeDiffs::new();
+            attr_map.insert(rel_name.to_owned(), Some(core::sha256(attr_bytes).to_hex()));
+
+            let turn_id = TurnId::new(if is_delete_path { "t-q-del" } else { "t-q-rep" });
+            let rec = InterruptedShadowRecord {
+                state: ShadowTurnState::Pending,
+                session_id: SessionId::new("s-q-lossless"),
+                turn_id: turn_id.clone(),
+                workspace_scope_id: None,
+                root_identity: root_identity.clone(),
+                workspace_dir: canonical.to_string_lossy().into_owned(),
+                generation: None,
+                pre_checkpoint_ref: pre.commit_oid.clone(),
+                pre_tree_sha: pre.tree_oid.clone(),
+                opaque_exec_occurred: false,
+                attributed_post_digests: Some(attr_map),
+                reason: None,
+                started_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                interrupted_at_ms: None,
+            };
+            let body = json(&rec)?;
+            let tid_key = turn_id.as_str().to_owned();
+            store.db.write(move |db| {
+                db.execute(
+                    "INSERT INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+                    rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, tid_key, body],
+                )?;
+                Ok(())
+            })?;
+
+            // After `rename(target, quarantine)` and before post-quarantine hash re-verify:
+            // mutate `quarantine` -> external edit A AND recreate `target` -> external edit B!
+            let observed_q = std::sync::Mutex::new(None::<std::path::PathBuf>);
+            let after_q =
+                |rel: &str, quarantine: &std::path::Path, target: &std::path::Path| -> Result<()> {
+                    assert_eq!(rel, rel_name);
+                    std::fs::write(quarantine, "external edit A (in quarantine)\n")?;
+                    std::fs::write(target, "external edit B (at target)\n")?;
+                    *observed_q.lock().map_err(|_| Error::Invalid)? =
+                        Some(quarantine.to_path_buf());
+                    Ok(())
+                };
+            let hooks = ReconcileTestHooks {
+                before_publish: None,
+                after_quarantine: Some(&after_q),
+            };
+            reconcile_interrupted_shadow_checkpoints_with_hooks(&store, Some(&hooks))?;
+
+            let expected_q_path = observed_q
+                .lock()
+                .map_err(|_| Error::Invalid)?
+                .clone()
+                .ok_or(Error::Invalid)?;
+
+            // 1. Target STILL holds external edit B byte-for-byte (zero overwrite).
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(rel_name))?,
+                "external edit B (at target)\n"
+            );
+            // 2. Quarantined file STILL exists at preserved_path with edit A byte-for-byte (zero deletion).
+            assert_eq!(
+                std::fs::read_to_string(&expected_q_path)?,
+                "external edit A (in quarantine)\n"
+            );
+            // 3. ReconcileConflictRecord surfaces exact preserved_path & reason; 4. isolation maintained!
+            let tid_q = turn_id.as_str().to_owned();
+            let (int_cnt, conf_raw): (i64, String) = store.db.call(move |db| {
+                let int_cnt: i64 = db.query_row(
+                    "SELECT count(*) FROM wire_records WHERE kind=?1 AND id=?2",
+                    rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, tid_q],
+                    |r| r.get(0),
+                )?;
+                let conf_raw: String = db.query_row(
+                    "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                    rusqlite::params![KIND_TURN_SHADOW_RECONCILE_CONFLICT, tid_q],
+                    |r| r.get(0),
+                )?;
+                Ok((int_cnt, conf_raw))
+            })?;
+            assert_eq!(
+                int_cnt, 1,
+                "root isolation must remain active after quarantine restore conflict"
+            );
+            let conf: ReconcileConflictRecord = decode(conf_raw)?;
+            assert_eq!(
+                conf.preserved_path.as_deref(),
+                Some(expected_q_path.to_string_lossy().as_ref()),
+                "conflict record must surface exact recoverable preserved_path"
+            );
+            assert!(
+                conf.detail
+                    .contains(expected_q_path.to_string_lossy().as_ref()),
+                "conflict detail must include preserved_path: {}",
+                conf.detail
+            );
+
+            // 5. Repeated reopen (production `reconcile_interrupted_shadow_checkpoints`, NO hooks)
+            //    with untouched disk MUST preserve `preserved_path` and its reference in `detail`,
+            //    keep BOTH edit A and edit B intact byte-for-byte, and maintain root isolation!
+            reconcile_interrupted_shadow_checkpoints(&store)?;
+            let tid_q2 = turn_id.as_str().to_owned();
+            let (int_cnt2, conf_raw2): (i64, String) = store.db.call(move |db| {
+                let int_cnt: i64 = db.query_row(
+                    "SELECT count(*) FROM wire_records WHERE kind=?1 AND id=?2",
+                    rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, tid_q2],
+                    |r| r.get(0),
+                )?;
+                let conf_raw: String = db.query_row(
+                    "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+                    rusqlite::params![KIND_TURN_SHADOW_RECONCILE_CONFLICT, tid_q2],
+                    |r| r.get(0),
+                )?;
+                Ok((int_cnt, conf_raw))
+            })?;
+            assert_eq!(
+                int_cnt2, 1,
+                "root isolation must remain active after 2nd reopen"
+            );
+            let conf2: ReconcileConflictRecord = decode(conf_raw2)?;
+            let persisted_path_a = conf2.preserved_path.as_deref().ok_or(Error::Invalid)?;
+            assert_eq!(
+                persisted_path_a,
+                expected_q_path.to_string_lossy().as_ref(),
+                "2nd reopen must NOT erase preserved_path"
+            );
+            assert!(
+                conf2.detail.contains(persisted_path_a),
+                "2nd reopen detail must retain preserved_path: {}",
+                conf2.detail
+            );
+            assert_eq!(
+                std::fs::read_to_string(persisted_path_a)?,
+                "external edit A (in quarantine)\n",
+                "edit A at preserved_path must remain intact after 2nd reopen"
+            );
+            assert_eq!(
+                std::fs::read_to_string(canonical.join(rel_name))?,
+                "external edit B (at target)\n",
+                "edit B at target must remain intact after 2nd reopen"
+            );
+        }
+
+        // Direct check: non-AlreadyExists error (missing target parent dir) MUST preserve
+        // quarantine intact on disk and NEVER fall back to `fs::rename`!
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let q = tmp.path().join("q-non-eexist.tmp");
+        std::fs::write(&q, "precious quarantined bytes\n")?;
+        let missing_parent_target = tmp.path().join("no_such_dir").join("target.txt");
+        let outcome = restore_quarantined_file(&q, &missing_parent_target);
+        match outcome {
+            QuarantineRestoreOutcome::PreservedConflict {
+                preserved_path,
+                reason,
+            } => {
+                assert_eq!(preserved_path, q);
+                assert!(!reason.is_empty());
+            }
+            QuarantineRestoreOutcome::Restored => {
+                return Err(Error::Invalid);
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(&q)?,
+            "precious quarantined bytes\n",
+            "non-AlreadyExists error must leave quarantine file intact on disk"
+        );
+        assert!(!missing_parent_target.exists());
+        Ok(())
+    }
 }

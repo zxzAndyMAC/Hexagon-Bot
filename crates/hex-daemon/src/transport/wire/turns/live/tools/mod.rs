@@ -31,8 +31,7 @@ use fs_tools::{execute_find_files, execute_grep_files, execute_list_dir, execute
 use hex_agent::live::{ToolCallExecution, ToolCallIntent};
 use hex_core::{
     PrivacyShield, SecretRedactor, SessionPermissionMode as CoreMode,
-    SessionPermissionPolicy as CorePolicy, ToolPermissionVerdict as Verdict, ToolRiskClass as Risk,
-    patch_engine::PatchApproval,
+    ToolPermissionVerdict as Verdict, ToolRiskClass as Risk, patch_engine::PatchApproval,
 };
 use patch_tool::{TurnShadowTracker, execute_apply_patch, parse_patch_args};
 use plan_tools::{TOOL_PLAN_UPDATE_STEP, execute_plan_update_step};
@@ -127,23 +126,14 @@ fn evaluate_policy(
     let sid = active.session_id.clone();
     let bid = active.summary.bot_id.clone();
     rt.store.db.call(move |db| {
-        let session = SessionSummary::get(db, &sid)?;
         let bot = Bot::get(db, &bid)?;
-        let global = settings::load(db)?.default_autonomy_tier;
-        let requested = match session.permission_mode {
-            SessionPermissionMode::ReadOnlyPlan => CoreMode::ReadOnlyPlan,
-            SessionPermissionMode::ControlledApproval => CoreMode::ControlledApproval,
-            SessionPermissionMode::WorkspaceAuto => CoreMode::WorkspaceAuto,
-            SessionPermissionMode::FullAutonomy => CoreMode::FullAutonomy,
-        };
-        let mode = CorePolicy::new(approval::level(global), None).effective_mode(requested);
-        let (tier, effective_mode) = match mode {
-            CoreMode::ReadOnlyPlan => (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
-            CoreMode::ControlledApproval => {
-                (AutonomyTier::L1, SessionPermissionMode::ControlledApproval)
-            }
-            CoreMode::WorkspaceAuto => (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto),
-            CoreMode::FullAutonomy => (AutonomyTier::L3, SessionPermissionMode::FullAutonomy),
+        let mode = approval::effective_session_permission(db, &sid)?;
+        let effective_mode = approval::from_core_mode(mode);
+        let tier = match mode {
+            CoreMode::ReadOnlyPlan => AutonomyTier::L0,
+            CoreMode::ControlledApproval => AutonomyTier::L1,
+            CoreMode::WorkspaceAuto => AutonomyTier::L2,
+            CoreMode::FullAutonomy => AutonomyTier::L3,
         };
         let bot_allows = matches!(
             (tool_name, bot.tool_permissions),
@@ -514,7 +504,7 @@ pub(super) fn dispatch_coding_tool(
                     GuardianVerdictKind::AllowLowRisk,
                     "allowlisted read-only or full-autonomy workspace command",
                 );
-                return Ok(execute_run_shell(&ctx, &call.call_id, &parsed));
+                return run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
             let outcome = guardian::review_live_tool(ctx.rt, &g_input);
             if outcome.deny_hard {
@@ -527,7 +517,7 @@ pub(super) fn dispatch_coding_tool(
                 if ctx.cancel.is_cancelled() {
                     return Err(Error::Stale);
                 }
-                return Ok(execute_run_shell(&ctx, &call.call_id, &parsed));
+                return run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
             if ctx.cancel.is_cancelled() {
                 return Err(Error::Stale);
@@ -558,7 +548,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
-                    Ok(execute_run_shell(&ctx, &call.call_id, &parsed))
+                    run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed)
                 }
             }
         }
@@ -585,7 +575,7 @@ pub(super) fn dispatch_coding_tool(
                 });
             }
             if verdict == Verdict::AutoAllow {
-                return Ok(execute_proc_start(&ctx, &call.call_id, &parsed));
+                return proc_start_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
             let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
             let g_input = guardian::GuardianInput {
@@ -630,7 +620,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
-                    Ok(execute_proc_start(&ctx, &call.call_id, &parsed))
+                    proc_start_with_shadow_taint(&ctx, &call.call_id, &parsed)
                 }
             }
         }
@@ -692,6 +682,24 @@ pub(super) fn dispatch_coding_tool(
         TOOL_PLAN_UPDATE_STEP => Ok(execute_plan_update_step(&ctx, &call.call_id, &call.args)),
         _ => Err(Error::Invalid),
     }
+}
+
+fn run_shell_with_shadow_taint(
+    ctx: &ToolExecCtx<'_>,
+    call_id: &str,
+    parsed: &bash_tool::RunShellArgs,
+) -> Result<ToolCallExecution> {
+    super::mark_turn_shadow_opaque_exec(&ctx.rt.store, &ctx.active.turn_id)?;
+    Ok(execute_run_shell(ctx, call_id, parsed))
+}
+
+fn proc_start_with_shadow_taint(
+    ctx: &ToolExecCtx<'_>,
+    call_id: &str,
+    parsed: &proc_tools::ProcStartArgs,
+) -> Result<ToolCallExecution> {
+    super::mark_turn_shadow_opaque_exec(&ctx.rt.store, &ctx.active.turn_id)?;
+    Ok(execute_proc_start(ctx, call_id, parsed))
 }
 
 pub(super) fn wait_for_approval(
@@ -1671,6 +1679,116 @@ mod ade_p0_tools_tests {
             |r| r.get(0),
         )?;
         assert_eq!(summary_rows, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_exec_sqlite_read_failure_aborts_before_spawning_shell_or_proc() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new_in("/tmp")?;
+        let store_dir = tmp.path().join("store");
+        let ledger_dir = tmp.path().join("ledger");
+        let ws_dir = tmp.path().join("ws");
+        std::fs::create_dir_all(&store_dir)?;
+        std::fs::create_dir_all(&ledger_dir)?;
+        std::fs::create_dir_all(&ws_dir)?;
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&ws_dir, std::fs::Permissions::from_mode(0o700))?;
+        let ws_canonical = ws_dir.canonicalize()?;
+
+        let store = Store::open(&store_dir)?;
+        let scope = WorkspaceScopeId::new(
+            crate::memory::WorkspaceScope::resolve(Some(&ws_canonical))?
+                .id()
+                .ok_or(Error::Invalid)?,
+        );
+        let sid = SessionId::new("s-opaque-failclosed");
+        let tid = TurnId::new("t-opaque-failclosed");
+        let root = files::Root::from_verified(
+            sid.clone(),
+            scope,
+            "g-failclosed".into(),
+            workspace::fingerprint(&ws_canonical)?,
+            ws_canonical.clone(),
+        )?;
+        let rt = Runtime {
+            store: store.clone(),
+            changes: Changes::default(),
+            ledger: crate::telemetry_store::Telemetry::open(&ledger_dir)?,
+            providers: Providers::default(),
+            spool: None,
+        };
+        let active = Active {
+            sent_effort: None,
+            online: false,
+            turn_id: tid,
+            session_id: sid,
+            summary: TurnSummary {
+                turn_id: TurnId::new("t-opaque-failclosed"),
+                bot_id: BotId::new("b-opaque-failclosed"),
+                attempt_epoch: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                backend_id: BackendId::new("bk-opaque-failclosed"),
+                model_id: "demo-chat".into(),
+                state: TurnState::Streaming,
+                started_at_ms: SafeU64::new(1).map_err(|_| Error::Invalid)?,
+                finished_at_ms: None,
+            },
+        };
+        let cancel = TurnCancel::default();
+        let shadow = TurnShadowTracker::default();
+        let diagnostics = DiagnosticsCoordinator::default();
+        let ctx = ToolExecCtx {
+            rt: &rt,
+            active: &active,
+            root: &root,
+            secret: b"",
+            cancel: &cancel,
+            shadow: &shadow,
+            diagnostics: &diagnostics,
+        };
+
+        // Inject real SQLite read failure on `wire_records`.
+        store.db.write(|db| {
+            db.execute_batch("DROP TABLE wire_records;")?;
+            Ok(())
+        })?;
+
+        let sh_res = run_shell_with_shadow_taint(
+            &ctx,
+            "call-sh-abort",
+            &bash_tool::RunShellArgs {
+                command: "touch ran.txt".into(),
+                timeout_ms: Some(1_000),
+            },
+        );
+        assert!(
+            matches!(sh_res, Err(Error::Database(_))),
+            "run_shell pre-spawn taint failure must propagate Err: {sh_res:?}"
+        );
+        assert!(
+            !ws_canonical.join("ran.txt").exists(),
+            "run_shell MUST NOT spawn subprocess when opaque-exec taint persistence fails"
+        );
+
+        let proc_res = proc_start_with_shadow_taint(
+            &ctx,
+            "call-proc-abort",
+            &proc_tools::ProcStartArgs {
+                command: "touch ran_proc.txt".into(),
+                ready_pattern: None,
+                port_hint: None,
+                cwd_rel: None,
+            },
+        );
+        assert!(
+            matches!(proc_res, Err(Error::Database(_))),
+            "proc_start pre-spawn taint failure must propagate Err: {proc_res:?}"
+        );
+        assert!(
+            !ws_canonical.join("ran_proc.txt").exists(),
+            "proc_start MUST NOT spawn subprocess when opaque-exec taint persistence fails"
+        );
         Ok(())
     }
 }

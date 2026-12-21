@@ -36,6 +36,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);",
         )?;
         catalog::init(db)?;
+        crate::platform::probe_cache::ensure_schema(db)?;
         services::init(db)?;
         workspace::init(db)?;
         w3_bots::init(db)?;
@@ -64,7 +65,9 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
     })
 }
 pub(crate) fn recover(store: &Store) -> Result<(SafeU64, bool)> {
-    store.db.write(activate)
+    let res = store.db.write(activate)?;
+    turns::live::reconcile_interrupted_shadow_checkpoints(store)?;
+    Ok(res)
 }
 pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     catalog::seed(db)?;
@@ -173,6 +176,7 @@ impl Kernel {
             _ => Op::Read,
         };
         self.authorize(s, scoped(&frame, s.subject()), op)?;
+        let _ = self.principal(s);
         if let ClientFrame::Query { request_id, .. } | ClientFrame::Command { request_id, .. } =
             &frame
             && !(1..=128).contains(&request_id.as_str().len())
@@ -365,7 +369,9 @@ mod storage;
 mod upgrade_ops;
 mod workspace_policy;
 mod worktrees;
+pub(in crate::transport) use resources::install_default_ade_browser;
 pub use resources::{HostServices, HumanReview};
+pub use turns::live::shadow_checkpoint_counters;
 mod recovery;
 pub(super) use resources::Resources;
 mod github;
@@ -477,6 +483,10 @@ impl Kernel {
                 self.gate.application(s)?;
                 self.host.github.as_ref().ok_or(Error::Denied)?(q)
             }
+            Q::ResolveWorkspaceGitRemote { workspace_scope_id } => {
+                github::resolve_workspace_git_remote(self, s, workspace_scope_id)
+            }
+            Q::FetchGitHubFailedCheckLogs { .. } => github::fetch_failed_check_logs(self, s, q),
             Q::ListMcpServers { workspace_scope_id } => self.list_servers(s, workspace_scope_id),
             Q::ListSkills {
                 workspace_scope_id,
@@ -600,6 +610,7 @@ impl Kernel {
             C::DeleteSession { ref session_id } => {
                 let sid = session_id.clone();
                 let ack = session_ops::command(self, s, c)?;
+                self.resources.revoke_ade_mcp_session(&sid);
                 self.resources.terminals.teardown_session(&sid)?;
                 return Ok(ack);
             }
@@ -732,6 +743,10 @@ impl Kernel {
             C::CreateManagedWorktree { .. }
             | C::SwitchWorktreeBranch { .. }
             | C::ReclaimManagedWorktree { .. } => return self.worktree_command(s, c),
+            C::CreateGitHubPullRequest { .. } => {
+                return github::create_pull_request_command(self, s, c);
+            }
+            C::WatchGitHubPullRequest { .. } => return github::watch_pull_request(self, s, c),
             C::ResolveRecoveryCheckpoint {
                 command_id,
                 action_id,
@@ -774,8 +789,7 @@ impl Kernel {
                 if matches!(ack, A::TurnCancelAck { .. }) {
                     self.resources
                         .terminals
-                        .teardown_session_async(cancel_session_id.clone());
-                    w3_work::files::shared_chunked_uploads().cleanup_session(&cancel_session_id);
+                        .teardown_session_async(cancel_session_id);
                 }
                 return Ok(ack);
             }
@@ -970,6 +984,7 @@ impl Kernel {
             Ok(result)
         })?;
         if let Some(sid) = detach_sid {
+            self.resources.revoke_ade_mcp_session(&sid);
             self.resources.terminals.teardown_session(&sid)?;
         }
         if let A::BotSaved { bot } = &mut result {
@@ -1001,6 +1016,10 @@ pub(super) fn malformed(bytes: &[u8]) -> Option<ServerFrame> {
 fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
     let key = match frame {
         ClientFrame::Command {
+            command: C::CreateGitHubPullRequest { worktree_id, .. },
+            ..
+        } => worktree_id.as_str(),
+        ClientFrame::Command {
             command:
                 C::SendMessage { session_id, .. }
                 | C::UpdateSessionMeta { session_id, .. }
@@ -1030,6 +1049,7 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::DeleteSession { session_id }
                 | C::SteerTurn { session_id, .. }
                 | C::RevertTurnHunk { session_id, .. }
+                | C::WatchGitHubPullRequest { session_id, .. }
                 | C::SaveSessionDraft { session_id, .. }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
@@ -1105,6 +1125,157 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
         _ => return subject,
     };
     uuid::Uuid::try_parse(key).unwrap_or(subject)
+}
+pub(crate) use turns::live::tools::browser_tools;
+
+#[derive(Clone)]
+pub(crate) struct AdeWorkRoot(w3_work::files::Root);
+
+impl AdeWorkRoot {
+    pub(crate) fn from_verified(
+        session_id: SessionId,
+        scope_id: WorkspaceScopeId,
+        generation: String,
+        directory: String,
+        path: std::path::PathBuf,
+    ) -> Result<Self> {
+        Ok(Self(w3_work::files::Root::from_verified(
+            session_id, scope_id, generation, directory, path,
+        )?))
+    }
+
+    pub(crate) fn check(&self, db: &Connection) -> Result<()> {
+        self.0.check(db)
+    }
+
+    pub(crate) fn dispatch_proc_or_plan(
+        &self,
+        store: &Store,
+        proc_host: &crate::pty::proc_host::ManagedProcHost,
+        scope: (&SessionId, &WorkspaceScopeId),
+        call: (&str, &serde_json::Value, &[u8]),
+    ) -> std::result::Result<String, (i32, String)> {
+        let (session_id, workspace_scope_id) = scope;
+        let (name, args, canary) = call;
+        use turns::live::tools::{plan_tools, proc_tools};
+        match name {
+            "hex_proc_start" => proc_tools::parse_proc_start_args(args)
+                .map_err(|e| (-32602, e))
+                .and_then(|p| {
+                    proc_tools::run_proc_start(proc_host, &self.0, &p, canary)
+                        .map_err(|e| (-32004, e))
+                }),
+            "hex_proc_read_log" => proc_tools::parse_proc_read_log_args(args)
+                .map_err(|e| (-32602, e))
+                .and_then(|p| {
+                    proc_tools::run_proc_read_log(proc_host, session_id, &p, canary)
+                        .map_err(|e| (-32004, e))
+                }),
+            "hex_proc_list_ports" => proc_tools::run_proc_list_ports(proc_host, session_id, canary)
+                .map_err(|e| (-32004, e)),
+            "hex_proc_stop" => proc_tools::parse_proc_stop_args(args)
+                .map_err(|e| (-32602, e))
+                .and_then(|p| {
+                    proc_tools::run_proc_stop(proc_host, session_id, &p).map_err(|e| (-32004, e))
+                }),
+            "hex_plan_update_step" => {
+                let p = plan_tools::parse_plan_update_args(args).map_err(|e| (-32602, e))?;
+                let req = plan_tools::PlanStepUpdateRequest {
+                    session_id: session_id.clone(),
+                    workspace_scope_id: Some(workspace_scope_id.clone()),
+                    plan_id: ProposedPlanId::new(p.plan_id),
+                    step_id: p.step_id,
+                    completed: p.completed,
+                    evidence_summary: p.evidence_summary,
+                    expected_version: p.expected_version,
+                    expected_plan_digest: p.expected_plan_digest,
+                };
+                let sec = canary.to_vec();
+                let res = store
+                    .db
+                    .write(move |db| plan_tools::update_plan_step(db, &req, &sec))
+                    .map_err(|e| (-32004, format!("Plan step update rejected: {e}")))?;
+                serde_json::to_string(&res).map_err(|_| (-32603, "Serialization error".to_owned()))
+            }
+            _ => Err((-32601, format!("Unknown ADE MCP tool: {name}"))),
+        }
+    }
+}
+
+pub(crate) fn effective_session_permission(
+    db: &Connection,
+    session_id: &SessionId,
+) -> Result<hex_core::SessionPermissionMode> {
+    turns::approval::effective_session_permission(db, session_id)
+}
+
+impl Kernel {
+    /// Lazily binds (or reuses) the per-session `0o600` UDS built-in ADE MCP Server
+    /// inside the live running daemon (`P0-5`, `INV-ADE-15, 16, 17`).
+    /// Zero listeners or processes exist until a bound session requests one; tearing down
+    /// the session, detaching/unbinding the workspace, or shutting down the daemon closes
+    /// the listener, revokes the token, and removes the socket deterministically.
+    pub(in crate::transport) fn ensure_ade_mcp_session(
+        &self,
+        s: &Session,
+        session_id: SessionId,
+    ) -> Result<(std::path::PathBuf, String)> {
+        self.gate.application(s)?;
+        let _ = self.principal(s)?;
+        let sid = session_id.clone();
+        let (scope_id, generation) = self.store.db.call(move |db| {
+            let summary = SessionSummary::get(db, &sid)?;
+            require(!summary.archived)?;
+            workspace::check(db, &summary)?;
+            let scope = summary.workspace.scope_id().cloned().ok_or(Error::Denied)?;
+            let generation = workspace::generation(db, &scope)?;
+            Ok((scope, generation))
+        })?;
+        self.owner(s, Some(session_id.clone()), Some(scope_id.clone()))?;
+        let workspace_path = self.directory(&scope_id)?;
+        let mut stale_listener = None;
+        if let Ok(mut map) = self.resources.ade_mcp.lock() {
+            if let Some((cur_scope, cur_gen, listener)) = map.get(&session_id)
+                && cur_scope == &scope_id
+                && cur_gen == &generation
+                && listener.socket_path().exists()
+            {
+                return Ok((
+                    listener.socket_path().to_path_buf(),
+                    listener.auth_token().to_owned(),
+                ));
+            }
+            if let Some((_, _, old)) = map.remove(&session_id) {
+                stale_listener = Some(old);
+            }
+        }
+        if let Some(mut old) = stale_listener {
+            old.shutdown();
+        }
+        let binding = crate::mcp::ade_server::AdeMcpSessionBinding {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            generation: generation.clone(),
+            workspace_path,
+        };
+        let server = std::sync::Arc::new(crate::mcp::ade_server::AdeMcpServer::new(
+            self.store.clone(),
+            binding,
+            std::sync::Arc::clone(crate::pty::proc_host::ManagedProcHost::global()),
+            std::sync::Arc::clone(&self.resources.ade_browser_gateway),
+        )?);
+        let listener = server.bind_uds(&self.store.root)?;
+        let endpoint = (
+            listener.socket_path().to_path_buf(),
+            listener.auth_token().to_owned(),
+        );
+        let mut map = self.resources.ade_mcp.lock().map_err(|_| Error::Stopped)?;
+        if let Some((_, _, mut replaced)) = map.insert(session_id, (scope_id, generation, listener))
+        {
+            replaced.shutdown();
+        }
+        Ok(endpoint)
+    }
 }
 pub use compose::{DraftOrigin, OfflineReason};
 pub use turns::providers::{LoopbackControls, LoopbackStage, NativeEvidence, NativeProfile};

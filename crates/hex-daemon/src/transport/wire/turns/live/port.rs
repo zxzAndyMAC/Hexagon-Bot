@@ -150,18 +150,17 @@ impl Host {
                 let target = format!("{server_id}/{tool_name}");
                 let session_id = self.lane.active.session_id.clone();
                 let bot_id = self.lane.active.summary.bot_id.clone();
-                let (session, bot, global_tier, scope_id, generation) =
-                    self.rt.store.db.call(move |db| {
-                        let session = SessionSummary::get(db, &session_id)?;
-                        let bot = Bot::get(db, &bot_id)?;
-                        let global_tier = settings::load(db)?.default_autonomy_tier;
-                        let scope_id = session.workspace.scope_id().cloned();
-                        let generation = scope_id
-                            .as_ref()
-                            .map(|id| workspace::generation(db, id))
-                            .transpose()?;
-                        Ok((session, bot, global_tier, scope_id, generation))
-                    })?;
+                let (bot, core_mode, scope_id, generation) = self.rt.store.db.call(move |db| {
+                    let session = SessionSummary::get(db, &session_id)?;
+                    let bot = Bot::get(db, &bot_id)?;
+                    let core_mode = approval::effective_session_permission(db, &session_id)?;
+                    let scope_id = session.workspace.scope_id().cloned();
+                    let generation = scope_id
+                        .as_ref()
+                        .map(|id| workspace::generation(db, id))
+                        .transpose()?;
+                    Ok((bot, core_mode, scope_id, generation))
+                })?;
                 let ovr = bot_capability_overrides(&bot);
                 let (auth, handle) = match self
                     .rt
@@ -194,36 +193,12 @@ impl Host {
                     AutonomyTier::L2 => hex_core::ToolRiskClass::ExternalSideEffect,
                     AutonomyTier::L3 => hex_core::ToolRiskClass::DestructiveMutation,
                 };
-                let requested = match session.permission_mode {
-                    SessionPermissionMode::ReadOnlyPlan => {
-                        hex_core::SessionPermissionMode::ReadOnlyPlan
-                    }
-                    SessionPermissionMode::ControlledApproval => {
-                        hex_core::SessionPermissionMode::ControlledApproval
-                    }
-                    SessionPermissionMode::WorkspaceAuto => {
-                        hex_core::SessionPermissionMode::WorkspaceAuto
-                    }
-                    SessionPermissionMode::FullAutonomy => {
-                        hex_core::SessionPermissionMode::FullAutonomy
-                    }
-                };
-                let core_mode =
-                    hex_core::SessionPermissionPolicy::new(approval::level(global_tier), None)
-                        .effective_mode(requested);
-                let (effective_tier, effective_mode) = match core_mode {
-                    hex_core::SessionPermissionMode::ReadOnlyPlan => {
-                        (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan)
-                    }
-                    hex_core::SessionPermissionMode::ControlledApproval => {
-                        (AutonomyTier::L1, SessionPermissionMode::ControlledApproval)
-                    }
-                    hex_core::SessionPermissionMode::WorkspaceAuto => {
-                        (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto)
-                    }
-                    hex_core::SessionPermissionMode::FullAutonomy => {
-                        (AutonomyTier::L3, SessionPermissionMode::FullAutonomy)
-                    }
+                let effective_mode = approval::from_core_mode(core_mode);
+                let effective_tier = match core_mode {
+                    hex_core::SessionPermissionMode::ReadOnlyPlan => AutonomyTier::L0,
+                    hex_core::SessionPermissionMode::ControlledApproval => AutonomyTier::L1,
+                    hex_core::SessionPermissionMode::WorkspaceAuto => AutonomyTier::L2,
+                    hex_core::SessionPermissionMode::FullAutonomy => AutonomyTier::L3,
                 };
                 let verdict = core_mode.evaluate_tool_risk(risk, false);
                 let bot_readonly_denied = bot.tool_permissions == ToolPermissionProfile::ReadOnly
@@ -1100,6 +1075,19 @@ impl agent::RuntimeHost for Host {
         effects: &[Effect],
         event: Option<&agent::Event>,
     ) -> agent::Result<()> {
+        let completing_direct = self.cwd.is_none()
+            && effects.iter().any(|effect| {
+                matches!(
+                    effect,
+                    Effect::TurnTerminated {
+                        outcome: core::SwitchoverOutcome::Completed
+                    }
+                )
+            });
+        if completing_direct {
+            self.finish_turn_shadow_checkpoint(true, "direct_completed")
+                .map_err(|_| Denied)?;
+        }
         self.project(state, effects, event).map_err(|_| Denied)
     }
 }

@@ -606,8 +606,8 @@ impl Kernel {
                     let mode = self
                         .store
                         .db
-                        .call(move |db| Ok(SessionSummary::get(db, &sid)?.permission_mode))?;
-                    if mode == SessionPermissionMode::ReadOnlyPlan {
+                        .call(move |db| turns::approval::effective_session_permission(db, &sid))?;
+                    if mode == hex_core::SessionPermissionMode::ReadOnlyPlan {
                         return Err(Error::Denied);
                     }
                 }
@@ -702,8 +702,8 @@ impl Kernel {
                 let r_chk = root.clone();
                 self.store.db.call(move |db| {
                     r_chk.check(db)?;
-                    if SessionSummary::get(db, &sid_chk)?.permission_mode
-                        == SessionPermissionMode::ReadOnlyPlan
+                    if turns::approval::effective_session_permission(db, &sid_chk)?
+                        == hex_core::SessionPermissionMode::ReadOnlyPlan
                     {
                         return Err(Error::Denied);
                     }
@@ -747,8 +747,8 @@ impl Kernel {
             } => {
                 let sid_chk = session_id.clone();
                 self.store.db.call(move |db| {
-                    if SessionSummary::get(db, &sid_chk)?.permission_mode
-                        == SessionPermissionMode::ReadOnlyPlan
+                    if turns::approval::effective_session_permission(db, &sid_chk)?
+                        == hex_core::SessionPermissionMode::ReadOnlyPlan
                     {
                         return Err(Error::Denied);
                     }

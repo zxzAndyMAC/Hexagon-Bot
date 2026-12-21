@@ -4,40 +4,65 @@ use super::*;
 
 impl Host {
     pub(in crate::transport::wire::turns::live) fn complete(&mut self) -> Result<()> {
-        if self.cwd.is_none() {
-            return Ok(());
+        if self.cwd.is_some() {
+            let mut lane = self.lane.clone();
+            let providers = self.rt.providers.clone();
+            let grant = self.grant()?;
+            let text = std::mem::take(&mut self.output);
+            let through = self.through;
+            let count = safe(self.counts.output.unwrap_or(0))?;
+            let active = safe(self.meter.metrics().active_generation_ms)?;
+            let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
+            let counts = self.counts;
+            let cache_meta = self
+                .has_exact_usage
+                .then(|| self.cache_meta.clone())
+                .flatten();
+            let actual = self.actual;
+            self.lane = self.rt.store.db.write(move |db| {
+                grant.advance(db, &lane, "draining", "completed")?;
+                spend::settle(db, &grant.request, actual)?;
+                if let Some(meta) = cache_meta {
+                    context::cache::record_cache_telemetry(
+                        db,
+                        &lane.active.session_id,
+                        &meta,
+                        counts,
+                    )?;
+                }
+                finish(
+                    db,
+                    &mut lane,
+                    text,
+                    (count, active, rate),
+                    through,
+                    &providers,
+                )?;
+                Ok(lane)
+            })?;
+            self.rt.changes.notify();
         }
-        let mut lane = self.lane.clone();
-        let providers = self.rt.providers.clone();
-        let grant = self.grant()?;
-        let text = std::mem::take(&mut self.output);
-        let through = self.through;
-        let count = safe(self.counts.output.unwrap_or(0))?;
-        let active = safe(self.meter.metrics().active_generation_ms)?;
-        let rate = self.meter.metrics().live_tok_s.unwrap_or(0.);
-        let counts = self.counts;
-        let cache_meta = self
-            .has_exact_usage
-            .then(|| self.cache_meta.clone())
-            .flatten();
-        let actual = self.actual;
-        self.lane = self.rt.store.db.write(move |db| {
-            grant.advance(db, &lane, "draining", "completed")?;
-            spend::settle(db, &grant.request, actual)?;
-            if let Some(meta) = cache_meta {
-                context::cache::record_cache_telemetry(db, &lane.active.session_id, &meta, counts)?;
-            }
-            finish(
-                db,
-                &mut lane,
-                text,
-                (count, active, rate),
-                through,
-                &providers,
-            )?;
-            Ok(lane)
-        })?;
-        self.rt.changes.notify();
+        // Run B3 lock-free semantic compaction strictly AFTER the terminal SQLite
+        // write transaction commits and returns (`INV-ADE-19`, `INV-ADE-24`).
+        if self.lane.online
+            && self.lane.draft.is_none()
+            && self.lane.utility.is_none()
+            && let Some(host) = self.lane.resources.host.as_ref()
+            && matches!(
+                host.automatic_compact(&self.lane.active.session_id),
+                Ok(false)
+            )
+        {
+            let active = self.lane.active.clone();
+            let _ = self.rt.store.db.write(move |db| {
+                if let Ok(s) = SessionSummary::get(db, &active.session_id)
+                    && !s.is_running
+                {
+                    let _ = context::completed(db, &s, &active.summary);
+                }
+                Ok(())
+            });
+        }
         Ok(())
     }
 }
@@ -101,7 +126,9 @@ pub(super) fn finish(
         };
         journal::synced(db, lane, synced)?;
     }
-    context::completed(db, &s, t)?;
+    if !lane.online || lane.resources.host.is_none() {
+        context::completed(db, &s, t)?;
+    }
     a.emit(db, |seq| StreamDeltaEvent::TurnCompleted {
         session_id: a.session_id.clone(),
         turn_id: a.turn_id.clone(),
