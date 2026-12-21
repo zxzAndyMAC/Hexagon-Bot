@@ -581,3 +581,66 @@ fn claude_and_gemini_mid_turn_cancel_reaps_process_group_and_recovers() -> Test 
     }
     Ok(())
 }
+
+#[test]
+fn native_turn_cleans_tmpdir_before_terminal_event_is_visible() -> Test {
+    for (agent, version, model) in [
+        (Agent::Gemini, "0.38.0", "gemini-2.5-pro"),
+        (Agent::Claude, "2.1.248", "claude-sonnet-4"),
+    ] {
+        let home = tempfile::tempdir()?;
+        let (daemon, route) =
+            spawn_stream_daemon(home.path(), agent, version, model, false, false)?;
+        let mut client = daemon.client()?;
+        let id = live::configure(&mut client, &[route])?;
+        let tmp_dir = home.path().join("tmp");
+        for round in 0..3 {
+            let session = if round == 0 {
+                id.clone()
+            } else {
+                client.direct()?
+            };
+            let tag = format!("clean-ok-{round}");
+            let mut sub = daemon.client()?;
+            sub.sub(&tag, timeline(&session), None)?;
+            client.chat(&session, "Return immediately")?;
+            let events = sub.turn(&tag, 1)?;
+            assert!(matches!(
+                events.last(),
+                Some(StreamDeltaEvent::TurnCompleted { .. })
+            ));
+            assert!(
+                tmp_dir.read_dir()?.next().is_none(),
+                "{} round {round} left tmp entries after TurnCompleted",
+                agent.binary()
+            );
+        }
+        if agent == Agent::Claude {
+            fs::write(home.path().join("mode-secret-thinking"), b"1")?;
+        } else {
+            let secret_line = json!({
+                "type": "message",
+                "role": "assistant",
+                "content": "leak sk-ant-api03-1234567890abcdef1234567890abcdef",
+                "delta": true
+            });
+            fs::write(home.path().join("tool-events"), secret_line.to_string())?;
+        }
+        let fail_session = client.direct()?;
+        let mut fail_sub = daemon.client()?;
+        fail_sub.sub("clean-fail", timeline(&fail_session), None)?;
+        client.chat(&fail_session, "Fail deterministically")?;
+        let failed = fail_sub.turn("clean-fail", 1)?;
+        assert!(matches!(
+            failed.last(),
+            Some(StreamDeltaEvent::TurnFailed { .. })
+        ));
+        assert!(
+            tmp_dir.read_dir()?.next().is_none(),
+            "{} left tmp entries after TurnFailed",
+            agent.binary()
+        );
+        daemon.stop()?;
+    }
+    Ok(())
+}

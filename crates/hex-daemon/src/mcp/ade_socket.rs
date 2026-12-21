@@ -1,32 +1,27 @@
 //! Unified 52-byte short-root UDS binder (`/private/tmp/hx-m-<32hex>/s` on macOS) (`WD-FIX-H2`).
-//! FD-anchored `open`/`openat`/`mkdirat`/`fstatat`/`fchmodat`/`unlinkat`; zero `TMPDIR`/`umask`.
+//! Thin wrapper over `platform::secure_temp_dir`: `<= 103B` UDS check, `fchmodat 0o600`, cleanup.
 
-use crate::{Error, Result};
-use nix::{
-    errno::Errno,
-    fcntl::{AtFlags, OFlag, open, openat},
-    sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat, fstatat, mkdirat},
-    unistd::{UnlinkatFlags, geteuid, unlinkat},
+use crate::{
+    Error, Result,
+    platform::secure_temp_dir::{
+        MAX_COLLISION_RETRIES, SecureTempDir, format_dir_name, lstat_entry, open_verified_tmp_root,
+        random_bytes, report_stderr,
+    },
 };
-use ring::rand::{SecureRandom, SystemRandom};
+use nix::{
+    sys::stat::{FchmodatFlags, Mode, SFlag, fchmodat},
+    unistd::{UnlinkatFlags, unlinkat},
+};
 use std::{
-    fmt::Write as _,
     fs::File,
-    io::Write as _,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixListener},
+    io,
+    os::unix::{ffi::OsStrExt, net::UnixListener},
     path::{Path, PathBuf},
 };
 
 pub(crate) const MAX_SUN_PATH_BYTES: usize = 103;
 const SOCKET_LEAF: &str = "s";
 const DIR_PREFIX: &str = "hx-m-";
-const MAX_COLLISION_RETRIES: usize = 8;
-const DIR_OPEN_FLAGS: OFlag = OFlag::from_bits_truncate(
-    OFlag::O_RDONLY.bits()
-        | OFlag::O_DIRECTORY.bits()
-        | OFlag::O_NOFOLLOW.bits()
-        | OFlag::O_CLOEXEC.bits(),
-);
 
 pub(crate) fn validate_sun_path(path: &Path) -> Result<()> {
     let b = path.as_os_str().as_bytes();
@@ -34,115 +29,52 @@ pub(crate) fn validate_sun_path(path: &Path) -> Result<()> {
         .then_some(())
         .ok_or(Error::Invalid)
 }
+fn denied<T, E>(res: std::result::Result<T, E>) -> Result<T> {
+    res.map_err(|_| Error::Denied)
+}
+fn stat_socket(dir: &File, want: Option<(u64, u64)>, mode: Option<u32>) -> Result<(u64, u64)> {
+    denied(lstat_entry(dir, SOCKET_LEAF, SFlag::S_IFSOCK, want, mode))
+}
 
 /// Stage-tracked, identity-verified RAII guard owning one private `0o700` dir and its `s` socket.
 pub(crate) struct SocketDirGuard {
-    parent_tmp_fd: File,
-    dir_fd: Option<File>,
-    dir_name: String,
+    dir: SecureTempDir,
     socket_path: PathBuf,
-    euid: u32,
-    dir_id: Option<(u64, u64)>,
     socket_id: Option<(u64, u64)>,
     socket_removed: bool,
-    dir_removed: bool,
-}
-
-fn open_dir_at(parent: &File, name: &str) -> Result<File> {
-    let fd = openat(parent, name, DIR_OPEN_FLAGS, Mode::empty()).map_err(|_| Error::Denied)?;
-    Ok(File::from(fd))
-}
-
-fn lstat_verify(
-    dir: &File,
-    name: &str,
-    want: (SFlag, u32, Option<(u64, u64)>, Option<u32>),
-) -> Result<(u64, u64)> {
-    let st = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
-    let kind = SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT;
-    let id = (st.st_dev as u64, st.st_ino);
-    if kind != want.0
-        || st.st_uid != want.1
-        || want.2.is_some_and(|w| id != w)
-        || want.3.is_some_and(|m| u32::from(st.st_mode & 0o7777) != m)
-    {
-        return Err(Error::Denied);
-    }
-    Ok(id)
 }
 
 impl SocketDirGuard {
     pub(crate) fn socket_path(&self) -> &Path {
         &self.socket_path
     }
-    fn dir_fd(&self) -> Result<&File> {
-        self.dir_fd.as_ref().ok_or(Error::Denied)
-    }
-    fn verify_dir(&self) -> Result<()> {
-        let want = self.dir_id.ok_or(Error::Denied)?;
-        let spec = (SFlag::S_IFDIR, self.euid, Some(want), Some(0o700));
-        lstat_verify(&self.parent_tmp_fd, &self.dir_name, spec).map(|_| ())
-    }
     pub(crate) fn cleanup(&mut self) -> Result<()> {
-        if self.dir_removed {
+        if self.dir.is_removed() {
             return Ok(());
         }
-        self.verify_dir()?;
+        denied(self.dir.verify())?;
         if !self.socket_removed {
-            let (dir_fd, want) = (self.dir_fd()?, self.socket_id.ok_or(Error::Denied)?);
-            let spec = (SFlag::S_IFSOCK, self.euid, Some(want), None);
-            lstat_verify(dir_fd, SOCKET_LEAF, spec)?;
-            unlinkat(dir_fd, SOCKET_LEAF, UnlinkatFlags::NoRemoveDir).map_err(|_| Error::Denied)?;
+            let (fd, want) = (
+                denied(self.dir.dir_fd())?,
+                self.socket_id.ok_or(Error::Denied)?,
+            );
+            stat_socket(fd, Some(want), None)?;
+            denied(unlinkat(fd, SOCKET_LEAF, UnlinkatFlags::NoRemoveDir))?;
             self.socket_removed = true;
         }
-        let rm = UnlinkatFlags::RemoveDir;
-        unlinkat(&self.parent_tmp_fd, self.dir_name.as_str(), rm).map_err(|_| Error::Denied)?;
-        self.dir_removed = true;
-        Ok(())
+        denied(self.dir.remove_dir())
     }
 }
 
 impl Drop for SocketDirGuard {
     fn drop(&mut self) {
-        if !self.dir_removed
+        if !self.dir.is_removed()
             && let Err(err) = self.cleanup()
         {
-            let _ = writeln!(std::io::stderr(), "ade-socket drop failed: {err}");
+            self.dir.disarm(false);
+            report_stderr("ADE-SOCKET", "drop-failed", &err);
         }
     }
-}
-
-fn open_verified_tmp_root() -> Result<(File, PathBuf)> {
-    let chk = |fd: &File, mask: u32, want: u32| -> Result<()> {
-        let m = fd.metadata()?;
-        (m.is_dir() && m.uid() == 0 && (m.mode() & mask) == want)
-            .then_some(())
-            .ok_or(Error::Denied)
-    };
-    let root = File::from(open("/", DIR_OPEN_FLAGS, Mode::empty()).map_err(|_| Error::Denied)?);
-    chk(&root, 0, 0)?;
-    #[cfg(target_os = "macos")]
-    let (parent, tmp_path) = {
-        let p = open_dir_at(&root, "private")?;
-        chk(&p, 0o002, 0)?;
-        (p, PathBuf::from("/private/tmp"))
-    };
-    #[cfg(not(target_os = "macos"))]
-    let (parent, tmp_path) = (root, PathBuf::from("/tmp"));
-    let tmp = open_dir_at(&parent, "tmp")?;
-    chk(&tmp, 0o7777, 0o1777)?;
-    Ok((tmp, tmp_path))
-}
-
-fn random_dir_name() -> Result<String> {
-    let (mut raw, rng) = ([0u8; 16], SystemRandom::new());
-    rng.fill(&mut raw).map_err(|_| Error::Stopped)?;
-    let mut name = String::with_capacity(DIR_PREFIX.len() + 32);
-    name.push_str(DIR_PREFIX);
-    for b in raw {
-        let _ = write!(name, "{b:02x}");
-    }
-    Ok(name)
 }
 
 #[cfg(test)]
@@ -154,10 +86,8 @@ enum BindStage {
     BeforeChmod,
     BeforePublish,
 }
-
 #[cfg(test)]
 type StageFn<'a> = Option<&'a mut dyn FnMut(BindStage, &Path) -> Result<()>>;
-
 #[cfg(test)]
 fn fire(on: &mut StageFn<'_>, s: BindStage, dir: &Path) -> Result<()> {
     on.as_mut().map_or(Ok(()), |f| f(s, dir))
@@ -169,74 +99,56 @@ fn bind_in_verified_parent(
     mut next_name: Option<&mut dyn FnMut(usize) -> Result<String>>,
     #[cfg(test)] mut on_stage: StageFn<'_>,
 ) -> Result<(UnixListener, SocketDirGuard)> {
-    let euid = geteuid().as_raw();
-    let mut created = None;
-    for attempt in 0..MAX_COLLISION_RETRIES {
-        let name = match &mut next_name {
-            Some(f) => f(attempt)?,
-            None => random_dir_name()?,
-        };
-        match mkdirat(&parent_tmp_fd, name.as_str(), Mode::S_IRWXU) {
-            Ok(()) => {
-                created = Some(name);
-                break;
-            }
-            Err(Errno::EEXIST) => continue,
-            Err(_) => return Err(Error::Denied),
-        }
-    }
-    let dir_name = created.ok_or(Error::Exhausted)?;
-    let dir_path = parent_path.join(&dir_name);
+    let pick = |i| match &mut next_name {
+        Some(f) => f(i).map_err(|_| io::Error::from(io::ErrorKind::PermissionDenied)),
+        None => Ok(format_dir_name(DIR_PREFIX, random_bytes()?)),
+    };
+    let mut dir = denied(SecureTempDir::mkdir_unique_in(
+        parent_tmp_fd,
+        parent_path,
+        "ADE-SOCKET",
+        MAX_COLLISION_RETRIES,
+        pick,
+    ))?
+    .ok_or(Error::Exhausted)?;
+    let dir_path = dir.path().to_path_buf();
     #[cfg(test)]
     fire(&mut on_stage, BindStage::BeforePin, &dir_path)?;
-    let pin = (SFlag::S_IFDIR, euid, None, Some(0o700));
-    let dir_id = lstat_verify(&parent_tmp_fd, &dir_name, pin).ok();
+    let _ = dir.pin();
     let mut guard = SocketDirGuard {
-        parent_tmp_fd,
-        dir_fd: None,
         socket_path: dir_path.join(SOCKET_LEAF),
-        dir_name,
-        euid,
-        dir_id,
+        dir,
         socket_id: None,
         socket_removed: true,
-        dir_removed: false,
     };
     #[cfg(test)]
     fire(&mut on_stage, BindStage::AfterMkdir, &dir_path)?;
-    let pinned = guard.dir_id.ok_or(Error::Denied)?;
-    let dir_fd = open_dir_at(&guard.parent_tmp_fd, &guard.dir_name)?;
-    let dm = dir_fd.metadata()?;
-    let dm_ok = dm.is_dir() && dm.uid() == euid && (dm.mode() & 0o7777) == 0o700;
-    if !dm_ok || (dm.dev(), dm.ino()) != pinned {
-        return Err(Error::Denied);
-    }
-    guard.dir_fd = Some(dir_fd);
+    denied(guard.dir.open())?;
     validate_sun_path(&guard.socket_path)?;
     #[cfg(test)]
     fire(&mut on_stage, BindStage::BeforeBind, &dir_path)?;
-    guard.verify_dir()?;
+    denied(guard.dir.verify())?;
     let listener = UnixListener::bind(&guard.socket_path)?;
-    let pre = (SFlag::S_IFSOCK, euid, None, None);
-    let sock_id = lstat_verify(guard.dir_fd()?, SOCKET_LEAF, pre)?;
+    let sock_id = stat_socket(denied(guard.dir.dir_fd())?, None, None)?;
     guard.socket_id = Some(sock_id);
     guard.socket_removed = false;
     #[cfg(test)]
     fire(&mut on_stage, BindStage::BeforeChmod, &dir_path)?;
-    let m600 = Mode::from_bits_truncate(0o600);
-    let nf = FchmodatFlags::NoFollowSymlink;
-    fchmodat(guard.dir_fd()?, SOCKET_LEAF, m600, nf).map_err(|_| Error::Denied)?;
+    let (m600, nf) = (
+        Mode::from_bits_truncate(0o600),
+        FchmodatFlags::NoFollowSymlink,
+    );
+    denied(fchmodat(denied(guard.dir.dir_fd())?, SOCKET_LEAF, m600, nf))?;
     #[cfg(test)]
     fire(&mut on_stage, BindStage::BeforePublish, &dir_path)?;
-    guard.verify_dir()?;
-    let post = (SFlag::S_IFSOCK, euid, Some(sock_id), Some(0o600));
-    lstat_verify(guard.dir_fd()?, SOCKET_LEAF, post)?;
+    denied(guard.dir.verify())?;
+    stat_socket(denied(guard.dir.dir_fd())?, Some(sock_id), Some(0o600))?;
     listener.set_nonblocking(true)?;
     Ok((listener, guard))
 }
 
 pub(crate) fn bind_ade_mcp_socket() -> Result<(UnixListener, SocketDirGuard)> {
-    let (tmp_fd, tmp_path) = open_verified_tmp_root()?;
+    let (tmp_fd, tmp_path) = denied(open_verified_tmp_root())?;
     #[cfg(test)]
     return bind_in_verified_parent(tmp_fd, &tmp_path, None, None);
     #[cfg(not(test))]
@@ -246,11 +158,15 @@ pub(crate) fn bind_ade_mcp_socket() -> Result<(UnixListener, SocketDirGuard)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use crate::platform::secure_temp_dir::DIR_OPEN_FLAGS;
+    use nix::{fcntl::open, sys::stat::mkdirat};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
 
     fn dfd(p: &Path) -> Result<File> {
-        let fd = open(p, DIR_OPEN_FLAGS, Mode::empty()).map_err(|_| Error::Denied)?;
-        Ok(File::from(fd))
+        Ok(File::from(denied(open(p, DIR_OPEN_FLAGS, Mode::empty()))?))
     }
     fn bind_at(b: &Path, name: &str) -> Result<(UnixListener, SocketDirGuard)> {
         let mut f = |_| Ok(name.to_owned());
@@ -288,7 +204,7 @@ mod tests {
         g2.cleanup()?;
         let (lu, mut gu) = bind_at(&b, "hx-m-unp")?;
         drop(lu);
-        gu.dir_id = None;
+        gu.dir.clear_pin_for_test();
         assert!(gu.cleanup().is_err() && b.join("hx-m-unp").exists());
         drop(gu);
         assert!(b.join("hx-m-unp").exists());
@@ -303,10 +219,12 @@ mod tests {
             f_st(&b, tag, st, &mut |_| Err(Error::Denied))?;
             assert!(!b.join(tag).exists());
         }
-        let m755 = Mode::from_bits_truncate(0o755);
-        let nf = FchmodatFlags::NoFollowSymlink;
+        let (m755, nf) = (
+            Mode::from_bits_truncate(0o755),
+            FchmodatFlags::NoFollowSymlink,
+        );
         f_st(&b, "bp-m", BeforePin, &mut |_| {
-            fchmodat(dfd(&b)?, "bp-m", m755, nf).map_err(|_| Error::Denied)
+            denied(fchmodat(dfd(&b)?, "bp-m", m755, nf))
         })?;
         assert_eq!(b.join("bp-m").symlink_metadata()?.mode() & 0o7777, 0o755);
         f_st(&b, "mk-s", AfterMkdir, &mut |d| {
@@ -317,7 +235,7 @@ mod tests {
         // (b) Same UID + same 0700 mode BUT different (dev, ino): never deleted, returns Err.
         f_st(&b, "mk-0700", AfterMkdir, &mut |d| {
             fs::remove_dir(d)?;
-            mkdirat(dfd(&b)?, "mk-0700", Mode::S_IRWXU).map_err(|_| Error::Denied)?;
+            denied(mkdirat(dfd(&b)?, "mk-0700", Mode::S_IRWXU))?;
             fs::write(d.join("k"), b"same-mode").map_err(Into::into)
         })?;
         assert_eq!(fs::read(b.join("mk-0700/k"))?, b"same-mode");

@@ -8,6 +8,7 @@ use crate::platform::{
     Agent, AgentRef,
     probe_cache::{Checkpoint, Handshake, InferenceLease, InferenceTarget},
     relay_issuer::{RelayPlan, ServiceGrant},
+    secure_temp_dir,
 };
 use agent::live::{NativeBinding, NativeProtocol, NativeTurn, native_mailbox};
 use approval::{Approved, Policy, policy};

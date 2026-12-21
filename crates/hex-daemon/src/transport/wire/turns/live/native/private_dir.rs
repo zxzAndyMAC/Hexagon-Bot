@@ -1,11 +1,14 @@
+use super::secure_temp_dir::{
+    self, DIR_OPEN_FLAGS, MAX_COLLISION_RETRIES, SecureTempDir, check, file_id, is_absent,
+    lstat_dir, open_dir_at, open_verified_tmp_root, report_stderr, verify_owned, verify_pinned,
+    verify_regular_file,
+};
 use nix::{
     dir::Dir,
-    errno::Errno,
-    fcntl::{AtFlags, OFlag, open, openat},
+    fcntl::{AtFlags, open, openat},
     sys::stat::{Mode, fstatat, mkdirat},
     unistd::{UnlinkatFlags, geteuid, unlinkat},
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     fs::File,
     io::{ErrorKind, Result},
@@ -13,32 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FLAGS: OFlag = OFlag::O_CLOEXEC
-    .union(OFlag::O_DIRECTORY)
-    .union(OFlag::O_NOFOLLOW)
-    .union(OFlag::O_NONBLOCK);
-
-fn check(ok: bool) -> Result<()> {
-    if ok {
-        Ok(())
-    } else {
-        Err(ErrorKind::PermissionDenied.into())
-    }
-}
-
-fn directory(parent: &File, name: &str) -> Result<File> {
-    Ok(openat(parent, name, FLAGS, Mode::empty())?.into())
-}
-
-fn id(file: &File) -> Result<(u64, u64)> {
-    let m = file.metadata()?;
-    Ok((m.dev(), m.ino()))
-}
-
-fn owned(file: &File, mode: u32) -> Result<()> {
-    let m = file.metadata()?;
-    check(m.uid() == geteuid().as_raw() && m.mode() & 0o7777 == mode)
-}
+const DIR_PREFIX: &str = "hx-n-";
 
 // The daemon already owns this lock across the entire lifetime of its database actor.
 pub(super) struct Anchor {
@@ -51,59 +29,39 @@ impl Anchor {
         check(run.symlink_metadata()?.is_dir())?;
         let path = run.canonicalize()?;
         check(!path.starts_with(workspace) && !workspace.starts_with(&path))?;
-        let run = File::from(open(&path, FLAGS, Mode::empty())?);
-        let lock = File::from(openat(
-            &run,
-            "daemon.lock",
-            FLAGS - OFlag::O_DIRECTORY,
-            Mode::empty(),
-        )?);
+        let run = File::from(open(&path, DIR_OPEN_FLAGS, Mode::empty())?);
+        let lock = verify_regular_file(&run, "daemon.lock", 0o600)?;
         let anchor = Self { run, lock };
         anchor.verify(&path)?;
         Ok(anchor)
     }
-
     pub(super) fn verify(&self, path: &Path) -> Result<()> {
-        owned(&self.run, 0o700)?;
-        owned(&self.lock, 0o600)?;
+        verify_owned(&self.run, 0o700)?;
+        verify_owned(&self.lock, 0o600)?;
         let m = self.lock.metadata()?;
-        let parent = path.symlink_metadata()?;
-        let name = path.join("daemon.lock").symlink_metadata()?;
+        let (p, n) = (
+            path.symlink_metadata()?,
+            path.join("daemon.lock").symlink_metadata()?,
+        );
         check(
             m.is_file()
                 && m.nlink() == 1
-                && id(&self.run)? == (parent.dev(), parent.ino())
-                && id(&self.lock)? == (name.dev(), name.ino()),
+                && file_id(&self.run)? == (p.dev(), p.ino())
+                && file_id(&self.lock)? == (n.dev(), n.ino()),
         )
     }
-
     pub(super) fn identity(&self) -> Result<[(u64, u64); 2]> {
-        Ok([id(&self.run)?, id(&self.lock)?])
+        Ok([file_id(&self.run)?, file_id(&self.lock)?])
     }
-}
-
-fn temporary() -> Result<File> {
-    let root = File::from(open("/", FLAGS, Mode::empty())?);
-    let private = directory(&root, "private")?;
-    let tmp = directory(&private, "tmp")?;
-    for file in [&root, &private] {
-        let m = file.metadata()?;
-        check(m.uid() == 0 && m.mode() & 0o022 == 0)?;
-    }
-    let m = tmp.metadata()?;
-    check(m.uid() == 0 && m.mode() & 0o7777 == 0o1777)?;
-    Ok(tmp)
 }
 
 #[cfg(test)]
 type Hook = Box<dyn FnMut(&'static str, Option<ErrorKind>) -> Result<()>>;
-
 #[cfg(test)]
 thread_local! {
     pub(super) static HOOK: std::cell::RefCell<Option<Hook>> =
         const { std::cell::RefCell::new(None) };
 }
-
 #[cfg(test)]
 fn event(step: &'static str, error: Option<ErrorKind>) -> Result<()> {
     HOOK.try_with(|slot| {
@@ -118,65 +76,19 @@ fn event(step: &'static str, error: Option<ErrorKind>) -> Result<()> {
 }
 
 fn report(step: &'static str, error: &std::io::Error) {
-    use std::io::Write;
     let kind = error.kind();
-    let _ = writeln!(
-        std::io::stderr().lock(),
-        "hex-daemon PRIVATE {step} {kind:?}"
-    );
+    report_stderr("PRIVATE", step, format_args!("{kind:?}"));
     #[cfg(test)]
     let _ = event(step, Some(kind));
 }
 
-fn named(parent: &File, name: &str) -> Result<(u64, u64)> {
-    let s = fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
-    check(
-        s.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR
-            && s.st_uid == geteuid().as_raw()
-            && s.st_mode & 0o7777 == 0o700
-            && s.st_dev as u64 == id(parent)?.0,
-    )?;
-    Ok((s.st_dev as u64, s.st_ino))
-}
-
-struct Pin {
-    identity: (u64, u64),
-    fd: Option<File>,
-}
-
-impl Pin {
-    fn capture(parent: &File, name: &str) -> Result<Self> {
-        #[cfg(test)]
-        event("capture", None)?;
-        Ok(Self {
-            identity: named(parent, name)?,
-            fd: None,
-        })
+fn capture_step<T>(step: &'static str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    #[cfg(test)]
+    if let Err(e) = event("capture", None) {
+        report(step, &e);
+        return Err(e);
     }
-
-    fn open(&mut self, parent: &File, name: &str, stage: &mut Stage) -> Result<()> {
-        #[cfg(test)]
-        event("open", None)?;
-        self.fd = Some(directory(parent, name)?);
-        self.verify(parent, name).inspect_err(|e| {
-            *stage = Stage::Retained;
-            report("open-identity", e);
-        })
-    }
-
-    fn file(&self) -> Result<&File> {
-        self.fd
-            .as_ref()
-            .ok_or_else(|| ErrorKind::InvalidData.into())
-    }
-
-    fn verify(&self, parent: &File, name: &str) -> Result<()> {
-        if let Some(fd) = &self.fd {
-            owned(fd, 0o700)?;
-            check(id(fd)? == self.identity)?;
-        }
-        check(named(parent, name)? == self.identity)
-    }
+    f().inspect_err(|e| report(step, e))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,100 +102,98 @@ enum Stage {
 }
 
 pub(super) struct Private {
-    tmp: File,
-    name: String,
-    home: Pin,
-    codex: Option<Pin>,
+    dir: SecureTempDir,
+    codex: Option<((u64, u64), Option<File>)>,
     stage: Stage,
 }
 
 impl Private {
     pub(super) fn new(codex: bool) -> Result<Self> {
-        let rng = SystemRandom::new();
-        for _ in 0..8 {
-            let mut bytes = [0; 16];
-            rng.fill(&mut bytes).map_err(|_| ErrorKind::Other)?;
-            if let Some(home) = Self::create(bytes, codex)? {
+        for _ in 0..MAX_COLLISION_RETRIES {
+            if let Some(home) = Self::create(secure_temp_dir::random_bytes()?, codex)? {
                 return Ok(home);
             }
         }
         Err(ErrorKind::AlreadyExists.into())
     }
-
     pub(super) fn create(bytes: [u8; 16], codex: bool) -> Result<Option<Self>> {
-        let tmp = temporary()?;
-        let name = format!("hx-n-{:032x}", u128::from_be_bytes(bytes));
-        match mkdirat(&tmp, name.as_str(), Mode::S_IRWXU) {
-            Ok(()) => {}
-            Err(Errno::EEXIST) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let (tmp, tmp_path) = open_verified_tmp_root()?;
+        let name = secure_temp_dir::format_dir_name(DIR_PREFIX, bytes);
+        let Some(mut dir) =
+            SecureTempDir::mkdir_unique_in(tmp, &tmp_path, "PRIVATE", 1, |_| Ok(name.clone()))?
+        else {
+            return Ok(None);
+        };
+        if let Err(e) = capture_step("home-identity", || dir.pin()) {
+            dir.disarm(false);
+            return Err(e);
         }
-        let home = Pin::capture(&tmp, &name).inspect_err(|e| report("home-identity", e))?;
         let mut guard = Self {
-            tmp,
-            name,
-            home,
+            dir,
             codex: None,
             stage: Stage::Opening,
         };
-        guard.home.open(&guard.tmp, &guard.name, &mut guard.stage)?;
+        #[cfg(test)]
+        event("open", None)?;
+        if let Err(e) = guard.dir.open() {
+            if guard.dir.dir_fd().is_ok() {
+                guard.retain();
+                report("open-identity", &e);
+            }
+            return Err(e);
+        }
         guard.verify()?;
         if codex {
-            let parent = guard.home.file()?;
+            let parent = guard.dir.dir_fd()?;
             mkdirat(parent, ".codex", Mode::S_IRWXU)?;
-            let pin = Pin::capture(parent, ".codex").inspect_err(|e| {
-                guard.stage = Stage::Retained;
-                report("codex-identity", e);
-            })?;
-            guard
-                .codex
-                .insert(pin)
-                .open(parent, ".codex", &mut guard.stage)?;
+            let id = match capture_step("codex-identity", || lstat_dir(parent, ".codex", None)) {
+                Ok(id) => id,
+                Err(e) => {
+                    guard.retain();
+                    return Err(e);
+                }
+            };
+            let slot = guard.codex.insert((id, None));
+            #[cfg(test)]
+            event("open", None)?;
+            slot.1 = Some(open_dir_at(parent, ".codex")?);
+            if let Err(e) = verify_pinned(parent, ".codex", Some(slot.0), slot.1.as_ref()) {
+                guard.retain();
+                report("open-identity", &e);
+                return Err(e);
+            }
             guard.verify()?;
         }
         guard.stage = Stage::Live;
         Ok(Some(guard))
     }
-
     pub(super) fn path(&self) -> PathBuf {
-        Path::new("/private/tmp").join(&self.name)
+        self.dir.path().to_path_buf()
     }
-
     pub(super) fn verify(&self) -> Result<()> {
-        check(id(&temporary()?)? == id(&self.tmp)?)?;
+        self.dir.verify_root()?;
         self.verify_names().inspect_err(|e| report("verify", e))
     }
-
     fn verify_names(&self) -> Result<()> {
-        self.home.verify(&self.tmp, &self.name)?;
-        if let Some(pin) = &self.codex {
-            pin.verify(self.home.file()?, ".codex")?;
+        self.dir.verify()?;
+        if let Some((id, fd)) = &self.codex {
+            verify_pinned(self.dir.dir_fd()?, ".codex", Some(*id), fd.as_ref())?;
         }
         Ok(())
     }
-
+    fn codex_fd(&self) -> Result<Option<&File>> {
+        self.codex
+            .as_ref()
+            .map(|(_, fd)| fd.as_ref().ok_or_else(|| ErrorKind::InvalidData.into()))
+            .transpose()
+    }
     pub(super) fn configured(&self) -> Result<()> {
         self.verify()?;
-        if let Some(pin) = &self.codex {
-            let dir = pin.file()?;
-            let config = File::from(openat(
-                dir,
-                "config.toml",
-                FLAGS - OFlag::O_DIRECTORY,
-                Mode::empty(),
-            )?);
-            owned(&config, 0o600)?;
-            let m = config.metadata()?;
-            let named = fstatat(dir, "config.toml", AtFlags::AT_SYMLINK_NOFOLLOW)?;
-            check(
-                m.is_file()
-                    && m.nlink() == 1
-                    && (m.dev(), m.ino()) == (named.st_dev as u64, named.st_ino),
-            )?;
+        if let Some(dir) = self.codex_fd()? {
+            let _ = verify_regular_file(dir, "config.toml", 0o600)?;
         }
         Ok(())
     }
-
     pub(super) fn finish<T, E: From<std::io::Error>>(
         self,
         result: std::result::Result<T, E>,
@@ -293,11 +203,13 @@ impl Private {
         cleanup?;
         Ok(reply)
     }
-
     pub(super) fn close(mut self) -> Result<()> {
         self.cleanup()
     }
-
+    fn retain(&mut self) {
+        self.stage = Stage::Retained;
+        self.dir.disarm(false);
+    }
     fn cleanup(&mut self) -> Result<()> {
         let result = self.remove();
         if let Err(error) = &result {
@@ -310,46 +222,39 @@ impl Private {
             };
             report(step, error);
             if self.stage != Stage::Removed {
-                self.stage = Stage::Retained;
+                self.retain();
             }
         }
         result
     }
-
     fn remove(&mut self) -> Result<()> {
-        // Before handoff there can be no owned payload. Never recurse into an
-        // unverified directory, or require another descriptor to roll back.
         if self.stage == Stage::Live {
             self.verify()?;
-            let codex = self.codex.as_ref().map(Pin::file).transpose()?;
-            clear(self.home.file()?, codex)?;
+            clear(self.dir.dir_fd()?, self.codex_fd()?)?;
             self.verify()?;
         }
         if self.codex.is_some() {
             self.stage = Stage::Inner;
-            let home = self.home.file()?;
-            remove_empty(home, ".codex", "codex-retry", || self.verify_names())?;
+            remove_empty(self.dir.dir_fd()?, ".codex", "codex-retry", || {
+                self.verify_names()
+            })?;
         }
         self.stage = Stage::Outer;
-        remove_empty(&self.tmp, &self.name, "home-retry", || {
-            self.home.verify(&self.tmp, &self.name)?;
+        let (parent, name) = self.dir.parent_and_name();
+        remove_empty(parent, name, "home-retry", || {
+            self.dir.verify()?;
             if self.codex.is_some() {
-                absent(self.home.file()?, ".codex")?;
+                is_absent(self.dir.dir_fd()?, ".codex")?;
             }
             Ok(())
         })?;
+        self.dir.disarm(true);
         self.stage = Stage::Removed;
         #[cfg(test)]
         event("postcheck", None)?;
-        absent(&self.tmp, &self.name)
+        let (parent, name) = self.dir.parent_and_name();
+        is_absent(parent, name)
     }
-}
-
-fn absent(parent: &File, name: &str) -> Result<()> {
-    check(matches!(
-        fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW),
-        Err(Errno::ENOENT)
-    ))
 }
 
 fn remove_empty(
@@ -358,7 +263,6 @@ fn remove_empty(
     step: &'static str,
     verify: impl Fn() -> Result<()>,
 ) -> Result<()> {
-    // Retry only the pending rmdir, never traversal or an already removed name.
     let unlink = || -> Result<()> {
         #[cfg(test)]
         event(step, None)?;
@@ -382,7 +286,7 @@ impl Drop for Private {
 }
 
 fn clear(parent: &File, codex: Option<&File>) -> Result<()> {
-    let mut entries = Dir::openat(parent, ".", FLAGS, Mode::empty())?;
+    let mut entries = Dir::openat(parent, ".", DIR_OPEN_FLAGS, Mode::empty())?;
     for entry in entries.iter() {
         let entry = entry?;
         let name = entry.file_name();
@@ -391,15 +295,15 @@ fn clear(parent: &File, codex: Option<&File>) -> Result<()> {
         }
         let stat = || fstatat(parent, name, AtFlags::AT_SYMLINK_NOFOLLOW);
         let before = stat()?;
-        check(before.st_uid == geteuid().as_raw() && before.st_dev as u64 == id(parent)?.0)?;
+        check(before.st_uid == geteuid().as_raw() && before.st_dev as u64 == file_id(parent)?.0)?;
         if let Some(pinned) = codex.filter(|_| name.to_bytes() == b".codex") {
-            check(id(pinned)? == (before.st_dev as u64, before.st_ino))?;
+            check(file_id(pinned)? == (before.st_dev as u64, before.st_ino))?;
             clear(pinned, None)?;
             continue;
         }
         let flags = if before.st_mode & nix::libc::S_IFMT == nix::libc::S_IFDIR {
-            let child = File::from(openat(parent, name, FLAGS, Mode::empty())?);
-            check(id(&child)? == (before.st_dev as u64, before.st_ino))?;
+            let child = File::from(openat(parent, name, DIR_OPEN_FLAGS, Mode::empty())?);
+            check(file_id(&child)? == (before.st_dev as u64, before.st_ino))?;
             clear(&child, None)?;
             UnlinkatFlags::RemoveDir
         } else {

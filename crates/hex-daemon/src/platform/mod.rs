@@ -16,6 +16,7 @@ pub mod probe_cache;
 mod process;
 pub(crate) mod relay_authority;
 pub mod relay_issuer;
+pub mod secure_temp_dir;
 mod startup;
 use crate::auth::{AuthGate, Authorized, Op, Session};
 pub use process::*;
