@@ -205,6 +205,7 @@ impl NativeRun {
             self.channel.current()
                 && !self.parent.is_cancelled()
                 && !self.guard.is_cancelled()
+                && !self.guard.cancel_token().is_cancelled()
                 && self.installation.current_identity()
                 && Instant::now() < self.binding.expires,
         )?;
@@ -229,7 +230,7 @@ impl NativeRun {
         let home = self.binding.private_home.symlink_metadata()?;
         require(
             home.is_dir()
-                && home.mode() & 0o077 == 0
+                && home.mode() & 0o777 == 0o700
                 && (home.dev(), home.ino()) == self.home_identity,
         )?;
         // Custom exclusion rules cannot be expressed by the static sandbox profile.
@@ -307,14 +308,27 @@ impl NativeHost for NativeRun {
     }
 
     fn launch(&self, binding: &NativeBinding, command: Command) -> agent::Result<Child> {
+        if !self.registered.load(Ordering::Acquire) || self.binding()? != *binding {
+            return Err(Denied);
+        }
+        let relay = self.channel.open_relay(
+            binding,
+            self.guard.cancel_token(),
+            self.parent.clone(),
+            self.active.clone(),
+        )?;
+        if let Some(handle) = relay.clone() {
+            self.guard
+                .register_revoker(Box::new(move || handle.cancel()));
+        }
+        if self.binding()? != *binding {
+            return Err(Denied);
+        }
         let mut sandbox = self
             .installation
-            .confined(binding, command, &self.staging)
+            .confined(binding, command, &self.staging, relay.as_deref())
             .map_err(|_| Denied)?;
-        if !self.registered.load(Ordering::Acquire)
-            || self.binding()? != *binding
-            || !self.channel.current()
-        {
+        if self.binding()? != *binding || !self.channel.current() {
             return Err(Denied);
         }
         sandbox.spawn().map_err(|_| agent::AgentError::Unavailable)
@@ -364,6 +378,7 @@ impl NativeHost for NativeRun {
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
         if turn != 1
             || self.binding()? != *binding
+            || !self.channel.reached()
             || !self.active.swap(false, Ordering::AcqRel)
             || self.pending.lock().map_err(|_| Denied)?.is_some()
         {
@@ -385,6 +400,9 @@ impl NativeHost for NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> agent::Result<Option<NativeReceipt>> {
+        if !self.channel.reached() {
+            return Err(Denied);
+        }
         self.review_operation(call, request)
             .await
             .map_err(|_| Denied)

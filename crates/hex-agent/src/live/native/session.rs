@@ -378,7 +378,7 @@ impl Installation {
         let dir = private.symlink_metadata().map_err(|_| Denied)?;
         if (meta.dev(), meta.ino()) != binding.identity
             || !dir.is_dir()
-            || dir.mode() & 0o077 != 0
+            || dir.mode() & 0o777 != 0o700
             || private.canonicalize().map_err(|_| Denied)? != *private
             || private.starts_with(&binding.root)
             || binding.root.starts_with(private)

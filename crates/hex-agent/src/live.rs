@@ -15,6 +15,8 @@ mod composer;
 mod discovery;
 pub mod github_http;
 mod image_gen;
+#[cfg(unix)]
+pub mod inference_relay;
 mod network;
 pub use image_gen::ImageGenBinding;
 mod probe;

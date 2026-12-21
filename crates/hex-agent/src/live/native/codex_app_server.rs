@@ -246,3 +246,55 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 }
+
+pub(super) fn relay(
+    cmd: &mut Command,
+    home: &Path,
+    url: &str,
+    relay: &inference_relay::Relay,
+) -> Result<()> {
+    use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
+    let dir = home.join(".codex");
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(Denied),
+        _ => {}
+    }
+    let meta = dir.symlink_metadata().map_err(|_| Denied)?;
+    if !meta.is_dir()
+        || meta.mode() & 0o777 != 0o700
+        || dir.canonicalize().map_err(|_| Denied)? != dir
+    {
+        return Err(Denied);
+    }
+    // Never follow or truncate a link left by the previous confined process.
+    let tmp = dir.join(".config.next");
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|_| Denied)?;
+    let config = format!(
+        r#"model = "{}"
+model_provider = "hex_relay"
+[model_providers.hex_relay]
+name = "Hexagon"
+base_url = "{url}/v1"
+wire_api = "responses"
+env_key = "HEX_RELAY_TOKEN"
+request_max_retries = 0
+stream_max_retries = 0
+"#,
+        relay.scope.model
+    );
+    if file.metadata().map_err(|_| Denied)?.mode() & 0o777 != 0o600
+        || file.write_all(config.as_bytes()).is_err()
+        || fs::rename(&tmp, dir.join("config.toml")).is_err()
+    {
+        let _ = fs::remove_file(tmp);
+        return Err(Denied);
+    }
+    cmd.env("CODEX_HOME", dir)
+        .env("HEX_RELAY_TOKEN", relay.token.as_str());
+    Ok(())
+}

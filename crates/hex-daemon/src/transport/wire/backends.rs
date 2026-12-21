@@ -445,11 +445,18 @@ impl Kernel {
     }
     pub(in crate::transport) fn start_probes(self: &Arc<Self>) -> Result<ProbeGuard> {
         use probe::ProbeEvent;
-        let (inference, observer) = LAUNCH
-            .take()
-            .filter(|(root, ..)| root == &self.store.root)
-            .map(|(_, source, observer)| (Some(source), observer))
-            .unwrap_or_default();
+        let (inference, observer) = match LAUNCH.take() {
+            Some((root, source, observer)) if root == self.store.root => (Some(source), observer),
+            Some(_) => (None, None),
+            None => {
+                let kernel = Arc::downgrade(self);
+                let source =
+                    platform::relay_issuer::default_source(&self.store.root, move |t, g| {
+                        kernel.upgrade()?.relay_plan(t, g)
+                    });
+                (Some(source), None)
+            }
+        };
         let (tx, mut rx) = mpsc::sync_channel::<Refresh>(1);
         let drivers = self.store.db.call(|db| {
             let mut stmt = db.prepare("SELECT name,id FROM wire_drivers ORDER BY rowid")?;

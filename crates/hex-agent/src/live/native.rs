@@ -2,6 +2,7 @@
 use super::*;
 use crate::cli_selection::{Evidence, Product, Target, selection_args, valid_version};
 use CliVersion::{ClaudeStreamV1, CodexExecV1, GeminiStreamV1};
+use hex_core::SessionPermissionMode;
 use session::{NativeBinding, NativeProtocol};
 use std::{
     fs::{File, Metadata},
@@ -343,7 +344,9 @@ impl Installation {
     ) -> Result<Command> {
         use NativeProtocol::*;
         if binding.protocol == LegacyCodex {
-            return Ok(self.command(home, &binding.root, Some(CodexExecV1))?.0);
+            return Ok(self
+                .command(home, &binding.root, Some(CodexExecV1), binding.mode())?
+                .0);
         }
         let mut cmd = self.base_command(home, &binding.root)?;
         if binding.protocol == CodexAppServer {
@@ -361,16 +364,17 @@ impl Installation {
 
     // Legacy profiles carry no workspace write grant. Persistent profiles use
     // the same installation verification before the isolated host launch.
-    fn command(
+    pub(super) fn command(
         &self,
         home: &Path,
         cwd: &Path,
         cli: Option<CliVersion>,
+        mode: SessionPermissionMode,
     ) -> Result<(Command, Option<gemini::Policy>)> {
         let mut cmd = self.base_command(home, cwd)?;
         let mut policy = None;
-        match (self.engine, cli) {
-            (Engine::Codex, Some(CodexExecV1)) => {
+        match (self.engine, cli, mode) {
+            (Engine::Codex, Some(CodexExecV1), SessionPermissionMode::ReadOnlyPlan) => {
                 cmd.args([
                     "--no-daemon",
                     "exec",
@@ -385,7 +389,7 @@ impl Installation {
                 .args(&self.selection)
                 .arg("-");
             }
-            (Engine::Claude, Some(ClaudeStreamV1)) => {
+            (Engine::Claude, Some(ClaudeStreamV1), SessionPermissionMode::ReadOnlyPlan) => {
                 cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
                     .args(ClaudeStreamV1.args())
                     .args([
@@ -402,13 +406,13 @@ impl Installation {
                     ])
                     .args(&self.selection);
             }
-            (Engine::Gemini, Some(GeminiStreamV1)) => {
+            (Engine::Gemini, Some(GeminiStreamV1), SessionPermissionMode::ReadOnlyPlan) => {
                 cmd.args(GeminiStreamV1.args())
                     .args(["--approval-mode", "plan", "--extensions", "none"])
                     .args(&self.selection);
-                policy = Some(gemini::Policy::attach(&mut cmd)?);
+                policy = Some(gemini::Policy::attach(&mut cmd, mode)?);
             }
-            (Engine::Agy, None) => {
+            (Engine::Agy, None, SessionPermissionMode::ReadOnlyPlan) => {
                 cmd.args([
                     "acp",
                     "--sandbox",
@@ -418,12 +422,156 @@ impl Installation {
                 ]);
             }
             #[cfg(test)]
-            (Engine::Fixture(script), None | Some(CodexExecV1)) => {
+            (
+                Engine::Fixture(script),
+                None | Some(CodexExecV1),
+                SessionPermissionMode::ReadOnlyPlan,
+            ) => {
                 cmd.args(["-c", script]);
             }
             _ => return Err(Denied),
         }
         Ok((cmd, policy))
+    }
+}
+
+impl NativeProtocol {
+    /// Check the enrolled service before Vault access, then check the returned binding again.
+    pub fn supports_relay(self, api: Api, endpoint: &str, model: &str) -> bool {
+        use NativeProtocol::*;
+        let Ok((url, false)) = provider_loopback::parse(endpoint) else {
+            return false;
+        };
+        if !inference_relay::Scope::secure_origin(&url)
+            || !valid_id(model)
+            || model.contains(['/', ':', '@'])
+            || SecretRedactor::new().inspect(model).is_err()
+        {
+            return false;
+        }
+        match self {
+            CodexAppServer => api == Api::OpenAiResponses && url.path() == "/v1/responses",
+            ClaudeStream => api == Api::AnthropicMessages && url.path() == "/v1/messages",
+            GeminiAcp => api == Api::OpenAiChat && endpoint == provider_url::GOOGLE_CHAT,
+            AgyAcp | LegacyCodex => false,
+        }
+    }
+}
+
+impl inference_relay::Scope {
+    pub(super) fn valid(&self) -> bool {
+        !self.turn.is_cancelled()
+            && !self.revoked.is_cancelled()
+            && std::time::Instant::now() < self.expires
+            && (self.current)()
+    }
+
+    pub(super) fn forwarding(&self) -> bool {
+        self.active.load(Ordering::Acquire) && self.valid()
+    }
+
+    pub(super) fn secure_origin(url: &reqwest::Url) -> bool {
+        url.scheme() == "https"
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.domain().is_some_and(|domain| !domain.is_empty())
+    }
+
+    // Only literal inference operations may change the path on the enrolled origin.
+    pub(super) fn destination(&self, mut url: reqwest::Url, path: &str) -> Option<reqwest::Url> {
+        use NativeProtocol::*;
+        let model = &self.model;
+        match self.protocol {
+            CodexAppServer if path == "/v1/responses" => {}
+            ClaudeStream if matches!(path, "/v1/messages" | "/v1/messages?beta=true") => {}
+            GeminiAcp
+                if path == format!("/v1beta/models/{model}:generateContent")
+                    || path == format!("/v1beta/models/{model}:streamGenerateContent?alt=sse") => {}
+            AgyAcp if path == "/v1internal:streamGenerateContent?alt=sse" => {}
+            _ => return None,
+        }
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(a, b)| (a, Some(b)));
+        url.set_path(path);
+        url.set_query(query);
+        Some(url)
+    }
+
+    pub(super) fn credential<'a>(&self, name: &str, value: &'a str) -> Option<&'a str> {
+        use NativeProtocol::*;
+        match (self.protocol, name) {
+            (CodexAppServer | AgyAcp, "authorization") => value.strip_prefix("Bearer "),
+            (ClaudeStream, "x-api-key") | (GeminiAcp, "x-goog-api-key") => Some(value),
+            _ => None,
+        }
+    }
+
+    pub(super) fn authorize(
+        &self,
+        request: reqwest::RequestBuilder,
+        key: &str,
+    ) -> Option<reqwest::RequestBuilder> {
+        use NativeProtocol::*;
+        let bearer;
+        let mut request = request.header("content-type", "application/json");
+        let (name, value) = match self.protocol {
+            ClaudeStream => {
+                request = request.header("anthropic-version", "2023-06-01");
+                ("x-api-key", key)
+            }
+            GeminiAcp => ("x-goog-api-key", key),
+            CodexAppServer | AgyAcp => {
+                bearer = Zeroizing::new(format!("Bearer {key}"));
+                ("authorization", bearer.as_str())
+            }
+            LegacyCodex => return None,
+        };
+        let mut credential = reqwest::header::HeaderValue::from_str(value).ok()?;
+        credential.set_sensitive(true);
+        Some(request.header(name, credential))
+    }
+}
+
+impl inference_relay::Relay {
+    pub fn start(upstream: HttpBinding, scope: inference_relay::Scope) -> Result<Self> {
+        if !scope
+            .protocol
+            .supports_relay(upstream.api, upstream.url.as_str(), &scope.model)
+        {
+            return Err(Denied);
+        }
+        Self::bind(upstream, scope, false)
+    }
+
+    /// Isolated protocol fixtures can only use a literal loopback and a fixed synthetic key.
+    #[doc(hidden)]
+    pub fn loopback(
+        api: Api,
+        addr: std::net::SocketAddr,
+        scope: inference_relay::Scope,
+    ) -> Result<Self> {
+        if addr.ip() != std::net::Ipv4Addr::LOCALHOST
+            || scope.protocol == NativeProtocol::LegacyCodex
+            || !valid_id(&scope.model)
+            || scope.model.contains(['/', ':', '@'])
+        {
+            return Err(Denied);
+        }
+        Self::bind(HttpBinding::loopback(api, addr)?, scope, true)
+    }
+
+    pub fn configure(&self, cmd: &mut Command, home: &Path) -> Result<()> {
+        use NativeProtocol::*;
+        let url = format!("http://127.0.0.1:{}", self.active_port()?);
+        match self.scope.protocol {
+            CodexAppServer => codex_app_server::relay(cmd, home, &url, self)?,
+            ClaudeStream => claude_stream::relay(cmd, &url, self),
+            GeminiAcp | AgyAcp => gemini::relay(cmd, home, &url, self),
+            LegacyCodex => return Err(Denied),
+        }
+        Ok(())
     }
 }
 
