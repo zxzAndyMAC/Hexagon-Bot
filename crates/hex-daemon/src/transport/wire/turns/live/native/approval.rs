@@ -214,6 +214,21 @@ impl Operation {
     }
 }
 
+fn inspect_write(
+    redactor: &core::SecretRedactor,
+    path: &str,
+    text: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    if before.is_some_and(|h| {
+        h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(Error::Denied);
+    }
+    redactor.inspect(path).map_err(|_| Error::Denied)?;
+    redactor.inspect(text).map_err(|_| Error::Denied)
+}
+
 pub(super) struct Approved {
     call: NativeCall,
     authority: NativeAuthority,
@@ -242,6 +257,7 @@ impl NativeRun {
             let effective = self.binding.mode();
             require(effective != Mode::ReadOnlyPlan)?;
             let human = call.verdict != Verdict::AutoAllow || effective == Mode::ControlledApproval;
+            inspect_write(&self.redactor, path, text, before.as_deref())?;
             let call_id = call.digest.to_hex();
             let target = format!(
                 "{path} {} → {} [{call_id}/{}]",
@@ -249,8 +265,6 @@ impl NativeRun {
                 w3_work::files::sha(text),
                 self.binding.generation
             );
-            self.redactor.inspect(&target).map_err(|_| Error::Denied)?;
-            self.redactor.inspect(text).map_err(|_| Error::Denied)?;
             let input = guardian::GuardianInput {
                 session_id: &self.lane.active.session_id,
                 turn_id: &self.lane.active.turn_id,
@@ -393,5 +407,68 @@ impl NativeRun {
             })?;
         }
         self.negotiated(true).map_err(|_| Error::Stale)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_write_checks_inputs_before_formatting_host_digests() -> Result<()> {
+        let guard = core::SecretRedactor::new();
+        let secret = "X9kLm2PqR7vW4nZ8yT1cB6dFaB9xK2mN";
+        assert!(guard.inspect(secret).is_err());
+        for (path, text) in [(secret, "ok"), ("note", secret)] {
+            assert!(matches!(
+                inspect_write(&guard, path, text, None),
+                Err(Error::Denied)
+            ));
+        }
+        for bad in [
+            String::new(),
+            "a".repeat(63),
+            "a".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+            "é".repeat(32),
+        ] {
+            assert!(matches!(
+                inspect_write(&guard, "note", "ok", Some(&bad)),
+                Err(Error::Denied)
+            ));
+        }
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().canonicalize()?;
+        let scope = crate::memory::WorkspaceScope::resolve(Some(&dir))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let root = w3_work::files::Root::from_verified(
+            SessionId::new(fresh()),
+            scope.into(),
+            "gen-1".into(),
+            crate::auth::workspace::fingerprint(&dir)?,
+            dir,
+        )?;
+        let old = (0..128)
+            .map(|i| format!("ordinary line {i}"))
+            .find(|s| guard.inspect(&w3_work::files::sha(s)).is_err())
+            .ok_or(Error::Invalid)?;
+        inspect_write(&guard, "note", &old, None)?;
+        root.replace("note", &old, None)?;
+        let request = serde_json::json!({
+            "tool_name":"Write", "input":{"file_path":"note", "content":"revised"}
+        });
+        let Operation::Write { path, text, before } = Operation::parse(&request, &root)? else {
+            return Err(Error::Invalid);
+        };
+        let digest = before.ok_or(Error::Invalid)?;
+        assert_eq!(digest, core::sha256(old.as_bytes()).to_hex());
+        inspect_write(&guard, &path, &text, Some(&digest))?;
+        let mut lock = root.lock(&path, &digest)?;
+        root.prepare(&path, &text, &mut lock)?;
+        root.replace(&path, &text, Some(&mut lock))?;
+        assert_eq!(root.text(&path)?, "revised");
+        Ok(())
     }
 }

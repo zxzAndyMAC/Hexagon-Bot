@@ -73,14 +73,41 @@ pub(crate) struct RelayPlan {
 
 pub(crate) fn default_source(
     root: &Path,
+    fallback: impl Fn(&InferenceTarget) -> Option<ServiceGrant> + Send + Sync + 'static,
     resolve: impl Fn(&InferenceTarget, &ServiceGrant) -> Option<RelayPlan> + Send + Sync + 'static,
 ) -> InferenceSource {
-    let authority = GRANTS.take().filter(|(path, _)| path == root);
+    let authorize: Authority = match GRANTS.take() {
+        Some((path, authorize)) if path == root => authorize,
+        Some(_) => return Arc::new(|_| None),
+        None => Box::new(fallback),
+    };
     Arc::new(move |target| {
-        let (_, authorize) = authority.as_ref()?;
         let grant = authorize(target)?;
         issue(target, grant, &resolve)
     })
+}
+
+impl InferenceTarget {
+    pub(super) fn accepts_relay(&self, backend: &str, model: &str) -> bool {
+        use NativeProtocol::*;
+        matches!(
+            (self.agent, self.protocol),
+            (Agent::Codex, CodexAppServer)
+                | (Agent::Claude, ClaudeStream)
+                | (Agent::Gemini, GeminiAcp)
+        ) && self.root.0 != 0
+            && self.root.1 != 0
+            && self.binary.as_bytes() != &[0; 32]
+            && !self.installation.trim().is_empty()
+            && !self.request.trim().is_empty()
+            && !self.subject.trim().is_empty()
+            && !self.session.trim().is_empty()
+            && !self.backend.trim().is_empty()
+            && !backend.trim().is_empty()
+            && self.backend != backend
+            && !model.trim().is_empty()
+            && (self.model == "default" || self.model == model)
+    }
 }
 
 fn issue(
@@ -88,24 +115,11 @@ fn issue(
     grant: ServiceGrant,
     resolve: impl FnOnce(&InferenceTarget, &ServiceGrant) -> Option<RelayPlan>,
 ) -> Option<InferenceLease> {
-    use NativeProtocol::*;
     let now = Instant::now();
-    if !matches!(
-        (target.agent, target.protocol),
-        (Agent::Codex, CodexAppServer) | (Agent::Claude, ClaudeStream) | (Agent::Gemini, GeminiAcp)
-    ) || grant.target != *target
+    if grant.target != *target
         || grant.expires <= now
         || grant.revoked.is_cancelled()
-        || target.root.1 == 0
-        || target.binary.as_bytes() == &[0; 32]
-        || target.installation.is_empty()
-        || target.request.is_empty()
-        || target.subject.is_empty()
-        || target.session.is_empty()
-        || target.backend.is_empty()
-        || target.backend == grant.service_backend
-        || grant.model.is_empty()
-        || (target.model != "default" && target.model != grant.model)
+        || !target.accepts_relay(&grant.service_backend, &grant.model)
         || !grant.endpoint.starts_with("https://")
     {
         return None;
@@ -161,7 +175,13 @@ impl InferenceLease {
             reached: plan.reached.clone(),
             active,
         };
-        (plan.bind)(scope).map(Arc::new).map(Some)
+        let relay = Arc::new((plan.bind)(scope)?);
+        #[cfg(all(test, target_os = "macos"))]
+        if let Some(hold) = crate::transport::relay_fixture::HOLD.take() {
+            hold.send((relay.clone(), self.clone()))
+                .map_err(|_| Denied)?;
+        }
+        Ok(Some(relay))
     }
 }
 
@@ -228,7 +248,8 @@ mod tests {
             lookups.fetch_add(1, Ordering::Relaxed);
             None
         };
-        assert!(default_source(Path::new("/tmp"), |_, _| None)(&original).is_none());
+        let source = default_source(Path::new("/tmp"), |_| None, |_, _| None);
+        assert!(source(&original).is_none());
         for change in 0..11 {
             let mut t = original.clone();
             match change {
@@ -263,6 +284,24 @@ mod tests {
     }
 
     #[test]
+    fn launcher_denial_never_falls_through_to_persisted_approval() {
+        let root = Path::new("/tmp/fixture");
+        GRANTS.set(Some((root.into(), Box::new(|_| None))));
+        let fallback = Arc::new(AtomicBool::new(false));
+        let observed = fallback.clone();
+        let source = default_source(
+            root,
+            move |t| {
+                observed.store(true, Ordering::Release);
+                Some(grant(t))
+            },
+            |_, _| None,
+        );
+        assert!(source(&target(&binding())).is_none());
+        assert!(!fallback.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn issuance_is_lazy_one_shot_and_never_evidence_of_inference() -> Test {
         let b = binding();
         let t = target(&b);
@@ -282,7 +321,7 @@ mod tests {
                 })
             }),
         )));
-        let source = default_source(root, move |_, g| {
+        let resolve = move |_: &InferenceTarget, g: &ServiceGrant| {
             let endpoint = g.endpoint.clone();
             let count = count.clone();
             let alive = alive.clone();
@@ -302,7 +341,8 @@ mod tests {
                 reached: Arc::default(),
                 started: AtomicBool::new(false),
             })
-        });
+        };
+        let source = default_source(root, |_| None, resolve);
         let lease = source(&t).ok_or(Denied)?;
         assert!(lease.expires <= Instant::now() + Duration::from_secs(60));
         assert!(!lease.reached());
