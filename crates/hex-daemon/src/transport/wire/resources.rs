@@ -465,7 +465,7 @@ impl Kernel {
         }
         Ok(valid)
     }
-    pub(super) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
+    pub(crate) fn directory(&self, id: &WorkspaceScopeId) -> Result<PathBuf> {
         let cached = self
             .resources
             .paths

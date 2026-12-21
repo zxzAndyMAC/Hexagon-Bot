@@ -4,8 +4,10 @@
 
 pub mod assets;
 pub mod auth;
+pub mod hiring;
 pub mod scm;
 pub mod upgrade;
+pub mod voice;
 
 pub mod memory;
 
@@ -22,6 +24,8 @@ pub enum Error {
     // Only fixed, host-authored diagnostics may cross the wire.
     #[error("{1}")]
     Public(hex_protocol::ErrorCode, &'static str),
+    #[error("structured protocol rejection")]
+    Protocol(Box<hex_protocol::ProtocolError>),
     #[error("storage error")]
     Database(#[from] rusqlite::Error),
     #[error("I/O error")]

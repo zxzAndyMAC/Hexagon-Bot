@@ -1463,6 +1463,7 @@ mod ade_p0_tools_tests {
                         citations: vec![],
                         media_tokens: 0,
                         diff_annotations_tail: None,
+                        intent: hex_core::persona_gate::TurnIntent::CodeEdit,
                     },
                 )?;
                 assert!(
@@ -1551,6 +1552,7 @@ mod ade_p0_tools_tests {
                         citations: vec![],
                         media_tokens: 0,
                         diff_annotations_tail: None,
+                        intent: hex_core::persona_gate::TurnIntent::CodeEdit,
                     },
                 )?;
                 assert!(

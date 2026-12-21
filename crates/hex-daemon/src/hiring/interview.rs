@@ -1,0 +1,409 @@
+//! Candidate generation, swap-count enforcement (`<= 8`), interview prompt assembly via
+//! `PersonaGate` (`TurnIntent::Interview`), and `SentenceChunker` streaming for TTS.
+
+use super::{
+    HiringCandidateRow, HiringSessionRow, load_candidate, load_session, save_candidate,
+    save_session,
+};
+use crate::{Error, Result};
+use hex_core::{
+    L3Volatile, SecretRedactor, TimestampMs,
+    hiring_fsm::{MAX_HIRING_SWAPS, MAX_INTERVIEW_TURNS},
+    persona_gate::{PersonaGate, PersonaOverlaySpec, TurnIntent},
+};
+use hex_protocol::{
+    BackendId, BotVoiceProfile, CandidateRejectTag, ErrorCode, HiringCandidateId,
+    HiringCandidateProfile, HiringId, HiringInterviewMessage, HiringSessionView, HiringState,
+    MAX_PERSONA_STYLE_BYTES, PersonaOverlay, SafeU64, TurnId,
+};
+use rusqlite::Connection;
+use serde::Deserialize;
+
+#[derive(Clone, Debug)]
+pub(crate) struct InterviewTtsStyle {
+    pub speech_rate: i16,
+    pub loudness_rate: i16,
+    pub emotion_scale_tenths: u8,
+    pub context_texts: Vec<String>,
+    pub calm_mode: bool,
+}
+
+pub(crate) fn persona_overlay_to_spec(overlay: &PersonaOverlay) -> PersonaOverlaySpec {
+    let vp = overlay.voice_profile.as_ref();
+    PersonaOverlaySpec {
+        enabled: overlay.enabled,
+        calm_mode: overlay.calm_mode,
+        style_markdown: overlay.style_markdown.clone(),
+        speech_rate: vp.map_or(0, |v| v.speech_rate),
+        emotion_scale_tenths: vp.map_or(10, |v| v.emotion_scale_tenths),
+        context_texts: vp.and_then(|v| v.tone_hint.clone()).into_iter().collect(),
+    }
+}
+
+pub(crate) fn check_swap_budget(
+    row: &HiringSessionRow,
+    incoming_tags: &[CandidateRejectTag],
+) -> Result<Vec<CandidateRejectTag>> {
+    if row.swap_count >= MAX_HIRING_SWAPS {
+        return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+    }
+    let mut merged = row.negative_tags.clone();
+    for tag in incoming_tags {
+        if !merged.contains(tag) && merged.len() < 16 {
+            merged.push(*tag);
+        }
+    }
+    Ok(merged)
+}
+
+pub(crate) fn check_turn_budget(turns: &[HiringInterviewMessage]) -> Result<()> {
+    let user_turns = turns.iter().filter(|m| m.role == "user").count();
+    if user_turns >= usize::from(MAX_INTERVIEW_TURNS) {
+        return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+    }
+    Ok(())
+}
+
+pub(crate) fn build_candidate_prompt(
+    role_intent: &str,
+    prestudy_capsule: Option<&str>,
+    ordinal: u8,
+    negative_tags: &[CandidateRejectTag],
+    note: Option<&str>,
+) -> String {
+    let mut out = String::from(
+        "Design ONE virtual employee candidate as JSON with keys: display_name, work_soul_summary, \
+         work_soul_markdown, persona_style_markdown, recommended_skills (array), \
+         recommended_mcp_servers (array).\n",
+    );
+    out.push_str(&format!(
+        "Candidate ordinal: #{ordinal}\nRole intent: {role_intent}\n"
+    ));
+    if !negative_tags.is_empty() {
+        let tags: Vec<String> = negative_tags.iter().map(|t| format!("{t:?}")).collect();
+        out.push_str(&format!(
+            "Avoid previous candidate flaws: {}\n",
+            tags.join(", ")
+        ));
+    }
+    if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+        out.push_str(&format!("Hiring manager feedback: {}\n", note.trim()));
+    }
+    if let Some(capsule) = prestudy_capsule.filter(|c| !c.trim().is_empty()) {
+        let limit = capsule.floor_char_boundary(capsule.len().min(12_000));
+        out.push_str("\nWorkspace context:\n");
+        out.push_str(&capsule[..limit]);
+        out.push('\n');
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct CandidateDraftJson {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    work_soul_summary: Option<String>,
+    #[serde(default)]
+    work_soul_markdown: Option<String>,
+    #[serde(default)]
+    persona_style_markdown: Option<String>,
+    #[serde(default)]
+    recommended_skills: Vec<String>,
+    #[serde(default)]
+    recommended_mcp_servers: Vec<String>,
+}
+
+pub(crate) fn parse_candidate_profile(
+    raw_output: &str,
+    ordinal: u8,
+    role_intent: &str,
+    route: (Option<BackendId>, Option<String>),
+    negative_tags: &[CandidateRejectTag],
+) -> Result<HiringCandidateProfile> {
+    let redactor = SecretRedactor::new();
+    let cleaned_raw = redactor.redact_for_diagnostic(raw_output);
+    let parsed = extract_json_object(&cleaned_raw)
+        .and_then(|json_str| serde_json::from_str::<CandidateDraftJson>(json_str).ok());
+
+    let pick = |v: Option<&str>, max| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_clean(s, max, &redactor))
+    };
+    let p_ref = parsed.as_ref();
+    let display_name = pick(p_ref.and_then(|p| p.display_name.as_deref()), 64)
+        .unwrap_or_else(|| format!("Candidate #{ordinal}"));
+    let default_soul = format!(
+        "# Role Mission\n{role_intent}\n\n# Execution Principles\n- Verify facts from primary sources before proposing changes.\n- Keep outputs structured, minimal, and testable."
+    );
+    let work_soul_markdown = pick(p_ref.and_then(|p| p.work_soul_markdown.as_deref()), 8_192)
+        .unwrap_or_else(|| {
+            if cleaned_raw.trim().is_empty() {
+                default_soul
+            } else {
+                truncate_clean(cleaned_raw.trim(), 4_096, &redactor)
+            }
+        });
+    let work_soul_summary = pick(p_ref.and_then(|p| p.work_soul_summary.as_deref()), 256)
+        .unwrap_or_else(|| truncate_clean(role_intent, 160, &redactor));
+    let style_md = pick(
+        p_ref.and_then(|p| p.persona_style_markdown.as_deref()),
+        MAX_PERSONA_STYLE_BYTES,
+    )
+    .unwrap_or_else(|| "Clear, direct, and collaborative tone.".into());
+
+    let calm_mode = negative_tags.contains(&CandidateRejectTag::PreferCalmerPersona);
+    let persona = PersonaOverlay {
+        enabled: true,
+        calm_mode,
+        style_markdown: style_md,
+        voice_profile: None,
+        persona_rev: SafeU64::from_u32(1),
+    };
+
+    let sanitize_list = |items: Vec<String>| -> Vec<String> {
+        items
+            .into_iter()
+            .map(|s| truncate_clean(s.trim(), 64, &redactor))
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .collect()
+    };
+    let (skills, mcps) = parsed
+        .map(|p| (p.recommended_skills, p.recommended_mcp_servers))
+        .unwrap_or_default();
+    Ok(HiringCandidateProfile {
+        candidate_id: HiringCandidateId::new(uuid::Uuid::now_v7().to_string()),
+        ordinal,
+        display_name,
+        color_token: "accent".into(),
+        work_soul_summary,
+        work_soul_markdown,
+        persona: Some(persona),
+        recommended_backend_id: route.0,
+        recommended_model_id: route.1,
+        recommended_skills: sanitize_list(skills),
+        recommended_mcp_servers: sanitize_list(mcps),
+    })
+}
+
+/// Builds a bounded interview prompt routing candidate `PersonaOverlay` strictly through
+/// `PersonaGate::evaluate(TurnIntent::Interview, ...)` onto `L3Volatile` tail.
+pub(crate) fn build_interview_prompt(
+    candidate: &HiringCandidateProfile,
+    prestudy_capsule: Option<&str>,
+    history: &[HiringInterviewMessage],
+    user_text: &str,
+    now_ms: u64,
+) -> (String, InterviewTtsStyle) {
+    let spec = candidate.persona.as_ref().map(persona_overlay_to_spec);
+    let gated = PersonaGate::evaluate(TurnIntent::Interview, spec.as_ref());
+    let tts = gated.tts_style();
+    let loudness_rate = candidate
+        .persona
+        .as_ref()
+        .and_then(|p| p.voice_profile.as_ref())
+        .map_or(0, |v: &BotVoiceProfile| v.loudness_rate.clamp(-50, 100));
+    let calm_mode = candidate
+        .persona
+        .as_ref()
+        .is_some_and(|p| p.calm_mode || !p.enabled);
+
+    let mut prompt = String::from("# Candidate WorkSoul (L0)\n");
+    prompt.push_str(&candidate.work_soul_markdown);
+    if let Some(capsule) = prestudy_capsule.filter(|c| !c.trim().is_empty()) {
+        let cap = capsule.floor_char_boundary(capsule.len().min(6_000));
+        prompt.push_str("\n\n# Workspace Brief\n");
+        prompt.push_str(&capsule[..cap]);
+    }
+    if !history.is_empty() {
+        prompt.push_str("\n\n# Recent Interview History\n");
+        let start = history.len().saturating_sub(10);
+        for msg in &history[start..] {
+            prompt.push_str(&format!("[{}]: {}\n", msg.role, msg.text));
+        }
+    }
+
+    let mut l3 = L3Volatile {
+        observed_at: TimestampMs::new(now_ms),
+        git_dirty_summary: None,
+        quota_warning: None,
+        current_user_input: user_text.to_owned(),
+        citations: Vec::new(),
+    };
+    gated.append_to_l3(&mut l3);
+    prompt.push_str("\n\n# Interviewer Question\n");
+    prompt.push_str(&l3.current_user_input);
+
+    let style = InterviewTtsStyle {
+        speech_rate: tts.speech_rate,
+        loudness_rate,
+        emotion_scale_tenths: tts.emotion_scale_tenths,
+        context_texts: tts.context_texts.into_iter().map(str::to_owned).collect(),
+        calm_mode,
+    };
+    (prompt, style)
+}
+
+pub(crate) struct InterviewRun {
+    pub hiring_id: HiringId,
+    pub turn_id: TurnId,
+    pub cand: HiringCandidateRow,
+    pub capsule: Option<String>,
+    pub user_text: String,
+    pub cancel: hex_agent::live::TurnCancel,
+}
+
+/// Spawns the background interview turn worker: infers reply, re-reads live session & candidate
+/// under SQLite write CAS (never writing back stale snapshots), emits delta+done, and notifies.
+pub(crate) fn spawn_interview_worker(
+    store: crate::store::Store,
+    run: InterviewRun,
+    infer: impl FnOnce(String) -> Option<String> + Send + 'static,
+    emit_pair: fn(&Connection, &HiringId, TurnId, String) -> Result<()>,
+    on_done: impl FnOnce(Option<(String, InterviewTtsStyle)>) + Send + 'static,
+    now_ms: fn() -> SafeU64,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("hex-hiring-interview".into())
+        .spawn(move || {
+            let (prompt, style) = build_interview_prompt(
+                &run.cand.profile,
+                run.capsule.as_deref(),
+                &run.cand.interview_turns,
+                &run.user_text,
+                now_ms().get(),
+            );
+            let Some(reply) = infer(prompt) else {
+                if !run.cancel.is_cancelled() {
+                    on_done(None);
+                }
+                return;
+            };
+            if run.cancel.is_cancelled() {
+                return;
+            }
+            let (h, cid, tid, r_c, ts) = (
+                run.hiring_id,
+                run.cand.candidate_id,
+                run.turn_id,
+                reply.clone(),
+                now_ms(),
+            );
+            let saved = store.db.write(move |db| {
+                let Some(sess) = load_session(db, &h)? else {
+                    return Ok(false);
+                };
+                if sess.state != HiringState::Interviewing
+                    || sess.current_candidate_id.as_ref() != Some(&cid)
+                {
+                    return Ok(false);
+                }
+                let Some(mut live_cand) = load_candidate(db, &cid)? else {
+                    return Ok(false);
+                };
+                if live_cand.hiring_id != h || live_cand.status != "active" {
+                    return Ok(false);
+                }
+                live_cand.interview_turns.push(HiringInterviewMessage {
+                    turn_id: tid.clone(),
+                    role: "assistant".into(),
+                    text: r_c.clone(),
+                    interrupted: false,
+                    created_at_ms: ts,
+                });
+                save_candidate(db, &live_cand)?;
+                emit_pair(db, &h, tid, r_c)?;
+                Ok(true)
+            });
+            if matches!(saved, Ok(true)) && !run.cancel.is_cancelled() {
+                on_done(Some((reply, style)));
+            }
+        })?;
+    Ok(())
+}
+
+fn extract_json_object(raw: &str) -> Option<&str> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    (end > start).then(|| &raw[start..=end])
+}
+
+fn truncate_clean(input: &str, max_bytes: usize, redactor: &SecretRedactor) -> String {
+    let safe = redactor.redact_for_diagnostic(input);
+    let cleaned: String = safe
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect();
+    let end = cleaned.floor_char_boundary(cleaned.len().min(max_bytes));
+    cleaned[..end].trim().to_owned()
+}
+
+pub(crate) fn record_user_turn_tx(
+    db: &Connection,
+    hiring_id: &HiringId,
+    turn_id: TurnId,
+    user_text: String,
+    ts: SafeU64,
+) -> Result<(HiringSessionRow, HiringCandidateRow)> {
+    let mut row = load_session(db, hiring_id)?.ok_or(Error::Rpc(ErrorCode::NotFound))?;
+    if row.state != HiringState::Interviewing {
+        return Err(Error::Stale);
+    }
+    let cid = row
+        .current_candidate_id
+        .clone()
+        .ok_or(Error::Rpc(ErrorCode::Conflict))?;
+    let mut cand = load_candidate(db, &cid)?.ok_or(Error::Rpc(ErrorCode::Conflict))?;
+    check_turn_budget(&cand.interview_turns)?;
+    cand.interview_turns.push(HiringInterviewMessage {
+        turn_id,
+        role: "user".into(),
+        text: user_text,
+        interrupted: false,
+        created_at_ms: ts,
+    });
+    row.updated_at_ms = ts;
+    save_candidate(db, &cand)?;
+    save_session(db, &row)?;
+    Ok((row, cand))
+}
+
+pub(crate) fn commit_swap_tx(
+    db: &Connection,
+    hiring_id: &HiringId,
+    profile: &HiringCandidateProfile,
+    ordinal: u8,
+    merged: Vec<CandidateRejectTag>,
+    ts: SafeU64,
+) -> Result<HiringSessionView> {
+    let mut live = load_session(db, hiring_id)?.ok_or(Error::Rpc(ErrorCode::NotFound))?;
+    if live.state != HiringState::Interviewing {
+        return Err(Error::Stale);
+    }
+    if let Some(old_cid) = live.current_candidate_id.as_ref() {
+        db.execute(
+            "UPDATE hiring_candidates SET status='swapped' WHERE candidate_id=?",
+            [old_cid.as_str()],
+        )?;
+    }
+    let cand = HiringCandidateRow {
+        candidate_id: profile.candidate_id.clone(),
+        hiring_id: live.hiring_id.clone(),
+        ordinal,
+        profile: profile.clone(),
+        interview_turns: Vec::new(),
+        peer_reviews: Vec::new(),
+        status: "active".into(),
+        created_at_ms: ts,
+    };
+    live.current_candidate_id = Some(cand.candidate_id.clone());
+    live.swap_count = live.swap_count.saturating_add(1);
+    live.negative_tags = merged;
+    live.revision = live.revision.saturating_add(1);
+    live.updated_at_ms = ts;
+    save_candidate(db, &cand)?;
+    save_session(db, &live)?;
+    super::to_session_view(db, &live)
+}

@@ -55,6 +55,8 @@ pub(in crate::transport::wire) fn validate(a: &AppSettings) -> Result<()> {
         hex_core::SpendLimitBand::new(previous, cap.get()).map_err(|_| Error::Invalid)?;
         previous = cap.get();
     }
+    crate::voice::speech_auth::validate_voice_settings(&a.voice)?;
+    crate::voice::speech_auth::validate_speech_output(&a.speech_output)?;
     Ok(())
 }
 

@@ -119,6 +119,7 @@ pub enum Request {
         receipt_id: Uuid,
         binding_digest: [u8; 32],
     },
+    SubscribeVoiceSynth,
     AttestHumanApproval {
         kind: String,
         target_id: String,
@@ -355,6 +356,8 @@ use runtime::{Owners, Runtime};
 struct Kernel {
     turn_host: Arc<wire::context::TurnHost>,
     assets: Arc<crate::assets::AssetStore>,
+    hiring: Arc<crate::hiring::HiringRuntime>,
+    voice: Arc<crate::voice::VoiceRuntime>,
     receipts: wire::receipts::Book,
     drafts: wire::services::Drafts,
     runtime_state: wire::w3_runtime::State,
@@ -494,6 +497,9 @@ impl Kernel {
                             .unwrap_or(Reply::Rejected),
                     )?;
                 }
+                Ok(Request::SubscribeVoiceSynth) => {
+                    return self.serve_voice_synth_downlink(io, s);
+                }
                 Ok(Request::AttestHumanApproval {
                     kind,
                     target_id,
@@ -527,6 +533,34 @@ impl Kernel {
         })();
         let _ = batches.flush(self, s, io, true);
         result
+    }
+    fn serve_voice_synth_downlink(&self, io: &mut UnixStream, s: &Session) -> Result<()> {
+        self.gate.application(s)?;
+        let sub = self.voice.synth_hub().subscribe()?;
+        io.set_read_timeout(None)?;
+        loop {
+            let mut fds = [PollFd::new(
+                io.as_fd(),
+                PollFlags::POLLIN | PollFlags::POLLHUP,
+            )];
+            if matches!(poll(&mut fds, PollTimeout::ZERO), Ok(n) if n > 0) {
+                return Ok(());
+            }
+            match sub.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => {
+                    if !chunk.validate_bounds() {
+                        continue;
+                    }
+                    let encoded = serde_json::to_vec(&chunk).map_err(|_| Error::Invalid)?;
+                    if encoded.len() > crate::voice::MAX_VOICE_SYNTH_CHUNK_WIRE {
+                        continue;
+                    }
+                    io.transmit(&encoded)?;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        }
     }
 }
 
@@ -870,6 +904,8 @@ fn serve_configured(
         relay_authority: wire::services::load_relay_authority(&main, providers.clone())?,
         turn_host: Default::default(),
         assets,
+        hiring: Arc::new(crate::hiring::HiringRuntime::default()),
+        voice: Arc::new(crate::voice::VoiceRuntime::new()),
         receipts: Default::default(),
         drafts: Default::default(),
         resources,
@@ -993,6 +1029,8 @@ fn serve_configured(
     drop(turn_host);
     let mcp_res = kernel.resources.shutdown_ade_mcp();
     kernel.resources.browser.stop_opening();
+    kernel.voice.shutdown();
+    kernel.hiring.shutdown();
     for (socket, h) in workers {
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();
@@ -1192,6 +1230,7 @@ impl Request {
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
+            SubscribeVoiceSynth => (subject, Op::Read),
             ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
             EnsureAdeMcpSession(_) => (subject, Op::Write),
             BeginMedia { .. }
