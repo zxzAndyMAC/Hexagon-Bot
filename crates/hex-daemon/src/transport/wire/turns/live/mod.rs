@@ -263,6 +263,9 @@ impl Workers {
                 services.clone(),
             );
             let run_result = host.execute();
+            // Release per-turn temp directories before publishing TurnFailed or handing off.
+            drop(host.cwd.take());
+            drop(host.images.take());
             services.approvals.cancel_turn(&done_id);
             host.control.steer().drain_preempted();
             if let Err(error) = run_result {

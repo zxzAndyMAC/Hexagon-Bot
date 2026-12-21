@@ -12,6 +12,15 @@ use tokio::{
 
 const HEAD: usize = 16 * 1024;
 const BODY: usize = 8 * 1024 * 1024;
+static WORKER_JOIN_PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WORKER_RUN_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) fn drop_panic_line(payload: &(dyn std::any::Any + Send)) -> &'static str {
+    match (payload.is::<&'static str>(), payload.is::<String>()) {
+        (true, _) => "hex-agent RELAY drop worker_panic payload_kind=str",
+        (_, true) => "hex-agent RELAY drop worker_panic payload_kind=string",
+        _ => "hex-agent RELAY drop worker_panic payload_kind=non_string",
+    }
+}
 
 pub struct Scope {
     pub protocol: NativeProtocol,
@@ -27,8 +36,8 @@ pub struct Scope {
 pub struct Relay {
     pub(super) scope: Arc<Scope>,
     pub(super) token: Arc<Zeroizing<String>>,
-    port: u16,
-    worker: Option<thread::JoinHandle<()>>,
+    pub(super) port: u16,
+    pub(super) worker: Option<thread::JoinHandle<std::result::Result<(), &'static str>>>,
 }
 
 struct Server {
@@ -70,7 +79,9 @@ impl Relay {
             .spawn(move || {
                 if on_worker(server.run(listener), Unavailable, Unavailable).is_err() {
                     server.scope.turn.cancel();
+                    return Err("hex-agent RELAY drop worker_error reason=worker_runtime_error");
                 }
+                Ok(())
             })
             .map_err(|_| Unavailable)?;
         Ok(Self {
@@ -84,23 +95,39 @@ impl Relay {
     pub fn port(&self) -> u16 {
         self.port
     }
-
     pub fn active_port(&self) -> Result<u16> {
         (self.scope.valid() && self.worker.as_ref().is_some_and(|w| !w.is_finished()))
             .then_some(self.port)
             .ok_or(Denied)
     }
-
     pub fn cancel(&self) {
         self.scope.turn.cancel();
+    }
+    pub fn worker_join_panics() -> u64 {
+        WORKER_JOIN_PANICS.load(Ordering::Acquire)
+    }
+    pub fn worker_run_errors() -> u64 {
+        WORKER_RUN_ERRORS.load(Ordering::Acquire)
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        let Some(worker) = self.worker.take() else {
+            return;
+        };
+        use std::io::Write;
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(line)) => {
+                WORKER_RUN_ERRORS.fetch_add(1, Ordering::AcqRel);
+                let _ = writeln!(std::io::stderr().lock(), "{line}");
+            }
+            Err(p) => {
+                WORKER_JOIN_PANICS.fetch_add(1, Ordering::AcqRel);
+                let _ = writeln!(std::io::stderr().lock(), "{}", drop_panic_line(p.as_ref()));
+            }
         }
     }
 }

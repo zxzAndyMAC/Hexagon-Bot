@@ -4,7 +4,12 @@ use super::*;
 
 impl Host {
     pub(in crate::transport::wire::turns::live) fn complete(&mut self) -> Result<()> {
-        if self.cwd.is_some() {
+        let native = self.cwd.is_some();
+        // Release per-turn temp directories before committing/notifying TurnCompleted
+        // so subscribers observe an already-clean TMPDIR the instant completion arrives.
+        drop(self.cwd.take());
+        drop(self.images.take());
+        if native {
             let mut lane = self.lane.clone();
             let providers = self.rt.providers.clone();
             let grant = self.grant()?;

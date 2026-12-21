@@ -706,3 +706,79 @@ async fn private_codex_config_does_not_follow_old_links() -> Check {
     assert!(config.join("config.toml").symlink_metadata()?.is_file());
     Ok(())
 }
+
+#[test]
+fn drop_join_observes_worker_panic_and_error_without_leaking_secrets() -> Check {
+    let string_secret = format!("secret {KEY} hex-relay-deadbeef");
+    let str_line = inference_relay::drop_panic_line(&KEY);
+    let owned_line = inference_relay::drop_panic_line(&string_secret);
+    let other_line = inference_relay::drop_panic_line(&42u32);
+    assert_eq!(
+        str_line,
+        "hex-agent RELAY drop worker_panic payload_kind=str"
+    );
+    assert_eq!(
+        owned_line,
+        "hex-agent RELAY drop worker_panic payload_kind=string"
+    );
+    assert_eq!(
+        other_line,
+        "hex-agent RELAY drop worker_panic payload_kind=non_string"
+    );
+    for line in [str_line, owned_line, other_line] {
+        assert!(!line.contains(KEY) && !line.contains("hex-relay-deadbeef"));
+    }
+
+    let panics_before = Relay::worker_join_panics();
+    let errors_before = Relay::worker_run_errors();
+
+    let panic_str_handle = std::thread::Builder::new()
+        .name("relay-test-panic-str".into())
+        .spawn(|| std::panic::resume_unwind(Box::new(KEY)))?;
+    let relay_panic_str = Relay {
+        scope: Arc::new(scope(CodexAppServer)),
+        token: Arc::default(),
+        port: 0,
+        worker: Some(panic_str_handle),
+    };
+    drop(relay_panic_str);
+    let panics_after_str = Relay::worker_join_panics();
+    assert!(panics_after_str > panics_before);
+
+    let owned_payload = format!("secret {KEY}");
+    let panic_owned_handle = std::thread::Builder::new()
+        .name("relay-test-panic-string".into())
+        .spawn(move || std::panic::resume_unwind(Box::new(owned_payload)))?;
+    let relay_panic_owned = Relay {
+        scope: Arc::new(scope(CodexAppServer)),
+        token: Arc::default(),
+        port: 0,
+        worker: Some(panic_owned_handle),
+    };
+    drop(relay_panic_owned);
+    assert!(Relay::worker_join_panics() > panics_after_str);
+
+    let err_handle = std::thread::Builder::new()
+        .name("relay-test-worker-err".into())
+        .spawn(|| Err("hex-agent RELAY drop worker_error reason=worker_runtime_error"))?;
+    let relay_err = Relay {
+        scope: Arc::new(scope(CodexAppServer)),
+        token: Arc::default(),
+        port: 0,
+        worker: Some(err_handle),
+    };
+    drop(relay_err);
+    assert!(Relay::worker_run_errors() > errors_before);
+
+    let ok_handle = std::thread::Builder::new()
+        .name("relay-test-worker-ok".into())
+        .spawn(|| Ok(()))?;
+    let relay_ok = Relay {
+        scope: Arc::new(scope(CodexAppServer)),
+        token: Arc::default(),
+        port: 0,
+        worker: Some(ok_handle),
+    };
+    drop(relay_ok);
+    Ok(())
+}

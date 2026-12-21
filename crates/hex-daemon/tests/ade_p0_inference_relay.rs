@@ -1,4 +1,5 @@
 // Offline OS probes. The installed Codex runs only with synthetic credentials.
+use hex_daemon::platform::secure_temp_dir;
 mod private_dir {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
