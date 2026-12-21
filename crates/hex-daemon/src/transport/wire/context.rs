@@ -102,20 +102,34 @@ pub(super) fn refresh_mcp(k: &Kernel, peer: &Session, id: &SessionId) -> Result<
         bot.default_workspace_id = s.workspace.scope_id().cloned();
         w3_bots::project_bot(k, peer, bot)?;
     }
-    k.store.db.write(move |db| {
+    k.store.db.call(move |db| {
         require(SessionSummary::get(db, &s.session_id)?.workspace == s.workspace)?;
+        if !db.table_exists(Some("temp"), "context_mcp")? {
+            return Ok(());
+        }
+        let mut desired: Vec<(String, u32)> = bots
+            .into_iter()
+            .map(|b| (b.bot_id.as_str().to_owned(), b.estimated_mcp_context_tokens))
+            .collect();
+        desired.sort();
+        let mut q =
+            db.prepare("SELECT bot,tokens FROM temp.context_mcp WHERE session=? ORDER BY bot")?;
+        let current = q
+            .query_map([s.session_id.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if current == desired {
+            return Ok(());
+        }
         db.execute(
-            "DELETE FROM context_mcp WHERE session=?",
+            "DELETE FROM temp.context_mcp WHERE session=?",
             [s.session_id.as_str()],
         )?;
-        for b in bots {
+        for (bot_id, tokens) in desired {
             db.execute(
-                "INSERT INTO context_mcp VALUES(?,?,?)",
-                params![
-                    s.session_id.as_str(),
-                    b.bot_id.as_str(),
-                    b.estimated_mcp_context_tokens
-                ],
+                "INSERT INTO temp.context_mcp VALUES(?,?,?)",
+                params![s.session_id.as_str(), bot_id, tokens],
             )?;
         }
         Ok(())
@@ -163,14 +177,15 @@ impl Limits {
 }
 
 fn limits(db: &Connection, backend: &BackendId, model: &str) -> Result<Limits> {
-    let (descriptor, tools) = db.query_row(
+    let mut stmt = db.prepare_cached(
         "SELECT m.body,coalesce(t.tokens,0) FROM (SELECT ? AS backend,? AS model) AS slot
          LEFT JOIN context_tools t USING(backend)
          LEFT JOIN route_bindings r USING(backend,model)
          LEFT JOIN service_models m USING(service,model)",
-        params![backend.as_str(), model],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u32>(1)?)),
     )?;
+    let (descriptor, tools) = stmt.query_row(params![backend.as_str(), model], |r| {
+        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u32>(1)?))
+    })?;
     let descriptor = descriptor.map(decode::<ModelDescriptor>).transpose()?;
     if let Some(d) = &descriptor {
         valid(d.id == model && d.context_window != Some(0) && d.max_output_tokens != Some(0))?;
@@ -213,12 +228,10 @@ fn selected(db: &Connection, s: &SessionSummary, b: &Bot) -> Result<FallbackSlot
 }
 
 fn policy(db: &Connection, id: &SessionId) -> Result<(Option<u8>, Option<u32>)> {
-    Ok(db
-        .query_row(
-            "SELECT threshold,budget FROM session_context_policy WHERE session=?",
-            [id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let mut stmt =
+        db.prepare_cached("SELECT threshold,budget FROM session_context_policy WHERE session=?")?;
+    Ok(stmt
+        .query_row([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?
         .unwrap_or_default())
 }
@@ -252,30 +265,153 @@ pub(super) fn copy_temp_meters(
     Ok(())
 }
 
+fn is_missing_temp_table(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table"))
+}
+
+fn sync_temp_instructions(db: &Connection, sid: &SessionId, tokens: u64) -> Result<()> {
+    let mut q =
+        match db.prepare_cached("SELECT tokens FROM temp.context_instructions WHERE session=?") {
+            Ok(stmt) => stmt,
+            Err(err) if is_missing_temp_table(&err) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+    let existing = q
+        .query_row([sid.as_str()], |r| r.get::<_, i64>(0))
+        .optional()?;
+    match (tokens, existing) {
+        (0, Some(_)) => {
+            db.prepare_cached("DELETE FROM temp.context_instructions WHERE session=?")?
+                .execute([sid.as_str()])?;
+        }
+        (0, None) => {}
+        (n, cur) => {
+            let target = i64::try_from(n).map_err(|_| Error::Invalid)?;
+            if cur != Some(target) {
+                db.prepare_cached("INSERT OR REPLACE INTO temp.context_instructions VALUES(?,?)")?
+                    .execute(params![sid.as_str(), target])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn due_automatic_compacts(db: &Connection, s: &SessionSummary) -> Result<Vec<(BotId, u64)>> {
+    if s.is_running || s.archived || s.last_seq.get() == 0 || writable(db, &s.session_id).is_err() {
+        return Ok(Vec::new());
+    }
+    let through = s.last_seq.get();
+    let bots = members(db, s)?;
+    let histories = compact::read_many(db, s, &bots, through, false)?;
+    let mut due = Vec::new();
+    for (bot_id, history) in bots.into_iter().zip(histories) {
+        if history.is_empty() {
+            continue;
+        }
+        let Ok(b) = Bot::get(db, &bot_id) else {
+            continue;
+        };
+        let Ok(slot) = selected(db, s, &b) else {
+            continue;
+        };
+        let Ok(l) = limits(db, &slot.backend_id, &slot.model_id) else {
+            continue;
+        };
+        let (u0, mut status) = meter(db, s, &b, &l, history.conversation(None), 0)?;
+        if status != Pressure::Healthy {
+            let working = u0
+                .working_budget_tokens
+                .map_or(l.capacity(), |w| w.get() as u32);
+            let (saved, _) = cache::stage1_mask_savings(
+                db,
+                s,
+                &bot_id,
+                through,
+                u0.used_tokens.get().min(u64::from(u32::MAX)) as u32,
+                working,
+            )?;
+            if saved > 0 {
+                let (conv, bytes) = history.conversation(None);
+                status = meter(
+                    db,
+                    s,
+                    &b,
+                    &l,
+                    (
+                        conv.saturating_sub((saved / 4) as u64),
+                        bytes.saturating_sub(saved),
+                    ),
+                    0,
+                )?
+                .1;
+            }
+        }
+        if status != Pressure::Healthy {
+            due.push((bot_id, through));
+        }
+    }
+    Ok(due)
+}
+
+fn run_automatic_compacts(
+    k: &Kernel,
+    id: &SessionId,
+    candidates: Vec<(BotId, u64)>,
+) -> Result<bool> {
+    let mut compacted = false;
+    for (bot_id, through) in candidates {
+        if compact::automatic_with_kernel(k, id, &bot_id, through)? {
+            compacted = true;
+        }
+    }
+    Ok(compacted)
+}
+
 pub(super) fn refresh_instructions(
     k: &Kernel,
     peer: &Session,
     id: &SessionId,
 ) -> Result<Option<String>> {
-    let (tokens, prompt) = workspace_policy::load_session_instructions(k, peer, id)?;
-    let sid = id.clone();
-    k.store.db.write(move |db| {
-        if db.table_exists(Some("temp"), "context_instructions")? {
-            if tokens == 0 {
-                db.execute(
-                    "DELETE FROM temp.context_instructions WHERE session=?",
-                    [sid.as_str()],
-                )?;
-            } else {
-                db.execute(
-                    "INSERT OR REPLACE INTO temp.context_instructions VALUES(?,?)",
-                    params![sid.as_str(), tokens as i64],
-                )?;
+    let (tokens, prompt) = match workspace_policy::try_fast_session_instructions(k, peer, id)? {
+        workspace_policy::FastSessionInstructions::Hit((scope, gen_id, dir_fp, tokens, prompt)) => {
+            let sid = id.clone();
+            let confirmed =
+                k.store.db.call(move |db| {
+                    match workspace_policy::confirm_session_db(db, &sid, &scope, &gen_id, &dir_fp)?
+                    {
+                        workspace_policy::FastDbCheck::Drift => Ok(None),
+                        workspace_policy::FastDbCheck::ConfirmedIdle => {
+                            sync_temp_instructions(db, &sid, tokens)?;
+                            Ok(Some(Vec::new()))
+                        }
+                        workspace_policy::FastDbCheck::ConfirmedNeedsCompact(body) => {
+                            sync_temp_instructions(db, &sid, tokens)?;
+                            let s: SessionSummary = decode(body)?;
+                            Ok(Some(due_automatic_compacts(db, &s)?))
+                        }
+                    }
+                })?;
+            if let Some(candidates) = confirmed {
+                let _ = run_automatic_compacts(k, id, candidates)?;
+                return Ok(prompt.as_deref().map(str::to_owned));
             }
+            workspace_policy::evict_session_hint(k, id);
+            workspace_policy::load_session_instructions(k, peer, id)?
         }
-        Ok(())
+        workspace_policy::FastSessionInstructions::Denied => (0, None),
+        workspace_policy::FastSessionInstructions::Miss => {
+            workspace_policy::load_session_instructions(k, peer, id)?
+        }
+    };
+    let sid = id.clone();
+    let candidates = k.store.db.call(move |db| {
+        sync_temp_instructions(db, &sid, tokens)?;
+        let Ok(s) = SessionSummary::get(db, &sid) else {
+            return Ok(Vec::new());
+        };
+        due_automatic_compacts(db, &s)
     })?;
-    let _ = automatic_with_kernel(k, id)?;
+    let _ = run_automatic_compacts(k, id, candidates)?;
     Ok(prompt)
 }
 
@@ -294,97 +430,33 @@ pub(in crate::transport::wire) fn automatic_with_kernel(
     id: &SessionId,
 ) -> Result<bool> {
     let sid = id.clone();
-    let candidates: Vec<(BotId, u64)> = k.store.db.call(move |db| {
-        if writable(db, &sid).is_err() {
-            return Ok(vec![]);
-        }
+    let candidates = k.store.db.call(move |db| {
         let Ok(s) = SessionSummary::get(db, &sid) else {
-            return Ok(vec![]);
+            return Ok(Vec::new());
         };
-        if s.is_running || s.archived || s.last_seq.get() == 0 {
-            return Ok(vec![]);
-        }
-        let through = s.last_seq.get();
-        let bots = members(db, &s)?;
-        let histories = compact::read_many(db, &s, &bots, through, false)?;
-        let mut due = Vec::new();
-        for (bot_id, history) in bots.into_iter().zip(histories) {
-            if history.is_empty() {
-                continue;
-            }
-            let Ok(b) = Bot::get(db, &bot_id) else {
-                continue;
-            };
-            let Ok(slot) = selected(db, &s, &b) else {
-                continue;
-            };
-            let Ok(l) = limits(db, &slot.backend_id, &slot.model_id) else {
-                continue;
-            };
-            let (u0, mut status) = meter(db, &s, &b, &l, history.conversation(None), 0)?;
-            let working = u0
-                .working_budget_tokens
-                .map_or(l.capacity(), |w| w.get() as u32);
-            let (saved_bytes, _masked_seq) = cache::stage1_mask_savings(
-                db,
-                &s,
-                &bot_id,
-                through,
-                u0.used_tokens.get().min(u64::from(u32::MAX)) as u32,
-                working,
-            )?;
-            if saved_bytes > 0 {
-                let (conv, bytes) = history.conversation(None);
-                status = meter(
-                    db,
-                    &s,
-                    &b,
-                    &l,
-                    (
-                        conv.saturating_sub((saved_bytes / 4) as u64),
-                        bytes.saturating_sub(saved_bytes),
-                    ),
-                    0,
-                )?
-                .1;
-            }
-            if status != Pressure::Healthy {
-                due.push((bot_id, through));
-            }
-        }
-        Ok(due)
+        due_automatic_compacts(db, &s)
     })?;
-    let mut compacted = false;
-    for (bot_id, through) in candidates {
-        if compact::automatic_with_kernel(k, id, &bot_id, through)? {
-            compacted = true;
-        }
-    }
-    Ok(compacted)
+    run_automatic_compacts(k, id, candidates)
 }
 
 fn instruction_tokens(db: &Connection, id: &SessionId) -> Result<u64> {
-    if !db.table_exists(Some("temp"), "context_instructions")? {
-        return Ok(0);
-    }
-    Ok(db
-        .query_row(
-            "SELECT tokens FROM temp.context_instructions WHERE session=?",
-            [id.as_str()],
-            |r| r.get::<_, i64>(0),
-        )
+    let mut stmt =
+        match db.prepare_cached("SELECT tokens FROM temp.context_instructions WHERE session=?") {
+            Ok(s) => s,
+            Err(err) if is_missing_temp_table(&err) => return Ok(0),
+            Err(err) => return Err(err.into()),
+        };
+    Ok(stmt
+        .query_row([id.as_str()], |r| r.get::<_, i64>(0))
         .optional()?
         .and_then(|v| u64::try_from(v).ok())
         .unwrap_or(0))
 }
 
 fn mcp_tokens(db: &Connection, id: &SessionId, bot: &BotId) -> Result<u64> {
-    Ok(db
-        .query_row(
-            "SELECT tokens FROM context_mcp WHERE session=? AND bot=?",
-            params![id.as_str(), bot.as_str()],
-            |r| r.get::<_, u32>(0),
-        )
+    let mut stmt = db.prepare_cached("SELECT tokens FROM context_mcp WHERE session=? AND bot=?")?;
+    Ok(stmt
+        .query_row(params![id.as_str(), bot.as_str()], |r| r.get::<_, u32>(0))
         .optional()?
         .unwrap_or_default()
         .into())
@@ -404,7 +476,18 @@ fn meter(
         None => settings::load(db)?.default_auto_compact_threshold_pct,
     })
     .map_err(|_| Error::Invalid)?;
-    let identity = turns::handoff::context(db, s, b)?;
+    let has_memories: bool = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='MemoryEntry')")?
+        .query_row([], |r| r.get(0))?;
+    let memory = if has_memories {
+        turns::handoff::context(db, s, b)?
+            .memory_snippets
+            .iter()
+            .map(|t| t.chars().count().div_ceil(4) as u64)
+            .sum()
+    } else {
+        0
+    };
     let instruction = turns::handoff::instruction(db, s)?;
     let ws_instruction_tokens = instruction_tokens(db, &s.session_id)?;
     let segments = ContextSegments {
@@ -413,11 +496,7 @@ fn meter(
             + ws_instruction_tokens
             + u64::from(l.tools),
         mcp_schemas: mcp_tokens(db, &s.session_id, &b.bot_id)?,
-        memory: identity
-            .memory_snippets
-            .iter()
-            .map(|t| t.chars().count().div_ceil(4) as u64)
-            .sum(),
+        memory,
         conversation: conversation + media,
         output_reserve: u64::from(l.reserve),
     };

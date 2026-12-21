@@ -9,7 +9,7 @@ use nix::{
 };
 use std::{collections::HashSet, fs::File, io::Read, os::unix::fs::MetadataExt};
 
-const INSTRUCTION_CANDIDATES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".cursorrules"];
+pub(super) const INSTRUCTION_CANDIDATES: [&str; 3] = ["AGENTS.md", "CLAUDE.md", ".cursorrules"];
 
 pub(super) struct DiscoveredPolicy {
     pub files: Vec<DiscoveredInstructionFile>,
