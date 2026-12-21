@@ -266,13 +266,7 @@ impl Workers {
             services.approvals.cancel_turn(&done_id);
             host.control.steer().drain_preempted();
             if let Err(error) = run_result {
-                let code = match error {
-                    Error::Rpc(ErrorCode::ContextOverflow) => ErrorCode::ContextOverflow,
-                    Error::Rpc(ErrorCode::Conflict) => ErrorCode::Conflict,
-                    Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
-                    _ => ErrorCode::BackendUnavailable,
-                };
-                worker.fail(host.lane, code)
+                worker.fail(host.lane, worker_error_code(&error))
             } else if let Some(next) = host.lane.next.take() {
                 if next.check_relay(&worker.store).is_ok()
                     && let Some(sender) = relay.upgrade()
@@ -357,6 +351,8 @@ struct Host {
     issuer: core::PlatformHandleIssuer,
     redactor: core::SecretRedactor,
     secret: zeroize::Zeroizing<Vec<u8>>,
+    last_guard_error: std::cell::Cell<Option<ErrorCode>>,
+    redaction_blocked: std::cell::Cell<bool>,
     output: String,
     reasoning: String,
     meter: Generation,
@@ -1605,6 +1601,8 @@ impl Host {
             verifier,
             redactor: core::SecretRedactor::new(),
             secret: Default::default(),
+            last_guard_error: std::cell::Cell::new(None),
+            redaction_blocked: std::cell::Cell::new(false),
             output: String::new(),
             reasoning: String::new(),
             meter: Generation::new(0),
@@ -1631,7 +1629,9 @@ impl Host {
                 require(self.completed)?;
                 return self.complete();
             }
-            require(self.output.is_empty() && !self.lane.has_tool())?;
+            if !(self.output.is_empty() && !self.lane.has_tool()) {
+                return Err(Error::Stopped);
+            }
             self.token = self.control.renew()?;
             self.control.steer().reset_for_new_attempt();
             self.cwd = None;
@@ -1648,6 +1648,8 @@ impl Host {
             self.price = None;
             self.actual = None;
             self.secret = Default::default();
+            self.last_guard_error.set(None);
+            self.redaction_blocked.set(false);
             self.reasoning.clear();
             self.counts = Default::default();
             self.coalescer.reset();
@@ -1667,10 +1669,11 @@ impl Host {
                     .map_err(|_| Error::Stale)?;
                 continue;
             }
-            require(
-                matches!(runtime.state().run_state(), core::RunState::Draining)
-                    && self.lane.pending.is_some(),
-            )?;
+            if !(matches!(runtime.state().run_state(), core::RunState::Draining)
+                && self.lane.pending.is_some())
+            {
+                return Err(Error::Stopped);
+            }
             runtime
                 .control(
                     self,
@@ -2276,15 +2279,69 @@ impl Host {
                 )?;
                 Ok(stop)
             }
-            Err(_) => {
+            Err(agent_err) => {
                 if self
                     .finish_turn_shadow_checkpoint(!native && !unknown, "turn_stopped")
                     .is_err()
                 {
                     return Err(Error::OutcomeUnknown);
                 }
-                Err(Error::Stopped)
+                let explicit_redaction =
+                    self.redaction_blocked.replace(false) || observed.redaction_blocked;
+                Err(self.classify_agent_error(agent_err, explicit_redaction))
             }
+        }
+    }
+
+    pub(super) fn record_guard_error(&self, code: ErrorCode) {
+        self.last_guard_error.set(Some(code));
+    }
+
+    pub(super) fn mark_redaction_blocked(&self) {
+        self.redaction_blocked.set(true);
+        self.last_guard_error
+            .set(Some(ErrorCode::SecretRedactionBlocked));
+    }
+
+    fn classify_agent_error(&self, err: agent::AgentError, explicit_redaction: bool) -> Error {
+        map_agent_error(err, self.last_guard_error.take(), explicit_redaction)
+    }
+}
+
+fn worker_error_code(error: &Error) -> ErrorCode {
+    match error {
+        Error::Rpc(code) | Error::Public(code, _) => *code,
+        Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
+        Error::Denied => ErrorCode::PolicyHardRefusal,
+        Error::Stale => ErrorCode::StaleAttemptEpoch,
+        _ => ErrorCode::BackendUnavailable,
+    }
+}
+
+fn map_agent_error(
+    err: agent::AgentError,
+    guard_error: Option<ErrorCode>,
+    explicit_redaction: bool,
+) -> Error {
+    if let Some(code) = guard_error {
+        return Error::Rpc(code);
+    }
+    match err {
+        agent::AgentError::TooLarge => Error::Rpc(ErrorCode::ContextOverflow),
+        agent::AgentError::Denied if explicit_redaction => {
+            Error::Rpc(ErrorCode::SecretRedactionBlocked)
+        }
+        agent::AgentError::Denied => Error::Rpc(ErrorCode::PolicyHardRefusal),
+        agent::AgentError::Conflict => Error::Rpc(ErrorCode::Conflict),
+        agent::AgentError::Budget => Error::Rpc(ErrorCode::QuotaExhausted),
+        agent::AgentError::InvalidFrame => Error::Rpc(ErrorCode::InvalidFrame),
+        agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
+        agent::AgentError::Stale => Error::Stale,
+        agent::AgentError::UnsupportedAttachment | agent::AgentError::Incompatible => {
+            Error::Rpc(ErrorCode::Unsupported)
+        }
+        agent::AgentError::Unavailable | agent::AgentError::Timeout => {
+            Error::Rpc(ErrorCode::BackendUnavailable)
         }
     }
 }
@@ -2838,6 +2895,201 @@ mod shadow_publish_recheck_tests {
             "non-AlreadyExists error must leave quarantine file intact on disk"
         );
         assert!(!missing_parent_target.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn agent_stale_and_redaction_errors_preserve_exact_protocol_codes() -> Result<()> {
+        // 1. Contrast tests: explicit redaction vs ordinary policy Denied (never guessing from 2xx).
+        let stale_err = map_agent_error(agent::AgentError::Stale, None, false);
+        assert!(matches!(stale_err, Error::Stale));
+        assert_eq!(worker_error_code(&stale_err), ErrorCode::StaleAttemptEpoch);
+        assert_ne!(worker_error_code(&stale_err), ErrorCode::BackendUnavailable);
+
+        // (i) stream.echo_guard / prompt_rounds explicit redaction signal -> SecretRedactionBlocked
+        let echo_obs = Observation {
+            submitted: true,
+            status: Some(200),
+            redaction_blocked: true,
+            ..Default::default()
+        };
+        let stream_redacted =
+            map_agent_error(agent::AgentError::Denied, None, echo_obs.redaction_blocked);
+        assert_eq!(
+            worker_error_code(&stream_redacted),
+            ErrorCode::SecretRedactionBlocked
+        );
+
+        // (ii) Host::tool explicit redaction signal -> SecretRedactionBlocked
+        let tool_redacted = map_agent_error(
+            agent::AgentError::Denied,
+            Some(ErrorCode::SecretRedactionBlocked),
+            true,
+        );
+        assert_eq!(
+            worker_error_code(&tool_redacted),
+            ErrorCode::SecretRedactionBlocked
+        );
+
+        // (iii) Ordinary non-redaction Denied EVEN during active HTTP 200 -> PolicyHardRefusal
+        let active_200_policy_obs = Observation {
+            submitted: true,
+            status: Some(200),
+            redaction_blocked: false,
+            ..Default::default()
+        };
+        let ordinary_denied = map_agent_error(
+            agent::AgentError::Denied,
+            None,
+            active_200_policy_obs.redaction_blocked,
+        );
+        assert_eq!(
+            worker_error_code(&ordinary_denied),
+            ErrorCode::PolicyHardRefusal
+        );
+        assert_ne!(
+            worker_error_code(&ordinary_denied),
+            ErrorCode::SecretRedactionBlocked
+        );
+        assert_ne!(
+            worker_error_code(&ordinary_denied),
+            ErrorCode::BackendUnavailable
+        );
+
+        let too_large = map_agent_error(agent::AgentError::TooLarge, None, false);
+        assert_eq!(worker_error_code(&too_large), ErrorCode::ContextOverflow);
+
+        let unavailable = map_agent_error(agent::AgentError::Unavailable, None, false);
+        assert_eq!(
+            worker_error_code(&unavailable),
+            ErrorCode::BackendUnavailable
+        );
+
+        // 2. Real persisted TurnFailed(StaleAttemptEpoch) + SystemNotice for exact TurnId in SQLite.
+        let dir = tempfile::tempdir_in("/tmp")?;
+        let store = Store::open(dir.path())?;
+        crate::transport::wire::prepare(&store)?;
+        let sid = SessionId::new(fresh());
+        let tid = TurnId::new(fresh());
+        let bid = BotId::new(fresh());
+        let back_id = BackendId::new(fresh());
+        let chain_id: core::FallbackChainId = parse(&fresh())?;
+        let slot = core::FallbackSlot {
+            backend_id: parse(back_id.as_str())?,
+            model_id: "gpt-4o-mini".into(),
+            pool_id: core::PoolId::new(back_id.as_str()),
+            effort: None,
+            permission_profile: Default::default(),
+            context_window_tokens: 128_000,
+            allowed_data_egress: core::DataEgressScope::Unrestricted,
+            capabilities: core::CapabilityMask::STREAMING,
+        };
+        let chain = core::FallbackChain::new(
+            chain_id,
+            core::Revision::initial(),
+            vec![slot],
+            core::SwitchoverPolicy::default(),
+        );
+        let state = core::SwitchoverState::new(
+            parse(sid.as_str())?,
+            parse(bid.as_str())?,
+            parse(tid.as_str())?,
+            core::ExecutionEpoch::initial(),
+            chain,
+            core::ExecutionMode::HostMediated,
+        );
+        let ts = now()?;
+        let session = SessionSummary {
+            session_id: sid.clone(),
+            host_id: ExecutionHostId::local(),
+            title: "Stale Turn Persistence".into(),
+            target: SessionTarget::DirectBot {
+                bot_id: bid.clone(),
+            },
+            workspace: WorkspaceScope::Unbound,
+            last_seq: SafeU64::ZERO,
+            is_running: true,
+            active_cua_state: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            pinned: false,
+            archived: false,
+            is_instant: false,
+            has_needs_you: false,
+            permission_mode: SessionPermissionMode::default(),
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+        };
+        let active = Active {
+            sent_effort: None,
+            online: false,
+            turn_id: tid.clone(),
+            session_id: sid.clone(),
+            summary: TurnSummary {
+                turn_id: tid.clone(),
+                bot_id: bid.clone(),
+                attempt_epoch: safe(state.epoch().get())?,
+                backend_id: back_id,
+                model_id: "gpt-4o-mini".into(),
+                state: TurnState::Streaming,
+                started_at_ms: ts,
+                finished_at_ms: None,
+            },
+        };
+        let identity = core::CapsuleIdentityHeader {
+            bot_id: parse(bid.as_str())?,
+            soul_rev: core::SoulRev::initial(),
+            soul_markdown: "test".into(),
+            memory_snippets: Vec::new(),
+        };
+        let mut lane = Lane::new(
+            state,
+            active,
+            "stale turn".into(),
+            identity,
+            std::sync::Arc::new(input::Resources::default()),
+            fresh(),
+        );
+        let stale_code = worker_error_code(&map_agent_error(agent::AgentError::Stale, None, false));
+        let (sid_chk, tid_chk) = (sid.clone(), tid.clone());
+        let (wire_code, notice_code) = store.db.write(move |db| {
+            session.save(db)?;
+            lane.active.save(db)?;
+            lane.failed(db, stale_code)?;
+            let mut w_stmt = db.prepare("SELECT body FROM wire_log")?;
+            let mut found_wire = None;
+            for row in w_stmt.query_map([], |r| r.get::<_, String>(0))? {
+                let body = row?;
+                if let Ok(StreamPayload::SessionDelta {
+                    delta:
+                        StreamDeltaEvent::TurnFailed {
+                            session_id,
+                            turn_id,
+                            error,
+                            ..
+                        },
+                }) = serde_json::from_str::<StreamPayload>(&body)
+                    && session_id == sid_chk
+                    && turn_id == tid_chk
+                {
+                    found_wire = Some(error.code);
+                }
+            }
+            let mut t_stmt = db.prepare("SELECT body FROM wire_timeline WHERE session=?1")?;
+            let mut found_notice = None;
+            for row in t_stmt.query_map([sid_chk.as_str()], |r| r.get::<_, String>(0))? {
+                let body = row?;
+                if let Ok(entry) = serde_json::from_str::<TimelineEntry>(&body)
+                    && let TimelineEntryKind::SystemNotice { code, .. } = entry.kind
+                {
+                    found_notice = code;
+                }
+            }
+            Ok((found_wire, found_notice))
+        })?;
+        assert_eq!(wire_code, Some(ErrorCode::StaleAttemptEpoch));
+        assert_eq!(notice_code, Some(ErrorCode::StaleAttemptEpoch));
         Ok(())
     }
 }

@@ -80,6 +80,33 @@ fn clean_nullable_payload(s: &str, redactor: &SecretRedactor) -> bool {
     !has_illegal_control_chars(s) && redactor.inspect(s).is_ok()
 }
 
+fn is_sha256_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn clean_tool_result_payload(s: &str, redactor: &SecretRedactor) -> bool {
+    if has_illegal_control_chars(s) || redactor.inspect_canaries(s).is_err() {
+        return false;
+    }
+    if redactor.inspect(s).is_ok() {
+        return true;
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(s) else {
+        return false;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return false;
+    };
+    let Some(digest) = obj.get("plan_digest").and_then(Value::as_str) else {
+        return false;
+    };
+    if !is_sha256_lower_hex(digest) {
+        return false;
+    }
+    obj.remove("plan_digest");
+    serde_json::to_string(&val).is_ok_and(|rest| clean_nullable_payload(&rest, redactor))
+}
+
 /// Fail-closed validation for one same-turn [`ToolRound`] before wire serialization.
 pub fn validate_tool_round(round: &ToolRound, redactor: &SecretRedactor) -> Result<()> {
     if round.calls.len() != round.results.len() || round.calls.len() > MAX_ROUND_TOOLS {
@@ -134,7 +161,7 @@ pub fn validate_tool_round(round: &ToolRound, redactor: &SecretRedactor) -> Resu
         if !call_ids.contains(res.call_id.as_str()) || !result_ids.insert(res.call_id.as_str()) {
             return Err(InvalidFrame);
         }
-        if !clean_nullable_payload(&res.content, redactor) {
+        if !clean_tool_result_payload(&res.content, redactor) {
             return Err(Denied);
         }
     }
@@ -363,5 +390,96 @@ impl DirectLlmBackend {
             return Err(TooLarge);
         }
         Ok(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_round(content: String) -> ToolRound {
+        ToolRound {
+            assistant_text: String::new(),
+            thinking: Vec::new(),
+            calls: vec![ToolCallRecord {
+                call_id: "call-plan-1".to_owned(),
+                name: "plan_update_step".to_owned(),
+                args: json!({"plan_id": "p1", "step_id": "1", "completed": true}),
+            }],
+            results: vec![ToolResultRecord {
+                call_id: "call-plan-1".to_owned(),
+                content,
+                is_error: false,
+            }],
+            injected_steer: None,
+        }
+    }
+
+    #[test]
+    fn validate_tool_round_plan_digest_exemption_is_strict_and_canary_safe() {
+        // High-entropy 64-char lowercase hex digest (Shannon entropy ~4.0 bits).
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let redactor = SecretRedactor::new();
+        assert!(redactor.inspect(digest).is_err());
+
+        // 1. Valid 64-hex plan_digest in JSON tool result is allowed.
+        let valid_json = json!({
+            "plan_id": "plan-1",
+            "step_id": "1",
+            "completed": true,
+            "changed": true,
+            "version": 2,
+            "plan_digest": digest,
+            "progress": "1/2"
+        })
+        .to_string();
+        assert_eq!(
+            validate_tool_round(&plan_round(valid_json), &redactor),
+            Ok(())
+        );
+
+        // 2. Forged non-64-hex plan_digest (wrong length, uppercase, or key prefix) is rejected.
+        for forged in [
+            "sk-ant-api03-1234567890abcdef1234567890abcdef1234567890abcdef123",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY1234567890abcdefghij1234",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde",
+        ] {
+            let payload = json!({
+                "plan_id": "plan-1",
+                "plan_digest": forged
+            })
+            .to_string();
+            assert_eq!(
+                validate_tool_round(&plan_round(payload), &redactor),
+                Err(Denied),
+                "forged plan_digest must be rejected: {forged}"
+            );
+        }
+
+        // 3. Real secret in another field alongside a valid 64-hex plan_digest is rejected.
+        let secret_beside_digest = json!({
+            "plan_id": "plan-1",
+            "plan_digest": digest,
+            "anchor_preview": "leaked sk-ant-api03-1234567890abcdef"
+        })
+        .to_string();
+        assert_eq!(
+            validate_tool_round(&plan_round(secret_beside_digest), &redactor),
+            Err(Denied)
+        );
+
+        // 4. Registered canary matching a 64-hex plan_digest MUST NEVER be bypassed!
+        let mut canary_redactor = SecretRedactor::new();
+        canary_redactor.register_canary(digest);
+        let canary_payload = json!({
+            "plan_id": "plan-1",
+            "plan_digest": digest
+        })
+        .to_string();
+        assert_eq!(
+            validate_tool_round(&plan_round(canary_payload), &canary_redactor),
+            Err(Denied)
+        );
     }
 }

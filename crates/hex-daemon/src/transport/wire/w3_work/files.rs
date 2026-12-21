@@ -46,6 +46,17 @@ fn content_bounded(text: &str, limit: usize) -> Result<()> {
     )?;
     inspect(text)
 }
+fn content_bounded_workspace_source(text: &str, limit: usize) -> Result<()> {
+    valid(
+        text.len() <= limit
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')),
+    )?;
+    hex_core::SecretRedactor::new()
+        .inspect_workspace_source(text)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
+}
 fn content(text: &str) -> Result<()> {
     content_bounded(text, LIMIT)
 }
@@ -701,6 +712,15 @@ fn contents_bounded(mut file: &File, limit: usize) -> Result<String> {
     content_bounded(&text, limit)?;
     Ok(text)
 }
+fn contents_bounded_workspace_source(mut file: &File, limit: usize) -> Result<String> {
+    let meta = file.metadata()?;
+    valid(meta.is_file() && meta.nlink() == 1 && meta.len() <= limit as u64)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let text = String::from_utf8(bytes).map_err(|_| Error::Invalid)?;
+    content_bounded_workspace_source(&text, limit)?;
+    Ok(text)
+}
 fn contents(file: &File) -> Result<String> {
     contents_bounded(file, LIMIT)
 }
@@ -791,7 +811,7 @@ fn read_optional_file_pinned(
             if !meta.is_file() || meta.nlink() != 1 {
                 return Err(Error::Denied);
             }
-            let text = contents_bounded(&file, limit)?;
+            let text = contents_bounded_workspace_source(&file, limit)?;
             Ok(Some((text, meta.dev(), meta.ino())))
         }
         Err(Error::Rpc(ErrorCode::NotFound)) => Ok(None),
@@ -1236,7 +1256,7 @@ impl Root {
                     if live.is_some() {
                         return Err(Error::Stale);
                     }
-                    content_bounded(content, HUNK_LIMIT)?;
+                    content_bounded_workspace_source(content, HUNK_LIMIT)?;
                 }
                 BatchFileOp::Modify { .. } => {
                     if live.is_none() {

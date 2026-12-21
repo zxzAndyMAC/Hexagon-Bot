@@ -40,11 +40,19 @@ impl ManagedProcSessionGuard {
     }
 }
 
+#[derive(Default)]
+struct HostRegistry {
+    next_host_id: u64,
+    active_hosts: HashSet<u64>,
+    host_sessions: HashMap<u64, HashSet<SessionId>>,
+}
+
 /// Host managing session-scoped background dev servers (`INV-ADE-06, 07, 08, 09, 10`).
 pub struct ManagedProcHost {
     scanner: Arc<PortScanner>,
     stop_grace: Duration,
     next_owner_gen: AtomicU64,
+    hosts: Mutex<HostRegistry>,
     slots: Mutex<HashMap<ManagedProcessId, Arc<ProcSlot>>>,
     session_guards: Mutex<HashMap<SessionId, AgentTreeTeardownGuard>>,
     tainted_sessions: Mutex<HashSet<SessionId>>,
@@ -64,6 +72,7 @@ impl ManagedProcHost {
             scanner,
             stop_grace,
             next_owner_gen: AtomicU64::new(1),
+            hosts: Mutex::new(HostRegistry::default()),
             slots: Mutex::new(HashMap::new()),
             session_guards: Mutex::new(HashMap::new()),
             tainted_sessions: Mutex::new(HashSet::new()),
@@ -71,37 +80,48 @@ impl ManagedProcHost {
             pre_install_hook: Mutex::new(None),
         }
     }
-
     pub fn global() -> &'static Arc<Self> {
         static HOST: OnceLock<Arc<ManagedProcHost>> = OnceLock::new();
         HOST.get_or_init(|| Arc::new(ManagedProcHost::default()))
     }
-
     #[cfg(test)]
     pub(crate) fn set_pre_install_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         if let Ok(mut slot) = self.pre_install_hook.lock() {
             *slot = hook;
         }
     }
-
-    pub fn is_session_tainted(&self, session_id: &SessionId) -> bool {
-        self.tainted_sessions
-            .lock()
-            .is_ok_and(|s| s.contains(session_id))
+    pub fn register_host(&self) -> u64 {
+        let Ok(mut reg) = self.hosts.lock() else {
+            return 0;
+        };
+        reg.next_host_id = reg.next_host_id.saturating_add(1);
+        let id = reg.next_host_id;
+        reg.active_hosts.insert(id);
+        id
     }
-
-    pub fn mark_session_tainted(&self, session_id: SessionId) {
-        if let Ok(mut s) = self.tainted_sessions.lock() {
-            s.insert(session_id);
+    pub fn bind_session_to_host(&self, host_id: u64, session_id: SessionId) {
+        if host_id > 0
+            && let Ok(mut reg) = self.hosts.lock()
+        {
+            reg.host_sessions
+                .entry(host_id)
+                .or_default()
+                .insert(session_id);
         }
     }
-
+    pub fn is_session_tainted(&self, sid: &SessionId) -> bool {
+        self.tainted_sessions.lock().is_ok_and(|s| s.contains(sid))
+    }
+    pub fn mark_session_tainted(&self, sid: SessionId) {
+        if let Ok(mut s) = self.tainted_sessions.lock() {
+            s.insert(sid);
+        }
+    }
     pub fn session_guard(self: &Arc<Self>, session_id: SessionId) -> ManagedProcSessionGuard {
         let guard = AgentTreeTeardownGuard::new(TeardownScope::Session, None);
         self.bind_teardown_guard(session_id, &guard);
         ManagedProcSessionGuard(guard)
     }
-
     pub(crate) fn bind_teardown_guard(
         self: &Arc<Self>,
         session_id: SessionId,
@@ -112,29 +132,31 @@ impl ManagedProcHost {
             let _ = host.teardown_session(&session_id);
         }));
     }
-
+    pub fn ensure_session_guard_entry(&self, session_id: &SessionId) {
+        self.ensure_session_guard(session_id, 0);
+    }
     fn ensure_session_guard(&self, session_id: &SessionId, pgid: i32) {
         if let Ok(mut guards) = self.session_guards.lock() {
-            let guard = guards
+            let g = guards
                 .entry(session_id.clone())
                 .or_insert_with(|| AgentTreeTeardownGuard::new(TeardownScope::Session, None));
             if pgid > 1 {
-                guard.register_pgid(pgid);
+                g.register_pgid(pgid);
             }
         }
     }
-
     pub fn start_process(&self, req: StartProcRequest) -> Result<StartProcOutcome> {
         let cmd_trim = validate_start_proc_req(&req)?;
         if self.is_session_tainted(&req.session_id) {
             return Err(Error::Denied);
         }
-        let started_at_ms = now_ms()?;
         let owner_gen = self.next_owner_gen.fetch_add(1, Ordering::AcqRel);
-        let meta = ProcSlotMeta::from_req(&req, cmd_trim, owner_gen, started_at_ms);
+        let meta = ProcSlotMeta::from_req(&req, cmd_trim, owner_gen, now_ms()?);
         let proc_id = meta.proc_id.clone();
         let slot = Arc::new(ProcSlot::new(meta, RING_CAP));
         {
+            // Lock order `hosts -> slots` serializes slot installation against final-host sweeps.
+            let _hosts = self.hosts.lock().map_err(|_| Error::Stopped)?;
             let mut map = self.slots.lock().map_err(|_| Error::Stopped)?;
             let active = map
                 .values()
@@ -173,24 +195,17 @@ impl ManagedProcHost {
             ready,
         })
     }
-
     fn spawn_into_slot(&self, slot: &Arc<ProcSlot>, req: &StartProcRequest) -> Result<()> {
+        use ManagedProcessStatus::{Exited, Failed, Ready, Running, Terminated};
+        let confirmed = ProcessCleanupStatus::Confirmed;
         if slot.state.lock().is_ok_and(|s| s.stop_requested) {
-            slot.finish_terminal(
-                ManagedProcessStatus::Terminated,
-                ProcessCleanupStatus::Confirmed,
-                None,
-            );
+            slot.finish_terminal(Terminated, confirmed, None);
             return Err(Error::Stopped);
         }
         let (run, reader, redactor, isolated_home) = match spawn_managed_child(req) {
             Ok(parts) => parts,
             Err(err) => {
-                slot.finish_terminal(
-                    ManagedProcessStatus::Failed,
-                    ProcessCleanupStatus::Confirmed,
-                    None,
-                );
+                slot.finish_terminal(Failed, confirmed, None);
                 return Err(err);
             }
         };
@@ -202,20 +217,18 @@ impl ManagedProcHost {
         {
             let mut st = slot.state.lock().map_err(|_| Error::Stopped)?;
             if st.stop_requested || st.terminal {
-                drop(st);
-                drop(reader);
+                drop((st, reader));
                 let (cleanup, code) = stop_managed_run(run, &slot.ring, self.stop_grace);
                 drop(isolated_home);
-                if cleanup != ProcessCleanupStatus::Confirmed {
+                if cleanup != confirmed {
                     self.mark_session_tainted(req.session_id.clone());
                 }
-                slot.finish_terminal(ManagedProcessStatus::Terminated, cleanup, code);
+                slot.finish_terminal(Terminated, cleanup, code);
                 return Err(Error::Stopped);
             }
             slot.pgid.store(pgid as u64, Ordering::Release);
             slot.pid.store(pgid as u64, Ordering::Release);
-            let slot_bg = Arc::clone(slot);
-            let ready_pat = req.ready_pattern.clone();
+            let (slot_bg, ready_pat) = (Arc::clone(slot), req.ready_pattern.clone());
             let handle = thread::Builder::new()
                 .name("proc-log".into())
                 .spawn(move || {
@@ -229,9 +242,9 @@ impl ManagedProcHost {
                     if let Ok(mut s) = slot_bg.state.lock()
                         && !s.stop_requested
                         && !s.terminal
-                        && s.status != ManagedProcessStatus::Terminated
+                        && s.status != Terminated
                     {
-                        s.status = ManagedProcessStatus::Exited;
+                        s.status = Exited;
                     }
                 })?;
             st.isolated_home = Some(isolated_home);
@@ -239,24 +252,23 @@ impl ManagedProcHost {
             st.reader = Some(handle);
             st.spawning = false;
             st.status = if req.ready_pattern.is_none() {
-                ManagedProcessStatus::Ready
+                Ready
             } else {
-                ManagedProcessStatus::Running
+                Running
             };
         }
         self.ensure_session_guard(&req.session_id, pgid);
         slot.terminal_cv.notify_all();
         Ok(())
     }
-
     pub fn read_log(
         &self,
-        session_id: &SessionId,
-        proc_id: &ManagedProcessId,
+        sid: &SessionId,
+        id: &ManagedProcessId,
         cursor: SafeU64,
         max_bytes: Option<u32>,
     ) -> Result<ProcLogSlice> {
-        let slot = self.verified_slot(session_id, proc_id)?;
+        let slot = self.verified_slot(sid, id)?;
         let cap = max_bytes
             .unwrap_or(MAX_MANAGED_PROCESS_LOG_READ_BYTES)
             .clamp(1, MAX_MANAGED_PROCESS_LOG_READ_BYTES) as usize;
@@ -266,8 +278,8 @@ impl ManagedProcHost {
             .map_err(|_| Error::Stopped)?
             .read_from(cursor.get(), cap);
         Ok(ProcLogSlice {
-            session_id: session_id.clone(),
-            proc_id: proc_id.clone(),
+            session_id: sid.clone(),
+            proc_id: id.clone(),
             cursor,
             next_cursor: SafeU64::new(next).map_err(|_| Error::Invalid)?,
             dropped_bytes: SafeU64::new(dropped).map_err(|_| Error::Invalid)?,
@@ -276,96 +288,111 @@ impl ManagedProcHost {
             eof,
         })
     }
-
-    pub fn list_processes(&self, session_id: &SessionId) -> Result<Vec<ManagedProcessSummary>> {
+    pub fn list_processes(&self, sid: &SessionId) -> Result<Vec<ManagedProcessSummary>> {
         let map = self.slots.lock().map_err(|_| Error::Stopped)?;
         let mut out: Vec<_> = map
             .values()
-            .filter(|s| &s.meta.session_id == session_id)
+            .filter(|s| &s.meta.session_id == sid)
             .map(|s| s.summary(Vec::new()))
             .collect();
         out.sort_by_key(|s| s.started_at_ms.get());
         Ok(out)
     }
-
-    pub fn list_ports(&self, session_id: &SessionId) -> Result<Vec<ManagedPortSummary>> {
-        let owned = self.owned_identities(session_id)?;
-        self.scanner
-            .scan_session_ports(session_id.as_str(), session_id, &owned)
+    pub fn list_ports(&self, sid: &SessionId) -> Result<Vec<ManagedPortSummary>> {
+        let owned = self.owned_identities(sid)?;
+        self.scanner.scan_session_ports(sid.as_str(), sid, &owned)
     }
-
     pub fn owned_port_grant(
         &self,
-        session_id: &SessionId,
+        sid: &SessionId,
         port: u16,
     ) -> Option<(ManagedProcessId, String, u64)> {
-        let proc_id = self
-            .list_ports(session_id)
+        let id = self
+            .list_ports(sid)
             .ok()?
             .into_iter()
             .find(|p| p.port == port)?
             .proc_id?;
-        let slot = self.verified_slot(session_id, &proc_id).ok()?;
-        slot.is_active().then(|| {
-            (
-                proc_id,
-                slot.meta.run_ref_id.clone(),
-                slot.meta.owner_generation,
-            )
-        })
+        let slot = self.verified_slot(sid, &id).ok()?;
+        slot.is_active()
+            .then(|| (id, slot.meta.run_ref_id.clone(), slot.meta.owner_generation))
     }
-
-    pub fn stop_process(
-        &self,
-        session_id: &SessionId,
-        proc_id: &ManagedProcessId,
-    ) -> Result<StopProcOutcome> {
-        let slot = self.verified_slot(session_id, proc_id)?;
+    pub fn stop_process(&self, sid: &SessionId, id: &ManagedProcessId) -> Result<StopProcOutcome> {
+        let slot = self.verified_slot(sid, id)?;
         let cleanup = slot.stop_internal(self.stop_grace);
         if cleanup != ProcessCleanupStatus::Confirmed {
-            self.mark_session_tainted(session_id.clone());
+            self.mark_session_tainted(sid.clone());
             return Err(Error::OutcomeUnknown);
         }
         Ok(StopProcOutcome {
-            session_id: session_id.clone(),
-            proc_id: proc_id.clone(),
+            session_id: sid.clone(),
+            proc_id: id.clone(),
             cleanup,
             stopped_at_ms: now_ms()?,
         })
     }
-
-    pub fn teardown_session(&self, session_id: &SessionId) -> Result<ProcessCleanupStatus> {
-        let guard = self
-            .session_guards
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(session_id));
-        let res = self.teardown_matching(|s| &s.meta.session_id == session_id);
-        if let Some(g) = guard {
-            g.trigger();
-        }
-        res
+    pub fn teardown_session(&self, sid: &SessionId) -> Result<ProcessCleanupStatus> {
+        let targets = self.snapshot_slots(|s| &s.meta.session_id == sid)?;
+        let guards = self.take_guards(Some(std::slice::from_ref(sid)));
+        self.finish_teardown(targets, guards)
     }
-
     pub fn teardown_workspace(
         &self,
-        scope_id: &WorkspaceScopeId,
-        generation: &str,
+        scope: &WorkspaceScopeId,
+        gen_id: &str,
     ) -> Result<ProcessCleanupStatus> {
-        self.teardown_matching(|s| {
-            &s.meta.workspace_scope_id == scope_id && s.meta.generation == generation
-        })
+        let targets = self.snapshot_slots(|s| {
+            &s.meta.workspace_scope_id == scope && s.meta.generation == gen_id
+        })?;
+        self.finish_teardown(targets, Vec::new())
     }
-
-    fn teardown_matching(&self, pred: impl Fn(&ProcSlot) -> bool) -> Result<ProcessCleanupStatus> {
-        let targets: Vec<_> = self
-            .slots
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .values()
-            .filter(|s| pred(s))
-            .cloned()
-            .collect();
+    /// Tears down `host_id` sessions; if `unregister` empties `active_hosts`, sweeps all
+    /// pre-existing slots atomically under `hosts -> slots -> session_guards`.
+    pub fn teardown_host(&self, host_id: u64, unregister: bool) -> Vec<SessionId> {
+        let (sids, targets, guards) = {
+            let Ok(mut reg) = self.hosts.lock() else {
+                return Vec::new();
+            };
+            let sids: Vec<SessionId> = reg
+                .host_sessions
+                .remove(&host_id)
+                .map_or_else(Vec::new, |s| s.into_iter().collect());
+            let sweep = unregister && {
+                reg.active_hosts.remove(&host_id);
+                reg.active_hosts.is_empty()
+            };
+            let owned: HashSet<&SessionId> = sids.iter().collect();
+            let targets = self
+                .snapshot_slots(|s| sweep || owned.contains(&s.meta.session_id))
+                .unwrap_or_default();
+            let guards = self.take_guards((!sweep).then_some(sids.as_slice()));
+            (sids, targets, guards)
+        };
+        let _ = self.finish_teardown(targets, guards);
+        sids
+    }
+    pub fn teardown_all(&self) {
+        let targets = self.snapshot_slots(|_| true).unwrap_or_default();
+        let _ = self.finish_teardown(targets, self.take_guards(None));
+    }
+    fn take_guards(&self, only: Option<&[SessionId]>) -> Vec<AgentTreeTeardownGuard> {
+        let Ok(mut m) = self.session_guards.lock() else {
+            return Vec::new();
+        };
+        match only {
+            None => m.drain().map(|(_, g)| g).collect(),
+            Some(sids) => sids.iter().filter_map(|sid| m.remove(sid)).collect(),
+        }
+    }
+    fn snapshot_slots(&self, pred: impl Fn(&ProcSlot) -> bool) -> Result<Vec<Arc<ProcSlot>>> {
+        let map = self.slots.lock().map_err(|_| Error::Stopped)?;
+        Ok(map.values().filter(|s| pred(s)).cloned().collect())
+    }
+    fn finish_teardown(
+        &self,
+        targets: Vec<Arc<ProcSlot>>,
+        guards: Vec<AgentTreeTeardownGuard>,
+    ) -> Result<ProcessCleanupStatus> {
         let mut worst = ProcessCleanupStatus::Confirmed;
         for slot in targets {
             let c = slot.stop_internal(self.stop_grace);
@@ -374,33 +401,28 @@ impl ManagedProcHost {
                 self.mark_session_tainted(slot.meta.session_id.clone());
             }
         }
+        guards.into_iter().for_each(|g| {
+            g.trigger();
+        });
         (worst == ProcessCleanupStatus::Confirmed)
             .then_some(worst)
             .ok_or(Error::OutcomeUnknown)
     }
-
-    fn verified_slot(
-        &self,
-        session_id: &SessionId,
-        proc_id: &ManagedProcessId,
-    ) -> Result<Arc<ProcSlot>> {
-        let slot = self
-            .slots
-            .lock()
-            .map_err(|_| Error::Stopped)?
-            .get(proc_id)
+    fn verified_slot(&self, sid: &SessionId, id: &ManagedProcessId) -> Result<Arc<ProcSlot>> {
+        let map = self.slots.lock().map_err(|_| Error::Stopped)?;
+        let slot = map
+            .get(id)
             .cloned()
             .ok_or(Error::Rpc(ErrorCode::NotFound))?;
-        (&slot.meta.session_id == session_id)
+        (&slot.meta.session_id == sid)
             .then_some(slot)
             .ok_or(Error::Denied)
     }
-
-    fn owned_identities(&self, session_id: &SessionId) -> Result<Vec<OwnedProcessIdentity>> {
+    fn owned_identities(&self, sid: &SessionId) -> Result<Vec<OwnedProcessIdentity>> {
         let map = self.slots.lock().map_err(|_| Error::Stopped)?;
         Ok(map
             .values()
-            .filter(|s| &s.meta.session_id == session_id && s.is_active())
+            .filter(|s| &s.meta.session_id == sid && s.is_active())
             .filter_map(|s| {
                 let pid = u32::try_from(s.pid.load(Ordering::Acquire)).ok()?;
                 let pgid = i32::try_from(s.pgid.load(Ordering::Acquire)).ok()?;
@@ -418,9 +440,9 @@ impl ManagedProcHost {
 impl Drop for ManagedProcHost {
     fn drop(&mut self) {
         if let Ok(map) = self.slots.lock() {
-            for slot in map.values() {
-                let _ = slot.stop_internal(Duration::from_millis(200));
-            }
+            map.values().for_each(|s| {
+                let _ = s.stop_internal(Duration::from_millis(200));
+            });
         }
     }
 }

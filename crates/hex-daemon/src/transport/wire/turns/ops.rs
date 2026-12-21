@@ -104,10 +104,13 @@ fn submit_edit_inner(
         reply_target.clone(),
         advice.clone(),
     )?;
-    if let Some(scope) = &scope
-        && k.providers.all().iter().any(|r| r.native().is_some())
-    {
-        resources.root = Some(input::Root::load(k, s, session_id, scope)?);
+    k.resources.track_managed_proc_session(session_id.clone());
+    if let Some(scope) = &scope {
+        if k.providers.all().iter().any(|r| r.native().is_some()) {
+            resources.root = Some(input::Root::load(k, s, session_id, scope)?);
+        } else if !k.providers.all().is_empty() {
+            resources.root = input::Root::load(k, s, session_id, scope).ok();
+        }
     }
     k.turns.submit(
         c,
@@ -304,10 +307,14 @@ fn submit_retry_ctx(k: &Kernel, s: &Session, ctx: RetrySubmit) -> Result<A> {
         k.check_capabilities(s, scope.clone(), bot)?;
     }
     k.sync_live_mcp_session(s, &ctx.session_id, scope.clone())?;
-    if let Some(scope_id) = &scope
-        && k.providers.all().iter().any(|r| r.native().is_some())
-    {
-        resources.root = Some(input::Root::load(k, s, &ctx.session_id, scope_id)?);
+    k.resources
+        .track_managed_proc_session(ctx.session_id.clone());
+    if let Some(scope_id) = &scope {
+        if k.providers.all().iter().any(|r| r.native().is_some()) {
+            resources.root = Some(input::Root::load(k, s, &ctx.session_id, scope_id)?);
+        } else if !k.providers.all().is_empty() {
+            resources.root = input::Root::load(k, s, &ctx.session_id, scope_id).ok();
+        }
     }
     k.turns.submit(
         C::RetryLastTurn {

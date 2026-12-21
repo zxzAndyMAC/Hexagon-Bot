@@ -128,7 +128,7 @@ fn check_text(text: &str, redactor: &SecretRedactor) -> Result<(), BatchError> {
     if text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-        || redactor.inspect(text).is_err()
+        || redactor.inspect_workspace_source(text).is_err()
     {
         return Err(BatchError::InvalidContent);
     }

@@ -226,6 +226,7 @@ pub(super) fn execute_proc_start(
     let res = if ctx.cancel.is_cancelled() {
         Err("Cancelled before managed process start".to_owned())
     } else {
+        ManagedProcHost::global().ensure_session_guard_entry(&ctx.active.session_id);
         run_proc_start(ManagedProcHost::global(), ctx.root, parsed, ctx.secret).and_then(|out| {
             if ctx.cancel.is_cancelled()
                 && let Ok(val) = serde_json::from_str::<Value>(&out)

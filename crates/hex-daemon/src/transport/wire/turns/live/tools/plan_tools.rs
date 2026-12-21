@@ -1,10 +1,5 @@
-//! Reusable `plan_update_step` tool (`P0-6`, `INV-ADE-24`) shared by DirectLlm and
-//! B3/B4 local ADE MCP Server.
-//!
-//! Enforces session & workspace ownership, approved-plan verification, honest non-empty
-//! completion evidence (never fabricating `"verified"`), version/digest CAS via `w3_plans`,
-//! idempotent step transitions, and ONE atomic single-writer SQLite transaction syncing
-//! plan state, version/epoch, approved plan anchor, and tool receipt (`INV-ADE-19, 24`).
+//! Reusable `plan_update_step` tool (`P0-6`, `INV-ADE-19, 24`) shared by DirectLlm and
+//! local ADE MCP Server: ownership, approval, honest evidence, CAS, and single-tx anchor sync.
 
 use super::{ToolExecCtx, redactor_with_canary, sanitize_for_model};
 use crate::{Error, Result};
@@ -247,6 +242,7 @@ pub fn update_plan_step(
              ON CONFLICT(kind, id) DO UPDATE SET body=excluded.body",
             params![ANCHOR_RECORD_KIND, req.plan_id.as_str(), anchor_record],
         )?;
+        crate::transport::wire::w3_work::persist_approved_plan_state(db, &card, new_ver)?;
         // Advance canonical session revision & invalidate stale speculative compaction
         // inside the SAME transaction (`INV-ADE-24`): in-flight speculative jobs or
         // cached candidates captured at the old revision see `last_seq` drift and write 0 rows.
@@ -306,9 +302,6 @@ pub fn update_plan_step(
     })
 }
 
-/// Executes `update_plan_step` AND publishes its `ToolReceiptSummary` inside ONE
-/// single-writer SQLite transaction so any receipt write failure rolls back plan,
-/// anchor, session revision, and speculative invalidation atomically (`INV-ADE-24`).
 pub(super) fn commit_plan_step_with_receipt(
     db: &Connection,
     active: &super::super::super::Active,
@@ -332,6 +325,21 @@ pub(super) fn commit_plan_step_with_receipt(
     Ok(out)
 }
 
+fn safe_plan_digest(digest: String, secret: &[u8]) -> String {
+    let r = redactor_with_canary(secret);
+    let valid_hex = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    let no_secret =
+        secret.is_empty() || !digest.as_bytes().windows(secret.len()).any(|w| w == secret);
+    if valid_hex && r.inspect_canaries(&digest).is_ok() && no_secret {
+        digest
+    } else {
+        sanitize_for_model(&digest, secret)
+    }
+}
+
 pub(super) fn execute_plan_update_step(
     ctx: &ToolExecCtx<'_>,
     call_id: &str,
@@ -349,38 +357,34 @@ pub(super) fn execute_plan_update_step(
     let req = PlanStepUpdateRequest {
         session_id: ctx.active.session_id.clone(),
         workspace_scope_id: Some(ctx.root.scope.clone()),
-        plan_id: ProposedPlanId::new(parsed.plan_id.clone()),
-        step_id: parsed.step_id.clone(),
+        plan_id: ProposedPlanId::new(parsed.plan_id),
+        step_id: parsed.step_id,
         completed: parsed.completed,
-        evidence_summary: parsed.evidence_summary.clone(),
+        evidence_summary: parsed.evidence_summary,
         expected_version: parsed.expected_version,
-        expected_plan_digest: parsed.expected_plan_digest.clone(),
+        expected_plan_digest: parsed.expected_plan_digest,
     };
-    let secret = ctx.secret.to_vec();
-    let active = ctx.active.clone();
-    let call_id_owned = call_id.to_owned();
-
+    let (secret, active, call_id_owned) =
+        (ctx.secret.to_vec(), ctx.active.clone(), call_id.to_owned());
     let tx_res =
         ctx.rt.store.db.write(move |db| {
             commit_plan_step_with_receipt(db, &active, call_id_owned, &req, &secret)
         });
     ctx.rt.changes.notify();
-
     match tx_res {
         Ok(out) => {
-            let content = serde_json::to_string(&json!({
-                "plan_id": out.plan_id,
-                "step_id": out.step_id,
+            let payload = json!({
+                "plan_id": sanitize_for_model(out.plan_id.as_str(), ctx.secret),
+                "step_id": sanitize_for_model(&out.step_id, ctx.secret),
                 "completed": out.completed,
                 "changed": out.changed,
                 "version": out.version,
-                "plan_digest": out.plan_digest,
+                "plan_digest": safe_plan_digest(out.plan_digest, ctx.secret),
                 "progress": format!("{}/{}", out.completed_steps, out.total_steps),
-                "anchor_preview": out.anchor_preview,
-            }))
-            .unwrap_or_else(|_| "{}".to_owned());
+                "anchor_preview": sanitize_for_model(&out.anchor_preview, ctx.secret),
+            });
             ToolCallExecution {
-                content: sanitize_for_model(&content, ctx.secret),
+                content: serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned()),
                 is_error: false,
             }
         }

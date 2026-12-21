@@ -282,6 +282,8 @@ pub struct Observation {
     pub prompted: bool,
     /// Passively captured allowlisted HTTP rate-limit headers from the latest DirectLlm response.
     pub rate_limit_headers: Vec<(String, String)>,
+    /// Explicitly set only when `stream.echo_guard` or `prompt_rounds` redaction rejects a payload.
+    pub redaction_blocked: bool,
 }
 
 /// Extracts strictly allowlisted, bounded rate-limit headers from a `reqwest::header::HeaderMap`.

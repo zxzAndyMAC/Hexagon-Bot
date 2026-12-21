@@ -119,7 +119,14 @@ impl<H: LiveHost> LiveTurn<'_, H> {
 
             let mut ended_round = false;
             while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
-                self.feed(&chunk)?;
+                if let Err(err) = self.feed(&chunk) {
+                    if let Protocol::Api(stream) = &self.session.protocol
+                        && stream.echo_guard_triggered
+                    {
+                        observed.redaction_blocked = true;
+                    }
+                    return Err(err);
+                }
                 if self.session.terminal().is_some() {
                     if let Some(draft) = &mut self.lane.draft
                         && let Protocol::Api(stream) = &mut self.session.protocol
@@ -139,7 +146,14 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             drop(response);
 
             if !ended_round {
-                return self.eof();
+                let res = self.eof();
+                if res.is_err()
+                    && let Protocol::Api(stream) = &self.session.protocol
+                    && stream.echo_guard_triggered
+                {
+                    observed.redaction_blocked = true;
+                }
+                return res;
             }
             if is_draft {
                 return self.commit_terminal(Stop::Completed);
@@ -170,7 +184,14 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                     results: Vec::new(),
                     injected_steer: Some(steer.text),
                 };
-                self.prepare_next_round(b.api, &mut req, &round, limit, &mut rounds_bytes)?;
+                self.prepare_next_round(
+                    b.api,
+                    &mut req,
+                    &round,
+                    limit,
+                    &mut rounds_bytes,
+                    observed,
+                )?;
                 pending_injected_steer = Some(steer.steer_id);
                 round_index = round_index.saturating_add(1);
                 continue;
@@ -240,7 +261,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 results,
                 injected_steer: steer.map(|s| s.text),
             };
-            self.prepare_next_round(b.api, &mut req, &round, limit, &mut rounds_bytes)?;
+            self.prepare_next_round(b.api, &mut req, &round, limit, &mut rounds_bytes, observed)?;
             pending_injected_steer = steer_id;
             round_index = round_index.saturating_add(1);
         }
@@ -259,11 +280,18 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         round: &ToolRound,
         limit: usize,
         rounds_bytes: &mut usize,
+        observed: &mut Observation,
     ) -> Result<()> {
         let before_len = serde_json::to_vec(&req.body)
             .map_err(|_| InvalidFrame)?
             .len();
-        append_tool_round_to_body(api, &mut req.body, round, self.host.redactor())?;
+        if let Err(err) = append_tool_round_to_body(api, &mut req.body, round, self.host.redactor())
+        {
+            if err == Denied {
+                observed.redaction_blocked = true;
+            }
+            return Err(err);
+        }
         if api == Api::AnthropicMessages && count_cache_control_breakpoints(&req.body) > 4 {
             return Err(InvalidFrame);
         }
