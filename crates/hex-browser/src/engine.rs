@@ -1,16 +1,26 @@
+mod dom;
 mod input;
 
+pub use dom::MAX_DOM_SNAPSHOT_BYTES;
+
 use crate::{
-    Annotation, BrowserBackend, BrowserError as Error, Diagnostics, FrameId, ImagePoint, Result,
-    Snapshot, TextInput, Viewport,
+    Annotation, BrowserBackend, BrowserError as Error, Diagnostics, FrameId, ImagePoint,
+    OpenCancel, Result, Snapshot, TextInput, Viewport,
+    dev_proxy::DevProxy,
     diagnostics::Filter,
-    transport::{ACTION, Commit, Events, Link},
+    egress::DevHop,
+    transport::{ACTION, Commit, DevCdpTransport, Events, Gate, Link, Opening},
 };
 use base64::prelude::*;
-use hex_core::{CssBoundingBox, ElementAnnotation, ElementAnnotationInput, SessionId};
+use hex_core::{
+    CssBoundingBox, ElementAnnotation, ElementAnnotationInput, SecretRedactor, SessionId,
+};
 use serde_json::{Value, json};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -66,6 +76,26 @@ impl Navigation<'_> {
     }
 }
 
+pub(super) struct DevState {
+    pub(super) proxy: DevProxy,
+    pub(super) refs: std::collections::HashMap<String, (u64, u64)>,
+    pub(super) next_ref_seq: u64,
+}
+
+impl DevState {
+    fn new(proxy: DevProxy) -> Self {
+        Self {
+            proxy,
+            refs: std::collections::HashMap::new(),
+            next_ref_seq: 1,
+        }
+    }
+    fn revoke(&mut self) {
+        self.refs.clear();
+        self.proxy.revoke();
+    }
+}
+
 pub struct BrowserSession {
     link: Link,
     id: SessionId,
@@ -73,6 +103,7 @@ pub struct BrowserSession {
     viewport: Viewport,
     sequence: u64,
     current: Option<(FrameId, Observation)>,
+    dev: Option<DevState>,
 }
 
 impl BrowserBackend for BrowserSession {
@@ -88,7 +119,36 @@ impl BrowserBackend for BrowserSession {
 }
 
 impl BrowserSession {
-    pub(super) fn attach(mut link: Link, id: SessionId) -> Result<Self> {
+    pub(super) fn attach(link: Link, id: SessionId) -> Result<Self> {
+        Self::attach_inner(link, id, None)
+    }
+
+    pub(super) fn attach_dev(link: Link, id: SessionId, proxy: DevProxy) -> Result<Self> {
+        Self::attach_inner(link, id, Some(proxy))
+    }
+
+    /// Opens a dev-egress `BrowserSession` backed by a controlled `DevCdpTransport`
+    /// and a live per-session `DevProxy`. Never exposes raw CDP commands on the session.
+    pub fn open_dev_with_transport(
+        session: SessionId,
+        proxy: DevProxy,
+        transport: Box<dyn DevCdpTransport>,
+        redactor: SecretRedactor,
+        cancel: &OpenCancel,
+    ) -> Result<Self> {
+        if proxy.port() == 0 || proxy.is_revoked() {
+            return Err(Error::Denied);
+        }
+        let link = Link::start(
+            move |_| Ok(transport),
+            Filter(redactor),
+            Opening::new(cancel),
+            Arc::<Gate>::default(),
+        )?;
+        Self::attach_dev(link, session, proxy)
+    }
+
+    fn attach_inner(mut link: Link, id: SessionId, dev_proxy: Option<DevProxy>) -> Result<Self> {
         let targets = link.call("Target.getTargets", json!({}), None)?;
         let mut pages = targets["targetInfos"]
             .as_array()
@@ -110,6 +170,13 @@ impl BrowserSession {
             link.call(method, json!({}), None)?;
         }
         link.call("Network.enable", json!({"maxPostDataSize":0}), None)?;
+        if dev_proxy.is_some() {
+            link.call(
+                "Network.setBypassServiceWorker",
+                json!({"bypass":true}),
+                None,
+            )?;
+        }
         link.call(
             "Page.setLifecycleEventsEnabled",
             json!({"enabled":true}),
@@ -122,6 +189,7 @@ impl BrowserSession {
             viewport: Viewport::default(),
             sequence: 0,
             current: None,
+            dev: dev_proxy.map(DevState::new),
         };
         session.link.call(
             "Emulation.setDeviceMetricsOverride",
@@ -143,7 +211,76 @@ impl BrowserSession {
 
     pub fn close(&mut self) -> Result<()> {
         self.current = None;
+        if let Some(dev) = self.dev.as_mut() {
+            dev.revoke();
+        }
         self.link.close()
+    }
+
+    pub fn dev_proxy_port(&self) -> Option<u16> {
+        self.dev.as_ref().map(|d| d.proxy.port())
+    }
+
+    pub fn register_dev_origin(&self, origin: &str) -> Result<()> {
+        self.dev
+            .as_ref()
+            .ok_or(Error::Denied)?
+            .proxy
+            .register_origin(origin)
+    }
+
+    pub fn navigate_dev(&mut self, url: &str) -> Result<()> {
+        self.link.check()?;
+        self.validate_dev_url(DevHop::Navigation, url)?;
+        let (ep, main) = {
+            let ev = self.link.shared.events()?;
+            (ev.epoch, ev.main.clone().ok_or(Error::StaleFrame)?)
+        };
+        let res = self.write(
+            "Page.navigate",
+            json!({"url": url, "frameId": main}),
+            Some(ep),
+        )?;
+        if res.get("errorText").is_some() {
+            return Err(Error::Denied);
+        }
+        if res["frameId"] != main || res["isDownload"] == true {
+            return self.unknown();
+        }
+        self.wait_navigation(ep, Navigation::Navigate(res["loaderId"].as_str()))
+    }
+
+    fn validate_dev_url(&self, hop: DevHop, raw: &str) -> Result<()> {
+        let proxy = &self.dev.as_ref().ok_or(Error::Denied)?.proxy;
+        let u = url::Url::parse(raw).map_err(|_| Error::Denied)?;
+        let h = u.host_str().ok_or(Error::Denied)?;
+        let p = u
+            .port_or_known_default()
+            .filter(|&p| p > 0)
+            .ok_or(Error::Denied)?;
+        let orig = format!("{}://{h}:{p}", u.scheme());
+        let sch = matches!(
+            (hop, u.scheme()),
+            (DevHop::WebSocket, "ws" | "wss") | (_, "http" | "https")
+        );
+        if raw.len() <= 4096
+            && !raw.contains(['@', '\\', '#'])
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
+            && sch
+            && proxy.allows_origin(&orig)
+        {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+
+    pub fn go_back(&mut self) -> Result<()> {
+        self.back()
+    }
+
+    pub fn go_forward(&mut self) -> Result<()> {
+        self.forward()
     }
 
     pub fn diagnostics(&self) -> Result<Diagnostics> {
@@ -279,7 +416,12 @@ impl BrowserSession {
             .ok_or(Error::InvalidInput)?;
         let entry = &history["entries"][index];
         let id = entry["id"].as_i64().ok_or(Error::InvalidInput)?;
-        self.browser_destination(field(&entry["url"])?)?;
+        let entry_url = field(&entry["url"])?;
+        if self.dev.is_some() {
+            self.validate_dev_url(DevHop::Navigation, entry_url)?;
+        } else {
+            self.browser_destination(entry_url)?;
+        }
         self.write(
             "Page.navigateToHistoryEntry",
             json!({"entryId":id}),

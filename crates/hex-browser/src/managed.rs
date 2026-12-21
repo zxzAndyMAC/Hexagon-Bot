@@ -3,6 +3,7 @@
 //! Verification is independent of session startup and is shared on warm reopen.
 use crate::{
     BrowserError as Error, BrowserSession, OpenCancel, Result,
+    dev_proxy::DevProxy,
     diagnostics::Filter,
     transport::{CdpTransport, Gate, Link, Opening},
 };
@@ -38,6 +39,59 @@ use tempfile::TempDir;
 const TREE: &str = "a5c305c39cd5e15970a77530db09d7ed3ac3acf799f601741a682f12115de8da";
 const EXE: &str = "Contents/MacOS/Google Chrome for Testing";
 const MAX_PACKET: usize = 24 * 1024 * 1024;
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Mandatory proxy bypass list for dev-egress sessions so Chromium cannot
+/// silently bypass the controlled loopback proxy for `127.0.0.1` / `localhost`.
+pub const DEV_PROXY_BYPASS_LIST: &str = "<-loopback>";
+
+/// Deterministic Chromium launch flags enforcing dev-egress isolation (`INV-ADE-17`).
+pub fn dev_chromium_args(proxy_port: u16) -> Result<Vec<String>> {
+    if proxy_port == 0 {
+        return Err(Error::InvalidInput);
+    }
+    Ok(vec![
+        format!("--proxy-server=http://127.0.0.1:{proxy_port}"),
+        format!("--proxy-bypass-list={DEV_PROXY_BYPASS_LIST}"),
+        "--disable-quic".to_owned(),
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_owned(),
+        "--disable-features=ServiceWorkerBypassFetchHandler,AsyncDns".to_owned(),
+    ])
+}
+
+/// Builds a restrictive macOS Seatbelt egress profile permitting outbound TCP
+/// ONLY to `localhost:<proxy_port>` (CDP runs over inherited pipes 3 and 4).
+pub fn dev_seatbelt_profile(proxy_port: u16, profile_dir: &Path) -> Result<String> {
+    if proxy_port == 0 {
+        return Err(Error::InvalidInput);
+    }
+    let dir = profile_dir.to_str().ok_or(Error::Denied)?;
+    if dir.is_empty() || dir.contains(['"', '\\']) || dir.chars().any(char::is_control) {
+        return Err(Error::Denied);
+    }
+    Ok(format!(
+        "(version 1)\n\
+         (allow default)\n\
+         (deny network-outbound)\n\
+         (deny network-inbound)\n\
+         (deny network-bind)\n\
+         (allow network-outbound (remote tcp \"localhost:{proxy_port}\"))\n\
+         (allow file-read* file-write* (subpath \"{dir}\"))\n"
+    ))
+}
+
+/// Fail-closed check (`INV-ADE-17`): verifies macOS egress containment can be
+/// enforced before launching a dev-egress renderer.
+pub fn dev_egress_containment_check(
+    proxy_port: u16,
+    profile_dir: &Path,
+    sandbox_exec: &Path,
+) -> Result<String> {
+    if !sandbox_exec.is_file() {
+        return Err(Error::Unsupported);
+    }
+    dev_seatbelt_profile(proxy_port, profile_dir)
+}
 
 #[derive(PartialEq)]
 struct Stamp(u64, u64, i64, i64, u64);
@@ -155,6 +209,35 @@ impl BrowserDriver {
             self.gate.clone(),
         )?;
         BrowserSession::attach(link, session)
+    }
+
+    /// Opens an isolated dev-egress Chromium session forced through `proxy`
+    /// with Seatbelt single-port TCP containment and `Network.setBypassServiceWorker(true)`.
+    /// Fails closed (`Error::Unsupported`) if renderer egress cannot be constrained (`INV-ADE-17`).
+    pub fn open_dev(
+        &self,
+        session: SessionId,
+        proxy: DevProxy,
+        redactor: SecretRedactor,
+        cancel: &OpenCancel,
+    ) -> Result<BrowserSession> {
+        let proxy_port = proxy.port();
+        if proxy_port == 0 || proxy.is_revoked() {
+            return Err(Error::Denied);
+        }
+        if !Path::new(SANDBOX_EXEC).is_file() {
+            proxy.revoke();
+            return Err(Error::Unsupported);
+        }
+        let opening = Opening::new(cancel);
+        let config = self.clone();
+        let link = Link::start(
+            move |budget| Pipe::launch_dev(&config, proxy_port, budget),
+            Filter(redactor),
+            opening,
+            self.gate.clone(),
+        )?;
+        BrowserSession::attach_dev(link, session, proxy)
     }
 
     /// Confirm completion after an open or drain timeout. Busy means the
@@ -294,7 +377,102 @@ fn browser_command(exe: PathBuf, path: &Path) -> Command {
     command
 }
 
+fn browser_command_dev(
+    exe: PathBuf,
+    path: &Path,
+    proxy_port: u16,
+    seatbelt_profile: &str,
+) -> Result<Command> {
+    let dev_args = dev_chromium_args(proxy_port)?;
+    let mut command = Command::new(SANDBOX_EXEC);
+    command
+        .arg("-p")
+        .arg(seatbelt_profile)
+        .arg(exe)
+        .env_clear()
+        .env("HOME", path)
+        .env("TMPDIR", path)
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--remote-debugging-pipe",
+            "--incognito",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-crashpad-for-testing",
+            "--disable-breakpad",
+            "--disable-crash-reporter",
+            "--disable-default-apps",
+            "--disable-domain-reliability",
+            "--password-store=basic",
+            "--use-mock-keychain",
+            "--disk-cache-size=1",
+            "--window-size=800,600",
+        ])
+        .args(dev_args)
+        .arg({
+            let mut arg = std::ffi::OsString::from("--user-data-dir=");
+            arg.push(path);
+            arg
+        });
+    Ok(command)
+}
+
 impl Pipe {
+    fn launch_dev(driver: &BrowserDriver, proxy_port: u16, opening: &Opening) -> Result<Self> {
+        let exe = driver.bundle.executable()?;
+        opening.check()?;
+        let (input, writer) = io::pipe().map_err(|_| Error::Disconnected)?;
+        let (reader, output) = io::pipe().map_err(|_| Error::Disconnected)?;
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Disconnected)?;
+        let profile = tempfile::Builder::new()
+            .prefix("hex-cdp-dev-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(&driver.temp_root)
+            .map_err(|_| Error::Denied)?;
+        let owner = start_owned(
+            profile,
+            opening,
+            |path| {
+                let seatbelt =
+                    dev_egress_containment_check(proxy_port, path, Path::new(SANDBOX_EXEC))?;
+                let mut command = browser_command_dev(exe, path, proxy_port, &seatbelt)?;
+                command
+                    .arg("about:blank")
+                    .fd_mappings(vec![
+                        FdMapping {
+                            parent_fd: input.into(),
+                            child_fd: 3,
+                        },
+                        FdMapping {
+                            parent_fd: output.into(),
+                            child_fd: 4,
+                        },
+                    ])
+                    .map_err(|_| Error::Disconnected)?;
+                Ok(command)
+            },
+            TempDir::close,
+        )?;
+        Ok(Self {
+            owner,
+            reader,
+            writer,
+            data: Vec::new(),
+            start: 0,
+            scanned: 0,
+        })
+    }
+
     fn launch(driver: &BrowserDriver, opening: &Opening) -> Result<Self> {
         let exe = driver.bundle.executable()?;
         opening.check()?;

@@ -1257,3 +1257,751 @@ fn dev_traffic_is_pinned_for_each_hop_and_revocation_closes_streams() -> Result<
     assert_eq!(net.register(origin), Err(Error::Denied));
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn dev_open_args_seatbelt_and_public_loopback_isolation() -> Result<()> {
+    use std::path::Path;
+    let args = dev_chromium_args(43210)?;
+    for expected in [
+        "--proxy-server=http://127.0.0.1:43210",
+        "--proxy-bypass-list=<-loopback>",
+        "--disable-quic",
+        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+        "--disable-features=ServiceWorkerBypassFetchHandler,AsyncDns",
+    ] {
+        assert!(
+            args.iter().any(|a| a == expected),
+            "missing mandatory dev flag: {expected}"
+        );
+    }
+    assert_eq!(dev_chromium_args(0), Err(Error::InvalidInput));
+    let profile = dev_seatbelt_profile(43210, Path::new("/tmp/hex-dev-profile"))?;
+    assert!(profile.contains("(deny network-outbound)"));
+    assert!(profile.contains("(allow network-outbound (remote tcp \"localhost:43210\"))"));
+    assert_eq!(
+        dev_egress_containment_check(
+            43210,
+            Path::new("/tmp/hex-dev-profile"),
+            Path::new("/nonexistent/sandbox-exec"),
+        ),
+        Err(Error::Unsupported)
+    );
+    // Legacy public browsing path must still hard-reject loopback.
+    let (mut public_session, _) = open(Mode::Normal)?;
+    assert_eq!(
+        public_session.navigate("http://127.0.0.1:3000/"),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        public_session.navigate_dev("http://127.0.0.1:3000/"),
+        Err(Error::Denied)
+    );
+    Ok(())
+}
+
+#[test]
+fn dev_proxy_enforces_hops_smuggling_non_redirect_ws_and_instant_revoke() -> Result<()> {
+    use std::{
+        io::{ErrorKind, Read, Write},
+        net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    struct OkSock(SocketAddr);
+    impl DevSocket for OkSock {
+        fn direct_peer(&self) -> Option<SocketAddr> {
+            Some(self.0)
+        }
+        fn submit(&mut self, _: DevHop, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct TestConn {
+        owner: SessionId,
+        allowed_port: u16,
+        control_port: u16,
+    }
+    impl DevConnector for TestConn {
+        type Socket = OkSock;
+        fn grant(&self, session: SessionId, origin: &str) -> Option<DevGrant> {
+            let port: u16 = origin.rsplit_once(':')?.1.parse().ok()?;
+            if port == self.control_port {
+                return Some(DevGrant::Control);
+            }
+            (session == self.owner && port == self.allowed_port)
+                .then_some(DevGrant::Owned(session, 1))
+        }
+        fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>> {
+            match host {
+                "127.0.0.1" | "localhost" => Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+                _ => Err(Error::Denied),
+            }
+        }
+        fn connect_direct(&mut self, address: SocketAddr) -> Result<Self::Socket> {
+            Ok(OkSock(address))
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    // Local HTTP + WebSocket echo server on ephemeral port.
+    let srv = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Disconnected)?;
+    let srv_port = srv.local_addr().map_err(|_| Error::Disconnected)?.port();
+    srv.set_nonblocking(true).map_err(|_| Error::Disconnected)?;
+    let stop_srv = Arc::clone(&stop);
+    let srv_thread = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut s, _)) = srv.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let stop_c = Arc::clone(&stop_srv);
+            thread::spawn(move || {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let Ok(n) = s.read(&mut buf) else { return };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /ok ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello",
+                    );
+                } else if req.starts_with("GET /redir ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\n\r\n",
+                    );
+                } else if req.starts_with("GET /ws ") {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                    );
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                    let mut wb = [0u8; 256];
+                    while !stop_c.load(Ordering::Acquire) {
+                        match s.read(&mut wb) {
+                            Ok(0) => break,
+                            Ok(k) => {
+                                if s.write_all(&wb[..k]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    || e.kind() == ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // Two sentinel listeners measuring exact received bytes (must stay 0!).
+    let spawn_sentinel =
+        |stop_flag: Arc<AtomicBool>| -> Result<(u16, Arc<AtomicUsize>, thread::JoinHandle<()>)> {
+            let l = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Disconnected)?;
+            let p = l.local_addr().map_err(|_| Error::Disconnected)?.port();
+            l.set_nonblocking(true).map_err(|_| Error::Disconnected)?;
+            let bytes = Arc::new(AtomicUsize::new(0));
+            let b = Arc::clone(&bytes);
+            let h = thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    if let Ok((mut s, _)) = l.accept() {
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                        let mut buf = [0u8; 1024];
+                        if let Ok(n) = s.read(&mut buf) {
+                            b.fetch_add(n, Ordering::AcqRel);
+                        }
+                        let _ = s.shutdown(Shutdown::Both);
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            });
+            Ok((p, bytes, h))
+        };
+    let (unreg_port, unreg_bytes, unreg_h) = spawn_sentinel(Arc::clone(&stop))?;
+    let (ctrl_port, ctrl_bytes, ctrl_h) = spawn_sentinel(Arc::clone(&stop))?;
+
+    let owner = id(42);
+    let proxy = DevProxy::start(
+        owner,
+        TestConn {
+            owner,
+            allowed_port: srv_port,
+            control_port: ctrl_port,
+        },
+    )?;
+    proxy.register_origin(&format!("http://127.0.0.1:{srv_port}"))?;
+    proxy.register_origin(&format!("ws://127.0.0.1:{srv_port}"))?;
+    assert_eq!(
+        proxy.register_origin(&format!("http://127.0.0.1:{ctrl_port}")),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        proxy.register_origin(&format!("http://127.0.0.1:{unreg_port}")),
+        Err(Error::Denied)
+    );
+
+    let send_raw = |raw: &str| -> Result<String> {
+        let mut s =
+            TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(raw.as_bytes())
+            .map_err(|_| Error::Disconnected)?;
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        Ok(out)
+    };
+
+    // Authorized 200 OK forces Connection: close.
+    let ok_resp = send_raw(&format!(
+        "GET http://127.0.0.1:{srv_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nConnection: keep-alive\r\n\r\n"
+    ))?;
+    assert!(ok_resp.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(ok_resp.to_ascii_lowercase().contains("connection: close"));
+    assert!(ok_resp.ends_with("\r\n\r\nhello"));
+
+    // 302 redirect is forwarded verbatim (never followed inside proxy).
+    let redir_resp = send_raw(&format!(
+        "GET http://127.0.0.1:{srv_port}/redir HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\n\r\n"
+    ))?;
+    assert!(redir_resp.starts_with("HTTP/1.1 302 Found\r\n"));
+    assert!(redir_resp.contains("169.254.169.254"));
+
+    // Unauthorized targets -> 403 Forbidden and 0 bytes to sentinels.
+    for blocked in [
+        format!(
+            "GET http://127.0.0.1:{unreg_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{unreg_port}\r\n\r\n"
+        ),
+        format!(
+            "GET http://127.0.0.1:{ctrl_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{ctrl_port}\r\n\r\n"
+        ),
+        "GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"
+            .to_owned(),
+        "GET http://10.0.0.1/ HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n".to_owned(),
+        "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n".to_owned(),
+        format!("CONNECT 127.0.0.1:{unreg_port} HTTP/1.1\r\nHost: 127.0.0.1:{unreg_port}\r\n\r\n"),
+        format!("CONNECT 127.0.0.1:{ctrl_port} HTTP/1.1\r\nHost: 127.0.0.1:{ctrl_port}\r\n\r\n"),
+    ] {
+        let resp = send_raw(&blocked)?;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "expected 403, got: {resp}"
+        );
+    }
+    // Header smuggling -> 400 Bad Request.
+    for smuggle in [
+        format!(
+            "POST http://127.0.0.1:{srv_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ),
+        format!(
+            "POST http://127.0.0.1:{srv_port}/ok HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n"
+        ),
+    ] {
+        let resp = send_raw(&smuggle)?;
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "expected 400, got: {resp}"
+        );
+    }
+    assert_eq!(unreg_bytes.load(Ordering::Acquire), 0);
+    assert_eq!(ctrl_bytes.load(Ordering::Acquire), 0);
+
+    // Authorized WebSocket tunnel stays live until revoke(), which immediately aborts it and closes listener.
+    let mut ws =
+        TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+    let _ = ws.set_read_timeout(Some(Duration::from_secs(2)));
+    ws.write_all(
+        format!(
+            "GET http://127.0.0.1:{srv_port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{srv_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|_| Error::Disconnected)?;
+    let mut hs = [0u8; 256];
+    let n = ws.read(&mut hs).map_err(|_| Error::Disconnected)?;
+    assert!(String::from_utf8_lossy(&hs[..n]).starts_with("HTTP/1.1 101 "));
+    ws.write_all(b"ping").map_err(|_| Error::Disconnected)?;
+    let mut echo = [0u8; 16];
+    let en = ws.read(&mut echo).map_err(|_| Error::Disconnected)?;
+    assert_eq!(&echo[..en], b"ping");
+
+    let p = proxy.port();
+    proxy.revoke();
+    // Listener MUST immediately return ECONNREFUSED after revoke() returns.
+    let err = TcpStream::connect(("127.0.0.1", p))
+        .err()
+        .ok_or(Error::Protocol)?;
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    // Live WebSocket stream MUST immediately close with EOF or explicit reset (never TimedOut/WouldBlock).
+    assert_stream_closed(&mut ws, "ipv4 ws after revoke");
+
+    stop.store(true, Ordering::Release);
+    let _ = (srv_thread.join(), unreg_h.join(), ctrl_h.join());
+    Ok(())
+}
+
+fn assert_stream_closed(stream: &mut std::net::TcpStream, label: &str) {
+    use std::io::{ErrorKind, Read};
+    use std::time::Duration;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut after = [0u8; 64];
+    match stream.read(&mut after) {
+        Ok(0) => {}
+        Ok(n) => {
+            assert_eq!(
+                n, 0,
+                "{label}: expected EOF/reset after teardown, got {n} bytes"
+            );
+        }
+        Err(e) => {
+            assert!(
+                matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::UnexpectedEof
+                ),
+                "{label}: expected EOF or explicit reset, got {:?}: {e}",
+                e.kind()
+            );
+        }
+    }
+}
+
+#[test]
+fn dev_proxy_allows_ipv6_loopback_http_and_ws_hmr_and_revokes_cleanly() -> Result<()> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    struct DummySock(SocketAddr);
+    impl DevSocket for DummySock {
+        fn direct_peer(&self) -> Option<SocketAddr> {
+            Some(self.0)
+        }
+        fn submit(&mut self, _: DevHop, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct V6Conn {
+        owner: SessionId,
+        allowed_port: u16,
+    }
+    impl DevConnector for V6Conn {
+        type Socket = DummySock;
+        fn grant(&self, s: SessionId, origin: &str) -> Option<DevGrant> {
+            if s != self.owner {
+                return None;
+            }
+            let port: u16 = origin.rsplit_once(':')?.1.parse().ok()?;
+            (port == self.allowed_port).then_some(DevGrant::Owned(s, 1))
+        }
+        fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>> {
+            match host {
+                "[::1]" | "::1" => Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+                _ => Err(Error::Denied),
+            }
+        }
+        fn connect_direct(&mut self, addr: SocketAddr) -> Result<Self::Socket> {
+            Ok(DummySock(addr))
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let v6_srv = TcpListener::bind("[::1]:0").map_err(|_| Error::Disconnected)?;
+    let srv_port = v6_srv.local_addr().map_err(|_| Error::Disconnected)?.port();
+    v6_srv
+        .set_nonblocking(true)
+        .map_err(|_| Error::Disconnected)?;
+    let stop_srv = Arc::clone(&stop);
+    let srv_h = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            if let Ok((mut c, _)) = v6_srv.accept() {
+                let _ = c.set_nonblocking(false);
+                let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = c.read(&mut buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /hmr ") {
+                        let _ = c.write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                        );
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut frame = [0u8; 256];
+                        while let Ok(k) = c.read(&mut frame) {
+                            if k == 0 {
+                                break;
+                            }
+                            if c.write_all(&frame[..k]).is_err() {
+                                break;
+                            }
+                        }
+                    } else if req.starts_with("GET / ") {
+                        let body = b"<h1>IPv6 Dev App</h1>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = c.write_all(resp.as_bytes());
+                        let _ = c.write_all(body);
+                    }
+                });
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let unreg_v6 = TcpListener::bind("[::1]:0").map_err(|_| Error::Disconnected)?;
+    let unreg_port = unreg_v6
+        .local_addr()
+        .map_err(|_| Error::Disconnected)?
+        .port();
+    unreg_v6
+        .set_nonblocking(true)
+        .map_err(|_| Error::Disconnected)?;
+    let unreg_bytes = Arc::new(AtomicUsize::new(0));
+    let (ub, st_u) = (Arc::clone(&unreg_bytes), Arc::clone(&stop));
+    let unreg_h = thread::spawn(move || {
+        while !st_u.load(Ordering::Acquire) {
+            if let Ok((mut c, _)) = unreg_v6.accept() {
+                let mut b = [0u8; 256];
+                if let Ok(n) = c.read(&mut b) {
+                    ub.fetch_add(n, Ordering::Release);
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+
+    let owner = id(88);
+    let proxy = DevProxy::start(
+        owner,
+        V6Conn {
+            owner,
+            allowed_port: srv_port,
+        },
+    )?;
+    proxy.register_origin(&format!("http://[::1]:{srv_port}"))?;
+    proxy.register_origin(&format!("ws://[::1]:{srv_port}"))?;
+
+    // 1. Authorized IPv6 HTTP page fetch through live DevProxy -> 200 OK + real body.
+    let mut http =
+        TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+    let _ = http.set_read_timeout(Some(Duration::from_secs(2)));
+    http.write_all(
+        format!("GET http://[::1]:{srv_port}/ HTTP/1.1\r\nHost: [::1]:{srv_port}\r\n\r\n")
+            .as_bytes(),
+    )
+    .map_err(|_| Error::Disconnected)?;
+    let mut page = String::new();
+    let _ = http.read_to_string(&mut page);
+    assert!(page.starts_with("HTTP/1.1 200 OK"), "got: {page}");
+    assert!(page.contains("<h1>IPv6 Dev App</h1>"), "got: {page}");
+
+    // 2. Unauthorized IPv6 port -> 403 Forbidden and 0 B to unregistered [::1] sentinel.
+    let mut bad =
+        TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+    let _ = bad.set_read_timeout(Some(Duration::from_secs(2)));
+    bad.write_all(
+        format!("GET http://[::1]:{unreg_port}/ HTTP/1.1\r\nHost: [::1]:{unreg_port}\r\n\r\n")
+            .as_bytes(),
+    )
+    .map_err(|_| Error::Disconnected)?;
+    let mut bad_resp = String::new();
+    let _ = bad.read_to_string(&mut bad_resp);
+    assert!(
+        bad_resp.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 for unregistered [::1], got: {bad_resp}"
+    );
+    assert_eq!(unreg_bytes.load(Ordering::Acquire), 0);
+
+    // 3. Authorized IPv6 WebSocket HMR upgrade -> 101 Switching Protocols + HMR echo.
+    let mut ws =
+        TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+    let _ = ws.set_read_timeout(Some(Duration::from_secs(2)));
+    ws.write_all(
+        format!(
+            "GET http://[::1]:{srv_port}/hmr HTTP/1.1\r\nHost: [::1]:{srv_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .map_err(|_| Error::Disconnected)?;
+    let mut hs = [0u8; 256];
+    let n = ws.read(&mut hs).map_err(|_| Error::Disconnected)?;
+    assert!(
+        String::from_utf8_lossy(&hs[..n]).starts_with("HTTP/1.1 101 "),
+        "expected 101 for IPv6 WS HMR"
+    );
+    let hmr_msg = br#"{"type":"hmr-update","module":"app.tsx"}"#;
+    ws.write_all(hmr_msg).map_err(|_| Error::Disconnected)?;
+    let mut echo = [0u8; 128];
+    let en = ws.read(&mut echo).map_err(|_| Error::Disconnected)?;
+    assert_eq!(&echo[..en], hmr_msg);
+
+    // 4. Authorized IPv6 CONNECT tunnel -> 200 Connection Established.
+    let mut tun =
+        TcpStream::connect(("127.0.0.1", proxy.port())).map_err(|_| Error::Disconnected)?;
+    let _ = tun.set_read_timeout(Some(Duration::from_secs(2)));
+    tun.write_all(
+        format!("CONNECT [::1]:{srv_port} HTTP/1.1\r\nHost: [::1]:{srv_port}\r\n\r\n").as_bytes(),
+    )
+    .map_err(|_| Error::Disconnected)?;
+    let mut th = [0u8; 128];
+    let tn = tun.read(&mut th).map_err(|_| Error::Disconnected)?;
+    assert!(
+        String::from_utf8_lossy(&th[..tn]).starts_with("HTTP/1.1 200 "),
+        "expected 200 for IPv6 CONNECT"
+    );
+
+    // 5. Revoke immediately closes listener (ECONNREFUSED) AND tears down both live IPv6 streams cleanly.
+    let p = proxy.port();
+    proxy.revoke();
+    let err = TcpStream::connect(("127.0.0.1", p))
+        .err()
+        .ok_or(Error::Protocol)?;
+    assert_eq!(err.kind(), ErrorKind::ConnectionRefused);
+    assert_stream_closed(&mut ws, "ipv6 ws hmr after revoke");
+    assert_stream_closed(&mut tun, "ipv6 connect tunnel after revoke");
+    assert_eq!(unreg_bytes.load(Ordering::Acquire), 0);
+
+    stop.store(true, Ordering::Release);
+    let _ = (srv_h.join(), unreg_h.join());
+    Ok(())
+}
+
+#[test]
+fn dev_dom_snapshot_redaction_12kib_utf8_stale_epoch_and_degenerate_box() -> Result<()> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    struct DummySock(SocketAddr);
+    impl DevSocket for DummySock {
+        fn direct_peer(&self) -> Option<SocketAddr> {
+            Some(self.0)
+        }
+        fn submit(&mut self, _: DevHop, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct LocalConn(SessionId);
+    impl DevConnector for LocalConn {
+        type Socket = DummySock;
+        fn grant(&self, s: SessionId, origin: &str) -> Option<DevGrant> {
+            (s == self.0 && origin.ends_with(":3456")).then_some(DevGrant::Owned(s, 1))
+        }
+        fn resolve_all(&self, host: &str) -> Result<Vec<IpAddr>> {
+            (host == "127.0.0.1")
+                .then(|| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+                .ok_or(Error::Denied)
+        }
+        fn connect_direct(&mut self, a: SocketAddr) -> Result<Self::Socket> {
+            Ok(DummySock(a))
+        }
+    }
+
+    struct DomFake {
+        queue: VecDeque<Value>,
+        methods: Arc<Mutex<Vec<String>>>,
+        mouse_events: Arc<Mutex<Vec<(f64, f64)>>>,
+        huge_utf8: Arc<AtomicBool>,
+        degenerate_box: Arc<AtomicBool>,
+        page: usize,
+    }
+    impl DevCdpTransport for DomFake {
+        fn send(&mut self, mut packet: Value) -> Result<()> {
+            let method = packet["method"].as_str().ok_or(Error::Protocol)?.to_owned();
+            assert_ne!(
+                method, "Runtime.evaluate",
+                "dom_snapshot must never execute page JS"
+            );
+            self.methods
+                .lock()
+                .map_err(|_| Error::Protocol)?
+                .push(method.clone());
+            let params = &packet["params"];
+            let result = match method.as_str() {
+                "Target.getTargets" => {
+                    json!({"targetInfos":[{"type":"page","targetId":"t1","attached":false,"url":"about:blank"}]})
+                }
+                "Target.attachToTarget" => json!({"sessionId":"dev1"}),
+                "Page.enable"
+                | "DOM.enable"
+                | "Runtime.enable"
+                | "Log.enable"
+                | "Network.enable"
+                | "Network.setBypassServiceWorker"
+                | "Page.setLifecycleEventsEnabled"
+                | "Emulation.setDeviceMetricsOverride"
+                | "DOM.focus"
+                | "Input.insertText" => json!({}),
+                "Page.getFrameTree" => {
+                    json!({"frameTree":{"frame":{"id":"main","loaderId":format!("L{}", self.page),"url":"http://127.0.0.1:3456/"}}})
+                }
+                "Page.getNavigationHistory" => json!({
+                    "currentIndex": self.page,
+                    "entries": [
+                        {"id": 1, "url": "http://u:p@127.0.0.1:3456/home?token=fixture-marker#frag", "title": "Home Authorization: Bearer fixture-marker"},
+                        {"id": 2, "url": "http://127.0.0.1:3456/next", "title": "Next Page"}
+                    ]
+                }),
+                "DOM.getDocument" => json!({"root":{"nodeId":1}}),
+                "Accessibility.getFullAXTree" => {
+                    let mut nodes = vec![
+                        json!({"backendDOMNodeId":10,"ignored":false,"role":{"value":"button"},"name":{"value":"Save"},"properties":[{"name":"clickable","value":{"value":true}}]}),
+                        json!({"backendDOMNodeId":11,"ignored":false,"role":{"value":"textbox"},"name":{"value":"Search"},"value":{"value":"Cookie: sid=fixture-marker"},"properties":[{"name":"focusable","value":{"value":true}}]}),
+                    ];
+                    if self.huge_utf8.load(Ordering::Acquire) {
+                        for i in 0..80u64 {
+                            nodes.push(json!({
+                                "backendDOMNodeId": 100 + i,
+                                "ignored": false,
+                                "role": {"value": "StaticText"},
+                                "name": {"value": format!("项{} {}", i, "界".repeat(120))}
+                            }));
+                        }
+                    }
+                    json!({"nodes": nodes})
+                }
+                "DOM.getBoxModel" => {
+                    if self.degenerate_box.load(Ordering::Acquire) {
+                        json!({"model":{"content":[10,10,10,10,10,10,10,10]}})
+                    } else {
+                        json!({"model":{"content":[20,40,120,40,120,80,20,80]}})
+                    }
+                }
+                "Input.dispatchMouseEvent" => {
+                    if params["type"] == "mousePressed" {
+                        let x = params["x"].as_f64().ok_or(Error::Protocol)?;
+                        let y = params["y"].as_f64().ok_or(Error::Protocol)?;
+                        self.mouse_events
+                            .lock()
+                            .map_err(|_| Error::Protocol)?
+                            .push((x, y));
+                    }
+                    json!({})
+                }
+                "Page.navigate" => {
+                    self.page = 1;
+                    self.queue.push_back(json!({"sessionId":"dev1","method":"Page.frameNavigated","params":{"frame":{"id":"main","loaderId":"L1"}}}));
+                    self.queue.push_back(json!({"sessionId":"dev1","method":"Page.lifecycleEvent","params":{"name":"load","frameId":"main","loaderId":"L1"}}));
+                    json!({"frameId":"main","loaderId":"L1"})
+                }
+                _ => return Err(Error::Denied),
+            };
+            let mut reply = json!({"id": packet["id"].take(), "result": result});
+            if packet.get("sessionId").is_some() {
+                reply["sessionId"] = json!("dev1");
+            }
+            self.queue.push_back(reply);
+            Ok(())
+        }
+        fn receive(&mut self) -> Result<Option<Value>> {
+            if self.queue.is_empty() {
+                thread::sleep(std::time::Duration::from_micros(100));
+            }
+            Ok(self.queue.pop_front())
+        }
+        fn shutdown(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let owner = id(77);
+    let proxy = DevProxy::start(owner, LocalConn(owner))?;
+    proxy.register_origin("http://127.0.0.1:3456")?;
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let mouse_events = Arc::new(Mutex::new(Vec::new()));
+    let huge_utf8 = Arc::new(AtomicBool::new(false));
+    let degenerate_box = Arc::new(AtomicBool::new(false));
+    let mut redactor = SecretRedactor::new();
+    redactor.register_canary("fixture-marker");
+    let mut sess = BrowserSession::open_dev_with_transport(
+        owner,
+        proxy,
+        Box::new(DomFake {
+            queue: VecDeque::new(),
+            methods: Arc::clone(&methods),
+            mouse_events: Arc::clone(&mouse_events),
+            huge_utf8: Arc::clone(&huge_utf8),
+            degenerate_box: Arc::clone(&degenerate_box),
+            page: 0,
+        }),
+        redactor,
+        &OpenCancel::default(),
+    )?;
+    assert!(
+        methods
+            .lock()
+            .map_err(|_| Error::Protocol)?
+            .iter()
+            .any(|m| m == "Network.setBypassServiceWorker")
+    );
+
+    // Snapshot redacts secrets while keeping safe labels intact.
+    let snap = sess.dom_snapshot()?;
+    let raw_json = snap.to_json_string()?;
+    assert!(raw_json.len() <= MAX_DOM_SNAPSHOT_BYTES);
+    assert!(!raw_json.contains("fixture-marker"));
+    assert!(!raw_json.contains("u:p@"));
+    assert!(snap.nodes.iter().any(|n| n.name == "Save" && n.clickable));
+    let btn_ref = snap.nodes[0].ref_id.clone();
+    let input_ref = snap.nodes[1].ref_id.clone();
+
+    // Real click computes exact box center (70.0, 60.0).
+    sess.click_ref(&btn_ref)?;
+    assert_eq!(
+        *mouse_events.lock().map_err(|_| Error::Protocol)?,
+        vec![(70.0, 60.0)]
+    );
+
+    // Degenerate box model MUST hard-reject StaleFrame and NEVER degrade to (0, 0).
+    degenerate_box.store(true, Ordering::Release);
+    assert_eq!(sess.click_ref(&btn_ref), Err(Error::StaleFrame));
+    assert_eq!(mouse_events.lock().map_err(|_| Error::Protocol)?.len(), 1);
+    degenerate_box.store(false, Ordering::Release);
+
+    // type_ref works for normal text and denies secret canary.
+    sess.type_ref(&input_ref, "hello world")?;
+    assert_eq!(
+        sess.type_ref(&input_ref, "fixture-marker"),
+        Err(Error::Denied)
+    );
+
+    // Massive multi-byte UTF-8 snapshot stays strictly <= 12 KiB with truncated = true.
+    huge_utf8.store(true, Ordering::Release);
+    let big = sess.dom_snapshot()?;
+    assert!(big.truncated);
+    assert!(big.to_json_string()?.len() <= MAX_DOM_SNAPSHOT_BYTES);
+    huge_utf8.store(false, Ordering::Release);
+
+    // Unauthorized URL rejected before CDP Page.navigate.
+    assert_eq!(
+        sess.navigate_dev("http://169.254.169.254/"),
+        Err(Error::Denied)
+    );
+
+    // After navigation advances document_epoch AND a new snapshot is taken,
+    // new refs MUST be strictly monotonic/disjoint and old refs MUST still hard-reject StaleFrame!
+    sess.navigate_dev("http://127.0.0.1:3456/next")?;
+    let snap2 = sess.dom_snapshot()?;
+    assert!(
+        !snap2
+            .nodes
+            .iter()
+            .any(|n| n.ref_id == btn_ref || n.ref_id == input_ref),
+        "new epoch snapshot must never rebind prior eN refs"
+    );
+    assert_eq!(sess.click_ref(&btn_ref), Err(Error::StaleFrame));
+    assert_eq!(sess.click_ref(&input_ref), Err(Error::StaleFrame));
+    assert_eq!(mouse_events.lock().map_err(|_| Error::Protocol)?.len(), 1);
+    sess.click_ref(&snap2.nodes[0].ref_id)?;
+    assert_eq!(mouse_events.lock().map_err(|_| Error::Protocol)?.len(), 2);
+    sess.close()?;
+    Ok(())
+}

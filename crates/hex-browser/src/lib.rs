@@ -6,6 +6,7 @@
 //! No CDP endpoint, target identifier, executable arguments or raw events cross
 //! this boundary. Only a locally authorized host may consume snapshot pixels.
 
+mod dev_proxy;
 mod diagnostics;
 mod egress;
 mod engine;
@@ -15,11 +16,16 @@ mod managed;
 mod tests;
 mod transport;
 
+pub use dev_proxy::DevProxy;
 pub use diagnostics::{ConsoleEntry, ConsoleSource, Diagnostics, NetworkEntry};
 pub use egress::{DevConnector, DevEgress, DevGrant, DevHop, DevSocket};
-pub use engine::BrowserSession;
+pub use engine::{BrowserSession, MAX_DOM_SNAPSHOT_BYTES};
 #[cfg(target_os = "macos")]
-pub use managed::BrowserDriver;
+pub use managed::{
+    BrowserDriver, DEV_PROXY_BYPASS_LIST, dev_chromium_args, dev_egress_containment_check,
+    dev_seatbelt_profile,
+};
+pub use transport::DevCdpTransport;
 
 use hex_core::{ElementAnnotation, SessionId};
 use std::sync::{
@@ -163,4 +169,25 @@ impl TextInput {
     pub fn new(text: String) -> Self {
         Self(text)
     }
+}
+
+/// Redacted read-only AXTree/DOM node summary returned by `BrowserSession::dom_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomNodeSummary {
+    pub ref_id: String,
+    pub role: String,
+    pub name: String,
+    pub value_redacted: Option<String>,
+    pub clickable: bool,
+    pub focusable: bool,
+}
+
+/// Bounded (`<= 12 KiB`), secret-redacted read-only DOM/AXTree snapshot for dev-egress sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomSnapshot {
+    pub document_epoch: u64,
+    pub url: String,
+    pub title: String,
+    pub truncated: bool,
+    pub nodes: Vec<DomNodeSummary>,
 }

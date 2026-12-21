@@ -43,6 +43,7 @@ impl Default for Resources {
 }
 impl Drop for Resources {
     fn drop(&mut self) {
+        self.browser.revoke_all_dev_sessions();
         self.shutdown_ade_mcp();
     }
 }
@@ -124,6 +125,7 @@ impl Resources {
         Ok(())
     }
     pub(in crate::transport) fn revoke_ade_mcp_session(&self, sid: &SessionId) {
+        self.browser.revoke_dev_session(sid);
         self.ade_browser_gateway.revoke_session(sid);
         let removed = self.ade_mcp.lock().ok().and_then(|mut m| m.remove(sid));
         if let Some((_, _, mut listener)) = removed {
@@ -406,6 +408,14 @@ pub enum HumanReview {
     },
 }
 type Review = Box<dyn Fn(&HumanReview) -> bool + Send + Sync>;
+pub(in crate::transport) type DevBrowserTransportFactory = Arc<
+    dyn Fn(
+            u16,
+        )
+            -> std::result::Result<Box<dyn hex_browser::DevCdpTransport>, hex_browser::BrowserError>
+        + Send
+        + Sync,
+>;
 #[derive(Default)]
 pub struct HostServices {
     pub(in crate::transport) evidence: services::Evidence,
@@ -420,6 +430,9 @@ pub struct HostServices {
     pub(super) home_dir_override: Option<PathBuf>,
     pub(in crate::transport) ade_browser:
         Option<turns::live::tools::browser_tools::ControlledBrowserTransport>,
+    pub(in crate::transport) dev_browser_transport: Option<DevBrowserTransportFactory>,
+    pub(in crate::transport) dev_browser_control_ports: Vec<u16>,
+    pub(in crate::transport) dev_browser_human_grants: Vec<(SessionId, u16, u64)>,
     pub(in crate::transport) github_wire_override: Option<crate::transport::GitHubWireOverride>,
 }
 impl HostServices {
@@ -429,6 +442,38 @@ impl HostServices {
         transport: turns::live::tools::browser_tools::ControlledBrowserTransport,
     ) -> Self {
         self.ade_browser = Some(transport);
+        self
+    }
+    /// Installs a controlled `DevCdpTransport` factory for the default production
+    /// `ResourcesBrowserAdeAdapter` dev-egress pool (receives the live `DevProxy` port).
+    pub fn with_dev_browser_transport<F>(mut self, factory: F) -> Self
+    where
+        F: Fn(
+                u16,
+            ) -> std::result::Result<
+                Box<dyn hex_browser::DevCdpTransport>,
+                hex_browser::BrowserError,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        self.dev_browser_transport = Some(Arc::new(factory));
+        self
+    }
+    /// Registers authenticated control ports that `DevEgress` MUST always deny (`DevGrant::Control`).
+    pub fn with_dev_browser_control_ports(mut self, ports: Vec<u16>) -> Self {
+        self.dev_browser_control_ports = ports;
+        self
+    }
+    /// Registers an explicit human-approved loopback dev port grant for a session (`INV-ADE-16`).
+    pub fn with_dev_browser_human_grant(
+        mut self,
+        session_id: SessionId,
+        port: u16,
+        generation: u64,
+    ) -> Self {
+        self.dev_browser_human_grants
+            .push((session_id, port, generation.max(1)));
         self
     }
     /// Substitutes only the lowest-level HTTP wire hop used by the production GitHub adapter
@@ -504,12 +549,12 @@ impl HostServices {
     }
 }
 
-/// Production ADE browser backend delegating genuinely supported, safe `Resources::browser`
-/// operations (`hex-browser` CDP engine) after `DevEgress` validates every hop (`P0-5`,
-/// `INV-ADE-16, 17`). Pure CDP cannot yet isolate renderer-direct DNS/QUIC/ServiceWorker
-/// escape on loopback or produce full-page DOM/AXTree snapshots (`B4c`), so unsupported
-/// operations strictly fail closed with `BrowserUnavailable` — zero fake frame-seq summaries,
-/// zero `(0, 0)` coordinate placeholders, and zero raw-HTTP fallbacks.
+/// Production ADE browser backend delegating every `open`, `navigate`, `snapshot`,
+/// `interact`, and `diagnostics` operation to the isolated `Resources::browser`
+/// dev-egress pool (`DevProxy` + `DevEgress` + real read-only CDP DOM/AXTree + epoch-pinned
+/// `ref_id` interaction) (`P0-5`, `INV-ADE-14, 15, 16, 17`). Fails closed honestly with
+/// `BrowserUnavailable` when neither verified Chrome for Testing nor an injected dev
+/// transport is configured — zero fake frame-seq summaries, zero `(0, 0)` placeholders.
 struct ResourcesBrowserAdeAdapter {
     kernel: Weak<Kernel>,
 }
@@ -530,29 +575,32 @@ impl ResourcesBrowserAdeAdapter {
 }
 
 impl turns::live::tools::browser_tools::BrowserBackendAdapter for ResourcesBrowserAdeAdapter {
-    fn open(&self, _session_id: &SessionId, _url: &str) -> Result<()> {
-        // Renderer-isolated loopback egress is not yet enforceable in hex-browser (`INV-ADE-16, 17`).
-        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+    fn open(&self, session_id: &SessionId, url: &str) -> Result<()> {
+        let k = self.upgrade()?;
+        k.dev_browser_open(session_id, url)
     }
 
-    fn navigate(&self, _session_id: &SessionId, action: &str, _url: Option<&str>) -> Result<()> {
+    fn navigate(&self, session_id: &SessionId, action: &str, url: Option<&str>) -> Result<()> {
         if !matches!(action, "goto" | "reload" | "back" | "forward") {
             return Err(Error::Invalid);
         }
-        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+        let k = self.upgrade()?;
+        k.dev_browser_navigate(session_id, action, url)
     }
 
     fn snapshot(
         &self,
-        _session_id: &SessionId,
+        session_id: &SessionId,
     ) -> Result<turns::live::tools::browser_tools::BrowserSnapshotSummary> {
-        // hex-browser exposes only raw PNG screenshots and single-point annotations, not
-        // full-page DOM/AXTree snapshots; fail closed honestly rather than fabricating refs.
-        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+        let k = self.upgrade()?;
+        k.dev_browser_snapshot(session_id)
     }
 
     fn diagnostics(&self, session_id: &SessionId) -> Result<serde_json::Value> {
         let k = self.upgrade()?;
+        if let Some(diag) = k.dev_browser_diagnostics(session_id)? {
+            return Ok(diag);
+        }
         let s = Self::principal(&k)?;
         let R::BrowserDiagnostics { diagnostics } =
             k.diagnostics(s, session_id.clone(), Some(128))?
@@ -564,15 +612,16 @@ impl turns::live::tools::browser_tools::BrowserBackendAdapter for ResourcesBrows
 
     fn interact(
         &self,
-        _session_id: &SessionId,
+        session_id: &SessionId,
         action: &str,
-        _element_ref: Option<&str>,
-        _text: Option<&str>,
+        element_ref: Option<&str>,
+        text: Option<&str>,
     ) -> Result<turns::live::tools::browser_tools::BrowserInteractResult> {
         if !matches!(action, "click" | "type" | "scroll" | "annotate_draft") {
             return Err(Error::Invalid);
         }
-        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+        let k = self.upgrade()?;
+        k.dev_browser_interact(session_id, action, element_ref, text)
     }
 }
 

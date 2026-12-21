@@ -20,12 +20,33 @@ pub(super) const ACTION: Duration = Duration::from_secs(2);
 const DRAIN: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(5);
 
+/// Controlled CDP transport seam for dev-egress sessions (e.g. offline test
+/// drivers routing HTTP/WS through `DevProxy`). Never exposed as a raw write
+/// method on `BrowserSession`.
+pub trait DevCdpTransport: Send + 'static {
+    fn send(&mut self, packet: Value) -> Result<()>;
+    fn receive(&mut self) -> Result<Option<Value>>;
+    fn shutdown(&mut self) -> Result<()>;
+}
+
 /// Kept private so a consumer cannot feed a CDP command through the typed API.
 /// Implementations bound each read/write, including backpressure and EOF.
 pub(super) trait CdpTransport: Send + 'static {
     fn send(&mut self, packet: Value) -> Result<()>;
     fn receive(&mut self) -> Result<Option<Value>>;
     fn shutdown(&mut self) -> Result<()>;
+}
+
+impl CdpTransport for Box<dyn DevCdpTransport> {
+    fn send(&mut self, packet: Value) -> Result<()> {
+        (**self).send(packet)
+    }
+    fn receive(&mut self) -> Result<Option<Value>> {
+        (**self).receive()
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        (**self).shutdown()
+    }
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
