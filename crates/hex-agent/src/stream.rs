@@ -23,6 +23,7 @@ pub(crate) struct ApiStream {
     retry: Option<u64>,
     pub(crate) retry_ms: Option<u64>,
     pub(crate) echo_guard: Option<zeroize::Zeroizing<String>>,
+    pub(crate) echo_guard_triggered: bool,
     data: String,
     tools: BTreeMap<String, Tool>,
     stop: Stop,
@@ -45,6 +46,7 @@ impl ApiStream {
             retry: None,
             retry_ms: None,
             echo_guard: None,
+            echo_guard_triggered: false,
             data: String::new(),
             tools: BTreeMap::new(),
             stop: Stop::Completed,
@@ -63,6 +65,7 @@ impl ApiStream {
         self.status = None;
         self.retry = None;
         self.retry_ms = None;
+        self.echo_guard_triggered = false;
         self.data.clear();
         self.tools.clear();
         self.stop = Stop::Completed;
@@ -191,6 +194,7 @@ impl ApiStream {
                     _ => false,
                 };
                 if echoed {
+                    self.echo_guard_triggered = true;
                     return Err(AgentError::Denied);
                 }
             }

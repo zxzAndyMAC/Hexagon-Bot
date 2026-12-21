@@ -46,14 +46,17 @@ impl Root {
         scope: &WorkspaceScopeId,
     ) -> Result<Self> {
         let owner = k.owner(s, Some(id.clone()), Some(scope.clone()))?;
-        let mut paths = k.skill_paths(&owner)?;
-        require(paths.len() == 1)?;
-        let path = paths.pop().ok_or(Error::Denied)?;
+        let generation = owner.generation.ok_or(Error::Denied)?;
+        let path = k.directory(scope)?;
         let fingerprint = workspace::fingerprint(&path)?;
+        let (sc, gen_chk, fp_chk) = (scope.clone(), generation.clone(), fingerprint.clone());
+        k.store
+            .db
+            .call(move |db| require(workspace::selected(db, &sc, &gen_chk, &fp_chk)?))?;
         Ok(Self {
             scope: scope.clone(),
             path,
-            generation: owner.generation.ok_or(Error::Denied)?,
+            generation,
             fingerprint,
         })
     }
@@ -216,6 +219,7 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
         reply_target.clone(),
         advice.clone(),
     )?;
+    k.resources.track_managed_proc_session(session_id.clone());
     if let Some(scope) = &scope {
         if k.providers.all().iter().any(|r| r.native().is_some()) {
             resources.root = Some(Root::load(k, s, session_id, scope)?);

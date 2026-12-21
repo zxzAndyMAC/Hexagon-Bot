@@ -7,7 +7,46 @@ pub(super) enum Tool {
     Question(serde_json::Value),
     Native(String, Option<Box<agent::ToolRichEvent>>),
 }
+const MAX_APPLY_PATCH_ARGS_BYTES: usize = 512 * 1024 + 16 * 1024;
+
+fn is_sha256_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl Host {
+    fn guard_apply_patch_args(&self, args: &serde_json::Value) -> Result<()> {
+        let raw = json(args)?;
+        if raw.len() > MAX_APPLY_PATCH_ARGS_BYTES {
+            self.record_guard_error(ErrorCode::ContextOverflow);
+            return Err(Error::Rpc(ErrorCode::ContextOverflow));
+        }
+        if raw.contains(['\0', '\x1b']) {
+            self.record_guard_error(ErrorCode::ValidationFailed);
+            return Err(Error::Invalid);
+        }
+        if self.redactor.inspect_canaries(&raw).is_err()
+            || (!self.secret.is_empty()
+                && raw
+                    .as_bytes()
+                    .windows(self.secret.len())
+                    .any(|w| w == self.secret.as_slice()))
+        {
+            self.mark_redaction_blocked();
+            return Err(Error::Rpc(ErrorCode::SecretRedactionBlocked));
+        }
+        Ok(())
+    }
+
+    fn guard_redacted(&self, text: &str) -> Result<()> {
+        match self.guard(text) {
+            Err(Error::Denied) => {
+                self.mark_redaction_blocked();
+                Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+            }
+            other => other,
+        }
+    }
+
     pub(super) fn tool(&self, event: Option<&agent::Event>) -> Result<Option<Tool>> {
         match event.map(|e| &e.payload) {
             Some(agent::Payload::Intent { call, name, args }) if name == "request_approval" => {
@@ -15,7 +54,7 @@ impl Host {
                 self.rt
                     .providers
                     .allow_count(&self.lane.active.summary.backend_id)?;
-                self.guard(&json(args)?)?;
+                self.guard_redacted(&json(args)?)?;
                 Ok(Some(Tool::Approval(call.clone(), args.clone())))
             }
             Some(agent::Payload::Intent { name, args, .. }) if name == "ask_user" => {
@@ -23,7 +62,7 @@ impl Host {
                 self.rt
                     .providers
                     .allow_count(&self.lane.active.summary.backend_id)?;
-                self.guard(&json(args)?)?;
+                self.guard_redacted(&json(args)?)?;
                 Ok(Some(Tool::Question(args.clone())))
             }
             Some(agent::Payload::Intent { name, args, .. }) if tools::is_coding_tool(name) => {
@@ -32,7 +71,27 @@ impl Host {
                         && self.lane.utility.is_none()
                         && self.work_root.is_some(),
                 )?;
-                self.guard(&json(args)?)?;
+                if name == tools::TOOL_APPLY_PATCH {
+                    self.guard_apply_patch_args(args)?;
+                } else if name == tools::plan_tools::TOOL_PLAN_UPDATE_STEP
+                    && let Some(obj) = args.as_object()
+                    && let Some(dig) = obj
+                        .get("expected_plan_digest")
+                        .and_then(serde_json::Value::as_str)
+                    && is_sha256_lower_hex(dig)
+                    && self.redactor.inspect_canaries(dig).is_ok()
+                    && (self.secret.is_empty()
+                        || !dig
+                            .as_bytes()
+                            .windows(self.secret.len())
+                            .any(|w| w == self.secret.as_slice()))
+                {
+                    let mut rest = obj.clone();
+                    rest.remove("expected_plan_digest");
+                    self.guard_redacted(&json(&rest)?)?;
+                } else {
+                    self.guard_redacted(&json(args)?)?;
+                }
                 Ok(None)
             }
             Some(agent::Payload::Intent { name, args, .. })
@@ -55,14 +114,15 @@ impl Host {
                                 .windows(self.secret.len())
                                 .any(|w| w == self.secret.as_slice())
                         {
-                            return Err(Error::Denied);
+                            self.mark_redaction_blocked();
+                            return Err(Error::Rpc(ErrorCode::SecretRedactionBlocked));
                         }
                     }
                     let mut rest = obj.clone();
                     rest.remove("server_id");
-                    self.guard(&json(&rest)?)?;
+                    self.guard_redacted(&json(&rest)?)?;
                 } else {
-                    self.guard(&json(args)?)?;
+                    self.guard_redacted(&json(args)?)?;
                 }
                 Ok(None)
             }

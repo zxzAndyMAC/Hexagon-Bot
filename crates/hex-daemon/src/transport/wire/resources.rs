@@ -4,47 +4,66 @@ use super::*;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use uuid::Uuid;
 
-type AdeMcpEntry = (
-    WorkspaceScopeId,
-    String,
-    crate::mcp::ade_server::AdeMcpUdsListener,
-);
+pub(in crate::transport) struct AdeMcpEntry {
+    pub(in crate::transport) listener_id: u64,
+    pub(in crate::transport) scope: WorkspaceScopeId,
+    pub(in crate::transport) generation: String,
+    pub(in crate::transport) listener: crate::mcp::ade_server::AdeMcpUdsListener,
+}
 
 pub(in crate::transport) struct Resources {
     pub(in crate::transport) browser: browser::Browser,
     pub(in crate::transport) ade_browser_gateway:
         Arc<turns::live::tools::browser_tools::AdeBrowserGateway>,
     pub(in crate::transport) ade_mcp: Mutex<HashMap<SessionId, AdeMcpEntry>>,
+    next_ade_mcp_listener_id: AtomicU64,
     pub(super) principal: std::sync::OnceLock<Session>,
     pub(super) trees: worktrees::Trees,
     // One Git memory scope can have several explicitly picked directories.
     // Only the last selection supplies the PTY/SCM working directory.
     paths: Mutex<HashMap<WorkspaceScopeId, Picks>>,
     pub(super) terminals: terminal::Pool,
+    proc_host_id: u64,
 }
 impl Default for Resources {
     fn default() -> Self {
+        let proc_host_id = crate::pty::proc_host::ManagedProcHost::global().register_host();
         Self {
             browser: Default::default(),
             ade_browser_gateway: Arc::new(
                 turns::live::tools::browser_tools::AdeBrowserGateway::new(None),
             ),
             ade_mcp: Mutex::new(HashMap::new()),
+            next_ade_mcp_listener_id: AtomicU64::new(1),
             principal: Default::default(),
             trees: Default::default(),
             paths: Default::default(),
             terminals: Default::default(),
+            proc_host_id,
         }
     }
 }
 impl Drop for Resources {
     fn drop(&mut self) {
         self.browser.revoke_all_dev_sessions();
-        self.shutdown_ade_mcp();
+        if let Err(err) = self.shutdown_ade_mcp() {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("ade-mcp resources drop cleanup failed: {err}\n"),
+            );
+        }
+        let sids =
+            crate::pty::proc_host::ManagedProcHost::global().teardown_host(self.proc_host_id, true);
+        for sid in sids {
+            let _ = self.terminals.teardown_session(&sid);
+        }
     }
 }
 struct Picks {
@@ -124,49 +143,145 @@ impl Resources {
         picks.directories.push(path);
         Ok(())
     }
-    pub(in crate::transport) fn revoke_ade_mcp_session(&self, sid: &SessionId) {
+    pub(in crate::transport) fn install_ade_mcp_listener(
+        &self,
+        session_id: SessionId,
+        scope: WorkspaceScopeId,
+        generation: String,
+        listener: crate::mcp::ade_server::AdeMcpUdsListener,
+    ) -> Result<()> {
+        self.install_ade_mcp_listener_with_hook(session_id, scope, generation, listener, || {})
+    }
+    fn install_ade_mcp_listener_with_hook(
+        &self,
+        session_id: SessionId,
+        scope: WorkspaceScopeId,
+        generation: String,
+        mut listener: crate::mcp::ade_server::AdeMcpUdsListener,
+        before_rollback: impl FnOnce(),
+    ) -> Result<()> {
+        let installed_id = self
+            .next_ade_mcp_listener_id
+            .fetch_add(1, Ordering::Relaxed);
+        let replaced = {
+            let Ok(mut map) = self.ade_mcp.lock() else {
+                let _ = listener.shutdown();
+                return Err(Error::Stopped);
+            };
+            map.insert(
+                session_id.clone(),
+                AdeMcpEntry {
+                    listener_id: installed_id,
+                    scope,
+                    generation,
+                    listener,
+                },
+            )
+        };
+        if let Some(mut old_entry) = replaced
+            && let Err(orig_err) = old_entry.listener.shutdown()
+        {
+            before_rollback();
+            let own_entry = match self.ade_mcp.lock() {
+                Ok(mut guard)
+                    if guard
+                        .get(&session_id)
+                        .is_some_and(|cur| cur.listener_id == installed_id) =>
+                {
+                    guard.remove(&session_id)
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stderr(),
+                        format_args!("ade-mcp rollback lock poisoned\n"),
+                    );
+                    None
+                }
+            };
+            if let Some(mut own) = own_entry
+                && let Err(rb_err) = own.listener.shutdown()
+            {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("ade-mcp rollback cleanup failed: {rb_err}\n"),
+                );
+            }
+            return Err(orig_err);
+        }
+        Ok(())
+    }
+    pub(in crate::transport) fn revoke_ade_mcp_session(&self, sid: &SessionId) -> Result<()> {
         self.browser.revoke_dev_session(sid);
         self.ade_browser_gateway.revoke_session(sid);
-        let removed = self.ade_mcp.lock().ok().and_then(|mut m| m.remove(sid));
-        if let Some((_, _, mut listener)) = removed {
-            listener.shutdown();
+        let removed = {
+            let mut map = self.ade_mcp.lock().map_err(|_| Error::Stopped)?;
+            map.remove(sid)
+        };
+        if let Some(mut entry) = removed {
+            entry.listener.shutdown()?;
         }
+        Ok(())
     }
     pub(in crate::transport) fn revoke_ade_mcp_workspace(
         &self,
         scope: &WorkspaceScopeId,
         generation: &str,
-    ) {
-        let mut to_close = Vec::new();
-        if let Ok(mut map) = self.ade_mcp.lock() {
+    ) -> Result<()> {
+        let to_close = {
+            let mut map = self.ade_mcp.lock().map_err(|_| Error::Stopped)?;
             let keys: Vec<SessionId> = map
                 .iter()
-                .filter(|(_, (s, g, _))| s == scope && g == generation)
+                .filter(|(_, entry)| &entry.scope == scope && entry.generation == generation)
                 .map(|(k, _)| k.clone())
                 .collect();
+            let mut listeners = Vec::with_capacity(keys.len());
             for k in keys {
-                if let Some((_, _, listener)) = map.remove(&k) {
-                    to_close.push(listener);
+                if let Some(entry) = map.remove(&k) {
+                    listeners.push(entry.listener);
                 }
             }
-        }
+            listeners
+        };
+        let mut first_err = None;
         for mut listener in to_close {
-            listener.shutdown();
+            if let Err(err) = listener.shutdown()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        first_err.map_or(Ok(()), Err)
     }
-    pub(in crate::transport) fn shutdown_ade_mcp(&self) {
-        let listeners: Vec<crate::mcp::ade_server::AdeMcpUdsListener> = self
-            .ade_mcp
-            .lock()
-            .ok()
-            .map(|mut map| map.drain().map(|(_, (_, _, l))| l).collect())
-            .unwrap_or_default();
+    pub(in crate::transport) fn shutdown_ade_mcp(&self) -> Result<()> {
+        let listeners: Vec<crate::mcp::ade_server::AdeMcpUdsListener> = {
+            let mut map = self.ade_mcp.lock().map_err(|_| Error::Stopped)?;
+            map.drain().map(|(_, entry)| entry.listener).collect()
+        };
+        let mut first_err = None;
         for mut listener in listeners {
-            listener.shutdown();
+            if let Err(err) = listener.shutdown()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
         }
+        first_err.map_or(Ok(()), Err)
     }
     pub(in crate::transport) fn active_ade_mcp_count(&self) -> usize {
         self.ade_mcp.lock().map_or(0, |m| m.len())
+    }
+    pub(in crate::transport) fn track_managed_proc_session(&self, sid: SessionId) {
+        self.terminals.ensure_session_guard(sid.clone());
+        crate::pty::proc_host::ManagedProcHost::global()
+            .bind_session_to_host(self.proc_host_id, sid);
+    }
+    pub(in crate::transport) fn teardown_managed_procs(&self) {
+        let sids = crate::pty::proc_host::ManagedProcHost::global()
+            .teardown_host(self.proc_host_id, false);
+        for sid in sids {
+            let _ = self.terminals.teardown_session(&sid);
+        }
     }
     pub(super) fn revoke(
         &self,
@@ -185,8 +300,8 @@ impl Resources {
         let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
         self.ade_browser_gateway.revoke_workspace(id, generation);
-        self.revoke_ade_mcp_workspace(id, generation);
-        paths.and(trees).and(terminals).and(browser)
+        let mcp = self.revoke_ade_mcp_workspace(id, generation);
+        paths.and(trees).and(terminals).and(browser).and(mcp)
     }
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -357,22 +472,27 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Stopped)?
             .get(id)
-            .and_then(|p| Some((p.directories.last()?.clone(), p.generation.clone())));
-        if let Some((path, expected)) = cached {
-            let scope = id.clone();
-            let current_gen = self
-                .store
-                .db
-                .call(move |db| workspace::generation(db, &scope))?;
-            if current_gen == expected {
-                let fingerprint = workspace::fingerprint(&path).map_err(|_| Error::Denied)?;
-                let scope = id.clone();
-                return self.store.db.call(move |db| {
-                    if !workspace::selected(db, &scope, &expected, &fingerprint)? {
-                        return Err(Error::Denied);
-                    }
-                    Ok(path)
-                });
+            .map(|p| (p.directories.clone(), p.generation.clone()));
+        let scope = id.clone();
+        let current_gen = self
+            .store
+            .db
+            .call(move |db| workspace::generation(db, &scope))?;
+        if let Some((dirs, expected)) = cached
+            && current_gen == expected
+        {
+            for path in dirs.into_iter().rev() {
+                let Ok(fingerprint) = workspace::fingerprint(&path) else {
+                    continue;
+                };
+                let (sc, gen_chk) = (id.clone(), expected.clone());
+                if self
+                    .store
+                    .db
+                    .call(move |db| workspace::selected(db, &sc, &gen_chk, &fingerprint))?
+                {
+                    return Ok(path);
+                }
             }
         }
         let scope = id.clone();
@@ -380,11 +500,17 @@ impl Kernel {
             .store
             .db
             .call(move |db| workspace::persisted_roots(db, &scope))?;
-        let top = roots.first().ok_or(Error::Denied)?;
-        let path = verify_rehydrated_root(id, top)?;
-        self.resources
-            .remember(id, path.clone(), top.generation.clone())?;
-        Ok(path)
+        for row in &roots {
+            if row.generation != current_gen {
+                continue;
+            }
+            if let Ok(path) = verify_rehydrated_root(id, row) {
+                self.resources
+                    .remember(id, path.clone(), row.generation.clone())?;
+                return Ok(path);
+            }
+        }
+        Err(Error::Denied)
     }
 }
 
@@ -644,4 +770,292 @@ pub(in crate::transport) fn install_default_ade_browser(kernel: &Arc<Kernel>) {
         .install_transport(Some(transport.clone()));
     turns::live::tools::browser_tools::AdeBrowserGateway::global()
         .install_transport(Some(transport));
+}
+
+#[cfg(test)]
+mod ade_mcp_registry_tests {
+    use super::*;
+    use crate::auth::{AppKey, AuthGate};
+    use crate::mcp::ade_server::{AdeMcpServer, AdeMcpSessionBinding, AdeMcpUdsListener};
+    use crate::pty::proc_host::ManagedProcHost;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::time::Duration;
+
+    struct PlantedMarkerGuard {
+        marker: PathBuf,
+        dir: PathBuf,
+    }
+
+    impl Drop for PlantedMarkerGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.marker);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    struct Fixture {
+        _store_tmp: tempfile::TempDir,
+        _ws_tmp: tempfile::TempDir,
+        store: Store,
+        ws_dir: PathBuf,
+        scope_id: WorkspaceScopeId,
+        generation: String,
+        sid: SessionId,
+    }
+
+    impl Fixture {
+        fn create() -> Result<Self> {
+            let store_tmp = tempfile::tempdir_in("/tmp")?;
+            let ws_tmp = tempfile::tempdir_in("/tmp")?;
+            let ws_dir = ws_tmp.path().join("repo");
+            std::fs::create_dir(&ws_dir)?;
+            let store = Store::open(store_tmp.path())?;
+            crate::transport::wire::prepare(&store)?;
+            let key = [9u8; 32];
+            let gate = AuthGate::new(key);
+            let challenge = gate.challenge()?;
+            let proof = AppKey::new(key).prove(challenge.bytes());
+            let auth_sess = gate.accept(challenge, &proof)?;
+            let scope = store.bind_directory(&gate, &auth_sess, &ws_dir)?;
+            let scope_id = scope.scope_id().ok_or(Error::Invalid)?.clone();
+            let sid = SessionId::new(format!("sess-cas-{}", Uuid::now_v7()));
+            let sc = scope_id.clone();
+            let sid_str = sid.as_str().to_owned();
+            let generation = store.db.write(move |db| {
+                let g = workspace::generation(db, &sc)?;
+                db.execute(
+                    "INSERT INTO workspace_sessions (id, generation) VALUES (?, ?)",
+                    [&sid_str, &g],
+                )?;
+                Ok(g)
+            })?;
+            Ok(Self {
+                _store_tmp: store_tmp,
+                _ws_tmp: ws_tmp,
+                store,
+                ws_dir,
+                scope_id,
+                generation,
+                sid,
+            })
+        }
+
+        fn bind_listener(&self, resources: &Resources) -> Result<AdeMcpUdsListener> {
+            let binding = AdeMcpSessionBinding {
+                session_id: self.sid.clone(),
+                workspace_scope_id: self.scope_id.clone(),
+                generation: self.generation.clone(),
+                workspace_path: self.ws_dir.clone(),
+            };
+            let server = Arc::new(AdeMcpServer::new(
+                self.store.clone(),
+                binding,
+                Arc::clone(ManagedProcHost::global()),
+                Arc::clone(&resources.ade_browser_gateway),
+            )?);
+            server.bind_uds(&self.store.root)
+        }
+    }
+
+    fn uds_initialize_ok(socket_path: &Path, auth_token: &str) -> Result<()> {
+        let mut stream = UnixStream::connect(socket_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "_meta": { "auth_token": auth_token } }
+        });
+        writeln!(stream, "{req}")?;
+        stream.flush()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        let resp: serde_json::Value =
+            serde_json::from_str(line.trim()).map_err(|_| Error::Invalid)?;
+        if resp["result"]["serverInfo"]["name"] == "hexagon-ade-mcp" {
+            Ok(())
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
+    #[test]
+    fn ade_mcp_failed_replace_with_concurrent_successor_preserves_l2() -> Result<()> {
+        let fx = Fixture::create()?;
+        let resources = Resources::default();
+
+        let l0 = fx.bind_listener(&resources)?;
+        let sock_0 = l0.socket_path().to_path_buf();
+        let dir_0 = sock_0.parent().ok_or(Error::Invalid)?.to_path_buf();
+        resources.install_ade_mcp_listener(
+            fx.sid.clone(),
+            fx.scope_id.clone(),
+            fx.generation.clone(),
+            l0,
+        )?;
+
+        // Sabotage L0 dir so L0.shutdown() fails REMOVEDIR with ENOTEMPTY.
+        let marker_0 = dir_0.join("block-l0-rmdir.txt");
+        std::fs::write(&marker_0, b"keep-l0-marker")?;
+        let marker_guard = PlantedMarkerGuard {
+            marker: marker_0.clone(),
+            dir: dir_0.clone(),
+        };
+
+        let l1 = fx.bind_listener(&resources)?;
+        let sock_1 = l1.socket_path().to_path_buf();
+        let dir_1 = sock_1.parent().ok_or(Error::Invalid)?.to_path_buf();
+
+        let l2 = fx.bind_listener(&resources)?;
+        let sock_2 = l2.socket_path().to_path_buf();
+        let dir_2 = sock_2.parent().ok_or(Error::Invalid)?.to_path_buf();
+        let tok_2 = l2.auth_token().to_owned();
+
+        // Deterministically simulate Caller 2 replacing L1 with L2 right after L0.shutdown()
+        // fails and before Caller 1's rollback re-acquires the registry mutex.
+        let mut l2_install_res: Option<Result<()>> = None;
+        let caller1_res = resources.install_ade_mcp_listener_with_hook(
+            fx.sid.clone(),
+            fx.scope_id.clone(),
+            fx.generation.clone(),
+            l1,
+            || {
+                l2_install_res = Some(resources.install_ade_mcp_listener(
+                    fx.sid.clone(),
+                    fx.scope_id.clone(),
+                    fx.generation.clone(),
+                    l2,
+                ));
+            },
+        );
+
+        assert!(
+            caller1_res.is_err(),
+            "Caller 1 MUST return original L0 cleanup error"
+        );
+        assert!(
+            matches!(l2_install_res, Some(Ok(()))),
+            "Caller 2 MUST install successor L2 and cleanly shut down L1"
+        );
+        assert!(
+            !sock_1.exists() && !dir_1.exists(),
+            "L1 socket and dir MUST be torn down by Caller 2"
+        );
+        assert_eq!(resources.active_ade_mcp_count(), 1);
+        {
+            let map = resources.ade_mcp.lock().map_err(|_| Error::Stopped)?;
+            let registered = map.get(&fx.sid).ok_or(Error::Invalid)?;
+            assert_eq!(
+                registered.listener.socket_path(),
+                sock_2.as_path(),
+                "rollback MUST leave concurrent successor L2 registered"
+            );
+        }
+        assert!(
+            sock_2.exists() && dir_2.exists(),
+            "successor L2 socket and dir MUST remain live"
+        );
+        uds_initialize_ok(&sock_2, &tok_2)?;
+        assert!(
+            !sock_0.exists() && marker_0.exists(),
+            "L0 owned socket unlinked while planted marker stays untouched"
+        );
+
+        // Clean up L2 and sabotaged L0 marker (0 leftover /private/tmp/hx-m-*).
+        resources.shutdown_ade_mcp()?;
+        assert!(!sock_2.exists() && !dir_2.exists());
+        drop(marker_guard);
+        assert!(!dir_0.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ade_mcp_failed_replace_without_successor_rolls_back_l1() -> Result<()> {
+        let fx = Fixture::create()?;
+        let resources = Resources::default();
+
+        let l0 = fx.bind_listener(&resources)?;
+        let sock_0 = l0.socket_path().to_path_buf();
+        let dir_0 = sock_0.parent().ok_or(Error::Invalid)?.to_path_buf();
+        resources.install_ade_mcp_listener(
+            fx.sid.clone(),
+            fx.scope_id.clone(),
+            fx.generation.clone(),
+            l0,
+        )?;
+
+        let marker_0 = dir_0.join("block-l0-no-succ.txt");
+        std::fs::write(&marker_0, b"keep-l0-no-succ")?;
+        let marker_guard = PlantedMarkerGuard {
+            marker: marker_0.clone(),
+            dir: dir_0.clone(),
+        };
+
+        let l1 = fx.bind_listener(&resources)?;
+        let sock_1 = l1.socket_path().to_path_buf();
+        let dir_1 = sock_1.parent().ok_or(Error::Invalid)?.to_path_buf();
+
+        let caller1_res = resources.install_ade_mcp_listener(
+            fx.sid.clone(),
+            fx.scope_id.clone(),
+            fx.generation.clone(),
+            l1,
+        );
+
+        assert!(
+            caller1_res.is_err(),
+            "Caller 1 MUST return original L0 cleanup error"
+        );
+        assert_eq!(
+            resources.active_ade_mcp_count(),
+            0,
+            "registry MUST have no active entry after rolling back L1"
+        );
+        assert!(
+            !sock_1.exists() && !dir_1.exists(),
+            "rolled-back L1 socket and dir MUST be removed"
+        );
+        assert!(
+            !sock_0.exists() && marker_0.exists(),
+            "L0 owned socket unlinked while planted marker stays untouched"
+        );
+
+        drop(marker_guard);
+        assert!(!dir_0.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn ade_mcp_poisoned_registry_mutex_returns_err_on_all_cleanup_entrypoints() {
+        let resources = Arc::new(Resources::default());
+        let poisoned_ref = Arc::clone(&resources);
+        let _ = std::thread::spawn(move || {
+            if let Ok(_guard) = poisoned_ref.ade_mcp.lock() {
+                std::panic::resume_unwind(Box::new("intentional-ade-mcp-mutex-poison"));
+            }
+        })
+        .join();
+        assert!(resources.ade_mcp.is_poisoned());
+
+        let sid = SessionId::new("sess-poisoned");
+        let scope_id = WorkspaceScopeId::new(format!("dir-{}", "a".repeat(64)));
+
+        assert!(
+            resources.revoke_ade_mcp_session(&sid).is_err(),
+            "revoke_ade_mcp_session MUST return Err on poisoned mutex"
+        );
+        assert!(
+            resources
+                .revoke_ade_mcp_workspace(&scope_id, "gen-1")
+                .is_err(),
+            "revoke_ade_mcp_workspace MUST return Err on poisoned mutex"
+        );
+        assert!(
+            resources.shutdown_ade_mcp().is_err(),
+            "shutdown_ade_mcp MUST return Err on poisoned mutex"
+        );
+    }
 }

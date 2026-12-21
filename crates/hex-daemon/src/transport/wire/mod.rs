@@ -610,8 +610,10 @@ impl Kernel {
             C::DeleteSession { ref session_id } => {
                 let sid = session_id.clone();
                 let ack = session_ops::command(self, s, c)?;
-                self.resources.revoke_ade_mcp_session(&sid);
-                self.resources.terminals.teardown_session(&sid)?;
+                let mcp_res = self.resources.revoke_ade_mcp_session(&sid);
+                let term_res = self.resources.terminals.teardown_session(&sid);
+                mcp_res?;
+                term_res?;
                 return Ok(ack);
             }
             C::SaveSessionDraft { .. } => return drafts::save(self, s, c),
@@ -758,11 +760,15 @@ impl Kernel {
             | C::CommitWorkspaceFileWrite { .. } => {
                 return w3_work::files::chunked_command(self, s, c);
             }
+            C::StartManagedProcess { ref session_id, .. } => {
+                self.resources
+                    .track_managed_proc_session(session_id.clone());
+                return self.terminal(s, c);
+            }
             C::StartPtySession { .. }
             | C::WritePtyInput { .. }
             | C::ResizePtySession { .. }
             | C::TerminatePtySession { .. }
-            | C::StartManagedProcess { .. }
             | C::StopManagedProcess { .. } => return self.terminal(s, c),
             C::CancelTurn {
                 ref session_id,
@@ -984,8 +990,10 @@ impl Kernel {
             Ok(result)
         })?;
         if let Some(sid) = detach_sid {
-            self.resources.revoke_ade_mcp_session(&sid);
-            self.resources.terminals.teardown_session(&sid)?;
+            let mcp_res = self.resources.revoke_ade_mcp_session(&sid);
+            let term_res = self.resources.terminals.teardown_session(&sid);
+            mcp_res?;
+            term_res?;
         }
         if let A::BotSaved { bot } = &mut result {
             w3_bots::project_bot(self, s, bot)?;
@@ -1162,6 +1170,7 @@ impl AdeWorkRoot {
             "hex_proc_start" => proc_tools::parse_proc_start_args(args)
                 .map_err(|e| (-32602, e))
                 .and_then(|p| {
+                    proc_host.ensure_session_guard_entry(session_id);
                     proc_tools::run_proc_start(proc_host, &self.0, &p, canary)
                         .map_err(|e| (-32004, e))
                 }),
@@ -1232,25 +1241,25 @@ impl Kernel {
             Ok((scope, generation))
         })?;
         self.owner(s, Some(session_id.clone()), Some(scope_id.clone()))?;
+        self.resources
+            .track_managed_proc_session(session_id.clone());
         let workspace_path = self.directory(&scope_id)?;
-        let mut stale_listener = None;
-        if let Ok(mut map) = self.resources.ade_mcp.lock() {
-            if let Some((cur_scope, cur_gen, listener)) = map.get(&session_id)
-                && cur_scope == &scope_id
-                && cur_gen == &generation
-                && listener.socket_path().exists()
+        let stale_listener = {
+            let mut map = self.resources.ade_mcp.lock().map_err(|_| Error::Stopped)?;
+            if let Some(entry) = map.get(&session_id)
+                && entry.scope == scope_id
+                && entry.generation == generation
+                && entry.listener.socket_path().exists()
             {
                 return Ok((
-                    listener.socket_path().to_path_buf(),
-                    listener.auth_token().to_owned(),
+                    entry.listener.socket_path().to_path_buf(),
+                    entry.listener.auth_token().to_owned(),
                 ));
             }
-            if let Some((_, _, old)) = map.remove(&session_id) {
-                stale_listener = Some(old);
-            }
-        }
+            map.remove(&session_id).map(|entry| entry.listener)
+        };
         if let Some(mut old) = stale_listener {
-            old.shutdown();
+            old.shutdown()?;
         }
         let binding = crate::mcp::ade_server::AdeMcpSessionBinding {
             session_id: session_id.clone(),
@@ -1269,11 +1278,8 @@ impl Kernel {
             listener.socket_path().to_path_buf(),
             listener.auth_token().to_owned(),
         );
-        let mut map = self.resources.ade_mcp.lock().map_err(|_| Error::Stopped)?;
-        if let Some((_, _, mut replaced)) = map.insert(session_id, (scope_id, generation, listener))
-        {
-            replaced.shutdown();
-        }
+        self.resources
+            .install_ade_mcp_listener(session_id, scope_id, generation, listener)?;
         Ok(endpoint)
     }
 }

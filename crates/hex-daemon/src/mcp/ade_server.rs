@@ -16,17 +16,14 @@ use nix::unistd::{geteuid, getpeereid};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use std::fs::{self, Permissions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{thread, time::Duration};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use browser_tools::{
@@ -77,8 +74,7 @@ pub struct AdeMcpServer {
 }
 
 pub struct AdeMcpUdsListener {
-    socket_path: PathBuf,
-    dir_path: PathBuf,
+    guard: super::ade_socket::SocketDirGuard,
     stop: Arc<AtomicBool>,
     server: Arc<AdeMcpServer>,
     accept_thread: Option<thread::JoinHandle<()>>,
@@ -86,7 +82,7 @@ pub struct AdeMcpUdsListener {
 
 impl AdeMcpUdsListener {
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        self.guard.socket_path()
     }
     pub fn auth_token(&self) -> &str {
         self.server.auth_token()
@@ -94,20 +90,21 @@ impl AdeMcpUdsListener {
     pub fn revoke(&self) {
         self.server.revoke();
     }
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         self.server.revoke();
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
         }
-        let _ = fs::remove_file(&self.socket_path);
-        let _ = fs::remove_dir(&self.dir_path);
+        self.guard.cleanup()
     }
 }
 
 impl Drop for AdeMcpUdsListener {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(err) = self.shutdown() {
+            let _ = writeln!(std::io::stderr(), "ade-mcp-uds cleanup failed: {err}");
+        }
     }
 }
 
@@ -163,38 +160,16 @@ impl AdeMcpServer {
         self.browser.revoke_session(&self.binding.session_id);
     }
 
-    /// Binds a private `0o700` dir + `0o600` Unix domain socket on demand.
-    pub fn bind_uds(self: Arc<Self>, base_dir: &Path) -> Result<AdeMcpUdsListener> {
-        let dir_path = base_dir.join(format!("ade-mcp-{}", Uuid::now_v7()));
-        fs::DirBuilder::new().mode(0o700).create(&dir_path)?;
-        let uid = geteuid().as_raw();
-        let dm = dir_path.symlink_metadata()?;
-        if !dm.is_dir() || dm.uid() != uid || dm.mode() & 0o777 != 0o700 {
-            let _ = fs::remove_dir(&dir_path);
-            return Err(Error::Denied);
-        }
-        let socket_path = dir_path.join("ade-mcp.sock");
-        let listener = UnixListener::bind(&socket_path).inspect_err(|_| {
-            let _ = fs::remove_dir(&dir_path);
-        })?;
-        let ok = fs::set_permissions(&socket_path, Permissions::from_mode(0o600)).is_ok()
-            && listener.set_nonblocking(true).is_ok()
-            && socket_path.symlink_metadata().is_ok_and(|m| {
-                m.file_type().is_socket() && m.uid() == uid && m.mode() & 0o777 == 0o600
-            });
-        if !ok {
-            let _ = fs::remove_file(&socket_path);
-            let _ = fs::remove_dir(&dir_path);
-            return Err(Error::Denied);
-        }
+    /// Binds a private `0o700` short-root dir + `0o600` Unix domain socket on demand.
+    pub fn bind_uds(self: Arc<Self>, _base_dir: &Path) -> Result<AdeMcpUdsListener> {
+        let (listener, guard) = super::ade_socket::bind_ade_mcp_socket()?;
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_bg, srv_bg) = (Arc::clone(&stop), Arc::clone(&self));
         let accept_thread = thread::Builder::new()
             .name("ade-mcp-uds".into())
             .spawn(move || accept_loop(listener, srv_bg, stop_bg))?;
         Ok(AdeMcpUdsListener {
-            socket_path,
-            dir_path,
+            guard,
             stop,
             server: self,
             accept_thread: Some(accept_thread),
@@ -384,9 +359,17 @@ impl AdeMcpServer {
     }
 }
 
+fn is_sha256_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn scrub_json_val(r: &SecretRedactor, val: &mut Value, key: Option<&str>) {
     match val {
-        Value::String(s) if key != Some("plan_digest") => *s = r.redact_for_diagnostic(s),
+        Value::String(s)
+            if key == Some("plan_digest")
+                && is_sha256_lower_hex(s)
+                && r.inspect_canaries(s).is_ok() => {}
+        Value::String(s) => *s = r.redact_for_diagnostic(s),
         Value::Array(arr) => arr.iter_mut().for_each(|v| scrub_json_val(r, v, None)),
         Value::Object(m) => m
             .iter_mut()

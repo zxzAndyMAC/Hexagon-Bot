@@ -4108,3 +4108,566 @@ fn real_create_github_pull_request_command_enforces_0_1_1_post_counts() -> TestR
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[test]
+fn wd_fix_h2_w2_multi_worktree_direct_llm_tools_and_plan_update_step_cas() -> TestResult {
+    const EXPECTED_CODING_TOOLS: [&str; 16] = [
+        "read_file",
+        "list_dir",
+        "find_files",
+        "grep_files",
+        "apply_patch",
+        "run_shell",
+        "proc_start",
+        "proc_read_log",
+        "proc_list_ports",
+        "proc_stop",
+        "hex_browser_open",
+        "hex_browser_navigate",
+        "hex_browser_snapshot",
+        "hex_browser_diagnostics",
+        "hex_browser_interact",
+        "plan_update_step",
+    ];
+
+    fn accept_req_json(
+        listener: &TcpListener,
+    ) -> TestResult<(std::net::TcpStream, serde_json::Value)> {
+        listener.set_nonblocking(true)?;
+        let until = Instant::now() + Duration::from_secs(6);
+        let mut io = loop {
+            match listener.accept() {
+                Ok((io, _)) => break io,
+                Err(_) if Instant::now() < until => thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(e.into()),
+            }
+        };
+        io.set_nonblocking(false)?;
+        io.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16_384 {
+            let mut b = [0u8; 1];
+            io.read_exact(&mut b)?;
+            head.push(b[0]);
+        }
+        let content_len = String::from_utf8(head)?
+            .to_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length: "))
+            .ok_or("content-length")?
+            .trim()
+            .parse::<usize>()?;
+        let mut body = vec![0u8; content_len];
+        io.read_exact(&mut body)?;
+        Ok((io, serde_json::from_slice(&body)?))
+    }
+
+    fn write_sse_text(io: &mut std::net::TcpStream, text: &str) -> TestResult {
+        let delta = json!({"choices": [{"index": 0, "delta": {"content": text}}]});
+        let payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {delta}\n\n\
+data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\n\
+data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":32,\"completion_tokens\":16}}}}\n\n\
+data: [DONE]\n\n"
+        );
+        io.write_all(payload.as_bytes())?;
+        io.flush()?;
+        Ok(())
+    }
+
+    fn write_sse_tool_call(
+        io: &mut std::net::TcpStream,
+        call_id: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> TestResult {
+        let chunk = json!({
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": args.to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let payload = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {chunk}\n\n\
+data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\n\
+data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":32,\"completion_tokens\":16}}}}\n\n\
+data: [DONE]\n\n"
+        );
+        io.write_all(payload.as_bytes())?;
+        io.flush()?;
+        Ok(())
+    }
+
+    fn assert_all_16_tools_present(body: &serde_json::Value, stage: &str) -> TestResult {
+        let names: Vec<&str> = body["tools"]
+            .as_array()
+            .ok_or_else(|| format!("{stage}: missing tools[] in outbound request: {body}"))?
+            .iter()
+            .filter_map(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .or_else(|| t["name"].as_str())
+            })
+            .collect();
+        for expected in EXPECTED_CODING_TOOLS {
+            assert!(
+                names.contains(&expected),
+                "{stage}: missing coding tool '{expected}' in {names:?}"
+            );
+        }
+        Ok(())
+    }
+
+    fn q_call(client: &mut Client, q: Q) -> TestResult<R> {
+        match client.ping(ClientFrame::Query {
+            request_id: rid(),
+            query: q,
+        })? {
+            ServerFrame::QueryResult { result, .. } => Ok(result),
+            other => Err(format!("expected QueryResult, got {other:?}").into()),
+        }
+    }
+    fn c_call(client: &mut Client, c: C) -> TestResult<A> {
+        match client.ping(ClientFrame::Command {
+            request_id: rid(),
+            command: c,
+        })? {
+            ServerFrame::CommandAck { result, .. } => Ok(result),
+            other => Err(format!("expected CommandAck, got {other:?}").into()),
+        }
+    }
+    fn wait_session_idle(
+        client: &mut Client,
+        sid: &SessionId,
+    ) -> TestResult<CanonicalSessionSnapshot> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let R::SessionLoaded { snapshot } = q_call(
+                client,
+                Q::LoadSession {
+                    session_id: sid.clone(),
+                    since_seq: None,
+                    limit: None,
+                },
+            )?
+            else {
+                return Err("LoadSession failed".into());
+            };
+            if !snapshot.summary.is_running {
+                return Ok(*snapshot);
+            }
+            if Instant::now() >= deadline {
+                return Err("session idle timeout".into());
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    let tmp = tempfile::tempdir_in("/tmp")?;
+    let data_root = tmp.path().join("v2");
+    let base = tmp.path().canonicalize()?;
+    let repo = base.join("main-repo");
+    let wt = base.join("linked-wt");
+    init_repo(&repo)?;
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/multi-wt",
+            wt.to_str().ok_or("wt utf8")?,
+        ],
+    )?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let backend_id = BackendId::new(Uuid::now_v7().to_string());
+    let provider_cfg = json!([{
+        "id": backend_id,
+        "model": "mock-direct-wt",
+        "api": "chat",
+        "address": listener.local_addr()?,
+        "composer": true
+    }]);
+    let (mut client, handle) =
+        DaemonHarness::start_live_in(data_root.clone(), serde_json::to_vec(&provider_cfg)?)?;
+
+    // Configure DirectLlm-only bot with StandardWorkspace tool profile.
+    let R::BotList { mut bots } = q_call(&mut client, Q::ListBots)? else {
+        return Err("bots".into());
+    };
+    let bot = bots.remove(0);
+    let _ = c_call(
+        &mut client,
+        C::UpsertFallbackChain {
+            chain_id: Some(bot.fallback_chain_id.clone()),
+            name: "DirectLlmWorktree".into(),
+            shared: true,
+            slots: vec![FallbackSlot {
+                backend_id: backend_id.clone(),
+                model_id: "mock-direct-wt".into(),
+                effort: None,
+                permission_profile: None,
+                health: FallbackSlotHealth::Ready,
+            }],
+        },
+    )?;
+    let A::BotSaved { bot } = c_call(
+        &mut client,
+        C::UpsertBot {
+            bot_id: Some(bot.bot_id.clone()),
+            display_name: bot.display_name,
+            color_token: bot.color_token,
+            soul_markdown: bot.soul.markdown,
+            fallback_chain_id: bot.fallback_chain_id,
+            tool_permissions: hex_protocol::ToolPermissionProfile::StandardWorkspace,
+            default_workspace_id: bot.default_workspace_id,
+            capability_overrides: Some(bot.capability_overrides),
+            look_around: Some(bot.look_around),
+        },
+    )?
+    else {
+        return Err("UpsertBot".into());
+    };
+
+    // Bind BOTH main repo AND linked worktree -> 2 directories under SAME Git WorkspaceScopeId!
+    let A::WorkspaceBound { scope: scope_main } = c_call(
+        &mut client,
+        C::BindWorkspacePath {
+            raw_path: repo.to_str().ok_or("repo utf8")?.into(),
+        },
+    )?
+    else {
+        return Err("bind main".into());
+    };
+    let A::WorkspaceBound { scope: scope_wt } = c_call(
+        &mut client,
+        C::BindWorkspacePath {
+            raw_path: wt.to_str().ok_or("wt utf8")?.into(),
+        },
+    )?
+    else {
+        return Err("bind wt".into());
+    };
+    assert_eq!(scope_main.scope_id(), scope_wt.scope_id());
+
+    let A::SessionCreated { session } = c_call(
+        &mut client,
+        C::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bot.bot_id.clone(),
+            },
+            workspace: scope_wt,
+            title: Some("Multi Worktree DirectLlm".into()),
+            is_instant: false,
+        },
+    )?
+    else {
+        return Err("CreateSession".into());
+    };
+    let sid = session.session_id.clone();
+
+    // Elevate to L2 / WorkspaceAuto via attested human approval.
+    let R::AppSettings { settings } = q_call(&mut client, Q::GetAppSettings)? else {
+        return Err("GetAppSettings".into());
+    };
+    let patch = hex_protocol::AppSettingsPatch {
+        default_autonomy_tier: Some(hex_protocol::AutonomyTier::L2),
+        ..Default::default()
+    };
+    let res_dig = *hex_core::sha256(&serde_json::to_vec(&settings)?).as_bytes();
+    let dec_dig =
+        *hex_core::sha256(&serde_json::to_vec(&("UpdateAppSettings", &patch))?).as_bytes();
+    let hex_daemon::transport::Reply::ApprovalAttested(app_rec) =
+        client.request(&Request::AttestHumanApproval {
+            kind: "UpdateAppSettings".into(),
+            target_id: "global_app_settings".into(),
+            expected_rev_or_pin: hex_core::ContentDigest::from_bytes(res_dig).to_hex(),
+            resource_digest: res_dig,
+            decision_digest: dec_dig,
+        })?
+    else {
+        return Err("attest settings".into());
+    };
+    let _ = c_call(
+        &mut client,
+        C::UpdateAppSettings {
+            patch,
+            host_approval_receipt_id: Some(app_rec.to_string().into()),
+        },
+    )?;
+    let snap0 = wait_session_idle(&mut client, &sid)?;
+    let s0 = &snap0.summary;
+    let m_res = *hex_core::sha256(&serde_json::to_vec(&(
+        &sid,
+        &s0.target,
+        &s0.workspace,
+        s0.permission_mode,
+    ))?)
+    .as_bytes();
+    let m_dec = *hex_core::sha256(&serde_json::to_vec(&(
+        "SetSessionPermissionMode",
+        &sid,
+        SessionPermissionMode::WorkspaceAuto,
+    ))?)
+    .as_bytes();
+    let hex_daemon::transport::Reply::ApprovalAttested(mode_rec) =
+        client.request(&Request::AttestHumanApproval {
+            kind: "SetSessionPermissionMode".into(),
+            target_id: sid.as_str().into(),
+            expected_rev_or_pin: s0.updated_at_ms.get().to_string(),
+            resource_digest: m_res,
+            decision_digest: m_dec,
+        })?
+    else {
+        return Err("attest mode".into());
+    };
+    let _ = c_call(
+        &mut client,
+        C::SetSessionPermissionMode {
+            session_id: sid.clone(),
+            mode: SessionPermissionMode::WorkspaceAuto,
+            host_approval_receipt_id: Some(mode_rec.to_string().into()),
+        },
+    )?;
+
+    // 1. SendMessage on multi-worktree DirectLlm session: ALL 16 tools including plan_update_step present!
+    let A::MessageAccepted {
+        user_entry_seq: first_user_seq,
+        ..
+    } = c_call(
+        &mut client,
+        C::SendMessage {
+            session_id: sid.clone(),
+            text: "Propose a two-step plan for our linked worktree.".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        },
+    )?
+    else {
+        return Err("SendMessage 1".into());
+    };
+    let (mut io_plan, body_plan) = accept_req_json(&listener)?;
+    assert_all_16_tools_present(&body_plan, "SendMessage")?;
+    write_sse_text(
+        &mut io_plan,
+        "<proposed_plan>\n# Multi Worktree Plan\n1. Verify tools\n2. Update step via CAS\n</proposed_plan>",
+    )?;
+    drop(io_plan);
+    let snap_plan = wait_session_idle(&mut client, &sid)?;
+    let plan = snap_plan
+        .proposed_plans
+        .last()
+        .ok_or("missing proposed plan")?
+        .clone();
+    let A::ProposedPlanReviewed { plan: approved } = c_call(
+        &mut client,
+        C::ReviewProposedPlan {
+            session_id: sid.clone(),
+            plan_id: plan.plan_id.clone(),
+            approved: true,
+            revision_note: None,
+            transition_to_mode: None,
+            host_approval_receipt_id: None,
+        },
+    )?
+    else {
+        return Err("ReviewProposedPlan".into());
+    };
+    assert_eq!(approved.status, ProposedPlanStatus::Approved);
+
+    // 2. Real DirectLlm `plan_update_step` tool call passing 64-hex `expected_plan_digest` CAS!
+    let db_path = data_root.join("db/main.sqlite");
+    let (current_ver, expected_digest) = {
+        let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let (ep, body_json): (i64, String) = conn.query_row(
+            "SELECT epoch, body FROM w3_plans WHERE session=?1 AND plan=?2",
+            rusqlite::params![sid.as_str(), approved.plan_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let ver = u64::try_from(ep.max(1))?;
+        let dig = hex_core::sha256(format!("v{ver}:{body_json}").as_bytes()).to_hex();
+        (ver, dig)
+    };
+    assert_eq!(current_ver, 1);
+    assert_eq!(expected_digest.len(), 64);
+
+    let _ = c_call(
+        &mut client,
+        C::SendMessage {
+            session_id: sid.clone(),
+            text: "Execute step 1 and update plan.".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        },
+    )?;
+    let (mut io_r1, body_r1) = accept_req_json(&listener)?;
+    assert_all_16_tools_present(&body_r1, "SendMessage plan_update_step round 1")?;
+    write_sse_tool_call(
+        &mut io_r1,
+        "call-plan-cas-1",
+        "plan_update_step",
+        &json!({
+            "plan_id": approved.plan_id,
+            "step_id": "1",
+            "completed": true,
+            "evidence_summary": "Verified all 16 tools on linked worktree",
+            "expected_version": current_ver,
+            "expected_plan_digest": expected_digest
+        }),
+    )?;
+    drop(io_r1);
+
+    let (mut io_r2, body_r2) = accept_req_json(&listener)?;
+    let tool_msg = body_r2["messages"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .and_then(|m| m["content"].as_str())
+        })
+        .ok_or("missing tool result in round 2")?;
+    let tool_json: serde_json::Value = serde_json::from_str(tool_msg)
+        .map_err(|e| format!("tool_msg not JSON ({e}): {tool_msg:?}"))?;
+    assert_eq!(tool_json["changed"], true, "tool result: {tool_json}");
+    assert_eq!(tool_json["version"], 2, "tool result: {tool_json}");
+    let returned_digest = tool_json["plan_digest"]
+        .as_str()
+        .ok_or("missing returned plan_digest")?;
+    assert!(
+        returned_digest.len() == 64
+            && returned_digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "plan_digest must stay 64-hex unredacted: {returned_digest}"
+    );
+    write_sse_text(&mut io_r2, "Step 1 marked done.")?;
+    drop(io_r2);
+    let _ = wait_session_idle(&mut client, &sid)?;
+
+    // Assert BOTH w3_plans.epoch == 2 AND L1 PlanAnchorState synced in SQLite!
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let epoch_now: i64 = conn.query_row(
+            "SELECT epoch FROM w3_plans WHERE session=?1 AND plan=?2",
+            rusqlite::params![sid.as_str(), approved.plan_id.as_str()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(epoch_now, 2, "w3_plans.epoch must advance to 2");
+
+        let scope_key = format!(
+            "{}/{}",
+            sid.as_str(),
+            approved
+                .workspace_scope_id
+                .as_ref()
+                .map_or("unbound", WorkspaceScopeId::as_str)
+        );
+        let anchor_raw: String = conn.query_row(
+            "SELECT body FROM wire_records WHERE kind='PlanAnchorState' AND id=?1",
+            [&scope_key],
+            |r| r.get(0),
+        )?;
+        let anchor_val: serde_json::Value = serde_json::from_str(&anchor_raw)?;
+        assert_eq!(
+            anchor_val["revision"], 2,
+            "L1 PlanAnchorState must sync to revision 2: {anchor_val}"
+        );
+        assert_eq!(
+            anchor_val["card"]["steps"][0]["completed"], true,
+            "L1 PlanAnchorState step 1 must be completed: {anchor_val}"
+        );
+    }
+
+    // 3. RetryLastTurn on multi-worktree DirectLlm session: trigger a failed turn first so the
+    //    latest user message is retryable, then verify ALL 16 tools including plan_update_step!
+    let _ = c_call(
+        &mut client,
+        C::SendMessage {
+            session_id: sid.clone(),
+            text: "Trigger retryable turn on linked worktree.".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        },
+    )?;
+    let (mut io_fail, _) = accept_req_json(&listener)?;
+    io_fail.write_all(
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )?;
+    io_fail.flush()?;
+    drop(io_fail);
+    let _ = wait_session_idle(&mut client, &sid)?;
+
+    let _ = c_call(
+        &mut client,
+        C::RetryLastTurn {
+            command_id: CommandId::new(Uuid::now_v7().to_string()),
+            session_id: sid.clone(),
+        },
+    )?;
+    let (mut io_retry, body_retry) = accept_req_json(&listener)?;
+    assert_all_16_tools_present(&body_retry, "RetryLastTurn")?;
+    write_sse_text(&mut io_retry, "Retry response.")?;
+    drop(io_retry);
+    let _ = wait_session_idle(&mut client, &sid)?;
+
+    // 4. EditAndRegenerate on multi-worktree DirectLlm session: ALL 16 tools including plan_update_step present!
+    let A::SessionEditedAndRegenerated { branch_session, .. } = c_call(
+        &mut client,
+        C::EditAndRegenerate {
+            command_id: CommandId::new(Uuid::now_v7().to_string()),
+            session_id: sid.clone(),
+            target_user_seq: first_user_seq,
+            new_text: "Edited worktree prompt.".into(),
+            reply_target: None,
+            mentions: vec![],
+            attachment_tokens: vec![],
+        },
+    )?
+    else {
+        return Err("EditAndRegenerate".into());
+    };
+    let (mut io_edit, body_edit) = accept_req_json(&listener)?;
+    assert_all_16_tools_present(&body_edit, "EditAndRegenerate")?;
+    write_sse_text(&mut io_edit, "Edited response.")?;
+    drop(io_edit);
+    let _ = wait_session_idle(&mut client, &branch_session.session_id)?;
+
+    client.request(&Request::Shutdown)?;
+    handle.join().map_err(|_| "live join")??;
+    Ok(())
+}

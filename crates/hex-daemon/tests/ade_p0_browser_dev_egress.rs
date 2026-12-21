@@ -104,11 +104,14 @@ fn init_git_repo(dir: &Path) -> Test {
     Ok(())
 }
 
+static IN_PROCESS_DAEMON_LOCK: Mutex<()> = Mutex::new(());
+
 struct InProcessDaemon {
     _tmp: tempfile::TempDir,
     data_root: PathBuf,
     sock: PathBuf,
     handle: Option<JoinHandle<hex_daemon::Result<()>>>,
+    _serial: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl InProcessDaemon {
@@ -116,6 +119,35 @@ impl InProcessDaemon {
         let tmp = tempfile::tempdir_in("/tmp")?;
         let data_root = tmp.path().join("v2");
         let run_root = data_root.join("run");
+        Self::start_at(tmp, data_root, run_root, services)
+    }
+
+    fn start_concurrent(services: HostServices) -> Test<Self> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let data_root = tmp.path().join("v2");
+        let run_root = data_root.join("run");
+        Self::start_inner(tmp, data_root, run_root, services, None)
+    }
+
+    fn start_at(
+        tmp: tempfile::TempDir,
+        data_root: PathBuf,
+        run_root: PathBuf,
+        services: HostServices,
+    ) -> Test<Self> {
+        let serial = IN_PROCESS_DAEMON_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::start_inner(tmp, data_root, run_root, services, Some(serial))
+    }
+
+    fn start_inner(
+        tmp: tempfile::TempDir,
+        data_root: PathBuf,
+        run_root: PathBuf,
+        services: HostServices,
+        serial: Option<std::sync::MutexGuard<'static, ()>>,
+    ) -> Test<Self> {
         fs::create_dir_all(&run_root)?;
         fs::set_permissions(&run_root, fs::Permissions::from_mode(0o700))?;
         let sock = run_root.join("daemon.sock");
@@ -126,6 +158,7 @@ impl InProcessDaemon {
             data_root,
             sock,
             handle: Some(handle),
+            _serial: serial,
         };
         let _ = daemon.client()?;
         Ok(daemon)
@@ -154,6 +187,40 @@ impl InProcessDaemon {
             h.join().map_err(|_| "daemon thread panicked")??;
         }
         Ok(())
+    }
+}
+
+impl Drop for InProcessDaemon {
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            if let Ok(mut c) = self.client() {
+                let _ = c.request(&Request::Shutdown);
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+struct TestChildGuard(Option<std::process::Child>);
+
+impl TestChildGuard {
+    fn spawn(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn pid(&self) -> Option<i32> {
+        self.0.as_ref().and_then(|c| i32::try_from(c.id()).ok())
+    }
+}
+
+impl Drop for TestChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -1456,6 +1523,580 @@ fn ade_p0_browser_dev_egress_end_to_end() -> Test {
     assert_stream_closed(&mut ws2, "UnbindWorkspace live ws")?;
     assert_eq!(unreg_sentinel.received_bytes(), 0);
     assert_eq!(ctrl_sentinel.received_bytes(), 0);
+
+    daemon.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn wd_fix_h2_w4_unified_short_root_boundaries_unicode_and_auth() -> Test {
+    use std::os::unix::ffi::OsStrExt;
+
+    let ws_tmp = tempfile::tempdir_in("/tmp")?;
+    let ws_dir = ws_tmp.path().join("repo");
+    init_git_repo(&ws_dir)?;
+
+    // Old layout was `<run_root>/ade-mcp-<36-char-uuid>/ade-mcp.sock` (+58 bytes over run_root).
+    // Test exact old total-length boundaries 100 / 103 / 104 / 111 B, simulated macOS
+    // Application Support path, and multi-byte Unicode run_dir!
+    let mut cases: Vec<(&str, PathBuf, tempfile::TempDir)> = Vec::new();
+    for target_old_total in [100usize, 103, 104, 111] {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let desired_run_len = target_old_total - 58;
+        let base_len = base.as_os_str().as_bytes().len();
+        let pad_len = desired_run_len.saturating_sub(base_len + "/v2/run".len() + 1);
+        let run_root = base.join("p".repeat(pad_len.max(1))).join("v2/run");
+        assert_eq!(
+            run_root.as_os_str().as_bytes().len() + 58,
+            target_old_total.max(base_len + 1 + 1 + "/v2/run".len() + 58)
+        );
+        cases.push(("boundary", run_root, tmp));
+    }
+    {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let run_root = tmp
+            .path()
+            .canonicalize()?
+            .join("Library/Application Support/com.hexagon.desktop/v2/run");
+        cases.push(("macos-app-support", run_root, tmp));
+    }
+    {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let run_root = tmp.path().canonicalize()?.join("测试-工作区-αβγ/v2/run");
+        cases.push(("unicode", run_root, tmp));
+    }
+
+    for (label, run_root, tmp) in cases {
+        let data_root = run_root
+            .parent()
+            .ok_or("missing data_root parent")?
+            .to_path_buf();
+        let daemon = InProcessDaemon::start_at(tmp, data_root, run_root, HostServices::default())?;
+        let mut c = daemon.client()?;
+        let (_scope_id, session_id) = bind_workspace_and_create_session(&mut c, &ws_dir)?;
+        let Reply::AdeMcpEndpoint {
+            socket_path,
+            auth_token,
+        } = c.request(&Request::EnsureAdeMcpSession(session_id.clone()))?
+        else {
+            return Err(format!("{label}: EnsureAdeMcpSession failed").into());
+        };
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            socket_path.as_os_str().as_bytes().len(),
+            52,
+            "{label}: expected unified 52-byte short root, got {socket_path:?}"
+        );
+        assert!(
+            socket_path.to_string_lossy().contains("/hx-m-"),
+            "{label}: expected hx-m- prefix: {socket_path:?}"
+        );
+
+        let init_ok = uds_rpc(
+            &socket_path,
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": { "_meta": { "auth_token": auth_token } }
+            }),
+        )?;
+        assert!(
+            init_ok.get("result").is_some(),
+            "{label}: initialize failed: {init_ok}"
+        );
+
+        let bad_auth = uds_rpc(
+            &socket_path,
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                "params": { "_meta": { "auth_token": "0".repeat(64) } }
+            }),
+        )?;
+        assert_eq!(bad_auth["error"]["code"], -32001);
+
+        let sock_dir = socket_path
+            .parent()
+            .ok_or("missing sock dir")?
+            .to_path_buf();
+        let del_ack = c.ping(cmd_frame(C::DeleteSession {
+            session_id: session_id.clone(),
+        }))?;
+        assert!(matches!(del_ack, ServerFrame::CommandAck { .. }));
+        assert!(
+            !socket_path.exists() && !sock_dir.exists(),
+            "{label}: socket dir must be cleaned up on DeleteSession"
+        );
+        daemon.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wd_fix_h2_w4_early_drop_zero_leak_managed_processes_and_dev_srv() -> Test {
+    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+
+    let ws_tmp = tempfile::tempdir_in("/tmp")?;
+    let ws_dir = ws_tmp.path().join("repo");
+    init_git_repo(&ws_dir)?;
+    let pgid_start_path = ws_tmp.path().join("pgid_start.txt");
+    let pgid_mcp_path = ws_tmp.path().join("pgid_mcp.txt");
+
+    let reserve_port = || -> Test<u16> {
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let p = l.local_addr()?.port();
+        drop(l);
+        Ok(p)
+    };
+    let port_1 = reserve_port()?;
+    let port_2 = reserve_port()?;
+    let port_3 = reserve_port()?;
+
+    let helper_py = ws_tmp.path().join("leak_probe.py");
+    fs::write(
+        &helper_py,
+        r#"import os, socket, sys
+port = int(sys.argv[1])
+pgid_path = sys.argv[2]
+with open(pgid_path, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpgrp()))
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(8)
+print("PROBE_READY", flush=True)
+while True:
+    c, _ = srv.accept()
+    c.close()
+"#,
+    )?;
+    let helper_str = helper_py.to_str().ok_or("helper utf8")?.to_owned();
+    let standalone_pgid_path = ws_tmp.path().join("pgid_standalone.txt");
+
+    let (sock_path, sock_dir, pgid_1, pgid_2, standalone_pid) = {
+        let daemon = InProcessDaemon::start(HostServices::default())?;
+        let mut c = daemon.client()?;
+        let (scope_id, session_id) = bind_workspace_and_create_session(&mut c, &ws_dir)?;
+
+        // 1. Start managed process via C::StartManagedProcess.
+        let cmd1 = format!(
+            "exec /usr/bin/python3 {helper_str} {port_1} {}",
+            pgid_start_path.to_str().ok_or("utf8")?
+        );
+        let ack1 = c.ping(cmd_frame(C::StartManagedProcess {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            command: cmd1,
+            ready_pattern: Some("PROBE_READY".into()),
+            port_hint: Some(port_1),
+            cwd_rel: None,
+        }))?;
+        assert!(matches!(
+            ack1,
+            ServerFrame::CommandAck {
+                result: A::ManagedProcessStarted { .. },
+                ..
+            }
+        ));
+
+        // 2. Start second managed process via ADE MCP hex_proc_start.
+        let Reply::AdeMcpEndpoint {
+            socket_path,
+            auth_token,
+        } = c.request(&Request::EnsureAdeMcpSession(session_id.clone()))?
+        else {
+            return Err("EnsureAdeMcpSession failed".into());
+        };
+        let cmd2 = format!(
+            "exec /usr/bin/python3 {helper_str} {port_2} {}",
+            pgid_mcp_path.to_str().ok_or("utf8")?
+        );
+        let mcp_start = uds_rpc(
+            &socket_path,
+            &json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": {
+                    "_meta": { "auth_token": auth_token },
+                    "name": "hex_proc_start",
+                    "arguments": {
+                        "command": cmd2,
+                        "ready_pattern": "PROBE_READY",
+                        "port_hint": port_2
+                    }
+                }
+            }),
+        )?;
+        assert_eq!(
+            mcp_start["result"]["isError"], false,
+            "mcp proc start: {mcp_start}"
+        );
+
+        // 3. Independent RAII TestChildGuard around a standalone fixture process.
+        let child = Command::new("/usr/bin/python3")
+            .args([
+                helper_str.as_str(),
+                &port_3.to_string(),
+                standalone_pgid_path.to_str().ok_or("utf8")?,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let child_guard = TestChildGuard::spawn(child);
+        let standalone_pid = child_guard.pid().ok_or("missing standalone pid")?;
+
+        let read_pgid = |p: &Path| -> Test<i32> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(raw) = fs::read_to_string(p)
+                    && let Ok(v) = raw.trim().parse::<i32>()
+                    && v > 1
+                {
+                    return Ok(v);
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!("pgid file {p:?} not populated").into());
+                }
+                wait_ms(20);
+            }
+        };
+        let pgid_1 = read_pgid(&pgid_start_path)?;
+        let pgid_2 = read_pgid(&pgid_mcp_path)?;
+        let _ = read_pgid(&standalone_pgid_path)?;
+
+        let sock_dir = socket_path
+            .parent()
+            .ok_or("missing sock dir")?
+            .to_path_buf();
+        // Deliberately drop `daemon` and `child_guard` WITHOUT calling `daemon.shutdown()`!
+        (socket_path, sock_dir, pgid_1, pgid_2, standalone_pid)
+    };
+
+    // Assert ALL managed PGIDs are dead (ESRCH), standalone child dead, ports re-bindable,
+    // and ADE MCP socket + short-root dir removed!
+    for (label, pgid) in [("StartManagedProcess", pgid_1), ("hex_proc_start", pgid_2)] {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match killpg(Pid::from_raw(pgid), None) {
+                Err(Errno::ESRCH) => break,
+                _ if Instant::now() < deadline => wait_ms(25),
+                other => return Err(format!("{label} pgid {pgid} still alive: {other:?}").into()),
+            }
+        }
+    }
+    let deadline_child = Instant::now() + Duration::from_secs(3);
+    loop {
+        match nix::sys::signal::kill(Pid::from_raw(standalone_pid), None) {
+            Err(Errno::ESRCH) => break,
+            _ if Instant::now() < deadline_child => wait_ms(20),
+            other => {
+                return Err(
+                    format!("standalone child {standalone_pid} still alive: {other:?}").into(),
+                );
+            }
+        }
+    }
+    for (label, port) in [
+        ("StartManagedProcess", port_1),
+        ("hex_proc_start", port_2),
+        ("standalone", port_3),
+    ] {
+        let rebound = TcpListener::bind(("127.0.0.1", port))
+            .map_err(|e| format!("{label} port {port} still bound after early Drop: {e}"))?;
+        drop(rebound);
+    }
+    assert!(
+        !sock_path.exists() && !sock_dir.exists(),
+        "ADE MCP short-root dir must be cleaned up on early Drop"
+    );
+    Ok(())
+}
+
+#[test]
+fn wd_fix_h2_w4_two_host_handover_isolated_teardown() -> Test {
+    use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+
+    // Hold test-binary lock once at outer scope so parallel tests sharing global browser gateway
+    // stay isolated while Host A and Host B run truly simultaneously inside this test.
+    let _serial = IN_PROCESS_DAEMON_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let ws_tmp = tempfile::tempdir_in("/tmp")?;
+    let ws_a = ws_tmp.path().join("repo_a");
+    let ws_b = ws_tmp.path().join("repo_b");
+    init_git_repo(&ws_a)?;
+    init_git_repo(&ws_b)?;
+
+    let http_py = ws_tmp.path().join("handover_http.py");
+    fs::write(
+        &http_py,
+        r#"import http.server, os, socketserver, sys
+port = int(sys.argv[1])
+pgid_path = sys.argv[2]
+with open(pgid_path, "w", encoding="utf-8") as fh:
+    fh.write(str(os.getpgrp()))
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"OK")
+    def log_message(self, *args):
+        pass
+class Srv(socketserver.TCPServer):
+    allow_reuse_address = True
+srv = Srv(("127.0.0.1", port), Handler)
+print("HTTP_READY", flush=True)
+srv.serve_forever()
+"#,
+    )?;
+    let http_str = http_py.to_str().ok_or("http_py utf8")?.to_owned();
+    let reserve_port = || -> Test<u16> {
+        let l = TcpListener::bind("127.0.0.1:0")?;
+        let p = l.local_addr()?.port();
+        drop(l);
+        Ok(p)
+    };
+    let (port_a, port_b) = (reserve_port()?, reserve_port()?);
+    let (pgid_a_path, pgid_b_path) = (ws_tmp.path().join("pgid_a"), ws_tmp.path().join("pgid_b"));
+
+    let http_get_ok = |port: u16| -> Test<bool> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(mut stream) => {
+                    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+                    stream.write_all(
+                        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    )?;
+                    stream.flush()?;
+                    let mut resp = String::new();
+                    stream.read_to_string(&mut resp)?;
+                    return Ok(resp.starts_with("HTTP/1.0 200") || resp.starts_with("HTTP/1.1 200"));
+                }
+                Err(_) if Instant::now() < deadline => wait_ms(20),
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    let read_pgid = |p: &Path| -> Test<i32> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = fs::read_to_string(p)
+                && let Ok(v) = raw.trim().parse::<i32>()
+                && v > 1
+            {
+                return Ok(v);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("pgid file {p:?} not populated").into());
+            }
+            wait_ms(20);
+        }
+    };
+
+    // Start Host A and Host B simultaneously without holding the global serial lock.
+    let host_a = InProcessDaemon::start_concurrent(HostServices::default())?;
+    let mut ca = host_a.client()?;
+    let (scope_a, sid_a) = bind_workspace_and_create_session(&mut ca, &ws_a)?;
+    let ack_a = ca.ping(cmd_frame(C::StartManagedProcess {
+        session_id: sid_a.clone(),
+        workspace_scope_id: scope_a.clone(),
+        command: format!(
+            "exec /usr/bin/python3 {http_str} {port_a} {}",
+            pgid_a_path.to_str().ok_or("utf8")?
+        ),
+        ready_pattern: Some("HTTP_READY".into()),
+        port_hint: Some(port_a),
+        cwd_rel: None,
+    }))?;
+    assert!(matches!(
+        ack_a,
+        ServerFrame::CommandAck {
+            result: A::ManagedProcessStarted { .. },
+            ..
+        }
+    ));
+    let pgid_a = read_pgid(&pgid_a_path)?;
+    assert!(http_get_ok(port_a)?, "Host A server must serve HTTP 200");
+
+    let host_b = InProcessDaemon::start_concurrent(HostServices::default())?;
+    let mut cb = host_b.client()?;
+    let (scope_b, sid_b) = bind_workspace_and_create_session(&mut cb, &ws_b)?;
+    let ack_b = cb.ping(cmd_frame(C::StartManagedProcess {
+        session_id: sid_b.clone(),
+        workspace_scope_id: scope_b.clone(),
+        command: format!(
+            "exec /usr/bin/python3 {http_str} {port_b} {}",
+            pgid_b_path.to_str().ok_or("utf8")?
+        ),
+        ready_pattern: Some("HTTP_READY".into()),
+        port_hint: Some(port_b),
+        cwd_rel: None,
+    }))?;
+    assert!(matches!(
+        ack_b,
+        ServerFrame::CommandAck {
+            result: A::ManagedProcessStarted { .. },
+            ..
+        }
+    ));
+    let pgid_b = read_pgid(&pgid_b_path)?;
+    assert!(http_get_ok(port_b)?, "Host B server must serve HTTP 200");
+
+    // Also verify concurrent MCP sessions across active Host A + Host B bind distinct 52 B roots.
+    let Reply::AdeMcpEndpoint {
+        socket_path: sock_a,
+        ..
+    } = ca.request(&Request::EnsureAdeMcpSession(sid_a))?
+    else {
+        return Err("EnsureAdeMcpSession A failed".into());
+    };
+    let Reply::AdeMcpEndpoint {
+        socket_path: sock_b,
+        ..
+    } = cb.request(&Request::EnsureAdeMcpSession(sid_b))?
+    else {
+        return Err("EnsureAdeMcpSession B failed".into());
+    };
+    assert_ne!(
+        sock_a, sock_b,
+        "concurrent hosts must bind distinct MCP dirs"
+    );
+
+    // Early-drop Host A while Host B stays alive!
+    drop(ca);
+    drop(host_a);
+
+    let deadline_a = Instant::now() + Duration::from_secs(4);
+    loop {
+        match killpg(Pid::from_raw(pgid_a), None) {
+            Err(Errno::ESRCH) => break,
+            _ if Instant::now() < deadline_a => wait_ms(25),
+            other => return Err(format!("Host A pgid {pgid_a} still alive: {other:?}").into()),
+        }
+    }
+    let rebound_a = TcpListener::bind(("127.0.0.1", port_a))
+        .map_err(|e| format!("Host A port {port_a} not re-bindable after drop: {e}"))?;
+    drop(rebound_a);
+    assert!(!sock_a.exists(), "Host A MCP socket must be cleaned up");
+
+    // Host B MUST still be alive and serving HTTP 200!
+    assert!(
+        killpg(Pid::from_raw(pgid_b), None).is_ok(),
+        "Host B managed process must survive Host A drop"
+    );
+    assert!(
+        http_get_ok(port_b)?,
+        "Host B server must STILL serve HTTP 200 after Host A drops"
+    );
+    assert!(
+        sock_b.exists(),
+        "Host B MCP socket must survive Host A drop"
+    );
+
+    // Now drop Host B early -> Host B's managed process and MCP socket must clean up!
+    drop(cb);
+    drop(host_b);
+
+    let deadline_b = Instant::now() + Duration::from_secs(4);
+    loop {
+        match killpg(Pid::from_raw(pgid_b), None) {
+            Err(Errno::ESRCH) => break,
+            _ if Instant::now() < deadline_b => wait_ms(25),
+            other => return Err(format!("Host B pgid {pgid_b} still alive: {other:?}").into()),
+        }
+    }
+    let rebound_b = TcpListener::bind(("127.0.0.1", port_b))
+        .map_err(|e| format!("Host B port {port_b} not re-bindable after drop: {e}"))?;
+    drop(rebound_b);
+    assert!(!sock_b.exists(), "Host B MCP socket must be cleaned up");
+    Ok(())
+}
+
+#[test]
+fn wd_fix_h2_w4_host_entrypoint_propagates_mcp_cleanup_failure() -> Test {
+    let ws_tmp = tempfile::tempdir_in("/tmp")?;
+    let ws_dir = ws_tmp.path().join("repo");
+    init_git_repo(&ws_dir)?;
+
+    let daemon = InProcessDaemon::start(HostServices::default())?;
+    let mut c = daemon.client()?;
+
+    // 1. DeleteSession must explicitly return an error when REMOVEDIR fails due to a planted file,
+    //    while still unlinking the owned socket and preserving the planted marker intact.
+    let (_scope_1, sid_1) = bind_workspace_and_create_session(&mut c, &ws_dir)?;
+    let Reply::AdeMcpEndpoint {
+        socket_path: sock_1,
+        ..
+    } = c.request(&Request::EnsureAdeMcpSession(sid_1.clone()))?
+    else {
+        return Err("EnsureAdeMcpSession 1 failed".into());
+    };
+    let dir_1 = sock_1.parent().ok_or("missing dir_1")?.to_path_buf();
+    let marker_1 = dir_1.join("planted-marker.txt");
+    fs::write(&marker_1, b"preserve-marker-1")?;
+
+    let del_resp = c.ping(cmd_frame(C::DeleteSession { session_id: sid_1 }))?;
+    assert!(
+        matches!(del_resp, ServerFrame::Error { .. }),
+        "DeleteSession MUST propagate MCP cleanup failure instead of silent Ok: {del_resp:?}"
+    );
+    assert!(
+        !sock_1.exists(),
+        "owned socket should be unlinked before ENOTEMPTY"
+    );
+    assert_eq!(
+        fs::read(&marker_1)?,
+        b"preserve-marker-1",
+        "planted marker must remain intact on disk"
+    );
+    fs::remove_file(&marker_1)?;
+    fs::remove_dir(&dir_1)?;
+    assert!(!dir_1.exists());
+
+    // 2. EnsureAdeMcpSession replace path must explicitly propagate old-server cleanup failure
+    //    (NEVER silently returning Ok(new_endpoint)) and preserve the planted marker intact.
+    let (_scope_2, sid_2) = bind_workspace_and_create_session(&mut c, &ws_dir)?;
+    let Reply::AdeMcpEndpoint {
+        socket_path: sock_2,
+        ..
+    } = c.request(&Request::EnsureAdeMcpSession(sid_2.clone()))?
+    else {
+        return Err("EnsureAdeMcpSession 2 failed".into());
+    };
+    let dir_2 = sock_2.parent().ok_or("missing dir_2")?.to_path_buf();
+    let marker_2 = dir_2.join("planted-replace-marker.txt");
+    fs::write(&marker_2, b"preserve-marker-2")?;
+    // Remove socket so EnsureAdeMcpSession triggers stale-listener replacement + old.shutdown().
+    fs::remove_file(&sock_2)?;
+
+    let replace_reply = c.request(&Request::EnsureAdeMcpSession(sid_2.clone()))?;
+    assert!(
+        matches!(replace_reply, Reply::Rejected),
+        "EnsureAdeMcpSession replace MUST return Reply::Rejected when old listener cleanup fails"
+    );
+    assert_eq!(
+        fs::read(&marker_2)?,
+        b"preserve-marker-2",
+        "planted marker in replaced dir must remain intact"
+    );
+    fs::remove_file(&marker_2)?;
+    fs::remove_dir(&dir_2)?;
+    assert!(!dir_2.exists());
+
+    // After blocker clears, a fresh EnsureAdeMcpSession + DeleteSession succeeds cleanly.
+    let Reply::AdeMcpEndpoint {
+        socket_path: sock_3,
+        ..
+    } = c.request(&Request::EnsureAdeMcpSession(sid_2.clone()))?
+    else {
+        return Err("EnsureAdeMcpSession 3 failed".into());
+    };
+    let dir_3 = sock_3.parent().ok_or("missing dir_3")?.to_path_buf();
+    let del_ok = c.ping(cmd_frame(C::DeleteSession { session_id: sid_2 }))?;
+    assert!(matches!(del_ok, ServerFrame::CommandAck { .. }));
+    assert!(!sock_3.exists() && !dir_3.exists());
 
     daemon.shutdown()?;
     Ok(())

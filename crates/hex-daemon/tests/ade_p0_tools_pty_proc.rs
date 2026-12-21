@@ -2361,3 +2361,263 @@ fn inv_ade_26_27_real_wire_two_mib_chunked_e2e() -> Test {
 
     daemon.shutdown()
 }
+
+#[test]
+fn wd_fix_h2_w3_targeted_source_redaction_and_non_backend_unavailable_errors() -> Test {
+    let tmp = TempDir::new_in("/tmp")?;
+    let home = private_dir(tmp.path(), "home")?;
+    let ws = private_dir(tmp.path(), "ws")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let backend_id = BackendId::new(fresh_id());
+    let daemon = LiveDaemon::boot(&home, &backend_id, &listener)?;
+    let mut c = daemon.connect()?;
+    let bot_id = configure_live_bot(&mut c, &backend_id)?;
+
+    let ServerFrame::CommandAck {
+        result: A::WorkspaceBound { scope },
+        ..
+    } = c.ping(cmd_frame(C::BindWorkspacePath {
+        raw_path: ws.to_str().ok_or("ws utf8")?.into(),
+    }))?
+    else {
+        return Err("BindWorkspacePath failed".into());
+    };
+    let ServerFrame::CommandAck {
+        result: A::SessionCreated { session },
+        ..
+    } = c.ping(cmd_frame(C::CreateSession {
+        target: SessionTarget::DirectBot { bot_id },
+        workspace: scope,
+        title: Some("W3 Redaction".into()),
+        is_instant: false,
+    }))?
+    else {
+        return Err("CreateSession failed".into());
+    };
+    let sid = session.session_id.clone();
+    set_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L2,
+        SessionPermissionMode::WorkspaceAuto,
+    )?;
+
+    // 1. DirectLlm batch apply_patch creating web/index.html with fetch('/api/fail?token=secret123')
+    //    and new URLSearchParams({ token: 'secret123' }) MUST SUCCEED with 0 BackendUnavailable notices!
+    let benign_html = "<!doctype html>\n<html><body><script>\n\
+const qs = new URLSearchParams({ token: 'secret123' });\n\
+fetch('/api/fail?token=secret123&' + qs.toString());\n\
+</script></body></html>\n";
+    let ok_res = run_single_tool_turn(
+        &mut c,
+        &listener,
+        &sid,
+        "Create web/index.html fixture",
+        "apply_patch",
+        &json!({
+            "files": [{
+                "op": "create",
+                "rel_path": "web/index.html",
+                "content": benign_html
+            }]
+        }),
+        1,
+    )?;
+    assert!(
+        ok_res.contains("Committed patch batch") || ok_res.contains("web/index.html"),
+        "expected apply_patch create success, got: {ok_res}"
+    );
+    assert_eq!(fs::read_to_string(ws.join("web/index.html"))?, benign_html);
+
+    // 2. DirectLlm batch apply_patch containing a real sk-ant-... API key MUST be rejected
+    //    cleanly via recoverable tool error with 0 bytes written and 0 BackendUnavailable!
+    let key_res = run_single_tool_turn(
+        &mut c,
+        &listener,
+        &sid,
+        "Try writing real API key",
+        "apply_patch",
+        &json!({
+            "files": [{
+                "op": "create",
+                "rel_path": "web/leak_key.js",
+                "content": "const apiKey = 'sk-ant-api03-1234567890abcdef1234567890abcdef';\n"
+            }]
+        }),
+        2,
+    )?;
+    assert!(
+        key_res.contains("failed") || key_res.contains("rejected"),
+        "expected real key patch rejection, got: {key_res}"
+    );
+    assert!(
+        !ws.join("web/leak_key.js").exists(),
+        "secret-bearing file must never be written to disk"
+    );
+
+    // 3a. stream.echo_guard active loopback session canary in apply_patch MUST emit explicit
+    //     ErrorCode::SecretRedactionBlocked pinned to canary_turn_id (0 bytes written).
+    let dispatch_turn = |c: &mut Client, text: &str| -> Test<hex_protocol::TurnId> {
+        let ServerFrame::CommandAck {
+            result:
+                A::MessageAccepted {
+                    dispatched_turn_ids: turns,
+                    ..
+                },
+            ..
+        } = c.ping(cmd_frame(C::SendMessage {
+            session_id: sid.clone(),
+            text: text.into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        }))?
+        else {
+            return Err(format!("SendMessage failed for: {text}").into());
+        };
+        turns
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("missing dispatched turn_id for: {text}").into())
+    };
+    let canary_turn_id = dispatch_turn(&mut c, "Try echoing active session canary")?;
+    let (mut io_canary, _) = accept_http_json(&listener)?;
+    send_sse_tool_call(
+        &mut io_canary,
+        "call-canary-3",
+        "apply_patch",
+        &json!({
+            "files": [{
+                "op": "create",
+                "rel_path": "web/leak_canary.js",
+                "content": "const leaked = 'fixture-only-canary';\n"
+            }]
+        }),
+        30,
+    )?;
+    drop(io_canary);
+    wait_idle(&mut c, &sid)?;
+    assert!(
+        !ws.join("web/leak_canary.js").exists(),
+        "canary-bearing file must never be written to disk"
+    );
+
+    // 3b. Host::tool explicit redaction block (real sk-ant-... secret in read_file args,
+    //     bypassing stream.echo_guard) MUST emit exact ErrorCode::SecretRedactionBlocked!
+    let tool_redact_turn_id = dispatch_turn(&mut c, "Try leaking real secret in read_file args")?;
+    let (mut io_tool_redact, _) = accept_http_json(&listener)?;
+    send_sse_tool_call(
+        &mut io_tool_redact,
+        "call-tool-redact-3b",
+        "read_file",
+        &json!({
+            "rel_path": "sk-ant-api03-1234567890abcdef1234567890abcdef"
+        }),
+        31,
+    )?;
+    drop(io_tool_redact);
+    wait_idle(&mut c, &sid)?;
+
+    // 3c. Ordinary non-redaction policy Denied during an active HTTP 200 SSE stream (disallowed
+    //     unlisted tool call) MUST strictly preserve ErrorCode::PolicyHardRefusal (NEVER
+    //     SecretRedactionBlocked and NEVER BackendUnavailable)!
+    let policy_denied_turn_id = dispatch_turn(&mut c, "Try calling disallowed unlisted tool")?;
+    let (mut io_policy, _) = accept_http_json(&listener)?;
+    send_sse_tool_call(
+        &mut io_policy,
+        "call-policy-3c",
+        "disallowed_policy_tool",
+        &json!({}),
+        32,
+    )?;
+    drop(io_policy);
+    wait_idle(&mut c, &sid)?;
+
+    // Inspect durable wire_log & timeline: ZERO BackendUnavailable notices anywhere, AND exact
+    // TurnId-pinned ErrorCodes for all 3 contrast cases (3a, 3b, 3c)!
+    let db_path = home.canonicalize()?.join(".hexagon/v2/db/main.sqlite");
+    let ro_conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut stmt = ro_conn.prepare("SELECT body FROM wire_log")?;
+    let mut canary_turn_code: Option<ErrorCode> = None;
+    let mut tool_redact_turn_code: Option<ErrorCode> = None;
+    let mut policy_denied_turn_code: Option<ErrorCode> = None;
+    let mut saw_backend_unavailable = false;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        let body = row?;
+        if let Ok(StreamPayload::SessionDelta {
+            delta:
+                StreamDeltaEvent::TurnFailed {
+                    session_id,
+                    turn_id,
+                    error,
+                    ..
+                },
+        }) = serde_json::from_str::<StreamPayload>(&body)
+            && session_id == sid
+        {
+            if error.code == ErrorCode::BackendUnavailable {
+                saw_backend_unavailable = true;
+            }
+            if turn_id == canary_turn_id {
+                canary_turn_code = Some(error.code);
+            } else if turn_id == tool_redact_turn_id {
+                tool_redact_turn_code = Some(error.code);
+            } else if turn_id == policy_denied_turn_id {
+                policy_denied_turn_code = Some(error.code);
+            }
+        }
+    }
+    drop(stmt);
+    drop(ro_conn);
+    assert!(
+        !saw_backend_unavailable,
+        "W3 redaction / apply_patch failures must NEVER flatten to BackendUnavailable"
+    );
+    assert_eq!(
+        canary_turn_code,
+        Some(ErrorCode::SecretRedactionBlocked),
+        "echo_guard canary turn {canary_turn_id:?} must fail with SecretRedactionBlocked"
+    );
+    assert_eq!(
+        tool_redact_turn_code,
+        Some(ErrorCode::SecretRedactionBlocked),
+        "Host::tool redaction turn {tool_redact_turn_id:?} must fail with SecretRedactionBlocked"
+    );
+    assert_eq!(
+        policy_denied_turn_code,
+        Some(ErrorCode::PolicyHardRefusal),
+        "ordinary 200 policy denial turn {policy_denied_turn_id:?} must strictly preserve PolicyHardRefusal"
+    );
+
+    let ServerFrame::QueryResult {
+        result: R::SessionLoaded { snapshot },
+        ..
+    } = c.ping(query_frame(Q::LoadSession {
+        session_id: sid,
+        since_seq: None,
+        limit: None,
+    }))?
+    else {
+        return Err("LoadSession failed".into());
+    };
+    for entry in &snapshot.entries {
+        if let hex_protocol::TimelineEntryKind::SystemNotice { code, .. } = &entry.kind {
+            assert_ne!(
+                *code,
+                Some(ErrorCode::BackendUnavailable),
+                "timeline must have 0 BackendUnavailable notices"
+            );
+        }
+    }
+
+    daemon.shutdown()
+}

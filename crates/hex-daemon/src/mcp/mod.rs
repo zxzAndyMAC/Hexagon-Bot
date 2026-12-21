@@ -2,6 +2,7 @@
 //! The host supplies the policy, server executable and grant. Model arguments
 //! can address an indexed tool, never a command, authority or credential.
 pub mod ade_server;
+mod ade_socket;
 pub mod exposure;
 mod stdio;
 use crate::{

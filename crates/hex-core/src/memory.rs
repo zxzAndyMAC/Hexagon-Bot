@@ -63,10 +63,7 @@ impl Soul {
                 actual: self.soul_rev,
             });
         }
-        let next_rev = self
-            .soul_rev
-            .next()
-            .ok_or(MemoryError::RevisionOverflow)?;
+        let next_rev = self.soul_rev.next().ok_or(MemoryError::RevisionOverflow)?;
         self.markdown = new_markdown.into();
         self.soul_rev = next_rev;
         self.updated_at = now;
@@ -343,14 +340,20 @@ impl SecretRedactor {
         self.canaries.push(marker);
     }
 
-    /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
-    pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
+    /// Returns `Err(SecretFinding::CanaryMarker)` if any registered synthetic canary occurs in `text`.
+    pub fn inspect_canaries(&self, text: &str) -> Result<(), SecretFinding> {
         let text_bytes = text.as_bytes();
         for canary in &self.canaries {
             if bytes_contains(text_bytes, canary) {
                 return Err(SecretFinding::CanaryMarker);
             }
         }
+        Ok(())
+    }
+
+    /// Inspects UTF-8 text and returns `Err(SecretFinding)` if any secret pattern or canary is detected.
+    pub fn inspect(&self, text: &str) -> Result<(), SecretFinding> {
+        self.inspect_canaries(text)?;
 
         if contains_pem_private_key(text) {
             return Err(SecretFinding::PemPrivateKey);
@@ -377,6 +380,44 @@ impl SecretRedactor {
         }
 
         if contains_high_entropy_token(text) {
+            return Err(SecretFinding::HighEntropyToken);
+        }
+
+        Ok(())
+    }
+
+    /// Targeted scanner for workspace source writes (`apply_patch` create/modify).
+    ///
+    /// Hard-rejects registered canaries, PEM private keys, known provider key prefixes,
+    /// JWTs, Bearer/Basic auth headers, `scheme://user:pass@host` URL credentials, and
+    /// mixed-case + digit high-entropy secrets (excluding pure hex digests), while omitting
+    /// the broad `detect_credential_assignment` short-literal heuristic that false-positives
+    /// on benign application code such as `fetch('/api/fail?token=secret123')` or
+    /// `new URLSearchParams({ token: 'secret123' })`.
+    pub fn inspect_workspace_source(&self, text: &str) -> Result<(), SecretFinding> {
+        self.inspect_canaries(text)?;
+
+        if contains_pem_private_key(text) {
+            return Err(SecretFinding::PemPrivateKey);
+        }
+
+        if let Some(prefix) = detect_known_key_prefix(text) {
+            return Err(SecretFinding::KnownKeyPrefix(prefix));
+        }
+
+        if contains_jwt_token(text) {
+            return Err(SecretFinding::JwtToken);
+        }
+
+        if contains_bearer_token(text) {
+            return Err(SecretFinding::BearerToken);
+        }
+
+        if contains_url_userinfo_credential(text) {
+            return Err(SecretFinding::UrlCredential);
+        }
+
+        if contains_high_entropy_workspace_token(text) {
             return Err(SecretFinding::HighEntropyToken);
         }
 
@@ -464,8 +505,7 @@ fn detect_known_key_prefix(text: &str) -> Option<&'static str> {
         let mut start = 0usize;
         while let Some(rel) = text[start..].find(prefix) {
             let pos = start + rel;
-            let boundary_ok =
-                pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let boundary_ok = pos == 0 || !text.as_bytes()[pos - 1].is_ascii_alphanumeric();
             let tail = &text[pos + prefix.len()..];
             let token_chars = tail
                 .bytes()
@@ -840,6 +880,23 @@ fn contains_url_credential(text: &str) -> bool {
     for_each_url(text, |raw| url_has_credential(raw, 0))
 }
 
+fn contains_url_userinfo_credential(text: &str) -> bool {
+    for_each_url(text, |raw| {
+        let Some(scheme_pos) = raw.find("://") else {
+            return false;
+        };
+        let after_scheme = &raw[scheme_pos + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        authority.rfind('@').is_some_and(|at_pos| {
+            let userinfo = &authority[..at_pos];
+            userinfo.contains(':') && userinfo.len() >= 3
+        })
+    })
+}
+
 fn strip_optional_quote_token(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix(['"', '\'']) {
         return rest;
@@ -1017,7 +1074,9 @@ fn parse_benign_type_expr(s: &str, depth: u8) -> Option<&str> {
     // Slice type `[T]`
     if let Some(inner) = s.strip_prefix('[') {
         let after_elem = parse_benign_type_expr(inner, depth + 1)?;
-        let after_close = after_elem.trim_start_matches([' ', '\t']).strip_prefix(']')?;
+        let after_close = after_elem
+            .trim_start_matches([' ', '\t'])
+            .strip_prefix(']')?;
         return Some(after_close);
     }
 
@@ -1607,6 +1666,32 @@ fn contains_high_entropy_token(text: &str) -> bool {
     false
 }
 
+fn contains_high_entropy_workspace_token(text: &str) -> bool {
+    for raw in text.split(|c: char| {
+        !c.is_ascii_graphic()
+            || matches!(
+                c,
+                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+            )
+    }) {
+        let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '=' | '\\'));
+        if token.contains("://") {
+            continue;
+        }
+        if token.starts_with('/')
+            || token.starts_with("./")
+            || token.starts_with("../")
+            || token.starts_with("~/")
+        {
+            continue;
+        }
+        if is_high_entropy_candidate(token, 28, false) {
+            return true;
+        }
+    }
+    false
+}
+
 fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
     if bytes.is_empty() {
         return 0.0;
@@ -2011,13 +2096,33 @@ mod tests {
         redactor.register_canary("HEX-CANARY-9942");
 
         // Benign positive controls
-        assert!(redactor.inspect("normal engineering note about pnpm").is_ok());
-        assert!(redactor.inspect("path /usr/local/lib/very_long_segment_1234567890_ABCDEF").is_ok());
-        assert!(redactor.inspect("relative ./crates/hex-core/src/memory.rs").is_ok());
-        assert!(redactor.inspect("docs at https://docs.example.com/v1/guide/reference").is_ok());
+        assert!(
+            redactor
+                .inspect("normal engineering note about pnpm")
+                .is_ok()
+        );
+        assert!(
+            redactor
+                .inspect("path /usr/local/lib/very_long_segment_1234567890_ABCDEF")
+                .is_ok()
+        );
+        assert!(
+            redactor
+                .inspect("relative ./crates/hex-core/src/memory.rs")
+                .is_ok()
+        );
+        assert!(
+            redactor
+                .inspect("docs at https://docs.example.com/v1/guide/reference")
+                .is_ok()
+        );
 
         // Known prefixes + new prefixes (P1-1)
-        assert!(redactor.inspect("use sk-ant-api03-1234567890abcdef").is_err());
+        assert!(
+            redactor
+                .inspect("use sk-ant-api03-1234567890abcdef")
+                .is_err()
+        );
         assert!(redactor.inspect("github_pat_11ABCDEF1234567890").is_err());
         assert!(redactor.inspect("ghs_1234567890abcdef").is_err());
         assert!(redactor.inspect("xoxp-1234567890-abcdef").is_err());
@@ -2039,7 +2144,11 @@ mod tests {
         );
 
         // JSON / YAML / spaced assignments (P1-1)
-        assert!(redactor.inspect(r#"{"api_key": "mysecretvalue123"}"#).is_err());
+        assert!(
+            redactor
+                .inspect(r#"{"api_key": "mysecretvalue123"}"#)
+                .is_err()
+        );
         assert!(redactor.inspect("password: my_secret_pass").is_err());
         assert!(redactor.inspect("token = abcd1234").is_err());
 
@@ -2051,9 +2160,21 @@ mod tests {
         );
 
         // URL userinfo and sensitive query params (P1-1)
-        assert!(redactor.inspect("https://admin:superpass@db.example.com/data").is_err());
-        assert!(redactor.inspect("https://api.example.com/v1?api_key=abc12345").is_err());
-        assert!(redactor.inspect("https://api.example.com/v1?foo=1&token=xyz98765").is_err());
+        assert!(
+            redactor
+                .inspect("https://admin:superpass@db.example.com/data")
+                .is_err()
+        );
+        assert!(
+            redactor
+                .inspect("https://api.example.com/v1?api_key=abc12345")
+                .is_err()
+        );
+        assert!(
+            redactor
+                .inspect("https://api.example.com/v1?foo=1&token=xyz98765")
+                .is_err()
+        );
 
         // Canary redaction
         assert!(redactor.inspect("leak HEX-CANARY-9942 here").is_err());
@@ -2502,8 +2623,7 @@ mod tests {
         let mut canary_redactor = SecretRedactor::new();
         canary_redactor.register_canary("550e8400-e29b-41d4-a716-446655440000");
         assert_eq!(
-            canary_redactor
-                .inspect(r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000"}"#),
+            canary_redactor.inspect(r#"{"session_id":"550e8400-e29b-41d4-a716-446655440000"}"#),
             Err(SecretFinding::CanaryMarker)
         );
     }
@@ -2549,7 +2669,10 @@ mod tests {
         // Cross-scope supersedes rejected on insert (P1-2)
         let id_b = MemoryId::generate(&mut id_gen);
         assert_eq!(
-            ledger.add_entry(&ws_b, make(id_b, MemoryScope::Workspace(ws_b_id), Some(id_a))),
+            ledger.add_entry(
+                &ws_b,
+                make(id_b, MemoryScope::Workspace(ws_b_id), Some(id_a))
+            ),
             Err(MemoryError::CrossScopeSupersede {
                 entry_scope: MemoryScope::Workspace(ws_b_id),
                 target_scope: MemoryScope::Workspace(ws_a_id),
@@ -2625,8 +2748,16 @@ mod tests {
         };
         assert_eq!(ledger.retrieve(&q).len(), 0);
 
-        assert!(ledger.undo_tombstone(id_4999, LogicalTime::new(5_999)).is_ok());
-        assert!(ledger.undo_tombstone(id_5000, LogicalTime::new(6_000)).is_ok());
+        assert!(
+            ledger
+                .undo_tombstone(id_4999, LogicalTime::new(5_999))
+                .is_ok()
+        );
+        assert!(
+            ledger
+                .undo_tombstone(id_5000, LogicalTime::new(6_000))
+                .is_ok()
+        );
         assert!(matches!(
             ledger.undo_tombstone(id_5001, LogicalTime::new(6_001)),
             Err(MemoryError::UndoWindowExpired {
@@ -2636,5 +2767,83 @@ mod tests {
         ));
         assert_eq!(ledger.retrieve(&q).len(), 2);
         Ok(())
+    }
+
+    #[test]
+    fn inspect_workspace_source_allows_benign_frontend_code_while_blocking_real_secrets() {
+        let mut redactor = SecretRedactor::new();
+        let canary = "HEX_SESSION_CANARY_9f8e7d6c5b4a3210";
+        let hex_canary = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        redactor.register_canary(canary);
+        redactor.register_canary(hex_canary);
+
+        let benign_samples = [
+            "fetch('/api/fail?token=secret123')",
+            "const params = new URLSearchParams({ token: 'secret123' });",
+            "const sha = 'a3f9c2e14b8d0756f1a2b3c4d5e6f7089a1b2c3d4e5f60718293a4b5c6d7e8f9';",
+            "fetch('http://127.0.0.1:4100/api/fail?token=secret123')",
+        ];
+        for sample in benign_samples {
+            assert_eq!(
+                redactor.inspect_workspace_source(sample),
+                Ok(()),
+                "benign workspace source must be allowed: {sample}"
+            );
+        }
+
+        // Strict SecretRedactor::inspect() MUST remain unchanged and still reject token=secret123!
+        assert!(matches!(
+            redactor.inspect("fetch('/api/fail?token=secret123')"),
+            Err(SecretFinding::CredentialAssignment("token"))
+        ));
+        assert!(matches!(
+            redactor.inspect("new URLSearchParams({ token: 'secret123' })"),
+            Err(SecretFinding::CredentialAssignment("token"))
+        ));
+
+        // Real secrets & registered canaries MUST STILL be hard-rejected by inspect_workspace_source!
+        assert_eq!(
+            redactor.inspect_workspace_source("const k = 'sk-ant-api03-1234567890abcdef';"),
+            Err(SecretFinding::KnownKeyPrefix("sk-ant-"))
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source("const g = 'ghp_1234567890abcdefghijklmnop';"),
+            Err(SecretFinding::KnownKeyPrefix("ghp_"))
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source(
+                "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAK\n-----END RSA PRIVATE KEY-----"
+            ),
+            Err(SecretFinding::PemPrivateKey)
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source(
+                "const j = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';"
+            ),
+            Err(SecretFinding::JwtToken)
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source("Authorization: Bearer supersecretvalue1234"),
+            Err(SecretFinding::BearerToken)
+        );
+        assert_eq!(
+            redactor
+                .inspect_workspace_source("const u = 'https://alice:hunter2@db.example.com/app';"),
+            Err(SecretFinding::UrlCredential)
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source(
+                "const aws = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';"
+            ),
+            Err(SecretFinding::HighEntropyToken)
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source(&format!("const leak = '{canary}';")),
+            Err(SecretFinding::CanaryMarker)
+        );
+        assert_eq!(
+            redactor.inspect_workspace_source(&format!("const leak = '{hex_canary}';")),
+            Err(SecretFinding::CanaryMarker)
+        );
     }
 }

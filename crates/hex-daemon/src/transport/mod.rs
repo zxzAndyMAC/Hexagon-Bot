@@ -991,7 +991,7 @@ fn serve_configured(
         ));
     }
     drop(turn_host);
-    kernel.resources.shutdown_ade_mcp();
+    let mcp_res = kernel.resources.shutdown_ade_mcp();
     kernel.resources.browser.stop_opening();
     for (socket, h) in workers {
         let _ = socket.shutdown(Shutdown::Both);
@@ -1001,7 +1001,8 @@ fn serve_configured(
         let _ = socket.shutdown(Shutdown::Both);
         let _ = h.join();
     }
-    kernel.expire_deposits(true)
+    kernel.resources.teardown_managed_procs();
+    kernel.expire_deposits(true).and(mcp_res)
 }
 
 use crate::ids::*;
