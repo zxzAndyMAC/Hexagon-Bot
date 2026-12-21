@@ -41,6 +41,13 @@ impl BeginMedia {
         use AttachmentKind::*;
         let max = match (self.purpose, self.asset_kind, &self.session_id) {
             (AttachmentPurpose::AvatarUpload, Image, None) => MAX_AVATAR_TOTAL_BYTES,
+            (AttachmentPurpose::VoiceAudio, Document, session)
+                if session.as_ref().is_none_or(|id| {
+                    !id.as_str().trim().is_empty() && id.as_str().len() <= 128
+                }) =>
+            {
+                MAX_VOICE_AUDIO_BYTES
+            }
             (AttachmentPurpose::ComposerAttachment, kind, Some(id))
                 if !id.as_str().trim().is_empty() && id.as_str().len() <= 128 =>
             {
@@ -450,6 +457,17 @@ impl AssetStore {
         }
         super::attachments::unlink_checked(self.previews.as_ref(), hash).map(Some)
     }
+    /// Consumes a volatile `AttachmentPurpose::VoiceAudio` upload once and immediately unlinks it.
+    pub fn consume_voice_audio(
+        &self,
+        owner: Owner,
+        token: &AttachmentToken,
+        sid: Option<&SessionId>,
+    ) -> Result<Vec<u8>> {
+        self.consume(owner, token, AttachmentPurpose::VoiceAudio, sid)
+            .map(|(_, bytes, _)| bytes)
+    }
+
     pub(super) fn consume(
         &self,
         owner: Owner,

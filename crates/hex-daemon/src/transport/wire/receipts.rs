@@ -48,6 +48,7 @@ struct Enrollment {
 pub(in crate::transport) struct Book {
     approvals: Mutex<HashMap<Uuid, Approval>>,
     enrollments: Mutex<HashMap<Uuid, Enrollment>>,
+    speech_challenges: Mutex<HashMap<Uuid, SpeechCredentialChallenge>>,
     pending_erase: Mutex<std::collections::VecDeque<Uuid>>,
 }
 fn cleanup_warning(reason: &'static str) {
@@ -252,6 +253,45 @@ impl Kernel {
     pub(super) fn register_connector(&self, s: &Session, plan: &ConnectorAuthPlan) -> Result<()> {
         self.enroll(s, &plan.challenge_id, digest(plan)?, plan.expires_at_ms)
     }
+    pub(super) fn enroll_speech(
+        &self,
+        s: &Session,
+        challenge: &SpeechCredentialChallenge,
+    ) -> Result<()> {
+        let rid = id(challenge.credential_receipt_id.as_str())?;
+        self.enroll(
+            s,
+            challenge.credential_receipt_id.as_str(),
+            digest(challenge)?,
+            challenge.expires_at_ms,
+        )?;
+        let mut map = self
+            .receipts
+            .speech_challenges
+            .lock()
+            .map_err(|_| Error::Denied)?;
+        if map.len() >= 128 {
+            return Err(Error::Denied);
+        }
+        map.insert(rid, challenge.clone());
+        Ok(())
+    }
+    pub(super) fn take_speech_key(
+        &self,
+        s: &Session,
+        receipt: &CredentialReceiptId,
+    ) -> Result<(SpeechCredentialProvider, Uuid, String)> {
+        let rid = id(receipt.as_str())?;
+        let challenge = self
+            .receipts
+            .speech_challenges
+            .lock()
+            .map_err(|_| Error::Denied)?
+            .remove(&rid)
+            .ok_or(Error::Denied)?;
+        let (key, fingerprint) = self.key_for(s, receipt.as_str(), digest(&challenge)?, true)?;
+        Ok((challenge.provider, key, fingerprint))
+    }
     pub(super) fn enroll(
         &self,
         s: &Session,
@@ -318,7 +358,8 @@ impl Kernel {
                 "SELECT EXISTS(SELECT 1 FROM services WHERE key_ref=?)",
                 [key.to_string()],
                 |r| r.get::<_, bool>(0),
-            )? && !w3_bots::uses_key(db, key)?)
+            )? && !w3_bots::uses_key(db, key)?
+                && !crate::voice::speech_auth::uses_key(db, key)?)
         });
         if matches!(unused, Ok(true)) {
             self.retire_key(s, key);
@@ -439,17 +480,28 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Denied)?
             .retain(|_, a| !all && a.until > Instant::now());
+        let mut expired_receipts = Vec::new();
         self.receipts
             .enrollments
             .lock()
             .map_err(|_| Error::Denied)?
-            .retain(|_, e| {
+            .retain(|rid, e| {
                 if !all && e.until > Instant::now() {
                     return true;
                 }
                 keys.extend(e.key);
+                expired_receipts.push(*rid);
                 false
             });
+        if let Ok(mut speech) = self.receipts.speech_challenges.lock() {
+            if all {
+                speech.clear();
+            } else {
+                for rid in expired_receipts {
+                    speech.remove(&rid);
+                }
+            }
+        }
         if let Some(host) = self.resources.principal.get() {
             for key in keys {
                 self.retire_key(host, key);

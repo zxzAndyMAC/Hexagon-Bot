@@ -52,6 +52,8 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         drafts::init(db)?;
         upgrade_ops::init(db)?;
         audit::init(db)?;
+        crate::hiring::init(db)?;
+        crate::voice::speech_auth::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -77,6 +79,7 @@ pub(crate) fn activate(db: &rusqlite::Connection) -> Result<(SafeU64, bool)> {
     context::activate(db)?;
     turns::recover(db)?;
     compose::recover(db)?;
+    crate::hiring::recover_and_sweep(db, now()?.get())?;
     turns::prune_choices(db, None)?;
     let epoch: i64 = db.query_row(EPOCH, [now()?.get() as i64], |r| r.get(0))?;
     Ok((safe(epoch as u64)?, enabled(db)?))
@@ -118,6 +121,8 @@ impl Kernel {
                     | C::UpdateService { .. }
                     | C::DeleteService { .. }
                     | C::BindBackendCredential { .. }
+                    | C::PrepareSpeechCredential { .. }
+                    | C::SaveSpeechConfig { .. }
                     | C::GuideBackend {
                         action: GuideAction::OpenKeychainPrompt { .. },
                         ..
@@ -169,7 +174,13 @@ impl Kernel {
                     | C::ResolveToolApproval { .. }
                     | C::CancelTurn { .. }
                     | C::SteerTurn { .. }
-                    | C::RevertTurnHunk { .. },
+                    | C::RevertTurnHunk { .. }
+                    | C::StartHiringSession { .. }
+                    | C::SendInterviewTurn { .. }
+                    | C::SwapHiringCandidate { .. }
+                    | C::RequestHiringPeerReview { .. }
+                    | C::TranscribeVoice { .. }
+                    | C::TestSpeechRoute { .. },
                 ..
             } => Op::Run,
             ClientFrame::Command { .. } => Op::Write,
@@ -359,6 +370,7 @@ pub(crate) mod context;
 pub mod drafts;
 mod ecosystem_import;
 mod group_tasks;
+mod hiring;
 mod history_search;
 mod media;
 mod resources;
@@ -367,6 +379,7 @@ mod settings;
 mod slash_commands;
 mod storage;
 mod upgrade_ops;
+mod voice;
 mod workspace_policy;
 mod worktrees;
 pub(in crate::transport) use resources::install_default_ade_browser;
@@ -422,12 +435,18 @@ fn answer<T>(
             subscription_id: None,
             error: ProtocolError::new(code, message),
         },
+        Err(Error::Protocol(error)) => ServerFrame::Error {
+            request_id: Some(id),
+            subscription_id: None,
+            error: *error,
+        },
         Err(e) => failure(Some(id), None, code(e)),
     }
 }
 fn code(e: Error) -> ErrorCode {
     match e {
         Error::Rpc(c) | Error::Public(c, _) => c,
+        Error::Protocol(p) => p.code,
         Error::Invalid => ErrorCode::ValidationFailed,
         Error::Stale => ErrorCode::Conflict,
         Error::Denied => ErrorCode::Unauthorized,
@@ -595,6 +614,8 @@ impl Kernel {
             Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
             Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
             Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
+            Q::GetActiveHiringSession => hiring::query(self, s, q),
+            Q::GetSpeechConfig | Q::ListSttModels => voice::query(self, s, q),
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
@@ -604,6 +625,19 @@ impl Kernel {
             | C::UpdateGroupTask { .. }
             | C::AddGroupTaskComment { .. }
             | C::DeleteGroupTask { .. } => return group_tasks::command(self, s, c),
+            C::StartHiringSession { .. }
+            | C::SendInterviewTurn { .. }
+            | C::SwapHiringCandidate { .. }
+            | C::RequestHiringPeerReview { .. }
+            | C::ExtendHiringOffer { .. }
+            | C::CancelHiringSession { .. }
+            | C::UpdateBotPersona { .. } => return hiring::command(self, s, c),
+            C::PrepareSpeechCredential { .. }
+            | C::SaveSpeechConfig { .. }
+            | C::TestSpeechRoute { .. }
+            | C::CancelVoiceSynthesis { .. }
+            | C::TranscribeVoice { .. }
+            | C::CancelVoiceTranscription { .. } => return voice::command(self, s, c),
             C::ForkSession { .. } | C::EditAndRegenerate { .. } | C::RetryLastTurn { .. } => {
                 return session_ops::command(self, s, c);
             }
@@ -843,6 +877,7 @@ impl Kernel {
                     closing.commit(db, &workspace_scope_id)?;
                     w3_work::prune(db)?;
                     w3_bots::unbind(db, &workspace_scope_id)?;
+                    crate::hiring::unbind_workspace(db, &workspace_scope_id)?;
                     let turns = turns::revoke(db, &workspace_scope_id)?;
                     let ids = compose::revoke(db, &workspace_scope_id)?;
                     Ok((
@@ -1130,6 +1165,19 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
             command: C::ControlCuaRun { cua_run_id, .. },
             ..
         } => cua_run_id.as_str(),
+        ClientFrame::Command {
+            command:
+                C::SendInterviewTurn { hiring_id, .. }
+                | C::SwapHiringCandidate { hiring_id, .. }
+                | C::RequestHiringPeerReview { hiring_id, .. }
+                | C::ExtendHiringOffer { hiring_id, .. }
+                | C::CancelHiringSession { hiring_id, .. },
+            ..
+        }
+        | ClientFrame::Subscribe {
+            topic: StreamTopic::Hiring { hiring_id },
+            ..
+        } => hiring_id.as_str(),
         _ => return subject,
     };
     uuid::Uuid::try_parse(key).unwrap_or(subject)

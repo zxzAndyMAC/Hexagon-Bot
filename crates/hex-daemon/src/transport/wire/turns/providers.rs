@@ -181,6 +181,26 @@ impl Providers {
             .find(|r| r.id == *id)
             .cloned()
     }
+    /// Returns true iff at least one direct HTTP LLM route is ready for hiring/voice utility turns.
+    pub(in crate::transport::wire) fn has_ready_candidate_route(&self) -> bool {
+        self.pick_candidate_route(None).is_some()
+    }
+    /// Selects a ready direct HTTP LLM route (honoring `preferred` when specified and ready).
+    pub(in crate::transport::wire) fn pick_candidate_route(
+        &self,
+        preferred: Option<&BackendId>,
+    ) -> Option<Arc<Route>> {
+        let ready = |r: &Arc<Route>| {
+            r.native().is_none()
+                && self.valid_now(&r.id).is_ok()
+                && (r.local_service()
+                    || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
+        };
+        if let Some(pref) = preferred {
+            return self.route(pref).filter(ready);
+        }
+        self.all().into_iter().find(ready)
+    }
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
         store.db.write(move |db| {

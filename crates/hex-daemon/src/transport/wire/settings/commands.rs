@@ -39,7 +39,8 @@ fn update(db: &Connection, p: AppSettingsPatch, approved: bool) -> Result<A> {
         send_shortcut_mode,
         spend_guardrails,
         close_to_tray,
-        launch_at_login
+        launch_at_login,
+        voice
     );
     settings.preferred_editor = preset(settings.preferred_editor, p.preferred_editor);
     settings.preferred_terminal = preset(settings.preferred_terminal, p.preferred_terminal);

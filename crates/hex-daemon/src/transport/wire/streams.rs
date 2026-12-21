@@ -353,6 +353,7 @@ fn read_log_meta(db: &Connection, topic: StreamTopic, cursor: SafeU64) -> Result
                     Group::get(db, &gid)?;
                 }
             }
+            StreamTopic::Hiring { hiring_id } => hiring::exists(db, &hiring_id)?,
             _ => return Err(Error::Rpc(ErrorCode::NotFound)),
         }
     }

@@ -1744,6 +1744,11 @@ impl Host {
         let ws_instr = self.lane.resources.workspace_instructions.clone();
         let diff_tail = self.lane.resources.diff_annotations_l3.clone();
         let goal = self.lane.text.clone();
+        let intent = context::assemble::resolve_turn_intent(
+            usize::try_from(self.round_index).unwrap_or(1),
+            self.lane.draft.is_some() || self.lane.utility.is_some(),
+            diff_tail.as_deref().is_some_and(|d| !d.is_empty()),
+        );
         let through = capsule.manifest.high_watermark.get();
         let observed_at_ms = now().map_or(0, |n| n.get());
         let mut assembled = self.rt.store.db.write(move |db| {
@@ -1780,6 +1785,7 @@ impl Host {
                     citations: Vec::new(),
                     media_tokens: media,
                     diff_annotations_tail: diff_tail.as_deref(),
+                    intent,
                 },
             )?;
             if out.masked_through_seq.is_some() {

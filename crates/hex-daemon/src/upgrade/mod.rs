@@ -453,6 +453,9 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "app_audit_events",
         "probe_generations",
         "probe_cache",
+        "hiring_sessions",
+        "hiring_candidates",
+        "speech_credentials",
         "native_turns",
     ] {
         if !db.table_exists(None, table)? {

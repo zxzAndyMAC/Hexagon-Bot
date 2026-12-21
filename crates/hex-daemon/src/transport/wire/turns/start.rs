@@ -330,6 +330,14 @@ impl Lane {
                     citations: Vec::new(),
                     media_tokens: 0,
                     diff_annotations_tail: self.resources.diff_annotations_l3.as_deref(),
+                    intent: context::assemble::resolve_turn_intent(
+                        0,
+                        self.draft.is_some() || self.utility.is_some(),
+                        self.resources
+                            .diff_annotations_l3
+                            .as_deref()
+                            .is_some_and(|d| !d.is_empty()),
+                    ),
                 },
             )?;
             assembled
