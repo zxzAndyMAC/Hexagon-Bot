@@ -2030,6 +2030,8 @@
     "speakerDacey30": "Dacey 英語 (3.0)",
     "speakerIclCustom20": "カスタムクローン音声 (ICL 2.0)",
     "speakerIdInputLabel": "話者ID（リソース世代と一致が必要）",
+    "speakerIdPairingHint": "プリセット音声（*_uranus_bigtts）は seed-tts-2.0 と、クローン音声（S_*）は seed-icl-2.0 と組み合わせてください。",
+    "speakerIdPlaceholder": "zh_female_vv_uranus_bigtts (seed-tts-2.0) または S_* (seed-icl-2.0)",
     "speakerPresetLabel": "音声プリセット",
     "speakerSisi20": "Sisi クリア (2.0)",
     "speakerTaocheng30": "Taocheng 落ち着き (3.0)",

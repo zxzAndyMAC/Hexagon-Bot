@@ -141,24 +141,28 @@ export interface DoubaoResourceCatalogItem {
   speakers: { speakerId: string; labelKey: string }[]
 }
 
+export const DEFAULT_DOUBAO_TTS_RESOURCE_ID: DoubaoTtsResourceId = 'seed_tts20'
+export const DEFAULT_DOUBAO_ASR_RESOURCE_ID = 'volc.seedasr.sauc.duration'
+
 export const DOUBAO_TTS_RESOURCE_CATALOG: DoubaoResourceCatalogItem[] = [
-  {
-    resourceId: 'seed_tts30',
-    wireLabel: 'seed-tts-3.0',
-    titleKey: 'speech.resourceSeedTts30',
-    speakers: [
-      { speakerId: 'zh_female_vv_uranus_bigtts', labelKey: 'speech.speakerVivi30' },
-      { speakerId: 'zh_male_taocheng_uranus_bigtts', labelKey: 'speech.speakerTaocheng30' },
-      { speakerId: 'en_female_dacey_uranus_bigtts', labelKey: 'speech.speakerDacey30' },
-    ],
-  },
   {
     resourceId: 'seed_tts20',
     wireLabel: 'seed-tts-2.0',
     titleKey: 'speech.resourceSeedTts20',
     speakers: [
+      { speakerId: 'zh_female_vv_uranus_bigtts', labelKey: 'speech.speakerVivi30' },
+      { speakerId: 'zh_male_taocheng_uranus_bigtts', labelKey: 'speech.speakerTaocheng30' },
+      { speakerId: 'en_female_dacey_uranus_bigtts', labelKey: 'speech.speakerDacey30' },
       { speakerId: 'zh_female_shuangkuaisisi_moon_bigtts', labelKey: 'speech.speakerSisi20' },
       { speakerId: 'zh_male_wennuanahu_moon_bigtts', labelKey: 'speech.speakerAhu20' },
+    ],
+  },
+  {
+    resourceId: 'seed_icl20',
+    wireLabel: 'seed-icl-2.0',
+    titleKey: 'speech.resourceSeedIcl20',
+    speakers: [
+      { speakerId: 'S_custom_voice_icl20_demo', labelKey: 'speech.speakerIclCustom20' },
     ],
   },
   {
@@ -171,11 +175,13 @@ export const DOUBAO_TTS_RESOURCE_CATALOG: DoubaoResourceCatalogItem[] = [
     ],
   },
   {
-    resourceId: 'seed_icl20',
-    wireLabel: 'seed-icl-2.0',
-    titleKey: 'speech.resourceSeedIcl20',
+    resourceId: 'seed_tts30',
+    wireLabel: 'seed-tts-3.0',
+    titleKey: 'speech.resourceSeedTts30',
     speakers: [
-      { speakerId: 'S_custom_voice_icl20_demo', labelKey: 'speech.speakerIclCustom20' },
+      { speakerId: 'zh_female_vv_uranus_bigtts', labelKey: 'speech.speakerVivi30' },
+      { speakerId: 'zh_male_taocheng_uranus_bigtts', labelKey: 'speech.speakerTaocheng30' },
+      { speakerId: 'en_female_dacey_uranus_bigtts', labelKey: 'speech.speakerDacey30' },
     ],
   },
 ]
@@ -186,20 +192,20 @@ export function isSpeakerCompatibleWithResource(
 ): boolean {
   const trimmed = speakerId.trim()
   if (!trimmed) return true
-  if (resourceId === 'seed_tts30') {
-    if (trimmed.includes('_moon_') || trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
+  if (resourceId === 'seed_tts20') {
+    if (trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
     return true
   }
-  if (resourceId === 'seed_tts20') {
-    if (trimmed.includes('_uranus_') || trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
+  if (resourceId === 'seed_icl20') {
+    if (trimmed.includes('_uranus_') || trimmed.includes('_moon_') || trimmed.startsWith('BV')) return false
     return true
   }
   if (resourceId === 'seed_tts10') {
     if (trimmed.includes('_uranus_') || trimmed.includes('_moon_') || trimmed.startsWith('S_')) return false
     return true
   }
-  if (resourceId === 'seed_icl20') {
-    if (trimmed.includes('_uranus_') || trimmed.includes('_moon_') || trimmed.startsWith('BV')) return false
+  if (resourceId === 'seed_tts30') {
+    if (trimmed.includes('_moon_') || trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
     return true
   }
   return true

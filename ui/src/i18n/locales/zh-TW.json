@@ -2030,6 +2030,8 @@
     "speakerDacey30": "Dacey 英文（3.0）",
     "speakerIclCustom20": "自訂複刻音色（ICL 2.0）",
     "speakerIdInputLabel": "音色 Speaker ID（須與資源代數匹配）",
+    "speakerIdPairingHint": "官方預設音色（*_uranus_bigtts）搭配 seed-tts-2.0；聲音複刻音色（S_*）搭配 seed-icl-2.0。",
+    "speakerIdPlaceholder": "zh_female_vv_uranus_bigtts（seed-tts-2.0）或 S_*（seed-icl-2.0）",
     "speakerPresetLabel": "預設音色",
     "speakerSisi20": "爽快思思（2.0）",
     "speakerTaocheng30": "沉穩桃城（3.0）",

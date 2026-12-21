@@ -2030,6 +2030,8 @@
     "speakerDacey30": "Dacey Ingles (3.0)",
     "speakerIclCustom20": "Voz clonada (ICL 2.0)",
     "speakerIdInputLabel": "Speaker ID (emparejado con recurso)",
+    "speakerIdPairingHint": "Las voces preestablecidas (*_uranus_bigtts) se emparejan con seed-tts-2.0; las voces clonadas (S_*) se emparejan con seed-icl-2.0.",
+    "speakerIdPlaceholder": "zh_female_vv_uranus_bigtts (seed-tts-2.0) o S_* (seed-icl-2.0)",
     "speakerPresetLabel": "Voz predefinida",
     "speakerSisi20": "Sisi Clara (2.0)",
     "speakerTaocheng30": "Taocheng Sereno (3.0)",

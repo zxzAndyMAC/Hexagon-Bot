@@ -12,6 +12,8 @@ import type {
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import {
+  DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+  DEFAULT_DOUBAO_TTS_RESOURCE_ID,
   diagnosticHintKey,
   DOUBAO_TTS_RESOURCE_CATALOG,
   TTS_ENGINE_CATALOG,
@@ -49,7 +51,8 @@ export function SpeechOutputSection() {
   }, [refreshSpeechConfig])
 
   const activeTtsEngine: TtsEngineId = speechConfig?.tts_engine ?? 'doubao_tts3'
-  const resourceId: DoubaoTtsResourceId = speechConfig?.doubao_config?.tts_resource_id ?? 'seed_tts30'
+  const resourceId: DoubaoTtsResourceId = speechConfig?.doubao_config?.tts_resource_id ?? DEFAULT_DOUBAO_TTS_RESOURCE_ID
+  const resolvedAsrResourceId = speechConfig?.doubao_config?.asr_resource_id?.trim() || DEFAULT_DOUBAO_ASR_RESOURCE_ID
   const persistedSpeakerId = speechConfig?.doubao_config?.default_speaker_id ?? 'zh_female_vv_uranus_bigtts'
   const allowLocalFallback = speechConfig?.allow_local_tts_fallback ?? true
   const useSseFallback = speechConfig?.doubao_config?.use_sse_fallback ?? false
@@ -92,6 +95,7 @@ export function SpeechOutputSection() {
     void saveSpeechConfig({
       doubao_config: {
         ...speechConfig?.doubao_config,
+        asr_resource_id: resolvedAsrResourceId,
         tts_resource_id: resourceId,
         default_speaker_id: check.trimmed,
       },
@@ -217,6 +221,7 @@ export function SpeechOutputSection() {
                 void saveSpeechConfig({
                   doubao_config: {
                     ...speechConfig?.doubao_config,
+                    asr_resource_id: resolvedAsrResourceId,
                     tts_resource_id: typed,
                     default_speaker_id: firstSpeaker,
                   },
@@ -256,6 +261,7 @@ export function SpeechOutputSection() {
             <Input
               id="hx-speech-speaker-id"
               data-speech-speaker-input
+              aria-describedby="hx-speech-speaker-pairing-hint"
               aria-invalid={!speakerValidation.ok ? 'true' : undefined}
               value={displayedSpeaker}
               onChange={(e) => {
@@ -263,9 +269,16 @@ export function SpeechOutputSection() {
                 setSpeakerDraft(e.target.value)
               }}
               onBlur={() => commitSpeaker(displayedSpeaker)}
-              placeholder="zh_female_vv_uranus_bigtts"
+              placeholder={t('speech.speakerIdPlaceholder')}
               className="h-8 font-mono text-[12px]"
             />
+            <p
+              id="hx-speech-speaker-pairing-hint"
+              data-speech-speaker-pairing-hint
+              className="text-[11px] text-ink-3"
+            >
+              {t('speech.speakerIdPairingHint')}
+            </p>
             {speakerErrorText && (
               <p role="alert" data-speech-speaker-error className="text-[11px] text-orange-ink">
                 {speakerErrorText}
@@ -281,7 +294,12 @@ export function SpeechOutputSection() {
               aria-label={t('speech.useSseFallbackLabel')}
               onCheckedChange={(checked) =>
                 void saveSpeechConfig({
-                  doubao_config: { ...speechConfig?.doubao_config, use_sse_fallback: checked },
+                  doubao_config: {
+                    ...speechConfig?.doubao_config,
+                    asr_resource_id: resolvedAsrResourceId,
+                    tts_resource_id: resourceId,
+                    use_sse_fallback: checked,
+                  },
                 })
               }
             />

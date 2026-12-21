@@ -15,6 +15,7 @@ import {
 import { useAppStore } from '@/store'
 import {
   clampEmotionScaleTenths,
+  DEFAULT_DOUBAO_TTS_RESOURCE_ID,
   normalizePersonaOverlay,
   validatePersonaStyleMarkdown,
 } from '@/lib/hiringHelpers'
@@ -76,7 +77,7 @@ export function PersonaToggleControl({
       tts_engine: ttsEngine,
       doubao_resource_id:
         ttsEngine === 'doubao_tts3'
-          ? (speechConfig?.doubao_config?.tts_resource_id ?? 'seed_tts30')
+          ? (speechConfig?.doubao_config?.tts_resource_id ?? DEFAULT_DOUBAO_TTS_RESOURCE_ID)
           : null,
       speaker_id:
         ttsEngine === 'doubao_tts3'

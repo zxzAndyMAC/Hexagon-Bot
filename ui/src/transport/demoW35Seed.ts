@@ -8,6 +8,7 @@ import type {
   SpeechConfigView,
   TtsEngineId,
 } from '@hexagon/protocol-ts'
+import { DEFAULT_DOUBAO_ASR_RESOURCE_ID, DEFAULT_DOUBAO_TTS_RESOURCE_ID } from '@/lib/hiringHelpers'
 
 interface CandidateSeed {
   display_name: string
@@ -64,8 +65,8 @@ export function makeInitialDemoSpeechConfig(): SpeechConfigView {
     ],
     tts_engine: 'doubao_tts3',
     doubao_config: {
-      asr_resource_id: 'volc.bigasr.auc_turbo',
-      tts_resource_id: 'seed_tts30',
+      asr_resource_id: DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+      tts_resource_id: DEFAULT_DOUBAO_TTS_RESOURCE_ID,
       default_speaker_id: 'zh_female_vv_uranus_bigtts',
       use_sse_fallback: false,
     },
