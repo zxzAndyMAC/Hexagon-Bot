@@ -15,6 +15,7 @@ pub const ATTACHMENTS: &str = "hex://attachments";
 pub const NAVIGATE: &str = "hex://navigate";
 pub const BOUND: &str = "hex://workspace-bound";
 pub const VOICE_LEVEL: &str = "hex://voice-level";
+pub const VOICE_TTS_STATE: &str = "hex://voice-tts-state";
 pub(crate) const BACKEND_LOGIN_OUTPUT: &str = "hex://backend-login-output";
 pub(crate) const BACKEND_LOGIN_EXIT: &str = "hex://backend-login-exit";
 
@@ -365,6 +366,7 @@ pub(crate) fn allowed(event: &str, target: &EventTarget) -> bool {
             | ATTACHMENTS
             | MEDIA_START
             | VOICE_LEVEL
+            | VOICE_TTS_STATE
             | BACKEND_LOGIN_OUTPUT
             | BACKEND_LOGIN_EXIT
     ) && (target == &EventTarget::Any

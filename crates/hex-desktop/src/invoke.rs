@@ -709,6 +709,39 @@ fn backend_login_write(
         .write_session(page, &args.session_id, args.input)
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SpeechEnrollArgs {
+    pub provider: hex_protocol::SpeechCredentialProvider,
+    #[serde(alias = "challenge_id")]
+    pub challenge_id: hex_protocol::SpeechChallengeId,
+}
+
+async fn speech_enroll_credential(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: SpeechEnrollArgs,
+) -> Result<enrollment::SpeechEnrollResult> {
+    if !v3::id(args.challenge_id.as_str()) || args.challenge_id.as_str().len() > 128 {
+        return Err(invalid());
+    }
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let peer = state.host.current()?;
+    enrollment::enroll_speech(
+        &state,
+        peer.as_ref(),
+        page,
+        args.provider,
+        args.challenge_id,
+        || state.page() == page && peer.live() && workspace::valid_document(&view, &state, page),
+        |body| native::panel(&view, page, body, true),
+    )
+    .await
+}
+
 fn backend_login_close(
     view: &tauri::WebviewWindow,
     page: u64,
@@ -858,6 +891,43 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                     state.pending.voice.enter(),
                     |_| async move { voice::cancel_capture(window, page).await },
                 )
+            }
+            "hex_voice_start_interview_capture" => {
+                if empty(body).is_err() {
+                    invoke.resolver.reject(invalid());
+                    return true;
+                }
+                respond(
+                    invoke.resolver,
+                    state.pending.voice.enter(),
+                    |_| async move { voice::start_interview_capture(window, page).await },
+                )
+            }
+            "hex_voice_barge_in_interrupt" => {
+                let args: voice::BargeInInterruptArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(
+                    invoke.resolver,
+                    state.pending.voice.enter(),
+                    |_| async move { voice::barge_in_interrupt(window, page, args).await },
+                )
+            }
+            "hex_speech_enroll_credential" => {
+                let args: SpeechEnrollArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    speech_enroll_credential(window, page, args).await
+                })
             }
             "hex_export_artifact" => {
                 let args: ExportArtifactArgs = match invoke_args(body) {

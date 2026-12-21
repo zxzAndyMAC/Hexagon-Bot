@@ -5,15 +5,24 @@ import type {
   AuditLogFilter,
   BackendId,
   BotId,
+  BotVoiceProfile,
+  CandidateRejectTag,
+  CapabilityOverride,
   ClientFrame,
   CommandId,
   CommandRequest,
   ConfigImportMode,
   ContextUsage,
+  CredentialReceiptId,
   DiffAnnotationRef,
+  DoubaoTtsResourceId,
+  FallbackChainId,
   GroupId,
   GroupTaskId,
+  HiringCancelReason,
+  HiringId,
   ManagedProcessId,
+  PersonaOverlay,
   QueryRequest,
   ReplyTarget,
   RequestId,
@@ -22,6 +31,9 @@ import type {
   ServerFrame,
   SessionId,
   Sha256Hex,
+  SpeechConfigPatch,
+  SpeechCredentialProvider,
+  SpeechRouteTestKind,
   StorageCleanupTarget,
   StreamDeliveryMode,
   StreamTopic,
@@ -31,6 +43,7 @@ import type {
   TurnId,
   UiResumeState,
   VoiceSettings,
+  VoiceSynthChunk,
   WorkspaceScopeId,
   WorkspaceUploadId,
   WorktreeId,
@@ -156,6 +169,34 @@ export const MAX_MANAGED_PROCESS_LOG_RING_BYTES = 262_144 as const;
 export const MAX_MANAGED_PROCESS_LOG_READ_BYTES = 16_384 as const;
 export const MAX_MANAGED_PROCESS_COMMAND_BYTES = 4_096 as const;
 export const MAX_MANAGED_PROCESS_READY_PATTERN_BYTES = 256 as const;
+
+// Wave 3.5 AI virtual employee hiring & speech synthesis bounds
+export const MAX_VOICE_SYNTH_PCM_BYTES = 24_576 as const;
+export const MAX_VOICE_SYNTH_BASE64_BYTES = 32_768 as const;
+export const VOICE_SYNTH_SAMPLE_RATE_HZ = 24_000 as const;
+export const VOICE_SYNTH_CHANNELS = 1 as const;
+export const VOICE_SYNTH_BITS_PER_SAMPLE = 16 as const;
+export const MAX_VOICE_TTS_EVENT_BYTES = 256 as const;
+export const BARGE_IN_SHIELD_MS = 120 as const;
+export const SPEECH_OUT_IDLE_STOP_SECS = 30 as const;
+export const MAX_PERSONA_STYLE_BYTES = 1_024 as const;
+export const MIN_BOT_SPEECH_RATE = -50 as const;
+export const MAX_BOT_SPEECH_RATE = 100 as const;
+export const MIN_BOT_LOUDNESS_RATE = -50 as const;
+export const MAX_BOT_LOUDNESS_RATE = 100 as const;
+export const MIN_BOT_EMOTION_SCALE_TENTHS = 10 as const;
+export const MAX_BOT_EMOTION_SCALE_TENTHS = 15 as const;
+export const MAX_BOT_TONE_HINT_BYTES = 160 as const;
+export const MAX_SPEAKER_ID_BYTES = 128 as const;
+export const MAX_HIRING_ROLE_INTENT_BYTES = 2_048 as const;
+export const MAX_HIRING_INTERVIEW_TURN_BYTES = 16_384 as const;
+export const MAX_HIRING_SWAP_NOTE_BYTES = 512 as const;
+export const MAX_HIRING_SWAPS = 8 as const;
+export const MAX_HIRING_INTERVIEW_TURNS = 24 as const;
+export const MAX_HIRING_PEER_REVIEWERS = 3 as const;
+export const MAX_HIRING_FOCUS_QUESTION_BYTES = 512 as const;
+export const HIRING_PRESTUDY_TIMEOUT_SECS = 15 as const;
+export const HIRING_PEER_REVIEW_TIMEOUT_SECS = 20 as const;
 
 export const VOICE_LANGUAGE_HINTS = [
   "auto",
@@ -310,6 +351,7 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "pty_output":
     case "backend_update":
     case "group_tasks":
+    case "hiring":
       return "append_only_log";
     case "backend_status":
     case "usage_micro_card":
@@ -1932,6 +1974,109 @@ export function encodeClientFrame(frame: ClientFrame): string {
     } else if (frame.command.op === "stop_managed_process") {
       assertValidSessionIdField(frame.command.session_id, "stop_managed_process.session_id");
       assertValidSessionIdField(frame.command.proc_id, "stop_managed_process.proc_id");
+    } else if (frame.command.op === "start_hiring_session") {
+      if (
+        frame.command.role_intent.trim().length === 0 ||
+        utf8ByteLength(frame.command.role_intent) > MAX_HIRING_ROLE_INTENT_BYTES ||
+        hasIllegalDraftControlChar(frame.command.role_intent) ||
+        containsPlaintextCredential(frame.command.role_intent)
+      ) {
+        throw new RangeError("Invalid start_hiring_session.role_intent");
+      }
+      if (frame.command.workspace_scope_id !== undefined && frame.command.workspace_scope_id !== null) {
+        assertValidSessionIdField(frame.command.workspace_scope_id, "start_hiring_session.workspace_scope_id");
+      }
+      if (frame.command.target_group_id !== undefined && frame.command.target_group_id !== null) {
+        assertValidSessionIdField(frame.command.target_group_id, "start_hiring_session.target_group_id");
+      }
+      if (frame.command.preferred_backend_id !== undefined && frame.command.preferred_backend_id !== null) {
+        assertValidSessionIdField(frame.command.preferred_backend_id, "start_hiring_session.preferred_backend_id");
+      }
+    } else if (frame.command.op === "send_interview_turn") {
+      assertValidSessionIdField(frame.command.hiring_id, "send_interview_turn.hiring_id");
+      if (
+        (frame.command.text.trim().length === 0 && !frame.command.voice_audio_token) ||
+        utf8ByteLength(frame.command.text) > MAX_HIRING_INTERVIEW_TURN_BYTES ||
+        hasIllegalDraftControlChar(frame.command.text)
+      ) {
+        throw new RangeError("Invalid send_interview_turn.text");
+      }
+      if (frame.command.voice_audio_token !== undefined && frame.command.voice_audio_token !== null) {
+        assertValidAudioToken(frame.command.voice_audio_token, "send_interview_turn.voice_audio_token");
+      }
+    } else if (frame.command.op === "swap_hiring_candidate") {
+      assertValidSessionIdField(frame.command.hiring_id, "swap_hiring_candidate.hiring_id");
+      if ((frame.command.negative_tags?.length ?? 0) > 6) {
+        throw new RangeError("Invalid swap_hiring_candidate.negative_tags");
+      }
+      if (
+        frame.command.note !== undefined &&
+        frame.command.note !== null &&
+        (utf8ByteLength(frame.command.note) > MAX_HIRING_SWAP_NOTE_BYTES ||
+          hasIllegalDraftControlChar(frame.command.note) ||
+          containsPlaintextCredential(frame.command.note))
+      ) {
+        throw new RangeError("Invalid swap_hiring_candidate.note");
+      }
+    } else if (frame.command.op === "request_hiring_peer_review") {
+      assertValidSessionIdField(frame.command.hiring_id, "request_hiring_peer_review.hiring_id");
+      if (
+        frame.command.reviewer_bot_ids.length === 0 ||
+        frame.command.reviewer_bot_ids.length > MAX_HIRING_PEER_REVIEWERS
+      ) {
+        throw new RangeError("Invalid request_hiring_peer_review.reviewer_bot_ids");
+      }
+      const seen = new Set<string>();
+      for (const botId of frame.command.reviewer_bot_ids) {
+        assertValidSessionIdField(botId, "request_hiring_peer_review.reviewer_bot_ids[]");
+        if (seen.has(botId)) {
+          throw new RangeError("Duplicate reviewer_bot_ids entry");
+        }
+        seen.add(botId);
+      }
+      if (
+        frame.command.focus_question !== undefined &&
+        frame.command.focus_question !== null &&
+        (utf8ByteLength(frame.command.focus_question) > MAX_HIRING_FOCUS_QUESTION_BYTES ||
+          hasIllegalDraftControlChar(frame.command.focus_question) ||
+          containsPlaintextCredential(frame.command.focus_question))
+      ) {
+        throw new RangeError("Invalid request_hiring_peer_review.focus_question");
+      }
+    } else if (frame.command.op === "extend_hiring_offer") {
+      assertValidSessionIdField(frame.command.command_id, "extend_hiring_offer.command_id");
+      assertValidSessionIdField(frame.command.hiring_id, "extend_hiring_offer.hiring_id");
+      if (frame.command.persona !== undefined && frame.command.persona !== null) {
+        assertValidPersonaOverlay(frame.command.persona, "extend_hiring_offer.persona");
+      }
+    } else if (frame.command.op === "cancel_hiring_session") {
+      assertValidSessionIdField(frame.command.hiring_id, "cancel_hiring_session.hiring_id");
+    } else if (frame.command.op === "update_bot_persona") {
+      assertValidSessionIdField(frame.command.bot_id, "update_bot_persona.bot_id");
+      if (frame.command.expected_persona_rev !== undefined && frame.command.expected_persona_rev !== null) {
+        assertSafeU64(frame.command.expected_persona_rev, "update_bot_persona.expected_persona_rev");
+      }
+      if (frame.command.persona !== undefined && frame.command.persona !== null) {
+        assertValidPersonaOverlay(frame.command.persona, "update_bot_persona.persona");
+      }
+    } else if (frame.command.op === "save_speech_config") {
+      if (frame.command.receipt_id !== undefined && frame.command.receipt_id !== null) {
+        assertValidSessionIdField(frame.command.receipt_id, "save_speech_config.receipt_id");
+      }
+    } else if (frame.command.op === "test_speech_route") {
+      if (
+        frame.command.speaker_id !== undefined &&
+        frame.command.speaker_id !== null &&
+        (frame.command.speaker_id.trim().length === 0 ||
+          utf8ByteLength(frame.command.speaker_id) > MAX_SPEAKER_ID_BYTES ||
+          hasAnyControlChar(frame.command.speaker_id) ||
+          containsPlaintextCredential(frame.command.speaker_id))
+      ) {
+        throw new RangeError("Invalid test_speech_route.speaker_id");
+      }
+    } else if (frame.command.op === "cancel_voice_synthesis") {
+      assertValidSessionIdField(frame.command.session_id, "cancel_voice_synthesis.session_id");
+      assertSafeU64(frame.command.utterance_seq, "cancel_voice_synthesis.utterance_seq");
     }
   }
   const encoded = JSON.stringify(frame);
@@ -2022,4 +2167,298 @@ export function isServerErrorFrame(
   frame: ServerFrame,
 ): frame is Extract<ServerFrame, { type: "error" }> {
   return frame.type === "error";
+}
+
+/** Validates a [`BotVoiceProfile`] against Wave 3.5 range & byte bounds. */
+export function isValidBotVoiceProfile(profile: BotVoiceProfile): boolean {
+  const rate = profile.speech_rate ?? 0;
+  const loudness = profile.loudness_rate ?? 0;
+  const emotion = profile.emotion_scale_tenths ?? MIN_BOT_EMOTION_SCALE_TENTHS;
+  if (
+    !Number.isInteger(rate) ||
+    rate < MIN_BOT_SPEECH_RATE ||
+    rate > MAX_BOT_SPEECH_RATE ||
+    !Number.isInteger(loudness) ||
+    loudness < MIN_BOT_LOUDNESS_RATE ||
+    loudness > MAX_BOT_LOUDNESS_RATE ||
+    !Number.isInteger(emotion) ||
+    emotion < MIN_BOT_EMOTION_SCALE_TENTHS ||
+    emotion > MAX_BOT_EMOTION_SCALE_TENTHS
+  ) {
+    return false;
+  }
+  if (
+    profile.speaker_id !== undefined &&
+    profile.speaker_id !== null &&
+    (profile.speaker_id.trim().length === 0 ||
+      utf8ByteLength(profile.speaker_id) > MAX_SPEAKER_ID_BYTES ||
+      hasAnyControlChar(profile.speaker_id) ||
+      containsPlaintextCredential(profile.speaker_id))
+  ) {
+    return false;
+  }
+  if (
+    profile.tone_hint !== undefined &&
+    profile.tone_hint !== null &&
+    (utf8ByteLength(profile.tone_hint) > MAX_BOT_TONE_HINT_BYTES ||
+      hasIllegalCommentControlChar(profile.tone_hint) ||
+      containsPlaintextCredential(profile.tone_hint))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** Fail-closed runtime validator for orthogonal [`PersonaOverlay`]. */
+export function assertValidPersonaOverlay(persona: PersonaOverlay, fieldPrefix = "persona"): void {
+  const style = persona.style_markdown ?? "";
+  if (
+    utf8ByteLength(style) > MAX_PERSONA_STYLE_BYTES ||
+    hasIllegalDraftControlChar(style) ||
+    containsPlaintextCredential(style)
+  ) {
+    throw new RangeError(`Invalid ${fieldPrefix}.style_markdown`);
+  }
+  if (persona.persona_rev !== undefined) {
+    assertSafeU64(persona.persona_rev, `${fieldPrefix}.persona_rev`);
+  }
+  if (
+    persona.voice_profile !== undefined &&
+    persona.voice_profile !== null &&
+    !isValidBotVoiceProfile(persona.voice_profile)
+  ) {
+    throw new RangeError(`Invalid ${fieldPrefix}.voice_profile`);
+  }
+}
+
+/** Validates private UDS downlink [`VoiceSynthChunk`] size bounds (`<= 24 KiB` PCM / `<= 32 KiB` Base64). */
+export function isValidVoiceSynthChunk(chunk: VoiceSynthChunk): boolean {
+  if (
+    chunk.session_id.trim().length === 0 ||
+    utf8ByteLength(chunk.session_id) > MAX_SPEAKER_ID_BYTES ||
+    hasAnyControlChar(chunk.session_id) ||
+    !isSafeU64(chunk.utterance_seq) ||
+    !Number.isInteger(chunk.sample_rate_hz) ||
+    chunk.sample_rate_hz < 8_000 ||
+    chunk.sample_rate_hz > 48_000 ||
+    chunk.channels !== VOICE_SYNTH_CHANNELS ||
+    chunk.bits_per_sample !== VOICE_SYNTH_BITS_PER_SAMPLE ||
+    !Number.isInteger(chunk.pcm_byte_len) ||
+    chunk.pcm_byte_len < 0 ||
+    chunk.pcm_byte_len > MAX_VOICE_SYNTH_PCM_BYTES ||
+    chunk.pcm_byte_len % 2 !== 0 ||
+    chunk.pcm_base64.length > MAX_VOICE_SYNTH_BASE64_BYTES
+  ) {
+    return false;
+  }
+  if (chunk.pcm_byte_len === 0) {
+    return chunk.is_final && chunk.pcm_base64.length === 0;
+  }
+  const decoded = decodedBase64ByteLength(chunk.pcm_base64);
+  return decoded === chunk.pcm_byte_len;
+}
+
+/** Builds a `get_active_hiring_session` query frame (`10s` read bucket). */
+export function createGetActiveHiringSessionFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "get_active_hiring_session" });
+}
+
+/** Builds a `get_speech_config` query frame (`10s` read bucket). */
+export function createGetSpeechConfigFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "get_speech_config" });
+}
+
+/** Builds an append-only `hiring` stream subscription frame. */
+export function createHiringSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  hiringId: HiringId,
+  sinceSeq?: SafeU64 | null,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(subscriptionId, { kind: "hiring", hiring_id: hiringId }, sinceSeq);
+}
+
+/** Builds a `start_hiring_session` command frame (`30s` execution bucket). */
+export function createStartHiringSessionFrame(
+  requestId: RequestId,
+  roleIntent: string,
+  options?: {
+    workspaceScopeId?: WorkspaceScopeId | null;
+    targetGroupId?: GroupId | null;
+    preferredBackendId?: BackendId | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "start_hiring_session",
+    role_intent: roleIntent,
+    workspace_scope_id: options?.workspaceScopeId ?? null,
+    target_group_id: options?.targetGroupId ?? null,
+    preferred_backend_id: options?.preferredBackendId ?? null,
+  });
+}
+
+/** Builds a `send_interview_turn` command frame (`30s` execution bucket). */
+export function createSendInterviewTurnFrame(
+  requestId: RequestId,
+  hiringId: HiringId,
+  text: string,
+  options?: {
+    voiceAudioToken?: string | null;
+    speakReply?: boolean;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "send_interview_turn",
+    hiring_id: hiringId,
+    text,
+    voice_audio_token: options?.voiceAudioToken ?? null,
+    speak_reply: options?.speakReply ?? false,
+  });
+}
+
+/** Builds a `swap_hiring_candidate` command frame (`30s` execution bucket). */
+export function createSwapHiringCandidateFrame(
+  requestId: RequestId,
+  hiringId: HiringId,
+  negativeTags: CandidateRejectTag[] = [],
+  note?: string | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "swap_hiring_candidate",
+    hiring_id: hiringId,
+    negative_tags: negativeTags,
+    note: note ?? null,
+  });
+}
+
+/** Builds a `request_hiring_peer_review` command frame (`30s` execution bucket). */
+export function createRequestHiringPeerReviewFrame(
+  requestId: RequestId,
+  hiringId: HiringId,
+  reviewerBotIds: BotId[],
+  focusQuestion?: string | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "request_hiring_peer_review",
+    hiring_id: hiringId,
+    reviewer_bot_ids: reviewerBotIds,
+    focus_question: focusQuestion ?? null,
+  });
+}
+
+/** Builds an `extend_hiring_offer` command frame (`10s` control bucket, idempotent via `command_id`). */
+export function createExtendHiringOfferFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  hiringId: HiringId,
+  options?: {
+    displayName?: string | null;
+    workSoulOverride?: string | null;
+    persona?: PersonaOverlay | null;
+    targetGroupId?: GroupId | null;
+    fallbackChainId?: FallbackChainId | null;
+    capabilityOverrides?: CapabilityOverride[];
+    importInterviewSummary?: boolean;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "extend_hiring_offer",
+    command_id: commandId,
+    hiring_id: hiringId,
+    display_name: options?.displayName ?? null,
+    work_soul_override: options?.workSoulOverride ?? null,
+    persona: options?.persona ?? null,
+    target_group_id: options?.targetGroupId ?? null,
+    fallback_chain_id: options?.fallbackChainId ?? null,
+    capability_overrides: options?.capabilityOverrides ?? [],
+    import_interview_summary: options?.importInterviewSummary ?? false,
+  });
+}
+
+/** Builds a `cancel_hiring_session` command frame (`10s` control bucket). */
+export function createCancelHiringSessionFrame(
+  requestId: RequestId,
+  hiringId: HiringId,
+  reason: HiringCancelReason,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "cancel_hiring_session",
+    hiring_id: hiringId,
+    reason,
+  });
+}
+
+/** Builds an `update_bot_persona` command frame (`10s` control bucket, CAS via `expected_persona_rev`). */
+export function createUpdateBotPersonaFrame(
+  requestId: RequestId,
+  botId: BotId,
+  persona: PersonaOverlay | null,
+  expectedPersonaRev?: SafeU64 | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "update_bot_persona",
+    bot_id: botId,
+    expected_persona_rev:
+      expectedPersonaRev === undefined || expectedPersonaRev === null
+        ? null
+        : assertSafeU64(expectedPersonaRev, "expected_persona_rev"),
+    persona,
+  });
+}
+
+/** Builds a `prepare_speech_credential` command frame (`10s` control bucket). */
+export function createPrepareSpeechCredentialFrame(
+  requestId: RequestId,
+  provider: SpeechCredentialProvider,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "prepare_speech_credential",
+    provider,
+  });
+}
+
+/** Builds a `save_speech_config` command frame (`10s` control bucket). */
+export function createSaveSpeechConfigFrame(
+  requestId: RequestId,
+  patch: SpeechConfigPatch,
+  receiptId?: CredentialReceiptId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "save_speech_config",
+    receipt_id: receiptId ?? null,
+    patch,
+  });
+}
+
+/** Builds a `test_speech_route` command frame (`15s` probe bucket). */
+export function createTestSpeechRouteFrame(
+  requestId: RequestId,
+  kind: SpeechRouteTestKind,
+  options?: {
+    ttsResourceId?: DoubaoTtsResourceId | null;
+    speakerId?: string | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "test_speech_route",
+    kind,
+    tts_resource_id: options?.ttsResourceId ?? null,
+    speaker_id: options?.speakerId ?? null,
+  });
+}
+
+/** Builds a `cancel_voice_synthesis` command frame (`10s` control bucket). */
+export function createCancelVoiceSynthesisFrame(
+  requestId: RequestId,
+  sessionId: string,
+  utteranceSeq: SafeU64,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "cancel_voice_synthesis",
+    session_id: sessionId,
+    utterance_seq: assertSafeU64(utteranceSeq, "utterance_seq"),
+  });
 }

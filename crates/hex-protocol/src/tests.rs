@@ -3404,6 +3404,7 @@ fn w3_group6_projects_connectors_bot_overrides_look_around_and_needs_you_roundtr
         estimated_mcp_context_tokens: 1_450,
         look_around: look_around_cfg.clone(),
         avatar: None,
+        persona: None,
     };
     let _ = roundtrip(&extended_bot)?;
 
@@ -7394,6 +7395,7 @@ fn w34b_voice_stt_and_active_runs_contracts_compat_and_bounds() -> TestResult {
         (SttEngineId::GroqWhisperTurbo, VoiceTrack::Cloud),
         (SttEngineId::BailianAsr, VoiceTrack::Cloud),
         (SttEngineId::OpenAiTranscribe, VoiceTrack::Cloud),
+        (SttEngineId::DoubaoAsr, VoiceTrack::Cloud),
     ] {
         assert_eq!(engine.track(), track);
         let _ = roundtrip(&engine)?;
@@ -8140,6 +8142,451 @@ fn ade_p0_contracts_compat_bounds_and_zero_proxy() -> TestResult {
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing ADE-P0 symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn w35_hiring_voice_contracts_compat_bounds_and_zero_proxy() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(MAX_VOICE_SYNTH_PCM_BYTES, 24 * 1024);
+    assert_eq!(MAX_VOICE_SYNTH_BASE64_BYTES, 32 * 1024);
+    assert_eq!(MAX_VOICE_TTS_EVENT_BYTES, 256);
+    assert_eq!(BARGE_IN_SHIELD_MS, 120);
+    assert_eq!(SPEECH_OUT_IDLE_STOP_SECS, 30);
+    assert_eq!(MAX_PERSONA_STYLE_BYTES, 1_024);
+    assert_eq!(MIN_BOT_SPEECH_RATE, -50);
+    assert_eq!(MAX_BOT_SPEECH_RATE, 100);
+    assert_eq!(MIN_BOT_EMOTION_SCALE_TENTHS, 10);
+    assert_eq!(MAX_BOT_EMOTION_SCALE_TENTHS, 15);
+    assert_eq!(MAX_HIRING_SWAPS, 8);
+
+    // 1. Pre-step W34B-DOUBAO-ASR-ENUM serde & track.
+    assert_eq!(roundtrip(&SttEngineId::DoubaoAsr)?, r#""doubao_asr""#);
+    assert_eq!(SttEngineId::DoubaoAsr.track(), VoiceTrack::Cloud);
+
+    // 2. Bot backward-compat JSON without `persona` & AppSettings without `speech_output`.
+    let legacy_bot_json = r#"{"bot_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e10","display_name":"Legacy","color_token":"accent","soul":{"markdown":"WorkSoul","soul_rev":1,"estimated_tokens":4,"updated_at_ms":100},"fallback_chain_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d5e11","tool_permissions":{"kind":"read_only"},"created_at_ms":100,"updated_at_ms":100}"#;
+    let decoded_bot: Bot = from_str(legacy_bot_json)?;
+    assert_eq!(decoded_bot.persona, None);
+    let legacy_settings: AppSettings = from_str("{}")?;
+    assert_eq!(
+        legacy_settings.speech_output,
+        SpeechOutputSettings::default()
+    );
+    assert!(legacy_settings.speech_output.allow_local_tts_fallback);
+
+    // 3. PersonaOverlay 1024 B & BotVoiceProfile range validation.
+    let valid_profile = BotVoiceProfile {
+        tts_engine: TtsEngineId::DoubaoTts3,
+        doubao_resource_id: Some(DoubaoTtsResourceId::SeedTts30),
+        speaker_id: Some("zh_female_test_01".to_owned()),
+        speech_rate: 10,
+        loudness_rate: 0,
+        emotion_scale_tenths: 12,
+        tone_hint: Some("calm and concise".to_owned()),
+    };
+    assert!(valid_profile.validate());
+    assert!(!TtsEngineId::DoubaoTts3.is_local());
+    assert!(TtsEngineId::AppleSpeechSynthesizer.is_local());
+    assert_eq!(
+        DoubaoTtsResourceId::SeedTts30.wire_resource_id(),
+        "seed-tts-3.0"
+    );
+    assert_eq!(
+        DoubaoTtsResourceId::SeedTts20.wire_resource_id(),
+        "seed-tts-2.0"
+    );
+
+    let mut bad_rate = valid_profile.clone();
+    bad_rate.speech_rate = 101;
+    assert!(!bad_rate.validate());
+    let mut bad_rate_low = valid_profile.clone();
+    bad_rate_low.speech_rate = -51;
+    assert!(!bad_rate_low.validate());
+    let mut bad_emotion_high = valid_profile.clone();
+    bad_emotion_high.emotion_scale_tenths = 16;
+    assert!(!bad_emotion_high.validate());
+    let mut bad_emotion_low = valid_profile.clone();
+    bad_emotion_low.emotion_scale_tenths = 9;
+    assert!(!bad_emotion_low.validate());
+
+    let valid_persona = PersonaOverlay {
+        enabled: true,
+        calm_mode: false,
+        style_markdown: "x".repeat(MAX_PERSONA_STYLE_BYTES),
+        voice_profile: Some(valid_profile.clone()),
+        persona_rev: SafeU64::from_u32(1),
+    };
+    assert!(valid_persona.validate());
+    let _ = roundtrip(&valid_persona)?;
+    let mut oversized_persona = valid_persona.clone();
+    oversized_persona.style_markdown = "x".repeat(MAX_PERSONA_STYLE_BYTES + 1);
+    assert!(!oversized_persona.validate());
+
+    // 4. VoiceSynthChunk size bounds (<= 24 KiB PCM / <= 32 KiB Base64).
+    let valid_chunk = VoiceSynthChunk {
+        session_id: "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e20".to_owned(),
+        utterance_seq: SafeU64::from_u32(1),
+        chunk_index: 0,
+        is_final: false,
+        sample_rate_hz: VOICE_SYNTH_SAMPLE_RATE_HZ,
+        channels: VOICE_SYNTH_CHANNELS,
+        bits_per_sample: VOICE_SYNTH_BITS_PER_SAMPLE,
+        pcm_byte_len: MAX_VOICE_SYNTH_PCM_BYTES as u32,
+        pcm_base64: "A".repeat(MAX_VOICE_SYNTH_BASE64_BYTES),
+        diagnostic_code: None,
+    };
+    assert!(valid_chunk.validate_bounds());
+    let chunk_wire = roundtrip(&valid_chunk)?;
+    assert!(chunk_wire.len() < 65_536);
+
+    let mut oversized_pcm = valid_chunk.clone();
+    oversized_pcm.pcm_byte_len = (MAX_VOICE_SYNTH_PCM_BYTES + 2) as u32;
+    assert!(!oversized_pcm.validate_bounds());
+    let mut oversized_b64 = valid_chunk;
+    oversized_b64.pcm_base64 = "A".repeat(MAX_VOICE_SYNTH_BASE64_BYTES + 4);
+    assert!(!oversized_b64.validate_bounds());
+
+    // 5. All W35 Query/Command/Stream frames roundtrip (< 64 KiB) + AppendOnlyLog delivery.
+    let hiring_id = HiringId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e30");
+    let candidate_id = HiringCandidateId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e31");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e32");
+    let group_id = GroupId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e33");
+    let scope_id = WorkspaceScopeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e34");
+    let turn_id = TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e35");
+    let cmd_id = CommandId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e36");
+    let receipt_id = CredentialReceiptId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e37");
+    let challenge_id = SpeechChallengeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e38");
+    let ts = SafeU64::new(1_765_800_000_000)?;
+
+    let candidate = HiringCandidateProfile {
+        candidate_id,
+        ordinal: 1,
+        display_name: "Lin".to_owned(),
+        color_token: "accent".to_owned(),
+        work_soul_summary: "Rust async and audio security reviewer".to_owned(),
+        work_soul_markdown: "# WorkSoul\nReview async safety.".to_owned(),
+        persona: Some(valid_persona.clone()),
+        recommended_backend_id: None,
+        recommended_model_id: Some("claude-sonnet-4-5".to_owned()),
+        recommended_skills: vec!["security-review".to_owned()],
+        recommended_mcp_servers: vec![],
+    };
+    let review = HiringPeerReviewEntry {
+        reviewer_bot_id: bot_id.clone(),
+        reviewer_name: "Senior Reviewer".to_owned(),
+        verdict: HiringPeerVerdictKind::RecommendHire,
+        summary: "Strong ownership of boundaries.".to_owned(),
+        risk_points: vec!["Check latency under load".to_owned()],
+        follow_up_questions: vec!["How do you prevent AEC feedback?".to_owned()],
+        created_at_ms: ts,
+    };
+    let session = HiringSessionView {
+        hiring_id: hiring_id.clone(),
+        state: HiringState::Interviewing,
+        role_intent: "Rust audio reviewer".to_owned(),
+        workspace_scope_id: Some(scope_id.clone()),
+        target_group_id: Some(group_id.clone()),
+        prestudy_status: PreStudyStatus::Completed {
+            scanned_files: 12,
+            estimated_tokens: 4_200,
+        },
+        prestudy_summary: Some("Read core audio and wire modules.".to_owned()),
+        current_candidate: Some(candidate.clone()),
+        interview_turns: vec![HiringInterviewMessage {
+            turn_id: turn_id.clone(),
+            role: "user".to_owned(),
+            text: "How would you handle barge-in?".to_owned(),
+            interrupted: false,
+            created_at_ms: ts,
+        }],
+        peer_reviews: vec![review.clone()],
+        swap_count: 0,
+        max_swaps: MAX_HIRING_SWAPS,
+        negative_tags: vec![],
+        offer_bot_id: None,
+        created_at_ms: ts,
+        updated_at_ms: ts,
+        expires_at_ms: SafeU64::new(ts.get() + 86_400_000)?,
+    };
+    let speech_cfg = SpeechConfigView {
+        stt_provider_key_states: vec![SpeechProviderKeyEntry {
+            provider: SpeechCredentialProvider::DoubaoSpeech,
+            key_state: ServiceKeyState::Stored {
+                fingerprint_redacted: "ref-0123456789ab".to_owned(),
+            },
+        }],
+        tts_engine: Some(TtsEngineId::DoubaoTts3),
+        doubao_config: DoubaoSpeechConfig {
+            asr_resource_id: Some("volc.bigasr.auc_turbo".to_owned()),
+            tts_resource_id: DoubaoTtsResourceId::SeedTts30,
+            default_speaker_id: Some("zh_female_test_01".to_owned()),
+            use_sse_fallback: false,
+        },
+        allow_local_tts_fallback: true,
+    };
+
+    for q in [
+        QueryRequest::GetActiveHiringSession,
+        QueryRequest::GetSpeechConfig,
+    ] {
+        let wire = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("req-w35-q"),
+            query: q,
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+    for qr in [
+        QueryResponse::ActiveHiringSession {
+            session: Some(Box::new(session.clone())),
+        },
+        QueryResponse::SpeechConfig {
+            config: speech_cfg.clone(),
+        },
+    ] {
+        let wire = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("req-w35-qr"),
+            result: qr,
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let cmds = [
+        CommandRequest::StartHiringSession {
+            role_intent: "Rust audio reviewer".to_owned(),
+            workspace_scope_id: Some(scope_id),
+            target_group_id: Some(group_id.clone()),
+            preferred_backend_id: None,
+        },
+        CommandRequest::SendInterviewTurn {
+            hiring_id: hiring_id.clone(),
+            text: "Explain stop-before-switch AEC.".to_owned(),
+            voice_audio_token: None,
+            speak_reply: true,
+        },
+        CommandRequest::SwapHiringCandidate {
+            hiring_id: hiring_id.clone(),
+            negative_tags: vec![CandidateRejectTag::TooVerbose],
+            note: Some("Prefer tighter engineering answers".to_owned()),
+        },
+        CommandRequest::RequestHiringPeerReview {
+            hiring_id: hiring_id.clone(),
+            reviewer_bot_ids: vec![bot_id.clone()],
+            focus_question: Some("Verify thread safety".to_owned()),
+        },
+        CommandRequest::ExtendHiringOffer {
+            command_id: cmd_id,
+            hiring_id: hiring_id.clone(),
+            display_name: Some("Lin".to_owned()),
+            work_soul_override: None,
+            persona: Some(valid_persona.clone()),
+            target_group_id: Some(group_id),
+            fallback_chain_id: None,
+            capability_overrides: vec![],
+            import_interview_summary: true,
+        },
+        CommandRequest::CancelHiringSession {
+            hiring_id: hiring_id.clone(),
+            reason: HiringCancelReason::UserCancelled,
+        },
+        CommandRequest::UpdateBotPersona {
+            bot_id: bot_id.clone(),
+            expected_persona_rev: Some(SafeU64::from_u32(1)),
+            persona: Some(valid_persona),
+        },
+        CommandRequest::PrepareSpeechCredential {
+            provider: SpeechCredentialProvider::DoubaoSpeech,
+        },
+        CommandRequest::SaveSpeechConfig {
+            receipt_id: Some(receipt_id.clone()),
+            patch: SpeechConfigPatch {
+                tts_engine: Some(TtsEngineId::DoubaoTts3),
+                doubao_config: Some(speech_cfg.doubao_config.clone()),
+                allow_local_tts_fallback: Some(true),
+            },
+        },
+        CommandRequest::TestSpeechRoute {
+            kind: SpeechRouteTestKind::Tts,
+            tts_resource_id: Some(DoubaoTtsResourceId::SeedTts30),
+            speaker_id: Some("zh_female_test_01".to_owned()),
+        },
+        CommandRequest::CancelVoiceSynthesis {
+            session_id: hiring_id.as_str().to_owned(),
+            utterance_seq: SafeU64::from_u32(4),
+        },
+    ];
+    for c in &cmds {
+        let wire = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("req-w35-c"),
+            command: c.clone(),
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let crs = [
+        CommandResponse::HiringSessionUpdated {
+            session: Box::new(session),
+        },
+        CommandResponse::InterviewTurnAccepted {
+            hiring_id: hiring_id.clone(),
+            turn_id: turn_id.clone(),
+            utterance_seq: SafeU64::from_u32(1),
+        },
+        CommandResponse::HiringPeerReviewStarted {
+            hiring_id: hiring_id.clone(),
+            reviewer_count: 1,
+        },
+        CommandResponse::HiringOfferAccepted {
+            bot: decoded_bot.clone(),
+            group: None,
+        },
+        CommandResponse::HiringSessionClosed {
+            hiring_id: hiring_id.clone(),
+            reason: HiringCancelReason::UserCancelled,
+        },
+        CommandResponse::BotUpdated { bot: decoded_bot },
+        CommandResponse::SpeechCredentialPrepared {
+            challenge: SpeechCredentialChallenge {
+                challenge_id,
+                credential_receipt_id: receipt_id,
+                provider: SpeechCredentialProvider::DoubaoSpeech,
+                keychain_service: "dev.hexagon.daemon".to_owned(),
+                expires_at_ms: SafeU64::new(ts.get() + 300_000)?,
+            },
+        },
+        CommandResponse::SpeechConfigSaved { config: speech_cfg },
+        CommandResponse::SpeechRouteTested {
+            result: SpeechRouteProbeResult {
+                kind: SpeechRouteTestKind::Tts,
+                ok: false,
+                diagnostic_code: SpeechDiagnosticCode::ResourceSpeakerMismatch,
+                latency_ms: SafeU64::from_u32(180),
+                summary: Some("Switch resource_id to seed-tts-2.0".to_owned()),
+            },
+        },
+        CommandResponse::VoiceSynthesisCancelled {
+            session_id: hiring_id.as_str().to_owned(),
+            utterance_seq: SafeU64::from_u32(4),
+        },
+    ];
+    for cr in &crs {
+        let wire = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("req-w35-cr"),
+            result: cr.clone(),
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    let topic = StreamTopic::Hiring {
+        hiring_id: hiring_id.clone(),
+    };
+    assert_eq!(topic.delivery_mode(), StreamDeliveryMode::AppendOnlyLog);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-w35"),
+        topic,
+        since_seq: Some(SafeU64::ZERO),
+    })?;
+    for event in [
+        HiringStreamEvent::PreStudyProgress {
+            hiring_id: hiring_id.clone(),
+            seq: SafeU64::from_u32(1),
+            status: PreStudyStatus::Running {
+                scanned_files: 4,
+                elapsed_ms: SafeU64::from_u32(1_200),
+            },
+            step_label: "Cargo.toml".to_owned(),
+        },
+        HiringStreamEvent::CandidateReady {
+            hiring_id: hiring_id.clone(),
+            seq: SafeU64::from_u32(2),
+            candidate: Box::new(candidate),
+        },
+        HiringStreamEvent::InterviewDelta {
+            hiring_id: hiring_id.clone(),
+            seq: SafeU64::from_u32(3),
+            turn_id: turn_id.clone(),
+            delta: "Stop engine before toggling voiceProcessing.".to_owned(),
+        },
+        HiringStreamEvent::PeerReviewVerdict {
+            hiring_id: hiring_id.clone(),
+            seq: SafeU64::from_u32(4),
+            review,
+        },
+        HiringStreamEvent::TtsStateChanged {
+            hiring_id: hiring_id.clone(),
+            seq: SafeU64::from_u32(5),
+            state: TtsStreamState::FallbackLocal {
+                utterance_seq: SafeU64::from_u32(1),
+                reason: "missing_cloud_key".to_owned(),
+                fallback_text: Some("Using local speech synthesis.".to_owned()),
+            },
+        },
+    ] {
+        let wire = roundtrip(&ServerFrame::StreamEvent {
+            subscription_id: SubscriptionId::new("sub-w35"),
+            daemon_instance_epoch: SafeU64::from_u32(1),
+            seq: SafeU64::from_u32(1),
+            payload: StreamPayload::HiringEvent { event },
+        })?;
+        assert!(wire.len() < 65_536);
+    }
+
+    // 6. SafeU64 overflow rejection on W35 fields.
+    assert!(
+        from_str::<PersonaOverlay>(r#"{"enabled":true,"persona_rev":9007199254740992}"#).is_err()
+    );
+    assert!(
+        from_str::<CommandRequest>(
+            r#"{"op":"cancel_voice_synthesis","session_id":"s","utterance_seq":9007199254740992}"#
+        )
+        .is_err()
+    );
+
+    // 7. TypeScript export contains all W35 symbols & zero `proxy`.
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy fields"
+    );
+    for symbol in [
+        r#""doubao_asr""#,
+        "export type TtsEngineId =",
+        "export type DoubaoTtsResourceId =",
+        "export type SpeechDiagnosticCode =",
+        "export type SpeechCredentialProvider =",
+        "export type BotVoiceProfile =",
+        "export type PersonaOverlay =",
+        "export type SpeechConfigView =",
+        "export type VoiceSynthChunk =",
+        "export type HiringId = string;",
+        "export type HiringState =",
+        "export type PreStudyStatus =",
+        "export type CandidateRejectTag =",
+        "export type HiringCancelReason =",
+        "export type HiringSessionView =",
+        "export type HiringStreamEvent =",
+        r#"op: "get_active_hiring_session""#,
+        r#"op: "get_speech_config""#,
+        r#"op: "start_hiring_session""#,
+        r#"op: "send_interview_turn""#,
+        r#"op: "swap_hiring_candidate""#,
+        r#"op: "request_hiring_peer_review""#,
+        r#"op: "extend_hiring_offer""#,
+        r#"op: "cancel_hiring_session""#,
+        r#"op: "update_bot_persona""#,
+        r#"op: "prepare_speech_credential""#,
+        r#"op: "save_speech_config""#,
+        r#"op: "test_speech_route""#,
+        r#"op: "cancel_voice_synthesis""#,
+        r#"kind: "hiring""#,
+        r#"channel: "hiring_event""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing W35 symbol `{symbol}`"
         );
     }
 

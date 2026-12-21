@@ -73,6 +73,7 @@ pub enum SttEngineId {
     GroqWhisperTurbo,
     BailianAsr,
     OpenAiTranscribe,
+    DoubaoAsr,
 }
 
 impl SttEngineId {
@@ -83,7 +84,10 @@ impl SttEngineId {
             Self::SenseVoiceSmallLocal
             | Self::WhisperLargeV3TurboLocal
             | Self::AppleSpeechAnalyzer => VoiceTrack::Local,
-            Self::GroqWhisperTurbo | Self::BailianAsr | Self::OpenAiTranscribe => VoiceTrack::Cloud,
+            Self::GroqWhisperTurbo
+            | Self::BailianAsr
+            | Self::OpenAiTranscribe
+            | Self::DoubaoAsr => VoiceTrack::Cloud,
         }
     }
 }

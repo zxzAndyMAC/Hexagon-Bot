@@ -27,6 +27,7 @@ pub mod settings;
 pub mod upgrade_recovery;
 pub mod w34_ops;
 pub mod w34b_ops;
+pub mod w35_hiring_voice;
 pub mod workspace_ops;
 
 pub use ade_p0::*;
@@ -46,6 +47,7 @@ pub use settings::*;
 pub use upgrade_recovery::*;
 pub use w34_ops::*;
 pub use w34b_ops::*;
+pub use w35_hiring_voice::*;
 pub use workspace_ops::*;
 
 /// Deterministic header prepended to generated `@hexagon/protocol-ts` bindings.
@@ -116,6 +118,35 @@ pub fn protocol_types() -> specta::Types {
         .register::<ManagedProcessStatus>()
         .register::<ManagedProcessSummary>()
         .register::<ManagedPortSummary>()
+        .register::<HiringId>()
+        .register::<HiringCandidateId>()
+        .register::<SpeechChallengeId>()
+        .register::<TtsEngineId>()
+        .register::<DoubaoTtsResourceId>()
+        .register::<SpeechDiagnosticCode>()
+        .register::<SpeechCredentialProvider>()
+        .register::<SpeechRouteTestKind>()
+        .register::<DoubaoSpeechConfig>()
+        .register::<SpeechOutputSettings>()
+        .register::<SpeechProviderKeyEntry>()
+        .register::<SpeechConfigView>()
+        .register::<SpeechConfigPatch>()
+        .register::<SpeechCredentialChallenge>()
+        .register::<SpeechRouteProbeResult>()
+        .register::<VoiceSynthChunk>()
+        .register::<BotVoiceProfile>()
+        .register::<PersonaOverlay>()
+        .register::<HiringState>()
+        .register::<PreStudyStatus>()
+        .register::<CandidateRejectTag>()
+        .register::<HiringCancelReason>()
+        .register::<HiringPeerVerdictKind>()
+        .register::<HiringCandidateProfile>()
+        .register::<HiringInterviewMessage>()
+        .register::<HiringPeerReviewEntry>()
+        .register::<HiringSessionView>()
+        .register::<TtsStreamState>()
+        .register::<HiringStreamEvent>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

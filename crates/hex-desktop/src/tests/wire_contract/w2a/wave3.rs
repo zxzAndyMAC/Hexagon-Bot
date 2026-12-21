@@ -1114,6 +1114,7 @@ async fn bot_default_workspace_none_preserves_only_on_update() -> Test {
             estimated_mcp_context_tokens: 0,
             look_around: Default::default(),
             avatar: None,
+            persona: None,
             created_at_ms: 1.into(),
             updated_at_ms: 1.into(),
         },

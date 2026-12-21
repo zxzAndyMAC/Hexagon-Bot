@@ -14,9 +14,76 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::harness_mcp::AutonomyTier;
-use crate::model_services::ModelRoute;
+use crate::model_services::{ModelRoute, ServiceKeyState};
 use crate::primitives::SafeU64;
 use crate::w34b_ops::VoiceSettings;
+use crate::w35_hiring_voice::{DoubaoTtsResourceId, SpeechCredentialProvider, TtsEngineId};
+
+/// Non-secret configuration for Volcengine OpenSpeech V3 ASR/TTS routes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
+pub struct DoubaoSpeechConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asr_resource_id: Option<String>,
+    pub tts_resource_id: DoubaoTtsResourceId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_speaker_id: Option<String>,
+    pub use_sse_fallback: bool,
+}
+
+/// Keychain enrollment status entry for a single speech provider (zero plaintext).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SpeechProviderKeyEntry {
+    pub provider: SpeechCredentialProvider,
+    pub key_state: ServiceKeyState,
+}
+
+/// Read-only global speech configuration snapshot returned by `QueryRequest::GetSpeechConfig`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct SpeechConfigView {
+    #[serde(default)]
+    pub stt_provider_key_states: Vec<SpeechProviderKeyEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_engine: Option<TtsEngineId>,
+    #[serde(default)]
+    pub doubao_config: DoubaoSpeechConfig,
+    #[serde(default = "default_true")]
+    pub allow_local_tts_fallback: bool,
+}
+
+/// Incremental non-secret speech configuration patch submitted to `CommandRequest::SaveSpeechConfig`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
+pub struct SpeechConfigPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_engine: Option<TtsEngineId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doubao_config: Option<DoubaoSpeechConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_local_tts_fallback: Option<bool>,
+}
+
+/// Non-secret speech output projection embedded additively in [`AppSettings`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
+pub struct SpeechOutputSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts_engine: Option<TtsEngineId>,
+    pub doubao: DoubaoSpeechConfig,
+    pub allow_local_tts_fallback: bool,
+    pub default_speech_rate: i16,
+}
+
+impl Default for SpeechOutputSettings {
+    fn default() -> Self {
+        Self {
+            tts_engine: None,
+            doubao: DoubaoSpeechConfig::default(),
+            allow_local_tts_fallback: true,
+            default_speech_rate: 0,
+        }
+    }
+}
 
 /// Update check frequency policy stored in global [`AppSettings`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -145,6 +212,10 @@ pub struct AppSettings {
     /// Global dual-track voice STT preferences (Wave 3.4B, additive default).
     #[serde(default)]
     pub voice: VoiceSettings,
+    /// Read-only projection of global speech synthesis preferences (Wave 3.5, additive default).
+    /// Updated exclusively via `CommandRequest::SaveSpeechConfig`.
+    #[serde(default)]
+    pub speech_output: SpeechOutputSettings,
 }
 
 const fn default_true() -> bool {
@@ -178,6 +249,7 @@ impl Default for AppSettings {
             preferred_editor: None,
             preferred_terminal: None,
             voice: VoiceSettings::default(),
+            speech_output: SpeechOutputSettings::default(),
         }
     }
 }

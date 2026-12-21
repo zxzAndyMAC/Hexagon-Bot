@@ -23,6 +23,7 @@ mod rpc;
 mod settings;
 mod shell_env;
 mod shortcut;
+mod speech_out;
 mod streams;
 #[cfg(test)]
 mod tests;
@@ -317,6 +318,9 @@ impl Desktop {
                     (PrepareConnectorAuth { .. }, A::ConnectorAuthPrepared { plan }) => peer
                         .grants
                         .remember(page, Binding::Connector(plan.clone()))?,
+                    (PrepareSpeechCredential { .. }, A::SpeechCredentialPrepared { challenge }) => {
+                        peer.grants.remember_speech(page, challenge.clone())?
+                    }
                     _ => {}
                 }
             }
@@ -427,6 +431,33 @@ fn submit(
             ) {
                 state.tray.update(frame);
             }
+            if let ServerFrame::StreamEvent {
+                payload:
+                    hex_protocol::StreamPayload::HiringEvent {
+                        event:
+                            hex_protocol::HiringStreamEvent::TtsStateChanged {
+                                hiring_id,
+                                state:
+                                    hex_protocol::TtsStreamState::FallbackLocal {
+                                        utterance_seq,
+                                        fallback_text: Some(text),
+                                        ..
+                                    },
+                                ..
+                            },
+                    },
+                ..
+            } = frame
+                && let Ok(ev) = speech_out::global().speak_local_fallback(
+                    hiring_id.as_str(),
+                    *utterance_seq,
+                    text,
+                    Instant::now(),
+                )
+            {
+                voice::emit_tts_state(&window, page, &ev);
+                voice::spawn_idle_reaper_if_needed(window.clone(), page);
+            }
         }
         Ok(None)
     }
@@ -465,8 +496,9 @@ async fn hex_stream_subscribe(
     args: SubscribeArgs,
 ) -> Result<SubscriptionId> {
     let state = app.state::<Desktop>();
+    let is_hiring = matches!(args.topic, Some(StreamTopic::Hiring { .. }));
     let handle = app.clone();
-    state
+    let sub_id = state
         .streams
         .subscribe_with_receipt(
             page,
@@ -476,7 +508,15 @@ async fn hex_stream_subscribe(
             args.since_seq,
             args.subscription_id,
         )
-        .await
+        .await?;
+    if is_hiring
+        && let Some(window) = app.get_webview_window("main")
+        && let Ok(peer) = state.host.current()
+        && peer.live()
+    {
+        voice::ensure_tts_downlink(window, page, peer);
+    }
+    Ok(sub_id)
 }
 
 #[derive(Serialize)]
@@ -569,6 +609,8 @@ fn main() -> tauri::Result<()> {
                 state.loaded.store(ready, Ordering::Release);
                 if !ready {
                     audio::stop_all();
+                    speech_out::global().stop_all();
+                    state.voice.stop_downlink();
                     state.voice.clear_inflight();
                     state.guide.close_all();
                     state.clear_prepared_upgrade();
@@ -598,6 +640,8 @@ fn main() -> tauri::Result<()> {
         if let RunEvent::Exit = event {
             let state = app.state::<Desktop>();
             audio::stop_all();
+            speech_out::global().stop_all();
+            state.voice.stop_downlink();
             state.voice.clear_inflight();
             state.guide.close_all();
             state.host.begin_close();

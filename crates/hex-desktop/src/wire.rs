@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 
 pub const LIMIT: Duration = Duration::from_secs(3);
 const MAX: usize = 65536;
+pub const MAX_VOICE_SYNTH_CHUNK_WIRE: usize = 48 * 1024;
 pub type Secret = Zeroizing<[u8; 32]>;
 
 pub fn random() -> Result<Secret> {
@@ -465,6 +466,16 @@ fn decode(data: &[u8]) -> Result<ServerFrame> {
         return Err(invalid());
     }
     Ok(frame)
+}
+
+pub fn decode_voice_synth_chunk(data: &[u8]) -> Result<hex_protocol::VoiceSynthChunk> {
+    if data.is_empty() || data.len() > MAX_VOICE_SYNTH_CHUNK_WIRE {
+        return Err(invalid());
+    }
+    let chunk: hex_protocol::VoiceSynthChunk =
+        serde_json::from_slice(data).map_err(|_| invalid())?;
+    crate::bridge::validate_voice_synth_chunk(&chunk)?;
+    Ok(chunk)
 }
 
 pub async fn shutdown(peer: &Peer) -> Result<()> {

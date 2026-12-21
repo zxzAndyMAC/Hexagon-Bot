@@ -9,15 +9,20 @@
 //!   `audio_token`, then dispatching `CommandRequest::TranscribeVoice` on the 30s `execution()` lane.
 
 use crate::{
-    Desktop, Result, audio, bridge::Lane, denied, events, invalid, media, unavailable, workspace,
+    Desktop, Result, audio, bridge::Lane, denied, events, invalid, media, speech_out, unavailable,
+    workspace,
 };
 use hex_protocol::{
-    ClientFrame, CommandRequest, CommandResponse, ErrorCode, MAX_VOICE_DURATION_MS, ProtocolError,
-    ServerFrame, SessionId, SttEngineId, VoiceTranscriptionResult, WorkspaceScopeId,
+    ClientFrame, CommandRequest, CommandResponse, ErrorCode, MAX_VOICE_DURATION_MS,
+    MAX_VOICE_TTS_EVENT_BYTES, ProtocolError, SafeU64, ServerFrame, SessionId,
+    SpeechDiagnosticCode, SttEngineId, VoiceTranscriptionResult, WorkspaceScopeId,
     is_valid_voice_language_hint,
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tauri::{Manager, WebviewWindow};
 use zeroize::Zeroizing;
 
@@ -73,13 +78,175 @@ impl StopAndTranscribeArgs {
     }
 }
 
-/// Per-desktop voice runtime tracker binding in-flight transcription tokens to their document page.
+/// Request arguments for `hex_voice_barge_in_interrupt`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BargeInInterruptArgs {
+    #[serde(alias = "session_id")]
+    pub session_id: String,
+    #[serde(alias = "utterance_seq")]
+    pub utterance_seq: SafeU64,
+}
+
+impl BargeInInterruptArgs {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !crate::v3::id(&self.session_id) || self.session_id.len() > 128 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
+/// Immediate local acknowledgement returned by `hex_voice_barge_in_interrupt`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BargeInInterruptAck {
+    pub interrupted: bool,
+    pub session_id: String,
+    pub utterance_seq: SafeU64,
+}
+
+/// Playback phase reported on `hex://voice-tts-state` (`< 256 B` metadata only, 0 B PCM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceTtsPlaybackState {
+    Idle,
+    Playing,
+    Interrupted,
+    Completed,
+    FallbackLocal,
+    Error,
+}
+
+/// Compact metadata event pushed to WebView on `hex://voice-tts-state` (`< 256 B`, 0 B PCM).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VoiceTtsStateEvent {
+    pub session_id: String,
+    pub utterance_seq: SafeU64,
+    pub state: VoiceTtsPlaybackState,
+    pub speaking: bool,
+    pub buffered_ms: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_code: Option<SpeechDiagnosticCode>,
+}
+
+impl VoiceTtsStateEvent {
+    pub(crate) fn validated(
+        session_id: &str,
+        utterance_seq: SafeU64,
+        state: VoiceTtsPlaybackState,
+        speaking: bool,
+        buffered_ms: u32,
+        diagnostic_code: Option<SpeechDiagnosticCode>,
+    ) -> Result<Self> {
+        let ev = Self {
+            session_id: session_id.to_owned(),
+            utterance_seq,
+            state,
+            speaking,
+            buffered_ms,
+            diagnostic_code,
+        };
+        ev.validate_wire_budget().map(|()| ev)
+    }
+
+    pub fn validate_wire_budget(&self) -> Result<()> {
+        let len = serde_json::to_vec(self).map_err(|_| invalid())?.len();
+        (len < MAX_VOICE_TTS_EVENT_BYTES)
+            .then_some(())
+            .ok_or_else(invalid)
+    }
+}
+
+const AUTO_BARGE_IN_RMS_THRESHOLD: u8 = 42;
+
+struct DownlinkSlot {
+    key: (u64, u64),
+    generation: u64,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[derive(Default)]
+struct DownlinkTracker {
+    next_generation: u64,
+    active: Option<DownlinkSlot>,
+}
+
+/// Per-desktop voice runtime tracker binding in-flight transcription tokens and the single-instance
+/// private UDS TTS downlink pump to their document page and peer epoch.
 #[derive(Default)]
 pub struct VoiceState {
     inflight: Mutex<Option<(u64, Zeroizing<String>)>>,
+    downlink: Mutex<DownlinkTracker>,
 }
 
 impl VoiceState {
+    pub(crate) fn try_acquire_downlink(
+        &self,
+        page: u64,
+        peer_epoch: u64,
+    ) -> Option<(u64, tokio::sync::oneshot::Receiver<()>)> {
+        let mut guard = match self.downlink.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|slot| slot.key == (page, peer_epoch))
+        {
+            return None;
+        }
+        if let Some(mut old) = guard.active.take()
+            && let Some(tx) = old.cancel.take()
+        {
+            let _ = tx.send(());
+        }
+        guard.next_generation = guard.next_generation.saturating_add(1);
+        let generation = guard.next_generation;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        guard.active = Some(DownlinkSlot {
+            key: (page, peer_epoch),
+            generation,
+            cancel: Some(tx),
+        });
+        Some((generation, rx))
+    }
+
+    pub(crate) fn release_downlink(&self, generation: u64) {
+        let mut guard = match self.downlink.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation)
+        {
+            guard.active = None;
+        }
+    }
+
+    pub(crate) fn stop_downlink(&self) {
+        let mut guard = match self.downlink.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(mut old) = guard.active.take()
+            && let Some(tx) = old.cancel.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_downlink_key(&self) -> Option<(u64, u64)> {
+        let guard = match self.downlink.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.active.as_ref().map(|slot| slot.key)
+    }
+
     pub(crate) fn set_inflight(&self, page: u64, token: &str) {
         let mut guard = match self.inflight.lock() {
             Ok(g) => g,
@@ -145,6 +312,21 @@ async fn require_microphone_permission() -> Result<()> {
 }
 
 pub async fn start_capture(view: WebviewWindow, page: u64) -> Result<VoiceCaptureStarted> {
+    start_capture_with_mode(view, page, audio::CaptureMode::PushToTalk).await
+}
+
+pub async fn start_interview_capture(
+    view: WebviewWindow,
+    page: u64,
+) -> Result<VoiceCaptureStarted> {
+    start_capture_with_mode(view, page, audio::CaptureMode::FullDuplexInterview).await
+}
+
+async fn start_capture_with_mode(
+    view: WebviewWindow,
+    page: u64,
+    mode: audio::CaptureMode,
+) -> Result<VoiceCaptureStarted> {
     let state = view.state::<Desktop>();
     if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
@@ -153,9 +335,21 @@ pub async fn start_capture(view: WebviewWindow, page: u64) -> Result<VoiceCaptur
     if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }
-    let generation = tauri::async_runtime::spawn_blocking(move || audio::start(page))
-        .await
-        .map_err(|_| unavailable())??;
+    let generation = tauri::async_runtime::spawn_blocking(move || match mode {
+        audio::CaptureMode::PushToTalk => audio::start(page),
+        audio::CaptureMode::FullDuplexInterview => audio::start_with_mode(page, mode),
+    })
+    .await
+    .map_err(|_| unavailable())??;
+
+    // In FullDuplexInterview mode, ensure the single-instance private authenticated UDS
+    // VoiceSynthChunk downlink pump is attached directly to native speech_out (0 B PCM in JS).
+    if mode == audio::CaptureMode::FullDuplexInterview
+        && let Ok(peer) = state.host.current()
+        && peer.live()
+    {
+        ensure_tts_downlink(view.clone(), page, peer);
+    }
 
     // 50ms throttled level emitter bounded strictly to `(page, generation)` and 5-min hard cap.
     let meter_window = view.clone();
@@ -181,6 +375,15 @@ pub async fn start_capture(view: WebviewWindow, page: u64) -> Result<VoiceCaptur
                     .listeners
                     .emit(&meter_window, page, &audience, &payload);
             }
+            if sample.mode == audio::CaptureMode::FullDuplexInterview
+                && sample.active
+                && sample.rms >= AUTO_BARGE_IN_RMS_THRESHOLD
+                && let Some(tts_event) = speech_out::global().auto_barge_in(Instant::now())
+            {
+                emit_tts_state(&meter_window, page, &tts_event);
+                forward_cancel_synthesis(&state, tts_event.session_id, tts_event.utterance_seq)
+                    .await;
+            }
             if sample.cap_reached || sample.elapsed_ms >= MAX_VOICE_DURATION_MS {
                 if sample.pcm_bytes == 0 {
                     let _ = tauri::async_runtime::spawn_blocking(audio::stop_all).await;
@@ -202,6 +405,160 @@ pub async fn start_capture(view: WebviewWindow, page: u64) -> Result<VoiceCaptur
         started: true,
         sample_rate_hz: audio::SAMPLE_RATE_HZ,
         max_duration_ms: MAX_VOICE_DURATION_MS,
+    })
+}
+
+#[derive(Serialize)]
+enum DownlinkControl {
+    SubscribeVoiceSynth,
+}
+
+struct ReaperDropGuard(u64);
+impl Drop for ReaperDropGuard {
+    fn drop(&mut self) {
+        speech_out::global().release_reaper(self.0);
+    }
+}
+
+pub(crate) fn spawn_idle_reaper_if_needed(window: WebviewWindow, page: u64) {
+    let Some(generation) = speech_out::global().try_claim_reaper() else {
+        return;
+    };
+    drop(tauri::async_runtime::spawn(async move {
+        let _guard = ReaperDropGuard(generation);
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match speech_out::global().reap_step(generation, Instant::now()) {
+                speech_out::ReapStep::Continue => {}
+                speech_out::ReapStep::Exit(ev) => {
+                    if let Some(ev) = ev {
+                        emit_tts_state(&window, page, &ev);
+                    }
+                    break;
+                }
+            }
+        }
+    }));
+}
+
+pub(crate) fn ensure_tts_downlink(
+    window: WebviewWindow,
+    page: u64,
+    peer: std::sync::Arc<crate::wire::Peer>,
+) {
+    let state = window.state::<Desktop>();
+    let Some((generation, cancel_rx)) = state.voice.try_acquire_downlink(page, peer.epoch.get())
+    else {
+        return;
+    };
+    drop(tauri::async_runtime::spawn(async move {
+        run_tts_downlink(window, page, peer, generation, cancel_rx).await;
+    }));
+}
+
+async fn run_tts_downlink(
+    window: WebviewWindow,
+    page: u64,
+    peer: std::sync::Arc<crate::wire::Peer>,
+    generation: u64,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let pump = async {
+        let Ok(mut io) = peer.connect().await else {
+            return;
+        };
+        if peer
+            .send_value(&io, &DownlinkControl::SubscribeVoiceSynth)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        while peer.live() {
+            let state = window.state::<Desktop>();
+            if state.page() != page || !workspace::valid_document(&window, &state, page) {
+                break;
+            }
+            let raw = tokio::select! {
+                _ = &mut cancel_rx => break,
+                res = crate::wire::read(&mut io) => match res {
+                    Ok(raw) => raw,
+                    Err(_) => break,
+                },
+            };
+            if let Ok(chunk) = crate::wire::decode_voice_synth_chunk(&raw)
+                && let Ok(Some(ev)) = speech_out::global().ingest_chunk(&chunk, Instant::now())
+            {
+                emit_tts_state(&window, page, &ev);
+                spawn_idle_reaper_if_needed(window.clone(), page);
+            }
+        }
+    };
+    pump.await;
+    window.state::<Desktop>().voice.release_downlink(generation);
+}
+
+pub(crate) fn emit_tts_state(
+    window: &WebviewWindow,
+    page: u64,
+    event: &speech_out::VoiceTtsStateEvent,
+) {
+    if event.validate_wire_budget().is_err() {
+        return;
+    }
+    let state = window.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(window, &state, page) {
+        return;
+    }
+    if let Ok(audience) = state.listeners.audience(page, events::VOICE_TTS_STATE) {
+        let _ = state.listeners.emit(window, page, &audience, event);
+    }
+}
+
+async fn forward_cancel_synthesis(state: &Desktop, session_id: String, utterance_seq: SafeU64) {
+    if let Ok(peer) = state.host.current()
+        && peer.live()
+    {
+        let frame = ClientFrame::Command {
+            request_id: uuid::Uuid::now_v7().to_string().into(),
+            command: CommandRequest::CancelVoiceSynthesis {
+                session_id,
+                utterance_seq,
+            },
+        };
+        if let Ok(_hold) = state.permit(&frame) {
+            let _ = Lane::Command.call(&peer, &frame).await;
+        }
+    }
+}
+
+pub async fn barge_in_interrupt(
+    view: WebviewWindow,
+    page: u64,
+    args: BargeInInterruptArgs,
+) -> Result<BargeInInterruptAck> {
+    args.validate()?;
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let sid = args.session_id.clone();
+    let seq = args.utterance_seq.get();
+    let event = tauri::async_runtime::spawn_blocking(move || {
+        speech_out::global().interrupt(&sid, seq, true, Instant::now())
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    if let Some(ev) = event {
+        emit_tts_state(&view, page, &ev);
+    }
+    forward_cancel_synthesis(&state, args.session_id.clone(), args.utterance_seq).await;
+    Ok(BargeInInterruptAck {
+        interrupted: true,
+        session_id: args.session_id,
+        utterance_seq: args.utterance_seq,
     })
 }
 

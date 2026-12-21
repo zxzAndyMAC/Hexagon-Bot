@@ -14,8 +14,8 @@ use crate::backend_telemetry::{
 use crate::bot_group::{
     AvatarCrop, AvatarSpec, AvatarTarget, Bot, CapabilityOverride, ComposeDraftRequest,
     ComposeDraftStreamEvent, ConfirmDraftRequest, DeleteMemoryResult, FallbackChain, FallbackSlot,
-    Group, GroupPolicy, LookAroundConfig, MemoryEntry, MemoryKind, MemoryScope, Soul,
-    SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
+    Group, GroupPolicy, LookAroundConfig, MemoryEntry, MemoryKind, MemoryScope, PersonaOverlay,
+    Soul, SoulPolishMode, SoulPolishResult, ToolPermissionProfile,
 };
 use crate::cua_browser::{
     BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
@@ -57,7 +57,9 @@ use crate::session::{
     SessionPermissionMode, SessionSummary, SessionTarget, SteerDisposition, StreamDeltaEvent,
     ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
 };
-use crate::settings::{AppSettings, AppSettingsPatch, OptionalStringPatch};
+use crate::settings::{
+    AppSettings, AppSettingsPatch, OptionalStringPatch, SpeechConfigPatch, SpeechConfigView,
+};
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot,
     UpgradeSnapshotPrecheckSummary, UpgradeStatusSnapshot,
@@ -68,6 +70,11 @@ use crate::w34_ops::{
     SlashCommandEntry, StorageCleanupTarget, StorageSummary, UiResumeState,
 };
 use crate::w34b_ops::{ActiveRunEntry, SttEngineId, SttModelStatus, VoiceTranscriptionResult};
+use crate::w35_hiring_voice::{
+    CandidateRejectTag, DoubaoTtsResourceId, HiringCancelReason, HiringId, HiringSessionView,
+    HiringStreamEvent, SpeechCredentialChallenge, SpeechCredentialProvider, SpeechRouteProbeResult,
+    SpeechRouteTestKind,
+};
 use crate::workspace_ops::{
     ConnectorAuthPlan, ConnectorKind, ConnectorView, LookAroundSuggestion, NeedsYouDecision,
     NeedsYouEntry, NeedsYouResolutionReceipt, ProjectEntry, WorkspaceFileContent,
@@ -395,6 +402,10 @@ pub enum QueryRequest {
     ListManagedPorts {
         session_id: SessionId,
     },
+
+    // Wave 3.5: AI virtual employee hiring & speech synthesis configuration (`10s` read bucket)
+    GetActiveHiringSession,
+    GetSpeechConfig,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -685,6 +696,15 @@ pub enum QueryResponse {
         session_id: SessionId,
         ports: Vec<ManagedPortSummary>,
         scanned_at_ms: SafeU64,
+    },
+
+    // Wave 3.5 Query Responses
+    ActiveHiringSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<Box<HiringSessionView>>,
+    },
+    SpeechConfig {
+        config: SpeechConfigView,
     },
 }
 
@@ -1581,6 +1601,90 @@ pub enum CommandRequest {
         session_id: SessionId,
         proc_id: ManagedProcessId,
     },
+
+    // Wave 3.5: AI virtual employee hiring, orthogonal PersonaOverlay & speech synthesis controls
+    StartHiringSession {
+        role_intent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_group_id: Option<GroupId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_backend_id: Option<BackendId>,
+    },
+    SendInterviewTurn {
+        hiring_id: HiringId,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_audio_token: Option<String>,
+        #[serde(default)]
+        speak_reply: bool,
+    },
+    SwapHiringCandidate {
+        hiring_id: HiringId,
+        #[serde(default)]
+        negative_tags: Vec<CandidateRejectTag>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    RequestHiringPeerReview {
+        hiring_id: HiringId,
+        reviewer_bot_ids: Vec<BotId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_question: Option<String>,
+    },
+    ExtendHiringOffer {
+        command_id: CommandId,
+        hiring_id: HiringId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_soul_override: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persona: Option<PersonaOverlay>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_group_id: Option<GroupId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_chain_id: Option<FallbackChainId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capability_overrides: Vec<CapabilityOverride>,
+        #[serde(default)]
+        import_interview_summary: bool,
+    },
+    CancelHiringSession {
+        hiring_id: HiringId,
+        reason: HiringCancelReason,
+    },
+    UpdateBotPersona {
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_persona_rev: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persona: Option<PersonaOverlay>,
+    },
+    // Prepares a short-lived Keychain enrollment challenge for a speech provider (zero plaintext).
+    PrepareSpeechCredential {
+        provider: SpeechCredentialProvider,
+    },
+    // Persists non-secret speech preferences and optionally binds a single-use `CredentialReceiptId`.
+    SaveSpeechConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receipt_id: Option<CredentialReceiptId>,
+        patch: SpeechConfigPatch,
+    },
+    // Probes an STT or TTS speech route (`15s` probe bucket) with paired `(tts_resource_id, speaker_id)`.
+    TestSpeechRoute {
+        kind: SpeechRouteTestKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tts_resource_id: Option<DoubaoTtsResourceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speaker_id: Option<String>,
+    },
+    // Cancels in-flight server-side TTS synthesis for `(session_id, utterance_seq)` (`10s` control bucket).
+    CancelVoiceSynthesis {
+        session_id: String,
+        utterance_seq: SafeU64,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -2066,6 +2170,45 @@ pub enum CommandResponse {
         cleanup: ProcessCleanupStatus,
         stopped_at_ms: SafeU64,
     },
+
+    // Wave 3.5 Command Responses
+    HiringSessionUpdated {
+        session: Box<HiringSessionView>,
+    },
+    InterviewTurnAccepted {
+        hiring_id: HiringId,
+        turn_id: TurnId,
+        utterance_seq: SafeU64,
+    },
+    HiringPeerReviewStarted {
+        hiring_id: HiringId,
+        reviewer_count: u8,
+    },
+    HiringOfferAccepted {
+        bot: Bot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<Group>,
+    },
+    HiringSessionClosed {
+        hiring_id: HiringId,
+        reason: HiringCancelReason,
+    },
+    BotUpdated {
+        bot: Bot,
+    },
+    SpeechCredentialPrepared {
+        challenge: SpeechCredentialChallenge,
+    },
+    SpeechConfigSaved {
+        config: SpeechConfigView,
+    },
+    SpeechRouteTested {
+        result: SpeechRouteProbeResult,
+    },
+    VoiceSynthesisCancelled {
+        session_id: String,
+        utterance_seq: SafeU64,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -2123,6 +2266,9 @@ pub enum StreamTopic {
     AppUpdate,
     SttModelDownload,
     ActiveRuns,
+    Hiring {
+        hiring_id: HiringId,
+    },
 }
 
 impl StreamTopic {
@@ -2135,7 +2281,8 @@ impl StreamTopic {
             | Self::ComposeDraft { .. }
             | Self::PtyOutput { .. }
             | Self::BackendUpdate { .. }
-            | Self::GroupTasks { .. } => StreamDeliveryMode::AppendOnlyLog,
+            | Self::GroupTasks { .. }
+            | Self::Hiring { .. } => StreamDeliveryMode::AppendOnlyLog,
             Self::BackendStatus
             | Self::UsageMicroCard
             | Self::CuaStatus { .. }
@@ -2210,6 +2357,9 @@ pub enum StreamPayload {
     ActiveRunsChanged {
         runs: Vec<ActiveRunEntry>,
         snapshot_at_ms: SafeU64,
+    },
+    HiringEvent {
+        event: HiringStreamEvent,
     },
 }
 

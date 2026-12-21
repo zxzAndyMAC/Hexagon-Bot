@@ -658,6 +658,7 @@ mod ade_p0_tests {
             estimated_mcp_context_tokens: 0,
             look_around: LookAroundConfig::default(),
             avatar: None,
+            persona: None,
         };
 
         // Create 6 memories of ~650 UTF-8 bytes each (~3,910 bytes total >> 2,048 byte cap):

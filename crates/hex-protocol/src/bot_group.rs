@@ -8,9 +8,88 @@ use crate::primitives::{
     BackendId, BotId, ConnectorId, DraftId, FallbackChainId, GroupId, McpServerId, MemoryId,
     ProtocolError, SafeU64, Sha256Hex, TurnId, WorkspaceScopeId,
 };
+use crate::w35_hiring_voice::{DoubaoTtsResourceId, MAX_SPEAKER_ID_BYTES, TtsEngineId};
 
 /// Default memory undo toast window in milliseconds (`5s` per Z0-SPEC).
 pub const MEMORY_UNDO_WINDOW_MS: u64 = 5_000;
+pub const MAX_PERSONA_STYLE_BYTES: usize = 1_024;
+pub const MIN_BOT_SPEECH_RATE: i16 = -50;
+pub const MAX_BOT_SPEECH_RATE: i16 = 100;
+pub const MIN_BOT_LOUDNESS_RATE: i16 = -50;
+pub const MAX_BOT_LOUDNESS_RATE: i16 = 100;
+pub const MIN_BOT_EMOTION_SCALE_TENTHS: u8 = 10;
+pub const MAX_BOT_EMOTION_SCALE_TENTHS: u8 = 15;
+pub const MAX_BOT_TONE_HINT_BYTES: usize = 160;
+
+const fn default_emotion_tenths() -> u8 {
+    MIN_BOT_EMOTION_SCALE_TENTHS
+}
+
+/// Per-Bot speech synthesis voice profile attached to [`PersonaOverlay`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct BotVoiceProfile {
+    pub tts_engine: TtsEngineId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubao_resource_id: Option<DoubaoTtsResourceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker_id: Option<String>,
+    #[serde(default)]
+    pub speech_rate: i16,
+    #[serde(default)]
+    pub loudness_rate: i16,
+    #[serde(default = "default_emotion_tenths")]
+    pub emotion_scale_tenths: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone_hint: Option<String>,
+}
+
+impl BotVoiceProfile {
+    #[must_use]
+    pub fn validate(&self) -> bool {
+        (MIN_BOT_SPEECH_RATE..=MAX_BOT_SPEECH_RATE).contains(&self.speech_rate)
+            && (MIN_BOT_LOUDNESS_RATE..=MAX_BOT_LOUDNESS_RATE).contains(&self.loudness_rate)
+            && (MIN_BOT_EMOTION_SCALE_TENTHS..=MAX_BOT_EMOTION_SCALE_TENTHS)
+                .contains(&self.emotion_scale_tenths)
+            && self.speaker_id.as_deref().is_none_or(|s| {
+                !s.trim().is_empty()
+                    && s.len() <= MAX_SPEAKER_ID_BYTES
+                    && !s.chars().any(char::is_control)
+            })
+            && self.tone_hint.as_deref().is_none_or(|t| {
+                t.len() <= MAX_BOT_TONE_HINT_BYTES
+                    && !t
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            })
+    }
+}
+
+/// Orthogonal conversational persona overlay isolated from `WorkSoul` (`Bot.soul`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default)]
+pub struct PersonaOverlay {
+    pub enabled: bool,
+    pub calm_mode: bool,
+    pub style_markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_profile: Option<BotVoiceProfile>,
+    pub persona_rev: SafeU64,
+}
+
+impl PersonaOverlay {
+    #[must_use]
+    pub fn validate(&self) -> bool {
+        self.style_markdown.len() <= MAX_PERSONA_STYLE_BYTES
+            && !self
+                .style_markdown
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            && self
+                .voice_profile
+                .as_ref()
+                .is_none_or(BotVoiceProfile::validate)
+    }
+}
 
 /// Per-slot availability state within an ordered [`FallbackChain`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -172,6 +251,8 @@ pub struct Bot {
     pub look_around: LookAroundConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<AvatarSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona: Option<PersonaOverlay>,
 }
 
 /// Group message routing mode aligned with View 2's three options.

@@ -4,6 +4,7 @@ mod offline_sample;
 mod scope;
 mod w34a;
 mod w34b;
+mod w35;
 mod w351;
 mod wire_contract;
 use super::*;

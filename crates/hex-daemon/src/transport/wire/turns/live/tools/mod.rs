@@ -1244,6 +1244,7 @@ mod ade_p0_tools_tests {
             estimated_mcp_context_tokens: 0,
             look_around: LookAroundConfig::default(),
             avatar: None,
+            persona: None,
         };
         let old_seq_u64 = 12u64;
         let summary = SessionSummary {

@@ -53,6 +53,11 @@ pub fn probe(frame: &ClientFrame) -> bool {
 // StopManagedProcess, and WatchGitHubPullRequest stay on the 10s read/control bucket
 // (`wire::LIMIT`). CreateGitHubPullRequest, FetchGitHubFailedCheckLogs, CommitWorkspaceFileWrite,
 // and StartManagedProcess enter the 30s execution() bucket.
+// W35 §3.3: GetActiveHiringSession, GetSpeechConfig, ExtendHiringOffer, CancelHiringSession,
+// UpdateBotPersona, PrepareSpeechCredential, SaveSpeechConfig, and CancelVoiceSynthesis stay on
+// the 10s read/control bucket (`wire::LIMIT`); TestSpeechRoute uses a dedicated 15s probe budget;
+// StartHiringSession, SendInterviewTurn, SwapHiringCandidate, and RequestHiringPeerReview enter
+// the 30s execution() bucket.
 pub fn execution(frame: &ClientFrame) -> bool {
     use CommandRequest::*;
     probe(frame)
@@ -90,7 +95,11 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | TranscribeVoice { .. }
                     | CreateGitHubPullRequest { .. }
                     | CommitWorkspaceFileWrite { .. }
-                    | StartManagedProcess { .. },
+                    | StartManagedProcess { .. }
+                    | StartHiringSession { .. }
+                    | SendInterviewTurn { .. }
+                    | SwapHiringCandidate { .. }
+                    | RequestHiringPeerReview { .. },
                 ..
             }
         )
@@ -108,7 +117,9 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
         } => Duration::from_secs(10),
         ClientFrame::Command {
             command:
-                CommandRequest::CaptureBrowserFrame { .. } | CommandRequest::UploadAvatar { .. },
+                CommandRequest::CaptureBrowserFrame { .. }
+                | CommandRequest::UploadAvatar { .. }
+                | CommandRequest::TestSpeechRoute { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),
@@ -130,7 +141,91 @@ pub enum Lane {
 }
 
 mod validation;
-pub use validation::{renderer_command, valid_voice_settings};
+pub use validation::{renderer_command, valid_voice_settings, validate_voice_synth_chunk};
+
+pub(crate) fn w35_pair_query(q: &QueryRequest, s: &QueryResponse) -> bool {
+    match (q, s) {
+        (QueryRequest::GetActiveHiringSession, QueryResponse::ActiveHiringSession { .. }) => true,
+        (QueryRequest::GetSpeechConfig, QueryResponse::SpeechConfig { config }) => config
+            .stt_provider_key_states
+            .iter()
+            .all(|entry| match &entry.key_state {
+                hex_protocol::ServiceKeyState::Stored {
+                    fingerprint_redacted,
+                } => crate::workspace::public_text(fingerprint_redacted),
+                _ => true,
+            }),
+        _ => false,
+    }
+}
+
+pub(crate) fn w35_pair_command(c: &CommandRequest, a: &CommandResponse) -> bool {
+    use CommandRequest as C;
+    use CommandResponse as A;
+    match (c, a) {
+        (C::StartHiringSession { .. }, A::HiringSessionUpdated { session }) => {
+            crate::v3::id(session.hiring_id.as_str())
+        }
+        (
+            C::SendInterviewTurn { hiring_id, .. },
+            A::InterviewTurnAccepted {
+                hiring_id: hid,
+                turn_id,
+                ..
+            },
+        ) => hiring_id == hid && crate::v3::id(turn_id.as_str()),
+        (C::SwapHiringCandidate { hiring_id, .. }, A::HiringSessionUpdated { session }) => {
+            hiring_id == &session.hiring_id
+        }
+        (
+            C::RequestHiringPeerReview {
+                hiring_id,
+                reviewer_bot_ids,
+                ..
+            },
+            A::HiringPeerReviewStarted {
+                hiring_id: hid,
+                reviewer_count,
+            },
+        ) => hiring_id == hid && usize::from(*reviewer_count) <= reviewer_bot_ids.len(),
+        (C::ExtendHiringOffer { .. }, A::HiringOfferAccepted { bot, .. }) => {
+            crate::v3::id(bot.bot_id.as_str())
+        }
+        (
+            C::CancelHiringSession { hiring_id, reason },
+            A::HiringSessionClosed {
+                hiring_id: hid,
+                reason: actual,
+            },
+        ) => hiring_id == hid && reason == actual,
+        (C::UpdateBotPersona { bot_id, .. }, A::BotUpdated { bot }) => bot_id == &bot.bot_id,
+        (C::PrepareSpeechCredential { provider }, A::SpeechCredentialPrepared { challenge }) => {
+            provider == &challenge.provider
+                && challenge.keychain_service == "dev.hexagon.daemon"
+                && crate::v3::id(challenge.challenge_id.as_str())
+                && crate::approval::v7(challenge.credential_receipt_id.as_str())
+        }
+        (C::SaveSpeechConfig { .. }, A::SpeechConfigSaved { .. }) => true,
+        (C::TestSpeechRoute { kind, .. }, A::SpeechRouteTested { result }) => {
+            kind == &result.kind
+                && result
+                    .summary
+                    .as_deref()
+                    .is_none_or(crate::workspace::non_secret)
+        }
+        (
+            C::CancelVoiceSynthesis {
+                session_id,
+                utterance_seq,
+            },
+            A::VoiceSynthesisCancelled {
+                session_id: sid,
+                utterance_seq: seq,
+            },
+        ) => session_id == sid && utterance_seq == seq,
+        _ => false,
+    }
+}
 
 pub async fn active_session(peer: &Peer, sid: &hex_protocol::SessionId, limit: u32) -> bool {
     crate::approval::v7(sid.as_str())
@@ -352,7 +447,9 @@ impl Lane {
                 (
                     ServerFrame::QueryResult { request_id, result },
                     ClientFrame::Query { query, .. },
-                ) if request_id == id && crate::pair::query(query, result) => {
+                ) if request_id == id
+                    && (crate::pair::query(query, result) || w35_pair_query(query, result)) =>
+                {
                     match result {
                         QueryResponse::ProtocolInfo { info, .. } => {
                             peer.check_epoch(info.daemon_instance_epoch)?
@@ -368,7 +465,10 @@ impl Lane {
                 (
                     ServerFrame::CommandAck { request_id, result },
                     ClientFrame::Command { command, .. },
-                ) if request_id == id && crate::pair::command(command, result) => {
+                ) if request_id == id
+                    && (crate::pair::command(command, result)
+                        || w35_pair_command(command, result)) =>
+                {
                     park();
                     if let CommandResponse::BackendUpdateConfirmed {
                         plan_id,

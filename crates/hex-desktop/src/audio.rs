@@ -23,6 +23,18 @@ pub const WAV_HEADER_BYTES: usize = 44;
 
 const DRAIN_CHUNK_BYTES: usize = 32_768;
 
+/// Capture session mode governing Apple `AUVoiceIO` hardware AEC activation.
+///
+/// - `PushToTalk`: keeps `voiceProcessing = NO` (W34B zero-regression path).
+/// - `FullDuplexInterview`: enables `setVoiceProcessingEnabled:YES` ONLY while `[engine stop]`,
+///   sharing the same `AVAudioEngine` with `speech_out.m`'s `AVAudioPlayerNode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureMode {
+    #[default]
+    PushToTalk,
+    FullDuplexInterview,
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use objc2::{extern_class, extern_methods, runtime::NSObject};
@@ -38,6 +50,10 @@ mod mac {
             // SAFETY: selectors and fixed 32 KiB chunk buffer match audio.m exactly.
             #[unsafe(method(start:))]
             pub(super) fn start(max_pcm_bytes: u64) -> i32;
+            #[unsafe(method(start:voiceProcessing:))]
+            pub(super) fn start_with_voice_processing(max_pcm_bytes: u64, enable_aec: i32) -> i32;
+            #[unsafe(method(voiceProcessingEnabled))]
+            pub(super) fn voice_processing_enabled() -> i32;
             #[unsafe(method(isRecording))]
             pub(super) fn is_recording() -> i32;
             #[unsafe(method(capReached))]
@@ -68,11 +84,16 @@ pub struct CapturePoll {
     pub rms: u8,
     pub pcm_bytes: u64,
     pub elapsed_ms: u64,
+    pub mode: CaptureMode,
 }
 
 /// Platform audio capture abstraction enabling deterministic offline tests.
 pub trait AudioBackend: Send + Sync {
     fn start(&self, max_pcm_bytes: u64) -> Result<()>;
+    fn start_with_mode(&self, max_pcm_bytes: u64, mode: CaptureMode) -> Result<()> {
+        let _ = mode;
+        self.start(max_pcm_bytes)
+    }
     fn is_recording(&self) -> bool;
     fn cap_reached(&self) -> bool;
     fn current_rms(&self) -> u8;
@@ -88,17 +109,30 @@ struct PlatformBackend;
 
 impl AudioBackend for PlatformBackend {
     fn start(&self, max_pcm_bytes: u64) -> Result<()> {
+        self.start_with_mode(max_pcm_bytes, CaptureMode::PushToTalk)
+    }
+
+    fn start_with_mode(&self, max_pcm_bytes: u64, mode: CaptureMode) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
-            if mac::HexagonAudio::start(max_pcm_bytes) == 1 {
+            let enable_aec = i32::from(mode == CaptureMode::FullDuplexInterview);
+            let started = if enable_aec == 0 {
+                mac::HexagonAudio::start(max_pcm_bytes)
+            } else {
+                mac::HexagonAudio::start_with_voice_processing(max_pcm_bytes, enable_aec)
+            };
+            if started == 1
+                && (enable_aec == 0 || mac::HexagonAudio::voice_processing_enabled() == 1)
+            {
                 Ok(())
             } else {
+                mac::HexagonAudio::stop_all();
                 Err(unavailable())
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = max_pcm_bytes;
+            let _ = (max_pcm_bytes, mode);
             Err(ProtocolError::new(
                 ErrorCode::Unsupported,
                 "Native microphone capture is supported on macOS only",
@@ -263,6 +297,7 @@ pub fn encode_wav(pcm: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 struct ActiveCapture {
     page: u64,
     generation: u64,
+    mode: CaptureMode,
     started_at: Instant,
 }
 
@@ -281,19 +316,57 @@ impl AudioController {
     }
 
     pub fn start(&self, page: u64) -> Result<u64> {
+        self.start_with_mode(page, CaptureMode::PushToTalk)
+    }
+
+    pub fn start_with_mode(&self, page: u64, mode: CaptureMode) -> Result<u64> {
         let mut guard = self.state.lock().map_err(|_| unavailable())?;
         if guard.1.is_some() {
             return Err(busy());
         }
-        self.backend.start(MAX_PCM_BYTES)?;
+        self.backend.start_with_mode(MAX_PCM_BYTES, mode)?;
         guard.0 = guard.0.saturating_add(1);
         let generation = guard.0;
         guard.1 = Some(ActiveCapture {
             page,
             generation,
+            mode,
             started_at: Instant::now(),
         });
         Ok(generation)
+    }
+
+    /// Strict stop-before-switch AEC transition: always tears down any active engine before
+    /// starting capture in `next_mode` so `setVoiceProcessingEnabled` never toggles on a live graph.
+    #[cfg(test)]
+    pub fn switch_mode(&self, page: u64, next_mode: CaptureMode) -> Result<u64> {
+        let mut guard = self.state.lock().map_err(|_| unavailable())?;
+        if let Some(active) = guard.1.as_ref()
+            && active.page != page
+        {
+            self.backend.stop_all();
+            guard.1 = None;
+            return Err(denied());
+        }
+        if guard.1.is_some() {
+            self.backend.stop_all();
+            guard.1 = None;
+        }
+        self.backend.start_with_mode(MAX_PCM_BYTES, next_mode)?;
+        guard.0 = guard.0.saturating_add(1);
+        let generation = guard.0;
+        guard.1 = Some(ActiveCapture {
+            page,
+            generation,
+            mode: next_mode,
+            started_at: Instant::now(),
+        });
+        Ok(generation)
+    }
+
+    #[cfg(test)]
+    pub fn active_mode(&self) -> Option<CaptureMode> {
+        self.state.lock().ok()?.1.as_ref().map(|a| a.mode)
     }
 
     pub fn poll(&self, page: u64, generation: u64) -> Option<CapturePoll> {
@@ -320,6 +393,7 @@ impl AudioController {
             },
             pcm_bytes,
             elapsed_ms,
+            mode: active.mode,
         })
     }
 
@@ -381,6 +455,10 @@ fn global() -> &'static AudioController {
 
 pub fn start(page: u64) -> Result<u64> {
     global().start(page)
+}
+
+pub fn start_with_mode(page: u64, mode: CaptureMode) -> Result<u64> {
+    global().start_with_mode(page, mode)
 }
 
 pub fn poll(page: u64, generation: u64) -> Option<CapturePoll> {
