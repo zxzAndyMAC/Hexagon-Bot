@@ -61,15 +61,20 @@ import {
   type ResyncNotice,
   type ResyncSnapshotHandler,
   type ShellPathStatus,
+  type SpeechEnrollArgs,
+  type SpeechEnrollResult,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
   type SystemPermissionKind,
   type SystemPermissionRow,
   type ThirdPartyNotices,
+  type VoiceBargeInInterruptAck,
+  type VoiceBargeInInterruptArgs,
   type VoiceCaptureStarted,
   type VoiceLevelHandler,
   type VoiceStopAndTranscribeArgs,
+  type VoiceTtsStateHandler,
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
@@ -120,16 +125,18 @@ async function loadDefaultBridge(): Promise<TauriBridge> {
   }
 }
 
-const ADE_P0_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
+const CLIENT_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
   'read_workspace_file_chunk',
   'resolve_workspace_git_remote',
   'fetch_git_hub_failed_check_logs',
   'list_managed_processes',
   'read_managed_process_log',
   'list_managed_ports',
+  'get_active_hiring_session',
+  'get_speech_config',
 ])
 
-const ADE_P0_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
+const CLIENT_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
   'begin_workspace_file_write',
   'append_workspace_file_chunk',
   'commit_workspace_file_write',
@@ -139,6 +146,17 @@ const ADE_P0_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
   'start_managed_process',
   'stop_managed_process',
   'review_proposed_plan',
+  'start_hiring_session',
+  'send_interview_turn',
+  'swap_hiring_candidate',
+  'request_hiring_peer_review',
+  'extend_hiring_offer',
+  'cancel_hiring_session',
+  'update_bot_persona',
+  'prepare_speech_credential',
+  'save_speech_config',
+  'test_speech_route',
+  'cancel_voice_synthesis',
 ])
 
 function isEscalatingPlanApproval(req: CommandRequest): boolean {
@@ -152,15 +170,15 @@ function isEscalatingPlanApproval(req: CommandRequest): boolean {
 function validateAdeP0Frame(frame: ReturnType<typeof createQueryFrame> | ReturnType<typeof createCommandFrame>): void {
   const shouldValidate =
     frame.type === 'query'
-      ? ADE_P0_VALIDATED_QUERY_OPS.has(frame.query.op)
-      : ADE_P0_VALIDATED_COMMAND_OPS.has(frame.command.op)
+      ? CLIENT_VALIDATED_QUERY_OPS.has(frame.query.op)
+      : CLIENT_VALIDATED_COMMAND_OPS.has(frame.command.op)
   if (!shouldValidate) return
   try {
     encodeClientFrame(frame)
   } catch (err) {
     throw new ProtocolErrorException({
       code: 'validation_failed',
-      message: err instanceof Error ? err.message : 'ADE-P0 frame failed wire validation',
+      message: err instanceof Error ? err.message : 'Client frame failed wire validation',
       retryable: false,
       recovery_action: { kind: 'none' },
     })
@@ -920,6 +938,22 @@ export class TauriTransport implements HexClient {
 
   subscribeVoiceLevel(handler: VoiceLevelHandler): Promise<() => void> {
     return this.desktop.subscribeVoiceLevel(handler)
+  }
+
+  startInterviewVoiceCapture(): Promise<VoiceCaptureStarted> {
+    return this.desktop.startInterviewVoiceCapture()
+  }
+
+  bargeInInterruptVoice(args: VoiceBargeInInterruptArgs): Promise<VoiceBargeInInterruptAck> {
+    return this.desktop.bargeInInterruptVoice(args)
+  }
+
+  subscribeVoiceTtsState(handler: VoiceTtsStateHandler): Promise<() => void> {
+    return this.desktop.subscribeVoiceTtsState(handler)
+  }
+
+  enrollSpeechCredential(args: SpeechEnrollArgs): Promise<SpeechEnrollResult> {
+    return this.desktop.enrollSpeechCredential(args)
   }
 
   exportArtifact(args: ExportArtifactArgs): Promise<ExportArtifactResult> {

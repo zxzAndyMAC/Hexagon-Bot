@@ -18,6 +18,7 @@ import { createSlashCommandsSlice } from './stores/slashCommandsSlice'
 import { createVoiceSlice } from './stores/voiceSlice'
 import { createActiveRunsSlice } from './stores/activeRunsSlice'
 import { createArtifactsSlice } from './stores/artifactsSlice'
+import { createHiringSlice } from './stores/hiringSlice'
 import type { W3Slice, W3SliceHost } from './stores/w3Types'
 
 export type { SplitLayoutMode, SplitPaneSlice } from './stores/splitPaneSlice'
@@ -38,6 +39,7 @@ export type { SlashCommandsSlice } from './stores/slashCommandsSlice'
 export type { VoiceCapturePhase, VoiceInsertionOutcome, VoiceReversiblePolish, VoiceSlice } from './stores/voiceSlice'
 export type { ActiveRunsSlice } from './stores/activeRunsSlice'
 export type { ArtifactItem, ArtifactKind, ArtifactsSlice, ArtifactViewMode, OpenArtifactInput } from './stores/artifactsSlice'
+export type { HiringEntryContext, HiringSlice, HiringTtsPhase, HiringTtsUiState } from './stores/hiringSlice'
 export type {
   AppSettingsSlice,
   ComposerQueueSlice,
@@ -83,6 +85,7 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
     ...createVoiceSlice(set, get),
     ...createActiveRunsSlice(set, get),
     ...createArtifactsSlice(set, get),
+    ...createHiringSlice(set, get),
 
     refreshW3Core: async () => {
       const client = get().client
@@ -98,6 +101,8 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         suggRes,
         cliRes,
         appSettingsRes,
+        hiringRes,
+        speechCfgRes,
       ] = await Promise.all([
         client.query({ op: 'list_projects', include_archived: false }).catch(() => null),
         client.query({ op: 'list_provider_presets' }).catch(() => null),
@@ -110,6 +115,8 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
         client.query({ op: 'list_look_around_suggestions', bot_id: null, include_resolved: false }).catch(() => null),
         client.cliStatus ? client.cliStatus().catch(() => null) : Promise.resolve(null),
         client.query({ op: 'get_app_settings' }).catch(() => null),
+        client.query({ op: 'get_active_hiring_session' }).catch(() => null),
+        client.query({ op: 'get_speech_config' }).catch(() => null),
       ])
       if (get().client !== client) return
       set({
@@ -133,6 +140,10 @@ export function createW3Slice<T extends W3Slice & W3SliceHost>(
           appSettingsRes && appSettingsRes.op === 'app_settings' && appSettingsRes.settings.default_autonomy_tier
             ? appSettingsRes.settings.default_autonomy_tier
             : get().autonomyLevel,
+        hiringSession:
+          hiringRes && hiringRes.op === 'active_hiring_session' ? (hiringRes.session ?? null) : get().hiringSession,
+        speechConfig:
+          speechCfgRes && speechCfgRes.op === 'speech_config' ? speechCfgRes.config : get().speechConfig,
       } as Partial<T>)
     },
   }

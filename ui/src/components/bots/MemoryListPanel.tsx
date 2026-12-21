@@ -1,5 +1,5 @@
 // Reusable Dual-Layer & Group Memory List Panel (StyledSelect, D37 neutral badges, 5s Toast Undo).
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   MEMORY_UNDO_WINDOW_MS,
@@ -16,6 +16,7 @@ import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 export function MemoryListPanel({
   entries,
@@ -37,6 +38,7 @@ export function MemoryListPanel({
   const [newKind, setNewKind] = useState<MemoryKind>('convention')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingText, setEditingText] = useState('')
+  const newContentRef = useRef<HTMLInputElement | null>(null)
 
   const handleAdd = async () => {
     if (!scope || !newContent.trim()) return
@@ -86,19 +88,27 @@ export function MemoryListPanel({
             ]}
           />
         </div>
-        <div className="min-w-[200px] flex-1">
+        <div className="relative min-w-[200px] flex-1">
           <Input
+            ref={newContentRef}
             value={newContent}
             onChange={(e) => setNewContent(e.target.value)}
             placeholder={t('bots.memoryAddPlaceholder')}
             aria-label={t('bots.memoryAddPlaceholder')}
-            className="h-8 text-[12.5px]"
+            className="h-8 pr-8 text-[12.5px]"
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault()
                 void handleAdd()
               }
             }}
+          />
+          <VoiceDictationControl
+            id={`memory-list-${scope.kind}`}
+            variant="compact-inline"
+            value={newContent}
+            onChange={setNewContent}
+            inputRef={newContentRef}
           />
         </div>
         <Button size="sm" variant="primary" disabled={!newContent.trim()} onClick={() => void handleAdd()}>

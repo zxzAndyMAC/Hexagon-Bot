@@ -2,7 +2,7 @@
 // - CompleteConnectorAuth routed strictly by `plan.uses_local_delegate`
 // - AddMcpServer & CreateSkill ALWAYS route via `hex_native_command` (zero plaintext secrets)
 // - Full MCP lifecycle controls (Start/Stop/Reclaim/Remove) & Skills Catalog relocated from EnginesUsageView.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Download, Link2, Plug, Plus, RefreshCw, Sparkles, Terminal, Trash2, Unlink } from 'lucide-react'
 import type { ConnectorKind, ConnectorStatus, McpServerState, SkillScope } from '@hexagon/protocol-ts'
@@ -15,6 +15,7 @@ import { Dot } from '@/components/ui/dot'
 import { McpLazySearchBadge } from './McpLazySearchBadge'
 import { Input, Textarea } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 const AVAILABLE_CONNECTOR_KINDS: { kind: ConnectorKind; label: string; brandKey: string; defaultScopes: string[] }[] = [
   { kind: 'github', label: 'GitHub', brandKey: 'github', defaultScopes: ['repo', 'read:user'] },
@@ -98,6 +99,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const [skillTrigger, setSkillTrigger] = useState('')
   const [skillBody, setSkillBody] = useState('')
   const [skillCreating, setSkillCreating] = useState(false)
+  const skillBodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
     if (mode === 'connectors') void refreshConnectors()
@@ -445,15 +447,25 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 className="h-8 text-[12px]"
               />
             </div>
-            <Textarea
-              rows={3}
-              value={skillBody}
-              onChange={(e) => setSkillBody(e.target.value)}
-              placeholder={t('skills.bodyPlaceholder')}
-              aria-label={t('skills.bodyPlaceholder')}
-              data-skill-body-input
-              className="font-mono text-[12px]"
-            />
+            <div className="relative">
+              <Textarea
+                ref={skillBodyRef}
+                rows={3}
+                value={skillBody}
+                onChange={(e) => setSkillBody(e.target.value)}
+                placeholder={t('skills.bodyPlaceholder')}
+                aria-label={t('skills.bodyPlaceholder')}
+                data-skill-body-input
+                className="pb-8 font-mono text-[12px]"
+              />
+              <VoiceDictationControl
+                id="custom-slash-skill-body"
+                variant="compact-inline"
+                value={skillBody}
+                onChange={setSkillBody}
+                inputRef={skillBodyRef}
+              />
+            </div>
             <div className="flex justify-end gap-1.5">
               <Button size="xs" variant="ghost" onClick={() => setShowCreateSkill(false)}>
                 {t('common.cancel')}

@@ -8,7 +8,7 @@
 //   `<img data-browser-frame-img>`, with 1:1 CSS viewport `<svg data-slot="browser-overlay">` projection.
 // - Never renders hardcoded demo checkout previews in real Tauri mode or when session is closed/errored.
 // - Optional secondary Git & PR tab ONLY when workspace.kind === 'git_repo' (100% hidden otherwise).
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   BrowserAnnotationDraft,
@@ -33,6 +33,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 import { Dot } from '@/components/ui/dot'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
@@ -175,6 +176,7 @@ export function BrowserCuaSidecar() {
   const [pendingDraft, setPendingDraft] = useState<BrowserAnnotationDraft | null>(null)
   const [pins, setPins] = useState<OverlayPin[]>([])
   const [note, setNote] = useState('')
+  const annotateNoteRef = useRef<HTMLInputElement | null>(null)
   const [pageInputDraft, setPageInputDraft] = useState('')
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
@@ -1054,27 +1056,38 @@ export function BrowserCuaSidecar() {
                       <pre className="overflow-x-auto rounded-[var(--r-xs)] bg-inset p-2 font-mono text-[11px] text-ink-2">
                         {pendingDraft?.annotation.dom_snippet ?? selectedEl?.domSnippet}
                       </pre>
-                      <Input
-                        autoFocus
-                        data-annotate-note-input
-                        value={note}
-                        onChange={(e) => setNote(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (isComposingEvent(e)) return
-                          if (e.key === 'Enter' && !e.shiftKey) {
-                            e.preventDefault()
-                            insertAnnotation()
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            setSelectedEl(null)
-                            setPendingDraft(null)
-                            setNote('')
-                          }
-                        }}
-                        placeholder={t('browser.annotateNotePlaceholder')}
-                        aria-label={t('browser.annotateNotePlaceholder')}
-                      />
+                      <div className="relative">
+                        <Input
+                          ref={annotateNoteRef}
+                          autoFocus
+                          data-annotate-note-input
+                          value={note}
+                          onChange={(e) => setNote(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isComposingEvent(e)) return
+                            if (e.key === 'Enter' && !e.shiftKey) {
+                              e.preventDefault()
+                              insertAnnotation()
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setSelectedEl(null)
+                              setPendingDraft(null)
+                              setNote('')
+                            }
+                          }}
+                          placeholder={t('browser.annotateNotePlaceholder')}
+                          aria-label={t('browser.annotateNotePlaceholder')}
+                          className="pr-8"
+                        />
+                        <VoiceDictationControl
+                          id="browser-element-annotation-note"
+                          variant="compact-inline"
+                          value={note}
+                          onChange={setNote}
+                          inputRef={annotateNoteRef}
+                        />
+                      </div>
                       <div className="flex justify-end gap-2">
                         <Button
                           size="xs"

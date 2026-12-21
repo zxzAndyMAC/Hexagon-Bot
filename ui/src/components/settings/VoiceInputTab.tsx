@@ -26,6 +26,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
+import { SpeechOutputSection } from './SpeechOutputSection'
 
 interface LocalEngineMeta {
   engineId: SttEngineId
@@ -463,6 +464,8 @@ export function VoiceInputTab() {
           />
         </div>
       </section>
+
+      <SpeechOutputSection />
     </div>
   )
 }

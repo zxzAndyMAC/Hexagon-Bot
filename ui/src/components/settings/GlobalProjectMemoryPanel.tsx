@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { StyledSelect } from '@/components/ui/native-select'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 export function GlobalProjectMemoryPanel() {
   const { t } = useTranslation()
@@ -32,6 +33,7 @@ export function GlobalProjectMemoryPanel() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const sectionRef = useRef<HTMLElement | null>(null)
+  const newMemoryInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     void refreshMemories(null)
@@ -152,32 +154,45 @@ export function GlobalProjectMemoryPanel() {
         )}
       </div>
 
-      <div className="flex items-center gap-2">
-        <Input
-          value={newText}
-          onChange={(e) => setNewText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              void handleAdd()
-            }
-          }}
-          placeholder={t('storage.memoryAddPlaceholder')}
-          aria-label={t('storage.memoryAddPlaceholder')}
-          data-memory-add-input
-          disabled={layer === 'project' && !effectiveScopeId}
-          className="h-8 flex-1 text-[12px]"
-        />
-        <Button
-          size="xs"
-          variant="default"
-          data-memory-add-btn
-          disabled={!newText.trim() || (layer === 'project' && !effectiveScopeId)}
-          onClick={() => void handleAdd()}
-        >
-          <Plus className="size-3" />
-          <span className="truncate">{t('common.add')}</span>
-        </Button>
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1">
+            <Input
+              ref={newMemoryInputRef}
+              value={newText}
+              onChange={(e) => setNewText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void handleAdd()
+                }
+              }}
+              placeholder={t('storage.memoryAddPlaceholder')}
+              aria-label={t('storage.memoryAddPlaceholder')}
+              data-memory-add-input
+              disabled={layer === 'project' && !effectiveScopeId}
+              className="h-8 flex-1 pr-8 text-[12px]"
+            />
+            <VoiceDictationControl
+              id={`global-project-memory-${layer}`}
+              variant="compact-inline"
+              value={newText}
+              onChange={setNewText}
+              inputRef={newMemoryInputRef}
+              disabled={layer === 'project' && !effectiveScopeId}
+            />
+          </div>
+          <Button
+            size="xs"
+            variant="default"
+            data-memory-add-btn
+            disabled={!newText.trim() || (layer === 'project' && !effectiveScopeId)}
+            onClick={() => void handleAdd()}
+          >
+            <Plus className="size-3" />
+            <span className="truncate">{t('common.add')}</span>
+          </Button>
+        </div>
       </div>
 
       {filtered.length === 0 ? (

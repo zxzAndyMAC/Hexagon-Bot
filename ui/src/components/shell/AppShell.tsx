@@ -4,8 +4,9 @@
 // P1-5: NeedsYou nav item shows a 6px bg-orange micro-dot when unresolved items exist.
 import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen } from 'lucide-react'
+import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen, UserPlus } from 'lucide-react'
 import { useAppStore, type MainView } from '@/store'
+import { isHiringDraftUnfinished } from '@/lib/hiringHelpers'
 import { bindingFor, formatBinding } from '@/keymap'
 import { isMacDesktopTauri } from '@/transport'
 import { countUnifiedProjects } from '@/lib/projectsModel'
@@ -43,6 +44,7 @@ const PRIMARY_NAV: { id: MainView; icon: IconName; labelKey: string; action?: 'v
   { id: 'needs-you', icon: 'inbox', labelKey: 'sidebar.navNeedsYou' },
   { id: 'projects', icon: 'folder', labelKey: 'sidebar.navProjects' },
   { id: 'bots', icon: 'bot', labelKey: 'sidebar.navBots', action: 'viewBots' },
+  { id: 'hiring', icon: 'users', labelKey: 'sidebar.navHiring' },
   { id: 'usage', icon: 'chart-column', labelKey: 'sidebar.navUsage', action: 'viewUsage' },
 ]
 
@@ -67,6 +69,8 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const needsYouCount = useAppStore((s) => s.needsYouEntries.length)
+  const hiringSession = useAppStore((s) => s.hiringSession)
+  const hasUnfinishedHiringDraft = isHiringDraftUnfinished(hiringSession?.state)
   const projects = useAppStore((s) => s.projects)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const projectsCount = useMemo(
@@ -184,17 +188,25 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
             const active = activeView === item.id
             const count = item.id === 'needs-you' ? needsYouCount : item.id === 'projects' ? projectsCount : 0
             const showNeedsYouDot = item.id === 'needs-you' && needsYouCount > 0
+            const showHiringDot = item.id === 'hiring' && hasUnfinishedHiringDraft
             if (sidebarCollapsed) {
               return (
                 <div key={item.id} className="relative mx-auto">
                   <IconButton label={t(item.labelKey)} action={item.action} on={active} data-nav-view={item.id} onClick={() => setActiveView(item.id)} className="flex">
-                    {item.id === 'needs-you' ? <BellDot className="size-4" /> : item.id === 'projects' ? <FolderGit2 className="size-4" /> : <Icon name={item.icon} size={16} />}
+                    {item.id === 'needs-you' ? <BellDot className="size-4" /> : item.id === 'projects' ? <FolderGit2 className="size-4" /> : item.id === 'hiring' ? <UserPlus className="size-4" /> : <Icon name={item.icon} size={16} />}
                   </IconButton>
                   {showNeedsYouDot && (
                     <span
                       data-needs-you-nav-dot
                       aria-hidden="true"
                       className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-orange"
+                    />
+                  )}
+                  {showHiringDot && (
+                    <span
+                      data-hiring-nav-dot
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-accent-strong"
                     />
                   )}
                 </div>
@@ -213,13 +225,20 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                   active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
                 ].join(' ')}
               >
-                {item.id === 'needs-you' ? <BellDot className="size-[15px] shrink-0" /> : item.id === 'projects' ? <FolderGit2 className="size-[15px] shrink-0" /> : <Icon name={item.icon} size={15} />}
+                {item.id === 'needs-you' ? <BellDot className="size-[15px] shrink-0" /> : item.id === 'projects' ? <FolderGit2 className="size-[15px] shrink-0" /> : item.id === 'hiring' ? <UserPlus className="size-[15px] shrink-0" /> : <Icon name={item.icon} size={15} />}
                 <span className="min-w-0 flex-1 truncate text-left">{t(item.labelKey)}</span>
                 {showNeedsYouDot && (
                   <span
                     data-needs-you-nav-dot
                     aria-hidden="true"
                     className="size-1.5 shrink-0 rounded-full bg-orange"
+                  />
+                )}
+                {showHiringDot && (
+                  <span
+                    data-hiring-nav-dot
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full bg-accent-strong"
                   />
                 )}
                 {count > 0 && (

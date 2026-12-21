@@ -18,6 +18,7 @@ import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 import { GroupTaskDetailPane } from './GroupTaskDetailPane'
 
 const UNASSIGNED = '__unassigned__'
@@ -91,6 +92,7 @@ function GroupTasksDrawerContent({
   const [confirmStopTaskId, setConfirmStopTaskId] = useState<GroupTaskId | null>(null)
   const [newTitle, setNewTitle] = useState('')
   const [newDoneMeans, setNewDoneMeans] = useState('')
+  const newDoneMeansRef = useRef<HTMLInputElement | null>(null)
   const [newPriority, setNewPriority] = useState<GroupTaskPriority>('medium')
   const [newStatus, setNewStatus] = useState<GroupTaskStatus>('planned')
   const [newOwner, setNewOwner] = useState<string>(memberBots[0]?.bot_id ?? UNASSIGNED)
@@ -311,13 +313,23 @@ function GroupTasksDrawerContent({
                 placeholder={t('group.taskTitlePlaceholder')}
                 className="h-7.5 text-[12px]"
               />
-              <Input
-                data-task-create-done-means
-                value={newDoneMeans}
-                onChange={(e) => setNewDoneMeans(e.target.value)}
-                placeholder={t('group.taskDoneMeansPlaceholder')}
-                className="h-7.5 text-[11.5px]"
-              />
+              <div className="relative">
+                <Input
+                  ref={newDoneMeansRef}
+                  data-task-create-done-means
+                  value={newDoneMeans}
+                  onChange={(e) => setNewDoneMeans(e.target.value)}
+                  placeholder={t('group.taskDoneMeansPlaceholder')}
+                  className="h-7.5 pr-8 text-[11.5px]"
+                />
+                <VoiceDictationControl
+                  id={`group-task-create-desc-${group.group_id}`}
+                  variant="compact-inline"
+                  value={newDoneMeans}
+                  onChange={setNewDoneMeans}
+                  inputRef={newDoneMeansRef}
+                />
+              </div>
               <div className="grid grid-cols-3 gap-1.5">
                 <StyledSelect
                   size="xs"

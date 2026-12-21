@@ -10,12 +10,26 @@ import { useTranslation } from 'react-i18next'
 import { ArrowRight, Check, Mic, RotateCcw, Settings, ShieldAlert, X } from 'lucide-react'
 import type { SessionId, SttEngineId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { isComposingEvent } from '@/keymap'
+import {
+  acquireDictationControl,
+  registerDictationControl,
+  releaseDictationControl,
+  setDictationControlPhase,
+} from '@/stores/dictationMutex'
+import { bindingFor, formatBinding, isComposingEvent, isMac, matches } from '@/keymap'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { Button } from '@/components/ui/button'
 import { Spinner } from '@/components/ui/spinner'
 
 const BAR_WEIGHTS = [0.45, 0.72, 0.92, 0.64, 1.0, 0.85, 0.58, 0.96, 0.7, 0.5]
+const composerTokens = new Map<string, number>()
+
+function releaseComposerControl(sessionId: SessionId) {
+  const ctrlId = `chat-composer-${sessionId}`
+  const token = composerTokens.get(ctrlId)
+  composerTokens.delete(ctrlId)
+  releaseDictationControl(ctrlId, token)
+}
 
 const ENGINE_TITLE_KEY: Record<SttEngineId, string> = {
   sense_voice_small_local: 'voice.modelSenseVoiceTitle',
@@ -58,8 +72,16 @@ export function ComposerVoiceMicTrigger({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
+  const mountedRef = useRef(true)
   const [popPos, setPopPos] = useState<CSSProperties | null>(null)
   const showUnconfigured = phase === 'unconfigured'
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useLayoutEffect(() => {
     if (!showUnconfigured) return
@@ -98,6 +120,7 @@ export function ComposerVoiceMicTrigger({
     if (!sessionId) return
     if (phase === 'recording' || phase === 'transcribing') {
       void cancelVoiceCapture()
+      releaseComposerControl(sessionId)
       onFocusComposer()
       return
     }
@@ -105,8 +128,23 @@ export function ComposerVoiceMicTrigger({
       dismissVoiceOverlay()
       return
     }
-    void beginVoiceCapture(sessionId)
+    void (async () => {
+      const ctrlId = `chat-composer-${sessionId}`
+      const { granted, token, switchedFrom } = await acquireDictationControl(ctrlId)
+      if (!granted || !mountedRef.current) return
+      composerTokens.set(ctrlId, token)
+      if (switchedFrom) {
+        useAppStore.getState().pushToast({ tone: 'info', text: t('dictation.switchedControlToast') })
+      }
+      const started = await beginVoiceCapture(sessionId)
+      if (!started || !mountedRef.current) {
+        if (started && !mountedRef.current) void useAppStore.getState().cancelVoiceCapture()
+        releaseComposerControl(sessionId)
+      }
+    })()
   }
+
+  const shortcutHint = formatBinding(bindingFor('toggleVoiceDictation'), isMac)
 
   return (
     <>
@@ -119,9 +157,9 @@ export function ComposerVoiceMicTrigger({
         title={
           activeEngine
             ? engineLabel
-              ? t('voice.micConfiguredTitle', { model: engineLabel })
-              : t('voice.micAria')
-            : t('voice.micUnconfiguredTitle')
+              ? `${t('voice.micConfiguredTitle', { model: engineLabel })} · ${shortcutHint}`
+              : `${t('voice.micAria')} · ${shortcutHint}`
+            : `${t('voice.micUnconfiguredTitle')} · ${shortcutHint}`
         }
         disabled={!sessionId}
         onClick={handleClick}
@@ -267,13 +305,25 @@ export function ComposerVoiceBar({
   const cancelVoiceCapture = useAppStore((s) => s.cancelVoiceCapture)
   const dismissVoiceOverlay = useAppStore((s) => s.dismissVoiceOverlay)
 
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const handleFinish = async () => {
     if (!sessionId) return
+    const ctrlId = `chat-composer-${sessionId}`
+    const token = composerTokens.get(ctrlId)
+    setDictationControlPhase(ctrlId, 'transcribing', token)
     const el = textareaRef.current
     const cursor = el
       ? { start: el.selectionStart ?? el.value.length, end: el.selectionEnd ?? el.value.length }
       : savedSelRef.current
     const outcome = await finishVoiceCapture(sessionId, cursor)
+    releaseComposerControl(sessionId)
     if (outcome) {
       onInsertApplied({
         selectionStart: outcome.selectionStart,
@@ -283,9 +333,76 @@ export function ComposerVoiceBar({
   }
 
   const handleFinishRef = useRef<() => Promise<void>>(handleFinish)
+  const cancelVoiceCaptureRef = useRef(cancelVoiceCapture)
   useEffect(() => {
     handleFinishRef.current = handleFinish
+    cancelVoiceCaptureRef.current = cancelVoiceCapture
   })
+
+  useEffect(() => {
+    if (!sessionId) return
+    const ctrlId = `chat-composer-${sessionId}`
+    const unregister = registerDictationControl(ctrlId, {
+      commitAndRelease: () => handleFinishRef.current(),
+      abortAndRelease: async () => {
+        await cancelVoiceCaptureRef.current()
+        composerTokens.delete(ctrlId)
+      },
+    })
+    return () => {
+      composerTokens.delete(ctrlId)
+      unregister()
+    }
+  }, [sessionId])
+
+  const prevPhaseRef = useRef(phase)
+  useEffect(() => {
+    const prev = prevPhaseRef.current
+    prevPhaseRef.current = phase
+    if (!sessionId) return
+    if (
+      phase !== 'recording' &&
+      phase !== 'transcribing' &&
+      (prev === 'recording' || prev === 'transcribing' || phase !== 'idle')
+    ) {
+      releaseComposerControl(sessionId)
+    }
+  }, [sessionId, phase])
+
+  useEffect(() => {
+    if (!sessionId) return
+    const onShortcut = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingEvent(e)) return
+      if (textareaRef.current && document.activeElement === textareaRef.current && matches(e, bindingFor('toggleVoiceDictation'), isMac)) {
+        e.preventDefault()
+        e.stopPropagation()
+        const curPhase = useAppStore.getState().voiceCapturePhase
+        if (curPhase === 'recording') {
+          void handleFinishRef.current()
+        } else if (curPhase === 'transcribing') {
+          void cancelVoiceCaptureRef.current()
+          releaseComposerControl(sessionId)
+        } else {
+          void (async () => {
+            const ctrlId = `chat-composer-${sessionId}`
+            const { granted, token, switchedFrom } = await acquireDictationControl(ctrlId)
+            if (!granted || !mountedRef.current) return
+            composerTokens.set(ctrlId, token)
+            if (switchedFrom) {
+              useAppStore.getState().pushToast({ tone: 'info', text: t('dictation.switchedControlToast') })
+            }
+            const started = await useAppStore.getState().beginVoiceCapture(sessionId)
+            if (!started || !mountedRef.current) {
+              if (started && !mountedRef.current) void useAppStore.getState().cancelVoiceCapture()
+              releaseComposerControl(sessionId)
+            }
+          })()
+        }
+      }
+    }
+    window.addEventListener('keydown', onShortcut, true)
+    return () => window.removeEventListener('keydown', onShortcut, true)
+  }, [sessionId, textareaRef, t])
 
   useEffect(() => {
     if (phase !== 'recording' && phase !== 'transcribing') return
@@ -297,7 +414,8 @@ export function ComposerVoiceBar({
       if (e.key === 'Escape') {
         e.preventDefault()
         e.stopPropagation()
-        void cancelVoiceCapture()
+        void cancelVoiceCaptureRef.current()
+        if (sessionId) releaseComposerControl(sessionId)
         textareaRef.current?.focus()
         return
       }
@@ -323,7 +441,7 @@ export function ComposerVoiceBar({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [phase, textareaRef, cancelVoiceCapture])
+  }, [phase, sessionId, textareaRef])
 
   if (!sessionId) return null
 
@@ -415,6 +533,7 @@ export function ComposerVoiceBar({
             data-voice-cancel-btn
             onClick={() => {
               void cancelVoiceCapture()
+              releaseComposerControl(sessionId)
               textareaRef.current?.focus()
             }}
           >
@@ -455,6 +574,7 @@ export function ComposerVoiceBar({
           data-voice-cancel-btn
           onClick={() => {
             void cancelVoiceCapture()
+            releaseComposerControl(sessionId)
             textareaRef.current?.focus()
           }}
         >

@@ -17,6 +17,7 @@ import { Button } from '@/components/ui/button'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 const UNASSIGNED = '__unassigned__'
 
@@ -63,6 +64,8 @@ export function GroupTaskDetailPane({
   const cancellingTitleRef = useRef(false)
   const [editingDoneMeans, setEditingDoneMeans] = useState(false)
   const [doneMeansDraft, setDoneMeansDraft] = useState(task.done_means ?? '')
+  const doneMeansRef = useRef<HTMLTextAreaElement | null>(null)
+  const commentInputRef = useRef<HTMLInputElement | null>(null)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [commentBody, setCommentBody] = useState('')
@@ -350,23 +353,33 @@ export function GroupTaskDetailPane({
           </div>
           {editingDoneMeans ? (
             <div className="flex flex-col gap-1.5">
-              <textarea
-                autoFocus
-                rows={3}
-                data-task-done-means-input
-                value={doneMeansDraft}
-                onChange={(e) => setDoneMeansDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Escape') {
-                    e.preventDefault()
-                    e.stopPropagation()
-                    e.nativeEvent.stopPropagation?.()
-                    setDoneMeansDraft(task.done_means ?? '')
-                    setEditingDoneMeans(false)
-                  }
-                }}
-                className="w-full rounded-[var(--r-xs)] bg-surface p-2 text-[12px] text-ink ring-1 ring-line outline-none focus:ring-[var(--accent)]"
-              />
+              <div className="relative">
+                <textarea
+                  ref={doneMeansRef}
+                  autoFocus
+                  rows={3}
+                  data-task-done-means-input
+                  value={doneMeansDraft}
+                  onChange={(e) => setDoneMeansDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      e.nativeEvent.stopPropagation?.()
+                      setDoneMeansDraft(task.done_means ?? '')
+                      setEditingDoneMeans(false)
+                    }
+                  }}
+                  className="w-full rounded-[var(--r-xs)] bg-surface p-2 pb-8 text-[12px] text-ink ring-1 ring-line outline-none focus:ring-[var(--accent)]"
+                />
+                <VoiceDictationControl
+                  id={`group-task-done-means-${task.task_id}`}
+                  variant="compact-inline"
+                  value={doneMeansDraft}
+                  onChange={setDoneMeansDraft}
+                  inputRef={doneMeansRef}
+                />
+              </div>
               <div className="flex justify-end gap-1.5">
                 <Button size="xs" variant="ghost" onClick={() => setEditingDoneMeans(false)}>
                   {t('common.cancel')}
@@ -529,13 +542,23 @@ export function GroupTaskDetailPane({
           </div>
         )}
         <div className="flex items-center gap-1.5">
-          <Input
-            data-task-comment-input
-            value={commentBody}
-            onChange={(e) => setCommentBody(e.target.value)}
-            placeholder={t('group.commentPlaceholder')}
-            className="h-7 flex-1 text-[12px]"
-          />
+          <div className="relative flex-1">
+            <Input
+              ref={commentInputRef}
+              data-task-comment-input
+              value={commentBody}
+              onChange={(e) => setCommentBody(e.target.value)}
+              placeholder={t('group.commentPlaceholder')}
+              className="h-7 flex-1 pr-8 text-[12px]"
+            />
+            <VoiceDictationControl
+              id={`group-task-comment-${task.task_id}`}
+              variant="compact-inline"
+              value={commentBody}
+              onChange={setCommentBody}
+              inputRef={commentInputRef}
+            />
+          </div>
           <Button
             size="xs"
             variant="ink"

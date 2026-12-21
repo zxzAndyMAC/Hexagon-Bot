@@ -1,9 +1,10 @@
 // Bot Detail Tab 1: Identity & Soul Markdown Editor + AI Polish preview.
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Bot } from '@hexagon/protocol-ts'
+import type { Bot, PersonaOverlay } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { toastOk } from '@/toast'
+import { normalizePersonaOverlay, validatePersonaStyleMarkdown } from '@/lib/hiringHelpers'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
 import { Icon } from '@/components/Icon'
@@ -13,6 +14,8 @@ import { Dot } from '@/components/ui/dot'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Field, Input, Textarea } from '@/components/ui/input'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
+import { PersonaToggleControl } from '@/components/hiring/PersonaToggleControl'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
   const { t } = useTranslation()
@@ -20,17 +23,23 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const soulPolishPreview = useAppStore((s) => s.soulPolishPreview)
   const saveBotIdentityAndSoul = useAppStore((s) => s.saveBotIdentityAndSoul)
+  const updateBotPersona = useAppStore((s) => s.updateBotPersona)
   const polishBotSoul = useAppStore((s) => s.polishBotSoul)
   const clearSoulPolishPreview = useAppStore((s) => s.clearSoulPolishPreview)
 
+  const soulTextareaRef = useRef<HTMLTextAreaElement | null>(null)
   const [nameDraft, setNameDraft] = useState(bot.display_name)
   const [soulDraft, setSoulDraft] = useState(bot.soul.markdown)
-  const [syncedBotKey, setSyncedBotKey] = useState(`${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}`)
-  const botSyncKey = `${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}`
+  const [personaDraft, setPersonaDraft] = useState<PersonaOverlay>(() => normalizePersonaOverlay(bot.persona))
+  const [personaSaving, setPersonaSaving] = useState(false)
+  const personaSyncSig = `${bot.persona?.persona_rev ?? 0}:${bot.persona?.enabled ?? false}:${bot.persona?.calm_mode ?? false}:${bot.persona?.style_markdown ?? ''}`
+  const [syncedBotKey, setSyncedBotKey] = useState(`${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}:${personaSyncSig}`)
+  const botSyncKey = `${bot.bot_id}:${bot.soul.soul_rev}:${bot.display_name}:${bot.soul.markdown}:${personaSyncSig}`
   if (botSyncKey !== syncedBotKey) {
     setSyncedBotKey(botSyncKey)
     setNameDraft(bot.display_name)
     setSoulDraft(bot.soul.markdown)
+    setPersonaDraft(normalizePersonaOverlay(bot.persona))
   }
 
   const primaryRoute = useMemo(
@@ -96,12 +105,22 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
           />
         </Field>
         <Field label={t('bots.soulLabel')}>
-          <Textarea
-            rows={8}
-            className="font-mono text-[12.5px]"
-            value={soulDraft}
-            onChange={(e) => setSoulDraft(e.target.value)}
-          />
+          <div className="relative">
+            <Textarea
+              ref={soulTextareaRef}
+              rows={8}
+              className="pb-8 font-mono text-[12.5px]"
+              value={soulDraft}
+              onChange={(e) => setSoulDraft(e.target.value)}
+            />
+            <VoiceDictationControl
+              id={`bot-soul-${bot.bot_id}`}
+              variant="compact-inline"
+              value={soulDraft}
+              onChange={setSoulDraft}
+              inputRef={soulTextareaRef}
+            />
+          </div>
         </Field>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -137,6 +156,43 @@ export function BotIdentitySoulTab({ bot }: { bot: Bot }) {
           >
             {t('bots.saveSoul')}
           </Button>
+        </div>
+
+        {/* Orthogonal PersonaOverlay Settings (CAS expected_persona_rev) */}
+        <div className="flex flex-col gap-2 border-t border-line-soft/70 pt-3">
+          <PersonaToggleControl
+            idPrefix={`bot-detail-${bot.bot_id}`}
+            value={personaDraft}
+            onChange={setPersonaDraft}
+            disabled={personaSaving}
+          />
+          <div className="flex justify-end">
+            <Button
+              size="xs"
+              variant="default"
+              loading={personaSaving}
+              data-bot-save-persona-btn={bot.bot_id}
+              disabled={
+                personaSaving ||
+                (Boolean(personaDraft.enabled) && !validatePersonaStyleMarkdown(personaDraft.style_markdown ?? '').ok)
+              }
+              onClick={async () => {
+                setPersonaSaving(true)
+                try {
+                  const updated = await updateBotPersona({
+                    botId: bot.bot_id,
+                    expectedPersonaRev: bot.persona?.persona_rev ?? 0,
+                    persona: personaDraft,
+                  })
+                  if (updated) toastOk(t('common.saved'))
+                } finally {
+                  setPersonaSaving(false)
+                }
+              }}
+            >
+              {t('persona.savePersonaBtn')}
+            </Button>
+          </div>
         </div>
 
         {soulPolishPreview && soulPolishPreview.bot_id === bot.bot_id && (

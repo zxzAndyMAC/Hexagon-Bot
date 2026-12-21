@@ -29,6 +29,8 @@ import { ChatComposer } from '@/components/chat/ChatComposer'
 import { ScrollToBottomPill } from '@/components/chat/ScrollToBottomPill'
 import { SplitChatPane } from '@/components/chat/SplitChatPane'
 import { ProposedPlanCard } from '@/components/chat/ProposedPlanCard'
+import { HiringSuggestionCard } from '@/components/hiring/HiringSuggestionCard'
+import { detectPassiveHiringSuggestion } from '@/lib/hiringHelpers'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
 
 type ComposerPopover = 'target' | 'workspace' | 'backend' | null
@@ -80,6 +82,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const forkSession = useAppStore((s) => s.forkSession)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
   const reviewProposedPlan = useAppStore((s) => s.reviewProposedPlan)
+  const openHiringWithContext = useAppStore((s) => s.openHiringWithContext)
+  const dismissHiringSuggestion = useAppStore((s) => s.dismissHiringSuggestion)
+  const dismissedHiringSuggestionsBySession = useAppStore((s) => s.dismissedHiringSuggestionsBySession)
   const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
 
   const splitLayout = useAppStore((s) => s.splitLayout)
@@ -551,6 +556,26 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   ))}
                 </div>
               )}
+
+              {activeSessionId &&
+                !dismissedHiringSuggestionsBySession[activeSessionId] &&
+                (() => {
+                  const suggestion = detectPassiveHiringSuggestion(entries)
+                  if (!suggestion) return null
+                  return (
+                    <HiringSuggestionCard
+                      suggestion={suggestion}
+                      onStartInterview={() =>
+                        openHiringWithContext({
+                          roleIntent: suggestion.roleIntent,
+                          workspaceScopeId: workspace.kind !== 'unbound' ? workspace.scope_id : null,
+                          targetGroupId: activeGroup?.group_id ?? null,
+                        })
+                      }
+                      onDismiss={() => dismissHiringSuggestion(activeSessionId)}
+                    />
+                  )
+                })()}
 
               {inlineError && (
                 <div className="mt-4">

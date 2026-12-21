@@ -123,8 +123,9 @@ import {
   type StreamSubscriptionHandle,
 } from './transport'
 import { SIDEBAR_DEFAULT_WIDTH, SIDECAR_DEFAULT_WIDTH } from './layout'
+import { abortActiveDictationControl } from './stores/dictationMutex'
 
-export type MainView = 'chat' | 'needs-you' | 'projects' | 'bots' | 'usage'
+export type MainView = 'chat' | 'needs-you' | 'projects' | 'bots' | 'hiring' | 'usage'
 
 export interface Toast {
   id: number
@@ -874,6 +875,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetSettingsOpsTransient()
       get().resetSlashCommandsTransient()
       await get().resetVoiceTransient()
+      await get().resetHiringTransient()
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
       get().resetAdeP0Transient()
@@ -1248,6 +1250,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetWorkbenchTransient()
       get().revokeAllMediaUrls()
       await get().resetVoiceTransient()
+      await get().resetHiringTransient()
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
       get().resetAdeP0Transient()
@@ -1257,6 +1260,7 @@ export const useAppStore = create<AppState>((set, get) => {
     clearHostAlert: () => set({ hostAlert: null }),
 
   setActiveView: (activeView) => {
+    void abortActiveDictationControl()
     set((s) => ({
       activeView,
       toasts: s.toasts.filter((x) => x.tone !== 'err'),

@@ -4,7 +4,14 @@
 // - `listen('hex://navigate' | 'hex://attachments' | 'hex://media-batch-started')` BEFORE `hex_events_ready({})`
 // - `hex_notification_context` omits undefined booleans (NEVER passes `null` for muteTurn / muteNeedsYou)
 // - `hex://media-batch-started` consumes ONLY `batch_id` (zero raw paths)
-import type { SessionId, SttEngineId, VoiceTranscriptionResult } from '@hexagon/protocol-ts'
+import {
+  MAX_VOICE_TTS_EVENT_BYTES,
+  type SessionId,
+  type SpeechCredentialProvider,
+  type SpeechDiagnosticCode,
+  type SttEngineId,
+  type VoiceTranscriptionResult,
+} from '@hexagon/protocol-ts'
 import {
   normalizeProtocolError,
   ProtocolErrorException,
@@ -30,13 +37,20 @@ import {
   type ExportArtifactResult,
   type RestartDaemonResult,
   type ShellPathStatus,
+  type SpeechEnrollArgs,
+  type SpeechEnrollResult,
   type SystemPermissionKind,
   type SystemPermissionRow,
   type ThirdPartyNotices,
+  type VoiceBargeInInterruptAck,
+  type VoiceBargeInInterruptArgs,
   type VoiceCaptureStarted,
   type VoiceLevelEvent,
   type VoiceLevelHandler,
   type VoiceStopAndTranscribeArgs,
+  type VoiceTtsPlaybackState,
+  type VoiceTtsStateEvent,
+  type VoiceTtsStateHandler,
 } from './client'
 import type { TauriBridge, TauriUnlistenFn } from './tauriTransport'
 
@@ -51,6 +65,67 @@ const VALID_STT_ENGINES = new Set<SttEngineId>([
   'open_ai_transcribe',
   'doubao_asr',
 ])
+const VALID_TTS_PLAYBACK_STATES = new Set<VoiceTtsPlaybackState>([
+  'idle',
+  'playing',
+  'interrupted',
+  'completed',
+  'fallback_local',
+  'error',
+])
+const VALID_SPEECH_PROVIDERS = new Set<SpeechCredentialProvider>([
+  'doubao_speech',
+  'groq_stt',
+  'bailian_asr',
+  'open_ai_speech',
+  'eleven_labs',
+])
+
+function isVoiceBargeInAck(v: unknown): v is VoiceBargeInInterruptAck {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.interrupted === 'boolean' &&
+    typeof v.session_id === 'string' &&
+    typeof v.utterance_seq === 'number' &&
+    Number.isFinite(v.utterance_seq)
+  )
+}
+
+function isVoiceTtsStateEvent(v: unknown): v is VoiceTtsStateEvent {
+  if (!isRecord(v)) return false
+  if (
+    typeof v.session_id !== 'string' ||
+    typeof v.utterance_seq !== 'number' ||
+    !Number.isFinite(v.utterance_seq) ||
+    typeof v.state !== 'string' ||
+    !VALID_TTS_PLAYBACK_STATES.has(v.state as VoiceTtsPlaybackState) ||
+    typeof v.speaking !== 'boolean' ||
+    typeof v.buffered_ms !== 'number' ||
+    !Number.isFinite(v.buffered_ms)
+  ) {
+    return false
+  }
+  // Enforce < 256 B metadata-only contract (zero PCM payloads in WebView JS).
+  if ('pcm_base64' in v || 'audio' in v || 'bytes' in v) return false
+  try {
+    if (JSON.stringify(v).length >= MAX_VOICE_TTS_EVENT_BYTES) return false
+  } catch {
+    return false
+  }
+  return v.diagnostic_code === undefined || v.diagnostic_code === null || typeof v.diagnostic_code === 'string'
+}
+
+function isSpeechEnrollResult(v: unknown): v is SpeechEnrollResult {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.credential_receipt_id === 'string' &&
+    v.credential_receipt_id.length > 0 &&
+    typeof v.provider === 'string' &&
+    VALID_SPEECH_PROVIDERS.has(v.provider as SpeechCredentialProvider) &&
+    typeof v.fingerprint_redacted === 'string' &&
+    v.fingerprint_redacted.length > 0
+  )
+}
 
 function isVoiceCaptureStarted(v: unknown): v is VoiceCaptureStarted {
   if (!isRecord(v)) return false
@@ -767,6 +842,122 @@ export class TauriDesktopBridge {
     return () => {
       this.activeVoiceUnsubscribers.delete(cleanup)
       cleanup()
+    }
+  }
+
+  async startInterviewVoiceCapture(): Promise<VoiceCaptureStarted> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_voice_start_interview_capture', {})
+      if (!isVoiceCaptureStarted(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_voice_start_interview_capture',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        started: res.started,
+        sample_rate_hz: res.sample_rate_hz,
+        max_duration_ms: res.max_duration_ms,
+      }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async bargeInInterruptVoice(args: VoiceBargeInInterruptArgs): Promise<VoiceBargeInInterruptAck> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_voice_barge_in_interrupt', {
+        sessionId: args.sessionId,
+        utteranceSeq: args.utteranceSeq,
+      })
+      if (!isVoiceBargeInAck(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_voice_barge_in_interrupt',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        interrupted: res.interrupted,
+        session_id: res.session_id,
+        utterance_seq: res.utterance_seq,
+      }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async subscribeVoiceTtsState(handler: VoiceTtsStateHandler): Promise<() => void> {
+    const bridge = await this.getBridge()
+    let active = true
+    let unlisten: TauriUnlistenFn | null = null
+    const cleanup = () => {
+      active = false
+      if (unlisten) {
+        const fn = unlisten
+        unlisten = null
+        fn()
+      }
+    }
+    const [res] = await Promise.allSettled([
+      bridge.listen<VoiceTtsStateEvent>('hex://voice-tts-state', (ev) => {
+        if (!active || this.disposed) return
+        if (isVoiceTtsStateEvent(ev?.payload)) {
+          handler({
+            session_id: ev.payload.session_id,
+            utterance_seq: ev.payload.utterance_seq,
+            state: ev.payload.state,
+            speaking: ev.payload.speaking,
+            buffered_ms: ev.payload.buffered_ms,
+            diagnostic_code: (ev.payload.diagnostic_code ?? null) as SpeechDiagnosticCode | null,
+          })
+        }
+      }),
+    ])
+    if (res.status === 'fulfilled') {
+      unlisten = res.value
+    } else {
+      cleanup()
+      throw new ProtocolErrorException(normalizeProtocolError(res.reason))
+    }
+    if (!active || this.disposed) {
+      cleanup()
+      return () => {}
+    }
+    this.activeVoiceUnsubscribers.add(cleanup)
+    return () => {
+      this.activeVoiceUnsubscribers.delete(cleanup)
+      cleanup()
+    }
+  }
+
+  async enrollSpeechCredential(args: SpeechEnrollArgs): Promise<SpeechEnrollResult> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_speech_enroll_credential', {
+        provider: args.provider,
+        challengeId: args.challengeId,
+      })
+      if (!isSpeechEnrollResult(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed receipt returned from hex_speech_enroll_credential',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        credential_receipt_id: res.credential_receipt_id,
+        provider: res.provider,
+        fingerprint_redacted: res.fingerprint_redacted,
+      }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
     }
   }
 

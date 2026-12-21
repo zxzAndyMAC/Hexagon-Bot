@@ -16,6 +16,7 @@ import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import { InlineError } from '@/components/ui/inline-error'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 export function ComposeAssembleBar() {
   const { t } = useTranslation()
@@ -40,6 +41,7 @@ export function ComposeAssembleBar() {
   const [selectedDraftBotIdx, setSelectedDraftBotIdx] = useState(0)
   const [syncedDraftId, setSyncedDraftId] = useState<string | undefined>(composeDraft?.draft_id)
   const composeInputRef = useRef<HTMLInputElement>(null)
+  const draftSoulRef = useRef<HTMLTextAreaElement>(null)
 
   if (composeDraft?.draft_id !== syncedDraftId) {
     setSyncedDraftId(composeDraft?.draft_id)
@@ -139,7 +141,7 @@ export function ComposeAssembleBar() {
           handleComposeSubmit()
         }}
       >
-        <div className="min-w-[260px] flex-1">
+        <div className="relative min-w-[260px] flex-1">
           <Input
             id="ai-compose-input"
             ref={composeInputRef}
@@ -149,7 +151,28 @@ export function ComposeAssembleBar() {
             placeholder={t('bots.composePlaceholder')}
             aria-label={t('bots.composePlaceholder')}
             leading={<Icon name="sparkle" size={14} className="text-ink-2" />}
-            trailing={<ShortcutKbd binding={bindingFor('aiCreateBotOrGroup')} />}
+            trailing={
+              <div className="flex items-center gap-1">
+                <VoiceDictationControl
+                  id="compose-assemble-prompt"
+                  variant="inline-bar"
+                  slot="trigger"
+                  value={composePrompt}
+                  onChange={setComposePrompt}
+                  inputRef={composeInputRef}
+                />
+                <ShortcutKbd binding={bindingFor('aiCreateBotOrGroup')} />
+              </div>
+            }
+          />
+          <VoiceDictationControl
+            id="compose-assemble-prompt"
+            variant="inline-bar"
+            slot="bar"
+            value={composePrompt}
+            onChange={setComposePrompt}
+            inputRef={composeInputRef}
+            className="mt-1"
           />
         </div>
         <Segmented
@@ -405,19 +428,34 @@ export function ComposeAssembleBar() {
                 />
               </Field>
               <Field label={t('bots.soulLabel')}>
-                <Textarea
-                  rows={3}
-                  data-compose-draft-soul
-                  value={activeDraftBot.soul_markdown}
-                  onChange={(e) => {
-                    const nextBots = [...composeDraft.bots]
-                    nextBots[activeDraftBotIdx] = {
-                      ...nextBots[activeDraftBotIdx],
-                      soul_markdown: e.target.value,
-                    }
-                    updateComposeDraft({ ...composeDraft, bots: nextBots })
-                  }}
-                />
+                <div className="relative">
+                  <Textarea
+                    ref={draftSoulRef}
+                    rows={3}
+                    data-compose-draft-soul
+                    value={activeDraftBot.soul_markdown}
+                    className="pb-8"
+                    onChange={(e) => {
+                      const nextBots = [...composeDraft.bots]
+                      nextBots[activeDraftBotIdx] = {
+                        ...nextBots[activeDraftBotIdx],
+                        soul_markdown: e.target.value,
+                      }
+                      updateComposeDraft({ ...composeDraft, bots: nextBots })
+                    }}
+                  />
+                  <VoiceDictationControl
+                    id="compose-draft-soul"
+                    variant="compact-inline"
+                    value={activeDraftBot.soul_markdown}
+                    onChange={(next) => {
+                      const nextBots = [...composeDraft.bots]
+                      nextBots[activeDraftBotIdx] = { ...nextBots[activeDraftBotIdx], soul_markdown: next }
+                      updateComposeDraft({ ...composeDraft, bots: nextBots })
+                    }}
+                    inputRef={draftSoulRef}
+                  />
+                </div>
               </Field>
             </div>
           )}
