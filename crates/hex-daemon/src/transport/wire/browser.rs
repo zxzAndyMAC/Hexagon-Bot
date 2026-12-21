@@ -81,12 +81,104 @@ pub(in crate::transport) struct Browser {
     // verification, a CDP command or a cleanup receipt under this lock.
     launch: Arc<Launch>,
     slot: Mutex<Slot>,
+    // Isolated dev-egress session pool (separate from legacy public browser).
+    dev_sessions: Mutex<std::collections::HashMap<SessionId, DevActive>>,
     // The UI concurrently reads status-driven chunks, summary and diagnostics.
     // These observations share one mutable CDP link. Serialize them with
     // each other, but never queue them behind a page load or a write.
     readers: Mutex<()>,
     // Observers never hold the CDP write lease or wait for a page load.
     view: Mutex<std::collections::HashMap<SessionId, (SafeU64, Owner, BrowserStatusEvent)>>,
+}
+
+struct DevActive {
+    scope: WorkspaceScopeId,
+    generation: String,
+    session: br::BrowserSession,
+}
+
+struct VerifiedDevSocket(std::net::SocketAddr);
+impl br::DevSocket for VerifiedDevSocket {
+    fn direct_peer(&self) -> Option<std::net::SocketAddr> {
+        Some(self.0)
+    }
+    fn submit(&mut self, _hop: br::DevHop, _url: &str) -> std::result::Result<(), B> {
+        Ok(())
+    }
+}
+
+struct DaemonDevConnector {
+    proc_host: Arc<crate::pty::proc_host::ManagedProcHost>,
+    control_ports: std::collections::HashSet<u16>,
+    human_grants: std::collections::HashMap<(SessionId, u16), u64>,
+}
+
+impl br::DevConnector for DaemonDevConnector {
+    type Socket = VerifiedDevSocket;
+    fn grant(&self, session: hex_core::SessionId, origin: &str) -> Option<br::DevGrant> {
+        let port = parse_dev_origin_port(origin)?;
+        if self.control_ports.contains(&port) {
+            return Some(br::DevGrant::Control);
+        }
+        let sid = SessionId::new(session.to_string());
+        if let Some((_, _, owner_gen)) = self.proc_host.owned_port_grant(&sid, port) {
+            return Some(br::DevGrant::Owned(session, owner_gen));
+        }
+        let human_gen = self.human_grants.get(&(sid, port)).copied()?;
+        Some(br::DevGrant::Human(session, human_gen))
+    }
+    fn resolve_all(&self, host: &str) -> std::result::Result<Vec<std::net::IpAddr>, B> {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        match host {
+            "localhost" | "127.0.0.1" => Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+            "[::1]" | "::1" => Ok(vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]),
+            _ => Err(B::Denied),
+        }
+    }
+    fn connect_direct(
+        &mut self,
+        address: std::net::SocketAddr,
+    ) -> std::result::Result<Self::Socket, B> {
+        Ok(VerifiedDevSocket(address))
+    }
+}
+
+fn parse_dev_origin_port(origin: &str) -> Option<u16> {
+    let host_port = origin.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    host_port
+        .rsplit_once(':')?
+        .1
+        .parse()
+        .ok()
+        .filter(|&p| p > 0)
+}
+
+fn parse_dev_origins(raw: &str) -> Option<(String, Option<String>)> {
+    let (scheme, rest) = raw.split_once("://")?;
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    let _ = parse_dev_origin_port(raw)?;
+    let origin = format!("{scheme}://{host_port}");
+    let ws = match scheme {
+        "http" => Some(format!("ws://{host_port}")),
+        "https" => Some(format!("wss://{host_port}")),
+        _ => None,
+    };
+    Some((origin, ws))
+}
+
+fn parse_scroll_delta(text: Option<&str>) -> Result<(f64, f64)> {
+    let Some(raw) = text.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((0.0, 240.0));
+    };
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw)
+        && let (Some(dx), Some(dy)) = (v["dx"].as_f64(), v["dy"].as_f64())
+    {
+        return Ok((dx, dy));
+    }
+    let (a, b) = raw.split_once(',').ok_or(Error::Invalid)?;
+    let dx = a.trim().parse::<f64>().map_err(|_| Error::Invalid)?;
+    let dy = b.trim().parse::<f64>().map_err(|_| Error::Invalid)?;
+    Ok((dx, dy))
 }
 #[derive(Default)]
 struct Launch {
@@ -413,7 +505,47 @@ impl Browser {
             self.launch.changed.notify_all();
         }
     }
+    pub(super) fn revoke_dev_session(&self, session_id: &SessionId) {
+        let removed = self
+            .dev_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session_id));
+        if let Some(mut entry) = removed {
+            let _ = entry.session.close();
+        }
+    }
+    pub(super) fn revoke_dev_workspace(&self, id: &WorkspaceScopeId, generation: &str) {
+        let to_close: Vec<DevActive> = self
+            .dev_sessions
+            .lock()
+            .ok()
+            .map(|mut map| {
+                let keys: Vec<SessionId> = map
+                    .iter()
+                    .filter(|(_, v)| &v.scope == id && v.generation == generation)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+            })
+            .unwrap_or_default();
+        for mut entry in to_close {
+            let _ = entry.session.close();
+        }
+    }
+    pub(super) fn revoke_all_dev_sessions(&self) {
+        let to_close: Vec<DevActive> = self
+            .dev_sessions
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for mut entry in to_close {
+            let _ = entry.session.close();
+        }
+    }
     pub(super) fn revoke(&self, id: &WorkspaceScopeId, generation: &str) -> Result<()> {
+        self.revoke_dev_workspace(id, generation);
         let deadline = Instant::now() + CLOSE_BUDGET;
         let state = self.launch.state.lock().map_err(|_| Error::Stopped)?;
         if let Some(o) = &state.opening {
@@ -438,6 +570,7 @@ impl Browser {
 }
 impl Drop for Browser {
     fn drop(&mut self) {
+        self.revoke_all_dev_sessions();
         if let Ok(mut slot) = self.slot.lock()
             && slot.active.is_some()
         {
@@ -990,6 +1123,325 @@ impl Kernel {
             }
         }
         Ok(R::BrowserDiagnostics { diagnostics })
+    }
+
+    fn dev_session_binding(&self, session_id: &SessionId) -> Result<(WorkspaceScopeId, String)> {
+        let sid = session_id.clone();
+        self.store.db.call(move |db| {
+            let summary = SessionSummary::get(db, &sid)?;
+            require(!summary.archived)?;
+            workspace::check(db, &summary)?;
+            let scope = summary.workspace.scope_id().cloned().ok_or(Error::Denied)?;
+            let generation = workspace::generation(db, &scope)?;
+            Ok((scope, generation))
+        })
+    }
+
+    pub(super) fn dev_browser_open(&self, session_id: &SessionId, url: &str) -> Result<()> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let (origin, ws_origin) = parse_dev_origins(url).ok_or(Error::Denied)?;
+        let stale = {
+            let mut sessions = self
+                .resources
+                .browser
+                .dev_sessions
+                .lock()
+                .map_err(|_| Error::Stopped)?;
+            let mismatch = sessions
+                .get(session_id)
+                .is_some_and(|e| e.scope != scope || e.generation != generation);
+            if mismatch {
+                sessions.remove(session_id)
+            } else {
+                if let Some(entry) = sessions.get_mut(session_id) {
+                    entry.session.register_dev_origin(&origin).map_err(map)?;
+                    if let Some(ref ws) = ws_origin {
+                        let _ = entry.session.register_dev_origin(ws);
+                    }
+                    return entry.session.navigate_dev(url).map_err(map);
+                }
+                None
+            }
+        };
+        if let Some(mut old) = stale {
+            let _ = old.session.close();
+        }
+        let connector = DaemonDevConnector {
+            proc_host: Arc::clone(crate::pty::proc_host::ManagedProcHost::global()),
+            control_ports: self
+                .host
+                .dev_browser_control_ports
+                .iter()
+                .copied()
+                .collect(),
+            human_grants: self
+                .host
+                .dev_browser_human_grants
+                .iter()
+                .map(|(s, p, g)| ((s.clone(), *p), *g))
+                .collect(),
+        };
+        let core_sid = core(session_id)?;
+        let proxy = br::DevProxy::start(core_sid, connector).map_err(map)?;
+        proxy.register_origin(&origin).map_err(map)?;
+        if let Some(ref ws) = ws_origin {
+            let _ = proxy.register_origin(ws);
+        }
+        let mut session = if let Some(factory) = &self.host.dev_browser_transport {
+            let transport = factory(proxy.port()).map_err(map)?;
+            br::BrowserSession::open_dev_with_transport(
+                core_sid,
+                proxy,
+                transport,
+                hex_core::SecretRedactor::new(),
+                &br::OpenCancel::default(),
+            )
+            .map_err(map)?
+        } else {
+            let driver = {
+                let mut slot = self
+                    .resources
+                    .browser
+                    .slot
+                    .lock()
+                    .map_err(|_| Error::Stopped)?;
+                slot.finish_verification();
+                slot.driver
+                    .clone()
+                    .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?
+            };
+            driver
+                .open_dev(
+                    core_sid,
+                    proxy,
+                    hex_core::SecretRedactor::new(),
+                    &br::OpenCancel::default(),
+                )
+                .map_err(map)?
+        };
+        session.navigate_dev(url).map_err(map)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if let Some(mut replaced) = sessions.insert(
+            session_id.clone(),
+            DevActive {
+                scope,
+                generation,
+                session,
+            },
+        ) {
+            let _ = replaced.session.close();
+        }
+        Ok(())
+    }
+
+    pub(super) fn dev_browser_navigate(
+        &self,
+        session_id: &SessionId,
+        action: &str,
+        url: Option<&str>,
+    ) -> Result<()> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if sessions
+            .get(session_id)
+            .is_some_and(|e| e.scope != scope || e.generation != generation)
+        {
+            if let Some(mut old) = sessions.remove(session_id) {
+                let _ = old.session.close();
+            }
+            return Err(Error::Denied);
+        }
+        let entry = sessions
+            .get_mut(session_id)
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
+        match action {
+            "goto" => {
+                let target = url.ok_or(Error::Invalid)?;
+                let (origin, ws_origin) = parse_dev_origins(target).ok_or(Error::Denied)?;
+                entry.session.register_dev_origin(&origin).map_err(map)?;
+                if let Some(ref ws) = ws_origin {
+                    let _ = entry.session.register_dev_origin(ws);
+                }
+                entry.session.navigate_dev(target).map_err(map)
+            }
+            "back" => entry.session.go_back().map_err(map),
+            "forward" => entry.session.go_forward().map_err(map),
+            "reload" => entry.session.reload().map_err(map),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub(super) fn dev_browser_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<turns::live::tools::browser_tools::BrowserSnapshotSummary> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if sessions
+            .get(session_id)
+            .is_some_and(|e| e.scope != scope || e.generation != generation)
+        {
+            if let Some(mut old) = sessions.remove(session_id) {
+                let _ = old.session.close();
+            }
+            return Err(Error::Denied);
+        }
+        let entry = sessions
+            .get_mut(session_id)
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
+        let snap = entry.session.dom_snapshot().map_err(map)?;
+        let dom_summary = snap.to_json_string().map_err(map)?;
+        let element_refs = snap.nodes.iter().map(|n| n.ref_id.clone()).collect();
+        Ok(turns::live::tools::browser_tools::BrowserSnapshotSummary {
+            url: snap.url,
+            title: snap.title,
+            dom_summary,
+            element_refs,
+        })
+    }
+
+    pub(super) fn dev_browser_interact(
+        &self,
+        session_id: &SessionId,
+        action: &str,
+        element_ref: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<turns::live::tools::browser_tools::BrowserInteractResult> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if sessions
+            .get(session_id)
+            .is_some_and(|e| e.scope != scope || e.generation != generation)
+        {
+            if let Some(mut old) = sessions.remove(session_id) {
+                let _ = old.session.close();
+            }
+            return Err(Error::Denied);
+        }
+        let entry = sessions
+            .get_mut(session_id)
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
+        let draft_annotation = match action {
+            "click" => {
+                let r = element_ref.ok_or(Error::Invalid)?;
+                entry.session.click_ref(r).map_err(map)?;
+                None
+            }
+            "type" => {
+                let r = element_ref.ok_or(Error::Invalid)?;
+                let t = text.ok_or(Error::Invalid)?;
+                entry.session.type_ref(r, t).map_err(map)?;
+                None
+            }
+            "scroll" => {
+                let (dx, dy) = parse_scroll_delta(text)?;
+                entry.session.scroll_by(dx, dy).map_err(map)?;
+                None
+            }
+            "annotate_draft" => {
+                if let Some(r) = element_ref {
+                    entry.session.validate_ref(r).map_err(map)?;
+                }
+                Some(text.unwrap_or_default().to_owned())
+            }
+            _ => return Err(Error::Invalid),
+        };
+        Ok(turns::live::tools::browser_tools::BrowserInteractResult {
+            action: action.to_owned(),
+            element_ref: element_ref.map(str::to_owned),
+            draft_annotation,
+        })
+    }
+
+    pub(super) fn dev_browser_diagnostics(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<serde_json::Value>> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if sessions
+            .get(session_id)
+            .is_some_and(|e| e.scope != scope || e.generation != generation)
+        {
+            if let Some(mut old) = sessions.remove(session_id) {
+                let _ = old.session.close();
+            }
+            return Err(Error::Denied);
+        }
+        let Some(entry) = sessions.get(session_id) else {
+            return Ok(None);
+        };
+        entry.session.check_ready(&core(session_id)?).map_err(map)?;
+        let d = entry.session.diagnostics().map_err(map)?;
+        let trust = ContentTrust::UntrustedWebContent;
+        let console = d
+            .console
+            .into_iter()
+            .map(|e| -> Result<BrowserConsoleEntry> {
+                Ok(BrowserConsoleEntry {
+                    trust,
+                    level: e.level,
+                    text: e.text,
+                    source: match e.source {
+                        br::ConsoleSource::BrowserLog => BrowserConsoleSource::BrowserLog,
+                        br::ConsoleSource::ConsoleApi => BrowserConsoleSource::ConsoleApi,
+                    },
+                    category: e.category,
+                    timestamp_ms: safe(e.timestamp_ms)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let network = d
+            .network
+            .into_iter()
+            .map(|e| -> Result<BrowserNetworkEntry> {
+                Ok(BrowserNetworkEntry {
+                    trust,
+                    request_id: e.request_id,
+                    method: e.method,
+                    origin: e.url,
+                    status: e.status,
+                    mime: e.mime,
+                    elapsed_ms: e.elapsed_ms.map(safe).transpose()?,
+                    failed_error: e.failed_error,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let diagnostics = BrowserDiagnosticsSnapshot {
+            session_id: session_id.clone(),
+            console,
+            network,
+            console_capacity: 128,
+            network_capacity: 128,
+        };
+        Ok(Some(
+            serde_json::to_value(diagnostics).map_err(|_| Error::Invalid)?,
+        ))
     }
 }
 impl Active {
