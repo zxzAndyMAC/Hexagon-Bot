@@ -252,14 +252,76 @@ pub(in crate::transport::wire) fn level(tier: AutonomyTier) -> Level {
     }
 }
 
-fn effective_mode(global: AutonomyTier, mode: SessionPermissionMode) -> Mode {
-    let requested = match mode {
+const MAX_PERMISSION_ANCESTOR_DEPTH: usize = 64;
+
+pub(in crate::transport::wire) fn to_core_mode(mode: SessionPermissionMode) -> Mode {
+    match mode {
         SessionPermissionMode::ReadOnlyPlan => Mode::ReadOnlyPlan,
         SessionPermissionMode::ControlledApproval => Mode::ControlledApproval,
         SessionPermissionMode::WorkspaceAuto => Mode::WorkspaceAuto,
         SessionPermissionMode::FullAutonomy => Mode::FullAutonomy,
+    }
+}
+
+pub(in crate::transport::wire) fn from_core_mode(mode: Mode) -> SessionPermissionMode {
+    match mode {
+        Mode::ReadOnlyPlan => SessionPermissionMode::ReadOnlyPlan,
+        Mode::ControlledApproval => SessionPermissionMode::ControlledApproval,
+        Mode::WorkspaceAuto => SessionPermissionMode::WorkspaceAuto,
+        Mode::FullAutonomy => SessionPermissionMode::FullAutonomy,
+    }
+}
+
+/// Walks the `parent_session_id` ancestor chain recursively with cycle detection,
+/// bounded depth, and fail-closed `ReadOnlyPlan` (`L0`) on cycle, depth overflow,
+/// or missing/deleted ancestor (`INV-ADE-01`).
+pub(in crate::transport::wire) fn parent_effective_permission(
+    db: &Connection,
+    session_id: &SessionId,
+) -> Result<Option<Level>> {
+    let global = level(settings::load(db)?.default_autonomy_tier);
+    let session = SessionSummary::get(db, session_id)?;
+    let Some(first_parent) = session.parent_session_id else {
+        return Ok(None);
     };
-    core::SessionPermissionPolicy::new(level(global), None).effective_mode(requested)
+    let mut visited = BTreeSet::new();
+    visited.insert(session_id.clone());
+    let mut ceiling = Mode::from_autonomy_level(global);
+    let mut cursor = Some(first_parent);
+    let mut depth = 0usize;
+    while let Some(pid) = cursor {
+        if depth >= MAX_PERMISSION_ANCESTOR_DEPTH || !visited.insert(pid.clone()) {
+            return Ok(Some(Level::L0));
+        }
+        depth += 1;
+        let Some(ancestor) = SessionSummary::find(db, &pid)? else {
+            return Ok(Some(Level::L0));
+        };
+        ceiling = ceiling.min(to_core_mode(ancestor.permission_mode));
+        if ceiling == Mode::ReadOnlyPlan {
+            return Ok(Some(Level::L0));
+        }
+        cursor = ancestor.parent_session_id;
+    }
+    Ok(Some(ceiling.to_autonomy_level()))
+}
+
+/// Authoritative recursive effective permission resolver shared by DirectLlm, MCP,
+/// terminal, chunked IDE writes, and approval validation (`INV-ADE-01`).
+pub(in crate::transport::wire) fn effective_session_permission(
+    db: &Connection,
+    session_id: &SessionId,
+) -> Result<Mode> {
+    let global = level(settings::load(db)?.default_autonomy_tier);
+    let session = SessionSummary::get(db, session_id)?;
+    let parent_ceiling = parent_effective_permission(db, session_id)?;
+    Ok(core::SessionPermissionPolicy::new(global, parent_ceiling)
+        .effective_mode(to_core_mode(session.permission_mode)))
+}
+
+#[cfg(test)]
+fn effective_mode(global: AutonomyTier, mode: SessionPermissionMode) -> Mode {
+    core::SessionPermissionPolicy::new(level(global), None).effective_mode(to_core_mode(mode))
 }
 
 fn tier(mode: Mode) -> AutonomyTier {
@@ -275,12 +337,19 @@ pub(in crate::transport::wire) fn effective(
     db: &Connection,
     s: &SessionSummary,
 ) -> Result<AutonomyTier> {
-    Ok(tier(effective_mode(
-        settings::load(db)?.default_autonomy_tier,
-        s.permission_mode,
-    )))
+    Ok(tier(effective_session_permission(db, &s.session_id)?))
 }
 
+pub(super) fn decision_for_session(
+    db: &Connection,
+    s: &SessionSummary,
+    risk: Risk,
+) -> Result<(AutonomyTier, Verdict)> {
+    let mode = effective_session_permission(db, &s.session_id)?;
+    Ok((tier(mode), mode.evaluate_tool_risk(risk, false)))
+}
+
+#[cfg(test)]
 fn decision(
     global: AutonomyTier,
     mode: SessionPermissionMode,
@@ -309,11 +378,7 @@ pub(super) fn request(
     let session = SessionSummary::get(db, &a.session_id)?;
     let bot = Bot::get(db, &a.summary.bot_id)?;
     let (risk, subject) = proposal.check(&session, &bot)?;
-    let (tier, verdict) = decision(
-        settings::load(db)?.default_autonomy_tier,
-        session.permission_mode,
-        risk,
-    );
+    let (tier, verdict) = decision_for_session(db, &session, risk)?;
     require(verdict != Verdict::DenyReadOnlyPlan)?;
     if proposal.operation == "propose_plan" {
         if w3_work::plan_for_turn(db, &a.turn_id)?.is_some() {

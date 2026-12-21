@@ -23,22 +23,35 @@ use hex_protocol::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 const MAX_HUNKS_PER_PATCH: usize = 64;
 
 /// Per-turn shadow checkpoint handle ensuring pre-turn capture runs once before first edit.
+/// When `Host::run` manages the unified turn-boundary checkpoint (`set_host_managed(true)`),
+/// per-call `apply_patch` invocations skip redundant Pre/Post scans (`INV-ADE-21`).
 #[derive(Clone, Default)]
 pub struct TurnShadowTracker {
     inner: Arc<Mutex<Option<(ShadowCheckpointStore, ShadowPreTurnCapture)>>>,
+    host_managed: Arc<AtomicBool>,
 }
 
 impl TurnShadowTracker {
+    pub fn set_host_managed(&self, managed: bool) {
+        self.host_managed.store(managed, Ordering::Release);
+    }
+
     pub fn ensure_pre_turn(
         &self,
         v2_root: &std::path::Path,
         workspace_root: &std::path::Path,
     ) -> std::result::Result<(), String> {
+        if self.host_managed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut guard = self
             .inner
             .lock()
@@ -56,6 +69,9 @@ impl TurnShadowTracker {
     }
 
     pub fn record_post_turn(&self, turn_id: &str) -> std::result::Result<(), String> {
+        if self.host_managed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let guard = self
             .inner
             .lock()
@@ -381,6 +397,22 @@ fn apply_patch_inner(
         .root
         .execute_patch_batch(effective_mode, approval, &redactor, &parsed.ops, &opts)
         .map_err(|e| format!("Atomic batch patch failed: {e}"))?;
+
+    // 2b. Durably record exact post-write file digests into the active turn's `Pending`
+    // shadow record so reopen recovery can distinguish attributed managed writes from
+    // external edits without ever synthesizing attribution on reopen (`INV-ADE-22`).
+    let attributed: Vec<(String, Option<String>)> = committed
+        .applied_files
+        .iter()
+        .map(|f| (f.rel_path.clone(), f.sha256.clone()))
+        .collect();
+    if let Err(err) = super::super::record_turn_shadow_managed_writes(
+        &ctx.rt.store,
+        &ctx.active.turn_id,
+        &attributed,
+    ) {
+        return Err(format!("Failed to persist shadow write attribution: {err}"));
+    }
 
     // 3. Post-write: update Shadow Checkpoint post-state & publish tool receipt.
     ctx.shadow.record_post_turn(ctx.active.turn_id.as_str())?;

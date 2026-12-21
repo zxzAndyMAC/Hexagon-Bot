@@ -1645,8 +1645,8 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             k.store.db.call(move |db| {
                 check_root.check(db)?;
                 context::writable(db, &check_sid)?;
-                if SessionSummary::get(db, &check_sid)?.permission_mode
-                    == SessionPermissionMode::ReadOnlyPlan
+                if turns::approval::effective_session_permission(db, &check_sid)?
+                    == hex_core::SessionPermissionMode::ReadOnlyPlan
                 {
                     return Err(Error::Denied);
                 }
@@ -1670,8 +1670,8 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             let sid_chk = session_id.clone();
             k.store.db.call(move |db| {
                 context::writable(db, &sid_chk)?;
-                if SessionSummary::get(db, &sid_chk)?.permission_mode
-                    == SessionPermissionMode::ReadOnlyPlan
+                if turns::approval::effective_session_permission(db, &sid_chk)?
+                    == hex_core::SessionPermissionMode::ReadOnlyPlan
                 {
                     return Err(Error::Denied);
                 }
@@ -1701,7 +1701,9 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             let scope = k.store.db.call(move |db| {
                 context::writable(db, &sid_lookup)?;
                 let sum = SessionSummary::get(db, &sid_lookup)?;
-                if sum.permission_mode == SessionPermissionMode::ReadOnlyPlan {
+                if turns::approval::effective_session_permission(db, &sid_lookup)?
+                    == hex_core::SessionPermissionMode::ReadOnlyPlan
+                {
                     return Err(Error::Denied);
                 }
                 sum.workspace.scope_id().cloned().ok_or(Error::Denied)

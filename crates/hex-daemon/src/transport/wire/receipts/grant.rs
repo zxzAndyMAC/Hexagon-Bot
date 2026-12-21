@@ -1,6 +1,7 @@
 //! The private frame contains digests only. Reconstruct the typed decision when the
 //! command arrives, and sample the resource again inside the command's transaction.
 use super::*;
+use rusqlite::OptionalExtension;
 
 const TOOL: &str = "ResolveToolApproval";
 const MODE: &str = "SetSessionPermissionMode";
@@ -9,6 +10,41 @@ const MCP: &str = "AddMcpServer";
 const SKILL: &str = "CreateSkill";
 const CONFIG_BACKUP: &str = "ApplyConfigBackupImport";
 const ECOSYSTEM_IMPORT: &str = "ApplyEcosystemImport";
+const PR_CREATE: &str = "CreateGitHubPullRequest";
+const PLAN_REVIEW: &str = "ReviewProposedPlan";
+
+fn pr_authority(
+    db: &Connection,
+    target: &str,
+    expected: &str,
+    resource: Digest,
+) -> Result<(Option<WorkspaceScopeId>, Digest)> {
+    check(!target.trim().is_empty() && expected == hex(resource))?;
+    let scope: String = db
+        .query_row(
+            "SELECT b.scope FROM workspace_bindings b
+             JOIN workspace_paths p USING(generation)
+             WHERE p.directory IN (
+               SELECT directory FROM managed_worktrees WHERE id=?1
+               UNION
+               SELECT directory FROM shared_checkouts WHERE id=?1
+             )
+             LIMIT 1",
+            [target],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Denied)?;
+    let managed_state: Option<(String, String)> = db
+        .query_row(
+            "SELECT head, branch FROM managed_worktrees WHERE id=?1",
+            [target],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let inner = digest(&(PR_CREATE, &scope, target, managed_state))?;
+    Ok((Some(WorkspaceScopeId::new(scope)), inner))
+}
 
 fn hex(value: Digest) -> String {
     hex_core::ContentDigest::from_bytes(value).to_hex()
@@ -102,6 +138,34 @@ fn authority(
             let scope = (expected != "global").then(|| WorkspaceScopeId::new(expected));
             (scope, resource)
         }
+        PLAN_REVIEW => {
+            let raw: String = db
+                .query_row("SELECT body FROM w3_plans WHERE plan=?", [target], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .ok_or(Error::Denied)?;
+            let plan: ProposedPlanCard = decode(raw)?;
+            check(
+                plan.plan_id.as_str() == target
+                    && plan.status == ProposedPlanStatus::Pending
+                    && plan.updated_at_ms.to_string() == expected,
+            )?;
+            let mut session = SessionSummary::get(db, &plan.session_id)?;
+            workspace::check(db, &session)?;
+            sessions::project_labels(db, std::slice::from_mut(&mut session))?;
+            let want_resource = digest(&(
+                &session.session_id,
+                &plan.plan_id,
+                &session.target,
+                &session.workspace,
+                session.permission_mode,
+                plan.updated_at_ms,
+            ))?;
+            check(!session.archived && want_resource == resource)?;
+            (session.workspace.scope_id().cloned(), resource)
+        }
+        PR_CREATE => pr_authority(db, target, expected, resource)?,
         _ => return Err(Error::Denied),
     };
     let generation = scope.map(|id| workspace::generation(db, &id)).transpose()?;
@@ -187,6 +251,45 @@ impl Kernel {
                     inner,
                     candidate,
                 )
+            }
+            PR_CREATE => {
+                let (id, pin) = (target.clone(), expected.clone());
+                let (scope, inner) = self
+                    .store
+                    .db
+                    .call(move |db| pr_authority(db, &id, &pin, resource))?;
+                let scope_id = scope.ok_or(Error::Denied)?;
+                let R::WorktreeList { worktrees, .. } = self.worktree_list(s, scope_id.clone())?
+                else {
+                    return Err(Error::Denied);
+                };
+                let tree = worktrees
+                    .into_iter()
+                    .find(|w| w.worktree_id.as_str() == target && w.workspace_scope_id == scope_id)
+                    .ok_or(Error::Denied)?;
+                if tree.lifecycle != WorktreeLifecycle::Active || tree.head_oid.is_none() {
+                    return Err(Error::Denied);
+                }
+                let path = self.directory(&scope_id)?;
+                let remote = crate::scm::resolve_origin_remote(&path)?.ok_or(Error::Denied)?;
+                let want_resource = digest(&(
+                    PR_CREATE,
+                    &scope_id,
+                    &tree.worktree_id,
+                    &remote.host,
+                    &remote.owner,
+                    &remote.repo,
+                    &tree.branch_name,
+                    &tree.head_oid,
+                ))?;
+                if want_resource != resource || expected != hex(want_resource) {
+                    return Err(Error::Denied);
+                }
+                let generation = self
+                    .store
+                    .db
+                    .call(move |db| workspace::generation(db, &scope_id))?;
+                (Some(generation), inner, None)
             }
             _ => {
                 let (name, id, pin) = (kind.clone(), target.clone(), expected.clone());
@@ -338,6 +441,50 @@ impl Grant {
                     body_markdown,
                     slash_command,
                     lifecycle_hook,
+                ))?
+            }
+            C::ReviewProposedPlan {
+                session_id,
+                plan_id,
+                approved,
+                revision_note,
+                transition_to_mode,
+                ..
+            } => {
+                check(a.kind == PLAN_REVIEW && a.target == plan_id.as_str() && *approved)?;
+                digest(&(
+                    PLAN_REVIEW,
+                    session_id,
+                    plan_id,
+                    approved,
+                    revision_note,
+                    transition_to_mode,
+                ))?
+            }
+            C::CreateGitHubPullRequest {
+                workspace_scope_id,
+                worktree_id,
+                title,
+                body,
+                base_branch,
+                draft,
+                ..
+            } => {
+                check(
+                    a.kind == PR_CREATE
+                        && a.target == worktree_id.as_str()
+                        && a.expected == hex(a.resource),
+                )?;
+                let live_gen = workspace::generation(db, workspace_scope_id)?;
+                check(a.scope.generation.as_deref() == Some(live_gen.as_str()))?;
+                digest(&(
+                    PR_CREATE,
+                    workspace_scope_id,
+                    worktree_id,
+                    title,
+                    body,
+                    base_branch,
+                    draft,
                 ))?
             }
             _ => return Err(Error::Denied),

@@ -1,17 +1,50 @@
 //! Machine resources belong to the authenticated launcher, not a connection
 //! from its pool. Directory names never come from a command's display label.
 use super::*;
-use std::{collections::HashMap, path::PathBuf, sync::Mutex};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, Weak},
+};
 use uuid::Uuid;
-#[derive(Default)]
+
+type AdeMcpEntry = (
+    WorkspaceScopeId,
+    String,
+    crate::mcp::ade_server::AdeMcpUdsListener,
+);
+
 pub(in crate::transport) struct Resources {
     pub(in crate::transport) browser: browser::Browser,
+    pub(in crate::transport) ade_browser_gateway:
+        Arc<turns::live::tools::browser_tools::AdeBrowserGateway>,
+    pub(in crate::transport) ade_mcp: Mutex<HashMap<SessionId, AdeMcpEntry>>,
     pub(super) principal: std::sync::OnceLock<Session>,
     pub(super) trees: worktrees::Trees,
     // One Git memory scope can have several explicitly picked directories.
     // Only the last selection supplies the PTY/SCM working directory.
     paths: Mutex<HashMap<WorkspaceScopeId, Picks>>,
     pub(super) terminals: terminal::Pool,
+}
+impl Default for Resources {
+    fn default() -> Self {
+        Self {
+            browser: Default::default(),
+            ade_browser_gateway: Arc::new(
+                turns::live::tools::browser_tools::AdeBrowserGateway::new(None),
+            ),
+            ade_mcp: Mutex::new(HashMap::new()),
+            principal: Default::default(),
+            trees: Default::default(),
+            paths: Default::default(),
+            terminals: Default::default(),
+        }
+    }
+}
+impl Drop for Resources {
+    fn drop(&mut self) {
+        self.shutdown_ade_mcp();
+    }
 }
 struct Picks {
     generation: String,
@@ -90,6 +123,49 @@ impl Resources {
         picks.directories.push(path);
         Ok(())
     }
+    pub(in crate::transport) fn revoke_ade_mcp_session(&self, sid: &SessionId) {
+        self.ade_browser_gateway.revoke_session(sid);
+        let removed = self.ade_mcp.lock().ok().and_then(|mut m| m.remove(sid));
+        if let Some((_, _, mut listener)) = removed {
+            listener.shutdown();
+        }
+    }
+    pub(in crate::transport) fn revoke_ade_mcp_workspace(
+        &self,
+        scope: &WorkspaceScopeId,
+        generation: &str,
+    ) {
+        let mut to_close = Vec::new();
+        if let Ok(mut map) = self.ade_mcp.lock() {
+            let keys: Vec<SessionId> = map
+                .iter()
+                .filter(|(_, (s, g, _))| s == scope && g == generation)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some((_, _, listener)) = map.remove(&k) {
+                    to_close.push(listener);
+                }
+            }
+        }
+        for mut listener in to_close {
+            listener.shutdown();
+        }
+    }
+    pub(in crate::transport) fn shutdown_ade_mcp(&self) {
+        let listeners: Vec<crate::mcp::ade_server::AdeMcpUdsListener> = self
+            .ade_mcp
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, (_, _, l))| l).collect())
+            .unwrap_or_default();
+        for mut listener in listeners {
+            listener.shutdown();
+        }
+    }
+    pub(in crate::transport) fn active_ade_mcp_count(&self) -> usize {
+        self.ade_mcp.lock().map_or(0, |m| m.len())
+    }
     pub(super) fn revoke(
         &self,
         id: &WorkspaceScopeId,
@@ -106,6 +182,8 @@ impl Resources {
         let trees = self.trees.revoke(id, generation);
         let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
+        self.ade_browser_gateway.revoke_workspace(id, generation);
+        self.revoke_ade_mcp_workspace(id, generation);
         paths.and(trees).and(terminals).and(browser)
     }
 }
@@ -333,15 +411,36 @@ pub struct HostServices {
     pub(in crate::transport) evidence: services::Evidence,
     pub(super) update_release: Option<super::w3_runtime::UpdateRelease>,
     pub(super) turn_edit: Option<super::w3_work::TurnEditHost>,
-    pub(super) github: Option<super::github::Fetch>,
+    pub(in crate::transport) github: Option<super::github::Fetch>,
     pub(super) servers: Vec<super::multiplexer::Registration>,
     pub(super) review: Option<Review>,
     pub(super) app_update: Option<crate::upgrade::fetch::AppUpdateHostConfig>,
     pub(in crate::transport) quota_source_factory:
         Option<crate::telemetry_store::collectors::QuotaSourceFactory>,
     pub(super) home_dir_override: Option<PathBuf>,
+    pub(in crate::transport) ade_browser:
+        Option<turns::live::tools::browser_tools::ControlledBrowserTransport>,
+    pub(in crate::transport) github_wire_override: Option<crate::transport::GitHubWireOverride>,
 }
 impl HostServices {
+    /// Installs a verified per-hop `DevEgress`-controlled ADE browser transport (`INV-ADE-16, 17`).
+    pub fn with_ade_browser(
+        mut self,
+        transport: turns::live::tools::browser_tools::ControlledBrowserTransport,
+    ) -> Self {
+        self.ade_browser = Some(transport);
+        self
+    }
+    /// Substitutes only the lowest-level HTTP wire hop used by the production GitHub adapter
+    /// while preserving store-based scope discovery, header translation, `GitHubQuotas`,
+    /// ETag cache, and `QuotaReserveGate` intact (`P0-8`).
+    pub fn with_github_wire_override(
+        mut self,
+        override_cfg: crate::transport::GitHubWireOverride,
+    ) -> Self {
+        self.github_wire_override = Some(override_cfg);
+        self
+    }
     /// Test/dev host injection for read-only home directory discovery (`ecosystem_import`, `slash_commands`).
     pub fn with_home_dir(mut self, home_dir: PathBuf) -> Self {
         self.home_dir_override = Some(home_dir);
@@ -403,4 +502,97 @@ impl HostServices {
             Err(Error::Denied)
         }
     }
+}
+
+/// Production ADE browser backend delegating genuinely supported, safe `Resources::browser`
+/// operations (`hex-browser` CDP engine) after `DevEgress` validates every hop (`P0-5`,
+/// `INV-ADE-16, 17`). Pure CDP cannot yet isolate renderer-direct DNS/QUIC/ServiceWorker
+/// escape on loopback or produce full-page DOM/AXTree snapshots (`B4c`), so unsupported
+/// operations strictly fail closed with `BrowserUnavailable` — zero fake frame-seq summaries,
+/// zero `(0, 0)` coordinate placeholders, and zero raw-HTTP fallbacks.
+struct ResourcesBrowserAdeAdapter {
+    kernel: Weak<Kernel>,
+}
+
+impl ResourcesBrowserAdeAdapter {
+    fn upgrade(&self) -> Result<Arc<Kernel>> {
+        self.kernel
+            .upgrade()
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+
+    fn principal(k: &Kernel) -> Result<&Session> {
+        k.resources
+            .principal
+            .get()
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+}
+
+impl turns::live::tools::browser_tools::BrowserBackendAdapter for ResourcesBrowserAdeAdapter {
+    fn open(&self, _session_id: &SessionId, _url: &str) -> Result<()> {
+        // Renderer-isolated loopback egress is not yet enforceable in hex-browser (`INV-ADE-16, 17`).
+        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+
+    fn navigate(&self, _session_id: &SessionId, action: &str, _url: Option<&str>) -> Result<()> {
+        if !matches!(action, "goto" | "reload" | "back" | "forward") {
+            return Err(Error::Invalid);
+        }
+        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+
+    fn snapshot(
+        &self,
+        _session_id: &SessionId,
+    ) -> Result<turns::live::tools::browser_tools::BrowserSnapshotSummary> {
+        // hex-browser exposes only raw PNG screenshots and single-point annotations, not
+        // full-page DOM/AXTree snapshots; fail closed honestly rather than fabricating refs.
+        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+
+    fn diagnostics(&self, session_id: &SessionId) -> Result<serde_json::Value> {
+        let k = self.upgrade()?;
+        let s = Self::principal(&k)?;
+        let R::BrowserDiagnostics { diagnostics } =
+            k.diagnostics(s, session_id.clone(), Some(128))?
+        else {
+            return Err(Error::Rpc(ErrorCode::BrowserUnavailable));
+        };
+        serde_json::to_value(diagnostics).map_err(|_| Error::Invalid)
+    }
+
+    fn interact(
+        &self,
+        _session_id: &SessionId,
+        action: &str,
+        _element_ref: Option<&str>,
+        _text: Option<&str>,
+    ) -> Result<turns::live::tools::browser_tools::BrowserInteractResult> {
+        if !matches!(action, "click" | "type" | "scroll" | "annotate_draft") {
+            return Err(Error::Invalid);
+        }
+        Err(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
+}
+
+/// Automatically installs the production `Resources::browser`-backed controlled ADE browser
+/// transport onto the live daemon's `AdeBrowserGateway` (or an explicit host override) (`P0-5`).
+pub(in crate::transport) fn install_default_ade_browser(kernel: &Arc<Kernel>) {
+    let transport = kernel.host.ade_browser.clone().unwrap_or_else(|| {
+        turns::live::tools::browser_tools::ControlledBrowserTransport {
+            connector: turns::live::tools::browser_tools::SessionLoopbackConnector::new(
+                Arc::clone(crate::pty::proc_host::ManagedProcHost::global()),
+            ),
+            backend: Arc::new(ResourcesBrowserAdeAdapter {
+                kernel: Arc::downgrade(kernel),
+            }),
+        }
+    });
+    kernel
+        .resources
+        .ade_browser_gateway
+        .install_transport(Some(transport.clone()));
+    turns::live::tools::browser_tools::AdeBrowserGateway::global()
+        .install_transport(Some(transport));
 }

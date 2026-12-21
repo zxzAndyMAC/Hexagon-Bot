@@ -1,6 +1,7 @@
 //! One pool per daemon writer, shared across all of its host connections.
 //! The host supplies the policy, server executable and grant. Model arguments
 //! can address an indexed tool, never a command, authority or credential.
+pub mod ade_server;
 pub mod exposure;
 mod stdio;
 use crate::{

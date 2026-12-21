@@ -93,6 +93,8 @@ pub enum Request {
         scope_id: hex_protocol::WorkspaceScopeId,
         rel_path: String,
     },
+    EnsureAdeMcpSession(hex_protocol::SessionId),
+    ActiveAdeMcpCount,
     BeginMedia {
         purpose: AttachmentPurpose,
         session_id: Option<hex_protocol::SessionId>,
@@ -174,6 +176,11 @@ pub enum Reply {
         ino: u64,
         is_dir: bool,
     },
+    AdeMcpEndpoint {
+        socket_path: PathBuf,
+        auth_token: String,
+    },
+    Count(usize),
     MediaStarted {
         upload_id: Uuid,
     },
@@ -694,6 +701,7 @@ pub fn serve_observed_loopback(
         Some(LiveSource::Live(providers, None)),
     )
 }
+pub use wire::shadow_checkpoint_counters;
 pub use wire::{
     HostServices, HumanReview,
     w3_runtime::UpdateRelease,
@@ -789,6 +797,14 @@ fn serve_configured(
             wire::Providers::stored(key, &main, vault.clone(), Default::default())?,
         ),
     };
+    if host.github.is_none() {
+        let allowed = discover_authorized_github_scopes(&main);
+        if let Some(wire_override) = host.github_wire_override.take() {
+            host = with_production_github_wire_override(host, allowed, wire_override);
+        } else {
+            host = with_production_github(host, allowed, None);
+        }
+    }
     providers.install(&main)?;
     let composer = generator
         .map(|socket| wire::Generator::launch(socket, main.clone(), changes.clone()))
@@ -845,6 +861,7 @@ fn serve_configured(
         telemetry,
     });
     let turn_host = kernel.turn_host.attach(&kernel)?;
+    wire::install_default_ade_browser(&kernel);
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
     fs::set_permissions(&path, Permissions::from_mode(0o600))?;
@@ -919,6 +936,7 @@ fn serve_configured(
         ));
     }
     drop(turn_host);
+    kernel.resources.shutdown_ade_mcp();
     kernel.resources.browser.stop_opening();
     for (socket, h) in workers {
         let _ = socket.shutdown(Shutdown::Both);
@@ -959,6 +977,18 @@ impl Kernel {
                 scope_id,
                 rel_path,
             } => self.resolve_workspace_target(runtime.session, session_id, scope_id, &rel_path),
+            Request::EnsureAdeMcpSession(session_id) => {
+                let (socket_path, auth_token) =
+                    self.ensure_ade_mcp_session(runtime.session, session_id)?;
+                Ok(Reply::AdeMcpEndpoint {
+                    socket_path,
+                    auth_token,
+                })
+            }
+            Request::ActiveAdeMcpCount => {
+                self.gate.application(runtime.session)?;
+                Ok(Reply::Count(self.resources.active_ade_mcp_count()))
+            }
             Request::WorkspaceGroup(members) => {
                 let grant = NativeGrant::cwd(db)?;
                 let id = db.group(&members)?;
@@ -1106,7 +1136,8 @@ impl Request {
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
-            ResolveWorkspaceTarget { .. } => (subject, Op::Read),
+            ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
+            EnsureAdeMcpSession(_) => (subject, Op::Write),
             BeginMedia { .. }
             | AppendMedia { .. }
             | FinishMedia { .. }
@@ -1212,6 +1243,364 @@ pub fn serve_native_with_selection(
         (profile, proof),
         HostServices::default(),
     )
+}
+
+pub const KIND_GITHUB_ACCOUNT_SCOPE: &str = "GitHubAccountScope";
+pub const KIND_GITHUB_ACCOUNT_BINDING: &str = "GitHubAccountBinding";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredGitHubAccountScope {
+    account_scope: hex_protocol::ScmAccountScope,
+    repository: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredGitHubAccountBinding {
+    account_scope: hex_protocol::ScmAccountScope,
+}
+
+/// Persists an authorized `(ScmAccountScope, "owner/repo")` pair into the daemon store so
+/// production `serve_configured` dynamically discovers and authorizes it on startup (`P0-8`).
+pub fn register_github_account_scope(
+    store: &Store,
+    account_scope: hex_protocol::ScmAccountScope,
+    repository: String,
+) -> Result<()> {
+    let key = format!(
+        "{}:{}:{}",
+        account_scope.host, account_scope.account_id, repository
+    );
+    let body = serde_json::to_string(&StoredGitHubAccountScope {
+        account_scope,
+        repository,
+    })
+    .map_err(|_| Error::Invalid)?;
+    store.db.write(move |db| {
+        db.execute(
+            "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![KIND_GITHUB_ACCOUNT_SCOPE, key, body],
+        )?;
+        Ok(())
+    })
+}
+
+/// Dynamically discovers authorized GitHub `(ScmAccountScope, "owner/repo")` pairs from the
+/// daemon's persisted store (`GitHubAccountScope`, `PrWatchBinding`, and unambiguous
+/// `GitHubAccountBinding` matched against bound `workspace_path_roots` origin remotes).
+pub fn discover_authorized_github_scopes(
+    store: &Store,
+) -> Vec<(hex_protocol::ScmAccountScope, String)> {
+    let loaded = store.db.call(|db| {
+        let mut scopes: Vec<(hex_protocol::ScmAccountScope, String)> = Vec::new();
+        let mut bindings: Vec<hex_protocol::ScmAccountScope> = Vec::new();
+        let mut push_unique = |acct: hex_protocol::ScmAccountScope, repo: String| {
+            if !scopes.iter().any(|(a, r)| a == &acct && r == &repo) {
+                scopes.push((acct, repo));
+            }
+        };
+        if let Ok(mut stmt) = db.prepare("SELECT body FROM wire_records WHERE kind=?1 ORDER BY id")
+            && let Ok(rows) = stmt.query_map([KIND_GITHUB_ACCOUNT_SCOPE], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(rec) = serde_json::from_str::<StoredGitHubAccountScope>(&raw) {
+                    push_unique(rec.account_scope, rec.repository);
+                }
+            }
+        }
+        if let Ok(mut stmt) =
+            db.prepare("SELECT body FROM wire_records WHERE kind='PrWatchBinding' ORDER BY id")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && let Some(acct_v) = val.get("account_scope")
+                    && let Ok(acct) =
+                        serde_json::from_value::<hex_protocol::ScmAccountScope>(acct_v.clone())
+                    && let Some(repo) = val.get("repository").and_then(|v| v.as_str())
+                {
+                    push_unique(acct, repo.to_owned());
+                }
+            }
+        }
+        if let Ok(mut stmt) = db.prepare("SELECT body FROM wire_records WHERE kind=?1 ORDER BY id")
+            && let Ok(rows) =
+                stmt.query_map([KIND_GITHUB_ACCOUNT_BINDING], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(rec) = serde_json::from_str::<StoredGitHubAccountBinding>(&raw) {
+                    bindings.push(rec.account_scope);
+                }
+            }
+        }
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(mut stmt) = db.prepare("SELECT DISTINCT canonical_path FROM workspace_path_roots")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for p in rows.flatten() {
+                roots.push(PathBuf::from(p));
+            }
+        }
+        Ok((scopes, bindings, roots))
+    });
+    let Ok((mut scopes, bindings, roots)) = loaded else {
+        return Vec::new();
+    };
+    for root in roots {
+        if let Ok(Some(remote)) = crate::scm::resolve_origin_remote(&root) {
+            let mut matches = bindings
+                .iter()
+                .filter(|b| crate::scm::hosts_compatible(&b.host, &remote.host));
+            if let Some(first) = matches.next()
+                && matches.next().is_none()
+            {
+                let repo = format!("{}/{}", remote.owner, remote.repo);
+                if !scopes.iter().any(|(a, r)| a == first && r == &repo) {
+                    scopes.push((first.clone(), repo));
+                }
+            }
+        }
+    }
+    scopes
+}
+
+/// Lowest-level HTTP wire hop callback used exclusively to direct the production
+/// [`ProdGitHubHttp`] adapter at a controlled loopback server during E2E verification
+/// without bypassing header translation, `GitHubQuotas`, ETag caching, or `QuotaReserveGate`.
+pub type GitHubWireHopFn = Arc<
+    dyn Fn(
+            &hex_core::scm_worktree::AccountScope,
+            &str,
+            &str,
+            &[(String, String)],
+            &str,
+        ) -> crate::scm::ApiResult<crate::scm::HttpResponse>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct GitHubWireOverride {
+    pub registered_ghe: Option<String>,
+    pub token: zeroize::Zeroizing<String>,
+    pub hop: GitHubWireHopFn,
+}
+
+/// Production GitHub HTTP adapter delegating 100% of host/path validation, conditional
+/// `If-None-Match`/`If-Modified-Since` construction, `QuotaReserveGate` reservation, `304`
+/// quota refund, `403`/`429` backoff, and verbatim header sanitization through ONE single
+/// `hex_agent::live::github_http::GitHubHttpTransport` pipeline (`P0-8`, `INV-ADE-29`).
+pub struct ProdGitHubHttp {
+    quotas: std::sync::Mutex<
+        std::collections::HashMap<
+            hex_core::scm_worktree::AccountScope,
+            Arc<hex_agent::live::github_http::GitHubQuotas>,
+        >,
+    >,
+    registered_ghe: Option<String>,
+    wire_override: Option<GitHubWireOverride>,
+}
+
+/// Builds a [`ProdGitHubHttp`] whose ONLY substituted seam is the lowest-level raw HTTP
+/// exchange inside `GitHubHttpTransport`, preserving 100% of the single shared pipeline.
+pub fn prod_github_http_with_wire_override(wire_override: GitHubWireOverride) -> ProdGitHubHttp {
+    ProdGitHubHttp::with_wire_override(wire_override)
+}
+
+impl ProdGitHubHttp {
+    fn new(registered_ghe: Option<String>) -> Self {
+        Self {
+            quotas: Default::default(),
+            registered_ghe,
+            wire_override: None,
+        }
+    }
+
+    fn with_wire_override(wire_override: GitHubWireOverride) -> Self {
+        Self {
+            quotas: Default::default(),
+            registered_ghe: wire_override.registered_ghe.clone(),
+            wire_override: Some(wire_override),
+        }
+    }
+
+    fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn resolve_token(host: &str) -> crate::scm::ApiResult<zeroize::Zeroizing<String>> {
+        let hostname = if host == "api.github.com" {
+            "github.com"
+        } else {
+            host
+        };
+        let gh_bin = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .ok_or(crate::scm::ApiError::Status(401))?;
+        let mut cmd = std::process::Command::new(gh_bin);
+        cmd.env_clear();
+        if let Some(home) = std::env::var_os("HOME") {
+            cmd.env("HOME", home);
+        }
+        cmd.env("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+        let output = cmd
+            .args(["auth", "token", "--hostname", hostname])
+            .output()
+            .map_err(|_| crate::scm::ApiError::Status(401))?;
+        if !output.status.success() {
+            return Err(crate::scm::ApiError::Status(401));
+        }
+        let raw = String::from_utf8(output.stdout).map_err(|_| crate::scm::ApiError::Malformed)?;
+        let token = zeroize::Zeroizing::new(raw.trim().to_owned());
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(crate::scm::ApiError::Status(401));
+        }
+        Ok(token)
+    }
+
+    fn quotas_for(
+        &self,
+        scope: &hex_core::scm_worktree::AccountScope,
+    ) -> crate::scm::ApiResult<Arc<hex_agent::live::github_http::GitHubQuotas>> {
+        let mut map = self
+            .quotas
+            .lock()
+            .map_err(|_| crate::scm::ApiError::Malformed)?;
+        Ok(map
+            .entry(scope.clone())
+            .or_insert_with(|| Arc::new(hex_agent::live::github_http::GitHubQuotas::default()))
+            .clone())
+    }
+
+    fn send_sync(
+        &self,
+        request: crate::scm::HttpRequest,
+    ) -> crate::scm::ApiResult<crate::scm::HttpResponse> {
+        if !matches!(request.method, "GET" | "POST") {
+            return Err(crate::scm::ApiError::Status(403));
+        }
+        let quotas = self.quotas_for(&request.scope)?;
+        let token = match &self.wire_override {
+            Some(ov) => ov.token.clone(),
+            None => Self::resolve_token(request.scope.host())?,
+        };
+        let mut transport = hex_agent::live::github_http::GitHubHttpTransport::bind(
+            request.scope.clone(),
+            self.registered_ghe.as_deref(),
+            token,
+            quotas,
+        )
+        .map_err(|_| crate::scm::ApiError::Status(401))?;
+        if let Some(ov) = &self.wire_override {
+            let hop = Arc::clone(&ov.hop);
+            let scope = request.scope.clone();
+            transport = transport.with_raw_exchange(Arc::new(move |method, url, headers, body| {
+                let path = url
+                    .split_once("://")
+                    .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+                    .unwrap_or("/");
+                let resp =
+                    (hop)(&scope, method, path, headers, body.unwrap_or("")).map_err(|err| {
+                        match err {
+                            crate::scm::ApiError::Quota(_) => hex_agent::AgentError::Budget,
+                            crate::scm::ApiError::Status(401 | 403) => {
+                                hex_agent::AgentError::Denied
+                            }
+                            _ => hex_agent::AgentError::Unavailable,
+                        }
+                    })?;
+                Ok(hex_agent::live::github_http::GitHubRawExchangeResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body: resp.body,
+                })
+            }));
+        }
+        let conditional = hex_agent::live::github_http::GitHubConditionalHeaders {
+            if_none_match: Self::header_val(&request.headers, "If-None-Match"),
+            if_modified_since: Self::header_val(&request.headers, "If-Modified-Since"),
+        };
+        let body = if request.method == "POST" {
+            Some(request.body)
+        } else {
+            None
+        };
+        let gh_resp = transport
+            .send_blocking_with_headers(
+                &request.path,
+                body,
+                None,
+                conditional,
+                hex_core::scm_worktree::RequestPriority::UserInitiated,
+            )
+            .map_err(|err| match err {
+                hex_agent::AgentError::Budget => crate::scm::ApiError::Quota(
+                    hex_core::scm_worktree::QuotaDenyReason::QuotaExhausted {
+                        reset_at: hex_core::LogicalTime::new(0),
+                    },
+                ),
+                hex_agent::AgentError::Denied => crate::scm::ApiError::Status(403),
+                hex_agent::AgentError::TooLarge => crate::scm::ApiError::Malformed,
+                _ => crate::scm::ApiError::Status(503),
+            })?;
+        let mut headers = Vec::new();
+        if let Some(v) = gh_resp.etag_header {
+            headers.push(("ETag".to_owned(), v));
+        }
+        if let Some(v) = gh_resp.link_header {
+            headers.push(("Link".to_owned(), v));
+        }
+        if let Some(v) = gh_resp.retry_after_secs {
+            headers.push(("Retry-After".to_owned(), v.to_string()));
+        }
+        if let Some(v) = gh_resp.ratelimit_limit {
+            headers.push(("X-RateLimit-Limit".to_owned(), v.to_string()));
+        }
+        if let Some(v) = gh_resp.ratelimit_remaining {
+            headers.push(("X-RateLimit-Remaining".to_owned(), v.to_string()));
+        }
+        if let Some(v) = gh_resp.ratelimit_reset {
+            headers.push(("X-RateLimit-Reset".to_owned(), v.to_string()));
+        }
+        if let Some(v) = gh_resp.ratelimit_resource {
+            headers.push(("X-RateLimit-Resource".to_owned(), v));
+        }
+        Ok(crate::scm::HttpResponse {
+            status: gh_resp.status,
+            headers,
+            body: gh_resp.body,
+        })
+    }
+}
+
+impl crate::scm::Http for ProdGitHubHttp {
+    fn send(
+        &self,
+        request: crate::scm::HttpRequest,
+    ) -> impl Future<Output = crate::scm::ApiResult<crate::scm::HttpResponse>> + Send {
+        let res = self.send_sync(request);
+        std::future::ready(res)
+    }
+}
+
+/// Attaches the production `hex_agent::live::github_http` transport onto [`HostServices`].
+pub fn with_production_github(
+    host: HostServices,
+    allowed: Vec<(hex_protocol::ScmAccountScope, String)>,
+    registered_ghe: Option<String>,
+) -> HostServices {
+    host.with_github(allowed, ProdGitHubHttp::new(registered_ghe))
+}
+
+fn with_production_github_wire_override(
+    host: HostServices,
+    allowed: Vec<(hex_protocol::ScmAccountScope, String)>,
+    wire_override: GitHubWireOverride,
+) -> HostServices {
+    host.with_github(allowed, ProdGitHubHttp::with_wire_override(wire_override))
 }
 
 /// Only the native composition root may supply evidence for this approved installation.

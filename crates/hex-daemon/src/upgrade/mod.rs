@@ -450,6 +450,9 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "draft_blob_gc_candidates",
         "ui_resume_state",
         "app_audit_events",
+        "probe_generations",
+        "probe_cache",
+        "native_turns",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);
@@ -870,14 +873,226 @@ pub(crate) fn active_snapshot_dir(run: &Path) -> Option<String> {
     }
 }
 
-pub(crate) fn prepare_app_update_restart(
+/// Flushes committed WAL frames via `PRAGMA wal_checkpoint(TRUNCATE)` strictly outside any
+/// SQLite write transaction (`INV-ADE-19`), inspecting `(busy, log, checkpointed)` and
+/// failing closed on SQLite errors or persistent WAL contention.
+fn checkpoint_wal_truncate(store: &Store) -> Result<()> {
+    const MAX_ATTEMPTS: usize = 6;
+    for attempt in 0..MAX_ATTEMPTS {
+        let (busy, log, checkpointed): (i64, i64, i64) = store.db.call(|db| {
+            if !db.is_autocommit() {
+                return Err(Error::Invalid);
+            }
+            let _ = db.busy_timeout(std::time::Duration::from_millis(25));
+            let res = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            });
+            let _ = db.busy_timeout(std::time::Duration::from_secs(5));
+            Ok(res?)
+        })?;
+        if busy == 0 && checkpointed >= log {
+            return Ok(());
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Err(Error::Stale)
+}
+
+/// Independently re-opens and streams SHA-256 of `path` with `O_NOFOLLOW` (`INV-ADE-19`).
+fn independent_file_sha256_nofollow(path: &Path) -> Result<(u64, ContentDigest)> {
+    let mut file = checked(path)?.ok_or(Error::Invalid)?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0_u8; 65536];
+    let mut bytes = 0_u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        bytes = bytes.checked_add(n as u64).ok_or(Error::Invalid)?;
+    }
+    let digest = ContentDigest::from_bytes(
+        hash.finish()
+            .as_ref()
+            .try_into()
+            .map_err(|_| Error::Invalid)?,
+    );
+    Ok((bytes, digest))
+}
+
+/// Independently re-reads on-disk snapshot files (`O_NOFOLLOW`, streaming SHA-256) against
+/// `manifest.json` and evaluates `SnapshotPrecheck::verify` with the caller's truthful
+/// `old_daemon_stopped` state (`INV-ADE-19`).
+///
+/// Refuses to report stopped-daemon handoff verified whenever `old_daemon_stopped == false`,
+/// and detects any 1-byte snapshot file tamper via independent on-disk SHA-256 recomputation.
+pub fn verify_snapshot_handoff(
+    snapshot_dir: &Path,
+    old_daemon_stopped: bool,
+    cap: u64,
+) -> Result<std::result::Result<SnapshotPrecheckProof, SnapshotPrecheckError>> {
+    let snap_canon = snapshot_dir.canonicalize()?;
+    let manifest_bytes = read(&snap_canon.join("manifest.json"))?;
+    let expected_group: Group =
+        serde_json::from_slice(&manifest_bytes).map_err(|_| Error::Invalid)?;
+    let expected = manifest(&expected_group)?;
+    let (_, main_sha256) = independent_file_sha256_nofollow(&snap_canon.join(FILES[0]))?;
+    let wal_sha256 = if snap_canon.join(FILES[1]).symlink_metadata().is_ok() {
+        Some(independent_file_sha256_nofollow(&snap_canon.join(FILES[1]))?.1)
+    } else {
+        None
+    };
+    let shm_sha256 = if snap_canon.join(FILES[2]).symlink_metadata().is_ok() {
+        Some(independent_file_sha256_nofollow(&snap_canon.join(FILES[2]))?.1)
+    } else {
+        None
+    };
+    let disk = nix::sys::statvfs::statvfs(&snap_canon).map_err(|_| Error::Denied)?;
+    let free = (disk.blocks_available() as u64)
+        .saturating_mul(disk.fragment_size() as u64)
+        .min(cap);
+    Ok(SnapshotPrecheck::verify(
+        &expected,
+        &SnapshotObservedFiles {
+            old_daemon_stopped,
+            available_disk_bytes: free,
+            main_sha256,
+            wal_sha256,
+            shm_sha256,
+        },
+    ))
+}
+
+/// Captures a transactionally-consistent online SQLite snapshot strictly outside `store.db.write`
+/// (`INV-ADE-19`) using a dedicated read-only connection and `VACUUM INTO`, followed by
+/// `PRAGMA integrity_check`, independent `O_NOFOLLOW` streaming SHA-256 re-verification, and
+/// honest separation from stopped-daemon handoff verification (`old_daemon_stopped = false`).
+fn prepare_online_snapshot_for_candidate(
+    db: &Path,
+    snaps: &Path,
+    cap: u64,
+    source: &str,
+    candidate_ver: &str,
+    handoff_pending: bool,
+) -> Result<(Phase, hex_protocol::UpgradeSnapshotPrecheckSummary)> {
+    use std::os::unix::fs::PermissionsExt;
+    private(snaps)?;
+    let mut size = 0_u64;
+    for name in FILES {
+        if let Some(f) = checked(&db.join(name))? {
+            size = size
+                .checked_add(f.metadata()?.len())
+                .ok_or(Error::Invalid)?;
+        }
+    }
+    let disk = nix::sys::statvfs::statvfs(snaps).map_err(|_| Error::Denied)?;
+    let free = (disk.blocks_available() as u64)
+        .saturating_mul(disk.fragment_size() as u64)
+        .min(cap);
+    let required_u128 = SnapshotPrecheck::required_disk_bytes(size);
+    if required_u128 > u128::from(free) {
+        return Err(Error::Exhausted);
+    }
+    let tmp = scratch(snaps)?;
+    let tmp_canon = tmp.path().canonicalize()?;
+    let dest = tmp_canon.join(FILES[0]);
+    let dest_str = dest.to_str().ok_or(Error::Invalid)?;
+    let db_canon = db.canonicalize()?;
+    let main_src = db_canon.join(FILES[0]);
+    let src_conn = Connection::open_with_flags(
+        &main_src,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    src_conn.execute("VACUUM INTO ?1", [dest_str])?;
+    drop(src_conn);
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))?;
+    File::open(&dest)?.sync_all()?;
+    let verify_conn = Connection::open_with_flags(
+        &dest,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let integrity: String = verify_conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    drop(verify_conn);
+    if integrity != "ok" {
+        return Err(Error::Invalid);
+    }
+    let written = group(&tmp_canon, None)?;
+    let m = manifest(&written)?;
+    let bytes = serde_json::to_vec(&written).map_err(|_| Error::Invalid)?;
+    publish(tmp.path(), "manifest.json", &bytes)?;
+    if read(&tmp.path().join("manifest.json"))? != bytes {
+        return Err(Error::Invalid);
+    }
+    // Independently re-open (`O_NOFOLLOW`) and re-hash the on-disk snapshot file against the
+    // published manifest rather than reusing the manifest's own digest string (`INV-ADE-19`).
+    let (obs_bytes, obs_main_sha256) = independent_file_sha256_nofollow(&dest)?;
+    if obs_bytes == 0 || obs_bytes != m.main_db_bytes || obs_main_sha256 != m.main_sha256 {
+        return Err(Error::Invalid);
+    }
+    if u128::from(free) * 2 < u128::from(m.main_db_bytes) * 5 {
+        return Err(Error::Exhausted);
+    }
+    // Honest daemon state: while online writers are live, `old_daemon_stopped == false`, so
+    // stopped-daemon handoff verification MUST refuse to report stopped-daemon proof!
+    let online_handoff_check = SnapshotPrecheck::verify(
+        &m,
+        &SnapshotObservedFiles {
+            old_daemon_stopped: false,
+            available_disk_bytes: free,
+            main_sha256: obs_main_sha256,
+            wal_sha256: None,
+            shm_sha256: None,
+        },
+    );
+    if !matches!(
+        online_handoff_check,
+        Err(SnapshotPrecheckError::OldDaemonStillRunning)
+    ) {
+        return Err(Error::Invalid);
+    }
+    let snapshot_dir = format!("{source}-{}", now()?);
+    let path = snaps.join(&snapshot_dir);
+    if path.try_exists()? {
+        return Err(Error::Denied);
+    }
+    fs::rename(tmp.path(), path)?;
+    File::open(snaps)?.sync_all()?;
+    let safe_u64 = |n: u64| hex_protocol::SafeU64::new(n).map_err(|_| Error::Invalid);
+    let required_u64 = u64::try_from(required_u128).map_err(|_| Error::Invalid)?;
+    let summary = hex_protocol::UpgradeSnapshotPrecheckSummary {
+        verified: true,
+        main_db_bytes: safe_u64(m.main_db_bytes)?,
+        required_disk_bytes: safe_u64(required_u64)?,
+        available_disk_bytes: safe_u64(free)?,
+        main_sha256: Some(hex_protocol::Sha256Hex::new(obs_main_sha256.to_hex())),
+        has_wal_digest: m.wal_sha256.is_some(),
+        has_shm_digest: m.shm_sha256.is_some(),
+    };
+    Ok((
+        Phase::TrialPrepared {
+            candidate_ver: candidate_ver.into(),
+            from_ver: source.into(),
+            snapshot_dir,
+            manifest_sha256: sha256(&bytes).to_hex(),
+            handoff_pending,
+        },
+        summary,
+    ))
+}
+
+pub fn prepare_app_update_restart(
     store: &Store,
     target_version: &str,
     cap: u64,
 ) -> Result<hex_protocol::UpgradeSnapshotPrecheckSummary> {
     let db_dir = database_dir(&store.root)?;
     let snaps = data_root(&store.root).join("snapshots");
-    let (phase, summary) = prepare_for_candidate(&db_dir, &snaps, cap, "v2", target_version, true)?;
+    checkpoint_wal_truncate(store)?;
+    let (phase, summary) =
+        prepare_online_snapshot_for_candidate(&db_dir, &snaps, cap, "v2", target_version, true)?;
     save(&store.root, phase)?;
     Ok(summary)
 }

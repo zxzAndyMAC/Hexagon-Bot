@@ -1137,6 +1137,9 @@ fn confirmed_usage_during_generation_publishes_an_estimate_then_resets() -> Test
     delta(&mut io, json!({"content":"Hello"}))?;
     p.event("rate", 1)?;
     p.event("rate", 2)?;
+    // Ensure a deterministic >= 1ms elapsed gap between first visible delta and confirmed usage
+    // so active_generation_ms > 0 on fast disks without relaxing strict tok/s assertions.
+    std::thread::sleep(Duration::from_millis(5));
     io.write_all(
         b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\n",
     )?;
