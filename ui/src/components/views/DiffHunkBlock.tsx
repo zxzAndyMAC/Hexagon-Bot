@@ -1,6 +1,6 @@
 // W33A Focused Diff Hunk Block (<= 300L): single-hunk CAS revert + hover/focus `+` inline @diff-comment form.
 // Pure D37 neutral surfaces, zero modal dialogs, natural unmount reset via parent key (0 set-state-in-effect).
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Plus, RotateCcw } from 'lucide-react'
 import {
@@ -16,6 +16,7 @@ import {
 import { diffCommentUtf8Bytes, normalizeDiffCommentText } from '@/stores/workbenchSlice'
 import type { PendingDiffAnnotation } from '@/stores/w3Types'
 import { Button } from '@/components/ui/button'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
 interface ActiveLineTarget {
   lineKey: string
@@ -61,6 +62,7 @@ export function DiffHunkBlock({
   const [activeLine, setActiveLine] = useState<ActiveLineTarget | null>(null)
   const [commentText, setCommentText] = useState('')
   const [submitErrorKey, setSubmitErrorKey] = useState<string | null>(null)
+  const commentRef = useRef<HTMLTextAreaElement | null>(null)
 
   const hunkKey = `${relPath}:${hunkIndex}`
   const isThisReverting = revertingHunkKey === hunkKey
@@ -225,25 +227,38 @@ export function DiffHunkBlock({
                   </span>
                 </div>
 
-                <textarea
-                  data-diff-comment-input
-                  rows={2}
-                  value={commentText}
-                  autoFocus
-                  placeholder={t('diff.commentPlaceholder')}
-                  aria-label={t('diff.addLineCommentAria', { path: relPath, line: activeLine.lineNumber })}
-                  onChange={(e) => {
-                    setCommentText(e.target.value)
-                    if (submitErrorKey) setSubmitErrorKey(null)
-                  }}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                      e.preventDefault()
-                      handleSubmit()
-                    }
-                  }}
-                  className="hx-focus w-full resize-none rounded-[var(--r-xs)] bg-surface px-2 py-1.5 text-[12px] text-ink ring-1 ring-line placeholder:text-ink-3"
-                />
+                <div className="relative">
+                  <textarea
+                    ref={commentRef}
+                    data-diff-comment-input
+                    rows={2}
+                    value={commentText}
+                    autoFocus
+                    placeholder={t('diff.commentPlaceholder')}
+                    aria-label={t('diff.addLineCommentAria', { path: relPath, line: activeLine.lineNumber })}
+                    onChange={(e) => {
+                      setCommentText(e.target.value)
+                      if (submitErrorKey) setSubmitErrorKey(null)
+                    }}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault()
+                        handleSubmit()
+                      }
+                    }}
+                    className="hx-focus w-full resize-none rounded-[var(--r-xs)] bg-surface px-2 py-1.5 pb-8 text-[12px] text-ink ring-1 ring-line placeholder:text-ink-3"
+                  />
+                  <VoiceDictationControl
+                    id={`diff-annotation-${lineKey}`}
+                    variant="compact-inline"
+                    value={commentText}
+                    onChange={(next) => {
+                      setCommentText(next)
+                      if (submitErrorKey) setSubmitErrorKey(null)
+                    }}
+                    inputRef={commentRef}
+                  />
+                </div>
 
                 {activeErrorMessage && (
                   <p role="alert" data-diff-comment-error className="text-[11px] text-red-ink">

@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Field, Input, Textarea } from '@/components/ui/input'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 import {
   Dialog,
   DialogContent,
@@ -60,6 +61,7 @@ export function CreateBotForGroupDialog({
 
   const [name, setName] = useState('')
   const [soul, setSoul] = useState('')
+  const soulRef = useRef<HTMLTextAreaElement | null>(null)
   const [backendId, setBackendId] = useState(defaultRoute.backendId)
   const [modelId, setModelId] = useState(defaultRoute.modelId)
   const [effort, setEffort] = useState<string | null>(defaultRoute.effort)
@@ -232,13 +234,24 @@ export function CreateBotForGroupDialog({
             />
           </Field>
           <Field label={t('bots.soulLabel')}>
-            <Textarea
-              rows={3}
-              value={soul}
-              onChange={(e) => setSoul(e.target.value)}
-              placeholder={t('bots.createGroupBotSoulPlaceholder')}
-              data-create-group-bot-soul
-            />
+            <div className="relative">
+              <Textarea
+                ref={soulRef}
+                rows={3}
+                value={soul}
+                onChange={(e) => setSoul(e.target.value)}
+                placeholder={t('bots.createGroupBotSoulPlaceholder')}
+                data-create-group-bot-soul
+                className="pb-8"
+              />
+              <VoiceDictationControl
+                id={`create-group-bot-soul-${group.group_id}`}
+                variant="compact-inline"
+                value={soul}
+                onChange={setSoul}
+                inputRef={soulRef}
+              />
+            </div>
           </Field>
         </div>
 

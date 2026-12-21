@@ -181,7 +181,7 @@ export interface W3SliceHost {
   pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
   attachmentsBySession: Record<SessionId, MessageAttachment[]>
   activeSessionId: SessionId | null
-  activeView: 'chat' | 'bots' | 'usage' | 'needs-you' | 'projects'
+  activeView: 'chat' | 'bots' | 'hiring' | 'usage' | 'needs-you' | 'projects'
   sidecarOpen: boolean
   upgradeStatus: UpgradeStatusSnapshot | null
   recoveryQueue: RecoveryQueueSnapshot | null
@@ -532,6 +532,7 @@ import type { SlashCommandsSlice } from './slashCommandsSlice'
 import type { VoiceSlice } from './voiceSlice'
 import type { ActiveRunsSlice } from './activeRunsSlice'
 import type { ArtifactsSlice } from './artifactsSlice'
+import type { HiringSlice } from './hiringSlice'
 
 export type W3Slice = ServicesSlice &
   ProjectsNeedsYouSlice &
@@ -551,6 +552,7 @@ export type W3Slice = ServicesSlice &
   SlashCommandsSlice &
   VoiceSlice &
   ActiveRunsSlice &
-  ArtifactsSlice & {
+  ArtifactsSlice &
+  HiringSlice & {
     refreshW3Core: () => Promise<void>
   }

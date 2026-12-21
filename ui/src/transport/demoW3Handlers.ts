@@ -39,6 +39,7 @@ import { DemoW33aController } from './demoW33a'
 import { DemoW33bController } from './demoW33b'
 import { DemoW34aController } from './demo/w34aHandlers'
 import { DemoW34bController } from './demoW34bHandlers'
+import { DemoW35Controller } from './demoW35Handlers'
 import {
   demoConsumeComposerTokens,
   demoPasteComposerImage,
@@ -105,6 +106,7 @@ export class DemoW3Controller {
   public readonly w33b: DemoW33bController
   public readonly w34a: DemoW34aController
   public readonly w34b: DemoW34bController
+  public readonly w35: DemoW35Controller
 
   constructor(host: DemoW3HostContext) {
     this.host = host
@@ -146,6 +148,16 @@ export class DemoW3Controller {
       nowMs: host.nowMs,
       emit: host.emit,
       getSystemPermissions: () => this.systemPermissions,
+    })
+    this.w35 = new DemoW35Controller({
+      backends: host.backends,
+      bots: host.bots,
+      groups: host.groups,
+      memories: host.memories,
+      nextId: host.nextId,
+      nowMs: host.nowMs,
+      emit: host.emit,
+      startVoiceCapture: () => this.w34b.startVoiceCapture(),
     })
     const seedPreviewHash = demoSha256Hex('demo-preview-png')
     this.previewBlobs.set(seedPreviewHash, { mimeType: 'image/png', bytes: host.demoPngBytes })
@@ -259,7 +271,7 @@ export class DemoW3Controller {
       }
 
       default:
-        return this.w33b.handleQuery(req) ?? this.w34a.handleQuery(req) ?? this.w34b.handleQuery(req)
+        return this.w33b.handleQuery(req) ?? this.w34a.handleQuery(req) ?? this.w34b.handleQuery(req) ?? this.w35.handleQuery(req)
     }
   }
 
@@ -631,7 +643,8 @@ export class DemoW3Controller {
           this.w33b.handleCommand(req) ??
           this.w33a.handleCommand(req) ??
           this.w34a.handleCommand(req) ??
-          this.w34b.handleCommand(req)
+          this.w34b.handleCommand(req) ??
+          this.w35.handleCommand(req)
         )
     }
   }
@@ -705,5 +718,6 @@ export class DemoW3Controller {
   dispose(): void {
     this.w34a.dispose()
     this.w34b.dispose()
+    this.w35.dispose()
   }
 }

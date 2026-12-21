@@ -18,6 +18,7 @@ export type ActionId =
   | 'searchHistory'
   | 'openSettings'
   | 'focusToasts'
+  | 'toggleVoiceDictation'
 
 export const DEFAULTS: Record<ActionId, string> = {
   newChat: 'mod+N',
@@ -36,6 +37,7 @@ export const DEFAULTS: Record<ActionId, string> = {
   searchHistory: 'shift+mod+F',
   openSettings: 'mod+,',
   focusToasts: 'F6',
+  toggleVoiceDictation: 'alt+shift+V',
 }
 
 // Prefer userAgentData when available; fall back to navigator.userAgent sniffing.
@@ -68,6 +70,7 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'searchHistory', labelKey: 'keys.searchHistory' },
   { id: 'openSettings', labelKey: 'keys.openSettings' },
   { id: 'focusToasts', labelKey: 'keys.focusToasts' },
+  { id: 'toggleVoiceDictation', labelKey: 'keys.toggleVoiceDictation' },
 ]
 
 export function bindingFor(a: ActionId): string {
@@ -88,8 +91,8 @@ export function resetBinding(a: ActionId): void {
 }
 
 function shortcutKey(e: KeyboardEvent | React.KeyboardEvent, mac = isMac): string {
-  // macOS Option alters printable characters (e.g., Opt+B -> ∫, Opt+E -> Dead).
-  if (mac && e.metaKey && e.altKey && /^(Key[A-Z]|Digit[0-9])$/.test(e.code)) {
+  // macOS Option alters printable characters (e.g., Opt+B -> ∫, Opt+E -> Dead, Opt+Shift+V -> ◊).
+  if (mac && e.altKey && /^(Key[A-Z]|Digit[0-9])$/.test(e.code)) {
     return e.code.replace(/^(Key|Digit)/, '').toLowerCase()
   }
   // Shift+. yields '>' on US keyboards; normalize back to '.'.

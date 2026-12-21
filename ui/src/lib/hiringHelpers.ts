@@ -1,0 +1,302 @@
+// Pure Wave 3.5 Hiring & Speech helpers (zero side effects, zero hardcoded vendor literals).
+import {
+  containsPlaintextCredential,
+  MAX_BOT_EMOTION_SCALE_TENTHS,
+  MAX_BOT_LOUDNESS_RATE,
+  MAX_BOT_SPEECH_RATE,
+  MAX_PERSONA_STYLE_BYTES,
+  MAX_SPEAKER_ID_BYTES,
+  MIN_BOT_EMOTION_SCALE_TENTHS,
+  MIN_BOT_LOUDNESS_RATE,
+  MIN_BOT_SPEECH_RATE,
+  type BotVoiceProfile,
+  type CandidateRejectTag,
+  type DoubaoTtsResourceId,
+  type PersonaOverlay,
+  type SpeechDiagnosticCode,
+  type TimelineEntry,
+  type TtsEngineId,
+} from '@hexagon/protocol-ts'
+
+const encoder = new TextEncoder()
+
+export function utf8ByteLength(text: string): number {
+  return encoder.encode(text).byteLength
+}
+
+export function clampEmotionScaleTenths(value: number, calmMode: boolean): number {
+  if (calmMode) return MIN_BOT_EMOTION_SCALE_TENTHS
+  const rounded = Math.round(value)
+  return Math.max(MIN_BOT_EMOTION_SCALE_TENTHS, Math.min(MAX_BOT_EMOTION_SCALE_TENTHS, rounded))
+}
+
+export function clampSpeechRate(value: number): number {
+  return Math.max(MIN_BOT_SPEECH_RATE, Math.min(MAX_BOT_SPEECH_RATE, Math.round(value)))
+}
+
+export function clampLoudnessRate(value: number): number {
+  return Math.max(MIN_BOT_LOUDNESS_RATE, Math.min(MAX_BOT_LOUDNESS_RATE, Math.round(value)))
+}
+
+export type PersonaStyleValidation =
+  | { ok: true; byteLength: number }
+  | { ok: false; byteLength: number; reason: 'too_long' | 'secret_detected' | 'control_char' }
+
+export function validatePersonaStyleMarkdown(text: string): PersonaStyleValidation {
+  const byteLength = utf8ByteLength(text)
+  if (byteLength > MAX_PERSONA_STYLE_BYTES) {
+    return { ok: false, byteLength, reason: 'too_long' }
+  }
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i)
+    if ((code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) || (code >= 0x7f && code <= 0x9f)) {
+      return { ok: false, byteLength, reason: 'control_char' }
+    }
+  }
+  if (containsPlaintextCredential(text)) {
+    return { ok: false, byteLength, reason: 'secret_detected' }
+  }
+  return { ok: true, byteLength }
+}
+
+export function normalizePersonaOverlay(raw: PersonaOverlay | null | undefined): PersonaOverlay {
+  const calmMode = Boolean(raw?.calm_mode)
+  const vp: BotVoiceProfile | null = raw?.voice_profile
+    ? {
+        ...raw.voice_profile,
+        speech_rate: clampSpeechRate(raw.voice_profile.speech_rate ?? 0),
+        loudness_rate: clampLoudnessRate(raw.voice_profile.loudness_rate ?? 0),
+        emotion_scale_tenths: clampEmotionScaleTenths(raw.voice_profile.emotion_scale_tenths ?? 10, calmMode),
+        tone_hint: calmMode ? null : (raw.voice_profile.tone_hint ?? null),
+      }
+    : null
+  return {
+    enabled: Boolean(raw?.enabled),
+    calm_mode: calmMode,
+    style_markdown: raw?.style_markdown ?? '',
+    voice_profile: vp,
+    persona_rev: raw?.persona_rev ?? 0,
+  }
+}
+
+export function makeStableOfferCommandId(hiringId: string, candidateId: string | null | undefined): string {
+  const suffix = candidateId ? candidateId.replace(/[^A-Za-z0-9_-]/g, '').slice(-16) : 'c0'
+  const hid = hiringId.replace(/[^A-Za-z0-9_-]/g, '').slice(-24)
+  return `offer_${hid}_${suffix}`
+}
+
+export const CANDIDATE_REJECT_TAGS: { tag: CandidateRejectTag; labelKey: string }[] = [
+  { tag: 'too_verbose', labelKey: 'hiring.rejectTag.too_verbose' },
+  { tag: 'needs_more_engineering_depth', labelKey: 'hiring.rejectTag.needs_more_engineering_depth' },
+  { tag: 'prefer_calmer_persona', labelKey: 'hiring.rejectTag.prefer_calmer_persona' },
+  { tag: 'style_mismatch', labelKey: 'hiring.rejectTag.style_mismatch' },
+  { tag: 'wrong_domain_focus', labelKey: 'hiring.rejectTag.wrong_domain_focus' },
+  { tag: 'too_cautious', labelKey: 'hiring.rejectTag.too_cautious' },
+]
+
+export interface TtsEngineOptionMeta {
+  engineId: TtsEngineId
+  iconKey: string
+  titleKey: string
+  descKey: string
+  recommended?: boolean
+  migrationWarningKey?: string
+  localZeroBytes?: boolean
+}
+
+export const TTS_ENGINE_CATALOG: TtsEngineOptionMeta[] = [
+  {
+    engineId: 'doubao_tts3',
+    iconKey: 'volcengine',
+    titleKey: 'speech.engineDoubaoTts3Title',
+    descKey: 'speech.engineDoubaoTts3Desc',
+    recommended: true,
+  },
+  {
+    engineId: 'apple_speech_synthesizer',
+    iconKey: 'apple',
+    titleKey: 'speech.engineAppleTtsTitle',
+    descKey: 'speech.engineAppleTtsDesc',
+    localZeroBytes: true,
+  },
+  {
+    engineId: 'eleven_labs',
+    iconKey: 'elevenlabs',
+    titleKey: 'speech.engineElevenLabsTitle',
+    descKey: 'speech.engineElevenLabsDesc',
+  },
+  {
+    engineId: 'open_ai_tts',
+    iconKey: 'openai',
+    titleKey: 'speech.engineOpenAiTtsTitle',
+    descKey: 'speech.engineOpenAiTtsDesc',
+    migrationWarningKey: 'speech.engineOpenAiMigrationWarn',
+  },
+]
+
+export interface DoubaoResourceCatalogItem {
+  resourceId: DoubaoTtsResourceId
+  wireLabel: string
+  titleKey: string
+  speakers: { speakerId: string; labelKey: string }[]
+}
+
+export const DOUBAO_TTS_RESOURCE_CATALOG: DoubaoResourceCatalogItem[] = [
+  {
+    resourceId: 'seed_tts30',
+    wireLabel: 'seed-tts-3.0',
+    titleKey: 'speech.resourceSeedTts30',
+    speakers: [
+      { speakerId: 'zh_female_vv_uranus_bigtts', labelKey: 'speech.speakerVivi30' },
+      { speakerId: 'zh_male_taocheng_uranus_bigtts', labelKey: 'speech.speakerTaocheng30' },
+      { speakerId: 'en_female_dacey_uranus_bigtts', labelKey: 'speech.speakerDacey30' },
+    ],
+  },
+  {
+    resourceId: 'seed_tts20',
+    wireLabel: 'seed-tts-2.0',
+    titleKey: 'speech.resourceSeedTts20',
+    speakers: [
+      { speakerId: 'zh_female_shuangkuaisisi_moon_bigtts', labelKey: 'speech.speakerSisi20' },
+      { speakerId: 'zh_male_wennuanahu_moon_bigtts', labelKey: 'speech.speakerAhu20' },
+    ],
+  },
+  {
+    resourceId: 'seed_tts10',
+    wireLabel: 'seed-tts-1.0',
+    titleKey: 'speech.resourceSeedTts10',
+    speakers: [
+      { speakerId: 'BV700_V2_streaming', labelKey: 'speech.speakerCanCan10' },
+      { speakerId: 'BV705_streaming', labelKey: 'speech.speakerYangguang10' },
+    ],
+  },
+  {
+    resourceId: 'seed_icl20',
+    wireLabel: 'seed-icl-2.0',
+    titleKey: 'speech.resourceSeedIcl20',
+    speakers: [
+      { speakerId: 'S_custom_voice_icl20_demo', labelKey: 'speech.speakerIclCustom20' },
+    ],
+  },
+]
+
+export function isSpeakerCompatibleWithResource(
+  resourceId: DoubaoTtsResourceId,
+  speakerId: string,
+): boolean {
+  const trimmed = speakerId.trim()
+  if (!trimmed) return true
+  if (resourceId === 'seed_tts30') {
+    if (trimmed.includes('_moon_') || trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
+    return true
+  }
+  if (resourceId === 'seed_tts20') {
+    if (trimmed.includes('_uranus_') || trimmed.startsWith('BV') || trimmed.startsWith('S_')) return false
+    return true
+  }
+  if (resourceId === 'seed_tts10') {
+    if (trimmed.includes('_uranus_') || trimmed.includes('_moon_') || trimmed.startsWith('S_')) return false
+    return true
+  }
+  if (resourceId === 'seed_icl20') {
+    if (trimmed.includes('_uranus_') || trimmed.includes('_moon_') || trimmed.startsWith('BV')) return false
+    return true
+  }
+  return true
+}
+
+export function diagnosticHintKey(code: SpeechDiagnosticCode): string {
+  switch (code) {
+    case 'ok':
+      return 'speech.diag.ok'
+    case 'missing_credential':
+      return 'speech.diag.missing_credential'
+    case 'auth_rejected':
+      return 'speech.diag.auth_rejected'
+    case 'iam_key_misuse':
+      return 'speech.diag.iam_key_misuse'
+    case 'resource_speaker_mismatch':
+      return 'speech.diag.resource_speaker_mismatch'
+    case 'rate_limited':
+      return 'speech.diag.rate_limited'
+    case 'network_timeout':
+      return 'speech.diag.network_timeout'
+    case 'local_fallback_active':
+      return 'speech.diag.local_fallback_active'
+    case 'audio_device_unavailable':
+      return 'speech.diag.audio_device_unavailable'
+    case 'unsupported_platform':
+      return 'speech.diag.unsupported_platform'
+    default:
+      return 'speech.diag.upstream_error'
+  }
+}
+
+export type SpeakerIdValidation =
+  | { ok: true; trimmed: string }
+  | { ok: false; reason: 'empty' | 'too_long' | 'control_char' | 'secret_detected' }
+
+/** Matches `crates/hex-desktop/src/bridge/validation.rs` speaker_id constraints fail-closed. */
+export function validateSpeakerId(raw: string): SpeakerIdValidation {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return { ok: false, reason: 'empty' }
+  if (utf8ByteLength(trimmed) > MAX_SPEAKER_ID_BYTES) return { ok: false, reason: 'too_long' }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return { ok: false, reason: 'control_char' }
+    }
+  }
+  if (containsPlaintextCredential(trimmed)) return { ok: false, reason: 'secret_detected' }
+  return { ok: true, trimmed }
+}
+
+export interface PassiveHiringSuggestion {
+  roleTitleKey: string
+  roleIntent: string
+  summaryKey: string
+  suggestedSkills: string[]
+}
+
+const HIRING_GAP_RE =
+  /(?:还缺什么角色|缺一个|补一个|招一个|招聘|增补.*?(?:角色|岗位|工程师|评审)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot)|missing role|hire a )/i
+
+export function detectPassiveHiringSuggestion(entries: readonly TimelineEntry[]): PassiveHiringSuggestion | null {
+  if (entries.length === 0) return null
+  const recent = entries.slice(-6)
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const entry = recent[i]
+    if (entry.kind.kind !== 'user_message' && entry.kind.kind !== 'assistant_message') continue
+    const text = entry.kind.text.trim()
+    if (!text || !HIRING_GAP_RE.test(text)) continue
+    const compact = text.replace(/\s+/g, ' ').slice(0, 180)
+    const lower = compact.toLowerCase()
+    if (lower.includes('rust') || lower.includes('audio') || lower.includes('音频') || lower.includes('安全')) {
+      return {
+        roleTitleKey: 'hiring.suggestRustTitle',
+        roleIntent: compact,
+        summaryKey: 'hiring.suggestRustSummary',
+        suggestedSkills: ['rust-audit', 'security-review'],
+      }
+    }
+    if (lower.includes('ui') || lower.includes('css') || lower.includes('前端') || lower.includes('设计')) {
+      return {
+        roleTitleKey: 'hiring.suggestFrontendTitle',
+        roleIntent: compact,
+        summaryKey: 'hiring.suggestFrontendSummary',
+        suggestedSkills: ['design-tokens', 'a11y-check'],
+      }
+    }
+    return {
+      roleTitleKey: 'hiring.suggestQaTitle',
+      roleIntent: compact,
+      summaryKey: 'hiring.suggestQaSummary',
+      suggestedSkills: ['test-matrix', 'regression-audit'],
+    }
+  }
+  return null
+}
+
+export function isHiringDraftUnfinished(state: string | null | undefined): boolean {
+  return state === 'drafting' || state === 'pre_studying' || state === 'interviewing' || state === 'peer_reviewing'
+}

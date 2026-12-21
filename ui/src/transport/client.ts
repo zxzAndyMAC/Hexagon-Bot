@@ -16,6 +16,9 @@ import {
   type SafeU64,
   type SessionId,
   type Sha256Hex,
+  type SpeechChallengeId,
+  type SpeechCredentialProvider,
+  type SpeechDiagnosticCode,
   type StreamPayload,
   type StreamTopic,
   type SttEngineId,
@@ -23,6 +26,7 @@ import {
   type VoiceTranscriptionResult,
   type WorkspaceScope,
   type WorkspaceScopeId,
+  type CredentialReceiptId,
 } from '@hexagon/protocol-ts'
 import { isMac } from '@/keymap'
 import { decodeBase64ToBytes, sha256HexBytes } from './demoAdeP0Handlers'
@@ -302,6 +306,53 @@ export interface VoiceStopAndTranscribeArgs {
 
 export type VoiceLevelHandler = (event: VoiceLevelEvent) => void
 
+/** Wave 3.5 `hex_voice_barge_in_interrupt` args matching `voice.rs::BargeInInterruptArgs`. */
+export interface VoiceBargeInInterruptArgs {
+  sessionId: string
+  utteranceSeq: SafeU64
+}
+
+/** Wave 3.5 `hex_voice_barge_in_interrupt` result matching `voice.rs::BargeInInterruptAck`. */
+export interface VoiceBargeInInterruptAck {
+  interrupted: boolean
+  session_id: string
+  utterance_seq: SafeU64
+}
+
+/** Wave 3.5 playback phase matching `voice.rs::VoiceTtsPlaybackState`. */
+export type VoiceTtsPlaybackState =
+  | 'idle'
+  | 'playing'
+  | 'interrupted'
+  | 'completed'
+  | 'fallback_local'
+  | 'error'
+
+/** Wave 3.5 `hex://voice-tts-state` `< 256 B` metadata payload matching `voice.rs::VoiceTtsStateEvent` (0 B PCM). */
+export interface VoiceTtsStateEvent {
+  session_id: string
+  utterance_seq: SafeU64
+  state: VoiceTtsPlaybackState
+  speaking: boolean
+  buffered_ms: number
+  diagnostic_code?: SpeechDiagnosticCode | null
+}
+
+export type VoiceTtsStateHandler = (event: VoiceTtsStateEvent) => void
+
+/** Wave 3.5 `hex_speech_enroll_credential` args matching `invoke.rs::SpeechEnrollArgs`. */
+export interface SpeechEnrollArgs {
+  provider: SpeechCredentialProvider
+  challengeId: SpeechChallengeId
+}
+
+/** Wave 3.5 `hex_speech_enroll_credential` non-secret receipt matching `enrollment.rs::SpeechEnrollResult`. */
+export interface SpeechEnrollResult {
+  credential_receipt_id: CredentialReceiptId
+  provider: SpeechCredentialProvider
+  fingerprint_redacted: string
+}
+
 export type ArtifactExportKind = 'html' | 'svg' | 'png' | 'md' | 'csv' | 'json'
 export type ArtifactExportEncoding = 'utf8' | 'base64'
 
@@ -366,6 +417,11 @@ export interface HexClient {
   stopAndTranscribeVoice?(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult>
   cancelVoiceCapture?(): Promise<void>
   subscribeVoiceLevel?(handler: VoiceLevelHandler): Promise<() => void>
+  /** Wave 3.5 native full-duplex interview capture, `<20ms` barge-in, `<256 B` TTS state & Keychain enrollment. */
+  startInterviewVoiceCapture?(): Promise<VoiceCaptureStarted>
+  bargeInInterruptVoice?(args: VoiceBargeInInterruptArgs): Promise<VoiceBargeInInterruptAck>
+  subscribeVoiceTtsState?(handler: VoiceTtsStateHandler): Promise<() => void>
+  enrollSpeechCredential?(args: SpeechEnrollArgs): Promise<SpeechEnrollResult>
   /** Wave 3.4B native 0600 atomic artifact export (`hex_export_artifact`). */
   exportArtifact?(args: ExportArtifactArgs): Promise<ExportArtifactResult>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>

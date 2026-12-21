@@ -2,7 +2,7 @@
 // Strictly renders daemon-issued NeedsYouEntry records; NEVER fabricates entries client-side.
 // Routes `requires_host_approval_receipt === true` through `hex_native_command({ frame })`
 // with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -14,6 +14,41 @@ import { Card } from '@/components/ui/card'
 import { Textarea } from '@/components/ui/input'
 import { Empty } from '@/components/ui/empty'
 import { SelectableOptionCard } from '@/components/ui/SelectableOptionCard'
+import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
+
+function NeedsYouNoteField({
+  itemId,
+  value,
+  placeholder,
+  onChange,
+}: {
+  itemId: string
+  value: string
+  placeholder: string
+  onChange: (next: string) => void
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null)
+  return (
+    <div className="relative">
+      <Textarea
+        ref={ref}
+        rows={2}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={placeholder}
+        className="min-h-[54px] pb-8 text-[12px]"
+      />
+      <VoiceDictationControl
+        id={`needs-you-note-${itemId}`}
+        variant="compact-inline"
+        value={value}
+        onChange={onChange}
+        inputRef={ref}
+      />
+    </div>
+  )
+}
 
 export function NeedsYouView() {
   const { t } = useTranslation()
@@ -261,13 +296,11 @@ export function NeedsYouView() {
                   )}
 
                   {/* Optional Note (exact raw string preserved when non-empty, null when blank) */}
-                  <Textarea
-                    rows={2}
+                  <NeedsYouNoteField
+                    itemId={entry.item_id}
                     value={noteVal}
-                    onChange={(e) => setNotesById((prev) => ({ ...prev, [entry.item_id]: e.target.value }))}
                     placeholder={t('needsYou.notePlaceholder')}
-                    aria-label={t('needsYou.notePlaceholder')}
-                    className="min-h-[54px] text-[12px]"
+                    onChange={(next) => setNotesById((prev) => ({ ...prev, [entry.item_id]: next }))}
                   />
 
                   {/* Action Buttons (never attach context menus to approval buttons) */}

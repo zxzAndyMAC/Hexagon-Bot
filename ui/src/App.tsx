@@ -12,6 +12,7 @@ import { NeedsYouView } from './components/views/NeedsYouView'
 import { ProjectsView } from './components/views/ProjectsView'
 import { BotsGroupsView } from './components/views/BotsGroupsView'
 import { EnginesUsageView } from './components/views/EnginesUsageView'
+import { HiringDrawer } from './components/hiring/HiringDrawer'
 import { InlineError } from './components/ui/inline-error'
 import { Button } from './components/ui/button'
 
@@ -151,6 +152,7 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
       {activeView === 'needs-you' && <NeedsYouView />}
       {activeView === 'projects' && <ProjectsView />}
       {activeView === 'bots' && <BotsGroupsView />}
+      {activeView === 'hiring' && <HiringDrawer />}
       {activeView === 'usage' && <EnginesUsageView />}
     </AppShell>
   )

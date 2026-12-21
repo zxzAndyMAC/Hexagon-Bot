@@ -1410,10 +1410,15 @@ export class DemoTransport implements HexClient {
   async readThirdPartyNotices() { return this.w3.readThirdPartyNotices() }
   public get w34a() { return this.w3.w34a }
   public get w34b() { return this.w3.w34b }
+  public get w35() { return this.w3.w35 }
   startVoiceCapture() { return this.w3.w34b.startVoiceCapture() }
   stopAndTranscribeVoice(args: Parameters<NonNullable<HexClient['stopAndTranscribeVoice']>>[0]) { return this.w3.w34b.stopAndTranscribeVoice(args) }
   cancelVoiceCapture() { return this.w3.w34b.cancelVoiceCapture() }
   subscribeVoiceLevel(handler: Parameters<NonNullable<HexClient['subscribeVoiceLevel']>>[0]) { return this.w3.w34b.subscribeVoiceLevel(handler) }
+  startInterviewVoiceCapture() { return this.w3.w35.startInterviewVoiceCapture() }
+  bargeInInterruptVoice(args: Parameters<NonNullable<HexClient['bargeInInterruptVoice']>>[0]) { return this.w3.w35.bargeInInterruptVoice(args) }
+  subscribeVoiceTtsState(handler: Parameters<NonNullable<HexClient['subscribeVoiceTtsState']>>[0]) { return this.w3.w35.subscribeVoiceTtsState(handler) }
+  enrollSpeechCredential(args: Parameters<NonNullable<HexClient['enrollSpeechCredential']>>[0]) { return this.w3.w35.enrollSpeechCredential(args) }
   exportArtifact(args: Parameters<NonNullable<HexClient['exportArtifact']>>[0]) { return this.w3.w34b.exportArtifact(args) }
   openExternalHttps(url: string) { return this.w3.w34b.openExternalHttps(url) }
 
