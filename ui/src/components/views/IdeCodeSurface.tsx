@@ -1,49 +1,20 @@
-// P0-10 Lightweight Built-in IDE Code Surface (0 .wasm, 0 dangerouslySetInnerHTML).
-// - Files <= 256 KiB: synced line-number gutter + pure-JS Shiki syntax-highlighted overlay + transparent aligned textarea.
-// - Files > 256 KiB (up to 2 MiB): smoothly downgrades to lightweight plain-text editor with calm large-file badge.
+// P0-10 + D58-UI-IDE-EDITOR Lightweight Built-in IDE Code Surface (0 .wasm, 0 dangerouslySetInnerHTML).
+// - Files <= 256 KiB: synced line-number gutter + pure-JS Shiki syntax-highlighted overlay + metric-locked transparent textarea.
+// - Unloaded languages (e.g. .swift, .go, .kt, Dockerfile, Makefile): lazy-load pure-JS Shiki grammar on demand without blocking typing.
+// - Files > 256 KiB (up to 2 MiB): smoothly downgrades to lightweight plain-text monospace editor with calm large-file badge.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { HighlightedSpan } from '@/lib/codeHighlight'
+import {
+  ensureCodeLanguageLoaded,
+  inferIdeLanguage,
+  isCodeLanguageLoaded,
+  tokenizeCode,
+  type HighlightedSpan,
+} from '@/lib/codeHighlight'
 import { IDE_HIGHLIGHT_THRESHOLD_BYTES } from '@/transport/client'
 import { Badge } from '@/components/ui/badge'
 
-const EXT_TO_LANG: Record<string, string> = {
-  ts: 'ts',
-  mts: 'ts',
-  cts: 'ts',
-  tsx: 'tsx',
-  js: 'js',
-  mjs: 'js',
-  cjs: 'js',
-  jsx: 'jsx',
-  rs: 'rust',
-  py: 'python',
-  sh: 'bash',
-  bash: 'bash',
-  zsh: 'bash',
-  json: 'json',
-  css: 'css',
-  html: 'html',
-  htm: 'html',
-  toml: 'toml',
-  yml: 'yaml',
-  yaml: 'yaml',
-  md: 'markdown',
-  mdx: 'markdown',
-  diff: 'diff',
-  patch: 'diff',
-  sql: 'sql',
-}
-
 const utf8Encoder = new TextEncoder()
-
-function inferIdeLanguage(relPath: string): string {
-  const base = relPath.split('/').pop() ?? relPath
-  const dotIdx = base.lastIndexOf('.')
-  if (dotIdx === -1) return 'text'
-  const ext = base.slice(dotIdx + 1).toLowerCase()
-  return EXT_TO_LANG[ext] ?? 'text'
-}
 
 export interface IdeCodeSurfaceProps {
   relPath: string
@@ -73,7 +44,7 @@ export function IdeCodeSurface({
   const overlayRef = useRef<HTMLPreElement | null>(null)
   const gutterRef = useRef<HTMLDivElement | null>(null)
   const lastConsumedJumpNonceRef = useRef<number | null>(null)
-  const [tokenizerFn, setTokenizerFn] = useState<((code: string, lang?: string) => HighlightedSpan[][] | null) | null>(null)
+  const [grammarTick, setGrammarTick] = useState(0)
 
   const effectiveBytes = useMemo(() => {
     if (byteLength !== undefined) return byteLength
@@ -83,29 +54,39 @@ export function IdeCodeSurface({
   const isLargePlainMode = effectiveBytes > IDE_HIGHLIGHT_THRESHOLD_BYTES
   const lang = useMemo(() => inferIdeLanguage(relPath), [relPath])
 
-  // Lazily load pure-JS Shiki helper ONLY when editing a highlightable <= 256 KiB file.
+  // On-demand pure-JS Shiki grammar loader for non-core languages (0 .wasm, StrictMode-safe).
   useEffect(() => {
-    if (isLargePlainMode || lang === 'text' || tokenizerFn) return
+    if (isLargePlainMode || lang === 'text' || isCodeLanguageLoaded(lang)) return
     let cancelled = false
-    void import('@/lib/codeHighlight')
-      .then((mod) => {
-        if (!cancelled) setTokenizerFn(() => mod.tokenizeCode)
-      })
-      .catch(() => {
-        // Fallback cleanly to plain text if module fails to load.
-      })
+    void ensureCodeLanguageLoaded(lang).then((loaded) => {
+      if (!cancelled && loaded) {
+        setGrammarTick((n) => n + 1)
+      }
+    })
     return () => {
       cancelled = true
     }
-  }, [isLargePlainMode, lang, tokenizerFn])
+  }, [isLargePlainMode, lang])
 
   const lines = useMemo(() => value.split('\n'), [value])
   const tokenLines = useMemo<HighlightedSpan[][] | null>(() => {
-    if (isLargePlainMode || lang === 'text' || !tokenizerFn) return null
-    return tokenizerFn(value, lang)
-  }, [isLargePlainMode, lang, tokenizerFn, value])
+    if (isLargePlainMode || lang === 'text') return null
+    void grammarTick
+    return tokenizeCode(value, lang)
+  }, [isLargePlainMode, lang, grammarTick, value])
 
   const useHighlightOverlay = !isLargePlainMode && tokenLines !== null
+
+  // Keep overlay & gutter scroll aligned immediately when dynamic grammar finishes loading.
+  useEffect(() => {
+    if (!useHighlightOverlay) return
+    const ta = textareaRef.current
+    const ov = overlayRef.current
+    if (!ta || !ov) return
+    ov.scrollTop = ta.scrollTop
+    ov.scrollLeft = ta.scrollLeft
+    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop
+  }, [useHighlightOverlay, relPath])
 
   useEffect(() => {
     if (!jumpTarget || jumpTarget.path !== relPath || !textareaRef.current) return
@@ -119,7 +100,10 @@ export function IdeCodeSurface({
     ta.setSelectionRange(offset, offset + (lines[lineIdx]?.length ?? 0))
     const lineHeightPx = 20
     ta.scrollTop = Math.max(0, lineIdx * lineHeightPx - 80)
-    if (overlayRef.current) overlayRef.current.scrollTop = ta.scrollTop
+    if (overlayRef.current) {
+      overlayRef.current.scrollTop = ta.scrollTop
+      overlayRef.current.scrollLeft = ta.scrollLeft
+    }
     if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop
   }, [jumpTarget, relPath, lines])
 
@@ -173,6 +157,7 @@ export function IdeCodeSurface({
     <div
       data-slot="ide-code-surface"
       data-ide-surface-mode={isLargePlainMode ? 'large-plain' : 'highlighted'}
+      data-ide-lang={lang}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
     >
       {isLargePlainMode && (
@@ -196,7 +181,7 @@ export function IdeCodeSurface({
             ref={gutterRef}
             aria-hidden="true"
             data-slot="ide-line-gutter"
-            className="w-11 shrink-0 select-none overflow-hidden border-r border-line-soft bg-inset py-3 pr-2 text-right font-mono text-[11px] leading-[20px] text-ink-3 tabular-nums"
+            className="w-11 shrink-0 select-none overflow-hidden border-r border-line-soft bg-inset pt-3 pb-9 pr-2 text-right font-mono text-[11px] leading-[20px] text-ink-3 tabular-nums"
           >
             {lines.map((_, idx) => {
               const lineNum = idx + 1
@@ -215,14 +200,14 @@ export function IdeCodeSurface({
           </div>
         )}
 
-        {/* Code Overlay + Aligned Textarea */}
+        {/* Metric-Locked Code Overlay + Aligned Textarea */}
         <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
           {useHighlightOverlay && (
             <pre
               ref={overlayRef}
               aria-hidden="true"
               data-slot="ide-shiki-overlay"
-              className="pointer-events-none absolute inset-0 m-0 overflow-hidden whitespace-pre p-3 font-mono text-[12.5px] leading-[20px] text-ink"
+              className="hx-ide-surface-text pointer-events-none absolute inset-0 overflow-hidden text-ink"
             >
               {tokenLines.map((tokLine, lineIdx) => {
                 const lineNum = lineIdx + 1
@@ -246,13 +231,14 @@ export function IdeCodeSurface({
                   </span>
                 )
               })}
-              {value.endsWith('\n') ? '\n' : ''}
+              {value.endsWith('\n') ? <span className="block">{'\u200b'}</span> : null}
             </pre>
           )}
 
           <textarea
             ref={textareaRef}
             data-ide-editor-textarea
+            data-ide-overlay-active={useHighlightOverlay ? 'true' : 'false'}
             value={value}
             readOnly={readOnly}
             spellCheck={false}
@@ -262,8 +248,8 @@ export function IdeCodeSurface({
             onSelect={handleSelectChange}
             onKeyDown={handleKeyDown}
             className={[
-              'hx-ide-textarea absolute inset-0 h-full w-full resize-none overflow-auto border-0 p-3 font-mono text-[12.5px] leading-[20px] outline-none',
-              useHighlightOverlay ? 'bg-transparent text-transparent caret-[var(--ink)]' : 'bg-surface text-ink',
+              'hx-ide-surface-text hx-ide-textarea absolute inset-0 h-full w-full resize-none overflow-auto outline-none',
+              useHighlightOverlay ? 'bg-transparent' : 'bg-surface',
             ].join(' ')}
           />
         </div>

@@ -1186,7 +1186,9 @@
     "forceReapplySave": "Forzar guardado",
     "candidateCopiedToast": "Cambios copiados al portapapeles",
     "candidatePreservedNotice": "Se cargó la última versión del disco. Tus cambios anteriores se conservaron.",
-    "restoreCandidate": "Restaurar mis cambios"
+    "restoreCandidate": "Restaurar mis cambios",
+    "modePreview": "Vista previa",
+    "modeSource": "Código"
   },
   "keepAwake": {
     "title": "Mantener despierto",

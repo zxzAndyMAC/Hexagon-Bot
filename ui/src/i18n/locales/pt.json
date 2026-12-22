@@ -1186,7 +1186,9 @@
     "forceReapplySave": "Forçar salvamento",
     "candidateCopiedToast": "Edições copiadas para a área de transferência",
     "candidatePreservedNotice": "Versão mais recente carregada do disco. Suas edições anteriores foram preservadas.",
-    "restoreCandidate": "Restaurar minhas edições"
+    "restoreCandidate": "Restaurar minhas edições",
+    "modePreview": "Prévia",
+    "modeSource": "Código"
   },
   "keepAwake": {
     "title": "Manter ativo",

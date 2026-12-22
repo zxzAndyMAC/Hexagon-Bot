@@ -1186,7 +1186,9 @@
     "forceReapplySave": "Force save my edits",
     "candidateCopiedToast": "Copied your edits to clipboard",
     "candidatePreservedNotice": "Loaded latest file from disk. Your previous edits are preserved.",
-    "restoreCandidate": "Restore my edits"
+    "restoreCandidate": "Restore my edits",
+    "modePreview": "Preview",
+    "modeSource": "Source"
   },
   "keepAwake": {
     "title": "Keep Awake",

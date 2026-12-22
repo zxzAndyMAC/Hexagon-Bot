@@ -1186,7 +1186,9 @@
     "forceReapplySave": "Forcer l’enregistrement",
     "candidateCopiedToast": "Modifications copiées dans le presse-papiers",
     "candidatePreservedNotice": "Dernière version chargée depuis le disque. Vos modifications précédentes sont conservées.",
-    "restoreCandidate": "Restaurer mes modifications"
+    "restoreCandidate": "Restaurer mes modifications",
+    "modePreview": "Aperçu",
+    "modeSource": "Source"
   },
   "keepAwake": {
     "title": "Empêcher la veille",

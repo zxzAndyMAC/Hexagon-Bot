@@ -6,23 +6,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Copy,
-  ExternalLink,
-  Folder,
-  FolderKey,
-  FolderOpen,
-  MessageSquareQuote,
-  PanelLeftClose,
-  PanelLeftOpen,
-  RefreshCw,
-  RotateCcw,
-  Save,
-  Terminal,
-  X,
+  Code2, Copy, ExternalLink, Eye, Folder, FolderKey, FolderOpen, MessageSquareQuote,
+  PanelLeftClose, PanelLeftOpen, RefreshCw, RotateCcw, Save, Terminal, X,
 } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
+import { inferIdeLanguageInfo, isMarkdownPath } from '@/lib/codeHighlight'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
+import { MarkdownBody } from '@/components/MarkdownBody'
 import { IdeCodeSurface } from './IdeCodeSurface'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
@@ -74,14 +65,16 @@ export default function IdeEditorPane() {
   const [filterText, setFilterText] = useState('')
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
   const [selectedSnippet, setSelectedSnippet] = useState<{ path: string; startLine: number; endLine: number; text: string } | null>(null)
+  const [markdownModeByPath, setMarkdownModeByPath] = useState<Record<string, 'preview' | 'source'>>({})
   const [reauthorizing, setReauthorizing] = useState(false)
   const mountedRef = useRef(true)
+  const previewTabRef = useRef<HTMLButtonElement | null>(null)
+  const sourceTabRef = useRef<HTMLButtonElement | null>(null)
+  const lastHandledJumpNonceRef = useRef<number | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
+    return () => { mountedRef.current = false }
   }, [])
 
   const workspace = activeSessionId
@@ -126,6 +119,62 @@ export default function IdeEditorPane() {
   const canSave = Boolean(
     activeSessionId && scopeId && ideActivePath && !isVirtual && isDirty && !isTruncated && expectedSha !== null,
   )
+  const isMarkdownFile = Boolean(ideActivePath && isMarkdownPath(ideActivePath))
+  const activeMarkdownMode: 'preview' | 'source' =
+    ideActivePath && isMarkdownFile ? (markdownModeByPath[ideActivePath] ?? 'preview') : 'source'
+  const isMarkdownPreview = isMarkdownFile && activeMarkdownMode === 'preview'
+  const activeLangInfo = useMemo(() => (ideActivePath ? inferIdeLanguageInfo(ideActivePath) : null), [ideActivePath])
+
+  useEffect(() => {
+    if (!ideJumpTarget || !ideActivePath || !isMarkdownFile) return
+    if (ideJumpTarget.path !== ideActivePath || ideJumpTarget.nonce === lastHandledJumpNonceRef.current) return
+    lastHandledJumpNonceRef.current = ideJumpTarget.nonce
+    setMarkdownModeByPath((prev) =>
+      prev[ideJumpTarget.path] === 'source' ? prev : { ...prev, [ideJumpTarget.path]: 'source' },
+    )
+  }, [ideJumpTarget, ideActivePath, isMarkdownFile])
+
+  const setActiveMarkdownMode = (mode: 'preview' | 'source') => {
+    if (!ideActivePath) return
+    setMarkdownModeByPath((prev) => ({ ...prev, [ideActivePath]: mode }))
+    if (mode === 'preview') setSelectedSnippet(null)
+  }
+
+  const handleMarkdownTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault()
+      const next = activeMarkdownMode === 'preview' ? 'source' : 'preview'
+      setActiveMarkdownMode(next)
+      if (next === 'preview') previewTabRef.current?.focus()
+      else sourceTabRef.current?.focus()
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      setActiveMarkdownMode('preview')
+      previewTabRef.current?.focus()
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      setActiveMarkdownMode('source')
+      sourceTabRef.current?.focus()
+    }
+  }
+
+  const handleCloseTab = (path: string) => {
+    setMarkdownModeByPath((prev) => {
+      if (!(path in prev)) return prev
+      const next = { ...prev }
+      delete next[path]
+      return next
+    })
+    closeIdeTab(path)
+  }
+
+  const handlePaneKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented) return
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && ideActivePath && !isVirtual) {
+      e.preventDefault()
+      if (canSave) void handleSave()
+    }
+  }
 
   const toggleDir = async (relDir: string) => {
     const nextOpen = !expandedDirs[relDir]
@@ -228,7 +277,11 @@ export default function IdeEditorPane() {
   }
 
   return (
-    <div data-slot="ide-editor-pane" className="flex h-full min-h-0 w-full flex-col bg-page text-ink">
+    <div
+      data-slot="ide-editor-pane"
+      onKeyDown={handlePaneKeyDown}
+      className="flex h-full min-h-0 w-full flex-col bg-page text-ink"
+    >
       {/* Top IDE Bar */}
       <div className="@container flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line-soft bg-surface px-2">
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
@@ -257,7 +310,7 @@ export default function IdeEditorPane() {
                 <button
                   type="button"
                   aria-label={t('common.close')}
-                  onClick={() => closeIdeTab(path)}
+                  onClick={() => handleCloseTab(path)}
                   className="cursor-pointer rounded p-0.5 text-ink-3 hover:bg-hover hover:text-ink"
                 >
                   <X className="size-3" />
@@ -276,25 +329,11 @@ export default function IdeEditorPane() {
           )}
           {activeSessionId && scopeId && (
             <>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-ide-open-dir-editor-btn
-                aria-label={t('projects.openInEditor')}
-                title={t('projects.openInEditor')}
-                onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}
-              >
+              <Button size="xs" variant="ghost" data-ide-open-dir-editor-btn aria-label={t('projects.openInEditor')} title={t('projects.openInEditor')} onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}>
                 <ExternalLink className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('projects.openInEditor')}</span>
               </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-ide-open-terminal-btn
-                aria-label={t('projects.openInTerminal')}
-                title={t('projects.openInTerminal')}
-                onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}
-              >
+              <Button size="xs" variant="ghost" data-ide-open-terminal-btn aria-label={t('projects.openInTerminal')} title={t('projects.openInTerminal')} onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}>
                 <Terminal className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('projects.openInTerminal')}</span>
               </Button>
@@ -302,39 +341,18 @@ export default function IdeEditorPane() {
           )}
           {ideActivePath && !isVirtual && activeSessionId && scopeId && (
             <>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-ide-reveal-finder-btn
-                aria-label={t('ide.revealInFinder')}
-                title={t('ide.revealInFinder')}
-                onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, ideActivePath)}
-              >
+              <Button size="xs" variant="ghost" data-ide-reveal-finder-btn aria-label={t('ide.revealInFinder')} title={t('ide.revealInFinder')} onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, ideActivePath)}>
                 <FolderOpen className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('ide.revealInFinder')}</span>
               </Button>
-              <Button
-                size="xs"
-                variant="ghost"
-                data-ide-open-with-btn
-                aria-label={t('ide.openWith')}
-                title={t('ide.openWith')}
-                onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, ideActivePath)}
-              >
+              <Button size="xs" variant="ghost" data-ide-open-with-btn aria-label={t('ide.openWith')} title={t('ide.openWith')} onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, ideActivePath)}>
                 <ExternalLink className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('ide.openWith')}</span>
               </Button>
             </>
           )}
           {ideActivePath && !isVirtual && (
-            <Button
-              size="xs"
-              variant={canSave ? 'primary' : 'default'}
-              disabled={!canSave}
-              loading={ideSavingPath === ideActivePath}
-              data-ide-save-btn
-              onClick={() => void handleSave()}
-            >
+            <Button size="xs" variant={canSave ? 'primary' : 'default'} disabled={!canSave} loading={ideSavingPath === ideActivePath} data-ide-save-btn onClick={() => void handleSave()}>
               <Save className="size-3" />
               {t('common.save')}
             </Button>
@@ -473,30 +491,69 @@ export default function IdeEditorPane() {
             )
           ) : (
             <>
-              <div className="flex h-7 shrink-0 items-center justify-between border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">
-                <span className="truncate">{ideActivePath}</span>
-                <div className="flex items-center gap-2">
+              <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">
+                <span className="min-w-0 truncate">{ideActivePath}</span>
+                <div className="flex shrink-0 items-center gap-2">
+                  {isMarkdownFile && (
+                    <div role="tablist" aria-label={ideActivePath} data-slot="ide-markdown-mode-tabs" className="inline-flex h-6 items-center gap-0.5 rounded-[var(--r-sm)] bg-surface/60 p-0.5 font-sans ring-1 ring-line-soft">
+                      {(['preview', 'source'] as const).map((mode) => {
+                        const selected = activeMarkdownMode === mode
+                        const IconComp = mode === 'preview' ? Eye : Code2
+                        return (
+                          <button
+                            key={mode}
+                            ref={mode === 'preview' ? previewTabRef : sourceTabRef}
+                            type="button"
+                            role="tab"
+                            aria-selected={selected}
+                            tabIndex={selected ? 0 : -1}
+                            data-ide-mode-tab={mode}
+                            onClick={() => setActiveMarkdownMode(mode)}
+                            onKeyDown={handleMarkdownTabKeyDown}
+                            className={[
+                              'hx-press hx-focus inline-flex h-5 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium transition-colors',
+                              selected ? 'bg-surface text-ink shadow-[var(--shadow-xs)] ring-1 ring-line' : 'text-ink-3 hover:text-ink',
+                            ].join(' ')}
+                          >
+                            <IconComp className="size-3 shrink-0" aria-hidden="true" />
+                            <span>{t(mode === 'preview' ? 'ide.modePreview' : 'ide.modeSource')}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {activeLangInfo && activeLangInfo.id !== 'text' && (
+                    <span data-ide-lang-badge={activeLangInfo.id} className="font-sans text-[10.5px] text-ink-3">{activeLangInfo.label}</span>
+                  )}
                   {activeByteLength !== undefined && <span className="tabular-nums">{formatBytes(activeByteLength)}</span>}
                   {ideLoadingPath === ideActivePath && <Badge variant="neutral">{t('ide.loading')}</Badge>}
                   {isTruncated && <Badge variant="neutral">{t('ide.truncatedReadonly')}</Badge>}
                   {isVirtual && <Badge variant="neutral">{t('ide.previewOnly')}</Badge>}
                 </div>
               </div>
-              <IdeCodeSurface
-                relPath={ideActivePath}
-                value={activeContent}
-                byteLength={isDirty ? undefined : activeByteLength}
-                readOnly={isVirtual || isTruncated || expectedSha === null}
-                highlightedLine={highlightedLine}
-                jumpTarget={ideJumpTarget}
-                onChange={(next) => updateIdeDraft(ideActivePath, next)}
-                onSelectSnippet={(snippet) =>
-                  setSelectedSnippet(snippet && ideActivePath ? { ...snippet, path: ideActivePath } : null)
-                }
-                onSaveShortcut={() => {
-                  if (canSave) void handleSave()
-                }}
-              />
+              {isMarkdownPreview ? (
+                <div role="tabpanel" tabIndex={-1} data-slot="ide-markdown-preview" className="min-h-0 flex-1 overflow-y-auto overflow-x-auto bg-surface outline-none">
+                  <div className="mx-auto max-w-[780px]">
+                    <MarkdownBody className="msg-body md-doc px-7 py-5">{activeContent}</MarkdownBody>
+                  </div>
+                </div>
+              ) : (
+                <IdeCodeSurface
+                  relPath={ideActivePath}
+                  value={activeContent}
+                  byteLength={isDirty ? undefined : activeByteLength}
+                  readOnly={isVirtual || isTruncated || expectedSha === null}
+                  highlightedLine={highlightedLine}
+                  jumpTarget={ideJumpTarget}
+                  onChange={(next) => updateIdeDraft(ideActivePath, next)}
+                  onSelectSnippet={(snippet) =>
+                    setSelectedSnippet(snippet && ideActivePath ? { ...snippet, path: ideActivePath } : null)
+                  }
+                  onSaveShortcut={() => {
+                    if (canSave) void handleSave()
+                  }}
+                />
+              )}
             </>
           )}
         </div>
