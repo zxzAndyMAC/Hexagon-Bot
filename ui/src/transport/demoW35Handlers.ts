@@ -26,7 +26,12 @@ import {
   type StreamTopic,
   type TtsEngineId,
 } from '@hexagon/protocol-ts'
-import { isSpeakerCompatibleWithResource, normalizePersonaOverlay } from '@/lib/hiringHelpers'
+import {
+  DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+  DEFAULT_DOUBAO_TTS_RESOURCE_ID,
+  isSpeakerCompatibleWithResource,
+  normalizePersonaOverlay,
+} from '@/lib/hiringHelpers'
 import {
   ProtocolErrorException,
   type SpeechEnrollArgs,
@@ -112,7 +117,7 @@ export class DemoW35Controller {
       negativeTags,
       backends: this.host.backends,
       ttsEngine: this.speechConfig.tts_engine ?? 'doubao_tts3',
-      resourceId: this.speechConfig.doubao_config?.tts_resource_id ?? 'seed_tts30',
+      resourceId: this.speechConfig.doubao_config?.tts_resource_id ?? DEFAULT_DOUBAO_TTS_RESOURCE_ID,
     })
   }
 
@@ -402,13 +407,17 @@ export class DemoW35Controller {
       }
     }
     if (req.patch.tts_engine !== undefined) this.speechConfig.tts_engine = req.patch.tts_engine
-    if (req.patch.doubao_config != null) this.speechConfig.doubao_config = { ...this.speechConfig.doubao_config, ...req.patch.doubao_config }
+    if (req.patch.doubao_config != null) {
+      const merged = { ...this.speechConfig.doubao_config, ...req.patch.doubao_config }
+      if (!merged.asr_resource_id?.trim()) merged.asr_resource_id = DEFAULT_DOUBAO_ASR_RESOURCE_ID
+      this.speechConfig.doubao_config = merged
+    }
     if (req.patch.allow_local_tts_fallback != null) this.speechConfig.allow_local_tts_fallback = req.patch.allow_local_tts_fallback
     return { op: 'speech_config_saved', config: structuredClone(this.speechConfig) }
   }
 
   private handleTestSpeechRoute(req: Extract<CommandRequest, { op: 'test_speech_route' }>): CommandResponse {
-    const resourceId: DoubaoTtsResourceId = req.tts_resource_id ?? this.speechConfig.doubao_config?.tts_resource_id ?? 'seed_tts30'
+    const resourceId: DoubaoTtsResourceId = req.tts_resource_id ?? this.speechConfig.doubao_config?.tts_resource_id ?? DEFAULT_DOUBAO_TTS_RESOURCE_ID
     const speakerId = req.speaker_id ?? this.speechConfig.doubao_config?.default_speaker_id ?? ''
     const engine = this.speechConfig.tts_engine ?? 'doubao_tts3'
     let result: SpeechRouteProbeResult

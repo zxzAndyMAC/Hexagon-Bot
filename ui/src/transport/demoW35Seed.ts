@@ -8,6 +8,12 @@ import type {
   SpeechConfigView,
   TtsEngineId,
 } from '@hexagon/protocol-ts'
+import {
+  DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+  DEFAULT_DOUBAO_SPEAKER_ID,
+  DEFAULT_DOUBAO_TTS_RESOURCE_ID,
+  DOUBAO_TTS_RESOURCE_CATALOG,
+} from '@/lib/hiringHelpers'
 
 interface CandidateSeed {
   display_name: string
@@ -15,7 +21,6 @@ interface CandidateSeed {
   work_soul_summary: string
   work_soul_markdown: string
   style_markdown: string
-  speaker_id: string
   recommended_skills: string[]
   recommended_mcp_servers: string[]
 }
@@ -27,7 +32,6 @@ const CANDIDATE_POOL: CandidateSeed[] = [
     work_soul_summary: 'Systems & security code reviewer focused on async invariants, zero-copy I/O, and strict sandbox isolation.',
     work_soul_markdown: '# Lin Che\n\n## Responsibilities\n- Audit async concurrency, memory lifetimes, and IPC boundaries.\n- Verify zero plaintext secret leakage and deterministic failure handling.',
     style_markdown: 'Direct, calm, and structured. Uses short architectural checkpoints in conversation.',
-    speaker_id: 'zh_male_taocheng_uranus_bigtts',
     recommended_skills: ['security-audit', 'code-review'],
     recommended_mcp_servers: ['git-inspect'],
   },
@@ -37,7 +41,6 @@ const CANDIDATE_POOL: CandidateSeed[] = [
     work_soul_summary: 'Design-systems & accessibility specialist guarding token discipline, layout stability, and keyboard navigation.',
     work_soul_markdown: '# Su Yan\n\n## Responsibilities\n- Enforce OKLCH token conservation and WCAG AA contrast.\n- Verify responsive layouts across 7 locales and modal focus traps.',
     style_markdown: 'Warm, observant, and concise. Highlights visual trade-offs clearly.',
-    speaker_id: 'zh_female_vv_uranus_bigtts',
     recommended_skills: ['design-tokens', 'a11y-audit'],
     recommended_mcp_servers: ['browser-inspect'],
   },
@@ -47,11 +50,18 @@ const CANDIDATE_POOL: CandidateSeed[] = [
     work_soul_summary: 'QA & regression strategist specializing in deterministic state-machine testing and boundary failure matrices.',
     work_soul_markdown: '# Chen Mo\n\n## Responsibilities\n- Build reproducible regression matrices covering every failure mode.\n- Eliminate flaky timers, race conditions, and state leaks.',
     style_markdown: 'Pragmatic, curious, and methodical.',
-    speaker_id: 'en_female_dacey_uranus_bigtts',
     recommended_skills: ['test-matrix', 'regression-guard'],
     recommended_mcp_servers: ['ci-runner'],
   },
 ]
+
+function speakerIdForResource(resourceId: DoubaoTtsResourceId, ordinal: number): string {
+  const catalogEntry =
+    DOUBAO_TTS_RESOURCE_CATALOG.find((item) => item.resourceId === resourceId) ?? DOUBAO_TTS_RESOURCE_CATALOG[0]
+  if (!catalogEntry || catalogEntry.speakers.length === 0) return DEFAULT_DOUBAO_SPEAKER_ID
+  const idx = Math.max(0, ordinal - 1) % catalogEntry.speakers.length
+  return catalogEntry.speakers[idx]?.speakerId ?? DEFAULT_DOUBAO_SPEAKER_ID
+}
 
 export function makeInitialDemoSpeechConfig(): SpeechConfigView {
   return {
@@ -64,9 +74,9 @@ export function makeInitialDemoSpeechConfig(): SpeechConfigView {
     ],
     tts_engine: 'doubao_tts3',
     doubao_config: {
-      asr_resource_id: 'volc.bigasr.auc_turbo',
-      tts_resource_id: 'seed_tts30',
-      default_speaker_id: 'zh_female_vv_uranus_bigtts',
+      asr_resource_id: DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+      tts_resource_id: DEFAULT_DOUBAO_TTS_RESOURCE_ID,
+      default_speaker_id: DEFAULT_DOUBAO_SPEAKER_ID,
       use_sse_fallback: false,
     },
     allow_local_tts_fallback: true,
@@ -99,7 +109,7 @@ export function buildDemoHiringCandidate(args: {
       voice_profile: {
         tts_engine: args.ttsEngine,
         doubao_resource_id: args.resourceId,
-        speaker_id: seed.speaker_id,
+        speaker_id: speakerIdForResource(args.resourceId, args.ordinal),
         speech_rate: 8,
         loudness_rate: 0,
         emotion_scale_tenths: preferCalmer ? 10 : 12,
