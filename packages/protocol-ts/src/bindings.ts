@@ -48,6 +48,8 @@ export type AgentBackendStatus = {
 	model_descriptors?: ModelDescriptor[],
 	/**  Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`). */
 	steer_capability?: SteerCapability,
+	/**  Honest dispatch readiness under the active [`crate::settings::NativeExecutionMode`] (D58). */
+	dispatch_readiness?: BackendDispatchReadiness | null,
 };
 
 /**  Single selectable backend/model option scoped to a specific Bot. */
@@ -98,6 +100,8 @@ export type AppSettings = {
 	 *  Updated exclusively via `CommandRequest::SaveSpeechConfig`.
 	 */
 	speech_output?: SpeechOutputSettings,
+	/**  Native CLI/ACP execution security boundary (D58, additive fail-closed default). */
+	native_execution_mode?: NativeExecutionMode,
 };
 
 /**
@@ -106,10 +110,12 @@ export type AppSettings = {
  *  Omits `image_generation_route`, which is updated solely via `SetImageGenerationRoute`.
  * 
  *  Security boundary (fail-closed): raising `default_autonomy_tier >= L2`, disabling
- *  `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising or removing
- *  [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`,
- *  `max_tool_steps_per_turn`), or disabling `group_loop_breaker_enabled` MUST carry a trusted
- *  desktop host-minted `host_approval_receipt_id` (fail-closed rejection when omitted).
+ *  `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising
+ *  `native_execution_mode` from `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or
+ *  removing [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`,
+ *  `monthly_hard_cap_micro_usd`, `max_tool_steps_per_turn`), or disabling
+ *  `group_loop_breaker_enabled` MUST carry a trusted desktop host-minted
+ *  `host_approval_receipt_id` (fail-closed rejection when omitted).
  */
 export type AppSettingsPatch = {
 	default_autonomy_tier?: AutonomyTier | null,
@@ -127,6 +133,7 @@ export type AppSettingsPatch = {
 	preferred_editor?: OptionalStringPatch | null,
 	preferred_terminal?: OptionalStringPatch | null,
 	voice?: VoiceSettings | null,
+	native_execution_mode?: NativeExecutionMode | null,
 };
 
 /**
@@ -239,6 +246,12 @@ export type AvatarSpec = {
 
 /**  Target entity owning a persisted custom or AI-generated avatar (D31/D39). */
 export type AvatarTarget = { kind: "bot"; bot_id: BotId } | { kind: "group"; group_id: GroupId };
+
+/**
+ *  Honest dispatch readiness under the active [`crate::settings::NativeExecutionMode`]
+ *  (orthogonal to D09 3-axis UI state).
+ */
+export type BackendDispatchReadiness = "ready_direct" | "ready_relay" | "ready_demo" | "needs_direct_or_relay" | "needs_login" | "not_installed" | "quota_exhausted";
 
 /**  Agent backend identifier (`UuidV7`). */
 export type BackendId = string;
@@ -1115,7 +1128,7 @@ export type ElementAnnotation = {
 export type ErrorCode = "protocol_version_mismatch" | "unauthorized" | "invalid_frame" | "unsupported" | "internal" | "not_found" | "conflict" | "validation_failed" | "safe_integer_overflow" | "quota_exhausted" | "rate_limited" | "auth_expired" | "backend_unavailable" | "backend_blocked" | "backend_ambiguous" | "context_overflow" | "unknown_side_effect_in_flight" | "policy_hard_refusal" | "permission_denied_by_user" | "user_cancelled" | "stale_attempt_epoch" | "unbound_workspace_memory_denied" | "secret_redaction_blocked" | "max_bot_hops_reached" | "cua_unsupported" | "cua_permission_missing" | "cua_focus_lost" | "browser_unavailable";
 
 /**  Declarative, non-authoritative UI recovery hint attached to [`ProtocolError`]. */
-export type ErrorRecoveryAction = { kind: "none" } | { kind: "retry" } | { kind: "retry_after_ms"; delay_ms: SafeU64 } | { kind: "open_engine_center"; backend_id?: BackendId | null } | { kind: "switch_backend"; session_id: SessionId } | { kind: "inspect_unknown_side_effect"; session_id: SessionId; turn_id: TurnId } | { kind: "reauthenticate"; backend_id: BackendId } | { kind: "request_os_permission"; permission: OsPermissionKind };
+export type ErrorRecoveryAction = { kind: "none" } | { kind: "retry" } | { kind: "retry_after_ms"; delay_ms: SafeU64 } | { kind: "open_engine_center"; backend_id?: BackendId | null } | { kind: "switch_backend"; session_id: SessionId } | { kind: "inspect_unknown_side_effect"; session_id: SessionId; turn_id: TurnId } | { kind: "reauthenticate"; backend_id: BackendId } | { kind: "request_os_permission"; permission: OsPermissionKind } | { kind: "open_permissions_settings" } | { kind: "bind_workspace" };
 
 /**  Logical execution host identity (Phase 2 seam; always `LocalHost` in Phase 1). */
 export type ExecutionHostId = { kind: "local_host" } | { kind: "remote_host"; host_id: string };
@@ -1747,6 +1760,14 @@ export type ModelRoute = {
 
 /**  Wire HTTP protocol family supported by a direct model service instance. */
 export type ModelServiceProtocol = "open_ai_chat" | "open_ai_responses" | "anthropic_messages" | "gemini_native";
+
+/**
+ *  Native CLI/ACP execution security boundary persisted in global [`AppSettings`] (D58).
+ *  `Tier1ZeroNetRelay` (default) enforces zero-network `sandbox-exec` + host HTTPS relay;
+ *  `Tier2LocalLoginDirect` (explicit human authorization required) lets verified native CLIs
+ *  reuse local OAuth login directly while keeping session permission mode boundaries intact.
+ */
+export type NativeExecutionMode = "tier1_zero_net_relay" | "tier2_local_login_direct";
 
 /**  Human decision submitted via `ResolveNeedsYou`. */
 export type NeedsYouDecision = { kind: "approve" } | { kind: "deny" } | { kind: "dismiss" } | { kind: "select_options"; option_ids: string[] } | { kind: "confirm_recovery"; decision: RecoveryHumanDecision; new_command_id?: CommandId | null };

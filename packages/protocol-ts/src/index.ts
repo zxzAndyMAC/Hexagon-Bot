@@ -3,6 +3,7 @@ export type * from "./bindings";
 import type {
   AttachmentToken,
   AuditLogFilter,
+  BackendDispatchReadiness,
   BackendId,
   BotId,
   BotVoiceProfile,
@@ -22,6 +23,7 @@ import type {
   HiringCancelReason,
   HiringId,
   ManagedProcessId,
+  NativeExecutionMode,
   PersonaOverlay,
   QueryRequest,
   ReplyTarget,
@@ -197,6 +199,39 @@ export const MAX_HIRING_PEER_REVIEWERS = 3 as const;
 export const MAX_HIRING_FOCUS_QUESTION_BYTES = 512 as const;
 export const HIRING_PRESTUDY_TIMEOUT_SECS = 15 as const;
 export const HIRING_PEER_REVIEW_TIMEOUT_SECS = 20 as const;
+
+/** Valid wire values for `NativeExecutionMode` (D58). */
+export const NATIVE_EXECUTION_MODES = [
+  "tier1_zero_net_relay",
+  "tier2_local_login_direct",
+] as const satisfies readonly NativeExecutionMode[];
+
+const NATIVE_EXECUTION_MODE_SET: ReadonlySet<string> = new Set(NATIVE_EXECUTION_MODES);
+
+/** Runtime type guard for `NativeExecutionMode` wire values. */
+export function isNativeExecutionMode(value: unknown): value is NativeExecutionMode {
+  return typeof value === "string" && NATIVE_EXECUTION_MODE_SET.has(value);
+}
+
+/** Valid wire values for `BackendDispatchReadiness` (D58). */
+export const BACKEND_DISPATCH_READINESS_VALUES = [
+  "ready_direct",
+  "ready_relay",
+  "ready_demo",
+  "needs_direct_or_relay",
+  "needs_login",
+  "not_installed",
+  "quota_exhausted",
+] as const satisfies readonly BackendDispatchReadiness[];
+
+const BACKEND_DISPATCH_READINESS_SET: ReadonlySet<string> = new Set(
+  BACKEND_DISPATCH_READINESS_VALUES,
+);
+
+/** Runtime type guard for `BackendDispatchReadiness` wire values. */
+export function isBackendDispatchReadiness(value: unknown): value is BackendDispatchReadiness {
+  return typeof value === "string" && BACKEND_DISPATCH_READINESS_SET.has(value);
+}
 
 export const VOICE_LANGUAGE_HINTS = [
   "auto",
@@ -1645,6 +1680,15 @@ export function encodeClientFrame(frame: ClientFrame): string {
       }
       if (frame.command.patch.voice !== undefined && frame.command.patch.voice !== null) {
         assertValidVoiceSettings(frame.command.patch.voice, "patch.voice");
+      }
+      if (
+        frame.command.patch.native_execution_mode !== undefined &&
+        frame.command.patch.native_execution_mode !== null &&
+        !isNativeExecutionMode(frame.command.patch.native_execution_mode)
+      ) {
+        throw new RangeError(
+          `Invalid patch.native_execution_mode: ${String(frame.command.patch.native_execution_mode)}`,
+        );
       }
     } else if (frame.command.op === "save_ui_resume_state") {
       const state = frame.command.state;

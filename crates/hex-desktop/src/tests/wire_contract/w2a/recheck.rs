@@ -497,6 +497,7 @@ fn direct_status(auth: AuthState) -> AgentBackendStatus {
         product_icon_key: None,
         model_descriptors: vec![],
         steer_capability: hex_protocol::SteerCapability::Unsupported,
+        dispatch_readiness: None,
     }
 }
 

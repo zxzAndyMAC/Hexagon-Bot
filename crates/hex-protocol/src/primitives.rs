@@ -461,6 +461,8 @@ pub enum ErrorRecoveryAction {
     RequestOsPermission {
         permission: OsPermissionKind,
     },
+    OpenPermissionsSettings,
+    BindWorkspace,
 }
 
 /// Structured protocol error payload carrying machine-readable code and recovery guidance.

@@ -275,6 +275,20 @@ pub struct ModelDescriptor {
     pub effort_spec: EffortSpec,
 }
 
+/// Honest dispatch readiness under the active [`crate::settings::NativeExecutionMode`]
+/// (orthogonal to D09 3-axis UI state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendDispatchReadiness {
+    ReadyDirect,
+    ReadyRelay,
+    ReadyDemo,
+    NeedsDirectOrRelay,
+    NeedsLogin,
+    NotInstalled,
+    QuotaExhausted,
+}
+
 /// Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
@@ -318,6 +332,9 @@ pub struct AgentBackendStatus {
     /// Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`).
     #[serde(default)]
     pub steer_capability: SteerCapability,
+    /// Honest dispatch readiness under the active [`crate::settings::NativeExecutionMode`] (D58).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_readiness: Option<BackendDispatchReadiness>,
 }
 
 /// Single selectable backend/model option scoped to a specific Bot.
@@ -384,12 +401,18 @@ pub struct BotAgentOptionsSnapshot {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GuideAction {
     RequestInstallPlan,
-    ConfirmInstall { plan_id: String },
+    ConfirmInstall {
+        plan_id: String,
+    },
     #[serde(rename = "start_oauth_login")]
     StartOAuthLogin,
     StartPtyLogin,
-    OpenKeychainPrompt { service_label: String },
-    PinBinaryPath { binary_path: String },
+    OpenKeychainPrompt {
+        service_label: String,
+    },
+    PinBinaryPath {
+        binary_path: String,
+    },
 }
 
 /// Transparent install plan shown for explicit user confirmation before any install executes.

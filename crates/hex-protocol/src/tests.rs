@@ -8592,3 +8592,156 @@ fn w35_hiring_voice_contracts_compat_bounds_and_zero_proxy() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn d58_native_execution_mode_readiness_and_recovery_actions_roundtrip() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+    assert_eq!(
+        NativeExecutionMode::default(),
+        NativeExecutionMode::Tier1ZeroNetRelay
+    );
+    assert_eq!(
+        AppSettings::default().native_execution_mode,
+        NativeExecutionMode::Tier1ZeroNetRelay
+    );
+    assert_eq!(AppSettingsPatch::default().native_execution_mode, None);
+
+    // 1. Legacy JSON backward-compatibility: missing native_execution_mode -> Tier1ZeroNetRelay.
+    let legacy_settings: AppSettings = from_str(
+        r#"{
+            "default_autonomy_tier":"l1",
+            "apfs_external_cache_enabled":false,
+            "require_hook_sha256_verification":true,
+            "anti_poisoning_guard_enabled":true,
+            "update_check_cadence":"daily",
+            "low_battery_guard_enabled":true,
+            "completion_sound_enabled":true,
+            "default_auto_compact_threshold_pct":80
+        }"#,
+    )?;
+    assert_eq!(
+        legacy_settings.native_execution_mode,
+        NativeExecutionMode::Tier1ZeroNetRelay
+    );
+    assert_eq!(
+        from_str::<AppSettings>("{}")?.native_execution_mode,
+        NativeExecutionMode::Tier1ZeroNetRelay
+    );
+    assert_eq!(
+        from_str::<AppSettingsPatch>("{}")?.native_execution_mode,
+        None
+    );
+
+    // 2. Legacy AgentBackendStatus JSON without dispatch_readiness -> None.
+    let legacy_backend_json = r#"{
+        "backend_id":"01960c1a-7b2e-7a11-8f30-2a2b3c4d5e12",
+        "host_id":{"kind":"local_host"},
+        "display_name":"Agy",
+        "kind":"acp",
+        "capabilities":{"streaming":true,"native_tools":true,"mcp_injection":true,"session_resume":true,"multimodal_vision":true,"exact_usage_tokens":true,"quota_probe":true,"cua_compatible":false,"cancel_inflight":true},
+        "orthogonal":{"installation":{"kind":"available","resolved_path":"/usr/local/bin/agy","version":"1.6.1","binary_fingerprint":null},"auth":"authenticated","protocol":{"kind":"acp"},"profile_name":null,"driver_version":"1.0","privilege_boundary":"local_user_privilege","inspected_at_ms":1765800100000},
+        "ui_status":{"primary":"ready","sub_badges":[],"cooling_down_until_ms":null},
+        "available_models":["gemini-4-neon"],
+        "quota":null,
+        "credential_handle_id":null
+    }"#;
+    let decoded_backend: AgentBackendStatus = from_str(legacy_backend_json)?;
+    assert_eq!(decoded_backend.dispatch_readiness, None);
+
+    // 3. NativeExecutionMode snake_case wire roundtrip.
+    for (mode, expected_wire) in [
+        (
+            NativeExecutionMode::Tier1ZeroNetRelay,
+            r#""tier1_zero_net_relay""#,
+        ),
+        (
+            NativeExecutionMode::Tier2LocalLoginDirect,
+            r#""tier2_local_login_direct""#,
+        ),
+    ] {
+        assert_eq!(roundtrip(&mode)?, expected_wire);
+    }
+
+    // 4. BackendDispatchReadiness full snake_case wire roundtrip.
+    for (readiness, expected_wire) in [
+        (BackendDispatchReadiness::ReadyDirect, r#""ready_direct""#),
+        (BackendDispatchReadiness::ReadyRelay, r#""ready_relay""#),
+        (BackendDispatchReadiness::ReadyDemo, r#""ready_demo""#),
+        (
+            BackendDispatchReadiness::NeedsDirectOrRelay,
+            r#""needs_direct_or_relay""#,
+        ),
+        (BackendDispatchReadiness::NeedsLogin, r#""needs_login""#),
+        (BackendDispatchReadiness::NotInstalled, r#""not_installed""#),
+        (
+            BackendDispatchReadiness::QuotaExhausted,
+            r#""quota_exhausted""#,
+        ),
+    ] {
+        assert_eq!(roundtrip(&readiness)?, expected_wire);
+        let mut backend = decoded_backend.clone();
+        backend.dispatch_readiness = Some(readiness);
+        let wire = roundtrip(&backend)?;
+        assert!(wire.contains(expected_wire));
+    }
+
+    // 5. ErrorRecoveryAction D58 zero-arg variants wire roundtrip.
+    for (action, expected_wire) in [
+        (
+            ErrorRecoveryAction::OpenPermissionsSettings,
+            r#"{"kind":"open_permissions_settings"}"#,
+        ),
+        (
+            ErrorRecoveryAction::BindWorkspace,
+            r#"{"kind":"bind_workspace"}"#,
+        ),
+    ] {
+        assert_eq!(roundtrip(&action)?, expected_wire);
+        let err = ProtocolError::new(ErrorCode::PolicyHardRefusal, "tier1 native blocked")
+            .with_recovery_action(action);
+        let wire = roundtrip(&err)?;
+        assert!(wire.contains(expected_wire));
+    }
+
+    // 6. Populated AppSettings & AppSettingsPatch roundtrip.
+    let tier2_settings = AppSettings {
+        native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
+        ..AppSettings::default()
+    };
+    let settings_wire = roundtrip(&tier2_settings)?;
+    assert!(settings_wire.contains(r#""native_execution_mode":"tier2_local_login_direct""#));
+
+    let tier2_patch = AppSettingsPatch {
+        native_execution_mode: Some(NativeExecutionMode::Tier2LocalLoginDirect),
+        ..AppSettingsPatch::default()
+    };
+    let patch_wire = roundtrip(&tier2_patch)?;
+    assert!(patch_wire.contains(r#""native_execution_mode":"tier2_local_login_direct""#));
+
+    // 7. TypeScript export contains all D58 symbols.
+    let ts_bindings = export_typescript()?;
+    for symbol in [
+        "export type NativeExecutionMode =",
+        r#""tier1_zero_net_relay""#,
+        r#""tier2_local_login_direct""#,
+        "export type BackendDispatchReadiness =",
+        r#""ready_direct""#,
+        r#""ready_relay""#,
+        r#""ready_demo""#,
+        r#""needs_direct_or_relay""#,
+        r#""needs_login""#,
+        r#""not_installed""#,
+        r#""quota_exhausted""#,
+        r#"{ kind: "open_permissions_settings" }"#,
+        r#"{ kind: "bind_workspace" }"#,
+        "native_execution_mode",
+        "dispatch_readiness",
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing D58 symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}

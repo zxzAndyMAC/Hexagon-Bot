@@ -264,6 +264,61 @@ async fn proposed_plan(peer: &Peer, c: &C) -> Result<Option<Review>> {
         ),
     )?))
 }
+fn native_execution_mode_summary(
+    lang: native::text::Language,
+    current: &AppSettings,
+    patch: &AppSettingsPatch,
+) -> Option<&'static str> {
+    if current.native_execution_mode == NativeExecutionMode::Tier1ZeroNetRelay
+        && patch.native_execution_mode == Some(NativeExecutionMode::Tier2LocalLoginDirect)
+    {
+        Some(match lang {
+            native::text::Language::Hans => {
+                "本地登录直连（Tier 2）：已验证的原生 CLI（agy/codex/claude/gemini）将复用本机已登录账号直连厂商服务；文件写入与高风险操作仍受会话权限模式约束。"
+            }
+            native::text::Language::Hant => {
+                "本機登入直連（Tier 2）：已驗證的原生 CLI（agy/codex/claude/gemini）將重複使用本機登入帳號直連廠商服務；檔案寫入與高風險操作仍受工作階段權限模式約束。"
+            }
+            native::text::Language::En => {
+                "Local login direct (Tier 2): verified native CLIs (agy/codex/claude/gemini) will connect directly to vendor services using your local sign-in; file write operations remain governed by the session permission mode."
+            }
+            native::text::Language::Ja => {
+                "ローカルログイン直結（Tier 2）：検証済みネイティブ CLI（agy/codex/claude/gemini）がローカルのログイン状態でベンダーサービスへ直接接続します。ファイル書き込みと高リスク操作は引き続きセッション権限モードで制御されます。"
+            }
+            native::text::Language::Es => {
+                "Conexión directa con inicio de sesión local (Tier 2): los CLI nativos verificados (agy/codex/claude/gemini) se conectarán directamente a los servicios del proveedor usando el inicio de sesión local; la escritura de archivos sigue regida por el modo de permisos de la sesión."
+            }
+            native::text::Language::Pt => {
+                "Conexão direta com login local (Tier 2): CLIs nativos verificados (agy/codex/claude/gemini) conectarão diretamente aos serviços do provedor usando o login local; gravações de arquivos continuam regidas pelo modo de permissão da sessão."
+            }
+            native::text::Language::Fr => {
+                "Connexion directe avec session locale (Tier 2) : les CLI natifs vérifiés (agy/codex/claude/gemini) se connecteront directement aux services du fournisseur via votre session locale ; les écritures de fichiers restent soumises au mode de permission de la session."
+            }
+        })
+    } else {
+        None
+    }
+}
+
+fn settings_review_details(
+    lang: native::text::Language,
+    settings: &AppSettings,
+    patch: &AppSettingsPatch,
+) -> Result<String> {
+    let mut effects = Vec::new();
+    if let Some(enable) = patch.launch_at_login {
+        effects.push(lang.login((&lang.flag(enable),))?);
+    }
+    if let Some(summary) = native_execution_mode_summary(lang, settings, patch) {
+        effects.push(summary.to_owned());
+    }
+    let effect = effects.join("\n");
+    Ok(format!(
+        "{}\n{effect}\n{settings:?} → {patch:?}",
+        lang.settings_action()
+    ))
+}
+
 async fn settings(peer: &Peer, c: &C) -> Result<Option<Review>> {
     let C::UpdateAppSettings {
         patch,
@@ -281,20 +336,14 @@ async fn settings(peer: &Peer, c: &C) -> Result<Option<Review>> {
     let login = patch.launch_at_login;
     let next = Some(crate::settings::patched(settings.clone(), patch));
     let resource = digest(&settings)?;
-    let effect = match login {
-        Some(enable) => lang.login((&lang.flag(enable),))?,
-        None => String::new(),
-    };
+    let details = settings_review_details(lang, &settings, patch)?;
     let mut review = Review::new(
         Kind::UpdateAppSettings,
         "global_app_settings".into(),
         hex(&resource),
         resource,
         digest(&("UpdateAppSettings", patch))?,
-        format!(
-            "{}\n{effect}\n{settings:?} → {patch:?}",
-            lang.settings_action()
-        ),
+        details,
     )?;
     review.next = next;
     review.login = login;
@@ -524,4 +573,56 @@ pub(super) async fn authorize<F: Future<Output = Result<()>>>(
         _ => return Err(denied()),
     }
     Ok((issued, first.next, first.login))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::text::Language;
+
+    #[test]
+    fn native_execution_mode_escalation_produces_human_approval_summary() -> Result<()> {
+        let tier1 = AppSettings::default();
+        let tier2 = AppSettings {
+            native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
+            ..AppSettings::default()
+        };
+        let to_tier2 = AppSettingsPatch {
+            native_execution_mode: Some(NativeExecutionMode::Tier2LocalLoginDirect),
+            ..Default::default()
+        };
+        let to_tier1 = AppSettingsPatch {
+            native_execution_mode: Some(NativeExecutionMode::Tier1ZeroNetRelay),
+            ..Default::default()
+        };
+        let empty = AppSettingsPatch::default();
+
+        for lang in [
+            Language::Hans,
+            Language::Hant,
+            Language::En,
+            Language::Ja,
+            Language::Es,
+            Language::Pt,
+            Language::Fr,
+        ] {
+            let summary = native_execution_mode_summary(lang, &tier1, &to_tier2);
+            assert!(summary.is_some(), "missing Tier 2 summary for {lang:?}");
+            let body = settings_review_details(lang, &tier1, &to_tier2)?;
+            assert!(body.contains("Tier 2"));
+            assert!(body.contains("agy/codex/claude/gemini"));
+            assert!(body.len() < 4096);
+
+            assert_eq!(native_execution_mode_summary(lang, &tier2, &to_tier1), None);
+            assert_eq!(native_execution_mode_summary(lang, &tier1, &to_tier1), None);
+            assert_eq!(native_execution_mode_summary(lang, &tier2, &to_tier2), None);
+            assert_eq!(native_execution_mode_summary(lang, &tier1, &empty), None);
+            assert_eq!(native_execution_mode_summary(lang, &tier2, &empty), None);
+        }
+
+        let en = settings_review_details(Language::En, &tier1, &to_tier2)?;
+        assert!(en.contains("vendor services"));
+        assert!(en.contains("session permission mode"));
+        Ok(())
+    }
 }
