@@ -104,10 +104,6 @@ pub trait NativeHost: Sync {
     fn direct_revocation(&self) -> Option<&TurnCancel> {
         None
     }
-    /// None is reserved for hosts without a Codex inference relay.
-    fn codex_relay_model(&self) -> Result<Option<&str>> {
-        Ok(None)
-    }
     fn redactor(&self) -> &SecretRedactor;
     /// Exclusive registration before launch. Reject quarantined generations.
     fn register(&self, binding: &NativeBinding, cancel: &TurnCancel) -> Result<()>;

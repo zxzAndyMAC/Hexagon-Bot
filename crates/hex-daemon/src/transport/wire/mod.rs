@@ -376,14 +376,6 @@ mod media;
 mod resources;
 mod session_ops;
 mod settings;
-pub(super) fn native_mode(store: &Store) -> Result<crate::platform::direct_launch::ModeState> {
-    store.db.call(|db| {
-        Ok(std::sync::Arc::new(std::sync::RwLock::new((
-            settings::load(db)?.native_execution_mode,
-            hex_agent::live::TurnCancel::default(),
-        ))))
-    })
-}
 mod slash_commands;
 mod storage;
 mod upgrade_ops;

@@ -19,9 +19,9 @@ impl TurnFailureDiagnostic {
         let (code, message, recovery_action, details) = match code {
             E::BackendBlocked => (
                 E::PolicyHardRefusal,
-                "The native engine needs an approved relay or local login access.",
+                "This native engine cannot run with the current local login or permissions.",
                 Action::OpenPermissionsSettings,
-                Some(format!("tier1_native_blocked:{engine}")),
+                Some(format!("native_blocked:{engine}")),
             ),
             E::AuthExpired => (
                 code,
@@ -573,7 +573,7 @@ fn native_recovery_actions() {
         (
             E::BackendBlocked,
             E::PolicyHardRefusal,
-            "tier1_native_blocked:agy",
+            "native_blocked:agy",
             A::OpenPermissionsSettings,
         ),
         (

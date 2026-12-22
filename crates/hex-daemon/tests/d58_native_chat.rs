@@ -156,12 +156,13 @@ fn claude_models() -> Test {
 }
 use hex_daemon::{
     auth::AppKey,
-    transport::{Client, HostServices, Reply, Request, serve_host},
+    transport::{Client, HostServices, Request, serve_host},
 };
 use hex_protocol::{
-    self as protocol, AppSettingsPatch, ApprovalReceiptId, BackendDispatchReadiness::*,
-    ClientFrame, CommandRequest as C, CommandResponse as A, EffortSpec, NativeExecutionMode::*,
-    QueryRequest as Q, QueryResponse as R, ServerFrame, SessionTarget, WorkspaceScope,
+    self as protocol, AppSettingsPatch, BackendDispatchReadiness::*, ClientFrame,
+    CommandRequest as C, CommandResponse as A, EffortSpec, ErrorCode, MidTurnSwitchPolicy,
+    NativeExecutionMode::*, QueryRequest as Q, QueryResponse as R, ServerFrame, SessionTarget,
+    SoulPolishMode, ToolPermissionProfile, WorkspaceScope,
 };
 use std::{
     path::Path,
@@ -188,35 +189,17 @@ fn query_frame(query: Q) -> ClientFrame {
     }
 }
 
-fn digest(value: &impl serde::Serialize) -> Test<[u8; 32]> {
-    Ok(*hex_core::sha256(&serde_json::to_vec(value)?).as_bytes())
-}
-
-fn attest(
-    c: &mut Client,
-    kind: &str,
-    target_id: &str,
-    expected_rev_or_pin: String,
-    resource_digest: [u8; 32],
-    decision_digest: [u8; 32],
-) -> Test<ApprovalReceiptId> {
-    let Reply::ApprovalAttested(id) = c.request(&Request::AttestHumanApproval {
-        kind: kind.into(),
-        target_id: target_id.into(),
-        expected_rev_or_pin,
-        resource_digest,
-        decision_digest,
-    })?
-    else {
-        return Err("attestation denied".into());
-    };
-    Ok(id.to_string().into())
-}
-
 fn command(c: &mut Client, cmd: C) -> Test<A> {
     match c.ping(cmd_frame(cmd))? {
         ServerFrame::CommandAck { result, .. } => Ok(result),
         frame => Err(format!("command rejected: {frame:?}").into()),
+    }
+}
+
+fn command_error(c: &mut Client, cmd: C) -> Test<ErrorCode> {
+    match c.ping(cmd_frame(cmd))? {
+        ServerFrame::Error { error, .. } => Ok(error.code),
+        frame => Err(format!("expected error, got: {frame:?}").into()),
     }
 }
 
@@ -276,44 +259,22 @@ fn codex_fallback() -> Test {
     }
     Ok(())
 }
-fn change(c: &mut Client, direct: bool, approve: bool) -> Test {
-    let R::AppSettings { settings } = query(c, Q::GetAppSettings)? else {
-        return Err("settings".into());
-    };
-    let mode = if direct {
-        Tier2LocalLoginDirect
-    } else {
-        Tier1ZeroNetRelay
-    };
+fn update_mode_without_receipt(c: &mut Client, requested: protocol::NativeExecutionMode) -> Test {
     let patch = AppSettingsPatch {
-        native_execution_mode: Some(mode),
+        native_execution_mode: Some(requested),
         ..Default::default()
-    };
-    let grant = if approve {
-        let resource = digest(&settings)?;
-        let kind = "UpdateAppSettings";
-        Some(attest(
-            c,
-            kind,
-            "global_app_settings",
-            hex_core::ContentDigest::from_bytes(resource).to_hex(),
-            resource,
-            digest(&(kind, &patch))?,
-        )?)
-    } else {
-        None
     };
     let A::AppSettingsUpdated { settings } = command(
         c,
         C::UpdateAppSettings {
             patch,
-            host_approval_receipt_id: grant,
+            host_approval_receipt_id: None,
         },
     )?
     else {
         return Err("update".into());
     };
-    assert_eq!(settings.native_execution_mode, mode);
+    assert_eq!(settings.native_execution_mode, Tier2LocalLoginDirect);
     Ok(())
 }
 #[test]
@@ -384,9 +345,13 @@ fn claude_needs_login_preserves_catalog_and_rejects_dispatch() -> Test {
             assert_eq!(desc.effort_spec, expected_effort);
         }
 
-        // Switching to Tier2LocalLoginDirect must still keep unauthenticated claude fail-closed
-        // while preserving full 4/4 model catalog + 5-level effort metadata.
-        change(&mut client, true, true)?;
+        // D59 defaults directly to Tier2LocalLoginDirect and normalizes legacy patches without
+        // receipts, while keeping unauthenticated claude fail-closed with 4/4 model catalog intact.
+        let R::AppSettings { settings } = query(&mut client, Q::GetAppSettings)? else {
+            return Err("settings".into());
+        };
+        assert_eq!(settings.native_execution_mode, Tier2LocalLoginDirect);
+        update_mode_without_receipt(&mut client, Tier1ZeroNetRelay)?;
         let claude_direct = backend(&mut client, Agent::Claude)?;
         assert_eq!(
             claude_direct.ui_status.primary,
@@ -574,8 +539,11 @@ fn run_chat(configured: bool) -> Test {
 }
 fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
     let b = wait_ready(c, Agent::Agy)?;
-    assert!(change(c, true, false).is_err());
-    assert_eq!(b.dispatch_readiness, Some(NeedsDirectOrRelay));
+    let R::AppSettings { settings } = query(c, Q::GetAppSettings)? else {
+        return Err("settings".into());
+    };
+    assert_eq!(settings.native_execution_mode, Tier2LocalLoginDirect);
+    assert_eq!(b.dispatch_readiness, Some(ReadyDirect));
 
     let R::BotList { bots } = query(c, Q::ListBots)? else {
         return Err("bots".into());
@@ -623,8 +591,7 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
         reply_target: None,
         diff_annotations: vec![],
     };
-    command(c, send.clone())?;
-    let check = |c: &mut Client, success: bool| -> Test {
+    let check = |c: &mut Client| -> Test {
         let start = Instant::now();
         loop {
             let R::SessionLoaded { snapshot } = query(
@@ -639,20 +606,15 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
                 return Err("snapshot".into());
             };
             if !snapshot.summary.is_running {
-                assert!(snapshot.entries.iter().any(|e| match &e.kind {
-                    protocol::TimelineEntryKind::SystemNotice { message, code, .. } =>
-                        !success
-                            && *code == Some(protocol::ErrorCode::PolicyHardRefusal)
-                            && message.contains("relay"),
-                    protocol::TimelineEntryKind::AssistantMessage { text, .. } =>
-                        success && text == "done",
-                    _ => false,
-                }));
+                assert!(snapshot.entries.iter().any(|e| matches!(
+                    &e.kind,
+                    protocol::TimelineEntryKind::AssistantMessage { text, .. } if text == "done"
+                )));
                 return Ok(());
             }
             if start.elapsed() > Duration::from_secs(6) {
                 return Err(format!(
-                    "timeout success={success} completed={} states={:?}",
+                    "timeout completed={} states={:?}",
                     home.join("completed").exists(),
                     snapshot
                         .active_turns
@@ -665,12 +627,6 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
             thread::sleep(Duration::from_millis(10));
         }
     };
-    check(c, false)?;
-    change(c, true, true)?;
-    assert_eq!(
-        backend(c, Agent::Agy)?.dispatch_readiness,
-        Some(ReadyDirect)
-    );
     let start = Instant::now();
     loop {
         let g = backend(c, Agent::Gemini)?;
@@ -685,7 +641,7 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
     }
     fs::write(home.join("complete"), "")?;
     command(c, send.clone())?;
-    check(c, true)?;
+    check(c)?;
     let old = fs::read_to_string(home.join("completed"))?;
     assert!(!Path::new(old.trim()).exists());
     fs::remove_file(home.join("complete"))?;
@@ -725,9 +681,19 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
                 .iter()
                 .any(|t| t.model_id.starts_with("demo-"))
         );
-        check(c, true)?;
+        check(c)?;
     }
-    command(c, send)?;
+    let A::MessageAccepted {
+        dispatched_turn_ids,
+        ..
+    } = command(c, send)?
+    else {
+        return Err("send".into());
+    };
+    let turn_id = dispatched_turn_ids
+        .into_iter()
+        .next()
+        .ok_or("missing turn_id")?;
     let file = home.join("observed");
     let start = Instant::now();
     while !file.exists() && start.elapsed() < Duration::from_secs(8) {
@@ -739,8 +705,17 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
     assert!(dir.to_string_lossy().starts_with("/private/tmp/hx-chat-"));
     assert_eq!(dir.metadata()?.permissions().mode() & 0o777, 0o700);
     let pid = nix::unistd::Pid::from_raw(lines.next().ok_or("pid")?.parse()?);
+    // Legacy mode patch is a no-op and must not cancel the in-flight turn.
+    update_mode_without_receipt(c, Tier1ZeroNetRelay)?;
+    assert!(dir.exists());
     let start = Instant::now();
-    change(c, false, false)?;
+    command(
+        c,
+        C::CancelTurn {
+            session_id: session.session_id.clone(),
+            turn_id,
+        },
+    )?;
     while dir.exists() && start.elapsed() < Duration::from_secs(2) {
         thread::sleep(Duration::from_millis(2));
     }
@@ -752,7 +727,7 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
     );
     assert_eq!(
         backend(c, Agent::Agy)?.dispatch_readiness,
-        Some(NeedsDirectOrRelay)
+        Some(ReadyDirect)
     );
     Ok(())
 }
@@ -786,3 +761,740 @@ fi
 printf '%s\n%s\n' "$PWD" "$$" > "$HOME/observed"
 read -r line
 "#;
+
+const ECHO_MODEL_PEER: &str = r#"#!/bin/bash
+case "$1" in
+--version) echo 1.6.1; exit 0;;
+models)
+printf 'neon-high\tNeon (High)\nneon-low\tNeon (Low)\ngemini-pro-orchestrator-neon-high\tOrchestrator Neon (High)\ngemini-pro-orchestrator-neon-low\tOrchestrator Neon (Low)\n'
+exit 0;;
+esac
+read -r _init || exit 91
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _new || exit 91
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"echo-sess","models":{},"modes":{"availableModes":["plan"]}}}'
+read -r model_line || exit 91
+selected=$(printf '%s' "$model_line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+echo '{"jsonrpc":"2.0","id":4,"result":{}}'
+read -r _mode || exit 91
+echo '{"jsonrpc":"2.0","id":5,"result":{}}'
+read -r _prompt || exit 91
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"echo-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ran:%s"}}}}\n' "$selected"
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+read -r _eof
+exit 0
+"#;
+
+fn setup_home_dirs(home: &Path) -> Test {
+    for name in [
+        ".local",
+        ".local/bin",
+        ".hexagon",
+        ".hexagon/v2",
+        ".hexagon/v2/run",
+    ] {
+        let path = home.join(name);
+        fs::create_dir(&path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn spawn_daemon(home: &Path) -> Test<(Client, thread::JoinHandle<hex_daemon::Result<()>>)> {
+    let services = HostServices::default().with_home_dir(home.to_path_buf());
+    let run = home.join(".hexagon/v2/run");
+    let sock = run.join("daemon.sock");
+    let daemon = thread::spawn(move || serve_host(&run, KEY, services));
+    let start = Instant::now();
+    let client = loop {
+        match Client::connect(&sock, &AppKey::new(KEY)) {
+            Ok(c) => break c,
+            Err(_) if start.elapsed() < Duration::from_secs(8) => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    Ok((client, daemon))
+}
+
+fn wait_for_assistant_count(
+    c: &mut Client,
+    session_id: &protocol::SessionId,
+    expected_count: usize,
+) -> Test<Vec<(protocol::BackendId, String, String)>> {
+    let start = Instant::now();
+    loop {
+        let R::SessionLoaded { snapshot } = query(
+            c,
+            Q::LoadSession {
+                session_id: session_id.clone(),
+                since_seq: None,
+                limit: None,
+            },
+        )?
+        else {
+            return Err("snapshot".into());
+        };
+        if !snapshot.summary.is_running {
+            let messages: Vec<_> = snapshot
+                .entries
+                .into_iter()
+                .filter_map(|e| match e.kind {
+                    protocol::TimelineEntryKind::AssistantMessage {
+                        backend_id,
+                        model_id,
+                        text,
+                        ..
+                    } => Some((backend_id, model_id, text)),
+                    _ => None,
+                })
+                .collect();
+            if messages.len() >= expected_count {
+                return Ok(messages);
+            }
+            return Err(format!(
+                "turn settled with {} assistant messages (expected {expected_count}): {messages:?}",
+                messages.len()
+            )
+            .into());
+        }
+        if start.elapsed() > Duration::from_secs(8) {
+            return Err("turn timeout".into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn d59_bug1_structured_field_validation_matrix() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    setup_home_dirs(&home)?;
+    fs::create_dir(home.join(".codex"))?;
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[
+            {"slug":"gpt-5.4-codex-mini","priority":1,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
+            {"slug":"gpt-6.2-astra","priority":2,"default_reasoning_level":"high","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]}
+        ]}"#,
+    )?;
+    let codex_bin = home.join(".local/bin/codex");
+    fs::write(
+        &codex_bin,
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo 1.2.3;;\nlogin) echo Logged in;;\n--help) echo 'app-server';;\nesac\n",
+    )?;
+    fs::set_permissions(&codex_bin, fs::Permissions::from_mode(0o700))?;
+    let agy_bin = home.join(".local/bin/agy");
+    fs::write(&agy_bin, ECHO_MODEL_PEER)?;
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let codex = wait_ready(&mut client, Agent::Codex)?;
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+
+        // High-entropy real model slugs + standard_workspace permission_profile MUST pass.
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "D59 Model Matrix".into(),
+                shared: false,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: codex.backend_id.clone(),
+                        model_id: "gpt-5.4-codex-mini".into(),
+                        effort: Some("high".into()),
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: codex.backend_id.clone(),
+                        model_id: "gpt-6.2-astra".into(),
+                        effort: Some("medium".into()),
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "gemini-pro-orchestrator-neon".into(),
+                        effort: Some("high".into()),
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "claude-sonnet-4-5-20250929".into(),
+                        effort: None,
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                ],
+            },
+        )?
+        else {
+            return Err("chain save failed".into());
+        };
+
+        // Bot soul with benign OAuth/token/=/URL prose MUST pass UpsertBot, UpdateBotSoul, PolishBotSoul.
+        let benign_soul = "Explain OAuth token refresh flows.\nUse format key=value and cite https://docs.example.com/oauth-guide.";
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "OAuth Docs Helper".into(),
+                color_token: "accent_blue-1".into(),
+                soul_markdown: benign_soul.into(),
+                fallback_chain_id: chain.chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("bot save failed".into());
+        };
+        let A::BotSoulUpdated { soul, .. } = command(
+            &mut client,
+            C::UpdateBotSoul {
+                bot_id: bot.bot_id.clone(),
+                expected_soul_rev: bot.soul.soul_rev,
+                markdown: format!("{benign_soul}\nCheck token=abc in docs."),
+            },
+        )?
+        else {
+            return Err("soul update failed".into());
+        };
+        assert_eq!(soul.soul_rev.get(), bot.soul.soul_rev.get() + 1);
+        let A::BotSoulPolished { result: polished } = command(
+            &mut client,
+            C::PolishBotSoul {
+                bot_id: bot.bot_id.clone(),
+                mode: SoulPolishMode::Clarify,
+            },
+        )?
+        else {
+            return Err("polish failed".into());
+        };
+        assert!(
+            polished
+                .proposed_markdown
+                .contains("https://docs.example.com")
+        );
+
+        // SelectTurnModel with high-entropy slug + effort MUST pass.
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("session failed".into());
+        };
+        let A::TurnModelSelected { resolution, .. } = command(
+            &mut client,
+            C::SelectTurnModel {
+                session_id: session.session_id,
+                bot_id: bot.bot_id.clone(),
+                backend_id: codex.backend_id.clone(),
+                model_id: "gpt-5.4-codex-mini".into(),
+                effort: Some("high".into()),
+                expected_rev: chain.updated_at_ms,
+                policy: MidTurnSwitchPolicy::NextTurnOnly,
+            },
+        )?
+        else {
+            return Err("select turn model failed".into());
+        };
+        assert_eq!(resolution.next_turn_model_id, "gpt-5.4-codex-mini");
+        assert_eq!(resolution.next_turn_effort.as_deref(), Some("high"));
+
+        // Real secrets MUST still fail with exact ErrorCode::SecretRedactionBlocked across fields.
+        let secret_samples = [
+            "sk-proj-synthetic0123456789abcdef012345",
+            "ghp_synthetic0123456789abcdef0123456789",
+            "-----BEGIN PRIVATE KEY-----\nsyntheticbody\n-----END PRIVATE KEY-----",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+            "Bearer synthetic-secret-token-0123456789",
+            "https://alice:hunter2@db.example.invalid/prod",
+        ];
+        for secret in secret_samples {
+            assert_eq!(
+                command_error(
+                    &mut client,
+                    C::UpdateBotSoul {
+                        bot_id: bot.bot_id.clone(),
+                        expected_soul_rev: soul.soul_rev,
+                        markdown: format!("Leaked: {secret}"),
+                    },
+                )?,
+                ErrorCode::SecretRedactionBlocked,
+                "soul must block secret: {secret}"
+            );
+            assert_eq!(
+                command_error(
+                    &mut client,
+                    C::UpsertFallbackChain {
+                        chain_id: None,
+                        name: "Bad Model".into(),
+                        shared: false,
+                        slots: vec![protocol::FallbackSlot {
+                            backend_id: codex.backend_id.clone(),
+                            model_id: secret.into(),
+                            effort: None,
+                            permission_profile: None,
+                            health: protocol::FallbackSlotHealth::Ready,
+                        }],
+                    },
+                )?,
+                ErrorCode::SecretRedactionBlocked,
+                "model_id must block secret: {secret}"
+            );
+        }
+        assert_eq!(
+            command_error(
+                &mut client,
+                C::UpsertFallbackChain {
+                    chain_id: None,
+                    name: "sk-proj-synthetic0123456789abcdef012345".into(),
+                    shared: false,
+                    slots: vec![protocol::FallbackSlot {
+                        backend_id: codex.backend_id.clone(),
+                        model_id: "gpt-6.2-astra".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    }],
+                },
+            )?,
+            ErrorCode::SecretRedactionBlocked
+        );
+        assert_eq!(
+            command_error(
+                &mut client,
+                C::UpsertFallbackChain {
+                    chain_id: None,
+                    name: "Bad Profile".into(),
+                    shared: false,
+                    slots: vec![protocol::FallbackSlot {
+                        backend_id: codex.backend_id,
+                        model_id: "gpt-6.2-astra".into(),
+                        effort: None,
+                        permission_profile: Some("sk-proj-synthetic0123456789abcdef012345".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    }],
+                },
+            )?,
+            ErrorCode::SecretRedactionBlocked
+        );
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+
+#[test]
+fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    setup_home_dirs(&home)?;
+    let agy_bin = home.join(".local/bin/agy");
+    fs::write(&agy_bin, ECHO_MODEL_PEER)?;
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+    let claude_bin = home.join(".local/bin/claude");
+    fs::write(
+        &claude_bin,
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo 2.1.346; exit 0;;\nauth) echo '{\"loggedIn\":false}'; exit 0;;\n*) exit 99;;\nesac\n",
+    )?;
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700))?;
+
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+        assert_eq!(agy.dispatch_readiness, Some(ReadyDirect));
+        let wait_start = Instant::now();
+        let unauth_claude = loop {
+            let b = backend(&mut client, Agent::Claude)?;
+            if b.orthogonal.auth == protocol::AuthState::SignedOut {
+                break b;
+            }
+            if wait_start.elapsed() > Duration::from_secs(10) {
+                return Err("claude not signed out".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let R::FallbackChainList { chains } = query(&mut client, Q::ListFallbackChains)? else {
+            return Err("chains".into());
+        };
+        let demo_slot = chains[0].slots[0].clone();
+
+        // 1. Multi-turn switch + Choice.effort preservation with explicit override.
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "Agy Real Chain".into(),
+                shared: false,
+                slots: vec![protocol::FallbackSlot {
+                    backend_id: agy.backend_id.clone(),
+                    model_id: "neon".into(),
+                    effort: Some("low".into()),
+                    permission_profile: Some("standard_workspace".into()),
+                    health: protocol::FallbackSlotHealth::Ready,
+                }],
+            },
+        )?
+        else {
+            return Err("save chain".into());
+        };
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "Real Bot".into(),
+                color_token: "accent".into(),
+                soul_markdown: "Answer concisely.".into(),
+                fallback_chain_id: chain.chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("save bot".into());
+        };
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("create session".into());
+        };
+
+        // Turn 1: executes real neon-low (never demo).
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "turn 1".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: None,
+                override_model_id: None,
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs = wait_for_assistant_count(&mut client, &session.session_id, 1)?;
+        assert_eq!(msgs[0].0, agy.backend_id);
+        assert_eq!(msgs[0].1, "neon");
+        assert_eq!(msgs[0].2, "ran:neon-low");
+
+        // Switch chain to put gemini-pro-orchestrator-neon at slots[0] (default effort low),
+        // then SelectTurnModel with effort="high" and send Turn 2 WITH matching override.
+        let A::FallbackChainSaved { chain: updated } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: Some(chain.chain_id.clone()),
+                name: "Agy Real Chain".into(),
+                shared: false,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "gemini-pro-orchestrator-neon".into(),
+                        effort: Some("low".into()),
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "neon".into(),
+                        effort: Some("low".into()),
+                        permission_profile: Some("standard_workspace".into()),
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                ],
+            },
+        )?
+        else {
+            return Err("update chain".into());
+        };
+        command(
+            &mut client,
+            C::SelectTurnModel {
+                session_id: session.session_id.clone(),
+                bot_id: bot.bot_id.clone(),
+                backend_id: agy.backend_id.clone(),
+                model_id: "gemini-pro-orchestrator-neon".into(),
+                effort: Some("high".into()),
+                expected_rev: updated.updated_at_ms,
+                policy: MidTurnSwitchPolicy::NextTurnOnly,
+            },
+        )?;
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "turn 2".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id.clone()),
+                override_model_id: Some("gemini-pro-orchestrator-neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs = wait_for_assistant_count(&mut client, &session.session_id, 2)?;
+        assert_eq!(msgs[1].0, agy.backend_id);
+        assert_eq!(msgs[1].1, "gemini-pro-orchestrator-neon");
+        assert_eq!(
+            msgs[1].2, "ran:gemini-pro-orchestrator-neon-high",
+            "Choice.effort MUST be preserved when SendMessage passes matching override"
+        );
+
+        // Turn 3 with no override stays on slots[0] (real engine, never Offline demo).
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "turn 3".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: None,
+                override_model_id: None,
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs = wait_for_assistant_count(&mut client, &session.session_id, 3)?;
+        assert_eq!(msgs[2].0, agy.backend_id);
+        assert_eq!(msgs[2].1, "gemini-pro-orchestrator-neon");
+        assert_eq!(msgs[2].2, "ran:gemini-pro-orchestrator-neon-low");
+
+        // 2. Unmatched override MUST fail closed (BackendUnavailable), never fall back to demo.
+        assert_eq!(
+            command_error(
+                &mut client,
+                C::SendMessage {
+                    session_id: session.session_id.clone(),
+                    text: "invalid override".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    override_backend_id: Some(agy.backend_id),
+                    override_model_id: Some("nonexistent-model-xyz".into()),
+                    reply_to: None,
+                    attachment_tokens: vec![],
+                    reply_target: None,
+                    diff_annotations: vec![],
+                },
+            )?,
+            ErrorCode::BackendUnavailable
+        );
+
+        // 3. Mixed chain [unauthenticated real engine, demo-offline] MUST fail closed and
+        // NEVER silently execute Offline demo!
+        let A::FallbackChainSaved { chain: mixed_chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "Mixed Real And Demo".into(),
+                shared: false,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: unauth_claude.backend_id,
+                        model_id: "sonnet".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    demo_slot,
+                ],
+            },
+        )?
+        else {
+            return Err("mixed chain".into());
+        };
+        let A::BotSaved { bot: mixed_bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "Mixed Bot".into(),
+                color_token: "accent".into(),
+                soul_markdown: "Must not silently run demo.".into(),
+                fallback_chain_id: mixed_chain.chain_id,
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("mixed bot".into());
+        };
+        let A::SessionCreated {
+            session: mixed_session,
+        } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: mixed_bot.bot_id,
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("mixed session".into());
+        };
+        assert_eq!(
+            command_error(
+                &mut client,
+                C::SendMessage {
+                    session_id: mixed_session.session_id.clone(),
+                    text: "must fail closed".into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    override_backend_id: None,
+                    override_model_id: None,
+                    reply_to: None,
+                    attachment_tokens: vec![],
+                    reply_target: None,
+                    diff_annotations: vec![],
+                },
+            )?,
+            ErrorCode::BackendUnavailable
+        );
+        let R::SessionLoaded { snapshot } = query(
+            &mut client,
+            Q::LoadSession {
+                session_id: mixed_session.session_id,
+                since_seq: None,
+                limit: None,
+            },
+        )?
+        else {
+            return Err("mixed snapshot".into());
+        };
+        assert!(snapshot.entries.is_empty());
+        assert!(snapshot.active_turns.is_empty());
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+
+#[test]
+fn d59_legacy_tier1_sqlite_auto_upgrades_to_direct_without_approval() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    setup_home_dirs(&home)?;
+    let agy_bin = home.join(".local/bin/agy");
+    fs::write(&agy_bin, ECHO_MODEL_PEER)?;
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o700))?;
+
+    // First boot creates the SQLite schema cleanly, then shut down.
+    {
+        let (mut client, daemon) = spawn_daemon(&home)?;
+        let _ = wait_ready(&mut client, Agent::Agy)?;
+        client.request(&Request::Shutdown)?;
+        daemon.join().map_err(|_| "join")??;
+    }
+
+    // Rewrite app_settings to simulate a legacy v3.7.1 database with tier1_zero_net_relay.
+    let db_path = home.join(".hexagon/v2/db/main.sqlite");
+    {
+        let db = Connection::open(&db_path)?;
+        let body: String =
+            db.query_row("SELECT body FROM app_settings WHERE singleton=1", [], |r| {
+                r.get(0)
+            })?;
+        let mut val: serde_json::Value = serde_json::from_str(&body)?;
+        val["native_execution_mode"] = serde_json::Value::String("tier1_zero_net_relay".into());
+        let updated = serde_json::to_string(&val)?;
+        assert!(updated.contains("tier1_zero_net_relay"));
+        db.execute(
+            "UPDATE app_settings SET body=? WHERE singleton=1",
+            [updated],
+        )?;
+    }
+
+    // Reboot daemon: legacy tier1_zero_net_relay MUST auto-upgrade silently to Tier2LocalLoginDirect.
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let R::AppSettings { settings } = query(&mut client, Q::GetAppSettings)? else {
+            return Err("settings".into());
+        };
+        assert_eq!(settings.native_execution_mode, Tier2LocalLoginDirect);
+
+        // Updating with a legacy Tier1ZeroNetRelay patch needs 0 receipt and normalizes to direct.
+        update_mode_without_receipt(&mut client, Tier1ZeroNetRelay)?;
+
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+        assert_eq!(agy.dispatch_readiness, Some(ReadyDirect));
+
+        let R::BotList { bots } = query(&mut client, Q::ListBots)? else {
+            return Err("bots".into());
+        };
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bots[0].bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("session".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "direct after legacy db upgrade".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id.clone()),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs = wait_for_assistant_count(&mut client, &session.session_id, 1)?;
+        assert_eq!(msgs[0].0, agy.backend_id);
+        assert_eq!(msgs[0].2, "ran:neon-high");
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}

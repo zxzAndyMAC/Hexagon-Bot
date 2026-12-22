@@ -954,27 +954,7 @@ impl AgentRef {
 
 /// ROOT binds the workspace subtree. Strict parents get only literal metadata access.
 pub fn native_sandbox_policy(root: &Path) -> Result<String> {
-    native_sandbox_policy_with_relay(root, None)
-}
-
-pub fn native_sandbox_policy_with_relay(
-    root: &Path,
-    relay: Option<&hex_agent::live::inference_relay::Relay>,
-) -> Result<String> {
-    native_launch_policy(root, None, relay)
-}
-
-/// Only the final PROGRAM, SCRIPT and INTERPRETER bindings participate in path lookup.
-pub fn native_launch_policy(
-    root: &Path,
-    roles: Option<[&Path; 3]>,
-    relay: Option<&hex_agent::live::inference_relay::Relay>,
-) -> Result<String> {
-    let port = relay
-        .map(|r| r.active_port())
-        .transpose()
-        .map_err(|_| Error::Denied)?;
-    sandbox_policy(root, port, roles)
+    sandbox_policy(root, None)
 }
 
 fn checked_parent(path: &Path) -> Result<&Path> {
@@ -992,18 +972,7 @@ fn checked_parent(path: &Path) -> Result<&Path> {
     Ok(parent)
 }
 
-fn sandbox_policy(
-    root: &Path,
-    relay_port: Option<u16>,
-    roles: Option<[&Path; 3]>,
-) -> Result<String> {
-    let network = match relay_port {
-        None => String::new(),
-        Some(port @ 1024..) => {
-            format!(r#" (allow network-outbound (remote tcp "localhost:{port}"))"#)
-        }
-        Some(_) => return Err(Error::Denied),
-    };
+fn sandbox_policy(root: &Path, roles: Option<[&Path; 3]>) -> Result<String> {
     let parent = checked_parent(root)?;
     if Path::new("/private/tmp").starts_with(root) || !root.is_dir() {
         return Err(Error::Denied);
@@ -1046,19 +1015,8 @@ fn sandbox_policy(
                 (require-any (regex #"^{ancestors}(/[^/]+)*/(\.[^/]+|credentials\..*|secrets\..*|service-account\.json|terraform\.tfstate.*|id_[^/]+)(/|$)")
                     (regex #"\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|ppk|age|gpg|asc)$"))))
             (allow file-read* file-write* (subpath (param "PRIVATE")))
-            (allow sysctl-read){network}"#
+            (allow sysctl-read)"#
     ))
-}
-
-// Only this pinned build was measured. Shared objects are not preference domains.
-const CODEX_0_177_4_SHA256: &str =
-    "6d04966587a2a8e4673cb93d1e2ea42c750b272b30abfa03c69e70a32012dd53";
-
-fn codex_sync_rules() -> String {
-    let uid = nix::unistd::geteuid().as_raw();
-    format!(
-        r#" (allow file-read-metadata (literal "/etc")) (allow ipc-posix-shm-read-data (ipc-posix-name "apple.cfprefs.{uid}v1")) (allow ipc-posix-shm-read-data (ipc-posix-name "apple.cfprefs.daemonv1")) (allow mach-lookup (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent"))"#
-    )
 }
 
 // Even approved native operations are committed by the daemon. A CLI can
@@ -1069,7 +1027,6 @@ impl AgentRef {
         binding: &hex_agent::live::NativeBinding,
         cmd: std::process::Command,
         staging: &tempfile::TempDir,
-        relay: Option<&hex_agent::live::inference_relay::Relay>,
     ) -> crate::Result<std::process::Command> {
         use crate::Error::Denied;
         use std::{os::unix::process::CommandExt, process::Stdio};
@@ -1134,24 +1091,10 @@ impl AgentRef {
             } else {
                 return Err(Denied);
             };
-        let mut policy = native_launch_policy(
+        let policy = sandbox_policy(
             &binding.root,
             Some([program, script.as_path(), interpreter]),
-            relay,
         )?;
-        let codex_sync = relay.is_some()
-            && self.agent() == Agent::Codex
-            && binding.protocol == hex_agent::live::NativeProtocol::CodexAppServer
-            && self.trust_tier() == TrustTier::SignedMachO
-            && self.verified_node().is_none()
-            && binding.binary.to_hex() == CODEX_0_177_4_SHA256
-            && cmd
-                .get_args()
-                .take(3)
-                .eq(["app-server", "--listen", "stdio://"].map(OsStr::new));
-        if codex_sync {
-            policy.push_str(&codex_sync_rules());
-        }
         let mut sandbox = Command::new("/usr/bin/sandbox-exec");
         for (name, path) in [
             ("PROGRAM", program),
@@ -1185,176 +1128,6 @@ impl AgentRef {
         if binding.protocol == hex_agent::live::NativeProtocol::CodexAppServer {
             sandbox.env("CODEX_HOME", binding.private_home.join(".codex"));
         }
-        if let Some(relay) = relay {
-            relay
-                .configure(&mut sandbox, &binding.private_home)
-                .map_err(|_| Denied)?;
-            // Only the Codex relay configurator supplies this key after env_clear.
-            if codex_sync
-                && !sandbox.get_envs().any(|(key, value)| {
-                    key == "HEX_RELAY_TOKEN" && value.is_some_and(|v| !v.is_empty())
-                })
-            {
-                return Err(Denied);
-            }
-        }
         Ok(sandbox)
     }
-}
-
-// This sink never forwards or authenticates. Inspect only the first request line.
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-#[ignore = "B4b D23 only: one explicitly authorized offline Agy observation"]
-fn agy_confined_offline_observation() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use serde_json::{Value, json};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        os::unix::{fs::PermissionsExt, process::CommandExt},
-        process::Stdio,
-        time::{Duration, Instant},
-    };
-    let home = env::home_dir().ok_or(Error::Denied)?.canonicalize()?;
-    let source = PathBuf::from(env::var_os("HEX_B4B_AGY_BINARY").ok_or(Error::Denied)?);
-    let verified = verify_candidate(Agent::Agy, &home, &source, false)?;
-    if verified.trust_tier != TrustTier::SignedMachO || !source.ends_with("agy") {
-        return Err(Error::Denied.into());
-    }
-    let tmp = tempfile::tempdir_in("/tmp")?;
-    let base = tmp.path().canonicalize()?;
-    let program = base.join("agy");
-    fs::copy(&source, &program)?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o500))?;
-    if open_and_read_file(&program, None)?.1 != verified.binary_sha256 {
-        return Err(Error::Stale.into());
-    }
-    let root = base.join("empty");
-    let private = base.join("private");
-    for dir in [&root, &private] {
-        fs::create_dir(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        assert_eq!(dir.symlink_metadata()?.permissions().mode() & 0o777, 0o700);
-        assert!(dir.read_dir()?.next().is_none());
-    }
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let addr = listener.local_addr()?;
-    let mut cmd = Command::new("/usr/bin/sandbox-exec");
-    for (name, path) in [
-        ("ROOT", &root),
-        ("PRIVATE", &private),
-        ("PROGRAM", &program),
-        ("SCRIPT", &program),
-        ("INTERPRETER", &program),
-    ] {
-        cmd.arg("-D").arg(format!("{name}={}", path.display()));
-    }
-    let mut child = cmd
-        .arg("-p")
-        .arg(sandbox_policy(
-            &root,
-            Some(addr.port()),
-            Some([program.as_path(); 3]),
-        )?)
-        .arg(program)
-        .args(["acp", "--sandbox", "--no-server", "--cloud_code_endpoint"])
-        .arg(format!("http://{addr}"))
-        .arg("--app-data-dir")
-        .arg(private.join("agy-data"))
-        .arg("--gemini-dir")
-        .arg(private.join(".gemini"))
-        .args(["--disable-telemetry", "--log-file", "/dev/null"])
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("HOME", &private)
-        .env("TMPDIR", &private)
-        .current_dir(&root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    let mut input = child.stdin.take().ok_or(Error::Stopped)?;
-    let output = child.stdout.take().ok_or(Error::Stopped)?;
-    let outcome = std::thread::scope(|scope| {
-        let acp = scope.spawn(move || -> Option<&'static str> {
-            let mut lines = BufReader::new(output.take(65536)).lines();
-            let mut session = Value::Null;
-            for (id, method) in [(1, "initialize"), (2, "session/new"), (3, "session/prompt")] {
-                let params = match id {
-                    1 => json!({"protocolVersion":1,"clientCapabilities":{}}),
-                    2 => json!({"cwd":root,"mcpServers":[]}),
-                    _ => json!({"sessionId":session,"prompt":[{"type":"text","text":"Reply OK"}]}),
-                };
-                let rpc = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-                writeln!(input, "{rpc}").ok()?;
-                loop {
-                    let v: Value = serde_json::from_str(&lines.next()?.ok()?).ok()?;
-                    if v["id"] != id || v.get("method").is_some() {
-                        continue;
-                    }
-                    if let Some(e) = v.get("error") {
-                        return Some(if e["code"] == -32000 {
-                            "ACP authentication required"
-                        } else {
-                            "ACP rejected before inference"
-                        });
-                    }
-                    if id == 2 {
-                        session = v["result"]["sessionId"].clone();
-                        session.as_str()?;
-                    }
-                    break;
-                }
-            }
-            None
-        });
-        let until = Instant::now() + Duration::from_secs(12);
-        let mut observed = None;
-        while Instant::now() < until {
-            if let Ok((mut stream, _)) = listener.accept() {
-                if stream
-                    .set_read_timeout(Some(Duration::from_secs(1)))
-                    .is_ok()
-                {
-                    let mut line = zeroize::Zeroizing::new(Vec::new());
-                    let _ = BufReader::new((&mut stream).take(512)).read_until(b'\n', &mut line);
-                    observed = Some(
-                        if line.starts_with(b"POST /v1internal:")
-                            && line.ends_with(b" HTTP/1.1\r\n")
-                        {
-                            "Cloud Code HTTP/1.1 POST observed, authorization unproven"
-                        } else {
-                            "other transport or operation observed"
-                        },
-                    );
-                }
-                break;
-            }
-            if acp.is_finished() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        child.wait()?;
-        let result = acp.join().map_err(|_| Error::Stopped)?;
-        Ok::<_, Error>(
-            observed
-                .or(result)
-                .unwrap_or("no inference request observed"),
-        )
-    })?;
-    writeln!(
-        std::io::stderr(),
-        "Agy offline probe: {outcome}. Lease denied."
-    )?;
-    Ok(())
-}
-
-#[cfg(all(test, target_os = "macos"))]
-#[test]
-fn relay_contract_codex_metadata_ab() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    super::relay_contract::codex_ab(AgentRef::confined)
 }

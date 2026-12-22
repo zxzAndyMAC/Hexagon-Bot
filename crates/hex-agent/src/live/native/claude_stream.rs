@@ -118,13 +118,3 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 }
-
-pub(super) fn relay(cmd: &mut Command, url: &str, relay: &inference_relay::Relay) {
-    if !cmd.get_args().any(|arg| arg == "--model") {
-        cmd.arg("--model").arg(&relay.scope.model);
-    }
-    cmd.arg("--bare")
-        .env("ANTHROPIC_BASE_URL", url)
-        .env("ANTHROPIC_API_KEY", relay.token.as_str())
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-}

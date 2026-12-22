@@ -65,7 +65,7 @@ fn estimate(text: &str) -> u32 {
     (text.chars().count() as u32).div_ceil(4)
 }
 fn soul(markdown: String, old: Option<&Soul>) -> Result<Soul> {
-    clean(&markdown)?;
+    clean_catalog_text(&markdown, 8192, true)?;
     Ok(Soul {
         estimated_tokens: estimate(&markdown),
         markdown,
@@ -75,10 +75,6 @@ fn soul(markdown: String, old: Option<&Soul>) -> Result<Soul> {
             .ok_or(Error::Invalid)?,
         updated_at_ms: now()?,
     })
-}
-fn label(s: &str) -> Result<()> {
-    valid(s.len() <= 128)?;
-    clean(s)
 }
 #[derive(Default)]
 pub(super) struct BotSettings {
@@ -95,8 +91,8 @@ pub(super) fn save_bot(
     tool_permissions: ToolPermissionProfile,
     settings: BotSettings,
 ) -> Result<Bot> {
-    label(&display_name)?;
-    label(&color_token)?;
+    clean_catalog_text(&display_name, 128, false)?;
+    clean_identifier_token(&color_token, 64)?;
     let old = id.as_ref().map(|i| Bot::get(db, i)).transpose()?;
     let chain = FallbackChain::get(db, &fallback_chain_id)?;
     require(
@@ -140,7 +136,7 @@ pub(super) fn save_chain(
     shared: bool,
     slots: Vec<FallbackSlot>,
 ) -> Result<FallbackChain> {
-    label(&name)?;
+    clean_catalog_text(&name, 128, false)?;
     valid((1..=32).contains(&slots.len()))?;
     let mut updated_at_ms = now()?;
     if let Some(id) = &id {
@@ -167,9 +163,9 @@ pub(super) fn save_chain(
             [s.backend_id.as_str()],
             |r| r.get(0),
         )?)?;
-        label(&s.model_id)?;
+        clean_model_id(&s.model_id)?;
         for x in [&s.effort, &s.permission_profile].into_iter().flatten() {
-            label(x)?;
+            clean_identifier_token(x, 64)?;
         }
     }
     let chain = FallbackChain {
@@ -190,8 +186,8 @@ pub(super) fn save_group(
     member_bot_ids: Vec<BotId>,
     policy: GroupPolicy,
 ) -> Result<Group> {
-    label(&display_name)?;
-    label(&color_token)?;
+    clean_catalog_text(&display_name, 128, false)?;
+    clean_identifier_token(&color_token, 64)?;
     let n = member_bot_ids.len();
     valid(
         (1..=32).contains(&n)
@@ -364,7 +360,7 @@ pub(super) fn command(db: &Connection, c: C) -> Result<A> {
                     .join("\n"),
                 SoulPolishMode::CustomInstruction { .. } => return Err(Error::Exhausted),
             };
-            clean(&proposed_markdown)?;
+            clean_catalog_text(&proposed_markdown, 8192, true)?;
             A::BotSoulPolished {
                 result: SoulPolishResult {
                     bot_id,

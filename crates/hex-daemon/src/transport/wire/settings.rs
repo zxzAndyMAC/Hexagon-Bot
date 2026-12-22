@@ -6,19 +6,24 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS app_settings(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL)",
     )?;
+    let default = AppSettings {
+        native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
+        ..AppSettings::default()
+    };
     db.execute(
         "INSERT OR IGNORE INTO app_settings VALUES(1,?)",
-        [json(&AppSettings::default())?],
+        [json(&default)?],
     )?;
     load(db).map(drop)
 }
 
 pub(super) fn load(db: &Connection) -> Result<AppSettings> {
-    let settings = decode(db.query_row(
+    let mut settings: AppSettings = decode(db.query_row(
         "SELECT body FROM app_settings WHERE singleton=1",
         [],
         |r| r.get(0),
     )?)?;
+    settings.native_execution_mode = NativeExecutionMode::Tier2LocalLoginDirect;
     validate(&settings)?;
     Ok(settings)
 }

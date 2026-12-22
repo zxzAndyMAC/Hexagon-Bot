@@ -1063,9 +1063,10 @@ fn w351_r2_p0_1_dynamic_native_model_selection_and_verified_cli_args() -> Test {
     let _probe_guard = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     probe::invalidate_cache();
     let tmp = TempDir::new_in("/tmp")?;
-    let home = private_dir(tmp.path(), "home")?;
+    let base = tmp.path().canonicalize()?;
+    let home = private_dir(&base, "home")?;
     let run = private_dir(&home.join(".hexagon/v2"), "run")?;
-    let work = private_dir(tmp.path(), "r2-model-work")?;
+    let work = private_dir(&base, "r2-model-work")?;
     let bin = home.join(".local/bin");
     fs::create_dir_all(&bin)?;
     fs::set_permissions(home.join(".local"), fs::Permissions::from_mode(0o700))?;
@@ -1075,7 +1076,7 @@ fn w351_r2_p0_1_dynamic_native_model_selection_and_verified_cli_args() -> Test {
     write_exec(
         &bin.join("claude"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.1.346 (Claude Code)\"; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > /dev/null\necho '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"hi-claude\"}}}}}}'\necho '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi-claude\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.1.346 (Claude Code)\"; exit 0; fi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then echo '{{\"loggedIn\":true}}'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\nread -r _prompt || exit 91\necho '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"claude-r2\"}}'\necho '{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":\"hi-claude\"}}}}}}'\necho '{{\"type\":\"result\",\"session_id\":\"claude-r2\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi-claude\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\nread -r _eof\nexit 0\n",
             claude_args.display()
         )
         .as_bytes(),
@@ -1085,7 +1086,7 @@ fn w351_r2_p0_1_dynamic_native_model_selection_and_verified_cli_args() -> Test {
     write_exec(
         &bin.join("gemini"),
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"0.38.1\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\ncat > /dev/null\necho '{{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"hi-gemini\",\"delta\":true}}'\necho '{{\"type\":\"result\",\"status\":\"success\",\"stats\":{{\"input_tokens\":5,\"output_tokens\":2}}}}'\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"0.38.1\"; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\nread -r _init || exit 91\necho '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1}}}}'\nread -r _new || exit 91\necho '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"gem-r2\"}}}}'\nread -r _prompt || exit 91\necho '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"gem-r2\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"hi-gemini\"}}}}}}}}'\necho '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"end_turn\"}}}}'\nread -r _eof\nexit 0\n",
             gemini_args.display()
         )
         .as_bytes(),

@@ -177,7 +177,6 @@ pub struct InferenceLease {
     pub(super) target: std::sync::Arc<InferenceTarget>,
     pub(super) expires: Instant,
     pub(super) revoked: hex_agent::live::TurnCancel,
-    pub(crate) relay_plan: Option<std::sync::Arc<super::relay_issuer::RelayPlan>>,
 }
 
 impl InferenceLease {
@@ -192,14 +191,11 @@ impl InferenceLease {
             target: std::sync::Arc::new(target.clone()),
             expires,
             revoked,
-            relay_plan: None,
         }
     }
 
     pub(crate) fn current(&self) -> bool {
-        Instant::now() < self.expires
-            && !self.revoked.is_cancelled()
-            && self.relay_plan.as_ref().is_none_or(|p| (p.current)())
+        Instant::now() < self.expires && !self.revoked.is_cancelled()
     }
 }
 
@@ -316,7 +312,7 @@ impl Live {
             .1
             .channel
             .as_ref()
-            .is_some_and(|v| v.current() && v.reached())
+            .is_some_and(InferenceLease::current)
         {
             return Err(Error::Stale);
         }

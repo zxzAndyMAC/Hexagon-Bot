@@ -8,7 +8,6 @@ use super::*;
 use crate::platform::{
     Agent, AgentRef,
     probe_cache::{Checkpoint, Handshake, InferenceLease, InferenceTarget},
-    relay_issuer::{RelayPlan, ServiceGrant},
     secure_temp_dir,
 };
 use agent::live::{NativeBinding, NativeProtocol, NativeTurn, native_mailbox};
@@ -91,86 +90,6 @@ struct NativeRun {
     wake: Mutex<Option<std::task::Waker>>,
 }
 
-impl Kernel {
-    // Keep the provider registry out of the lease's ownership graph. Binding a credential
-    // uses the same Vault gate and verified service revision as a direct HTTP dispatch.
-    pub(in crate::transport::wire) fn relay_plan(
-        self: &Arc<Self>,
-        target: &InferenceTarget,
-        grant: &ServiceGrant,
-    ) -> Option<RelayPlan> {
-        let native = self
-            .providers
-            .route(&BackendId::new(target.backend.clone()))?;
-        let live = native.live_probe()?;
-        if !self.providers.dynamic()
-            || !live.current()
-            || native.native() != Some(target.agent)
-            || !native.matches_model(&target.model)
-            || target.binary != live.installation.binary_sha256()
-            || target.installation != live.installation.identity_stamp()
-        {
-            return None;
-        }
-        #[cfg(test)]
-        if grant.fixture.is_some() {
-            return grant.offline_plan(Arc::downgrade(live));
-        }
-        let service = self
-            .providers
-            .route(&BackendId::new(grant.service_backend.clone()))?;
-        if !target
-            .protocol
-            .supports_relay(service.api, &grant.endpoint, &grant.model)
-            || service.model != grant.model
-            || service.cache_key_endpoint()? != grant.endpoint
-        {
-            return None;
-        }
-        let kernel = Arc::downgrade(self);
-        let live = Arc::downgrade(live);
-        let stamp = self.providers.binding_stamp(&service.id).ok()?;
-        let id = service.id.clone();
-        let current = Arc::new(move || {
-            live.upgrade().is_some_and(|v| v.current())
-                && kernel.upgrade().is_some_and(|k| {
-                    k.providers
-                        .route(&service.id)
-                        .is_some_and(|r| Arc::ptr_eq(&r, &service))
-                        && k.providers.valid_now(&service.id).is_ok()
-                })
-        });
-        let kernel = Arc::downgrade(self);
-        let valid = current.clone();
-        let bind = Box::new(move |scope| {
-            let kernel = kernel.upgrade().ok_or(Denied)?;
-            if !valid() {
-                return Err(Denied);
-            }
-            let mut secret = zeroize::Zeroizing::default();
-            let Transport::Http(http) = kernel
-                .providers
-                .bind(&id, &mut secret, None)
-                .map_err(|_| Denied)?
-            else {
-                return Err(Denied);
-            };
-            if !valid() {
-                return Err(Denied);
-            }
-            agent::live::inference_relay::Relay::start(http, scope)
-        });
-        Some(RelayPlan {
-            stamp,
-            model: grant.model.clone(),
-            current,
-            bind,
-            reached: Arc::default(),
-            started: AtomicBool::new(false),
-        })
-    }
-}
-
 impl Host {
     pub(super) fn request_native(
         &mut self,
@@ -215,9 +134,6 @@ impl Host {
         if channel.direct_home().is_some() {
             stamp.push_str(":direct");
         }
-        if let Some(relay) = &channel.relay_plan {
-            stamp.push_str(&relay.stamp);
-        }
         let scope = core::sha256(
             json(&(
                 &self.lane.active.session_id,
@@ -240,9 +156,7 @@ impl Host {
         .to_hex();
         let anchor = private_dir::Anchor::open(&self.rt.store.root, path)?;
         let scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
-        let private = private_dir::Private::new(
-            protocol == CodexAppServer && channel.direct_home().is_none(),
-        )?;
+        let private = private_dir::Private::new(false)?;
         let private_home = private.path();
         require(!private_home.starts_with(path))?;
         let checkpoint = Checkpoint {

@@ -354,7 +354,6 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
-    native_exec_mode: crate::platform::direct_launch::ModeState,
     turn_host: Arc<wire::context::TurnHost>,
     assets: Arc<crate::assets::AssetStore>,
     hiring: Arc<crate::hiring::HiringRuntime>,
@@ -368,7 +367,6 @@ struct Kernel {
     host: HostServices,
     online: Option<wire::Online>,
     providers: wire::Providers,
-    relay_authority: Arc<crate::platform::relay_authority::RelayAuthority>,
     backends: std::sync::Mutex<wire::DiscoveryCache>,
     cua: wire::CuaSupervisor,
     logs: logs::Logs,
@@ -743,54 +741,8 @@ pub use wire::{
     w3_runtime::UpdateRelease,
     w3_work::{TurnEdit, TurnEditRequest},
 };
-/// A process-local capability held only by the trusted launcher for this daemon lifetime.
-#[derive(Clone)]
-pub struct RelayControl(std::sync::Weak<Kernel>);
-
-impl RelayControl {
-    /// Approve the exact, verified service revision reviewed by the host.
-    pub fn bind(
-        &self,
-        agent: Agent,
-        service: &hex_protocol::ServiceView,
-        expected_model: &str,
-    ) -> Result<()> {
-        let kernel = self.0.upgrade().ok_or(Error::Stopped)?;
-        wire::services::change_binding(
-            &kernel,
-            agent,
-            Some((service.clone(), expected_model.into())),
-        )
-    }
-
-    pub fn revoke_binding(&self, agent: Agent) -> Result<()> {
-        let kernel = self.0.upgrade().ok_or(Error::Stopped)?;
-        wire::services::change_binding(&kernel, agent, None)
-    }
-}
-
-thread_local! {
-    static RELAY_CONTROL: std::cell::Cell<Option<std::sync::mpsc::Sender<RelayControl>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-impl HostServices {
-    /// Return a weak management handle on this synchronous launch only. No wire command.
-    pub fn serve_with_relay_control(
-        self,
-        root: &Path,
-        key: [u8; 32],
-        ready: std::sync::mpsc::Sender<RelayControl>,
-    ) -> Result<()> {
-        RELAY_CONTROL.set(Some(ready));
-        serve_host(root, key, self)
-    }
-}
-
 pub fn serve_host(root: &Path, key: [u8; 32], services: HostServices) -> Result<()> {
     let store: crate::platform::LocalStore = Box::new(crate::platform::Protected);
-    #[cfg(all(test, target_os = "macos"))]
-    let store = relay_fixture::STORE.take().unwrap_or(store);
     serve_configured(
         root,
         key,
@@ -815,7 +767,6 @@ fn serve_configured(
     cua: CuaSupervisor,
     generator: Option<LiveSource>,
 ) -> Result<()> {
-    let control = RELAY_CONTROL.take();
     // Parentage is a lifecycle signal only. Authority still comes from
     // the application key and a successful challenge on every channel.
     let launcher = nix::unistd::getppid();
@@ -902,11 +853,6 @@ fn serve_configured(
         host.quota_source_factory.clone(),
     );
     let kernel = Arc::new(Kernel {
-        native_exec_mode: wire::native_mode(&main)?,
-        relay_authority: Arc::new(wire::services::load_relay_authority(
-            &main,
-            providers.clone(),
-        )?),
         turn_host: Default::default(),
         assets,
         hiring: Arc::new(crate::hiring::HiringRuntime::default()),
@@ -959,11 +905,6 @@ fn serve_configured(
     let _probes = kernel.start_probes()?;
     let cli_endpoint = wire::cli_sock::bind(root)?;
     let (stop, wake) = UnixStream::pair()?;
-    if let Some(ready) = control {
-        ready
-            .send(RelayControl(Arc::downgrade(&kernel)))
-            .map_err(|_| Error::Stopped)?;
-    }
     let mut last_sweep = Instant::now();
     let mut maintenance = crate::store::maintenance::MaintenanceState::default();
     let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = vec![];
@@ -1728,117 +1669,4 @@ pub fn serve_native_host(
         Default::default(),
         Some(LiveSource::Live(providers, Some(Box::new(host)))),
     )
-}
-
-// Only the library test binary substitutes the secret store and final HTTPS hop.
-// The actual daemon, native probe, service lookup, authorization and lease run unchanged.
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) mod relay_fixture {
-    use super::*;
-    use crate::platform::{
-        LocalStore,
-        probe_cache::{InferenceLease, InferenceTarget},
-        relay_issuer::{RelayPlan, ServiceGrant},
-    };
-    use hex_agent::{AgentError::Denied, Api, live::inference_relay::Relay};
-    use std::{cell::Cell, sync::mpsc::Sender};
-
-    type Hold = Sender<(Arc<Relay>, InferenceLease)>;
-    thread_local! {
-        pub(crate) static STORE: Cell<Option<LocalStore>> = const { Cell::new(None) };
-        pub(crate) static UPSTREAM: Cell<Option<Peer>> = const { Cell::new(None) };
-        pub(crate) static HOLD: Cell<Option<Hold>> = const { Cell::new(None) };
-    }
-
-    pub(crate) struct Peer {
-        pub address: std::net::SocketAddr,
-        pub key: Uuid,
-        pub app: [u8; 32],
-        pub hold: Hold,
-    }
-
-    impl Peer {
-        pub(in crate::transport) fn redirect(
-            &self,
-            kernel: &std::sync::Weak<Kernel>,
-            grant: &ServiceGrant,
-            mut plan: RelayPlan,
-        ) -> Option<RelayPlan> {
-            if grant.endpoint != "https://approved.invalid/v1/responses"
-                || grant.model != "m"
-                || grant.fixture.is_some()
-            {
-                return None;
-            }
-            let kernel = kernel.clone();
-            let (address, key, app, hold) = (self.address, self.key, self.app, self.hold.clone());
-            plan.bind = Box::new(move |scope| {
-                let k = kernel.upgrade().ok_or(Denied)?;
-                let challenge = k.gate.challenge().map_err(|_| Denied)?;
-                let proof = AppKey::new(app).prove(challenge.bytes());
-                let session = k.gate.accept(challenge, &proof).map_err(|_| Denied)?;
-                let host = crate::platform::Host::new(&k.gate, &session);
-                let secret = k.vault.read_at(&host, key).map_err(|_| Denied)?;
-                if secret.as_slice() != b"fixture-only-canary" {
-                    return Err(Denied);
-                }
-                let relay = Relay::loopback(Api::OpenAiResponses, address, scope)?;
-                HOLD.set(Some(hold.clone()));
-                Ok(relay)
-            });
-            Some(plan)
-        }
-    }
-
-    impl RelayControl {
-        pub(crate) fn authorize(&self, t: &InferenceTarget) -> Option<ServiceGrant> {
-            self.0.upgrade()?.relay_authority.authorize(t)
-        }
-
-        pub(crate) fn actor(&self) -> Result<crate::store::actor::Actor> {
-            Ok(self.0.upgrade().ok_or(Error::Stopped)?.store.db.clone())
-        }
-
-        pub(crate) fn deposit(
-            &self,
-            client: &mut Client,
-            challenge: &hex_protocol::CredentialEnrollmentChallenge,
-            app: &[u8; 32],
-        ) -> Result<()> {
-            use ring::{aead::*, hkdf};
-            let epoch = self.0.upgrade().ok_or(Error::Stopped)?.epoch.get();
-            let id = Uuid::try_parse(challenge.credential_receipt_id.as_str())
-                .map_err(|_| Error::Invalid)?;
-            let body = serde_json::to_vec(challenge).map_err(|_| Error::Invalid)?;
-            let digest = *hex_core::sha256(&body).as_bytes();
-            let context = [epoch.to_be_bytes().as_slice(), id.as_bytes(), &digest].concat();
-            let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"hex-deposit-aead-v1").extract(app);
-            let info = [b"key".as_slice(), &context];
-            let key = LessSafeKey::new(
-                prk.expand(&info, &CHACHA20_POLY1305)
-                    .map_err(|_| Error::Invalid)?
-                    .into(),
-            );
-            let aad = [b"hex-deposit-v1".as_slice(), &context].concat();
-            let mut data = b"replacement-synthetic".to_vec();
-            key.seal_in_place_append_tag(
-                Nonce::assume_unique_for_key([7; 12]),
-                Aad::from(aad),
-                &mut data,
-            )
-            .map_err(|_| Error::Invalid)?;
-            send(
-                &mut client.0,
-                &Request::DepositCredential {
-                    receipt_id: id,
-                    binding_digest: digest,
-                },
-            )?;
-            client.0.transmit(&[vec![7; 12], data].concat())?;
-            match client.response()? {
-                Reply::CredentialDeposited { .. } => Ok(()),
-                _ => Err(Error::Denied),
-            }
-        }
-    }
 }
