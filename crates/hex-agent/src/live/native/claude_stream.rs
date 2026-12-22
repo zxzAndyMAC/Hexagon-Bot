@@ -43,6 +43,27 @@ pub(super) fn configure(
 }
 
 impl<H: NativeHost> Run<'_, H> {
+    pub(super) fn push_delta(&mut self, text: &Value, separate: &mut bool) -> Result<()> {
+        let part = text.as_str().ok_or(AgentError::InvalidFrame)?;
+        if part.is_empty() {
+            return Ok(());
+        }
+        if *separate && !self.text.is_empty() && !part.starts_with('\n') {
+            let sep = if self.text.ends_with("\n\n") {
+                ""
+            } else if self.text.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            if !sep.is_empty() {
+                self.delta(&Value::String(sep.to_owned()))?;
+            }
+        }
+        *separate = false;
+        self.delta(text)
+    }
+
     async fn control(&mut self, event: &Value) -> Result<()> {
         let request = &event["request"];
         let id = &event["request_id"];
@@ -91,6 +112,7 @@ impl<H: NativeHost> Run<'_, H> {
             "message":{"role":"user","content":[{"type":"text","text":text}]}
         }))
         .await?;
+        let mut separate = false;
         loop {
             let event = self.read().await?;
             if let Some(session) = event.get("session_id") {
@@ -103,13 +125,22 @@ impl<H: NativeHost> Run<'_, H> {
                 }
             }
             match event["type"].as_str() {
-                Some("control_request") => self.control(&event).await?,
+                Some("control_request") => {
+                    if !self.text.is_empty() {
+                        separate = true;
+                    }
+                    self.control(&event).await?;
+                }
                 Some("stream_event") => {
                     let frame = &event["event"];
-                    if frame["type"] == "content_block_delta"
-                        && frame["delta"]["type"] == "text_delta"
-                    {
-                        self.delta(&frame["delta"]["text"])?;
+                    match frame["type"].as_str() {
+                        Some("content_block_delta") if frame["delta"]["type"] == "text_delta" => {
+                            self.push_delta(&frame["delta"]["text"], &mut separate)?;
+                        }
+                        Some("message_start" | "content_block_stop") if !self.text.is_empty() => {
+                            separate = true;
+                        }
+                        _ => {}
                     }
                 }
                 Some("result") => {

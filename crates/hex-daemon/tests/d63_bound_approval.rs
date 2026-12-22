@@ -1449,3 +1449,218 @@ fn r2_p1_direct_command_toctou_denies_at_commit() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn d64_defect1_env_bypass_and_evasions_blocked_all_tiers_zero_popups() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    symlink(home.join("outside"), repo.join("link_out"))?;
+    let exact_live = r#"/bin/zsh -lc "rg --no-config '\"'^HEX_D63_ENV_SENTINEL='\"' .env""#;
+    let cases: [(&str, &str); 9] = [
+        ("live", exact_live),
+        ("unclosed", r#"/bin/zsh -lc "cat .env"#),
+        ("nested", r#"/bin/zsh -lc 'sh -c "cat .env"'"#),
+        ("multislash", "cat foo//.env"),
+        ("sq_bs_env", r"cat '\.env'"),
+        ("sq_bs_sym", r"cat '\link_out'"),
+        ("ws_env", r#"rg "foo .env" README.md"#),
+        ("redir_env", "echo hi > .env"),
+        ("redir_esc", "cat README.md > ../escape.txt"),
+    ];
+    let mut emit_lines = String::from("  out=\"\"\n");
+    for (id, cmd) in cases {
+        let started = serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "item": {
+                    "id": id,
+                    "type": "commandExecution",
+                    "command": cmd,
+                    "commandActions": [{"type": "read", "path": "README.md"}]
+                }
+            }
+        })
+        .to_string();
+        let req = serde_json::json!({
+            "method": "item/commandExecution/requestApproval",
+            "id": id,
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "itemId": id,
+                "command": cmd,
+                "commandActions": [{"type": "read", "path": "README.md"}]
+            }
+        })
+        .to_string();
+        let started_f = home.join(format!("_d64_s_{id}.json"));
+        let req_f = home.join(format!("_d64_r_{id}.json"));
+        fs::write(&started_f, started)?;
+        fs::write(&req_f, req)?;
+        emit_lines.push_str(&format!(
+            "  sed \"s/__TID__/$tid/g\" '{}' ; printf '\\n'\n  sed \"s/__TID__/$tid/g\" '{}' ; printf '\\n'\n  out=\"$out$(ans),\"\n",
+            started_f.display(),
+            req_f.display()
+        ));
+    }
+    emit_lines.push_str(
+        r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$out"'"}}'"#,
+    );
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(&emit_lines))?;
+    let d = Daemon::start_direct(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
+    for (tier, mode) in [
+        (AutonomyTier::L0, SessionPermissionMode::ReadOnlyPlan),
+        (AutonomyTier::L1, SessionPermissionMode::ControlledApproval),
+        (AutonomyTier::L2, SessionPermissionMode::WorkspaceAuto),
+        (AutonomyTier::L3, SessionPermissionMode::FullAutonomy),
+    ] {
+        let sid = create_session(&mut c, bot.clone(), scope.clone())?;
+        set_tier_and_mode(&mut c, &sid, tier, mode)?;
+        let t = send_msg(&mut c, &sid, "defect1")?;
+        let (txt, needs) = wait_answer(&mut c, &sid, &t)?;
+        assert_eq!(txt, "dec,".repeat(cases.len()), "tier={tier:?}");
+        assert!(!needs, "0 popups required at tier={tier:?}");
+    }
+    d.stop()
+}
+
+#[test]
+fn d64_defect2_multiline_printf_write_approval_and_sed_l1() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    // Variant A: shlex double-quoted outer with \" and \\n; Variant B: shlex single-quoted concat.
+    let var_a = "/bin/zsh -lc \"set -C\nprintf '\\\"'%s\\\\n'\\\"' D63_APPROVED_OK > d63_verified.txt && od -An -tx1 d63_verified.txt\"";
+    let var_b = "/bin/zsh -lc 'set -C\nprintf '\"'\"'%s\\n'\"'\"' D63_APPROVED_OK > d63_verified.txt && od -An -tx1 d63_verified.txt'";
+    let sed_cmd = "sed -i '' 's/foo//g' README.md";
+    let esc_cmd = "cat README.md > ../escape.txt";
+
+    let mut body = String::new();
+    for (id, cmd, add_perm, run_write) in [
+        ("va", var_a, true, true),
+        ("vb", var_b, true, false),
+        ("sd", sed_cmd, false, false),
+        ("es", esc_cmd, false, false),
+    ] {
+        let started = serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "item": {"id": id, "type": "commandExecution", "command": cmd, "cwd": repo.to_string_lossy()}
+            }
+        })
+        .to_string();
+        let mut params = serde_json::json!({
+            "threadId": "bound1",
+            "turnId": "__TID__",
+            "itemId": id,
+            "command": cmd,
+            "cwd": repo.to_string_lossy()
+        });
+        if add_perm {
+            params["additionalPermissions"] = serde_json::json!({});
+        }
+        let req = serde_json::json!({
+            "method": "item/commandExecution/requestApproval",
+            "id": id,
+            "params": params
+        })
+        .to_string();
+        let sf = home.join(format!("_d64_s_{id}.json"));
+        let rf = home.join(format!("_d64_r_{id}.json"));
+        fs::write(&sf, started)?;
+        fs::write(&rf, req)?;
+        body.push_str(&format!(
+            "  sed \"s/__TID__/$tid/g\" '{}' ; printf '\\n'\n  sed \"s/__TID__/$tid/g\" '{}' ; printf '\\n'\n  r_{id}=$(ans)\n",
+            sf.display(),
+            rf.display()
+        ));
+        if run_write {
+            body.push_str(
+                "  if [ \"$r_va\" = acc ]; then set -C; printf '%s\\n' D63_APPROVED_OK > d63_verified.txt; fi\n",
+            );
+        }
+    }
+    body.push_str(
+        r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$r_va,$r_vb,$r_sd,$r_es"'"}}'"#,
+    );
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(&body))?;
+    let d = Daemon::start_direct(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_tier_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L1,
+        SessionPermissionMode::ControlledApproval,
+    )?;
+    let turn = send_msg(&mut c, &sid, "defect2")?;
+    let mut seen = Vec::new();
+    for res in [
+        ToolApprovalResolution::ApprovedOnce,
+        ToolApprovalResolution::ApprovedOnce,
+        ToolApprovalResolution::Rejected,
+    ] {
+        let (aid, entry, tool, req) = wait_approval(&mut c, &sid, &seen)?;
+        assert_eq!(tool, "native_command");
+        assert!(req);
+        seen.push(aid.clone());
+        resolve_approval(&mut c, &sid, &aid, &entry, res)?;
+    }
+    let (txt, needs) = wait_answer(&mut c, &sid, &turn)?;
+    assert_eq!(txt, "acc,acc,dec,dec");
+    assert!(!needs);
+    assert_eq!(
+        fs::read_to_string(repo.join("d63_verified.txt"))?,
+        "D63_APPROVED_OK\n"
+    );
+    d.stop()
+}
+
+#[test]
+fn d64_defect3_codex_cross_agent_message_separator_zero_redaction_e2e() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    fs::write(repo.join("README.md"), "HEX_V372_ANCHOR_9481\n")?;
+    let body = r#"
+  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"msg_1","type":"agentMessage"}}}'
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"msg_1","delta":"I’ll check README.md."}}'
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"msg_1","type":"agentMessage"}}}'
+  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"ro1","type":"commandExecution","command":"cat README.md","cwd":"'"$PWD"'","commandActions":[{"type":"read","path":"README.md"}]}}}'
+  emit '{"method":"item/commandExecution/requestApproval","id":"ro1","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"ro1","command":"cat README.md","cwd":"'"$PWD"'","commandActions":[{"type":"read","path":"README.md"}]}}'
+  a1=$(ans)
+  test "$a1" = acc || exit 96
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"ro1","type":"commandExecution"}}}'
+  emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"msg_2","type":"agentMessage"}}}'
+  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","itemId":"msg_2","delta":"HEX_V372_ANCHOR_9481"}}'
+  emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"msg_2","type":"agentMessage"}}}'
+"#;
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(body))?;
+    let d = Daemon::start_direct(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = setup_bot_and_workspace(&mut c, Agent::Codex, &repo)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_tier_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L1,
+        SessionPermissionMode::ControlledApproval,
+    )?;
+    let turn = send_msg(&mut c, &sid, "read anchor")?;
+    let (txt, needs) = wait_answer(&mut c, &sid, &turn)?;
+    assert_eq!(txt, "I’ll check README.md.\n\nHEX_V372_ANCHOR_9481");
+    assert!(!txt.contains("[REDACTED]"));
+    assert!(!needs);
+    d.stop()
+}

@@ -118,14 +118,17 @@ impl Proposal {
                             ..
                         }
                 ))?;
-                let inner = live::tools::shell_risk::unwrap_single_login_shell(&self.target);
-                if live::tools::shell_risk::classify_shell_risk(inner) == Risk::DestructiveMutation
-                    || live::tools::shell_risk::is_push_or_setup_hook(inner)
-                    || tier == AutonomyTier::L3
-                {
-                    Risk::DestructiveMutation
-                } else {
-                    Risk::CommandExec
+                match live::tools::shell_lex::unwrap_single_login_shell(&self.target).as_str() {
+                    None => Risk::DestructiveMutation,
+                    Some(inner)
+                        if live::tools::shell_risk::classify_shell_risk(inner)
+                            == Risk::DestructiveMutation
+                            || live::tools::shell_risk::is_push_or_setup_hook(inner)
+                            || tier == AutonomyTier::L3 =>
+                    {
+                        Risk::DestructiveMutation
+                    }
+                    Some(_) => Risk::CommandExec,
                 }
             }
             "apply_patch" => {

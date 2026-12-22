@@ -16,6 +16,7 @@ pub mod patch_tool;
 pub mod plan_tools;
 pub mod proc_tools;
 pub mod schema;
+pub mod shell_lex;
 pub mod shell_risk;
 
 use super::*;
