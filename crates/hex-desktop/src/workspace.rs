@@ -115,7 +115,12 @@ pub(crate) fn diagnostic(
         }
     };
     let safe = match &error.recovery_action {
-        R::None | R::Retry | R::RetryAfterMs { .. } | R::RequestOsPermission { .. } => true,
+        R::None
+        | R::Retry
+        | R::RetryAfterMs { .. }
+        | R::RequestOsPermission { .. }
+        | R::OpenPermissionsSettings
+        | R::BindWorkspace => true,
         R::OpenEngineCenter { backend_id } => {
             backend_id.as_ref().is_none_or(|id| safe_id(id.as_str()))
         }

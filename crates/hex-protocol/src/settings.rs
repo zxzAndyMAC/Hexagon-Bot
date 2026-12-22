@@ -5,10 +5,11 @@
 //!   image generation slot MUST go exclusively through `CommandRequest::SetImageGenerationRoute`.
 //! - Security-sensitive mutations in `CommandRequest::UpdateAppSettings` — raising
 //!   `default_autonomy_tier >= L2`, disabling `require_hook_sha256_verification` /
-//!   `anti_poisoning_guard_enabled`, raising or removing [`SpendGuardrails`] hard limits
-//!   (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`, `max_tool_steps_per_turn`),
-//!   or disabling `group_loop_breaker_enabled` — require a trusted desktop host-minted
-//!   `host_approval_receipt_id` (fail-closed rejection when omitted).
+//!   `anti_poisoning_guard_enabled`, raising `native_execution_mode` from
+//!   `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or removing [`SpendGuardrails`]
+//!   hard limits (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`,
+//!   `max_tool_steps_per_turn`), or disabling `group_loop_breaker_enabled` — require a trusted
+//!   desktop host-minted `host_approval_receipt_id` (fail-closed rejection when omitted).
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -102,6 +103,18 @@ pub enum SendShortcutMode {
     #[default]
     Enter,
     CmdEnter,
+}
+
+/// Native CLI/ACP execution security boundary persisted in global [`AppSettings`] (D58).
+/// `Tier1ZeroNetRelay` (default) enforces zero-network `sandbox-exec` + host HTTPS relay;
+/// `Tier2LocalLoginDirect` (explicit human authorization required) lets verified native CLIs
+/// reuse local OAuth login directly while keeping session permission mode boundaries intact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeExecutionMode {
+    #[default]
+    Tier1ZeroNetRelay,
+    Tier2LocalLoginDirect,
 }
 
 /// Default auto-compaction threshold percentage for global [`AppSettings`] (contract `50..=90`).
@@ -216,6 +229,9 @@ pub struct AppSettings {
     /// Updated exclusively via `CommandRequest::SaveSpeechConfig`.
     #[serde(default)]
     pub speech_output: SpeechOutputSettings,
+    /// Native CLI/ACP execution security boundary (D58, additive fail-closed default).
+    #[serde(default)]
+    pub native_execution_mode: NativeExecutionMode,
 }
 
 const fn default_true() -> bool {
@@ -250,6 +266,7 @@ impl Default for AppSettings {
             preferred_terminal: None,
             voice: VoiceSettings::default(),
             speech_output: SpeechOutputSettings::default(),
+            native_execution_mode: NativeExecutionMode::Tier1ZeroNetRelay,
         }
     }
 }
@@ -259,10 +276,12 @@ impl Default for AppSettings {
 /// Omits `image_generation_route`, which is updated solely via `SetImageGenerationRoute`.
 ///
 /// Security boundary (fail-closed): raising `default_autonomy_tier >= L2`, disabling
-/// `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising or removing
-/// [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`,
-/// `max_tool_steps_per_turn`), or disabling `group_loop_breaker_enabled` MUST carry a trusted
-/// desktop host-minted `host_approval_receipt_id` (fail-closed rejection when omitted).
+/// `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising
+/// `native_execution_mode` from `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or
+/// removing [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`,
+/// `monthly_hard_cap_micro_usd`, `max_tool_steps_per_turn`), or disabling
+/// `group_loop_breaker_enabled` MUST carry a trusted desktop host-minted
+/// `host_approval_receipt_id` (fail-closed rejection when omitted).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct AppSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,4 +314,6 @@ pub struct AppSettingsPatch {
     pub preferred_terminal: Option<OptionalStringPatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<VoiceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_execution_mode: Option<NativeExecutionMode>,
 }

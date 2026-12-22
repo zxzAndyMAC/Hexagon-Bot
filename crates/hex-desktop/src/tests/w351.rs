@@ -63,6 +63,7 @@ fn sample_backend(
         product_icon_key: None,
         model_descriptors: Vec::new(),
         steer_capability: SteerCapability::default(),
+        dispatch_readiness: None,
     }
 }
 
