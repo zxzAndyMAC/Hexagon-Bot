@@ -13,6 +13,7 @@ import type {
 import { useAppStore } from '@/store'
 import {
   DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+  DEFAULT_DOUBAO_SPEAKER_ID,
   DEFAULT_DOUBAO_TTS_RESOURCE_ID,
   diagnosticHintKey,
   DOUBAO_TTS_RESOURCE_CATALOG,
@@ -53,7 +54,7 @@ export function SpeechOutputSection() {
   const activeTtsEngine: TtsEngineId = speechConfig?.tts_engine ?? 'doubao_tts3'
   const resourceId: DoubaoTtsResourceId = speechConfig?.doubao_config?.tts_resource_id ?? DEFAULT_DOUBAO_TTS_RESOURCE_ID
   const resolvedAsrResourceId = speechConfig?.doubao_config?.asr_resource_id?.trim() || DEFAULT_DOUBAO_ASR_RESOURCE_ID
-  const persistedSpeakerId = speechConfig?.doubao_config?.default_speaker_id ?? 'zh_female_vv_uranus_bigtts'
+  const persistedSpeakerId = speechConfig?.doubao_config?.default_speaker_id ?? DEFAULT_DOUBAO_SPEAKER_ID
   const allowLocalFallback = speechConfig?.allow_local_tts_fallback ?? true
   const useSseFallback = speechConfig?.doubao_config?.use_sse_fallback ?? false
 

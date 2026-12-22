@@ -7,7 +7,7 @@
 import { act, useRef, useState, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import i18n from './i18n'
+import i18n, { SUPPORTED } from './i18n'
 import { useAppStore } from './store'
 import { DemoTransport } from './transport/demoTransport'
 import { TauriTransport, type TauriBridge } from './transport/tauriTransport'
@@ -30,7 +30,11 @@ import { PersonaToggleControl } from './components/hiring/PersonaToggleControl'
 import { VoiceInterviewBar } from './components/hiring/VoiceInterviewBar'
 import { SpeechOutputSection } from './components/settings/SpeechOutputSection'
 import { VoiceDictationControl } from './components/voice/VoiceDictationControl'
+import { buildDemoHiringCandidate } from './transport/demoW35Seed'
 import {
+  DEFAULT_DOUBAO_ASR_RESOURCE_ID,
+  DEFAULT_DOUBAO_SPEAKER_ID,
+  DEFAULT_DOUBAO_TTS_RESOURCE_ID,
   detectPassiveHiringSuggestion,
   DOUBAO_TTS_RESOURCE_CATALOG,
   isSpeakerCompatibleWithResource,
@@ -531,25 +535,87 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
   it('SpeechOutputSection renders engine catalog, OpenAI migration warning, Keychain redacted enrollment (0 plaintext), and paired resource/speaker mismatch recovery', async () => {
     await renderNode(<SpeechOutputSection />)
 
-    // Default speechConfig & catalog order aligned to live verified resources
-    expect(useAppStore.getState().speechConfig?.doubao_config?.tts_resource_id).toBe('seed_tts20')
+    // Default speechConfig & catalog order aligned to Seed-TTS 3.0 default & official 4-tier rules
+    expect(DEFAULT_DOUBAO_TTS_RESOURCE_ID).toBe('seed_tts30')
+    expect(DEFAULT_DOUBAO_SPEAKER_ID).toBe('multi_female_vv_v3_uranus_bigtts')
+    expect(DEFAULT_DOUBAO_ASR_RESOURCE_ID).toBe('volc.seedasr.sauc.duration')
+    expect(useAppStore.getState().speechConfig?.doubao_config?.tts_resource_id).toBe('seed_tts30')
+    expect(useAppStore.getState().speechConfig?.doubao_config?.default_speaker_id).toBe(
+      'multi_female_vv_v3_uranus_bigtts',
+    )
     expect(useAppStore.getState().speechConfig?.doubao_config?.asr_resource_id).toBe('volc.seedasr.sauc.duration')
     expect(DOUBAO_TTS_RESOURCE_CATALOG.map((item) => item.resourceId)).toEqual([
+      'seed_tts30',
       'seed_tts20',
       'seed_icl20',
       'seed_tts10',
-      'seed_tts30',
     ])
-    expect(isSpeakerCompatibleWithResource('seed_tts20', 'zh_female_vv_uranus_bigtts')).toBe(true)
-    expect(isSpeakerCompatibleWithResource('seed_tts20', 'zh_female_shuangkuaisisi_moon_bigtts')).toBe(true)
-    expect(isSpeakerCompatibleWithResource('seed_tts20', 'S_custom_voice_icl20_demo')).toBe(false)
-    expect(isSpeakerCompatibleWithResource('seed_tts20', 'BV700_V2_streaming')).toBe(false)
-    expect(isSpeakerCompatibleWithResource('seed_icl20', 'S_custom_voice_icl20_demo')).toBe(true)
-    expect(isSpeakerCompatibleWithResource('seed_icl20', 'zh_female_vv_uranus_bigtts')).toBe(false)
-    expect(isSpeakerCompatibleWithResource('seed_tts10', 'BV700_V2_streaming')).toBe(true)
-    expect(isSpeakerCompatibleWithResource('seed_tts10', 'zh_female_vv_uranus_bigtts')).toBe(false)
-    expect(isSpeakerCompatibleWithResource('seed_tts30', 'zh_female_vv_uranus_bigtts')).toBe(true)
+    expect(DOUBAO_TTS_RESOURCE_CATALOG.find((r) => r.resourceId === 'seed_tts30')?.wireLabel).toBe(
+      'doubao-seed-tts-3.0',
+    )
+    const expectedSuffixByResource: Record<string, RegExp> = {
+      seed_tts30: /[（(]3\.0[）)]$/,
+      seed_tts20: /[（(]2\.0[）)]$/,
+      seed_icl20: /[（(]ICL 2\.0[）)]$/,
+      seed_tts10: /[（(]1\.0[）)]$/,
+    }
+    for (const item of DOUBAO_TTS_RESOURCE_CATALOG) {
+      expect(item.speakers.length).toBeGreaterThan(0)
+      for (const sp of item.speakers) {
+        expect(sp.speakerId.startsWith('BV')).toBe(false)
+        expect(isSpeakerCompatibleWithResource(item.resourceId, sp.speakerId)).toBe(true)
+        for (const loc of SUPPORTED) {
+          const label = i18n.getFixedT(loc)(sp.labelKey)
+          expect(label).toMatch(expectedSuffixByResource[item.resourceId])
+        }
+      }
+      // Demo candidates always receive a generation-compatible speaker
+      const demoCand = buildDemoHiringCandidate({
+        candidateId: `cand-${item.resourceId}`,
+        ordinal: 1,
+        roleIntent: 'Audio engineer',
+        backends: useAppStore.getState().backends,
+        ttsEngine: 'doubao_tts3',
+        resourceId: item.resourceId,
+      })
+      expect(
+        isSpeakerCompatibleWithResource(item.resourceId, demoCand.persona?.voice_profile?.speaker_id ?? ''),
+      ).toBe(true)
+    }
+
+    // Complete 4-generation positive & negative compatibility matrix
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'multi_female_vv_v3_uranus_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'multi_female_tuanzi_v3_uranus_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'S_custom_voice_icl20_demo')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'zh_female_vv_uranus_bigtts')).toBe(false)
     expect(isSpeakerCompatibleWithResource('seed_tts30', 'zh_female_shuangkuaisisi_moon_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'BV700_V2_streaming')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'icl_demo_20')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'zh_female_vv_jupiter_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts30', 'saturn_zh_female_aojiaonvyou_tob')).toBe(false)
+
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'zh_female_vv_uranus_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'multi_female_vv_v3_uranus_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'zh_female_shuangkuaisisi_moon_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'S_custom_voice_icl20_demo')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'icl_demo_20')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts20', 'BV700_V2_streaming')).toBe(false)
+
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'S_custom_voice_icl20_demo')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'icl_demo_20')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'multi_female_vv_v3_uranus_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'zh_female_vv_uranus_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'zh_female_shuangkuaisisi_moon_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_icl20', 'BV700_V2_streaming')).toBe(false)
+
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'zh_female_shuangkuaisisi_moon_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'zh_male_x_mars_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'zh_female_x_wvae_bigtts')).toBe(true)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'BV700_V2_streaming')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'zh_female_vv_uranus_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'multi_female_vv_v3_uranus_bigtts')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'S_custom_voice_icl20_demo')).toBe(false)
+    expect(isSpeakerCompatibleWithResource('seed_tts10', 'icl_demo_20')).toBe(false)
 
     // Keychain enrollment shows redacted ref-* fingerprint only
     await act(async () => {
@@ -558,7 +624,7 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
     const storedEl = container!.querySelector('[data-speech-key-stored="doubao_speech"]')
     expect(storedEl?.textContent).toMatch(/ref-[a-f0-9]{12}/)
 
-    // (seed_tts20, zh_female_vv_uranus_bigtts) passes TestSpeechRoute (ok: true) once enrolled
+    // (seed_tts30, multi_female_vv_v3_uranus_bigtts) passes TestSpeechRoute (ok: true) once enrolled
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('[data-speech-test-route-btn]')?.click()
     })
@@ -567,12 +633,15 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
       container!.querySelector('[data-slot="speech-route-test-result"]')?.getAttribute('data-diagnostic-code'),
     ).toBe('ok')
 
-    // (seed_tts20, S_custom_voice_icl20_demo) triggers resource_speaker_mismatch
+    // (seed_tts30, zh_female_vv_uranus_bigtts) triggers resource_speaker_mismatch
     const speakerInput = container!.querySelector<HTMLInputElement>('[data-speech-speaker-input]')!
-    expect(container!.querySelector('[data-speech-speaker-pairing-hint]')?.textContent).toContain('seed-tts-2.0')
-    expect(container!.querySelector('[data-speech-speaker-pairing-hint]')?.textContent).toContain('seed-icl-2.0')
+    const pairingHint = container!.querySelector('[data-speech-speaker-pairing-hint]')?.textContent ?? ''
+    expect(pairingHint).toContain('doubao-seed-tts-3.0')
+    expect(pairingHint).toContain('seed-tts-2.0')
+    expect(pairingHint).toContain('seed-icl-2.0')
+    expect(pairingHint).toContain('seed-tts-1.0')
     await act(async () => {
-      setInputValue(speakerInput, 'S_custom_voice_icl20_demo')
+      setInputValue(speakerInput, 'zh_female_vv_uranus_bigtts')
     })
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('[data-speech-test-route-btn]')?.click()
@@ -599,8 +668,8 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
           doubao_config: {
             ...useAppStore.getState().speechConfig?.doubao_config,
             asr_resource_id: 'volc.custom.asr.explicit',
-            tts_resource_id: 'seed_tts20',
-            default_speaker_id: 'zh_female_vv_uranus_bigtts',
+            tts_resource_id: 'seed_tts30',
+            default_speaker_id: 'multi_female_vv_v3_uranus_bigtts',
           },
         },
       })
@@ -616,8 +685,8 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
           ...useAppStore.getState().speechConfig!,
           doubao_config: {
             asr_resource_id: null,
-            tts_resource_id: 'seed_tts20',
-            default_speaker_id: 'zh_female_vv_uranus_bigtts',
+            tts_resource_id: 'seed_tts30',
+            default_speaker_id: 'multi_female_vv_v3_uranus_bigtts',
           },
         },
       })
@@ -782,8 +851,8 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
           tts_engine: 'doubao_tts3',
           doubao_config: {
             asr_resource_id: 'volc.seedasr.sauc.duration',
-            tts_resource_id: 'seed_tts20',
-            default_speaker_id: 'zh_female_vv_uranus_bigtts',
+            tts_resource_id: 'seed_tts30',
+            default_speaker_id: 'multi_female_vv_v3_uranus_bigtts',
           },
           allow_local_tts_fallback: true,
         },
@@ -807,7 +876,7 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
     expect(document.querySelector('[data-slot="hiring-voice-unconfigured-popover"]')).toBeNull()
   })
 
-  it('P4: PersonaToggleControl emotion_scale_tenths slider adjusts 10..=15 (1.0-1.5), initializes null voice_profile to seed_tts20, and locks disabled at 10 in calm_mode', async () => {
+  it('P4: PersonaToggleControl emotion_scale_tenths slider adjusts 10..=15 (1.0-1.5), initializes null voice_profile to seed_tts30 + multi_female_vv_v3_uranus_bigtts, and locks disabled at 10 in calm_mode', async () => {
     await act(async () => {
       useAppStore.setState({ speechConfig: null })
     })
@@ -824,6 +893,7 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
           <PersonaToggleControl idPrefix="emo" value={val} onChange={setVal} />
           <output data-emo-tenths>{val.voice_profile?.emotion_scale_tenths ?? ''}</output>
           <output data-emo-resource>{val.voice_profile?.doubao_resource_id ?? ''}</output>
+          <output data-emo-speaker>{val.voice_profile?.speaker_id ?? ''}</output>
         </div>
       )
     }
@@ -838,7 +908,8 @@ describe('W35 PersonaToggleControl, VoiceInterviewBar, SpeechOutputSection & Sit
       slider.dispatchEvent(new Event('change', { bubbles: true }))
     })
     expect(container!.querySelector('[data-emo-tenths]')?.textContent).toBe('14')
-    expect(container!.querySelector('[data-emo-resource]')?.textContent).toBe('seed_tts20')
+    expect(container!.querySelector('[data-emo-resource]')?.textContent).toBe('seed_tts30')
+    expect(container!.querySelector('[data-emo-speaker]')?.textContent).toBe('multi_female_vv_v3_uranus_bigtts')
     expect(container!.querySelector('[data-persona-emotion-value="emo"]')?.textContent).toBe('1.4')
 
     await act(async () => {

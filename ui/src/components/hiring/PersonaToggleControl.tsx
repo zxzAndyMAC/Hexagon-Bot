@@ -15,6 +15,7 @@ import {
 import { useAppStore } from '@/store'
 import {
   clampEmotionScaleTenths,
+  DEFAULT_DOUBAO_SPEAKER_ID,
   DEFAULT_DOUBAO_TTS_RESOURCE_ID,
   normalizePersonaOverlay,
   validatePersonaStyleMarkdown,
@@ -81,7 +82,7 @@ export function PersonaToggleControl({
           : null,
       speaker_id:
         ttsEngine === 'doubao_tts3'
-          ? (speechConfig?.doubao_config?.default_speaker_id ?? null)
+          ? (speechConfig?.doubao_config?.default_speaker_id ?? DEFAULT_DOUBAO_SPEAKER_ID)
           : null,
       speech_rate: 0,
       loudness_rate: 0,
