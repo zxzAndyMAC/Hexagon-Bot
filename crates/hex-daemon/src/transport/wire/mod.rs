@@ -376,6 +376,14 @@ mod media;
 mod resources;
 mod session_ops;
 mod settings;
+pub(super) fn native_mode(store: &Store) -> Result<crate::platform::direct_launch::ModeState> {
+    store.db.call(|db| {
+        Ok(std::sync::Arc::new(std::sync::RwLock::new((
+            settings::load(db)?.native_execution_mode,
+            hex_agent::live::TurnCancel::default(),
+        ))))
+    })
+}
 mod slash_commands;
 mod storage;
 mod upgrade_ops;
@@ -1001,9 +1009,9 @@ impl Kernel {
                     if let Some(level) = slot.effort.as_deref() {
                         let route = providers
                             .route(&slot.backend_id)
-                            .filter(|r| r.model == slot.model_id)
+                            .filter(|r| r.matches_model(&slot.model_id))
                             .ok_or(Error::Invalid)?;
-                        route.effort(Some(level))?;
+                        route.effort_for_model(&slot.model_id, Some(level))?;
                     }
                 }
             }

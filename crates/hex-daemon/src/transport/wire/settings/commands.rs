@@ -7,6 +7,8 @@ pub(in crate::transport::wire) fn sensitive(old: &AppSettings, new: &AppSettings
         && new.default_autonomy_tier > old.default_autonomy_tier)
         || old.require_hook_sha256_verification && !new.require_hook_sha256_verification
         || old.anti_poisoning_guard_enabled && !new.anti_poisoning_guard_enabled
+        || (old.native_execution_mode == NativeExecutionMode::Tier1ZeroNetRelay
+            && new.native_execution_mode == NativeExecutionMode::Tier2LocalLoginDirect)
         || a.group_loop_breaker_enabled && !b.group_loop_breaker_enabled
         || b.max_tool_steps_per_turn > a.max_tool_steps_per_turn
         || relaxed(a.daily_hard_cap_micro_usd, b.daily_hard_cap_micro_usd)
@@ -40,6 +42,7 @@ fn update(db: &Connection, p: AppSettingsPatch, approved: bool) -> Result<A> {
         spend_guardrails,
         close_to_tray,
         launch_at_login,
+        native_execution_mode,
         voice
     );
     settings.preferred_editor = preset(settings.preferred_editor, p.preferred_editor);
@@ -103,6 +106,33 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         _ => None,
     };
     let grant = receipt.map(|id| k.take_grant(s, id)).transpose()?;
+    if let C::UpdateAppSettings { patch, .. } = &c {
+        let patch = patch.clone();
+        let state = k.native_exec_mode.clone();
+        let result = k.store.db.call(move |db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let approved = grant.is_some();
+            if let Some(grant) = grant {
+                grant.consume(&tx, &c)?;
+            }
+            let value = update(&tx, patch, approved)?;
+            let A::AppSettingsUpdated { settings } = &value else {
+                return Err(Error::Invalid);
+            };
+            let mut mode = state.write().map_err(|_| Error::Stopped)?;
+            tx.commit()?;
+            if mode.0 != settings.native_execution_mode {
+                mode.1.cancel();
+                *mode = (
+                    settings.native_execution_mode,
+                    hex_agent::live::TurnCancel::default(),
+                );
+            }
+            Ok(value)
+        })?;
+        k.changes.notify();
+        return Ok(result);
+    }
     // Scan outside the writer. Only disclose a name conflict after validating the grant.
     let available = match &c {
         C::CreateSkill { scope, name, .. } if grant.is_some() => {
@@ -127,7 +157,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
             C::SetSessionPermissionMode {
                 session_id, mode, ..
             } => permission(db, session_id, mode, approved),
-            C::UpdateAppSettings { patch, .. } => update(db, patch, approved),
+
             _ => capabilities_crud::command(db, c, approved),
         }
     })?;

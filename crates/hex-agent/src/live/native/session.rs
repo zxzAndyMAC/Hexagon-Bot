@@ -101,6 +101,9 @@ pub struct NativeReceipt {
 pub trait NativeHost: Sync {
     /// Recheck CheckedRoot, all ancestor ceilings, capabilities and generation.
     fn binding(&self) -> Result<NativeBinding>;
+    fn direct_revocation(&self) -> Option<&TurnCancel> {
+        None
+    }
     /// None is reserved for hosts without a Codex inference relay.
     fn codex_relay_model(&self) -> Result<Option<&str>> {
         Ok(None)
@@ -253,6 +256,7 @@ impl<H: NativeHost> Run<'_, H> {
 
     async fn drive(
         &mut self,
+        acp_model: Option<&str>,
         resume: Option<&str>,
         mut turns: mpsc::Receiver<NativeTurn>,
     ) -> Result<()> {
@@ -261,7 +265,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut acp = None;
         match protocol {
             CodexAppServer => self.codex_open(resume).await?,
-            GeminiAcp | AgyAcp => acp = Some(self.acp_open(resume).await?),
+            GeminiAcp | AgyAcp => acp = Some(self.acp_open(resume, acp_model).await?),
             ClaudeStream | LegacyCodex => {}
         }
         while let Some(mut turn) = turns.recv().await {
@@ -314,21 +318,6 @@ impl<H: NativeHost> Run<'_, H> {
 }
 
 impl Installation {
-    /// For a dedicated daemon worker without an ambient runtime.
-    pub fn serve_blocking(
-        self,
-        host: &impl NativeHost,
-        resume: Option<&str>,
-        turns: mpsc::Receiver<NativeTurn>,
-        cancel: TurnCancel,
-    ) -> Result<()> {
-        on_worker(
-            self.serve(host, resume, turns, cancel),
-            AgentError::Incompatible,
-            Unavailable,
-        )
-    }
-
     /// One task per session. Close the sender to drain, cancel to abort. Any
     /// error after dispatch closes the process, never retries the request.
     pub async fn serve(
@@ -420,9 +409,16 @@ impl Installation {
             text: Zeroizing::default(),
             steering: Vec::new(),
         };
+        let direct_revocation = async {
+            match host.direct_revocation() {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Stale),
+            () = direct_revocation => Err(Stale),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
             err = async {
                 loop {
@@ -432,7 +428,7 @@ impl Installation {
                     }
                 }
             } => Err(err),
-            result = run.drive(resume, turns) => result,
+            result = run.drive(self.acp_model.as_deref(), resume, turns) => result,
         };
         let unresolved = run.lease.unresolved;
         drop(run);

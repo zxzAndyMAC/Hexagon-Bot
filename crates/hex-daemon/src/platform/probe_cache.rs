@@ -1,5 +1,5 @@
 //! Durable display evidence. Only a live, verified installation may bind a turn.
-use super::{Agent, AgentRef, Auth, Protocol, probe};
+use super::{Agent, AgentRef, probe};
 use crate::{Error, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -73,7 +73,7 @@ impl Key {
         let row = db.query_row(
             "SELECT report,expires_ms FROM probe_cache JOIN probe_generations USING(agent,generation)
              WHERE agent=? AND canonical_path=? AND binary_sha256=? AND mtime_ns=?
-             AND fingerprint=? AND identity=? AND expires_ms>? AND length(report)<=8192",
+             AND fingerprint=? AND identity=? AND expires_ms>? AND length(CAST(report AS BLOB))<=65536",
             params![self.agent.binary(), self.path.to_str(), self.binary, self.mtime,
                     self.fingerprint, self.identity, now],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
@@ -85,27 +85,8 @@ impl Key {
         else {
             return Ok(None);
         };
-        let Ok((version, auth, protocol, available_models)) =
-            serde_json::from_str::<(Option<String>, Auth, Protocol, Vec<String>)>(&body)
-        else {
-            return Ok(None);
-        };
-        if version
-            .as_ref()
-            .is_some_and(|v| v.len() > 64 || probe::parse_semver(v).as_ref() != Some(v))
-            || available_models.len() > 16
-            || !available_models.iter().all(|m| probe::valid_model_id(m))
-        {
-            return Ok(None);
-        }
-        Ok(Some(probe::ProbeReport {
-            legacy_codex: false,
-            version,
-            auth,
-            protocol,
-            available_models,
-            observed: Instant::now().checked_sub(age).ok_or(Error::Stale)?,
-        }))
+        let observed = Instant::now().checked_sub(age).ok_or(Error::Stale)?;
+        Ok(super::model_probe::decode(&body, observed))
     }
 
     pub fn publish(
@@ -123,8 +104,12 @@ impl Key {
             &report.auth,
             &report.protocol,
             &report.available_models,
+            &report.model_catalog,
         ))
         .map_err(|_| Error::Invalid)?;
+        if body.len() > 65536 {
+            return Ok(false);
+        }
         let changed = db.execute(
             "INSERT INTO probe_cache SELECT ?,?,?,?,?,?,?,?,?
              WHERE EXISTS (SELECT 1 FROM probe_generations WHERE agent=? AND generation=?)
@@ -180,8 +165,15 @@ pub struct InferenceTarget {
     pub root: (u64, u64),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeLaunchMode {
+    Tier1Confined,
+    Tier2LocalLoginDirect,
+}
 #[derive(Clone)]
 pub struct InferenceLease {
+    pub(super) launch_mode: NativeLaunchMode,
+    pub(super) host_home: Option<super::direct_launch::DirectHome>,
     pub(super) target: std::sync::Arc<InferenceTarget>,
     pub(super) expires: Instant,
     pub(super) revoked: hex_agent::live::TurnCancel,
@@ -195,6 +187,8 @@ impl InferenceLease {
         revoked: hex_agent::live::TurnCancel,
     ) -> Self {
         Self {
+            launch_mode: NativeLaunchMode::Tier1Confined,
+            host_home: None,
             target: std::sync::Arc::new(target.clone()),
             expires,
             revoked,
@@ -214,6 +208,7 @@ pub(crate) type InferenceSource =
 
 /// A generation is retired on replacement, even if the next binary has the same path.
 pub struct Live {
+    pub(crate) execution: Option<super::direct_launch::Execution>,
     pub(crate) installation: AgentRef,
     pub(crate) report: probe::ProbeReport,
     pub(crate) inference: Option<InferenceSource>,
@@ -243,6 +238,7 @@ impl Live {
             retired: AtomicBool::new(false),
             negotiated: Default::default(),
             inference: None,
+            execution: None,
         }
     }
 
@@ -272,6 +268,7 @@ impl Live {
             || self.report.auth != next.report.auth
             || self.report.version != next.report.version
             || self.report.protocol != next.report.protocol
+            || self.report.model_catalog != next.report.model_catalog
             || self.report.available_models != next.report.available_models
         {
             return Ok(false);

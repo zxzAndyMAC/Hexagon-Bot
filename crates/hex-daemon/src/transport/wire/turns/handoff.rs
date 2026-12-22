@@ -1,4 +1,72 @@
 use super::*;
+use rusqlite::OptionalExtension;
+pub(super) struct TurnFailureDiagnostic {
+    pub code: ErrorCode,
+    pub message: &'static str,
+    pub recovery_action: ErrorRecoveryAction,
+    pub details: Option<String>,
+}
+impl TurnFailureDiagnostic {
+    pub(super) fn new(
+        code: ErrorCode,
+        engine: &str,
+        backend: &BackendId,
+        model: &str,
+        session: &SessionId,
+    ) -> Self {
+        use ErrorCode as E;
+        use ErrorRecoveryAction as Action;
+        let (code, message, recovery_action, details) = match code {
+            E::BackendBlocked => (
+                E::PolicyHardRefusal,
+                "The native engine needs an approved relay or local login access.",
+                Action::OpenPermissionsSettings,
+                Some(format!("tier1_native_blocked:{engine}")),
+            ),
+            E::AuthExpired => (
+                code,
+                "Sign in to the engine again to continue.",
+                Action::Reauthenticate {
+                    backend_id: backend.clone(),
+                },
+                Some(format!("cli_unauthenticated:{engine}")),
+            ),
+            E::UnboundWorkspaceMemoryDenied => (
+                E::PolicyHardRefusal,
+                "Bind a workspace to use this operation.",
+                Action::BindWorkspace,
+                Some(format!("workspace_required:{engine}")),
+            ),
+            E::BackendUnavailable => (
+                code,
+                "The engine is temporarily unavailable. Try again or switch engines.",
+                Action::SwitchBackend {
+                    session_id: session.clone(),
+                },
+                Some(format!("backend_transient:{engine}:{model}")),
+            ),
+            E::QuotaExhausted => (
+                code,
+                "This engine has no remaining quota.",
+                Action::None,
+                None,
+            ),
+            E::PolicyHardRefusal => (
+                code,
+                "The current permissions do not allow this operation.",
+                Action::None,
+                None,
+            ),
+            _ => (code, "The turn could not be completed.", Action::None, None),
+        };
+        Self {
+            code,
+            message,
+            recovery_action,
+            details,
+        }
+    }
+}
 pub(in crate::transport::wire) use context::routing::members_for as route;
 pub(in crate::transport::wire) fn workspace(w: &WorkspaceScope) -> Result<core::WorkspaceScope> {
     let id = |h: &Sha256Hex| parse(h.as_str()).map(core::WorkspaceScopeId::from_digest);
@@ -219,13 +287,37 @@ impl Lane {
     }
     pub(super) fn failed(&mut self, db: &Connection, code: ErrorCode) -> Result<()> {
         let t = &self.active.summary;
+        let engine = db
+            .query_row(
+                "SELECT name FROM wire_drivers WHERE id=?",
+                [t.backend_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| matches!(s.as_str(), "agy" | "codex" | "claude" | "gemini"))
+            .unwrap_or_else(|| "api".into());
+        let TurnFailureDiagnostic {
+            code,
+            message,
+            recovery_action,
+            details,
+        } = TurnFailureDiagnostic::new(
+            code,
+            &engine,
+            &t.backend_id,
+            &t.model_id,
+            &self.active.session_id,
+        );
+        let mut error = ProtocolError::new(code, message);
+        error.recovery_action = recovery_action;
+        error.details = details.clone();
         let mut s = self.active.finish(db)?;
         sessions::append(
             db,
             &mut s,
             TimelineEntryKind::SystemNotice {
                 code: Some(code),
-                message: format!("{code:?}"),
+                message: message.into(),
                 severity: NoticeSeverity::Warning,
             },
         )?;
@@ -236,12 +328,12 @@ impl Lane {
             attempt_epoch: t.attempt_epoch,
             seq,
             failure: SwitchoverFailureKind::ChainExhausted,
-            error: ProtocolError::new(code, format!("{code:?}")),
+            error,
             per_slot_reasons: vec![SlotFailureReason {
                 backend_id: t.backend_id.clone(),
                 model_id: t.model_id.clone(),
                 code,
-                detail: format!("{code:?}"),
+                detail: details.unwrap_or_else(|| message.into()),
             }],
         })?;
         if !self.online {
@@ -469,4 +561,48 @@ pub(super) fn visible_history(
 ) -> Result<(u64, String)> {
     let s = SessionSummary::get(db, session)?;
     Ok((s.last_seq.get(), context::history(db, &s, bot)?))
+}
+
+#[test]
+fn native_recovery_actions() {
+    use ErrorCode as E;
+    use ErrorRecoveryAction as A;
+    let b = BackendId::new(fresh());
+    let s = SessionId::new(fresh());
+    for (code, expected, detail, action) in [
+        (
+            E::BackendBlocked,
+            E::PolicyHardRefusal,
+            "tier1_native_blocked:agy",
+            A::OpenPermissionsSettings,
+        ),
+        (
+            E::AuthExpired,
+            E::AuthExpired,
+            "cli_unauthenticated:agy",
+            A::Reauthenticate {
+                backend_id: b.clone(),
+            },
+        ),
+        (
+            E::UnboundWorkspaceMemoryDenied,
+            E::PolicyHardRefusal,
+            "workspace_required:agy",
+            A::BindWorkspace,
+        ),
+        (
+            E::BackendUnavailable,
+            E::BackendUnavailable,
+            "backend_transient:agy:neon",
+            A::SwitchBackend {
+                session_id: s.clone(),
+            },
+        ),
+    ] {
+        let d = TurnFailureDiagnostic::new(code, "agy", &b, "neon", &s);
+        assert_eq!(d.code, expected);
+        assert_eq!(d.details.as_deref(), Some(detail));
+        assert_eq!(d.recovery_action, action);
+        assert!(d.message.contains(' '));
+    }
 }

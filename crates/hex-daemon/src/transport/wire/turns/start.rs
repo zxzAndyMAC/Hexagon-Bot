@@ -1,6 +1,35 @@
 //! A new lane freezes slot capabilities and the selected model window.
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct ExplicitRoute {
+    chain: FallbackChainId,
+    rev: SafeU64,
+    backend: BackendId,
+    model: String,
+}
+fn only_demo(chain: &FallbackChain, demo: &[FallbackSlot]) -> bool {
+    !chain.slots.is_empty()
+        && chain.slots.iter().all(|s| {
+            demo.iter()
+                .any(|d| s.backend_id == d.backend_id && s.model_id == d.model_id)
+        })
+}
+impl ExplicitRoute {
+    pub(super) fn matches(
+        &self,
+        chain: &FallbackChain,
+        demo: &[FallbackSlot],
+        backend: &BackendId,
+        model: &str,
+    ) -> bool {
+        self.chain == chain.chain_id
+            && self.rev == chain.updated_at_ms
+            && &self.backend == backend
+            && self.model == model
+            && only_demo(chain, demo)
+    }
+}
 pub(super) fn demo_command(text: &str) -> bool {
     matches!(
         text.trim(),
@@ -150,7 +179,34 @@ impl Lane {
         let demo = catalog::demo_slots(db)?;
         let ts = now()?;
         let demo_command = demo_command(&text);
-        let has_live = providers.live_chain(&chain);
+        let mut explicit_route = None;
+        let mut has_live = providers.live_chain(&chain);
+        if !has_live
+            && only_demo(&chain, &demo)
+            && !demo_command
+            && let (Some(id), Some(mid)) = (&b, &m)
+            && let Some(route) = providers.route(id)
+            && route.matches_model(mid)
+        {
+            providers.valid_now(id)?;
+            explicit_route = Some(ExplicitRoute {
+                chain: chain.chain_id.clone(),
+                rev: chain.updated_at_ms,
+                backend: id.clone(),
+                model: mid.clone(),
+            });
+            chain.slots.insert(
+                0,
+                FallbackSlot {
+                    backend_id: id.clone(),
+                    model_id: mid.clone(),
+                    effort: None,
+                    permission_profile: None,
+                    health: FallbackSlotHealth::Ready,
+                },
+            );
+            has_live = true;
+        }
         let online = !demo_command && has_live;
         let local_demo = demo_command && has_live;
         if local_demo {
@@ -199,7 +255,7 @@ impl Lane {
             providers
                 .route(&primary.backend_id)
                 .ok_or(Error::Denied)?
-                .effort(primary.effort.as_deref())?;
+                .effort_for_model(&primary.model_id, primary.effort.as_deref())?;
         }
         resources.check(providers, &primary.backend_id)?;
         let turn_id = TurnId::new(fresh());
@@ -281,6 +337,7 @@ impl Lane {
             summary,
         };
         let mut lane = Self::new(state, active, text, identity, resources, fresh());
+        lane.explicit_route = explicit_route;
         lane.rationale = rationale;
         lane.due += TICK;
         if online {
@@ -432,6 +489,7 @@ impl Lane {
     ) -> Self {
         let start = Instant::now();
         Self {
+            explicit_route: None,
             steps: Default::default(),
             halted: false,
             group: Default::default(),
@@ -459,4 +517,48 @@ impl Lane {
             pending: None,
         }
     }
+}
+
+#[test]
+fn explicit_route_never_falls_back_to_replaced_chain() -> Result<()> {
+    let demo = FallbackSlot {
+        backend_id: BackendId::new(fresh()),
+        model_id: "demo-offline".into(),
+        effort: None,
+        permission_profile: None,
+        health: FallbackSlotHealth::Ready,
+    };
+    let mut chain = FallbackChain {
+        chain_id: FallbackChainId::new(fresh()),
+        name: "demo".into(),
+        shared: true,
+        slots: vec![demo.clone()],
+        updated_at_ms: safe(1)?,
+    };
+    let target = BackendId::new(fresh());
+    let route = ExplicitRoute {
+        chain: chain.chain_id.clone(),
+        rev: chain.updated_at_ms,
+        backend: target.clone(),
+        model: "neon".into(),
+    };
+    let check = |c: &FallbackChain, b: &BackendId, m: &str| {
+        route.matches(c, std::slice::from_ref(&demo), b, m)
+    };
+    assert!(check(&chain, &target, "neon"));
+    assert!(!check(&chain, &demo.backend_id, "neon"));
+    assert!(!check(&chain, &target, "other"));
+    chain.updated_at_ms = safe(2)?;
+    assert!(!check(&chain, &target, "neon"));
+    chain.updated_at_ms = route.rev;
+    chain.chain_id = FallbackChainId::new(fresh());
+    assert!(!check(&chain, &target, "neon"));
+    chain.chain_id = route.chain.clone();
+    chain.slots.push(FallbackSlot {
+        backend_id: target.clone(),
+        model_id: "neon".into(),
+        ..demo.clone()
+    });
+    assert!(!check(&chain, &target, "neon"));
+    Ok(())
 }

@@ -264,18 +264,12 @@ impl Providers {
                 HttpBinding::local_no_key(r.api, &v.endpoint_display)
             }
             Binding::Native(p, model) => {
-                let requested = if model.is_some() {
-                    match r.effort(effort)? {
-                        Some(hex_agent::Effort::Level(l)) => Some(l),
-                        None => None,
-                        _ => return Err(Error::Invalid),
-                    }
-                } else if effort.is_some() {
-                    return Err(Error::Denied);
-                } else {
-                    None
-                };
                 let selected_model = model_id.unwrap_or(&r.model);
+                let requested = match r.effort_for_model(selected_model, effort)? {
+                    Some(hex_agent::Effort::Level(l)) => Some(l),
+                    None => None,
+                    _ => return Err(Error::Invalid),
+                };
                 let install = p.bind(
                     model.as_deref(),
                     r.dynamic_native.as_deref(),
@@ -658,6 +652,7 @@ impl Route {
             (&self.binding, self.dynamic_native.as_deref())
         {
             return model_id == "default"
+                || dyn_spec.entry(model_id).is_some()
                 || dyn_spec.available_models.iter().any(|m| m == model_id);
         }
         false
@@ -668,6 +663,29 @@ impl Route {
             Binding::Native(_, Some(m)) => &m.spec,
             _ => &EffortSpec::Unknown,
         }
+    }
+    pub(in crate::transport::wire) fn spec_for_model(&self, id: &str) -> &EffortSpec {
+        self.dynamic_native
+            .as_ref()
+            .and_then(|d| d.entry(id))
+            .map_or_else(|| self.spec(), |m| &m.effort_spec)
+    }
+    pub(in crate::transport::wire) fn effort_for_model(
+        &self,
+        id: &str,
+        raw: Option<&str>,
+    ) -> Result<Option<hex_agent::Effort>> {
+        require(self.matches_model(id))?;
+        let result = selection::resolve(self.spec_for_model(id), raw)?;
+        if self.native() == Some(Agent::Agy)
+            && let Some(m) = self.dynamic_native.as_ref().and_then(|d| d.entry(id))
+        {
+            require(
+                m.resolve(id, raw.and_then(core::EffortLevel::parse_wire))
+                    .is_some(),
+            )?;
+        }
+        Ok(result)
     }
     pub(in crate::transport::wire) fn effort(
         &self,
@@ -689,7 +707,14 @@ impl Route {
                     .available_models
                     .iter()
                     .cloned()
-                    .map(selection::descriptor)
+                    .map(|id| {
+                        let mut desc = selection::descriptor(id);
+                        if let Some(m) = dyn_spec.entry(&desc.id) {
+                            desc.display_name = m.display_name.clone();
+                            desc.effort_spec = m.effort_spec.clone();
+                        }
+                        desc
+                    })
                     .collect();
             }
         }

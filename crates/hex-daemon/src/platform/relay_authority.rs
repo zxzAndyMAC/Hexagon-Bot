@@ -197,6 +197,17 @@ impl RelayAuthority {
         }
     }
 
+    pub(crate) fn ready(&self, agent: Agent) -> bool {
+        let Ok(snapshot) = self.snapshot.read() else {
+            return false;
+        };
+        snapshot.get(&agent).is_some_and(|b| {
+            !b.revoked.is_cancelled()
+                && crate::upgrade::now()
+                    .is_ok_and(|ms| ms >= b.service.checked && ms < b.service.until)
+                && (self.current)(&b.service)
+        })
+    }
     pub(crate) fn available(&self, snapshot: &Snapshot, agent: Agent) -> bool {
         snapshot
             .get(&agent)

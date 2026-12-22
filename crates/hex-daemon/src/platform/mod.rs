@@ -9,8 +9,10 @@ pub enum PlatformError {
     Cua(CuaError),
 }
 
+pub(crate) mod direct_launch;
 mod discovery;
 pub use discovery::*;
+pub mod model_probe;
 pub mod probe;
 pub mod probe_cache;
 mod process;

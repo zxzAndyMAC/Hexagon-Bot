@@ -115,7 +115,7 @@ pub(super) fn validate(db: &Connection, c: &C, providers: &Providers) -> Result<
         providers.valid_now(backend_id)?;
     }
     if let Some(route) = providers.route(backend_id) {
-        route.effort(effort.as_deref())?;
+        route.effort_for_model(model_id, effort.as_deref())?;
     } else {
         resolve(&EffortSpec::Unknown, effort.as_deref())?;
     }
@@ -198,9 +198,9 @@ pub(super) fn revalidate_efforts(
 ) -> Result<()> {
     for c in Choice::all(db)? {
         if c.effort.is_some()
-            && routes
-                .iter()
-                .any(|r| r.id == c.backend && r.effort(c.effort.as_deref()).is_err())
+            && routes.iter().any(|r| {
+                r.id == c.backend && r.effort_for_model(&c.model, c.effort.as_deref()).is_err()
+            })
         {
             Choice::remove(db, &c.id)?;
             if ModelChoiceSnapshot::find(db, &c.id)?.is_some() {
@@ -264,12 +264,13 @@ pub(super) fn ack(db: &Connection, session: &SessionId, bot: &BotId) -> Result<A
 }
 
 use hex_agent::{Api, ConfirmedEffort, Effort, EffortLevel as Level, EffortSupport};
-const LEVELS: [(core::EffortLevel, Level); 5] = [
+pub(super) const LEVELS: [(core::EffortLevel, Level); 6] = [
     (core::EffortLevel::Minimal, Level::Minimal),
     (core::EffortLevel::Low, Level::Low),
     (core::EffortLevel::Medium, Level::Medium),
     (core::EffortLevel::High, Level::High),
     (core::EffortLevel::XHigh, Level::XHigh),
+    (core::EffortLevel::Max, Level::Max),
 ];
 pub(in crate::transport::wire) fn spec(proof: &ConfirmedEffort) -> EffortSpec {
     match (&proof.support, proof.api) {

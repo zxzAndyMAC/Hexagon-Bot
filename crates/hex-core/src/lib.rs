@@ -123,6 +123,7 @@ pub mod look_around;
 pub mod markdown_export;
 pub mod mcp_compaction;
 pub mod memory;
+pub mod model_catalog;
 pub mod patch_engine;
 pub mod persona_gate;
 pub mod plan_anchor;

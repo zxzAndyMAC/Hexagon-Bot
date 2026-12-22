@@ -285,7 +285,7 @@ impl Drop for Private {
     }
 }
 
-fn clear(parent: &File, codex: Option<&File>) -> Result<()> {
+pub(super) fn clear(parent: &File, codex: Option<&File>) -> Result<()> {
     let mut entries = Dir::openat(parent, ".", DIR_OPEN_FLAGS, Mode::empty())?;
     for entry in entries.iter() {
         let entry = entry?;

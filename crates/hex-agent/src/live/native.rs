@@ -77,11 +77,27 @@ pub struct Installation {
     path: PathBuf,
     identity: (u64, u64, i64, i64),
     selection: Vec<String>,
+    acp_model: Option<String>,
     verified: Option<VerifiedSpec>,
     #[cfg(test)]
     pub(super) before_ready: Option<Box<dyn FnOnce() + Send>>,
 }
 impl Installation {
+    /// For a dedicated daemon worker without an ambient runtime.
+    pub fn serve_blocking(
+        self,
+        host: &impl session::NativeHost,
+        resume: Option<&str>,
+        turns: tokio::sync::mpsc::Receiver<session::NativeTurn>,
+        cancel: TurnCancel,
+    ) -> Result<()> {
+        on_worker(
+            self.serve(host, resume, turns, cancel),
+            AgentError::Incompatible,
+            Unavailable,
+        )
+    }
+
     pub(super) fn draft_source(&self) -> Result<DraftSource> {
         Ok(match self.engine {
             Engine::Codex => DraftSource::Codex,
@@ -166,6 +182,7 @@ impl Installation {
             path: canonical_path,
             identity: verified.identity,
             selection: Vec::new(),
+            acp_model: None,
             verified: Some(VerifiedSpec {
                 home: pin_home.then_some(home),
                 expected_sha256,
@@ -227,10 +244,22 @@ impl Installation {
             path,
             identity: identity(&meta),
             selection: Vec::new(),
+            acp_model: None,
             verified: None,
             #[cfg(test)]
             before_ready: None,
         })
+    }
+    pub fn with_acp_model(mut self, model: impl Into<String>) -> Result<Self> {
+        let model = model.into();
+        if self.engine != Engine::Agy
+            || !valid_id(&model)
+            || SecretRedactor::new().inspect(&model).is_err()
+        {
+            return Err(Denied);
+        }
+        self.acp_model = Some(model);
+        Ok(self)
     }
     /// The host attests the version and capabilities independently. `binary` is
     /// SHA-256 of the executable bytes, distinct from the host's installation pin.

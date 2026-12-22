@@ -348,6 +348,7 @@ fn build_dynamic_native_route(
             .verified_node()
             .map(|n| (n.path.clone(), n.sha256)),
         available_models: report.available_models.clone(),
+        model_catalog: report.model_catalog.clone(),
         home: pin_home.then_some(home),
     };
     turns::providers::Route::native_dynamic(profile, dynamic)
@@ -810,6 +811,44 @@ impl Kernel {
             }
             route.describe(b);
         }
+        let direct = self.native_exec_mode.read().map_err(|_| Error::Stopped)?.0
+            == NativeExecutionMode::Tier2LocalLoginDirect;
+        for b in &mut list {
+            use BackendDispatchReadiness as D;
+            use BackendUiPrimaryState as U;
+            let route = self.providers.route(&b.backend_id);
+            b.dispatch_readiness = Some(match b.ui_status.primary {
+                _ if b.display_name.starts_with("Offline demo · ") => D::ReadyDemo,
+                _ if b
+                    .quota
+                    .as_ref()
+                    .is_some_and(|q| matches!(q.status, QuotaStatus::Exhausted { .. })) =>
+                {
+                    D::QuotaExhausted
+                }
+                U::NotInstalled => D::NotInstalled,
+                U::Unauthenticated => D::NeedsLogin,
+                U::QuotaExhausted => D::QuotaExhausted,
+                U::Ready if b.kind == BackendKind::DirectLlm => D::ReadyRelay,
+                U::Ready
+                    if direct
+                        && route
+                            .as_ref()
+                            .is_some_and(|r| r.live_probe().is_some_and(|v| v.direct())) =>
+                {
+                    D::ReadyDirect
+                }
+                U::Ready
+                    if route
+                        .as_ref()
+                        .and_then(|r| r.native())
+                        .is_some_and(|a| self.relay_authority.ready(a)) =>
+                {
+                    D::ReadyRelay
+                }
+                U::Ready => D::NeedsDirectOrRelay,
+            });
+        }
         Ok(list)
     }
 
@@ -978,6 +1017,11 @@ impl Kernel {
             project(&mut b, &report);
             let mut current = Live::new(agent, report, epoch);
             current.inference = inference.cloned();
+            current.execution = Some(platform::direct_launch::Execution {
+                state: self.native_exec_mode.clone(),
+                home: self.home()?,
+                relay: Arc::downgrade(&self.relay_authority),
+            });
             let proof = Arc::new(current);
             let previous = self
                 .backends

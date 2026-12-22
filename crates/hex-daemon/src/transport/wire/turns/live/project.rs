@@ -55,6 +55,14 @@ impl Lane {
                 && handoff::route(db, &s.target, std::slice::from_ref(id))?.contains(id),
         )?;
         let chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
+        if let Some(route) = &self.explicit_route {
+            return require(route.matches(
+                &chain,
+                &catalog::demo_slots(db)?,
+                &saved.summary.backend_id,
+                &saved.summary.model_id,
+            ));
+        }
         require(chain.slots.iter().any(|x| {
             x.backend_id == saved.summary.backend_id
                 && x.model_id == saved.summary.model_id
