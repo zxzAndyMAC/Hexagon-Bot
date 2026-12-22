@@ -195,12 +195,12 @@ impl NativeRun {
                     "Native workspace edit",
                 ))
             }
-            Operation::DirectCommand(cmd, _, risk, hook) => {
+            Operation::DirectCommand(_, display_cmd, _, risk, hook) => {
                 require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 let high = *risk == Risk::DestructiveMutation || *hook;
                 Some((
                     "native_command",
-                    clip(cmd),
+                    clip(display_cmd),
                     base_h || high,
                     high,
                     "Native workspace command",
@@ -350,9 +350,9 @@ impl NativeRun {
                     Operation::DirectWrite(paths, ..) => {
                         approval_parse::recheck_direct_paths(&paths, &root)
                     }
-                    Operation::DirectCommand(cmd, cwd, ..) => {
+                    Operation::DirectCommand(raw_cmd, _, cwd, ..) => {
                         require(cur.allow_shell)?;
-                        approval_parse::recheck_direct_command(&cmd, cwd.as_deref(), &root)
+                        approval_parse::recheck_direct_command(&raw_cmd, cwd.as_deref(), &root)
                     }
                 }
             })?;

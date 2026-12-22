@@ -42,6 +42,25 @@ fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
 
+fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
+    v.is_null()
+        || v.as_object()
+            .is_some_and(|m| m.iter().all(|(k, x)| f(k, x)))
+}
+
+fn has_additional_permissions(v: &Value) -> bool {
+    let ea = |x: &Value| x.is_null() || x.as_array().is_some_and(Vec::is_empty);
+    !obj_all(v, |k, x| match k {
+        "fileSystem" => obj_all(x, |fk, fv| match fk {
+            "read" | "write" | "entries" => ea(fv),
+            "globScanMaxDepth" => fv.is_null(),
+            _ => false,
+        }),
+        "network" => obj_all(x, |nk, nv| nk == "enabled" && (nv.is_null() || nv == false)),
+        _ => false,
+    })
+}
+
 fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
     let (pa, ia) = (&params["commandActions"], &item["commandActions"]);
     if !(pa.is_null() || pa.is_array()) || !(ia.is_null() || ia.is_array()) {
@@ -168,6 +187,8 @@ impl<H: NativeHost> Run<'_, H> {
         let active = identifier(&result["turn"]["id"])?;
         let mut pending: Option<(u64, String)> = None;
         let mut items = std::collections::HashMap::<String, Value>::new();
+        let mut active_msg_id: Option<String> = None;
+        let mut msg_boundary = false;
         let mut listen = true;
         loop {
             let v = tokio::select! {
@@ -215,10 +236,11 @@ impl<H: NativeHost> Run<'_, H> {
                 let item = p["itemId"].as_str().and_then(|key| items.get(key).cloned());
                 let allow = if let Some(item) = item {
                     let no_escalation = p["grantRoot"].is_null()
-                        && p["additionalPermissions"].is_null()
+                        && !has_additional_permissions(&p["additionalPermissions"])
                         && p["networkApprovalContext"].is_null();
                     let type_ok = if is_cmd {
                         item["type"].as_str() == Some("commandExecution")
+                            && (p["kind"].is_null() || p["kind"] == "command")
                     } else {
                         item["type"].as_str() == Some("fileChange")
                     };
@@ -244,10 +266,18 @@ impl<H: NativeHost> Run<'_, H> {
                     .await?;
             } else if method == "item/started" {
                 let item = &p["item"];
-                if matches!(
-                    item["type"].as_str(),
-                    Some("commandExecution" | "fileChange")
-                ) {
+                let kind = item["type"].as_str();
+                if p["threadId"] == self.id
+                    && p["turnId"] == active
+                    && matches!(
+                        kind,
+                        Some("commandExecution" | "fileChange" | "agentMessage")
+                    )
+                    && !self.text.is_empty()
+                {
+                    msg_boundary = true;
+                }
+                if matches!(kind, Some("commandExecution" | "fileChange")) {
                     let key = identifier(&item["id"])?;
                     if p["threadId"] != self.id
                         || p["turnId"] != active
@@ -258,17 +288,28 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                 }
             } else if method == "item/completed" {
-                if p["threadId"] == self.id
-                    && p["turnId"] == active
-                    && let Some(key) = p["item"]["id"].as_str()
-                {
-                    let _ = items.remove(key);
+                if p["threadId"] == self.id && p["turnId"] == active {
+                    if p["item"]["type"].as_str() == Some("agentMessage") && !self.text.is_empty() {
+                        msg_boundary = true;
+                    }
+                    if let Some(key) = p["item"]["id"].as_str() {
+                        let _ = items.remove(key);
+                    }
                 }
             } else if method == "item/agentMessage/delta" {
                 if p["threadId"] != self.id || p["turnId"] != active {
                     return Err(Stale);
                 }
-                self.delta(&p["delta"])?;
+                let id = p["itemId"].as_str();
+                if let Some(id) = id
+                    && active_msg_id.as_deref().is_some_and(|cur| cur != id)
+                {
+                    msg_boundary = true;
+                }
+                self.push_delta(&p["delta"], &mut msg_boundary)?;
+                if let Some(id) = id {
+                    active_msg_id = Some(id.to_owned());
+                }
             } else if method == "turn/completed" {
                 if p["threadId"] != self.id
                     || p["turn"]["id"] != active
@@ -297,11 +338,15 @@ impl<H: NativeHost> Run<'_, H> {
             prompt.to_owned()
         };
         self.pipe.exec_prompt(&rendered).await?;
+        let mut msg_boundary = false;
         loop {
             let event = self.pipe.read().await?;
             match event["type"].as_str() {
                 Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                    self.delta(&event["item"]["text"])?;
+                    self.push_delta(&event["item"]["text"], &mut msg_boundary)?;
+                    if !self.text.is_empty() {
+                        msg_boundary = true;
+                    }
                 }
                 Some("turn.completed") => return Ok(()),
                 Some("turn.failed" | "error") => return Err(Unavailable),

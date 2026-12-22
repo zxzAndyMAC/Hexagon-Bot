@@ -1122,3 +1122,128 @@ emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnI
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn d64_cross_block_delimiters_and_additional_permissions_normalization() -> Check {
+    // 1. Codex 2-message turn with same-itemId seamless streaming and cross-itemId \n\n delimiter
+    // prevents high-entropy false redaction of `README.md.` + `HEX_V372_ANCHOR_9481`.
+    let codex_two_msg = r#"
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_1","type":"agentMessage"}}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_1","delta":"I’ll check "}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_1","delta":"README.md."}}'
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_1","type":"agentMessage"}}}'
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"cmd1","type":"commandExecution","command":"cat README.md","commandActions":[{"type":"read","path":"README.md"}]}}}'
+emit '{"method":"item/commandExecution/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"cat README.md","commandActions":[{"type":"read","path":"README.md"}],"additionalPermissions":{}}}'
+a1=$(ans)
+test "$a1" = acc || exit 81
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"cmd1","type":"commandExecution"}}}'
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_2","type":"agentMessage"}}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_2","delta":"HEX_V372_"}}'
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_2","delta":"ANCHOR_9481"}}'
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_2","type":"agentMessage"}}}'
+"#;
+    let prog = codex_cmd_script("untrusted", "workspaceWrite", codex_two_msg);
+    let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog)?;
+    host.classify_risk = Risk::ReadOnlyProbe;
+    let reply = &exchange(inst, &host, None, 1).await?[0].text;
+    assert_eq!(reply, "I’ll check README.md.\n\nHEX_V372_ANCHOR_9481");
+    assert!(!reply.contains("[REDACTED]"));
+
+    // 2. Claude inserts \n\n across control_request & content_block_stop, keeping intra-block seamless.
+    let claude_prog = format!(
+        r#"{START}
+recv '"type":"user"'
+emit '{{"type":"system","subtype":"init","session_id":"bound1"}}'
+emit '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"I’ll check "}}}}}}'
+emit '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"README.md."}}}}}}'
+emit '{{"type":"control_request","request_id":"req1","request":{{"subtype":"can_use_tool","tool_name":"Read","input":{{"file_path":"source.rs"}}}}}}'
+effect
+emit '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"HEX_V372_ANCHOR_9481"}}}}}}'
+emit '{{"type":"stream_event","event":{{"type":"content_block_stop"}}}}'
+emit '{{"type":"stream_event","event":{{"type":"content_block_delta","delta":{{"type":"text_delta","text":"Done."}}}}}}'
+emit '{{"type":"result","subtype":"success","is_error":false,"session_id":"bound1","result":"unused"}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(ClaudeStream, MODES[1], Response::Auto, &claude_prog)?;
+    host.classify_risk = Risk::ReadOnlyProbe;
+    let reply = &exchange(inst, &host, None, 1).await?[0].text;
+    assert_eq!(
+        reply,
+        "I’ll check README.md.\n\nHEX_V372_ANCHOR_9481\n\nDone."
+    );
+
+    // 3. ACP (AgyAcp) inserts \n\n across session/request_permission while keeping chunk streaming seamless.
+    let acp_prog = format!(
+        r#"{START}
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1"}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"I’ll check "}}}}}}}}'
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"README.md."}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":"req1","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"read","toolCallId":"r1","rawInput":{{"file":"source.rs"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+effect
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"HEX_V372_ANCHOR_9481"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(AgyAcp, MODES[1], Response::Auto, &acp_prog)?;
+    host.classify_risk = Risk::ReadOnlyProbe;
+    let reply = &exchange(inst, &host, None, 1).await?[0].text;
+    assert_eq!(reply, "I’ll check README.md.\n\nHEX_V372_ANCHOR_9481");
+
+    // 4. Empty/disabled additionalPermissions & kind:"command" are accepted; real escalations & writeStdin declined.
+    for (extra, expected_decision, expected_reviews) in [
+        (r#""additionalPermissions":{}"#, "acc", 1usize),
+        (
+            r#""additionalPermissions":{"fileSystem":null,"network":{"enabled":false}}"#,
+            "acc",
+            1,
+        ),
+        (
+            r#""additionalPermissions":{"fileSystem":{"read":[],"write":null,"entries":[],"globScanMaxDepth":null},"network":{"enabled":null}},"kind":"command""#,
+            "acc",
+            1,
+        ),
+        (
+            r#""additionalPermissions":{"network":{"enabled":true}}"#,
+            "dec",
+            0,
+        ),
+        (
+            r#""additionalPermissions":{"fileSystem":{"write":["/tmp"]}}"#,
+            "dec",
+            0,
+        ),
+        (r#""additionalPermissions":{"unknownKey":null}"#, "dec", 0),
+        (
+            r#""additionalPermissions":{"fileSystem":{"extra":[]}}"#,
+            "dec",
+            0,
+        ),
+        (r#""additionalPermissions":true"#, "dec", 0),
+        (r#""kind":"writeStdin""#, "dec", 0),
+    ] {
+        let body = format!(
+            r#"
+emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"t","item":{{"id":"cmd1","type":"commandExecution","command":"cat source.rs","commandActions":[{{"type":"read","path":"source.rs"}}]}}}}}}'
+emit '{{"method":"item/commandExecution/requestApproval","id":"r1","params":{{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"cat source.rs","commandActions":[{{"type":"read","path":"source.rs"}}],{extra}}}}}'
+a1=$(ans)
+emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
+"#
+        );
+        let prog = codex_cmd_script("granular", "workspaceWrite", &body);
+        let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        assert_eq!(
+            exchange(inst, &host, None, 1).await?[0].text,
+            expected_decision,
+            "extra={extra}"
+        );
+        assert_eq!(host.reviews.load(Ordering::Acquire), expected_reviews);
+    }
+    Ok(())
+}

@@ -278,6 +278,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut harness = crate::harness::Harness::default();
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
         let mut deadline = None;
+        let mut separate = false;
         loop {
             let mut v = tokio::select! {
                 biased;
@@ -310,8 +311,17 @@ impl<H: NativeHost> Run<'_, H> {
                 return Err(AgentError::Incompatible);
             }
             if v["method"] == "session/request_permission" && v.get("id").is_some() {
+                if !self.text.is_empty() {
+                    separate = true;
+                }
                 self.acp_permission(&v).await?;
                 continue;
+            }
+            if v["method"] == "session/update"
+                && v["params"]["update"]["sessionUpdate"].as_str() != Some("agent_message_chunk")
+                && !self.text.is_empty()
+            {
+                separate = true;
             }
             if v.get("method").is_none() {
                 if v["id"] == id {
@@ -332,7 +342,9 @@ impl<H: NativeHost> Run<'_, H> {
             }
             for event in events {
                 match event {
-                    Payload::Delta(_, text) => self.delta(&Value::String(text))?,
+                    Payload::Delta(_, text) => {
+                        self.push_delta(&Value::String(text), &mut separate)?;
+                    }
                     Payload::Terminal(Stop::Completed) => {
                         self.steering.extend(wire.steer.drain_settled());
                         return Ok(());
