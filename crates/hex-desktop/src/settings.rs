@@ -1,7 +1,7 @@
 use crate::{Desktop, Result, denied};
 use hex_protocol::{
     AppSettings, AppSettingsPatch, AutonomyTier, MAX_TOOL_STEPS_PER_TURN, MIN_TOOL_STEPS_PER_TURN,
-    NativeExecutionMode, OptionalStringPatch, SafeU64,
+    OptionalStringPatch, SafeU64,
 };
 use std::sync::atomic::Ordering;
 
@@ -44,8 +44,6 @@ pub fn sensitive(s: &AppSettings, p: &AppSettingsPatch) -> bool {
         .is_some_and(|v| v >= AutonomyTier::L2 && v > s.default_autonomy_tier)
         || (s.require_hook_sha256_verification && p.require_hook_sha256_verification == Some(false))
         || (s.anti_poisoning_guard_enabled && p.anti_poisoning_guard_enabled == Some(false))
-        || (s.native_execution_mode == NativeExecutionMode::Tier1ZeroNetRelay
-            && p.native_execution_mode == Some(NativeExecutionMode::Tier2LocalLoginDirect))
         || p.spend_guardrails.is_some_and(|new| {
             raised(old.daily_hard_cap_micro_usd, new.daily_hard_cap_micro_usd)
                 || raised(
@@ -215,46 +213,35 @@ mod tests {
     }
 
     #[test]
-    fn native_execution_mode_escalation_is_sensitive_and_downgrade_is_frictionless() {
-        let tier1 = AppSettings::default();
+    fn native_execution_mode_changes_are_never_sensitive() {
+        use hex_protocol::NativeExecutionMode;
+        let legacy = AppSettings::default();
         assert_eq!(
-            tier1.native_execution_mode,
+            legacy.native_execution_mode,
             NativeExecutionMode::Tier1ZeroNetRelay
         );
 
-        let escalate = AppSettingsPatch {
+        let to_direct = AppSettingsPatch {
             native_execution_mode: Some(NativeExecutionMode::Tier2LocalLoginDirect),
             ..Default::default()
         };
-        let stay_tier1 = AppSettingsPatch {
+        let to_legacy = AppSettingsPatch {
             native_execution_mode: Some(NativeExecutionMode::Tier1ZeroNetRelay),
             ..Default::default()
         };
         let untouched = AppSettingsPatch::default();
 
-        assert!(sensitive(&tier1, &escalate));
-        assert!(!sensitive(&tier1, &stay_tier1));
-        assert!(!sensitive(&tier1, &untouched));
+        assert!(!sensitive(&legacy, &to_direct));
+        assert!(!sensitive(&legacy, &to_legacy));
+        assert!(!sensitive(&legacy, &untouched));
 
-        let tier2 = patched(tier1.clone(), &escalate);
+        let direct = patched(legacy, &to_direct);
         assert_eq!(
-            tier2.native_execution_mode,
+            direct.native_execution_mode,
             NativeExecutionMode::Tier2LocalLoginDirect
         );
-        assert_eq!(
-            patched(tier2.clone(), &untouched).native_execution_mode,
-            NativeExecutionMode::Tier2LocalLoginDirect
-        );
-
-        // Unchanged Tier2 -> Tier2, None, and downgrade Tier2 -> Tier1 are non-sensitive.
-        assert!(!sensitive(&tier2, &escalate));
-        assert!(!sensitive(&tier2, &untouched));
-        assert!(!sensitive(&tier2, &stay_tier1));
-
-        let downgraded = patched(tier2, &stay_tier1);
-        assert_eq!(
-            downgraded.native_execution_mode,
-            NativeExecutionMode::Tier1ZeroNetRelay
-        );
+        assert!(!sensitive(&direct, &to_direct));
+        assert!(!sensitive(&direct, &untouched));
+        assert!(!sensitive(&direct, &to_legacy));
     }
 }

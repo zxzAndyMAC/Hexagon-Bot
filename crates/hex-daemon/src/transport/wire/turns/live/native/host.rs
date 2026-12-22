@@ -315,19 +315,6 @@ impl NativeHost for NativeRun {
         Ok(self.binding.clone())
     }
 
-    fn codex_relay_model(&self) -> agent::Result<Option<&str>> {
-        let Some(plan) = &self.channel.relay_plan else {
-            return Ok(None);
-        };
-        if !plan.started.load(Ordering::Acquire)
-            || !self.channel.current()
-            || plan.model.trim().is_empty()
-        {
-            return Err(Denied);
-        }
-        Ok(Some(&plan.model))
-    }
-
     fn redactor(&self) -> &core::SecretRedactor {
         &self.redactor
     }
@@ -365,36 +352,17 @@ impl NativeHost for NativeRun {
             if self.binding()? != *binding || !self.channel.current() {
                 return Err(Denied);
             }
+            self.private.configured().map_err(|_| Denied)?;
             return cmd.spawn().map_err(|_| agent::AgentError::Unavailable);
-        }
-        let relay = self.channel.open_relay(
-            binding,
-            self.guard.cancel_token(),
-            self.parent.clone(),
-            self.active.clone(),
-        )?;
-        if binding.protocol == NativeProtocol::CodexAppServer
-            && self.codex_relay_model()?.is_some() != relay.is_some()
-        {
-            return Err(Denied);
-        }
-        if let Some(handle) = relay.clone() {
-            self.guard
-                .register_revoker(Box::new(move || handle.cancel()));
-        }
-        if self.binding()? != *binding {
-            return Err(Denied);
         }
         let mut sandbox = self
             .installation
-            .confined(binding, command, &self.staging, relay.as_deref())
+            .confined(binding, command, &self.staging)
             .map_err(|_| Denied)?;
         if self.binding()? != *binding || !self.channel.current() {
             return Err(Denied);
         }
-        if relay.is_some() {
-            self.private.configured().map_err(|_| Denied)?;
-        }
+        self.private.configured().map_err(|_| Denied)?;
         sandbox.spawn().map_err(|_| agent::AgentError::Unavailable)
     }
 
@@ -442,7 +410,6 @@ impl NativeHost for NativeRun {
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
         if turn != 1
             || self.binding()? != *binding
-            || !self.channel.reached()
             || !self.active.swap(false, Ordering::AcqRel)
             || self.pending.lock().map_err(|_| Denied)?.is_some()
         {
@@ -465,9 +432,6 @@ impl NativeHost for NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> agent::Result<Option<NativeReceipt>> {
-        if !self.channel.reached() {
-            return Err(Denied);
-        }
         self.review_operation(call, request)
             .await
             .map_err(|_| Denied)

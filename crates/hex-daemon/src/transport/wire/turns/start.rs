@@ -207,7 +207,8 @@ impl Lane {
             );
             has_live = true;
         }
-        let online = !demo_command && has_live;
+        let has_non_demo = !only_demo(&chain, &demo);
+        let online = !demo_command && (has_live || has_non_demo);
         let local_demo = demo_command && has_live;
         if local_demo {
             chain.slots = demo.clone();
@@ -234,6 +235,12 @@ impl Lane {
                 }
                 (Some(choice.backend), Some(choice.model))
             } else {
+                if b.as_ref() == Some(&choice.backend)
+                    && m.as_deref() == Some(choice.model.as_str())
+                    && choice.rev == Some(chain.updated_at_ms)
+                {
+                    chosen = Some(choice.effort);
+                }
                 (b, m)
             }
         } else {

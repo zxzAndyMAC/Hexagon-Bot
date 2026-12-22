@@ -2215,11 +2215,7 @@ impl Host {
             && self.lane.resources.root.is_none()
             && !proof.direct()
         {
-            return Err(Error::Rpc(if proof.relay_ready() {
-                ErrorCode::UnboundWorkspaceMemoryDenied
-            } else {
-                ErrorCode::BackendBlocked
-            }));
+            return Err(Error::Rpc(ErrorCode::BackendBlocked));
         }
         if native
             && (self.lane.resources.root.is_some()

@@ -7,7 +7,6 @@ use tokio::{
     net::TcpListener,
 };
 mod ade_p0;
-mod ade_p0_relay;
 mod blocking;
 mod d25;
 mod effort;

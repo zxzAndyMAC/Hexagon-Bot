@@ -311,24 +311,3 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 }
-
-pub(super) fn relay(cmd: &mut Command, home: &Path, url: &str, relay: &inference_relay::Relay) {
-    if relay.scope.protocol == NativeProtocol::GeminiAcp {
-        if !cmd.get_args().any(|arg| arg == "--model") {
-            cmd.arg("--model").arg(&relay.scope.model);
-        }
-        cmd.env("GOOGLE_GEMINI_BASE_URL", url)
-            .env("GEMINI_API_KEY", relay.token.as_str());
-    } else {
-        // Fixture only. Agy has no supported channel for passing a relay credential.
-        cmd.args([
-            "--no-server",
-            "--cloud_code_endpoint",
-            url,
-            "--app-data-dir",
-        ])
-        .arg(home.join("agy-data"))
-        .arg("--gemini-dir")
-        .arg(home.join(".gemini"));
-    }
-}

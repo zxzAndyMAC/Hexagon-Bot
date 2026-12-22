@@ -476,26 +476,7 @@ impl Kernel {
         use probe::ProbeEvent;
         let (inference, observer) = match LAUNCH.take() {
             Some((root, source, observer)) if root == self.store.root => (Some(source), observer),
-            Some(_) => (None, None),
-            None => {
-                let kernel = Arc::downgrade(self);
-                let host = kernel.clone();
-                #[cfg(all(test, target_os = "macos"))]
-                let fixture = crate::transport::relay_fixture::UPSTREAM.take();
-                let source = platform::relay_issuer::default_source(
-                    &self.store.root,
-                    move |t| host.upgrade()?.relay_authority.authorize(t),
-                    move |t, g| {
-                        let plan = kernel.upgrade()?.relay_plan(t, g)?;
-                        #[cfg(all(test, target_os = "macos"))]
-                        if let Some(peer) = &fixture {
-                            return peer.redirect(&kernel, g, plan);
-                        }
-                        Some(plan)
-                    },
-                );
-                (Some(source), None)
-            }
+            _ => (None, None),
         };
         let (tx, mut rx) = mpsc::sync_channel::<Refresh>(1);
         let drivers = self.store.db.call(|db| {
@@ -843,12 +824,9 @@ impl Kernel {
                 (b.available_models, b.model_descriptors) = project_descriptors(&proof.report);
             }
         }
-        let direct = self.native_exec_mode.read().map_err(|_| Error::Stopped)?.0
-            == NativeExecutionMode::Tier2LocalLoginDirect;
         for b in &mut list {
             use BackendDispatchReadiness as D;
             use BackendUiPrimaryState as U;
-            let route = self.providers.route(&b.backend_id);
             b.dispatch_readiness = Some(match b.ui_status.primary {
                 _ if b.display_name.starts_with("Offline demo · ") => D::ReadyDemo,
                 _ if b
@@ -862,23 +840,7 @@ impl Kernel {
                 U::Unauthenticated => D::NeedsLogin,
                 U::QuotaExhausted => D::QuotaExhausted,
                 U::Ready if b.kind == BackendKind::DirectLlm => D::ReadyRelay,
-                U::Ready
-                    if direct
-                        && route
-                            .as_ref()
-                            .is_some_and(|r| r.live_probe().is_some_and(|v| v.direct())) =>
-                {
-                    D::ReadyDirect
-                }
-                U::Ready
-                    if route
-                        .as_ref()
-                        .and_then(|r| r.native())
-                        .is_some_and(|a| self.relay_authority.ready(a)) =>
-                {
-                    D::ReadyRelay
-                }
-                U::Ready => D::NeedsDirectOrRelay,
+                U::Ready => D::ReadyDirect,
             });
         }
         Ok(list)
@@ -1049,11 +1011,7 @@ impl Kernel {
             project(&mut b, &report);
             let mut current = Live::new(agent, report, epoch);
             current.inference = inference.cloned();
-            current.execution = Some(platform::direct_launch::Execution {
-                state: self.native_exec_mode.clone(),
-                home: self.home()?,
-                relay: Arc::downgrade(&self.relay_authority),
-            });
+            current.execution = Some(platform::direct_launch::Execution { home: self.home()? });
             let proof = Arc::new(current);
             let previous = self
                 .backends
@@ -1304,26 +1262,6 @@ impl Kernel {
             b.orthogonal.auth = AuthState::Configured;
             b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
         }
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-impl crate::transport::RelayControl {
-    // Reproduce a probe observing the rename gap without racing the timer.
-    pub(crate) fn cache_missing(&self, agent: Agent) -> Result<()> {
-        let kernel = self.0.upgrade().ok_or(Error::Stopped)?;
-        let mut cache = kernel.backends.lock().map_err(|_| Error::Stopped)?;
-        let row = cache
-            .list
-            .iter_mut()
-            .find(|b| b.display_name == agent.binary())
-            .ok_or(Error::Invalid)?;
-        let id = row.backend_id.clone();
-        row.orthogonal.installation = InstallationState::Missing;
-        cache.live.remove(&id);
-        cache.snapshots.remove(&id);
-        cache.candidates.insert(id, vec![]);
-        Ok(())
     }
 }
 

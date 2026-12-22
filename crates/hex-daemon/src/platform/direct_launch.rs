@@ -13,9 +13,7 @@ use std::{
     os::unix::{fs::MetadataExt, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, RwLock},
 };
-pub(crate) type ModeState = Arc<RwLock<(hex_protocol::NativeExecutionMode, TurnCancel)>>;
 #[derive(Clone)]
 pub(super) struct DirectHome(std::path::PathBuf);
 impl InferenceLease {
@@ -35,9 +33,7 @@ impl InferenceLease {
     }
 }
 pub(crate) struct Execution {
-    pub state: ModeState,
     pub home: std::path::PathBuf,
-    pub relay: std::sync::Weak<super::relay_authority::RelayAuthority>,
 }
 impl AgentRef {
     pub(crate) fn direct_local_login(
@@ -93,19 +89,8 @@ impl AgentRef {
 }
 
 impl Live {
-    pub(crate) fn relay_ready(&self) -> bool {
-        self.execution.as_ref().is_some_and(|e| {
-            e.relay
-                .upgrade()
-                .is_some_and(|r| r.ready(self.installation.agent()))
-        })
-    }
     pub(crate) fn direct(&self) -> bool {
-        self.execution.as_ref().is_some_and(|e| {
-            e.state
-                .read()
-                .is_ok_and(|s| s.0 == hex_protocol::NativeExecutionMode::Tier2LocalLoginDirect)
-        })
+        self.execution.is_some() && self.inference.is_none()
     }
     pub(crate) fn direct_lease(
         &self,
@@ -113,8 +98,7 @@ impl Live {
         generation: u128,
     ) -> Result<InferenceLease> {
         let execution = self.execution.as_ref().ok_or(Error::Denied)?;
-        let mode = execution.state.read().map_err(|_| Error::Stopped)?;
-        if mode.0 != hex_protocol::NativeExecutionMode::Tier2LocalLoginDirect
+        if !self.direct()
             || !self.current()
             || self.report.auth != Auth::Authenticated
             || self.installation.agent() != target.agent
@@ -131,7 +115,7 @@ impl Live {
         let mut lease = InferenceLease::new(
             target,
             Instant::now() + Duration::from_secs(180),
-            mode.1.clone(),
+            TurnCancel::default(),
         );
         lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
         lease.host_home = Some(DirectHome(execution.home.clone()));

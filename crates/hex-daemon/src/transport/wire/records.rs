@@ -22,6 +22,36 @@ pub(super) fn clean(text: &str) -> Result<()> {
     crate::memory::validate(&text.replace(['\n', '\t', '\r'], " "))
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
 }
+pub(super) fn clean_identifier_token(s: &str, max_len: usize) -> Result<()> {
+    hex_core::SecretRedactor::new()
+        .inspect_workspace_source(s)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    valid(
+        !s.is_empty()
+            && s.len() <= max_len
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+    )
+}
+pub(super) fn clean_model_id(s: &str) -> Result<()> {
+    hex_core::SecretRedactor::new()
+        .inspect_workspace_source(s)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    valid(s.len() <= 128 && crate::platform::probe::valid_model_id(s))
+}
+pub(super) fn clean_catalog_text(s: &str, max_len: usize, allow_multiline: bool) -> Result<()> {
+    hex_core::SecretRedactor::new()
+        .inspect_workspace_source(s)
+        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    valid(
+        !s.trim().is_empty()
+            && s.len() <= max_len
+            && !s.chars().any(|c| {
+                matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')
+                    || (c.is_control() && !(allow_multiline && matches!(c, '\n' | '\r' | '\t')))
+            }),
+    )
+}
 pub(super) trait Record: Serialize + DeserializeOwned {
     type Key: std::fmt::Display;
     const NAME: &'static str;

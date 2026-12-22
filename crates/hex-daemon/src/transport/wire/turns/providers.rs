@@ -151,8 +151,8 @@ impl Providers {
         let mut seen = std::collections::HashSet::new();
         valid(routes.len() <= 32)?;
         for r in &routes {
-            clean(&r.model)?;
-            valid(r.model.len() <= 128 && seen.insert(&r.id))?;
+            clean_model_id(&r.model)?;
+            valid(seen.insert(&r.id))?;
             parse::<core::BackendId>(r.id.as_str())?;
         }
         Ok(Self(Some(Arc::new(Policy {

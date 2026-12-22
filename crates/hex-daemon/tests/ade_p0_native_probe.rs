@@ -2218,7 +2218,7 @@ fn missing_channel_preserves_one_fresh_read_and_denies_each_write_mode() -> Test
         let home = home(&tmp)?;
         let dir = workspace(&home)?;
         let mut events = dual_peer(&home, engine, "exit 89")?;
-        let d = plain_daemon(&home)?;
+        let d = with_transport(&home, |_| None)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, engine, &dir)?;
         let read = create(&mut c, bot.clone(), scope.clone())?;
@@ -2355,7 +2355,7 @@ fn revoked_channel_removes_handshake_and_never_restarts_a_checkpoint_as_a_read()
     assert_eq!(launches(&home, &mut events)?, (0, 2));
     check_sentinels(&dir)?;
     d.stop()?;
-    let d = plain_daemon(&home)?;
+    let d = with_transport(&home, |_| None)?;
     let mut c = d.client()?;
     wait_ready(&mut c, Agent::Codex)?;
     refused_before_dispatch(&mut c, &home, &id)?;

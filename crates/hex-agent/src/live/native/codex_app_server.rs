@@ -38,33 +38,6 @@ fn sandbox(binding: &NativeBinding) -> Value {
     }
 }
 
-const RELAY_PROVIDER: &str = "hex_relay";
-
-fn verify_relay_thread(binding: &NativeBinding, model: &str, result: &Value) -> Result<()> {
-    let policy = &result["sandbox"];
-    let expected = sandbox(binding);
-    let root = binding.root.to_str().ok_or(Stale)?;
-    if model.trim().is_empty()
-        || result["model"].as_str() != Some(model)
-        || result["modelProvider"] != RELAY_PROVIDER
-        || result["cwd"].as_str() != Some(root)
-        || result["approvalPolicy"] != approval(binding.mode())
-        || !policy.is_object()
-        || expected
-            .as_object()
-            .ok_or(Stale)?
-            .iter()
-            .any(|(key, value)| policy.get(key) != Some(value))
-        || (binding.mode() == Mode::ReadOnlyPlan
-            && policy
-                .get("writableRoots")
-                .is_some_and(|roots| !roots.as_array().is_some_and(Vec::is_empty)))
-    {
-        return Err(Stale);
-    }
-    Ok(())
-}
-
 fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
@@ -80,11 +53,6 @@ impl<H: NativeHost> Run<'_, H> {
     async fn response(&mut self, id: u64) -> Result<Value> {
         loop {
             let mut v = self.read().await?;
-            if matches!(v["method"].as_str(), Some("configWarning" | "error"))
-                && self.host().codex_relay_model()?.is_some()
-            {
-                return Err(Stale);
-            }
             if v.get("method").is_some() {
                 if v.get("id").is_some() {
                     self.send(
@@ -127,9 +95,6 @@ impl<H: NativeHost> Run<'_, H> {
         let rpc = self.request(method, params).await?;
         let result = self.response(rpc).await?;
         let id = identifier(&result["thread"]["id"])?;
-        if let Some(model) = self.host().codex_relay_model()? {
-            verify_relay_thread(self.binding(), model, &result)?;
-        }
         let policy = &result["sandbox"];
         if resume.is_some_and(|expected| expected != id)
             || result
@@ -284,58 +249,6 @@ impl<H: NativeHost> Run<'_, H> {
             }
         }
     }
-}
-
-pub(super) fn relay(
-    cmd: &mut Command,
-    home: &Path,
-    url: &str,
-    relay: &inference_relay::Relay,
-) -> Result<()> {
-    use std::{fs, io::Write, os::unix::fs::DirBuilderExt};
-    let dir = home.join(".codex");
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(Denied),
-        _ => {}
-    }
-    let meta = dir.symlink_metadata().map_err(|_| Denied)?;
-    if !meta.is_dir()
-        || meta.mode() & 0o777 != 0o700
-        || dir.canonicalize().map_err(|_| Denied)? != dir
-    {
-        return Err(Denied);
-    }
-    // Never follow or truncate a link left by the previous confined process.
-    let tmp = dir.join(".config.next");
-    let mut file = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(|_| Denied)?;
-    let config = format!(
-        r#"model = "{}"
-model_provider = "{RELAY_PROVIDER}"
-[model_providers.{RELAY_PROVIDER}]
-name = "Hexagon"
-base_url = "{url}/v1"
-wire_api = "responses"
-env_key = "HEX_RELAY_TOKEN"
-request_max_retries = 0
-stream_max_retries = 0
-"#,
-        relay.scope.model
-    );
-    if file.metadata().map_err(|_| Denied)?.mode() & 0o777 != 0o600
-        || file.write_all(config.as_bytes()).is_err()
-        || fs::rename(&tmp, dir.join("config.toml")).is_err()
-    {
-        let _ = fs::remove_file(tmp);
-        return Err(Denied);
-    }
-    cmd.env("CODEX_HOME", dir)
-        .env("HEX_RELAY_TOKEN", relay.token.as_str());
-    Ok(())
 }
 
 #[test]
