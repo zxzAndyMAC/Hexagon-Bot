@@ -4,7 +4,7 @@
 // + Wave 3 Backend CLI Updates Strip (`CheckBackendUpdate` -> `PrepareBackendUpdate` -> `hex_confirm_backend_update`).
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpCircle, Copy, LayoutGrid, List, RefreshCw, Search, Shield, ShieldAlert, Terminal } from 'lucide-react'
+import { ArrowUpCircle, Copy, LayoutGrid, List, RefreshCw, Search, ShieldAlert, Terminal } from 'lucide-react'
 import type { AgentBackendStatus, BackendId } from '@hexagon/protocol-ts'
 import { useAppStore, type EnginesFilterKey, type EnginesSubTab, type EnginesViewMode } from '@/store'
 import { toastOk } from '@/toast'
@@ -46,9 +46,6 @@ export function EnginesToolbarAndUpdates({
   const prepareBackendUpdate = useAppStore((s) => s.prepareBackendUpdate)
   const confirmBackendUpdate = useAppStore((s) => s.confirmBackendUpdate)
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
-  const nativeExecutionMode = useAppStore(
-    (s) => s.appSettings.native_execution_mode ?? 'tier1_zero_net_relay',
-  )
 
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [preparingId, setPreparingId] = useState<BackendId | null>(null)
@@ -193,48 +190,31 @@ export function EnginesToolbarAndUpdates({
         </div>
       )}
 
-      {/* 2-Tab Switcher (`usage` | `engines`) + Native Mode Capsule + Engines Search/Filter/Density Controls */}
+      {/* 2-Tab Switcher (`usage` | `engines`) + Engines Search/Filter/Density Controls */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-0.5 rounded-[var(--r-sm)] bg-inset p-0.5 shadow-[inset_0_0_0_1px_var(--line-soft)]">
-            {(
-              [
-                { id: 'usage', label: t('engines.tabUsage') },
-                { id: 'engines', label: t('engines.tabEngines') },
-              ] as { id: EnginesSubTab; label: string }[]
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                data-engines-subtab={tab.id}
-                aria-pressed={activeTab === tab.id}
-                onClick={() => setActiveTab(tab.id)}
-                className={[
-                  'hx-focus cursor-pointer rounded-[6px] px-3 py-1 text-[12px] transition-colors',
-                  activeTab === tab.id
-                    ? 'bg-surface font-medium text-ink shadow-[var(--shadow-xs)]'
-                    : 'text-ink-2 hover:text-ink',
-                ].join(' ')}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            data-engines-native-mode-capsule
-            data-native-execution-mode={nativeExecutionMode}
-            onClick={() => openSettingsOnTab('permissions')}
-            className="hx-focus inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2.5 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
-          >
-            <Shield className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
-            <span>
-              {nativeExecutionMode === 'tier2_local_login_direct'
-                ? t('engines.nativeModeCapsuleDirect')
-                : t('engines.nativeModeCapsuleRelay')}
-            </span>
-          </button>
+        <div className="inline-flex items-center gap-0.5 rounded-[var(--r-sm)] bg-inset p-0.5 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          {(
+            [
+              { id: 'usage', label: t('engines.tabUsage') },
+              { id: 'engines', label: t('engines.tabEngines') },
+            ] as { id: EnginesSubTab; label: string }[]
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              data-engines-subtab={tab.id}
+              aria-pressed={activeTab === tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={[
+                'hx-focus cursor-pointer rounded-[6px] px-3 py-1 text-[12px] transition-colors',
+                activeTab === tab.id
+                  ? 'bg-surface font-medium text-ink shadow-[var(--shadow-xs)]'
+                  : 'text-ink-2 hover:text-ink',
+              ].join(' ')}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         {activeTab === 'engines' && (

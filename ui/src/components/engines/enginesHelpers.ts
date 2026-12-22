@@ -38,9 +38,19 @@ export function triggerFileDownload(filename: string, mimeType: string, content:
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-/** Honest dispatch readiness derived from `dispatch_readiness` with safe legacy fallback (D58 §4.1). */
+/** Honest dispatch readiness derived from `dispatch_readiness` with safe legacy fallback (D59 direct-by-default). */
 export function effectiveDispatchReadiness(b: AgentBackendStatus): BackendDispatchReadiness {
-  if (b.dispatch_readiness) return b.dispatch_readiness
+  switch (b.dispatch_readiness) {
+    case 'ready_direct':
+    case 'ready_relay':
+    case 'ready_demo':
+    case 'needs_login':
+    case 'quota_exhausted':
+    case 'not_installed':
+      return b.dispatch_readiness
+    default:
+      break
+  }
   switch (b.ui_status.primary) {
     case 'ready':
       return b.kind === 'direct_llm' ? 'ready_relay' : 'ready_direct'
@@ -59,11 +69,11 @@ export function isBackendDispatchReady(b: AgentBackendStatus): boolean {
   return readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo'
 }
 
-/** D58 honest status dot + neutral micro-badge mapping (`needs_direct_or_relay` NEVER renders green). */
+/** D59 honest status dot + neutral micro-badge mapping (native CLI/ACP always local direct; DirectLlm API). */
 export function readinessBadgeMeta(
   b: AgentBackendStatus,
   t: (k: string) => string,
-): { dot: 'on' | 'warn' | 'err' | 'off'; label: string; microBadge?: string; hollow?: boolean } {
+): { dot: 'on' | 'warn' | 'err' | 'off'; label: string; microBadge?: string } {
   const readiness = effectiveDispatchReadiness(b)
   switch (readiness) {
     case 'ready_direct':
@@ -72,17 +82,10 @@ export function readinessBadgeMeta(
       return {
         dot: 'on',
         label: t('engines.stateReady'),
-        microBadge: b.kind === 'direct_llm' ? t('engines.filterApi') : t('engines.modeRelay'),
+        microBadge: b.kind === 'direct_llm' ? t('engines.filterApi') : t('engines.modeDirect'),
       }
     case 'ready_demo':
       return { dot: 'off', label: t('engines.modeDemo') }
-    case 'needs_direct_or_relay':
-      return {
-        dot: 'off',
-        hollow: true,
-        label: t('engines.stateNeedsRelay'),
-        microBadge: t('engines.modeNeedsRelay'),
-      }
     case 'needs_login':
       return { dot: 'warn', label: t('engines.stateUnauthenticated') }
     case 'quota_exhausted':

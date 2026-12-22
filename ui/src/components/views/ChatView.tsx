@@ -1,7 +1,7 @@
 // View 1: Instant Chat / Multi-Pane Workspace Shell (D40 <= 450 lines; P0-1 / P0-2 / P0-6 / P1-2 / P1-4).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { toastInfo } from '@/toast'
@@ -14,8 +14,9 @@ import {
   type IncomingAttachmentCandidate,
 } from '@/lib/attachments'
 import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
-import { toDaemonWireEffort } from '@/lib/vendorReasoning'
-import { saveBotFallbackSlots } from '@/lib/botRoutePersistence'
+import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from '@/lib/vendorReasoning'
+import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import { parseStructuredChatError, type StructuredErrorActionKind } from '@/lib/formatProtocolError'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
@@ -24,7 +25,8 @@ import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
-import { isBackendReady } from '@/components/ui/routeCascaderHelpers'
+import { isBackendReady, isDemoBackend, isDemoBackendId } from '@/components/ui/routeCascaderHelpers'
+import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { ChatHeader } from '@/components/chat/ChatHeader'
 import { ChatMessageList, type LiveTurnViewModel } from '@/components/chat/ChatMessageList'
 import { ChatWelcomeState } from '@/components/chat/ChatWelcomeState'
@@ -58,7 +60,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const attachmentsBySession = useAppStore((s) => s.attachmentsBySession)
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
   const overrideBackendBySession = useAppStore((s) => s.overrideBackendBySession)
+  const activeModelSelectionBySession = useAppStore((s) => s.activeModelSelectionBySession)
   const bots = useAppStore((s) => s.bots)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
   const groups = useAppStore((s) => s.groups)
   const backends = useAppStore((s) => s.backends)
 
@@ -120,6 +124,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const backendSelectSeqRef = useRef(0)
 
   useEffect(() => {
     openComposerPopoverRef.current = openComposerPopover
@@ -234,17 +239,50 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     return groups.find((g) => g.group_id === target.group_id)?.display_name ?? target.group_id
   }, [target, bots, groups])
 
-  const activeBackend = useMemo(() => {
-    const id =
-      liveTurn?.backend_id ??
-      backendOverride?.backend_id ??
-      backends.find(isBackendReady)?.backend_id ??
-      backends.find((b) => b.ui_status.primary === 'ready')?.backend_id ??
-      backends[0]?.backend_id
-    return backends.find((b) => b.backend_id === id) ?? null
-  }, [liveTurn, backendOverride, backends])
+  const sessionSelection = activeSessionId ? activeModelSelectionBySession[activeSessionId] ?? null : null
+  const activeBotChain = useMemo(
+    () => (activeBot ? fallbackChains.find((c) => c.chain_id === activeBot.fallback_chain_id) ?? null : null),
+    [activeBot, fallbackChains],
+  )
+  const effectiveBotRoute = useMemo(
+    () =>
+      activeBot && activeBotChain && activeBotChain.slots.length > 0
+        ? resolveEffectiveBotRoute(activeBot, fallbackChains, backends)
+        : null,
+    [activeBot, activeBotChain, fallbackChains, backends],
+  )
 
-  const activeModel = liveTurn?.model_id ?? backendOverride?.model_id ?? activeBackend?.available_models[0] ?? 'default'
+  const { activeBackend, activeModel } = useMemo(() => {
+    const firstReadyReal =
+      backends.find((b) => isBackendDispatchReady(b) && !isDemoBackend(b)) ??
+      backends.find(isBackendReady) ??
+      backends.find((b) => b.ui_status.primary === 'ready' && !isDemoBackend(b)) ??
+      backends[0] ??
+      null
+
+    const resolvePair = (
+      bId: string | null | undefined,
+      mId: string | null | undefined,
+    ): { activeBackend: AgentBackendStatus | null; activeModel: string } | null => {
+      if (!bId) return null
+      const found = backends.find((b) => b.backend_id === bId) ?? null
+      if (!found) return null
+      return {
+        activeBackend: found,
+        activeModel: mId || found.available_models[0] || 'default',
+      }
+    }
+
+    return (
+      resolvePair(liveTurn?.backend_id, liveTurn?.model_id) ??
+      resolvePair(sessionSelection?.next_turn_backend_id, sessionSelection?.next_turn_model_id) ??
+      resolvePair(backendOverride?.backend_id, backendOverride?.model_id) ??
+      resolvePair(effectiveBotRoute?.backendId, effectiveBotRoute?.modelId) ?? {
+        activeBackend: firstReadyReal,
+        activeModel: firstReadyReal?.available_models[0] ?? 'default',
+      }
+    )
+  }, [liveTurn, sessionSelection, backendOverride, effectiveBotRoute, backends])
   const backendDisplayName = (id: string) => backends.find((b) => b.backend_id === id)?.display_name ?? id
 
   const observedWorkspacePaths = useMemo(() => {
@@ -400,7 +438,12 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
     const stateNow = useAppStore.getState()
     const client = stateNow.client
+    const reqSeq = ++backendSelectSeqRef.current
+    const isCurrentReq = () =>
+      useAppStore.getState().client === client && backendSelectSeqRef.current === reqSeq
     const prevEffort = stateNow.reasoningEffortBySession[targetSessionId] ?? ''
+    const prevOverride = stateNow.overrideBackendBySession[targetSessionId] ?? null
+    const prevSelection = stateNow.activeModelSelectionBySession[targetSessionId] ?? null
     const targetBotId =
       liveTurn?.bot_id ??
       (targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
@@ -409,75 +452,125 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       bots[0]?.bot_id ??
       'bot-architect'
     const targetBot = stateNow.bots.find((b) => b.bot_id === targetBotId)
+    const prevBotPref = targetBot ? getBotReasoningPref(targetBot.bot_id) : null
     const botChain = targetBot
       ? stateNow.fallbackChains.find((c) => c.chain_id === targetBot.fallback_chain_id)
       : undefined
-    const inBotChainReady = Boolean(
-      botChain?.slots.some(
-        (s) => s.backend_id === backendId && s.model_id === modelId && s.health.kind === 'ready',
-      ),
-    )
     const selectedBackend = backends.find((b) => b.backend_id === backendId)
     const selectedModelDesc =
       selectedBackend?.model_descriptors?.find((m) => m.id === modelId) ?? { id: modelId }
     const wireEffort =
       client.mode === 'tauri' ? toDaemonWireEffort(selectedModelDesc, effort) : (effort ?? null)
+    const isTargetDemo = selectedBackend
+      ? isDemoBackend(selectedBackend)
+      : isDemoBackendId(backendId, backends)
+
+    const slot0 = botChain?.slots[0]
+    const hasResidualDemoSlots =
+      !isTargetDemo &&
+      Boolean(botChain?.slots.some((s) => isDemoBackendId(s.backend_id, backends)))
+    const slot0EffortMatches = wireEffort
+      ? (slot0?.effort ?? null) === wireEffort
+      : slot0?.effort == null
+    const slot0AlreadyMatches =
+      Boolean(
+        slot0 &&
+          slot0.backend_id === backendId &&
+          slot0.model_id === modelId &&
+          slot0.health.kind === 'ready' &&
+          slot0EffortMatches,
+      ) && !hasResidualDemoSlots
 
     const ensureInBotChainForTauri = async (): Promise<boolean> => {
-      if (inBotChainReady) return true
+      if (slot0AlreadyMatches) return true
       if (!targetBot) return false
       const newSlot: FallbackSlot = {
         backend_id: backendId,
         model_id: modelId,
-        effort: effort ?? null,
-        permission_profile: botChain?.slots[0]?.permission_profile ?? 'standard_workspace',
+        effort: wireEffort,
+        permission_profile: botChain?.slots[0]?.permission_profile ?? null,
         health: { kind: 'ready' },
       }
-      const rawSlots = dedupeFallbackSlots([newSlot, ...(botChain?.slots ?? [])]).slice(0, 32)
+      const priorSlots = (botChain?.slots ?? []).filter(
+        (s) => isTargetDemo || !isDemoBackendId(s.backend_id, backends),
+      )
+      const rawSlots = dedupeFallbackSlots([newSlot, ...priorSlots]).slice(0, 32)
       const ok = await saveBotFallbackSlots(targetBot, rawSlots, {
         primaryUiEffort: effort ?? null,
       })
-      if (!ok || useAppStore.getState().client !== client) return false
+      if (!ok || !isCurrentReq()) return false
       return true
     }
 
-    if (liveTurn) {
-      if (client.mode === 'tauri') {
-        const readyInChain = await ensureInBotChainForTauri()
-        if (useAppStore.getState().client !== client) return
-        if (readyInChain) {
-          const res = await selectTurnModel(targetSessionId, liveTurn.bot_id, backendId, modelId, wireEffort, policy)
-          if (useAppStore.getState().client !== client) return
-          setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
-        } else {
-          await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
-          if (useAppStore.getState().client !== client) return
-          setReasoningEffort(targetSessionId, '')
-        }
-      } else {
-        await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
-        const after = useAppStore.getState()
-        if (after.client !== client || after.activeSessionId !== targetSessionId) return
-        const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
-        if (useAppStore.getState().client !== client) return
-        setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
+    if (client.mode === 'tauri') {
+      const readyInChain = await ensureInBotChainForTauri()
+      if (!isCurrentReq()) return
+      if (!readyInChain) {
+        return
       }
+      const effectiveBotId = liveTurn ? liveTurn.bot_id : targetBotId
+      const res = await selectTurnModel(
+        targetSessionId,
+        effectiveBotId,
+        backendId,
+        modelId,
+        wireEffort,
+        policy,
+      )
+      if (!isCurrentReq()) return
+      if (res === null) {
+        if (!slot0AlreadyMatches && targetBot) {
+          const rolledBack = await rollbackBotChainMutation({
+            expectedClient: client,
+            sessionId: targetSessionId,
+            prevBot: targetBot,
+            prevChain: botChain,
+            prevBotPref,
+            prevSelection,
+            isCurrent: isCurrentReq,
+          })
+          if (!isCurrentReq()) return
+          if (rolledBack) {
+            setReasoningEffort(targetSessionId, prevEffort)
+            setSessionBackendOverride(targetSessionId, prevOverride)
+          } else {
+            setSessionBackendOverride(targetSessionId, null)
+            setReasoningEffort(targetSessionId, '')
+          }
+          return
+        }
+        setReasoningEffort(targetSessionId, prevEffort)
+        setSessionBackendOverride(targetSessionId, prevOverride)
+        return
+      }
+      if (useAppStore.getState().overrideBackendBySession[targetSessionId] != null) {
+        setSessionBackendOverride(targetSessionId, null)
+      }
+      const resolvedNextEffort =
+        res.next_turn_effort ??
+        wireEffort ??
+        resolveAuthoritativeDefaultEffort(selectedModelDesc) ??
+        ''
+      setReasoningEffort(targetSessionId, resolvedNextEffort)
+      return
+    }
+
+    if (liveTurn) {
+      await switchTurnBackend(targetSessionId, liveTurn.bot_id, backendId, modelId, policy)
+      const after = useAppStore.getState()
+      if (!isCurrentReq() || after.activeSessionId !== targetSessionId) return
+      const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+      if (!isCurrentReq()) return
+      setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
     } else {
       setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
-      if (client.mode === 'tauri') {
-        const readyInChain = await ensureInBotChainForTauri()
-        if (useAppStore.getState().client !== client) return
-        if (readyInChain) {
-          const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
-          if (useAppStore.getState().client !== client) return
-          setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
-        } else {
-          setReasoningEffort(targetSessionId, '')
-        }
+      const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
+      if (!isCurrentReq()) return
+      if (res === null) {
+        setSessionBackendOverride(targetSessionId, prevOverride)
+        setReasoningEffort(targetSessionId, prevEffort)
       } else {
-        const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
-        if (useAppStore.getState().client !== client) return
-        setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
+        setReasoningEffort(targetSessionId, res.next_turn_effort ?? '')
       }
     }
   }

@@ -36,7 +36,6 @@ export function EnginesCatalogTab({
   const probeAllBackends = useAppStore((s) => s.probeAllBackends)
   const usageReport = useAppStore((s) => s.usageReport)
   const enginesViewMode = useAppStore((s) => s.enginesViewMode)
-  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
 
   const [expandedDiagnostics, setExpandedDiagnostics] = useState<Record<string, boolean>>({})
 
@@ -81,13 +80,11 @@ export function EnginesCatalogTab({
         {filteredBackends.map((b) => {
           const readiness = effectiveDispatchReadiness(b)
           const rMeta = readinessBadgeMeta(b, t)
-          const needsRelaySetup = readiness === 'needs_direct_or_relay'
           const quotaEst = b.quota?.source === 'estimated'
           const avgSpeed = speedByBackend.get(b.backend_id) ?? null
           const diagOpen = Boolean(expandedDiagnostics[b.backend_id])
-          const primaryActionLabel = needsRelaySetup
-            ? t('engines.actionConfigureRelay')
-            : b.ui_status.primary === 'not_installed'
+          const primaryActionLabel =
+            b.ui_status.primary === 'not_installed'
               ? t('engines.actionInstall')
               : b.ui_status.primary === 'unauthenticated'
                 ? b.kind === 'direct_llm'
@@ -95,7 +92,6 @@ export function EnginesCatalogTab({
                   : t('engines.actionLogin')
                 : t('engines.actionGuide')
           const primaryActionVariant =
-            needsRelaySetup ||
             b.ui_status.primary === 'not_installed' ||
             b.ui_status.primary === 'unauthenticated'
               ? 'primary'
@@ -116,21 +112,13 @@ export function EnginesCatalogTab({
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
                   <Badge variant="neutral" data-engine-status-pill>
-                    {rMeta.hollow ? (
-                      <span
-                        aria-hidden="true"
-                        data-readiness-dot="hollow"
-                        className="inline-block size-[6px] shrink-0 rounded-full border border-ink-3 bg-transparent"
-                      />
-                    ) : (
-                      <Dot
-                        tone={rMeta.dot}
-                        data-readiness-dot={rMeta.dot === 'on' ? 'ready' : rMeta.dot}
-                      />
-                    )}
+                    <Dot
+                      tone={rMeta.dot}
+                      data-readiness-dot={rMeta.dot === 'on' ? 'ready' : rMeta.dot}
+                    />
                     <span>{rMeta.label}</span>
                   </Badge>
-                  {rMeta.microBadge && !rMeta.hollow && (
+                  {rMeta.microBadge && (
                     <Badge variant="line" data-engine-mode-badge={readiness}>
                       {rMeta.microBadge}
                     </Badge>
@@ -198,9 +186,7 @@ export function EnginesCatalogTab({
                         size="xs"
                         variant={primaryActionVariant}
                         data-open-guide-btn={b.backend_id}
-                        onClick={() =>
-                          needsRelaySetup ? openSettingsOnTab('permissions') : onOpenGuide(b)
-                        }
+                        onClick={() => onOpenGuide(b)}
                       >
                         {primaryActionLabel}
                       </Button>

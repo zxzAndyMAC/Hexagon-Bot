@@ -26,6 +26,7 @@ export interface RouteCascaderColumnsProps {
   focusCol: 0 | 1 | 2
   focusedEffortIdx: number
   liveTurnActive: boolean
+  strictAppliedEffort?: boolean
   onSelectPreviewAgent: (agent: AgentBackendStatus) => void
   onSelectPreviewModel: (modelId: string) => void
   onSetFocusCol: (col: 0 | 1 | 2) => void
@@ -33,7 +34,6 @@ export interface RouteCascaderColumnsProps {
   resolveEffortFor: (agent: AgentBackendStatus, mod: ModelDescriptor) => string | null
   onCommit: (agent: AgentBackendStatus, mod: ModelDescriptor, effort: string | null, policy?: MidTurnSwitchPolicy) => void
   onOpenSettingsProviders?: () => void
-  onOpenSettingsPermissions?: () => void
   onOpenEngines?: () => void
   onClosePopover: () => void
 }
@@ -55,6 +55,7 @@ export function RouteCascaderColumns({
   focusCol,
   focusedEffortIdx,
   liveTurnActive,
+  strictAppliedEffort = false,
   onSelectPreviewAgent,
   onSelectPreviewModel,
   onSetFocusCol,
@@ -62,7 +63,6 @@ export function RouteCascaderColumns({
   resolveEffortFor,
   onCommit,
   onOpenSettingsProviders,
-  onOpenSettingsPermissions,
   onOpenEngines,
   onClosePopover,
 }: RouteCascaderColumnsProps) {
@@ -84,12 +84,7 @@ export function RouteCascaderColumns({
 
   const handleConfigureUnavailable = (ag: AgentBackendStatus) => {
     onClosePopover()
-    if (ag.dispatch_readiness === 'needs_direct_or_relay') {
-      if (onOpenSettingsPermissions) {
-        onOpenSettingsPermissions()
-        return
-      }
-    } else if (
+    if (
       ag.dispatch_readiness === 'needs_login' ||
       ag.dispatch_readiness === 'not_installed' ||
       ag.dispatch_readiness === 'quota_exhausted'
@@ -176,8 +171,7 @@ export function RouteCascaderColumns({
             <div className="mt-1 border-t border-line-soft pt-1" data-cascader-setup-section>
               <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionUnavailable')}</div>
               {unavailableBackends.map((ag) => {
-                const needsRelay = ag.dispatch_readiness === 'needs_direct_or_relay'
-                const canConfigure = Boolean(onOpenSettingsPermissions || onOpenEngines || onOpenSettingsProviders)
+                const canConfigure = Boolean(onOpenEngines || onOpenSettingsProviders)
                 return (
                   <div
                     key={ag.backend_id}
@@ -187,26 +181,11 @@ export function RouteCascaderColumns({
                   >
                     <span className="flex min-w-0 items-center gap-1.5 opacity-75">
                       <ProviderIcon iconKey={iconKeyForBackendStatus(ag)} size={14} />
-                      {needsRelay && (
-                        <span
-                          aria-hidden="true"
-                          data-cascader-dot="hollow"
-                          className="size-[6px] shrink-0 rounded-full border border-ink-3 bg-transparent"
-                        />
-                      )}
                       <span className="min-w-0 truncate" title={ag.display_name}>
                         {ag.display_name}
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
-                      {needsRelay && (
-                        <span
-                          data-cascader-needs-relay-badge
-                          className="rounded bg-inset px-1 py-0.5 text-[9.5px] font-medium text-ink-3 ring-1 ring-line-soft"
-                        >
-                          {t('engines.modeNeedsRelay')}
-                        </span>
-                      )}
                       {canConfigure && (
                         <button
                           type="button"
@@ -245,7 +224,9 @@ export function RouteCascaderColumns({
           previewModels.map((mod) => {
             const isPrevMod = previewModel?.id === mod.id
             const isActiveMod = previewAgent.backend_id === backendId && mod.id === modelId
-            const spec = resolveVendorReasoning(mod, previewAgent.backend_id, previewAgent.brand_key)
+            const spec = resolveVendorReasoning(mod, previewAgent.backend_id, previewAgent.brand_key, {
+              strictAuthoritative: strictAppliedEffort,
+            })
             const ctxShort = formatContextShort(mod.context_window)
             const key = `${previewAgent.backend_id}:${mod.id}`
             const displayLabel = mod.display_name || mod.id

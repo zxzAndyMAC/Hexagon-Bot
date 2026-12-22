@@ -425,6 +425,7 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
     if (lastChain.op === 'upsert_fallback_chain') {
       expect(lastChain.slots[0].backend_id).toBe('codex-acp')
       expect(lastChain.slots[0].effort).toBe('high')
+      expect(lastChain.slots[0].permission_profile).toBeNull()
     }
   })
 
@@ -485,9 +486,9 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
             temp_id: 'tb-1', display_name: 'Sanitized Bot', color_token: 'c1', soul_markdown: '# Clean',
             tool_permissions: { kind: 'standard_workspace' },
             recommended_slots: [
-              { backend_id: 'claude-code', model_id: 'claude-sonnet-4-5', effort: 'budget_16k', permission_profile: 'standard_workspace', health: { kind: 'ready' } },
-              { backend_id: 'claude-code', model_id: 'claude-sonnet-4-5', effort: 'budget_32k', permission_profile: 'standard_workspace', health: { kind: 'ready' } },
-              { backend_id: 'gemini-cli', model_id: 'gemini-2.5-pro', effort: 'dynamic', permission_profile: 'standard_workspace', health: { kind: 'ready' } },
+              { backend_id: 'claude-code', model_id: 'claude-sonnet-4-5', effort: 'budget_16k', permission_profile: null, health: { kind: 'ready' } },
+              { backend_id: 'claude-code', model_id: 'claude-sonnet-4-5', effort: 'budget_32k', permission_profile: null, health: { kind: 'ready' } },
+              { backend_id: 'gemini-cli', model_id: 'gemini-2.5-pro', effort: 'dynamic', permission_profile: null, health: { kind: 'ready' } },
             ],
           }],
         },
@@ -560,10 +561,12 @@ describe('D47-4: Shared RouteTargetCascader Across Bot, Fallback Chain, Group & 
       await renderNode(<ChatView />)
       await flush()
 
-      // (a) Claude 'budget_32k' degrades to wire null -> session effort clears & capsule omits effort suffix
+      // (a) Claude with effort_spec.kind === 'unknown' in tauri mode renders unsupported panel (0 fake effort buttons) -> applies cleanly with effort '' & omits capsule suffix
       await clickSel('[data-backend-capsule]', container!)
       await clickSel('[data-cascader-agent="claude-code"]')
-      await clickSel('[data-cascader-effort="budget_32k"]')
+      expect(document.querySelector('[data-cascader-effort-unsupported="true"]')).not.toBeNull()
+      expect(document.querySelectorAll('[data-cascader-effort]').length).toBe(0)
+      await clickSel('[data-cascader-apply-unsupported]')
       expect(useAppStore.getState().reasoningEffortBySession[sid]).toBe('')
       expect(container!.querySelector('[data-cascader-trigger-effort]')).toBeNull()
 

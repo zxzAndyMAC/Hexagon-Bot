@@ -6,7 +6,7 @@ import { useMemo } from 'react'
 import type { AgentBackendStatus, MidTurnSwitchPolicy } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
-import { toDaemonWireEffort } from '@/lib/vendorReasoning'
+import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from '@/lib/vendorReasoning'
 import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 
 export function UnifiedModelPickerPopover({
@@ -81,16 +81,14 @@ export function UnifiedModelPickerPopover({
 
   const currentEffort: string | null = useMemo(() => {
     if (clientMode === 'tauri') {
-      // B3 strict honest contract: ONLY reflect daemon-acknowledged / wire-validated effort.
+      // B3 / D59 honest contract: reflect daemon-acknowledged effort, then authoritative directBot slot0,
+      // then unscoped sessionEffortRaw, then daemon `effort_spec.default_value` ONLY for `levels`.
       if (
         sessionSelection &&
         sessionSelection.next_turn_backend_id === activeBackendId &&
         sessionSelection.next_turn_model_id === activeModel
       ) {
-        return sessionSelection.next_turn_effort ?? null
-      }
-      if (sessionEffortRaw) {
-        return toDaemonWireEffort(activeModelDesc, sessionEffortRaw)
+        return sessionSelection.next_turn_effort ?? resolveAuthoritativeDefaultEffort(activeModelDesc)
       }
       if (directBot) {
         const chain = fallbackChains.find((c) => c.chain_id === directBot.fallback_chain_id)
@@ -101,10 +99,15 @@ export function UnifiedModelPickerPopover({
           slot0.model_id === activeModel &&
           slot0.effort != null
         ) {
-          return toDaemonWireEffort(activeModelDesc, slot0.effort)
+          const wire = toDaemonWireEffort(activeModelDesc, slot0.effort)
+          if (wire) return wire
         }
       }
-      return null
+      if (sessionEffortRaw) {
+        const wire = toDaemonWireEffort(activeModelDesc, sessionEffortRaw)
+        if (wire) return wire
+      }
+      return resolveAuthoritativeDefaultEffort(activeModelDesc)
     }
 
     if (sessionEffortRaw !== undefined) return sessionEffortRaw || null
@@ -144,7 +147,6 @@ export function UnifiedModelPickerPopover({
       onOpenChange={onOpenChange}
       onCloseAutoFocus={onCloseAutoFocus}
       onOpenSettingsProviders={() => openSettingsOnTab('providers')}
-      onOpenSettingsPermissions={() => openSettingsOnTab('permissions')}
       onOpenEngines={() => setActiveView('usage')}
       popoverDataSlot="backend-popover"
       triggerDataAttrs={{ 'data-backend-capsule': '' }}

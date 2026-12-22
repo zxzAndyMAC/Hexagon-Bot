@@ -51,7 +51,7 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   launch_at_login: false,
   preferred_editor: null,
   preferred_terminal: null,
-  native_execution_mode: 'tier1_zero_net_relay',
+  native_execution_mode: 'tier2_local_login_direct',
 }
 
 const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
@@ -120,14 +120,6 @@ export function createAppSettingsSlice<T extends W3Slice & W3SliceHost>(
             appSettingsLoaded: true,
             autonomyLevel: res.settings.default_autonomy_tier ?? state.autonomyLevel,
           } as Partial<T>)
-          if (patch.native_execution_mode != null) {
-            const listRes = await client
-              .query({ op: 'list_backends', kind_filter: null })
-              .catch(() => null)
-            if (listRes && listRes.op === 'backend_list' && get().client === client) {
-              set({ backends: listRes.backends } as Partial<T>)
-            }
-          }
           return res.settings
         }
         return null

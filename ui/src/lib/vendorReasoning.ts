@@ -134,6 +134,7 @@ export function resolveVendorReasoning(
   model: Pick<ModelDescriptor, 'id' | 'effort_spec'> | null | undefined,
   backendId?: string | null,
   brandKey?: string | null,
+  opts?: { strictAuthoritative?: boolean },
 ): VendorReasoningSpec {
   if (!model || !model.id) return UNSUPPORTED_SPEC
   const spec: EffortSpec = model.effort_spec ?? { kind: 'unknown' }
@@ -153,6 +154,8 @@ export function resolveVendorReasoning(
     return { family: effFamily, supported: true, labelKey: FAMILY_LABEL_KEY[effFamily], tiers, defaultValue: tiers[Math.min(2, tiers.length - 1)]?.value ?? null }
   }
 
+  if (opts?.strictAuthoritative) return UNSUPPORTED_SPEC
+
   const idLower = model.id.toLowerCase()
   if (idLower.includes('embed') || idLower.includes('whisper') || idLower.includes('tts') || idLower.includes('dall-e')) return UNSUPPORTED_SPEC
   if (family === 'anthropic' && (idLower.includes('sonnet') || idLower.includes('opus') || idLower.includes('claude-4'))) {
@@ -171,6 +174,25 @@ export function resolveVendorReasoning(
     return { family: 'qwen', supported: true, labelKey: 'reasoning.qwenTitle', tiers: QWEN_TIERS, defaultValue: 'budget_8k' }
   }
   return UNSUPPORTED_SPEC
+}
+
+/**
+ * Resolves the authoritative default effort level ONLY when daemon-reported `effort_spec`
+ * explicitly declares `kind === 'levels'` with non-empty `values`.
+ * Strictly returns `null` for `budget`, `unknown`, `unsupported`, or missing descriptors.
+ */
+export function resolveAuthoritativeDefaultEffort(
+  model: Pick<ModelDescriptor, 'id' | 'effort_spec'> | null | undefined,
+): string | null {
+  const spec = model?.effort_spec
+  if (!spec || spec.kind !== 'levels' || spec.values.length === 0) return null
+  if (spec.default_value) {
+    const matched = spec.values.find(
+      (v) => v.toLowerCase() === spec.default_value!.toLowerCase(),
+    )
+    if (matched) return matched
+  }
+  return spec.values[0] ?? null
 }
 
 /** Maps a UI effort selection to the exact wire string accepted by hex-daemon `selection.rs:312-350` (fail-closed -> null). */

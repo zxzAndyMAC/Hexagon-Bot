@@ -16,7 +16,12 @@ import { useTranslation } from 'react-i18next'
 import { ChevronDown } from 'lucide-react'
 import type { AgentBackendStatus, MidTurnSwitchPolicy, ModelDescriptor } from '@hexagon/protocol-ts'
 import { iconKeyForBackendStatus } from '@/providerIcons'
-import { formatEffortCapsuleLabel, normalizeReasoningEffort, resolveVendorReasoning } from '@/lib/vendorReasoning'
+import {
+  formatEffortCapsuleLabel,
+  normalizeReasoningEffort,
+  resolveAuthoritativeDefaultEffort,
+  resolveVendorReasoning,
+} from '@/lib/vendorReasoning'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import {
   computeCascaderPortalStyle,
@@ -47,7 +52,6 @@ export interface RouteTargetCascaderProps {
   onOpenChange?: (open: boolean) => void
   onCloseAutoFocus?: (e: Event) => void
   onOpenSettingsProviders?: () => void
-  onOpenSettingsPermissions?: () => void
   onOpenEngines?: () => void
   ariaLabel?: string
   triggerDataAttrs?: Record<string, string | boolean | undefined>
@@ -70,7 +74,6 @@ export function RouteTargetCascader({
   onOpenChange,
   onCloseAutoFocus,
   onOpenSettingsProviders,
-  onOpenSettingsPermissions,
   onOpenEngines,
   ariaLabel,
   triggerDataAttrs,
@@ -127,12 +130,20 @@ export function RouteTargetCascader({
     [activeModels, modelId],
   )
   const activeReasoningSpec = useMemo(
-    () => resolveVendorReasoning(activeModelDesc, activeBackend?.backend_id ?? backendId, activeBackend?.brand_key),
-    [activeModelDesc, activeBackend, backendId],
+    () =>
+      resolveVendorReasoning(activeModelDesc, activeBackend?.backend_id ?? backendId, activeBackend?.brand_key, {
+        strictAuthoritative: strictAppliedEffort,
+      }),
+    [activeModelDesc, activeBackend, backendId, strictAppliedEffort],
   )
+  const effectiveStrictEffort = useMemo(() => {
+    if (effort) return effort
+    if (!strictAppliedEffort) return null
+    return resolveAuthoritativeDefaultEffort(activeModelDesc)
+  }, [effort, strictAppliedEffort, activeModelDesc])
   const activeEffortLabel = useMemo(
-    () => formatEffortCapsuleLabel(activeReasoningSpec, effort, !strictAppliedEffort),
-    [activeReasoningSpec, effort, strictAppliedEffort],
+    () => formatEffortCapsuleLabel(activeReasoningSpec, effectiveStrictEffort, !strictAppliedEffort),
+    [activeReasoningSpec, effectiveStrictEffort, strictAppliedEffort],
   )
 
   const [previewAgentId, setPreviewAgentId] = useState<string>(activeBackend?.backend_id ?? backendId)
@@ -162,16 +173,27 @@ export function RouteTargetCascader({
     [previewModels, previewModelId],
   )
   const previewSpec = useMemo(
-    () => resolveVendorReasoning(previewModel, previewAgent?.backend_id, previewAgent?.brand_key),
-    [previewModel, previewAgent],
+    () =>
+      resolveVendorReasoning(previewModel, previewAgent?.backend_id, previewAgent?.brand_key, {
+        strictAuthoritative: strictAppliedEffort,
+      }),
+    [previewModel, previewAgent, strictAppliedEffort],
   )
 
   const resolveEffortFor = useCallback(
     (agent: AgentBackendStatus, mod: ModelDescriptor): string | null => {
-      const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key)
+      const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key, {
+        strictAuthoritative: strictAppliedEffort,
+      })
       if (!spec.supported) return null
+      if (strictAppliedEffort) {
+        const current =
+          agent.backend_id === backendId && mod.id === modelId
+            ? (effort ?? resolveAuthoritativeDefaultEffort(mod))
+            : resolveAuthoritativeDefaultEffort(mod)
+        return current ? normalizeReasoningEffort(spec, current) : null
+      }
       if (agent.backend_id === backendId && mod.id === modelId) {
-        if (strictAppliedEffort && !effort) return null
         return normalizeReasoningEffort(spec, effort)
       }
       return normalizeReasoningEffort(spec, null)
@@ -179,7 +201,7 @@ export function RouteTargetCascader({
     [backendId, modelId, effort, strictAppliedEffort],
   )
 
-  const previewKey = open && previewAgent && previewModel ? `${previewAgent.backend_id}:${previewModel.id}:${effort ?? ''}` : ''
+  const previewKey = open && previewAgent && previewModel ? `${previewAgent.backend_id}:${previewModel.id}:${effectiveStrictEffort ?? ''}` : ''
   if (previewKey !== prevPreviewKey) {
     setPrevPreviewKey(previewKey)
     if (open && previewAgent && previewModel) {
@@ -204,12 +226,18 @@ export function RouteTargetCascader({
 
   const commitSelection = useCallback(
     (agent: AgentBackendStatus, mod: ModelDescriptor, chosenEffort: string | null, policy?: MidTurnSwitchPolicy) => {
-      const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key)
-      const finalEffort = spec.supported ? normalizeReasoningEffort(spec, chosenEffort) : null
+      const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key, {
+        strictAuthoritative: strictAppliedEffort,
+      })
+      const finalEffort = !spec.supported
+        ? null
+        : strictAppliedEffort && chosenEffort == null
+          ? null
+          : normalizeReasoningEffort(spec, chosenEffort)
       onChange({ backendId: agent.backend_id, modelId: mod.id, effort: finalEffort, ...(policy ? { policy } : {}) })
       setOpen(false, true)
     },
-    [onChange, setOpen],
+    [onChange, setOpen, strictAppliedEffort],
   )
 
   useLayoutEffect(() => {
@@ -411,6 +439,7 @@ export function RouteTargetCascader({
               focusCol={focusCol}
               focusedEffortIdx={focusedEffortIdx}
               liveTurnActive={liveTurnActive}
+              strictAppliedEffort={strictAppliedEffort}
               onSelectPreviewAgent={selectPreviewAgent}
               onSelectPreviewModel={setPreviewModelId}
               onSetFocusCol={setFocusCol}
@@ -418,7 +447,6 @@ export function RouteTargetCascader({
               resolveEffortFor={resolveEffortFor}
               onCommit={commitSelection}
               onOpenSettingsProviders={onOpenSettingsProviders}
-              onOpenSettingsPermissions={onOpenSettingsPermissions}
               onOpenEngines={onOpenEngines}
               onClosePopover={() => setOpen(false, false)}
             />

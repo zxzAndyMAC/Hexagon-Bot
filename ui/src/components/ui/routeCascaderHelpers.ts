@@ -26,22 +26,42 @@ export function isDemoBackend(backend: AgentBackendStatus): boolean {
   return id === 'offline-demo' || id === 'offline/backup' || id === 'demo'
 }
 
+export function isDemoBackendId(
+  backendId: string,
+  backends?: readonly AgentBackendStatus[],
+): boolean {
+  const matched = backends?.find((b) => b.backend_id === backendId)
+  if (matched) return isDemoBackend(matched)
+  const id = backendId.toLowerCase()
+  return id === 'offline-demo' || id === 'offline/backup' || id === 'demo'
+}
+
 export function isBackendReady(backend: AgentBackendStatus): boolean {
   if (isDemoBackend(backend)) return false
-  if (backend.dispatch_readiness != null) {
-    return backend.dispatch_readiness === 'ready_direct' || backend.dispatch_readiness === 'ready_relay'
+  if (
+    backend.dispatch_readiness === 'ready_direct' ||
+    backend.dispatch_readiness === 'ready_relay'
+  ) {
+    return true
+  }
+  if (
+    backend.dispatch_readiness === 'needs_login' ||
+    backend.dispatch_readiness === 'not_installed' ||
+    backend.dispatch_readiness === 'quota_exhausted'
+  ) {
+    return false
   }
   return backend.ui_status?.primary === 'ready'
 }
 
 export function readinessMicroBadgeKey(backend: AgentBackendStatus): string | null {
-  if (backend.dispatch_readiness === 'ready_direct') return 'engines.modeDirect'
-  if (backend.dispatch_readiness === 'ready_relay') {
-    return backend.kind === 'direct_llm' ? 'engines.filterApi' : 'engines.modeRelay'
+  if (backend.dispatch_readiness === 'ready_demo' || isDemoBackend(backend)) {
+    return 'engines.modeDemo'
   }
-  if (backend.dispatch_readiness === 'needs_direct_or_relay') return 'engines.modeNeedsRelay'
-  if (backend.dispatch_readiness === 'ready_demo') return 'engines.modeDemo'
   if (backend.kind === 'direct_llm') return 'engines.filterApi'
+  if (backend.dispatch_readiness === 'ready_direct' || backend.ui_status?.primary === 'ready') {
+    return 'engines.modeDirect'
+  }
   return null
 }
 

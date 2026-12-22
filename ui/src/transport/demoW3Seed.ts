@@ -524,7 +524,7 @@ const DEMO_STEER_CAPABILITY_BY_BACKEND: Record<string, SteerCapability> = {
 
 export function applyDemoDispatchReadiness(
   backends: AgentBackendStatus[],
-  mode: NativeExecutionMode,
+  _mode?: NativeExecutionMode,
 ): void {
   for (const backend of backends) {
     if (
@@ -543,12 +543,8 @@ export function applyDemoDispatchReadiness(
       backend.dispatch_readiness = 'needs_login'
     } else if (backend.kind === 'direct_llm') {
       backend.dispatch_readiness = 'ready_relay'
-    } else if (mode === 'tier2_local_login_direct') {
-      backend.dispatch_readiness = 'ready_direct'
-    } else if (backend.credential_handle_id) {
-      backend.dispatch_readiness = 'ready_relay'
     } else {
-      backend.dispatch_readiness = 'needs_direct_or_relay'
+      backend.dispatch_readiness = 'ready_direct'
     }
   }
 }

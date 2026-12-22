@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "ce moteur",
       "defaultModel": "Le modèle sélectionné",
-      "tier1BlockedTitle": "Le mode strict sans réseau bloque l'accès direct à {{engine}}",
-      "tier1BlockedDesc": "Activez le mode direct local (Tier 2) dans Autorisations ou associez un relais API dans Services de modèles.",
-      "actionEnableDirect": "Activer le direct dans Autorisations",
-      "actionBindRelay": "Associer un relais API",
+      "backendBlockedTitle": "Impossible de démarrer {{engine}} localement",
+      "backendBlockedDesc": "Vérifiez la connexion CLI locale et la signature binaire dans Moteurs et usage, ou contrôlez les autorisations système dans Paramètres.",
+      "actionOpenPermissions": "Ouvrir Autorisations",
+      "actionCheckEngines": "Vérifier les moteurs",
       "unauthTitle": "{{engine}} n'est pas connecté ou la session a expiré",
       "unauthDesc": "Terminez la connexion locale pour reprendre la discussion immédiatement.",
       "actionGoLogin": "Aller à la connexion →",
@@ -538,14 +538,8 @@
     "tabEngines": "Moteurs CLI et ACP",
     "searchPlaceholder": "Filtrer les moteurs…",
     "filterActionNeeded": "À configurer",
-    "nativeModeCapsuleDirect": "Moteurs natifs : Direct local",
-    "nativeModeCapsuleRelay": "Moteurs natifs : Relais strict",
     "modeDirect": "Direct",
-    "modeRelay": "Relais",
-    "modeDemo": "Offline demo",
-    "modeNeedsRelay": "Relais requis",
-    "stateNeedsRelay": "Relais requis",
-    "actionConfigureRelay": "Configurer le mode"
+    "modeDemo": "Offline demo"
   },
   "browser": {
     "title": "Navigateur intégré et CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "Indisponible"
     },
     "subtitle": "Vérifiez les autorisations macOS et demandez l'accès à la demande.",
-    "title": "Permissions système et confidentialité",
-    "nativeModeTitle": "Mode d'exécution CLI natif",
-    "nativeModeSubtitle": "Choisissez si les CLI natifs connectés localement dialoguent directement ou restent confinés au relais Tier 1 sans réseau.",
-    "nativeModeTier2Title": "Connexion locale directe (Tier 2)",
-    "nativeModeTier2Badge": "Recommandé",
-    "nativeModeTier2Desc": "Autorise les CLI natifs connectés à utiliser votre session locale ; les discussions sans dossier utilisent un bac à sable vide isolé.",
-    "nativeModeTier1Title": "Relais strict sans réseau (Tier 1)",
-    "nativeModeTier1Badge": "Haute isolation",
-    "nativeModeTier1Desc": "Maintient les sous-processus CLI hors ligne et autorise uniquement l'inférence via un relais de clé API lié à l'hôte.",
-    "nativeModeTier2Notice": "Les CLI natifs se connecteront directement avec votre compte local. Les écritures de fichiers et commandes sensibles restent soumises au mode d'autorisation actif."
+    "title": "Permissions système et confidentialité"
   },
   "toolCard": {
     "approveOnceBtn": "Approuver une fois",

@@ -24,7 +24,6 @@ import { IconButton } from '@/components/ui/icon-button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Switch } from '@/components/ui/switch'
-import { NativeExecutionModeCard } from './NativeExecutionModeCard'
 
 function permissionDotTone(status: SystemPermissionStatus): 'on' | 'warn' | 'err' | 'off' {
   if (status === 'granted') return 'on'
@@ -94,9 +93,6 @@ export function SystemPermissionsTab() {
 
   return (
     <div className="flex min-w-0 flex-col gap-4" data-slot="system-permissions-tab">
-      {/* Section 1 (D58 UX §2.1): Native CLI/ACP Execution Mode (Tier 2 Direct vs Tier 1 Relay) */}
-      <NativeExecutionModeCard />
-
       {/* Block A: 6 macOS System Permissions (compact bg-inset rows + D37 neutral dot pills) */}
       <section
         data-slot="macos-permissions-section"
