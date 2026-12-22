@@ -4,9 +4,10 @@
 use crate::{Error, Result};
 use hex_agent::live::{
     speech_http::{
-        SpeechAuth, SpeechDiagnosticCode as AgentCode, SpeechSecret, reject_iam_env_mixup,
+        DoubaoAsrResourceId, SpeechAuth, SpeechDiagnosticCode as AgentCode, SpeechSecret,
+        reject_iam_env_mixup,
     },
-    tts_http::DoubaoTtsResourceId as AgentTtsResourceId,
+    tts_http::{DEFAULT_SEED_TTS_30_VOICE_ID, DoubaoTtsResourceId as AgentTtsResourceId},
 };
 use hex_core::SecretRedactor;
 use hex_protocol::{
@@ -135,14 +136,32 @@ pub(crate) fn list_key_states(db: &Connection) -> Result<Vec<SpeechProviderKeyEn
     Ok(out)
 }
 
+pub(crate) fn resolve_doubao_speaker_id(
+    resource_id: DoubaoTtsResourceId,
+    configured: Option<&str>,
+) -> Option<String> {
+    if let Some(s) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_owned());
+    }
+    (resource_id == DoubaoTtsResourceId::SeedTts30).then(|| DEFAULT_SEED_TTS_30_VOICE_ID.to_owned())
+}
+
 pub(crate) fn build_speech_config_view(
     db: &Connection,
     settings: &AppSettings,
 ) -> Result<SpeechConfigView> {
+    let mut doubao_config = settings.speech_output.doubao.clone();
+    if doubao_config.asr_resource_id.is_none() {
+        doubao_config.asr_resource_id = Some(DoubaoAsrResourceId::SaucDuration.as_str().to_owned());
+    }
+    doubao_config.default_speaker_id = resolve_doubao_speaker_id(
+        doubao_config.tts_resource_id,
+        doubao_config.default_speaker_id.as_deref(),
+    );
     Ok(SpeechConfigView {
         stt_provider_key_states: list_key_states(db)?,
         tts_engine: settings.speech_output.tts_engine,
-        doubao_config: settings.speech_output.doubao.clone(),
+        doubao_config,
         allow_local_tts_fallback: settings.speech_output.allow_local_tts_fallback,
     })
 }
@@ -153,15 +172,22 @@ pub(crate) fn validate_doubao_config(cfg: &DoubaoSpeechConfig) -> Result<()> {
         let ok = !res.trim().is_empty()
             && res.len() <= 128
             && res.bytes().all(|b| b.is_ascii_graphic())
-            && redactor.inspect(res).is_ok();
+            && redactor.inspect(res).is_ok()
+            && DoubaoAsrResourceId::parse(res).is_some();
         if !ok {
             return Err(Error::Invalid);
         }
     }
     if let Some(spk) = cfg.default_speaker_id.as_deref() {
+        let chars_ok = if cfg.tts_resource_id == DoubaoTtsResourceId::SeedTts30 {
+            spk.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        } else {
+            spk.bytes().all(|b| b.is_ascii_graphic())
+        };
         let ok = !spk.trim().is_empty()
             && spk.len() <= MAX_SPEAKER_ID_BYTES
-            && spk.bytes().all(|b| b.is_ascii_graphic())
+            && chars_ok
             && redactor.inspect(spk).is_ok();
         if !ok {
             return Err(Error::Invalid);
@@ -259,4 +285,124 @@ fn is_valid_fingerprint(value: &str) -> bool {
             && s.bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_speech_config_uses_seed_tts_30_v3_voice_and_sauc_duration_and_rejects_bad_inputs()
+    -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        init(&db)?;
+        let app = AppSettings::default();
+        let view = build_speech_config_view(&db, &app)?;
+        assert_eq!(
+            view.doubao_config.tts_resource_id,
+            DoubaoTtsResourceId::SeedTts30
+        );
+        assert_eq!(
+            view.doubao_config.default_speaker_id.as_deref(),
+            Some(DEFAULT_SEED_TTS_30_VOICE_ID)
+        );
+        assert_eq!(
+            view.doubao_config.asr_resource_id.as_deref(),
+            Some("volc.seedasr.sauc.duration")
+        );
+        validate_doubao_config(&view.doubao_config)?;
+        validate_doubao_config(&DoubaoSpeechConfig {
+            asr_resource_id: Some("volc.bigasr.auc_turbo".into()),
+            ..DoubaoSpeechConfig::default()
+        })?;
+        assert!(
+            validate_doubao_config(&DoubaoSpeechConfig {
+                asr_resource_id: Some("volc.unknown.asr".into()),
+                ..DoubaoSpeechConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_doubao_config(&DoubaoSpeechConfig {
+                tts_resource_id: DoubaoTtsResourceId::SeedTts30,
+                default_speaker_id: Some("../evil".into()),
+                ..DoubaoSpeechConfig::default()
+            })
+            .is_err()
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(DoubaoTtsResourceId::SeedTts30, None).as_deref(),
+            Some(DEFAULT_SEED_TTS_30_VOICE_ID)
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(DoubaoTtsResourceId::SeedTts30, Some("  ")).as_deref(),
+            Some(DEFAULT_SEED_TTS_30_VOICE_ID)
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(DoubaoTtsResourceId::SeedTts20, None),
+            None
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(DoubaoTtsResourceId::SeedIcl20, None),
+            None
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(DoubaoTtsResourceId::SeedTts10, None),
+            None
+        );
+        assert_eq!(
+            resolve_doubao_speaker_id(
+                DoubaoTtsResourceId::SeedTts20,
+                Some(" zh_female_vv_uranus_bigtts ")
+            )
+            .as_deref(),
+            Some("zh_female_vv_uranus_bigtts")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_utterance_tts_uses_shared_speaker_resolver_for_v3_and_v2() -> Result<()> {
+        use crate::voice::{UtteranceSpeechSpec, VoiceRuntime, dispatch_utterance_tts};
+        use hex_protocol::{SafeU64, TtsStreamState as S};
+        use std::sync::{Arc, mpsc};
+        let rt = VoiceRuntime::new();
+        let dual = SpeechAuth::AppAccessKey {
+            app_key: SpeechSecret::new("app-ssot".into()).map_err(|_| Error::Invalid)?,
+            access_key: SpeechSecret::new("acc-ssot".into()).map_err(|_| Error::Invalid)?,
+        };
+        let run = |res_id: DoubaoTtsResourceId| -> Option<SpeechDiagnosticCode> {
+            let mut app = AppSettings::default();
+            app.speech_output.allow_local_tts_fallback = false;
+            app.speech_output.doubao.tts_resource_id = res_id;
+            let (tx, rx) = mpsc::channel();
+            let spec = UtteranceSpeechSpec {
+                session_id: format!("ssot-{res_id:?}"),
+                utterance_seq: SafeU64::from_u32(1),
+                sentences: vec!["hi".into()],
+                speech_rate: 0,
+                loudness_rate: 0,
+                emotion_scale_tenths: 10,
+                context_texts: vec![],
+                calm_mode: true,
+            };
+            let cb = Arc::new(move |st| drop(tx.send(st)));
+            dispatch_utterance_tts(rt.tts(), rt.synth_hub(), spec, &app, Some(dual.clone()), cb);
+            while let Ok(st) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+                if let S::Error { code, .. } = st {
+                    return Some(code);
+                }
+            }
+            None
+        };
+        assert_eq!(
+            run(DoubaoTtsResourceId::SeedTts30),
+            Some(SpeechDiagnosticCode::AuthRejected)
+        );
+        assert_eq!(
+            run(DoubaoTtsResourceId::SeedTts20),
+            Some(SpeechDiagnosticCode::MissingCredential)
+        );
+        Ok(())
+    }
 }

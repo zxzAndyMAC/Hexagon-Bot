@@ -15,7 +15,8 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::RecvTimeoutError,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,6 +26,7 @@ use hex_daemon::{
     auth::AppKey,
     platform::SecretStore,
     transport::{Client, HostServices, Reply, Request, serve_host, serve_live, serve_with_store},
+    voice::tts_service::LoopbackTtsHarness,
 };
 use hex_protocol::{
     BotId, CandidateRejectTag, ClientFrame, CommandId, CommandRequest as C, CommandResponse as A,
@@ -32,8 +34,8 @@ use hex_protocol::{
     GroupRoutingMode, HiringCancelReason, HiringId, HiringState, HiringStreamEvent, PersonaOverlay,
     PreStudyStatus, QueryRequest as Q, QueryResponse as R, RequestId, SafeU64, ServerFrame,
     ServiceKeyState, SpeechConfigPatch, SpeechCredentialProvider, SpeechDiagnosticCode,
-    StreamPayload, StreamTopic, SttEngineId, TtsEngineId, TtsStreamState, VoiceSettings,
-    VoiceTrack, WorkspaceScopeId,
+    SpeechRouteTestKind, StreamPayload, StreamTopic, SttEngineId, TtsEngineId, TtsStreamState,
+    VoiceSettings, VoiceTrack, WorkspaceScopeId,
 };
 use ring::{
     aead,
@@ -942,7 +944,7 @@ fn speech_keychain_enrollment_zero_plaintext_iam_reject_track_isolation_and_fall
             doubao_config: Some(DoubaoSpeechConfig {
                 asr_resource_id: None,
                 tts_resource_id: DoubaoTtsResourceId::SeedTts30,
-                default_speaker_id: Some("zh_female_vv_uranus_bigtts".into()),
+                default_speaker_id: Some("multi_female_vv_v3_uranus_bigtts".into()),
                 use_sse_fallback: false,
             }),
             allow_local_tts_fallback: Some(true),
@@ -1192,7 +1194,7 @@ fn r2_p0_1_p1_2_p2_stt_fail_closed_tts_guard_4096_utf8_and_zw_secret_rejection()
             doubao_config: Some(DoubaoSpeechConfig {
                 asr_resource_id: None,
                 tts_resource_id: DoubaoTtsResourceId::SeedTts30,
-                default_speaker_id: Some("zh_female_vv_uranus_bigtts".into()),
+                default_speaker_id: Some("multi_female_vv_v3_uranus_bigtts".into()),
                 use_sse_fallback: false,
             }),
             allow_local_tts_fallback: Some(false),
@@ -1462,5 +1464,467 @@ fn r2_p0_2_inflight_interview_cas_prevents_ghost_rows_on_offer_and_swap() -> Tes
             ));
         }
     }
+    Ok(())
+}
+
+fn read_http_head_and_body(stream: &mut std::net::TcpStream) -> std::io::Result<(String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "eof before headers",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let cl = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < cl {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(cl);
+    Ok((head, body))
+}
+
+fn write_http_chunk(stream: &mut std::net::TcpStream, data: &[u8]) -> std::io::Result<()> {
+    stream.write_all(format!("{:x}\r\n", data.len()).as_bytes())?;
+    stream.write_all(data)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+#[test]
+fn w35_speech_config_defaults_and_unknown_asr_resource_fail_closed() -> TestResult {
+    let mut d = TestDaemon::start_with_store(MemorySecretStore::default())?;
+    let cfg = match d.query(Q::GetSpeechConfig)? {
+        R::SpeechConfig { config } => config,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    assert_eq!(
+        cfg.doubao_config.tts_resource_id,
+        DoubaoTtsResourceId::SeedTts30
+    );
+    assert_eq!(
+        cfg.doubao_config.default_speaker_id.as_deref(),
+        Some("multi_female_vv_v3_uranus_bigtts")
+    );
+    assert_eq!(
+        cfg.doubao_config.asr_resource_id.as_deref(),
+        Some("volc.seedasr.sauc.duration")
+    );
+
+    let bad = d.command_frame(C::SaveSpeechConfig {
+        receipt_id: None,
+        patch: SpeechConfigPatch {
+            tts_engine: None,
+            doubao_config: Some(DoubaoSpeechConfig {
+                asr_resource_id: Some("volc.unknown.asr".into()),
+                tts_resource_id: DoubaoTtsResourceId::SeedTts30,
+                default_speaker_id: None,
+                use_sse_fallback: false,
+            }),
+            allow_local_tts_fallback: None,
+        },
+    })?;
+    assert!(matches!(
+        bad,
+        ServerFrame::Error { error, .. } if error.code == ErrorCode::ValidationFailed
+    ));
+
+    let bad_voice = d.command_frame(C::SaveSpeechConfig {
+        receipt_id: None,
+        patch: SpeechConfigPatch {
+            tts_engine: None,
+            doubao_config: Some(DoubaoSpeechConfig {
+                asr_resource_id: None,
+                tts_resource_id: DoubaoTtsResourceId::SeedTts30,
+                default_speaker_id: Some("../evil".into()),
+                use_sse_fallback: false,
+            }),
+            allow_local_tts_fallback: None,
+        },
+    })?;
+    assert!(matches!(
+        bad_voice,
+        ServerFrame::Error { error, .. } if error.code == ErrorCode::ValidationFailed
+    ));
+
+    let saved = match d.command(C::SaveSpeechConfig {
+        receipt_id: None,
+        patch: SpeechConfigPatch {
+            tts_engine: None,
+            doubao_config: Some(DoubaoSpeechConfig {
+                asr_resource_id: Some("volc.bigasr.auc_turbo".into()),
+                tts_resource_id: DoubaoTtsResourceId::SeedTts20,
+                default_speaker_id: Some("zh_female_vv_uranus_bigtts".into()),
+                use_sse_fallback: false,
+            }),
+            allow_local_tts_fallback: None,
+        },
+    })? {
+        A::SpeechConfigSaved { config } => config,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    assert_eq!(
+        saved.doubao_config.asr_resource_id.as_deref(),
+        Some("volc.bigasr.auc_turbo")
+    );
+    Ok(())
+}
+
+#[test]
+fn w35_inflight_active_tts_cancel_zero_stale_chunks_zero_thread_leak_and_keepalive_reuse()
+-> TestResult {
+    // Part A: Active in-flight Seed-TTS 3.0 playback cancel after Chunk 1 -> <20ms, 0 stale chunks, 0 thread leak
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let peer_closed = Arc::new(AtomicBool::new(false));
+    let closed_c = Arc::clone(&peer_closed);
+    let srv_cancel = thread::spawn(move || {
+        let Ok((mut peer, _)) = listener.accept() else {
+            return;
+        };
+        let _ = peer.set_read_timeout(Some(Duration::from_secs(3)));
+        let Ok((head, _)) = read_http_head_and_body(&mut peer) else {
+            return;
+        };
+        let lo = head.to_ascii_lowercase();
+        if !head.starts_with(
+            "POST /api/v3/text-to-speech/multi_female_vv_v3_uranus_bigtts/streaming HTTP/1.1",
+        ) || lo.contains("x-api-resource-id")
+        {
+            return;
+        }
+        let _ = peer.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        );
+        let chunk1 = format!(
+            "{{\"event\":\"ready\"}}\n{{\"event\":\"audio\",\"audio\":\"{}\"}}\n",
+            "A".repeat(88)
+        );
+        if write_http_chunk(&mut peer, chunk1.as_bytes()).is_err() {
+            return;
+        }
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(30));
+            let chunk_n = format!("{{\"event\":\"audio\",\"audio\":\"{}\"}}\n", "B".repeat(88));
+            if write_http_chunk(&mut peer, chunk_n.as_bytes()).is_err() {
+                closed_c.store(true, Ordering::Release);
+                return;
+            }
+        }
+    });
+
+    let harness = LoopbackTtsHarness::new()?;
+    let states: Arc<Mutex<Vec<TtsStreamState>>> = Arc::new(Mutex::new(Vec::new()));
+    let st_c = Arc::clone(&states);
+    let seq = harness.spawn_loopback_job(
+        addr,
+        "sess-active-cancel".into(),
+        vec!["Streaming sentence interrupted mid-flight.".into()],
+        Arc::new(move |st| {
+            if let Ok(mut g) = st_c.lock() {
+                g.push(st);
+            }
+        }),
+    )?;
+
+    // Wait for Chunk 1 PCM to prove active TTS playback is live
+    let c1 = harness.recv_chunk(Duration::from_secs(3))?;
+    assert_eq!(c1.session_id, "sess-active-cancel");
+    assert_eq!(c1.utterance_seq, seq);
+    assert!(!c1.is_final);
+    assert_eq!(c1.pcm_byte_len, 66);
+
+    // Cancel immediately and assert < 20ms non-blocking return
+    let t0 = Instant::now();
+    let did_cancel = harness.cancel("sess-active-cancel", seq.get());
+    let cancel_elapsed = t0.elapsed();
+    assert!(did_cancel);
+    assert!(
+        cancel_elapsed < Duration::from_millis(20),
+        "cancel took {cancel_elapsed:?}"
+    );
+
+    // Assert 0 stale VoiceSynthChunk frames arrive after cancellation
+    let stale = harness.recv_chunk(Duration::from_millis(250));
+    assert!(
+        matches!(stale, Err(RecvTimeoutError::Timeout)),
+        "expected 0 stale chunks after cancel, got {stale:?}"
+    );
+
+    // Assert worker thread exits cleanly with 0 leak
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        let m = harness.metrics();
+        if m.active_workers == 0 && m.completed_workers >= 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let m1 = harness.metrics();
+    assert_eq!(m1.active_workers, 0);
+    assert_eq!(m1.completed_workers, 1);
+    let recorded = states.lock().map(|g| g.clone()).unwrap_or_default();
+    assert!(recorded.iter().any(
+        |s| matches!(s, TtsStreamState::Interrupted { utterance_seq } if *utterance_seq == seq)
+    ));
+    let _ = srv_cancel.join();
+    assert!(peer_closed.load(Ordering::Acquire));
+
+    // Part B: Multi-sentence Seed-TTS 3.0 synthesis through TtsService reuses 1 Keep-Alive TCP socket
+    let ka_listener = TcpListener::bind("127.0.0.1:0")?;
+    let ka_addr = ka_listener.local_addr()?;
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let acc_c = Arc::clone(&accept_count);
+    let req_c = Arc::clone(&req_count);
+    let srv_ka = thread::spawn(move || {
+        while let Ok((mut peer, _)) = ka_listener.accept() {
+            let _ = peer.set_read_timeout(Some(Duration::from_secs(3)));
+            acc_c.fetch_add(1, Ordering::AcqRel);
+            while let Ok((head, _)) = read_http_head_and_body(&mut peer) {
+                let lo = head.to_ascii_lowercase();
+                if !head.starts_with(
+                    "POST /api/v3/text-to-speech/multi_female_vv_v3_uranus_bigtts/streaming HTTP/1.1",
+                ) || lo.contains("x-api-resource-id")
+                {
+                    return;
+                }
+                let n = req_c.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = peer.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+                );
+                let frame = format!(
+                    "{{\"event\":\"ready\"}}\n{{\"event\":\"audio\",\"audio\":\"{}\"}}\n{{\"event\":\"alignment\",\"chars\":[]}}\n{{\"event\":\"final\",\"is_final\":true}}\n",
+                    "C".repeat(16)
+                );
+                let _ = write_http_chunk(&mut peer, frame.as_bytes());
+                let _ = peer.write_all(b"0\r\n\r\n");
+                let _ = peer.flush();
+                if n >= 2 {
+                    let _ = peer.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut drain = [0u8; 64];
+                    let _ = peer.read(&mut drain);
+                    return;
+                }
+            }
+        }
+    });
+
+    let seq2 = harness.spawn_loopback_job(
+        ka_addr,
+        "sess-keepalive".into(),
+        vec!["Sentence one.".into(), "Sentence two.".into()],
+        Arc::new(|_| {}),
+    )?;
+    let mut pcm_chunks = 0usize;
+    let mut saw_final = false;
+    for _ in 0..8 {
+        let c = harness.recv_chunk(Duration::from_secs(3))?;
+        assert_eq!(c.utterance_seq, seq2);
+        if c.is_final {
+            saw_final = true;
+            break;
+        }
+        pcm_chunks += 1;
+    }
+    assert!(saw_final && pcm_chunks == 2);
+    let dl2 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl2 {
+        let m = harness.metrics();
+        if m.active_workers == 0 && m.completed_workers >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let m2 = harness.metrics();
+    assert_eq!(m2.active_workers, 0);
+    assert_eq!(m2.completed_workers, 2);
+    harness.shutdown();
+    let _ = srv_ka.join();
+    assert_eq!(req_count.load(Ordering::Acquire), 2);
+    assert_eq!(accept_count.load(Ordering::Acquire), 1);
+    Ok(())
+}
+
+#[test]
+fn w35_r2_speaker_ssot_and_probe_empty_audio_and_timeout_cancel() -> TestResult {
+    // 1. P0-1 SSOT: default SeedTts30 + default_speaker_id=None resolves across GetSpeechConfig
+    //    AND TestSpeechRoute (0 network I/O via AppAccessKey -> AuthRejected), while SeedTts20
+    //    with default_speaker_id=None fails closed with ResourceSpeakerMismatch.
+    let mut d = TestDaemon::start_with_store(MemorySecretStore::default())?;
+    let epoch = match d.client.ping(ClientFrame::Ping { seq: 1 })? {
+        ServerFrame::Pong {
+            daemon_instance_epoch,
+            ..
+        } => daemon_instance_epoch.get(),
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    let challenge = match d.command(C::PrepareSpeechCredential {
+        provider: SpeechCredentialProvider::DoubaoSpeech,
+    })? {
+        A::SpeechCredentialPrepared { challenge } => challenge,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    let digest = sha256_json(&challenge)?;
+    let sealed = seal_deposit(
+        &d.key,
+        epoch,
+        challenge.credential_receipt_id.as_str(),
+        digest,
+        b"app-ssot-id:access-ssot-key",
+    )?;
+    let reply = raw_deposit_request(
+        &d.run_root.join("daemon.sock"),
+        &d.key,
+        Uuid::parse_str(challenge.credential_receipt_id.as_str())?,
+        digest,
+        &sealed,
+    )?;
+    assert!(matches!(reply, Reply::CredentialDeposited { .. }));
+    let saved = match d.command(C::SaveSpeechConfig {
+        receipt_id: Some(challenge.credential_receipt_id),
+        patch: SpeechConfigPatch {
+            tts_engine: Some(TtsEngineId::DoubaoTts3),
+            doubao_config: Some(DoubaoSpeechConfig {
+                asr_resource_id: None,
+                tts_resource_id: DoubaoTtsResourceId::SeedTts30,
+                default_speaker_id: None,
+                use_sse_fallback: false,
+            }),
+            allow_local_tts_fallback: Some(false),
+        },
+    })? {
+        A::SpeechConfigSaved { config } => config,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    assert_eq!(
+        saved.doubao_config.default_speaker_id.as_deref(),
+        Some("multi_female_vv_v3_uranus_bigtts")
+    );
+    let probe_v3 = match d.command(C::TestSpeechRoute {
+        kind: SpeechRouteTestKind::Tts,
+        tts_resource_id: None,
+        speaker_id: None,
+    })? {
+        A::SpeechRouteTested { result } => result,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    assert!(!probe_v3.ok);
+    assert_eq!(probe_v3.diagnostic_code, SpeechDiagnosticCode::AuthRejected);
+    let probe_v2 = match d.command(C::TestSpeechRoute {
+        kind: SpeechRouteTestKind::Tts,
+        tts_resource_id: Some(DoubaoTtsResourceId::SeedTts20),
+        speaker_id: None,
+    })? {
+        A::SpeechRouteTested { result } => result,
+        other => return Err(format!("unexpected {other:?}").into()),
+    };
+    assert!(!probe_v2.ok);
+    assert_eq!(
+        probe_v2.diagnostic_code,
+        SpeechDiagnosticCode::ResourceSpeakerMismatch
+    );
+
+    // 2. P1-1a: Empty-audio probe response (ready + final, 0 PCM bytes) MUST fail with real latency
+    let empty_l = TcpListener::bind("127.0.0.1:0")?;
+    let empty_addr = empty_l.local_addr()?;
+    let srv_empty = thread::spawn(move || {
+        let Ok((mut peer, _)) = empty_l.accept() else {
+            return;
+        };
+        if read_http_head_and_body(&mut peer).is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+        let body = "{\"event\":\"ready\"}\n{\"event\":\"final\",\"is_final\":true}\n";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = peer.write_all(resp.as_bytes());
+        let _ = peer.flush();
+    });
+    let (empty_res, empty_h) = LoopbackTtsHarness::probe_loopback(
+        empty_addr,
+        DoubaoTtsResourceId::SeedTts30,
+        "multi_female_vv_v3_uranus_bigtts".into(),
+        Duration::from_secs(3),
+    )?;
+    let _ = empty_h.join();
+    let _ = srv_empty.join();
+    assert!(!empty_res.ok);
+    assert_eq!(
+        empty_res.diagnostic_code,
+        SpeechDiagnosticCode::UpstreamError
+    );
+    assert!(
+        empty_res.latency_ms.get() >= 15,
+        "expected real latency >= 15ms, got {}",
+        empty_res.latency_ms.get()
+    );
+
+    // 3. P1-1b: Stalled probe times out, fires TurnCancel, records real latency, and exits cleanly
+    let stall_l = TcpListener::bind("127.0.0.1:0")?;
+    let stall_addr = stall_l.local_addr()?;
+    let peer_eof = Arc::new(AtomicBool::new(false));
+    let eof_c = Arc::clone(&peer_eof);
+    let srv_stall = thread::spawn(move || {
+        let Ok((mut peer, _)) = stall_l.accept() else {
+            return;
+        };
+        if read_http_head_and_body(&mut peer).is_err() {
+            return;
+        }
+        let _ = peer.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n",
+        );
+        let _ = write_http_chunk(&mut peer, b"{\"event\":\"ready\"}\n");
+        let _ = peer.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut buf = [0u8; 32];
+        if matches!(peer.read(&mut buf), Ok(0) | Err(_)) {
+            eof_c.store(true, Ordering::Release);
+        }
+    });
+    let (to_res, to_h) = LoopbackTtsHarness::probe_loopback(
+        stall_addr,
+        DoubaoTtsResourceId::SeedTts30,
+        "multi_female_vv_v3_uranus_bigtts".into(),
+        Duration::from_millis(150),
+    )?;
+    assert!(!to_res.ok);
+    assert_eq!(to_res.diagnostic_code, SpeechDiagnosticCode::NetworkTimeout);
+    assert!(
+        to_res.latency_ms.get() >= 100,
+        "expected real timeout latency >= 100ms, got {}",
+        to_res.latency_ms.get()
+    );
+    let join_t0 = Instant::now();
+    let _ = to_h.join();
+    assert!(
+        join_t0.elapsed() < Duration::from_secs(2),
+        "probe thread hung after timeout cancel"
+    );
+    let _ = srv_stall.join();
+    assert!(peer_eof.load(Ordering::Acquire));
     Ok(())
 }
