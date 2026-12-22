@@ -77,7 +77,7 @@ export function ComposeAssembleBar() {
       temp_id: tempId,
       display_name: defaultName,
       color_token: colorToken,
-      soul_markdown: t('bots.composeDefaultMemberSoul', { name: defaultName }),
+      soul_markdown: '',
       recommended_slots: templateSlots,
       tool_permissions: { kind: 'standard_workspace' },
     }
@@ -434,6 +434,7 @@ export function ComposeAssembleBar() {
                     rows={3}
                     data-compose-draft-soul
                     value={activeDraftBot.soul_markdown}
+                    placeholder={t('bots.createGroupBotSoulPlaceholder')}
                     className="pb-8"
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
