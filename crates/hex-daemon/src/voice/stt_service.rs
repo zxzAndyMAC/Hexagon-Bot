@@ -66,8 +66,23 @@ pub(crate) fn validate_stt_track(settings: &VoiceSettings, engine: SttEngineId) 
         .map_err(|_| Error::Rpc(ErrorCode::ValidationFailed))
 }
 
+pub(crate) fn resolve_doubao_asr_resource(
+    raw: Option<&str>,
+) -> std::result::Result<DoubaoAsrResourceId, SpeechError> {
+    match raw {
+        None => Ok(DoubaoAsrResourceId::SaucDuration),
+        Some(id) => DoubaoAsrResourceId::parse(id).ok_or_else(|| {
+            SpeechError::new(
+                hex_agent::live::speech_http::SpeechDiagnosticCode::InvalidResponse,
+                None,
+                "unsupported Doubao ASR resource_id",
+            )
+        }),
+    }
+}
+
 pub(crate) fn transcribe_cloud_wav(
-    engine: SttEngineId,
+    (engine, asr_resource_id): (SttEngineId, Option<&str>),
     auth: SpeechAuth,
     wav_bytes: &[u8],
     language_hint: Option<&str>,
@@ -83,7 +98,9 @@ pub(crate) fn transcribe_cloud_wav(
         )
     })?;
     let provider = match engine {
-        SttEngineId::DoubaoAsr => CloudSttProvider::DoubaoAsr(DoubaoAsrResourceId::AucTurbo),
+        SttEngineId::DoubaoAsr => {
+            CloudSttProvider::DoubaoAsr(resolve_doubao_asr_resource(asr_resource_id)?)
+        }
         SttEngineId::GroqWhisperTurbo => CloudSttProvider::Groq,
         SttEngineId::BailianAsr => CloudSttProvider::Bailian,
         SttEngineId::OpenAiTranscribe => CloudSttProvider::OpenAi,
@@ -122,8 +139,12 @@ pub(crate) fn apply_reversible_polish(
     )
 }
 
-pub(crate) fn probe_stt_route(auth: SpeechAuth, cancel: &TurnCancel) -> SpeechRouteProbeResult {
+pub(crate) fn probe_stt_route(
+    auth: SpeechAuth,
+    asr_resource_id: Option<&str>,
+) -> SpeechRouteProbeResult {
     let started = Instant::now();
+    let cancel = TurnCancel::default();
     // 200ms silent 16kHz 16-bit LE mono PCM (`6400` bytes).
     let silence = vec![0u8; 6_400];
     let Ok(wav) = encode_pcm16_mono_wav(&silence) else {
@@ -136,13 +157,13 @@ pub(crate) fn probe_stt_route(auth: SpeechAuth, cancel: &TurnCancel) -> SpeechRo
         };
     };
     let res = transcribe_cloud_wav(
-        SttEngineId::DoubaoAsr,
+        (SttEngineId::DoubaoAsr, asr_resource_id),
         auth,
         &wav,
         Some("auto"),
         &[],
         None,
-        cancel,
+        &cancel,
     );
     let latency = SafeU64::new(started.elapsed().as_millis() as u64).unwrap_or(SafeU64::ZERO);
     match res {
@@ -200,7 +221,7 @@ pub(crate) fn list_stt_models(key_states: &[SpeechProviderKeyEntry]) -> Vec<SttM
     for (engine_id, label, provider) in [
         (
             SttEngineId::DoubaoAsr,
-            "Volcengine OpenSpeech ASR V3 Flash (Cloud)",
+            "Volcengine OpenSpeech ASR V3 SAUC (Cloud)",
             SpeechCredentialProvider::DoubaoSpeech,
         ),
         (
@@ -236,4 +257,26 @@ pub(crate) fn list_stt_models(key_states: &[SpeechProviderKeyEntry]) -> Vec<SttM
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doubao_asr_resource_defaults_to_sauc_and_fails_closed_on_unknown() {
+        assert_eq!(
+            resolve_doubao_asr_resource(None),
+            Ok(DoubaoAsrResourceId::SaucDuration)
+        );
+        assert_eq!(
+            resolve_doubao_asr_resource(Some("volc.seedasr.sauc.duration")),
+            Ok(DoubaoAsrResourceId::SaucDuration)
+        );
+        assert_eq!(
+            resolve_doubao_asr_resource(Some("volc.bigasr.auc_turbo")),
+            Ok(DoubaoAsrResourceId::AucTurbo)
+        );
+        assert!(resolve_doubao_asr_resource(Some("volc.invalid.asr")).is_err());
+    }
 }

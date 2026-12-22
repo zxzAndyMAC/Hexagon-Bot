@@ -210,11 +210,14 @@ fn test_route(
             });
         }
     };
+    let asr = app.speech_output.doubao.asr_resource_id.as_deref();
     let result = match kind {
-        SpeechRouteTestKind::Stt => stt_service::probe_stt_route(auth, &TurnCancel::default()),
+        SpeechRouteTestKind::Stt => stt_service::probe_stt_route(auth, asr),
         SpeechRouteTestKind::Tts => {
-            let res_id = tts_resource_id.unwrap_or(app.speech_output.doubao.tts_resource_id);
-            let Some(spk) = speaker_id.or(app.speech_output.doubao.default_speaker_id) else {
+            let db = &app.speech_output.doubao;
+            let res_id = tts_resource_id.unwrap_or(db.tts_resource_id);
+            let raw = speaker_id.as_deref().or(db.default_speaker_id.as_deref());
+            let Some(spk) = speech_auth::resolve_doubao_speaker_id(res_id, raw) else {
                 return Ok(A::SpeechRouteTested {
                     result: SpeechRouteProbeResult {
                         kind,
@@ -225,12 +228,7 @@ fn test_route(
                     },
                 });
             };
-            tts_service::probe_tts_route(
-                auth,
-                res_id,
-                spk,
-                app.speech_output.doubao.use_sse_fallback,
-            )?
+            tts_service::probe_tts_route(auth, res_id, spk, db.use_sse_fallback)?
         }
     };
     Ok(A::SpeechRouteTested { result })
@@ -295,8 +293,9 @@ fn transcribe_voice(k: &Kernel, s: &Session, input: TranscribeInput) -> Result<A
     let cancel = TurnCancel::default();
     k.voice.register_stt(audio_token.clone(), cancel.clone());
     let started = Instant::now();
+    let asr = app.speech_output.doubao.asr_resource_id.as_deref();
     let res = stt_service::transcribe_cloud_wav(
-        engine_id,
+        (engine_id, asr),
         auth,
         &wav_bytes,
         language_hint.as_deref().or(Some(&app.voice.language_hint)),

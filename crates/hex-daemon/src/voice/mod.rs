@@ -242,17 +242,19 @@ pub(crate) fn dispatch_utterance_tts(
         }
         None | Some(TtsEngineId::DoubaoTts3) => {}
     }
-    match (
-        tts_auth,
-        app.speech_output.doubao.default_speaker_id.clone(),
-    ) {
+    let db = &app.speech_output.doubao;
+    let speaker = speech_auth::resolve_doubao_speaker_id(
+        db.tts_resource_id,
+        db.default_speaker_id.as_deref(),
+    );
+    match (tts_auth, speaker) {
         (Some(auth), Some(speaker_id)) => {
             let job = CloudTtsJob {
                 session_id: spec.session_id,
                 utterance_seq: spec.utterance_seq,
-                resource_id: app.speech_output.doubao.tts_resource_id,
+                resource_id: db.tts_resource_id,
                 speaker_id,
-                use_sse_fallback: app.speech_output.doubao.use_sse_fallback,
+                use_sse_fallback: db.use_sse_fallback,
                 speech_rate: spec.speech_rate,
                 loudness_rate: spec.loudness_rate,
                 emotion_scale_tenths: spec.emotion_scale_tenths,
@@ -263,7 +265,7 @@ pub(crate) fn dispatch_utterance_tts(
                 fallback_text,
                 auth,
             };
-            let _ = tts.spawn_cloud_synthesis(Arc::clone(hub), job, on_state);
+            let _ = tts.spawn_cloud_synthesis(Arc::clone(hub), job, None, on_state);
         }
         _ if allow_local => on_state(TtsStreamState::FallbackLocal {
             utterance_seq: spec.utterance_seq,
