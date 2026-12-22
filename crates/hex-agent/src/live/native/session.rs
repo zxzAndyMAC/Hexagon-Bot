@@ -160,7 +160,8 @@ pub(super) struct Run<'a, H: NativeHost> {
     lease: Lease<'a, H>,
     seen: HashSet<String>,
     pub(super) approved_until: Option<Instant>,
-    turn: u64,
+    pub(super) turn: u64,
+    pub(super) prompt_payload: Option<Box<crate::prompt_projector::NativePromptPayload>>,
     pub id: String,
     pub sequence: u64,
     pub text: Zeroizing<String>,
@@ -273,8 +274,11 @@ impl<H: NativeHost> Run<'_, H> {
                 return Err(Denied);
             }
             self.turn = self.turn.checked_add(1).ok_or(Stale)?;
-            self.host()
-                .begin_turn(self.binding(), self.turn, sha256(turn.prompt.as_bytes()))?;
+            let digest = self.prompt_payload.as_ref().map_or_else(
+                || sha256(turn.prompt.as_bytes()),
+                |p| p.turn_digest_for(&turn.prompt),
+            );
+            self.host().begin_turn(self.binding(), self.turn, digest)?;
             self.lease.unresolved = true;
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
@@ -399,6 +403,7 @@ impl Installation {
             lease,
             seen: HashSet::new(),
             turn: 0,
+            prompt_payload: self.prompt_payload,
             approved_until: None,
             id: resume.unwrap_or_default().to_owned(),
             sequence: 0,

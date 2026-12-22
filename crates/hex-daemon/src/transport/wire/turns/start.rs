@@ -453,7 +453,10 @@ impl Lane {
         instruction: &str,
     ) -> core::HandoffCapsule {
         let state = &self.state;
-        let mut constraints = vec![instruction.into()];
+        let mut constraints = Vec::new();
+        if !instruction.is_empty() {
+            constraints.push(instruction.into());
+        }
         if let Some(ws_instr) = &self.resources.workspace_instructions
             && !ws_instr.is_empty()
         {

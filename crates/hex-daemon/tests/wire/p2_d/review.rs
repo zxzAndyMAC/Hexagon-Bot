@@ -134,6 +134,12 @@ fn prompt_obeys_session_and_global_limits_before_and_after_switch() -> Test {
     let d = live::boot(h.path(), json!(routes))?;
     let mut c = d.client()?;
     let id = live::configure(&mut c, &routes)?;
+    let ws = tempfile::tempdir()?;
+    let workspace = c.bind(ws.path())?;
+    c.cmd(C::BindWorkspace {
+        session_id: id.clone(),
+        workspace,
+    })?;
     let R::AppSettings { settings } = c.query(Q::GetAppSettings)? else {
         return Err("settings".into());
     };
@@ -175,7 +181,11 @@ fn prompt_obeys_session_and_global_limits_before_and_after_switch() -> Test {
     p.sub("policy", timeline(&id), None)?;
     c.chat(&id, "review")?;
     let (mut io, body) = live::accept_body(&first)?;
-    assert!(body.contains("FullAutonomy") && !body.contains("Read only"));
+    assert!(
+        body.contains("Only host-authorized writes and commands are permitted")
+            && !body.contains("FullAutonomy.")
+            && !body.contains("Only read-only inspection")
+    );
     c.cmd(C::UpdateAppSettings {
         patch: AppSettingsPatch {
             default_autonomy_tier: Some(AutonomyTier::L1),
@@ -186,7 +196,11 @@ fn prompt_obeys_session_and_global_limits_before_and_after_switch() -> Test {
     io.write_all(b"HTTP/1.1 429 Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"insufficient_quota\"}}")?;
     io.shutdown(std::net::Shutdown::Write)?;
     let (mut io, body) = live::accept_body(&second)?;
-    assert!(body.contains("ControlledApproval") && !body.contains("FullAutonomy"));
+    assert!(
+        body.contains("Request approval before writing files")
+            && !body.contains("ControlledApproval.")
+            && !body.contains("Only host-authorized writes and commands are permitted")
+    );
     live::headers(&mut io)?;
     live::delta(&mut io, json!({"content":"done"}))?;
     live::done(&mut io)?;
@@ -282,6 +296,13 @@ fn plain_text_budget_covers_policy_and_rendered_prompt_once() -> Test {
     let d = live::boot(h.path(), json!([route]))?;
     let mut c = d.client()?;
     let id = live::configure(&mut c, std::slice::from_ref(&route))?;
+    let bot = c.bots()?.remove(0);
+    let custom_soul = "Provide concise, verified plain-text answers without guessing.";
+    c.cmd(C::UpdateBotSoul {
+        bot_id: bot.bot_id,
+        expected_soul_rev: bot.soul.soul_rev,
+        markdown: custom_soul.into(),
+    })?;
     set_budget(&mut c, &id, 2060)?;
     d.stop()?;
     let d = live::boot(h.path(), json!([route]))?;
@@ -312,7 +333,11 @@ fn plain_text_budget_covers_policy_and_rendered_prompt_once() -> Test {
     c.chat(&id, "hi")?;
     let body: Value = serde_json::from_str(&answer(&server, "ok")?)?;
     let prompt = body["messages"][0]["content"].as_str().ok_or("prompt")?;
-    assert!(prompt.contains("ControlledApproval") && prompt.len().div_ceil(4) <= 82);
+    assert!(
+        prompt.contains(custom_soul)
+            && !prompt.contains("ControlledApproval.")
+            && prompt.len().div_ceil(4) <= 82
+    );
     assert_eq!(third::chat_limit(&body)?, exact);
     assert!(matches!(
         stream.turn("small", 1)?.last(),
@@ -438,6 +463,12 @@ fn switched_slot_rechecks_the_rendered_text_against_the_working_limit() -> Test 
     let d = live::boot(h.path(), json!(routes))?;
     let mut c = d.client()?;
     let baseline = live::configure(&mut c, &routes)?;
+    let bot = c.bots()?.remove(0);
+    c.cmd(C::UpdateBotSoul {
+        bot_id: bot.bot_id,
+        expected_soul_rev: bot.soul.soul_rev,
+        markdown: "Verify switchover budget cleanly.".into(),
+    })?;
     let mut p = d.client()?;
     p.sub("baseline", timeline(&baseline), None)?;
     c.chat(&baseline, "hi")?;

@@ -342,6 +342,7 @@ struct Host {
     unknown_side_effect: std::sync::Arc<std::sync::atomic::AtomicBool>,
     coalescer: coalesce::DeltaCoalescer,
     cache_meta: Option<context::cache::CacheMeta>,
+    native_prompt: Option<core::PromptCompileInput>,
     has_exact_usage: bool,
     queue: VecDeque<agent::Outbound>,
     bound: Option<agent::TurnDispatch>,
@@ -1592,6 +1593,7 @@ impl Host {
             unknown_side_effect,
             coalescer: coalesce::DeltaCoalescer::default(),
             cache_meta: None,
+            native_prompt: None,
             has_exact_usage: false,
             queue: Default::default(),
             bound: None,
@@ -1657,6 +1659,7 @@ impl Host {
             self.counts = Default::default();
             self.coalescer.reset();
             self.cache_meta = None;
+            self.native_prompt = None;
             self.has_exact_usage = false;
             if let core::RunState::Cooling(deadline) = runtime.state().run_state() {
                 // Only the reducer can schedule a retry. The same attempt
@@ -1730,7 +1733,7 @@ impl Host {
         route: &providers::Route,
         tools: &[agent::ToolDefinition],
         capsule: &core::HandoffCapsule,
-    ) -> Result<context::assemble::AssembledPrompt> {
+    ) -> Result<(context::assemble::AssembledPrompt, NativeTurnMeta)> {
         let a = self.lane.active.clone();
         let api = route.api;
         let endpoint = route.cache_key_endpoint().map(str::to_owned);
@@ -1751,7 +1754,7 @@ impl Host {
         );
         let through = capsule.manifest.high_watermark.get();
         let observed_at_ms = now().map_or(0, |n| n.get());
-        let mut assembled = self.rt.store.db.write(move |db| {
+        let (mut assembled, native_ctx) = self.rt.store.db.write(move |db| {
             let s = SessionSummary::get(db, &a.session_id)?;
             let b = Bot::get(db, &a.summary.bot_id)?;
             let media = db
@@ -1791,7 +1794,14 @@ impl Host {
             if out.masked_through_seq.is_some() {
                 context::cache::save_masked_through_seq(db, &a.session_id, out.masked_through_seq)?;
             }
-            Ok(out)
+            let perm = handoff::instruction(db, &s)?;
+            let ctx = NativeTurnMeta {
+                workspace_bound: !matches!(s.workspace, WorkspaceScope::Unbound),
+                is_group: matches!(s.target, SessionTarget::GroupChat { .. }),
+                soul_markdown: b.soul.markdown,
+                permission_guidance: (!perm.is_empty()).then(|| perm.to_owned()),
+            };
+            Ok((out, ctx))
         })?;
         if self.lane.state.epoch() != core::ExecutionEpoch::initial() {
             if !capsule.completed_tool_receipts.is_empty() || !capsule.decisions.is_empty() {
@@ -1806,7 +1816,79 @@ impl Host {
                 assembled.structured.l2_compaction_summary = Some(capsule.timeline_digest.clone());
             }
         }
-        Ok(assembled)
+        Ok((assembled, native_ctx))
+    }
+    fn native_compile_input(
+        &self,
+        assembled: &context::assemble::AssembledPrompt,
+        meta: NativeTurnMeta,
+        capsule: &core::HandoffCapsule,
+    ) -> core::PromptCompileInput {
+        let NativeTurnMeta {
+            workspace_bound,
+            is_group,
+            soul_markdown,
+            permission_guidance,
+        } = meta;
+        let (memories, plan_anchor, persona_overlay) = &assembled.native_extras;
+        let is_custom =
+            is_group || !core::is_placeholder_soul(&soul_markdown) || !memories.is_empty();
+        let scenario = match (is_custom, workspace_bound) {
+            (true, _) => core::PromptScenario::CustomBotOrGroup,
+            (false, true) => core::PromptScenario::BoundWorkspace,
+            (false, false) => core::PromptScenario::UnboundChat,
+        };
+        let mut history_parts: Vec<String> = assembled
+            .structured
+            .l2_compaction_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        for t in &assembled.structured.l2_turns {
+            let role = match t.role {
+                agent::PromptTurnRole::User => "User",
+                agent::PromptTurnRole::Assistant => "Assistant",
+            };
+            history_parts.push(format!("{role}: {}", t.content.trim()));
+        }
+        let timeline_digest = (!history_parts.is_empty())
+            .then(|| history_parts.join("\n"))
+            .or_else(|| {
+                (self.lane.state.epoch() != core::ExecutionEpoch::initial()
+                    && !capsule.timeline_digest.trim().is_empty())
+                .then(|| capsule.timeline_digest.clone())
+            });
+        let (decisions, completed_receipts) =
+            if self.lane.state.epoch() != core::ExecutionEpoch::initial() {
+                (
+                    capsule.decisions.clone(),
+                    capsule
+                        .completed_tool_receipts
+                        .iter()
+                        .map(|r| (r.tool_name.clone(), r.summary.clone()))
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        core::PromptCompileInput {
+            scenario,
+            workspace_bound,
+            soul_markdown: Some(soul_markdown),
+            memory_snippets: memories.clone(),
+            workspace_instructions: self.lane.resources.workspace_instructions.clone(),
+            permission_guidance,
+            plan_anchor: plan_anchor.clone(),
+            persona_overlay: persona_overlay.clone(),
+            timeline_digest,
+            decisions,
+            completed_receipts,
+            user_message: self.lane.text.clone(),
+            ..Default::default()
+        }
     }
     fn prepare(
         &mut self,
@@ -1825,13 +1907,16 @@ impl Host {
         let mut extra_tool_bytes = 0usize;
         let native_agent = route.native();
         self.cache_meta = None;
+        self.native_prompt = None;
         self.has_exact_usage = false;
         self.mcp_lazy = false;
         let mut structured_bytes = None;
         let (driver, transport): (Box<dyn agent::AgentDriver>, _) = match native_agent {
             Some(agent) => {
                 if regular {
-                    let assembled = self.assemble_structured(&route, &[], &prompt)?;
+                    let (assembled, native_ctx) = self.assemble_structured(&route, &[], &prompt)?;
+                    self.native_prompt =
+                        Some(self.native_compile_input(&assembled, native_ctx, &prompt));
                     self.cache_meta = Some(assembled.meta);
                 }
                 native::driver_for(agent)?
@@ -1871,7 +1956,8 @@ impl Host {
                     full_decl
                 };
                 if regular {
-                    let assembled = self.assemble_structured(&route, &driver.tools, &prompt)?;
+                    let (assembled, _) =
+                        self.assemble_structured(&route, &driver.tools, &prompt)?;
                     assembled
                         .structured
                         .validate(&self.redactor)
@@ -2401,6 +2487,13 @@ pub(in crate::transport::wire) fn direct_for_turn(
         max_tokens,
         tools: all_tools,
     }
+}
+
+struct NativeTurnMeta {
+    workspace_bound: bool,
+    is_group: bool,
+    soul_markdown: String,
+    permission_guidance: Option<String>,
 }
 
 struct Prepared {

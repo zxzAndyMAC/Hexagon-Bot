@@ -138,6 +138,7 @@ impl Host {
             json(&(
                 &self.lane.active.session_id,
                 &self.lane.active.summary.bot_id,
+                self.lane.identity.soul_rev.get(),
                 root.as_ref().map(|r| &r.generation),
                 root.as_ref().map(|r| &r.directory),
                 meta.dev(),
@@ -204,7 +205,14 @@ impl Host {
             },
             ade: None,
         };
-        let prompt = agent::render(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
+        agent::validate_capsule(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
+        let payload = self.build_native_prompt_payload(
+            &spec.prompt,
+            protocol,
+            root.is_some(),
+            binding.ade.is_some(),
+            resume.is_some(),
+        )?;
         let acp = agent::AcpBackend {
             initialize_id: 1,
             load_session: resume.clone(),
@@ -224,6 +232,9 @@ impl Host {
         else {
             return Err(Error::Denied);
         };
+        let install = install
+            .with_prompt_payload(payload.clone(), &self.redactor)
+            .map_err(|_| Error::Denied)?;
         let run = self
             .issuer
             .mint_run_ref(self.run, core::ExecutionHostId::local_host());
@@ -231,6 +242,8 @@ impl Host {
             .take(&run, &fence)
             .map_err(|_| Error::Denied)?
             .ok_or(Error::Denied)?;
+        let prompt_digest = payload.turn_digest();
+        let prompt_text = payload.user_message;
         let bridge = NativeRun {
             channel,
             rt: self.rt.clone(),
@@ -255,12 +268,12 @@ impl Host {
             registered: AtomicBool::new(false),
             active: Arc::default(),
             clean: AtomicBool::new(false),
-            prompt: core::sha256(prompt.as_bytes()),
+            prompt: prompt_digest,
             pending: Mutex::new(None),
             steer: self.control.steer(),
             wake: Mutex::new(None),
         };
-        let result = bridge.serve(install, prompt);
+        let result = bridge.serve(install, prompt_text);
         let result = bridge.private.finish(result).and_then(|reply| {
             bridge.anchor.verify(&self.rt.store.root)?;
             Ok(reply)
@@ -334,6 +347,141 @@ impl Host {
         self.lease.take();
         Ok(agent::Stop::Completed)
     }
+
+    fn build_native_prompt_payload(
+        &mut self,
+        capsule: &core::HandoffCapsule,
+        protocol: NativeProtocol,
+        workspace_bound: bool,
+        ade_tools_enabled: bool,
+        resumed: bool,
+    ) -> Result<agent::NativePromptPayload> {
+        let mut input = self.native_prompt.take().unwrap_or_else(|| {
+            let compiled = agent::render_capsule_payload(capsule, &self.redactor, false)
+                .unwrap_or_else(|_| {
+                    core::compile_prompt(&core::PromptCompileInput {
+                        user_message: capsule.goal.clone(),
+                        ..Default::default()
+                    })
+                });
+            core::PromptCompileInput {
+                scenario: compiled.scenario,
+                workspace_bound,
+                soul_markdown: Some(capsule.identity_header.soul_markdown.clone()),
+                memory_snippets: capsule.identity_header.memory_snippets.clone(),
+                user_message: capsule.goal.clone(),
+                ..Default::default()
+            }
+        });
+        input.workspace_bound = workspace_bound;
+        input.include_workspace_rules = false;
+        input.ade_tools_enabled = ade_tools_enabled;
+        input.include_history = !resumed;
+        if let Some(diff) = self
+            .lane
+            .resources
+            .diff_annotations_l3
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            input.untrusted_fragments.push(core::UntrustedFragment {
+                label: "diff_annotations".into(),
+                content: diff.to_owned(),
+            });
+        }
+        let sid = self.lane.active.session_id.clone();
+        let bid = self.lane.active.summary.bot_id.clone();
+        let through = self.through.get();
+        let room_history = self
+            .rt
+            .store
+            .db
+            .call(move |db| load_group_room_history(db, &sid, &bid, through))?;
+        if !room_history.is_empty() {
+            input.scenario = core::PromptScenario::CustomBotOrGroup;
+            input.group_room_history = room_history;
+        }
+        let compiled = core::compile_prompt(&input);
+        let _audit = compiled.audit;
+        let payload = match protocol {
+            NativeProtocol::CodexAppServer => {
+                agent::project_codex(&compiled, resumed, false, &self.redactor)
+            }
+            NativeProtocol::ClaudeStream => {
+                agent::project_claude(&compiled, resumed, &self.redactor)
+            }
+            NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp => {
+                agent::project_acp(&compiled, resumed, &self.redactor)
+            }
+            NativeProtocol::LegacyCodex => agent::project_legacy_cli(&compiled, &self.redactor),
+        }
+        .map_err(|e| match e {
+            agent::AgentError::Budget | agent::AgentError::TooLarge => {
+                Error::Rpc(ErrorCode::ContextOverflow)
+            }
+            _ => Error::Denied,
+        })?;
+        Ok(payload)
+    }
+}
+
+fn load_group_room_history(
+    db: &Connection,
+    session_id: &SessionId,
+    own_bot_id: &BotId,
+    through: u64,
+) -> Result<Vec<core::RoomHistoryMessage>> {
+    let session = SessionSummary::get(db, session_id)?;
+    if !matches!(session.target, SessionTarget::GroupChat { .. }) {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare(
+        "SELECT seq, body FROM wire_timeline WHERE session=? AND seq<=? ORDER BY seq DESC LIMIT 32",
+    )?;
+    let rows: Vec<(u64, String)> = stmt
+        .query_map(
+            rusqlite::params![session_id.as_str(), through as i64],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut entries = Vec::new();
+    let mut skipped_triggering_user = false;
+    for (_, raw) in rows {
+        let entry: TimelineEntry = decode(raw)?;
+        if matches!(entry.kind, TimelineEntryKind::WorkspaceChanged { .. }) {
+            break;
+        }
+        match entry.kind {
+            TimelineEntryKind::UserMessage { text, .. } => {
+                if !skipped_triggering_user {
+                    skipped_triggering_user = true;
+                    continue;
+                }
+                if !text.trim().is_empty() {
+                    entries.push(core::RoomHistoryMessage {
+                        speaker: "User".into(),
+                        role: "user".into(),
+                        text,
+                    });
+                }
+            }
+            TimelineEntryKind::AssistantMessage { bot_id, text, .. }
+                if bot_id != *own_bot_id && !text.trim().is_empty() =>
+            {
+                let speaker = Bot::get(db, &bot_id)
+                    .map(|b| b.display_name)
+                    .unwrap_or_else(|_| bot_id.to_string());
+                entries.push(core::RoomHistoryMessage {
+                    speaker,
+                    role: "bot".into(),
+                    text,
+                });
+            }
+            _ => {}
+        }
+    }
+    entries.reverse();
+    Ok(entries)
 }
 
 impl NativeRun {

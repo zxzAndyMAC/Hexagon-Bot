@@ -9,12 +9,14 @@ use hex_agent::{Api, PromptTurn, StructuredPrompt, ToolDefinition};
 use hex_core::{
     AppendOnlyEntry, CompactionAnchor, ComposerCitation, ContentDigest, L0Frozen,
     L1VersionedMemory, L2AppendOnly, L3Volatile, PromptEnvelope, Seq, Sha256, SoulRev, TimestampMs,
-    condenser::ObservationMasker, persona_gate::PersonaGate, sha256,
+    condenser::ObservationMasker, format_fenced_memory, is_placeholder_soul,
+    persona_gate::PersonaGate, sha256,
 };
 use std::collections::HashMap;
 
 pub(in crate::transport::wire) struct AssembledPrompt {
     pub structured: StructuredPrompt,
+    pub native_extras: (Vec<String>, Option<String>, Option<String>),
     pub meta: CacheMeta,
     pub masked_through_seq: Option<Seq>,
 }
@@ -46,30 +48,27 @@ pub(in crate::transport::wire) fn resolve_turn_intent(
     has_diff_annotations: bool,
 ) -> hex_core::persona_gate::TurnIntent {
     use hex_core::persona_gate::TurnIntent as I;
-    match (
-        round_index >= 1,
-        is_background_utility,
-        has_diff_annotations,
-    ) {
-        (true, _, _) => I::ToolLoop,
-        (_, true, _) => I::BackgroundUtility,
-        (_, _, true) => I::CodeEdit,
-        _ => I::Chat,
+    if round_index >= 1 {
+        I::ToolLoop
+    } else if is_background_utility {
+        I::BackgroundUtility
+    } else if has_diff_annotations {
+        I::CodeEdit
+    } else {
+        I::Chat
     }
 }
 
-/// Strictly matches official `https://api.openai.com[:port][/...]`. Never matches
-/// loopback (`127.0.0.1`/`localhost`/`::1`) or third-party compatible proxies.
+/// Strictly matches official `https://api.openai.com[:port][/...]`.
 pub(in crate::transport::wire) fn is_official_openai_host(endpoint: &str) -> bool {
-    endpoint.split_once("://").is_some_and(|(scheme, rest)| {
-        let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
-        scheme.eq_ignore_ascii_case("https")
-            && !auth.contains('@')
-            && auth
-                .split(':')
-                .next()
-                .is_some_and(|h| h.eq_ignore_ascii_case("api.openai.com"))
-    })
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return false;
+    };
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = auth.split(':').next().unwrap_or("");
+    scheme.eq_ignore_ascii_case("https")
+        && !auth.contains('@')
+        && host.eq_ignore_ascii_case("api.openai.com")
 }
 
 /// PM-approved `prompt_cache_key` whitelist (0-PII 64-hex SHA-256).
@@ -80,22 +79,14 @@ pub(in crate::transport::wire) fn derive_prompt_cache_key(
     bot_id: &BotId,
     l0_digest: ContentDigest,
 ) -> Option<String> {
-    let allowed = matches!(api, Api::OpenAiResponses)
-        || (matches!(api, Api::OpenAiChat) && endpoint.is_some_and(is_official_openai_host));
-    if !allowed {
+    let ok = api == Api::OpenAiResponses
+        || (api == Api::OpenAiChat && endpoint.is_some_and(is_official_openai_host));
+    if !ok {
         return None;
     }
     let (mut h, d) = (Sha256::new(), l0_digest.to_hex());
-    for part in [
-        "hex-pcache-v1\0",
-        session_id.as_str(),
-        "\0",
-        bot_id.as_str(),
-        "\0",
-        &d,
-    ] {
-        h.update(part.as_bytes());
-    }
+    let key_input = format!("hex-pcache-v1\0{session_id}\0{bot_id}\0{d}");
+    h.update(key_input.as_bytes());
     Some(h.finalize().to_hex())
 }
 pub(in crate::transport::wire) fn assemble(
@@ -104,23 +95,26 @@ pub(in crate::transport::wire) fn assemble(
 ) -> Result<AssembledPrompt> {
     let (sid, bid) = (&inp.session.session_id, &inp.bot.bot_id);
     let instr = turns::handoff::instruction(db, inp.session)?;
-    let soul = &inp.bot.soul.markdown;
-    let constitution = match (instr.trim().is_empty(), soul.trim().is_empty()) {
-        (false, false) => format!("{instr}\n\n{soul}"),
-        (false, true) => instr.to_owned(),
-        (true, false) => soul.clone(),
-        (true, true) => String::new(),
+    let soul = if is_placeholder_soul(&inp.bot.soul.markdown) {
+        ""
+    } else {
+        &inp.bot.soul.markdown
     };
-    let mut tool_digests = Vec::with_capacity(inp.tools.len());
-    for t in inp.tools {
-        tool_digests.push((t.name.clone(), sha256(json(&t.schema)?.as_bytes())));
-    }
+    let constitution = [instr, soul]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tool_digests: Vec<_> = inp
+        .tools
+        .iter()
+        .map(|t| Ok((t.name.clone(), sha256(json(&t.schema)?.as_bytes()))))
+        .collect::<Result<_>>()?;
     let l0 = L0Frozen::new(
         SoulRev::new(inp.bot.soul.soul_rev.get()),
         constitution,
         tool_digests,
     );
-
     let l = limits(db, inp.backend_id, inp.model_id)?;
     let working = policy(db, sid)?.1.unwrap_or(l.capacity()).min(l.capacity());
     let ws_scope_id = turns::handoff::workspace(&inp.session.workspace)?.scope_id();
@@ -130,19 +124,20 @@ pub(in crate::transport::wire) fn assemble(
     if let Some(ws) = inp.workspace_instructions.filter(|s| !s.trim().is_empty()) {
         l1_parts.push(ws.to_owned());
     }
-    let mut entry_versions = Vec::with_capacity(mems.len().saturating_add(1));
+    let (mut entry_versions, mut mem_texts) = (Vec::with_capacity(mems.len() + 1), Vec::new());
     for (mid, rev, text) in mems {
         entry_versions.push((mid, rev, sha256(text.as_bytes())));
-        l1_parts.push(text);
+        mem_texts.push(text);
+    }
+    if let Some(fenced_mem) = format_fenced_memory(&mem_texts) {
+        l1_parts.push(fenced_mem);
     }
     let base_l1 = super::cache::conservative_rendered_tokens(&l1_parts.join("\n\n"));
-    let fixed = estimate_tokens(l0.constitution_text())
-        .saturating_add(base_l1)
-        .saturating_add(l.tools)
-        .saturating_add(l.reserve);
+    let fixed = et(l0.constitution_text()).saturating_add(base_l1 + l.tools + l.reserve);
     let anchor_budget = (working.saturating_sub(fixed) as usize)
         .saturating_mul(4)
         .min(hex_core::plan_anchor::MAX_PLAN_ANCHOR_BYTES);
+    let mut plan_anchor = None;
     if let Some((text, pid, rev)) =
         w3_work::render_approved_plan_anchor(db, inp.session, anchor_budget)?
     {
@@ -152,6 +147,7 @@ pub(in crate::transport::wire) fn assemble(
             hex_core::Revision::new(rev + 1),
             sha256(text.as_bytes()),
         ));
+        plan_anchor = Some(text.clone());
         l1_parts.push(text);
     }
     let l1 = L1VersionedMemory::new(ws_scope_id, entry_versions, l1_parts.join("\n\n"));
@@ -170,7 +166,6 @@ pub(in crate::transport::wire) fn assemble(
         .iter()
         .filter_map(|r| r.tool_candidate.clone())
         .collect();
-    let et = estimate_tokens;
     let prefix_tokens = et(l0.constitution_text())
         .saturating_add(et(l1.rendered_block()))
         .saturating_add(l.tools);
@@ -184,8 +179,12 @@ pub(in crate::transport::wire) fn assemble(
         .saturating_add(inp.diff_annotations_tail.map_or(0, et))
         .saturating_add(inp.media_tokens.min(u64::from(u32::MAX)) as u32)
         .saturating_add(l.reserve);
-    let wm = read_masked_through_seq(db, sid)?;
-    let report = ObservationMasker::apply(&candidates, used_tokens, working, wm);
+    let report = ObservationMasker::apply(
+        &candidates,
+        used_tokens,
+        working,
+        read_masked_through_seq(db, sid)?,
+    );
     let masked: HashMap<_, _> = report
         .entries
         .iter()
@@ -216,18 +215,19 @@ pub(in crate::transport::wire) fn assemble(
         });
     }
     let mut l3_user = inp.current_user_input.to_owned();
-    let tails = [
+    for (sep, val) in [
         ("\n\n", inp.diff_annotations_tail),
         ("\n[git] ", inp.git_dirty_summary.as_deref()),
         ("\n[quota] ", inp.quota_warning.as_deref()),
-    ];
-    for (sep, val) in tails {
+    ] {
         if let Some(s) = val.filter(|s| !s.is_empty()) {
             l3_user.push_str(sep);
             l3_user.push_str(s);
         }
     }
     let spec = inp.bot.persona.as_ref().map(persona_overlay_to_spec);
+    let gated = PersonaGate::evaluate(inp.intent, spec.as_ref());
+    let persona_overlay = gated.injected_tail().map(str::to_owned);
     let mut l3 = L3Volatile {
         observed_at: TimestampMs::new(inp.observed_at_ms),
         git_dirty_summary: inp.git_dirty_summary,
@@ -235,44 +235,44 @@ pub(in crate::transport::wire) fn assemble(
         current_user_input: l3_user,
         citations: inp.citations,
     };
-    PersonaGate::evaluate(inp.intent, spec.as_ref()).append_to_l3(&mut l3);
-    let l3_rendered = l3.current_user_input.clone();
+    gated.append_to_l3(&mut l3);
+    let l3_user_input = l3.current_user_input.clone();
     let envelope = PromptEnvelope::new(l0, l1, l2, l3).map_err(|_| Error::Invalid)?;
     let cache_key = envelope.cache_key();
     let prompt_cache_key =
         derive_prompt_cache_key(inp.api, inp.endpoint, sid, bid, cache_key.l0_digest);
     let l1_block = envelope.l1().rendered_block();
-    let structured = StructuredPrompt {
-        l0_system: envelope.l0().constitution_text().to_owned(),
-        l1_workspace_memory: (!l1_block.is_empty()).then(|| l1_block.to_owned()),
-        l2_compaction_summary: l2_summary,
-        l2_turns,
-        l3_user_input: l3_rendered,
-        prompt_cache_key,
-    };
-    let meta = CacheMeta {
-        backend_id: inp.backend_id.clone(),
-        model_id: inp.model_id.to_owned(),
-        cache_key,
-        prefix_tokens,
-    };
     Ok(AssembledPrompt {
-        structured,
-        meta,
+        structured: StructuredPrompt {
+            l0_system: envelope.l0().constitution_text().to_owned(),
+            l1_workspace_memory: (!l1_block.is_empty()).then(|| l1_block.to_owned()),
+            l2_compaction_summary: l2_summary,
+            l2_turns,
+            l3_user_input,
+            prompt_cache_key,
+        },
+        native_extras: (mem_texts, plan_anchor, persona_overlay),
+        meta: CacheMeta {
+            backend_id: inp.backend_id.clone(),
+            model_id: inp.model_id.to_owned(),
+            cache_key,
+            prefix_tokens,
+        },
         masked_through_seq: report.masked_through_seq,
     })
 }
 
 fn deterministic_plan_anchor_id(plan_id: &ProposedPlanId) -> Result<hex_core::MemoryId> {
     let mut b = [0u8; 16];
-    let digest = sha256(format!("plan-anchor:{}", plan_id.as_str()).as_bytes());
-    b.copy_from_slice(&digest.as_bytes()[..16]);
+    b.copy_from_slice(
+        &sha256(format!("plan-anchor:{}", plan_id.as_str()).as_bytes()).as_bytes()[..16],
+    );
     (b[6], b[8]) = ((b[6] & 0x0f) | 0x70, (b[8] & 0x3f) | 0x80);
     Ok(hex_core::MemoryId::from_uuid(
         hex_core::UuidV7::try_from_bytes(b).map_err(|_| Error::Invalid)?,
     ))
 }
-fn estimate_tokens(text: &str) -> u32 {
+fn et(text: &str) -> u32 {
     text.chars()
         .fold(0u32, |a, c| {
             a.saturating_add(if c.is_ascii() { 1 } else { 4 })
@@ -347,49 +347,44 @@ mod tests {
         catalog::seed(&db)?;
         let mut b0 = Bot::all(&db)?.into_iter().next().ok_or(Error::Invalid)?;
         b0.soul.markdown = "# WorkSoul\nBe exact.".into();
-        b0.persona = Some(PersonaOverlay {
+        let persona = PersonaOverlay {
             enabled: false,
             calm_mode: false,
             style_markdown: "Speak warmly with crisp examples.".into(),
             voice_profile: None,
             persona_rev: SafeU64::from_u32(1),
-        });
+        };
+        b0.persona = Some(persona);
         let mut b1 = b0.clone();
-        if let Some(p) = b1.persona.as_mut() {
+        if let Some(p) = &mut b1.persona {
             p.enabled = true;
         }
-        let session = sessions::create(
-            &db,
-            SessionTarget::DirectBot {
-                bot_id: b0.bot_id.clone(),
-            },
-            WorkspaceScope::Unbound,
-            None,
-        )?;
+        let target = SessionTarget::DirectBot {
+            bot_id: b0.bot_id.clone(),
+        };
+        let session = sessions::create(&db, target, WorkspaceScope::Unbound, None)?;
         let be = BackendId::new(fresh());
         let run = |bot: &Bot, intent: TurnIntent| {
-            assemble(
-                &db,
-                AssembleInput {
-                    session: &session,
-                    bot,
-                    backend_id: &be,
-                    model_id: "m",
-                    api: Api::OpenAiResponses,
-                    endpoint: None,
-                    tools: &[],
-                    workspace_instructions: Some("WS"),
-                    current_user_input: "fix race",
-                    through_seq: 0,
-                    observed_at_ms: 1,
-                    git_dirty_summary: None,
-                    quota_warning: None,
-                    citations: vec![],
-                    media_tokens: 0,
-                    diff_annotations_tail: None,
-                    intent,
-                },
-            )
+            let inp = AssembleInput {
+                session: &session,
+                bot,
+                backend_id: &be,
+                model_id: "m",
+                api: Api::OpenAiResponses,
+                endpoint: None,
+                tools: &[],
+                workspace_instructions: Some("WS"),
+                current_user_input: "fix race",
+                through_seq: 0,
+                observed_at_ms: 1,
+                git_dirty_summary: None,
+                quota_warning: None,
+                citations: vec![],
+                media_tokens: 0,
+                diff_annotations_tail: None,
+                intent,
+            };
+            assemble(&db, inp)
         };
         for intent in [
             CodeEdit,
@@ -403,16 +398,22 @@ mod tests {
             BackgroundUtility,
         ] {
             let (off, on) = (run(&b0, intent)?, run(&b1, intent)?);
-            assert_eq!(on.structured, off.structured);
-            assert_eq!(on.meta.cache_key, off.meta.cache_key);
+            assert_eq!(
+                (on.structured, on.meta.cache_key),
+                (off.structured, off.meta.cache_key)
+            );
         }
         let (c_off, c_on) = (run(&b0, Chat)?, run(&b1, Chat)?);
         let mut exp = c_off.structured.clone();
         exp.l3_user_input = c_on.structured.l3_user_input.clone();
-        assert_eq!(c_on.structured, exp);
-        assert_eq!(c_on.meta.cache_key, c_off.meta.cache_key);
-        let l3 = &c_on.structured.l3_user_input;
-        assert!(l3.contains("[communication_style]\nSpeak warmly"));
+        assert_eq!(
+            (&c_on.structured, c_on.meta.cache_key),
+            (&exp, c_off.meta.cache_key)
+        );
+        assert!(
+            exp.l3_user_input
+                .contains("[communication_style]\nSpeak warmly")
+        );
         Ok(())
     }
 }

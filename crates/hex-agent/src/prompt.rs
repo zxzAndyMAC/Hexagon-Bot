@@ -85,47 +85,51 @@ impl StructuredPrompt {
     }
 
     /// Project a verified `HandoffCapsule` into the 4-layer cache-friendly layout:
-    /// L0 (`constraints[0]` + `soul_markdown`), L1 (`constraints[1..]` + `memory_snippets`),
-    /// L2 (`timeline_digest` + `decisions` + `completed_tool_receipts`), and L3 (`goal`).
+    /// L0 (`constraints[0]` + real non-placeholder `soul_markdown`),
+    /// L1 (`constraints[1..]` + `<<< >>>` fenced `memory_snippets`),
+    /// L2 (`timeline_digest` + `decisions` + natural Markdown `completed_tool_receipts`),
+    /// and L3 (`goal`).
     pub fn from_capsule(capsule: &HandoffCapsule, redactor: &SecretRedactor) -> Result<Self> {
         crate::draft::validate_capsule(capsule, redactor)?;
         let identity = &capsule.identity_header;
+        let real_soul = (!hex_core::is_placeholder_soul(&identity.soul_markdown))
+            .then_some(identity.soul_markdown.as_str())
+            .filter(|s| !s.trim().is_empty());
 
         let l0_system = capsule
             .constraints
             .first()
-            .into_iter()
-            .chain(std::iter::once(&identity.soul_markdown))
-            .filter(|s| !s.is_empty())
             .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .into_iter()
+            .chain(real_soul)
             .collect::<Vec<_>>()
             .join("\n\n");
 
-        let l1_parts: Vec<&str> = capsule
+        let mut l1_parts: Vec<String> = capsule
             .constraints
             .iter()
             .skip(1)
-            .chain(&identity.memory_snippets)
-            .filter(|s| !s.is_empty())
-            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
             .collect();
+        if let Some(fenced_mem) = hex_core::format_fenced_memory(&identity.memory_snippets) {
+            l1_parts.push(fenced_mem);
+        }
         let l1_workspace_memory = (!l1_parts.is_empty()).then(|| l1_parts.join("\n\n"));
 
         let mut l2_parts: Vec<String> = std::iter::once(&capsule.timeline_digest)
             .chain(&capsule.decisions)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .cloned()
             .collect();
-        for receipt in &capsule.completed_tool_receipts {
-            l2_parts.push(
-                json!({
-                    "slot": receipt.action_slot,
-                    "tool": receipt.tool_name,
-                    "summary": receipt.summary,
-                    "digest": receipt.result_digest.to_string(),
-                })
-                .to_string(),
-            );
+        let receipt_pairs: Vec<(String, String)> = capsule
+            .completed_tool_receipts
+            .iter()
+            .map(|r| (r.tool_name.clone(), r.summary.clone()))
+            .collect();
+        if let Some(receipts_md) = hex_core::format_completed_receipts(&receipt_pairs) {
+            l2_parts.push(receipts_md);
         }
         let l2_compaction_summary = (!l2_parts.is_empty()).then(|| l2_parts.join("\n\n"));
 

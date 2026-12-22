@@ -6,6 +6,7 @@ pub(super) fn configure(
     command: &mut Command,
     binding: &NativeBinding,
     resume: Option<&str>,
+    payload: Option<&crate::prompt_projector::NativePromptPayload>,
 ) -> Result<()> {
     let (mode, tools) = match binding.mode() {
         Mode::ReadOnlyPlan => ("plan", "Read,Grep,Glob"),
@@ -35,6 +36,8 @@ pub(super) fn configure(
     }
     if let Some(id) = resume {
         command.arg("--resume").arg(id);
+    } else if let Some(sys) = payload.and_then(|p| p.claude_inline_system_prompt()) {
+        command.arg("--append-system-prompt").arg(sys);
     }
     Ok(())
 }
@@ -73,9 +76,19 @@ impl<H: NativeHost> Run<'_, H> {
     }
 
     pub(super) async fn claude_turn(&mut self, prompt: &str) -> Result<()> {
+        let text = if self.turn == 1
+            && self.id.is_empty()
+            && let Some(payload) = &self.prompt_payload
+            && payload.system_instructions.is_some()
+            && payload.claude_inline_system_prompt().is_none()
+        {
+            payload.format_turn1_fallback(prompt)
+        } else {
+            prompt.to_owned()
+        };
         self.send(json!({
             "type":"user","parent_tool_use_id":null,
-            "message":{"role":"user","content":[{"type":"text","text":prompt}]}
+            "message":{"role":"user","content":[{"type":"text","text":text}]}
         }))
         .await?;
         loop {

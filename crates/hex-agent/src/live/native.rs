@@ -78,6 +78,7 @@ pub struct Installation {
     identity: (u64, u64, i64, i64),
     selection: Vec<String>,
     acp_model: Option<String>,
+    prompt_payload: Option<Box<crate::prompt_projector::NativePromptPayload>>,
     verified: Option<VerifiedSpec>,
     #[cfg(test)]
     pub(super) before_ready: Option<Box<dyn FnOnce() + Send>>,
@@ -183,6 +184,7 @@ impl Installation {
             identity: verified.identity,
             selection: Vec::new(),
             acp_model: None,
+            prompt_payload: None,
             verified: Some(VerifiedSpec {
                 home: pin_home.then_some(home),
                 expected_sha256,
@@ -245,6 +247,7 @@ impl Installation {
             identity: identity(&meta),
             selection: Vec::new(),
             acp_model: None,
+            prompt_payload: None,
             verified: None,
             #[cfg(test)]
             before_ready: None,
@@ -259,6 +262,16 @@ impl Installation {
             return Err(Denied);
         }
         self.acp_model = Some(model);
+        Ok(self)
+    }
+    /// Attach a validated native prompt payload (system instructions + optional `additionalContext`).
+    pub fn with_prompt_payload(
+        mut self,
+        payload: crate::prompt_projector::NativePromptPayload,
+        redactor: &SecretRedactor,
+    ) -> Result<Self> {
+        payload.validate(redactor)?;
+        self.prompt_payload = Some(Box::new(payload));
         Ok(self)
     }
     /// The host attests the version and capabilities independently. `binary` is
@@ -382,7 +395,12 @@ impl Installation {
             codex_app_server::configure(&mut cmd, &self.selection);
         } else {
             if binding.protocol == ClaudeStream {
-                claude_stream::configure(&mut cmd, binding, resume)?;
+                claude_stream::configure(
+                    &mut cmd,
+                    binding,
+                    resume,
+                    self.prompt_payload.as_deref(),
+                )?;
             } else {
                 gemini::configure(&mut cmd, binding);
             }

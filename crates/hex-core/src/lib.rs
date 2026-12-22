@@ -128,6 +128,7 @@ pub mod patch_engine;
 pub mod persona_gate;
 pub mod plan_anchor;
 pub mod privacy_shield;
+pub mod prompt_engine;
 pub mod prompt_trigger;
 pub mod scm_worktree;
 mod semver;
@@ -287,6 +288,13 @@ pub use privacy_shield::{
     MAX_HEXIGNORE_LINE_BYTES, MAX_HEXIGNORE_RULES, MAX_PATH_SEGMENT_BYTES, MAX_REL_PATH_BYTES,
     PrivacyBlockReason, PrivacyDecision, PrivacyShield, is_builtin_high_risk_segment,
     is_index_noise_dir,
+};
+pub use prompt_engine::{
+    CODEX_ADDITIONAL_CONTEXT_MAX_BYTES, CodexContextChunk, CompiledPrompt, MEMORY_FENCE_HEADER,
+    PromptCompileAudit, PromptCompileInput, PromptScenario, RoomHistoryMessage, UntrustedFragment,
+    chunk_codex_additional_context, compile_prompt, format_completed_receipts,
+    format_fenced_memory, format_quoted_room_history, is_placeholder_soul,
+    render_fallback_markdown,
 };
 pub use prompt_trigger::{
     AppendOnlyEntry, CacheRegressionSignal, CitationError, CompactionAnchor, ComposerCitation,

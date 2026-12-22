@@ -118,18 +118,21 @@ pub(in crate::transport::wire) fn instruction(
     db: &Connection,
     s: &SessionSummary,
 ) -> Result<&'static str> {
+    if matches!(s.workspace, WorkspaceScope::Unbound) {
+        return Ok("");
+    }
     Ok(match approval::effective(db, s)? {
-        AutonomyTier::L0 => "ReadOnlyPlan. Only read-only probes and planning are allowed.",
+        AutonomyTier::L0 => "Only read-only inspection and planning are allowed.",
         AutonomyTier::L1 => {
-            "ControlledApproval. Request approval for writes, commands and external effects."
+            "Request approval before writing files, running commands, or triggering external effects."
         }
         AutonomyTier::L2 => {
-            "WorkspaceAuto. Host-authorized workspace writes only. \
-             Request approval for commands and external effects."
+            "Host-authorized workspace writes are permitted. \
+             Request approval before running commands or triggering external effects."
         }
         AutonomyTier::L3 => {
-            "FullAutonomy. Only host-authorized writes and commands. \
-             External effects require approval. Destructive actions, push and setup hooks \
+            "Only host-authorized writes and commands are permitted. \
+             External effects, destructive actions, pushes, and setup hooks \
              require human approval."
         }
     })
@@ -182,9 +185,14 @@ impl Transfer {
             policy_revision: core::Revision::initial(),
             summary: core::StructuredHandoffSummary {
                 goal: self.goal.clone(),
-                constraints: vec![
-                    instruction(db, &SessionSummary::get(db, &t.session_id)?)?.into(),
-                ],
+                constraints: {
+                    let instr = instruction(db, &SessionSummary::get(db, &t.session_id)?)?;
+                    if instr.is_empty() {
+                        vec![]
+                    } else {
+                        vec![instr.into()]
+                    }
+                },
                 open_questions: vec![],
                 change_summary: vec![],
             },

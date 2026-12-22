@@ -1498,3 +1498,1000 @@ fn d59_legacy_tier1_sqlite_auto_upgrades_to_direct_without_approval() -> Test {
     daemon.join().map_err(|_| "join")??;
     result
 }
+
+const D60_CODEX_CAPTURE_PEER: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo 0.177.4; exit 0;;
+login) echo Logged in; exit 0;;
+--help) echo 'app-server'; exit 0;;
+esac
+count_file="$HOME/codex_thread_seq"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/codex_wire.jsonl"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":%s,"result":{"userAgent":"codex-mock"}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      n=1
+      if [ -f "$count_file" ]; then n=$(( $(cat "$count_file") + 1 )); fi
+      printf '%s' "$n" > "$count_file"
+      tid="codex-th-$n"
+      printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      ;;
+    *'"method":"thread/resume"'*)
+      tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      printf '{"id":%s,"result":{"thread":{"id":"%s"}}}\n' "$id" "$tid"
+      ;;
+    *'"method":"turn/start"'*)
+      tid=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
+      printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
+      printf '{"method":"item/agentMessage/delta","params":{"threadId":"%s","turnId":"turn-1","delta":"codex-ok:%s"}}\n' "$tid" "$tid"
+      printf '{"method":"turn/completed","params":{"threadId":"%s","turn":{"id":"turn-1","status":"completed"}}}\n' "$tid"
+      ;;
+  esac
+done
+"#;
+
+const D60_CLAUDE_CAPTURE_PEER: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo 2.1.346; exit 0;;
+auth) echo '{"loggedIn":true}'; exit 0;;
+esac
+{
+  printf '===INVOCATION===\n'
+  for arg in "$@"; do
+    printf 'ARG:%s\n' "$(printf '%s' "$arg" | tr '\n' ' ')"
+  done
+} >> "$HOME/claude_args.log"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/claude_wire.jsonl"
+  echo '{"type":"system","subtype":"init","session_id":"claude-s1"}'
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"claude-ok"}}}'
+  echo '{"type":"result","session_id":"claude-s1","subtype":"success","is_error":false,"result":"claude-ok"}'
+done
+"#;
+
+const D60_AGY_CAPTURE_PEER: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo 1.6.1; exit 0;;
+models) printf 'neon-high\tNeon (High)\nneon-low\tNeon (Low)\n'; exit 0;;
+esac
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/agy_wire.jsonl"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -f "$HOME/agy_no_meta" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      fi
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"availableModes":["plan","default"]}}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-s1","models":{},"modes":{"availableModes":["plan","default"]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+fn d60_tempdir() -> Test<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("hx-d60-")
+        .tempdir_in("/private/tmp")?)
+}
+
+fn d60_install_mocks(home: &Path) -> Test {
+    setup_home_dirs(home)?;
+    fs::create_dir_all(home.join(".codex"))?;
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5.4-codex","priority":1,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]}]}"#,
+    )?;
+    for (name, script) in [
+        ("codex", D60_CODEX_CAPTURE_PEER),
+        ("claude", D60_CLAUDE_CAPTURE_PEER),
+        ("agy", D60_AGY_CAPTURE_PEER),
+    ] {
+        let bin = home.join(".local/bin").join(name);
+        fs::write(&bin, script)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn read_jsonl(path: &Path) -> Test<Vec<serde_json::Value>> {
+    let raw = fs::read_to_string(path)?;
+    let mut frames = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        frames.push(serde_json::from_str(line)?);
+    }
+    Ok(frames)
+}
+
+#[test]
+fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
+    let tmp = d60_tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    d60_install_mocks(&home)?;
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let codex = wait_ready(&mut client, Agent::Codex)?;
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+        let claude = wait_ready(&mut client, Agent::Claude)?;
+
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "D60 Scenario A".into(),
+                shared: true,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: codex.backend_id.clone(),
+                        model_id: "gpt-5.4-codex".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "neon".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: claude.backend_id.clone(),
+                        model_id: "sonnet".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                ],
+            },
+        )?
+        else {
+            return Err("chain".into());
+        };
+        // Legacy placeholder soul simulating an existing DB Bot ("手动建 Bot").
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "手动建 Bot".into(),
+                color_token: "accent".into(),
+                soul_markdown:
+                    "# 手动建 Bot\n\nDescribe this Bot's responsibilities and boundaries.".into(),
+                fallback_chain_id: chain.chain_id,
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("bot".into());
+        };
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("session".into());
+        };
+
+        // 1. Codex Turn 1 ("hi") + Turn 2 ("repeat my last message") on Unbound session.
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "hi".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(codex.backend_id.clone()),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &session.session_id, 1)?;
+        let frames = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let t_start = frames
+            .iter()
+            .find(|f| f["method"] == "thread/start")
+            .ok_or("codex thread/start")?;
+        assert!(t_start["params"].get("baseInstructions").is_none());
+        let dev = t_start["params"]["developerInstructions"]
+            .as_str()
+            .ok_or("developerInstructions")?;
+        assert!(dev.contains("<runtime_info>"));
+        assert!(
+            dev.len().div_ceil(4) <= 150,
+            "runtime_info too large: {dev}"
+        );
+        for forbidden in [
+            "schema_version",
+            "watermark",
+            "reply_slot",
+            "completed_receipts",
+            "Describe this Bot",
+            "ControlledApproval.",
+        ] {
+            assert!(!dev.contains(forbidden), "forbidden {forbidden} in {dev}");
+        }
+        let turn1 = frames
+            .iter()
+            .find(|f| f["method"] == "turn/start")
+            .ok_or("codex turn/start")?;
+        assert_eq!(turn1["params"]["input"][0]["text"], "hi");
+        assert!(turn1["params"].get("additionalContext").is_none());
+
+        // Unbound Turn 2: resume == None, so developerInstructions carries Previous Conversation
+        // while turn/start input stays byte-for-byte pure Turn 2 user text.
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "repeat my last message".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(codex.backend_id),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &session.session_id, 2)?;
+        let frames2 = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let starts: Vec<_> = frames2
+            .iter()
+            .filter(|f| f["method"] == "thread/start")
+            .collect();
+        assert_eq!(starts.len(), 2);
+        let dev2 = starts[1]["params"]["developerInstructions"]
+            .as_str()
+            .ok_or("dev2")?;
+        assert!(dev2.contains("## Previous Conversation"));
+        assert!(dev2.contains("User: hi"));
+        let turns: Vec<_> = frames2
+            .iter()
+            .filter(|f| f["method"] == "turn/start")
+            .collect();
+        assert_eq!(
+            turns[1]["params"]["input"][0]["text"],
+            "repeat my last message"
+        );
+
+        // 2. Agy ACP with _meta.antigravity.systemPrompt.append == true.
+        let A::SessionCreated { session: agy_sess } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("agy session".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: agy_sess.session_id.clone(),
+                text: "hi".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id.clone()),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &agy_sess.session_id, 1)?;
+        let agy_frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        let s_new = agy_frames
+            .iter()
+            .find(|f| f["method"] == "session/new")
+            .ok_or("agy session/new")?;
+        let meta_append = s_new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .ok_or("agy _meta append")?;
+        assert!(meta_append.contains("<runtime_info>"));
+        assert!(!meta_append.contains("Describe this Bot"));
+        let s_prompt = agy_frames
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .ok_or("agy session/prompt")?;
+        assert_eq!(s_prompt["params"]["prompt"][0]["text"], "hi");
+
+        // 3. Agy ACP graceful fallback when _meta.antigravity capability is absent.
+        fs::write(home.join("agy_no_meta"), "")?;
+        let _ = fs::remove_file(home.join("agy_wire.jsonl"));
+        let A::SessionCreated {
+            session: agy_fb_sess,
+        } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("agy fb session".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: agy_fb_sess.session_id.clone(),
+                text: "hi".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &agy_fb_sess.session_id, 1)?;
+        let fb_frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        let fb_new = fb_frames
+            .iter()
+            .find(|f| f["method"] == "session/new")
+            .ok_or("fb session/new")?;
+        assert!(fb_new["params"].get("_meta").is_none());
+        let fb_prompt = fb_frames
+            .iter()
+            .find(|f| f["method"] == "session/prompt")
+            .ok_or("fb session/prompt")?;
+        let fb_text = fb_prompt["params"]["prompt"][0]["text"]
+            .as_str()
+            .ok_or("fb text")?;
+        assert!(fb_text.contains("<runtime_info>") && fb_text.ends_with("\n\n---\n\nhi"));
+        assert!(!fb_text.contains("schema_version"));
+
+        // 4. Claude Turn 1: --append-system-prompt carries <runtime_info>, user frame is pure "hi".
+        let A::SessionCreated {
+            session: claude_sess,
+        } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot { bot_id: bot.bot_id },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("claude session".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: claude_sess.session_id.clone(),
+                text: "hi".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(claude.backend_id),
+                override_model_id: Some("sonnet".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &claude_sess.session_id, 1)?;
+        let claude_args = fs::read_to_string(home.join("claude_args.log"))?;
+        assert!(claude_args.contains("ARG:--append-system-prompt"));
+        assert!(claude_args.contains("<runtime_info>"));
+        assert!(!claude_args.contains("Describe this Bot"));
+        let claude_frames = read_jsonl(&home.join("claude_wire.jsonl"))?;
+        assert_eq!(claude_frames[0]["message"]["content"][0]["text"], "hi");
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+
+#[test]
+fn d60_scenario_b_bound_workspace_resume_kv_cache_and_no_double_agents_md() -> Test {
+    let tmp = d60_tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    d60_install_mocks(&home)?;
+    let ws = d60_tempdir()?;
+    let ws_root = ws.path().canonicalize()?;
+    fs::write(
+        ws_root.join("AGENTS.md"),
+        "# Repo Rules\nUNIQUE_REPO_AGENTS_SENTINEL_D60\n",
+    )?;
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let codex = wait_ready(&mut client, Agent::Codex)?;
+        let claude = wait_ready(&mut client, Agent::Claude)?;
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+        let A::WorkspaceBound { scope } = command(
+            &mut client,
+            C::BindWorkspacePath {
+                raw_path: ws_root.to_string_lossy().into_owned(),
+            },
+        )?
+        else {
+            return Err("bind ws".into());
+        };
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "D60 Scenario B".into(),
+                shared: true,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: codex.backend_id.clone(),
+                        model_id: "gpt-5.4-codex".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: claude.backend_id.clone(),
+                        model_id: "sonnet".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "neon".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                ],
+            },
+        )?
+        else {
+            return Err("chain".into());
+        };
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "Workspace Engineer".into(),
+                color_token: "accent".into(),
+                soul_markdown: "".into(),
+                fallback_chain_id: chain.chain_id,
+                tool_permissions: ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("bot".into());
+        };
+
+        // 1. Codex bound workspace Turn 1 + Turn 2 resume.
+        let A::SessionCreated { session: codex_s } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: scope.clone(),
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("codex session".into());
+        };
+        for (idx, msg) in [(1, "inspect repo"), (2, "follow up")] {
+            command(
+                &mut client,
+                C::SendMessage {
+                    session_id: codex_s.session_id.clone(),
+                    text: msg.into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    override_backend_id: Some(codex.backend_id.clone()),
+                    override_model_id: Some("gpt-5.4-codex".into()),
+                    reply_to: None,
+                    attachment_tokens: vec![],
+                    reply_target: None,
+                    diff_annotations: vec![],
+                },
+            )?;
+            let _ = wait_for_assistant_count(&mut client, &codex_s.session_id, idx)?;
+        }
+        let codex_frames = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let t_start = codex_frames
+            .iter()
+            .find(|f| f["method"] == "thread/start")
+            .ok_or("codex start")?;
+        let dev = t_start["params"]["developerInstructions"]
+            .as_str()
+            .ok_or("codex dev")?;
+        assert!(dev.contains("Request approval before writing files"));
+        assert!(!dev.contains("ControlledApproval."));
+        assert!(
+            !dev.contains("UNIQUE_REPO_AGENTS_SENTINEL_D60"),
+            "native codex must NOT double-inject repo AGENTS.md"
+        );
+        let t_resume = codex_frames
+            .iter()
+            .find(|f| f["method"] == "thread/resume")
+            .ok_or("codex resume")?;
+        assert!(t_resume["params"].get("developerInstructions").is_none());
+        let turns: Vec<_> = codex_frames
+            .iter()
+            .filter(|f| f["method"] == "turn/start")
+            .collect();
+        assert_eq!(turns[0]["params"]["input"][0]["text"], "inspect repo");
+        assert_eq!(turns[1]["params"]["input"][0]["text"], "follow up");
+
+        // 2. Claude bound workspace Turn 1 + Turn 2 --resume (omits --append-system-prompt).
+        let A::SessionCreated { session: claude_s } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: scope.clone(),
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("claude session".into());
+        };
+        for (idx, msg) in [(1, "claude turn 1"), (2, "claude turn 2")] {
+            command(
+                &mut client,
+                C::SendMessage {
+                    session_id: claude_s.session_id.clone(),
+                    text: msg.into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    override_backend_id: Some(claude.backend_id.clone()),
+                    override_model_id: Some("sonnet".into()),
+                    reply_to: None,
+                    attachment_tokens: vec![],
+                    reply_target: None,
+                    diff_annotations: vec![],
+                },
+            )?;
+            let _ = wait_for_assistant_count(&mut client, &claude_s.session_id, idx)?;
+        }
+        let claude_log = fs::read_to_string(home.join("claude_args.log"))?;
+        let invs: Vec<&str> = claude_log.split("===INVOCATION===").skip(1).collect();
+        assert_eq!(invs.len(), 2);
+        assert!(invs[0].contains("ARG:--append-system-prompt"));
+        assert!(!invs[0].contains("UNIQUE_REPO_AGENTS_SENTINEL_D60"));
+        assert!(invs[1].contains("ARG:--resume"));
+        assert!(!invs[1].contains("ARG:--append-system-prompt"));
+        let claude_frames = read_jsonl(&home.join("claude_wire.jsonl"))?;
+        assert_eq!(
+            claude_frames[0]["message"]["content"][0]["text"],
+            "claude turn 1"
+        );
+        assert_eq!(
+            claude_frames[1]["message"]["content"][0]["text"],
+            "claude turn 2"
+        );
+
+        // 3. Agy bound workspace Turn 1 (session/new + _meta) + Turn 2 (session/load without _meta).
+        let A::SessionCreated { session: agy_s } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot { bot_id: bot.bot_id },
+                workspace: scope,
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("agy session".into());
+        };
+        for (idx, msg) in [(1, "agy turn 1"), (2, "agy turn 2")] {
+            command(
+                &mut client,
+                C::SendMessage {
+                    session_id: agy_s.session_id.clone(),
+                    text: msg.into(),
+                    attachments: vec![],
+                    mentions: vec![],
+                    override_backend_id: Some(agy.backend_id.clone()),
+                    override_model_id: Some("neon".into()),
+                    reply_to: None,
+                    attachment_tokens: vec![],
+                    reply_target: None,
+                    diff_annotations: vec![],
+                },
+            )?;
+            let _ = wait_for_assistant_count(&mut client, &agy_s.session_id, idx)?;
+        }
+        let agy_frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        let s_new = agy_frames
+            .iter()
+            .find(|f| f["method"] == "session/new")
+            .ok_or("agy new")?;
+        let meta = s_new["params"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .ok_or("agy meta")?;
+        assert!(!meta.contains("UNIQUE_REPO_AGENTS_SENTINEL_D60"));
+        let s_load = agy_frames
+            .iter()
+            .find(|f| f["method"] == "session/load")
+            .ok_or("agy load")?;
+        assert!(s_load["params"].get("_meta").is_none());
+        let prompts: Vec<_> = agy_frames
+            .iter()
+            .filter(|f| f["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompts[0]["params"]["prompt"][0]["text"], "agy turn 1");
+        assert_eq!(prompts[1]["params"]["prompt"][0]["text"], "agy turn 2");
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+
+#[test]
+fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev() -> Test {
+    let tmp = d60_tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    d60_install_mocks(&home)?;
+    let ws = d60_tempdir()?;
+    let ws_root = ws.path().canonicalize()?;
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let codex = wait_ready(&mut client, Agent::Codex)?;
+        let A::WorkspaceBound { scope } = command(
+            &mut client,
+            C::BindWorkspacePath {
+                raw_path: ws_root.to_string_lossy().into_owned(),
+            },
+        )?
+        else {
+            return Err("bind ws".into());
+        };
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "D60 Scenario C".into(),
+                shared: true,
+                slots: vec![protocol::FallbackSlot {
+                    backend_id: codex.backend_id.clone(),
+                    model_id: "gpt-5.4-codex".into(),
+                    effort: None,
+                    permission_profile: None,
+                    health: protocol::FallbackSlotHealth::Ready,
+                }],
+            },
+        )?
+        else {
+            return Err("chain".into());
+        };
+
+        // 1. UpsertBot accepts empty soul_markdown "", while secret in soul_markdown still fails.
+        let A::BotSaved { bot: empty_bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "Blank Soul Bot".into(),
+                color_token: "accent".into(),
+                soul_markdown: "".into(),
+                fallback_chain_id: chain.chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("empty soul bot".into());
+        };
+        assert_eq!(empty_bot.soul.markdown, "");
+        assert_eq!(
+            command_error(
+                &mut client,
+                C::UpsertBot {
+                    bot_id: None,
+                    display_name: "Secret Soul Bot".into(),
+                    color_token: "accent".into(),
+                    soul_markdown: "sk-proj-synthetic0123456789abcdef012345".into(),
+                    fallback_chain_id: chain.chain_id.clone(),
+                    tool_permissions: ToolPermissionProfile::ReadOnly,
+                    default_workspace_id: None,
+                    capability_overrides: None,
+                    look_around: None,
+                },
+            )?,
+            ErrorCode::SecretRedactionBlocked
+        );
+
+        // 2. Custom Soul + Memory fence <<< >>> + soul_rev scope invalidation.
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "中文助手".into(),
+                color_token: "accent".into(),
+                soul_markdown: "请用简短中文回答".into(),
+                fallback_chain_id: chain.chain_id.clone(),
+                tool_permissions: ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("custom bot".into());
+        };
+        command(
+            &mut client,
+            C::UpsertMemory {
+                memory_id: None,
+                scope: protocol::MemoryScope::BotExperience {
+                    bot_id: bot.bot_id.clone(),
+                },
+                kind: protocol::MemoryKind::Preference,
+                content: "Always cite exact crate paths.".into(),
+                pinned: true,
+            },
+        )?;
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: scope,
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("session".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "hi".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(codex.backend_id.clone()),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs1 = wait_for_assistant_count(&mut client, &session.session_id, 1)?;
+        assert_eq!(msgs1[0].2, "codex-ok:codex-th-1");
+        let frames1 = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let start1 = frames1
+            .iter()
+            .find(|f| f["method"] == "thread/start")
+            .ok_or("start1")?;
+        let dev1 = start1["params"]["developerInstructions"]
+            .as_str()
+            .ok_or("dev1")?;
+        assert!(dev1.contains("请用简短中文回答"));
+        assert!(dev1.contains(hex_core::MEMORY_FENCE_HEADER));
+        assert!(dev1.contains("<<<\nAlways cite exact crate paths.\n>>>"));
+        let turn1 = frames1
+            .iter()
+            .find(|f| f["method"] == "turn/start")
+            .ok_or("turn1")?;
+        assert_eq!(turn1["params"]["input"][0]["text"], "hi");
+
+        // UpdateBotSoul bumps soul_rev -> next turn MUST start a brand new native thread (codex-th-2)!
+        command(
+            &mut client,
+            C::UpdateBotSoul {
+                bot_id: bot.bot_id.clone(),
+                expected_soul_rev: bot.soul.soul_rev,
+                markdown: "请用一句话回复并带编号".into(),
+            },
+        )?;
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: session.session_id.clone(),
+                text: "hi again".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(codex.backend_id.clone()),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let msgs2 = wait_for_assistant_count(&mut client, &session.session_id, 2)?;
+        assert_eq!(
+            msgs2[1].2, "codex-ok:codex-th-2",
+            "soul_rev change must invalidate checkpoint scope and start a new thread"
+        );
+        let frames2 = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let starts: Vec<_> = frames2
+            .iter()
+            .filter(|f| f["method"] == "thread/start")
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(
+            starts[1]["params"]["developerInstructions"]
+                .as_str()
+                .unwrap_or("")
+                .contains("请用一句话回复并带编号")
+        );
+
+        // 3. Group chat: <quoted_room_history> isolates peer bot messages + untrusted diff_annotations.
+        let _ = fs::remove_file(home.join("codex_wire.jsonl"));
+        let A::BotSaved { bot: peer_bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "ReviewerBot".into(),
+                color_token: "accent".into(),
+                soul_markdown: "Review architecture safely.".into(),
+                fallback_chain_id: chain.chain_id,
+                tool_permissions: ToolPermissionProfile::ReadOnly,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("peer bot".into());
+        };
+        let A::GroupSaved { group } = command(
+            &mut client,
+            C::UpsertGroup {
+                group_id: None,
+                display_name: "D60 Squad".into(),
+                color_token: "accent".into(),
+                member_bot_ids: vec![bot.bot_id.clone(), peer_bot.bot_id.clone()],
+                policy: protocol::GroupPolicy {
+                    routing_mode: protocol::GroupRoutingMode::MentionOnly,
+                    max_bot_hops: 1,
+                },
+            },
+        )?
+        else {
+            return Err("group".into());
+        };
+        let A::SessionCreated {
+            session: group_sess,
+        } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::GroupChat {
+                    group_id: group.group_id,
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("group session".into());
+        };
+        // Turn 1: mention bot 1 so it posts a reply to the group room.
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: group_sess.session_id.clone(),
+                text: "bot1 share status".into(),
+                attachments: vec![],
+                mentions: vec![bot.bot_id],
+                override_backend_id: Some(codex.backend_id.clone()),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &group_sess.session_id, 1)?;
+        let _ = fs::remove_file(home.join("codex_wire.jsonl"));
+
+        // Turn 2: mention peer_bot with a diff annotation -> peer_bot sees bot1 inside
+        // <quoted_room_history> and diff annotation strictly in additionalContext kind="untrusted".
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: group_sess.session_id.clone(),
+                text: "peer please audit".into(),
+                attachments: vec![],
+                mentions: vec![peer_bot.bot_id],
+                override_backend_id: Some(codex.backend_id),
+                override_model_id: Some("gpt-5.4-codex".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![protocol::DiffAnnotationRef {
+                    rel_path: "src/lib.rs".into(),
+                    hunk_id: None,
+                    side: protocol::DiffAnnotationSide::New,
+                    start_line: 10,
+                    end_line: 12,
+                    comment: "Check lifetime bound here".into(),
+                }],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &group_sess.session_id, 2)?;
+        let g_frames = read_jsonl(&home.join("codex_wire.jsonl"))?;
+        let g_start = g_frames
+            .iter()
+            .find(|f| f["method"] == "thread/start")
+            .ok_or("group start")?;
+        let g_dev = g_start["params"]["developerInstructions"]
+            .as_str()
+            .ok_or("group dev")?;
+        assert!(!g_dev.contains("Check lifetime bound here"));
+        let g_turn = g_frames
+            .iter()
+            .find(|f| f["method"] == "turn/start")
+            .ok_or("group turn")?;
+        let g_input = g_turn["params"]["input"][0]["text"]
+            .as_str()
+            .ok_or("group input")?;
+        assert!(g_input.starts_with("peer please audit\n\n<quoted_room_history>"));
+        assert!(g_input.contains("[中文助手 (bot)]: codex-ok:"));
+        assert!(g_input.contains("</quoted_room_history>"));
+        let extra = &g_turn["params"]["additionalContext"]["hex_untrusted_01_01"];
+        assert_eq!(extra["kind"], "untrusted");
+        assert_eq!(extra["name"], "diff_annotations");
+        assert!(
+            extra["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Check lifetime bound here")
+        );
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}

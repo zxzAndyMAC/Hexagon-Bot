@@ -65,7 +65,7 @@ fn estimate(text: &str) -> u32 {
     (text.chars().count() as u32).div_ceil(4)
 }
 fn soul(markdown: String, old: Option<&Soul>) -> Result<Soul> {
-    clean_catalog_text(&markdown, 8192, true)?;
+    clean_optional_catalog_text(&markdown, 8192, true)?;
     Ok(Soul {
         estimated_tokens: estimate(&markdown),
         markdown,
