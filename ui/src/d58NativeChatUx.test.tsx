@@ -11,6 +11,8 @@ import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { UnifiedModelPickerPopover } from '@/components/chat/UnifiedModelPickerPopover'
 import { ChatView } from '@/components/views/ChatView'
+import { CreateBotForGroupDialog } from '@/components/bots/CreateBotForGroupDialog'
+import { ComposeAssembleBar } from '@/components/bots/ComposeAssembleBar'
 import { EnginesToolbarAndUpdates } from '@/components/views/EnginesToolbarAndUpdates'
 import { EnginesUsageView } from '@/components/views/EnginesUsageView'
 import { EnginesCatalogTab } from '@/components/engines/EnginesCatalogTab'
@@ -1749,5 +1751,187 @@ describe('D58-8: 7-locale key parity & zero CJK leakage in en/es/fr/pt', () => {
       const leaks = Object.entries(all[loc]).filter(([, v]) => CJK_RE.test(v))
       expect(leaks, `CJK leaks in ${loc}`).toEqual([])
     }
+  })
+})
+
+describe('D60-UI: Clean native prompt — zero placeholder Soul persisted on Bot creation', () => {
+  const PLACEHOLDER_FRAGMENT = "Describe this Bot's responsibilities and boundaries."
+
+  const setTextControlValue = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    const proto =
+      el instanceof HTMLTextAreaElement
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')!.set!
+    setter.call(el, value)
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+
+  it('store.createManualBot dispatches upsert_bot with empty soul_markdown and never writes placeholder copy', async () => {
+    await setupDemoStore('en')
+    const cmdSpy = vi.spyOn(demo, 'command')
+    let created: Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['createManualBot']>> = null
+    await act(async () => {
+      created = await useAppStore.getState().createManualBot('手动建 Bot')
+    })
+
+    const upsertCall = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_bot').pop()?.[0]
+    expect(upsertCall).toBeDefined()
+    expect(upsertCall?.op === 'upsert_bot' ? upsertCall.soul_markdown : null).toBe('')
+    expect(upsertCall?.op === 'upsert_bot' ? upsertCall.soul_markdown : '').not.toContain(PLACEHOLDER_FRAGMENT)
+    expect(created).not.toBeNull()
+    expect(created!.soul.markdown).toBe('')
+    expect(created!.soul.markdown).not.toContain(PLACEHOLDER_FRAGMENT)
+    cmdSpy.mockRestore()
+  })
+
+  it('CreateBotForGroupDialog sends empty soul_markdown when blank and preserves explicit user Soul verbatim', async () => {
+    await setupDemoStore('en')
+    const group = useAppStore.getState().groups[0]!
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // 1. Blank / whitespace-only Soul: placeholder guidance intact, submit enabled, dispatches soul_markdown: ''
+    const onOpenChangeBlank = vi.fn()
+    await mountNode(<CreateBotForGroupDialog open group={group} onOpenChange={onOpenChangeBlank} />)
+
+    const soulAreaBlank = document.querySelector<HTMLTextAreaElement>('[data-create-group-bot-soul]')!
+    const submitBtnBlank = document.querySelector<HTMLButtonElement>('[data-create-group-bot-submit]')!
+    expect(soulAreaBlank).not.toBeNull()
+    expect(soulAreaBlank.placeholder.trim().length).toBeGreaterThan(0)
+    expect(submitBtnBlank.disabled).toBe(false)
+
+    await act(async () => {
+      setTextControlValue(soulAreaBlank, '   \n  ')
+    })
+    await act(async () => {
+      submitBtnBlank.click()
+    })
+
+    const blankUpsert = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_bot').pop()?.[0]
+    expect(blankUpsert).toBeDefined()
+    expect(blankUpsert?.op === 'upsert_bot' ? blankUpsert.soul_markdown : null).toBe('')
+    expect(blankUpsert?.op === 'upsert_bot' ? blankUpsert.soul_markdown : '').not.toContain(PLACEHOLDER_FRAGMENT)
+    expect(onOpenChangeBlank).toHaveBeenCalledWith(false)
+
+    // 2. Explicit custom Soul text: preserved verbatim
+    const updatedGroup = useAppStore.getState().groups.find((g) => g.group_id === group.group_id) ?? group
+    const onOpenChangeCustom = vi.fn()
+    await mountNode(<CreateBotForGroupDialog open group={updatedGroup} onOpenChange={onOpenChangeCustom} />)
+
+    const soulAreaCustom = document.querySelector<HTMLTextAreaElement>('[data-create-group-bot-soul]')!
+    const submitBtnCustom = document.querySelector<HTMLButtonElement>('[data-create-group-bot-submit]')!
+    await act(async () => {
+      setTextControlValue(soulAreaCustom, '请用简短中文回答')
+    })
+    await act(async () => {
+      submitBtnCustom.click()
+    })
+
+    const customUpsert = cmdSpy.mock.calls.filter(([req]) => req.op === 'upsert_bot').pop()?.[0]
+    expect(customUpsert).toBeDefined()
+    expect(customUpsert?.op === 'upsert_bot' ? customUpsert.soul_markdown : null).toBe('请用简短中文回答')
+    expect(onOpenChangeCustom).toHaveBeenCalledWith(false)
+    cmdSpy.mockRestore()
+  })
+
+  it('ComposeAssembleBar creates default member with empty soul_markdown and preserves explicit user-edited Soul verbatim', async () => {
+    await setupDemoStore('en')
+    const baseBackend = useAppStore.getState().backends[0]!
+    const baseModel = baseBackend.available_models[0] ?? 'default'
+    const makeDraft = (draftId: string) => ({
+      draft_id: draftId,
+      kind: 'bot' as const,
+      rationale: 'D60 clean soul test',
+      ready_backend_count: 1,
+      complete: true,
+      group: null,
+      bots: [
+        {
+          temp_id: 'tmp-bot-1',
+          display_name: 'Primary Bot',
+          color_token: 'c1',
+          soul_markdown: 'Existing explicit soul',
+          tool_permissions: { kind: 'standard_workspace' as const },
+          recommended_slots: [
+            {
+              backend_id: baseBackend.backend_id,
+              model_id: baseModel,
+              effort: null,
+              permission_profile: null,
+              health: { kind: 'ready' as const },
+            },
+          ],
+        },
+      ],
+    })
+
+    const cmdSpy = vi.spyOn(demo, 'command')
+
+    // 1. Default added member keeps empty soul_markdown on draft & persisted bot
+    await act(async () => {
+      useAppStore.setState({ composeDraft: makeDraft('draft-d60-empty') })
+    })
+    const el1 = await mountNode(<ComposeAssembleBar />)
+    await act(async () => {
+      el1.querySelector<HTMLButtonElement>('[data-compose-add-member]')!.click()
+    })
+
+    const addedDraft = useAppStore.getState().composeDraft?.bots[1]
+    expect(addedDraft).toBeDefined()
+    expect(addedDraft!.soul_markdown).toBe('')
+    expect(addedDraft!.soul_markdown).not.toContain(PLACEHOLDER_FRAGMENT)
+    expect(addedDraft!.soul_markdown).not.toContain("Describe this specialist's focus")
+
+    const draftSoulInput1 = el1.querySelector<HTMLTextAreaElement>('[data-compose-draft-soul]')!
+    expect(draftSoulInput1.value).toBe('')
+    expect(draftSoulInput1.placeholder.trim().length).toBeGreaterThan(0)
+
+    await act(async () => {
+      el1.querySelector<HTMLButtonElement>('[data-compose-confirm]')!.click()
+    })
+
+    const confirmEmpty = cmdSpy.mock.calls.filter(([req]) => req.op === 'confirm_compose_draft').pop()?.[0]
+    expect(confirmEmpty).toBeDefined()
+    if (confirmEmpty?.op === 'confirm_compose_draft') {
+      expect(confirmEmpty.request.edited_draft.bots[1].soul_markdown).toBe('')
+    }
+    const createdEmptyBot = useAppStore
+      .getState()
+      .bots.find((b) => b.display_name === addedDraft!.display_name)
+    expect(createdEmptyBot).toBeDefined()
+    expect(createdEmptyBot!.soul.markdown).toBe('')
+
+    // 2. Explicit user-edited Soul on added member is preserved verbatim
+    await act(async () => {
+      useAppStore.setState({ composeDraft: makeDraft('draft-d60-custom') })
+    })
+    const el2 = await mountNode(<ComposeAssembleBar />)
+    await act(async () => {
+      el2.querySelector<HTMLButtonElement>('[data-compose-add-member]')!.click()
+    })
+    const draftSoulInput2 = el2.querySelector<HTMLTextAreaElement>('[data-compose-draft-soul]')!
+    await act(async () => {
+      setTextControlValue(draftSoulInput2, '请用简短中文回答')
+    })
+    expect(useAppStore.getState().composeDraft?.bots[1]?.soul_markdown).toBe('请用简短中文回答')
+
+    await act(async () => {
+      el2.querySelector<HTMLButtonElement>('[data-compose-confirm]')!.click()
+    })
+
+    const confirmCustom = cmdSpy.mock.calls.filter(([req]) => req.op === 'confirm_compose_draft').pop()?.[0]
+    expect(confirmCustom).toBeDefined()
+    if (confirmCustom?.op === 'confirm_compose_draft') {
+      expect(confirmCustom.request.edited_draft.bots[1].soul_markdown).toBe('请用简短中文回答')
+    }
+    const createdCustomBot = useAppStore
+      .getState()
+      .bots.filter((b) => b.soul.markdown === '请用简短中文回答')
+    expect(createdCustomBot.length).toBeGreaterThanOrEqual(1)
+
+    await act(async () => {
+      useAppStore.setState({ composeDraft: null })
+    })
+    cmdSpy.mockRestore()
   })
 })

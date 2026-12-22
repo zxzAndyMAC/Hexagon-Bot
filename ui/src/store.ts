@@ -2855,7 +2855,7 @@ export const useAppStore = create<AppState>((set, get) => {
         bot_id: null,
         display_name: trimmedName,
         color_token: 'c5',
-        soul_markdown: `# ${trimmedName}\n\nDescribe this Bot's responsibilities and boundaries.`,
+        soul_markdown: '',
         fallback_chain_id: chainId,
         tool_permissions: { kind: 'standard_workspace' },
       })

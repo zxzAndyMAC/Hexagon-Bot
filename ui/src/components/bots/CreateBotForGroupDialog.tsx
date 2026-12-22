@@ -138,14 +138,14 @@ export function CreateBotForGroupDialog({
         throw new Error('Failed to create dedicated fallback chain')
       }
 
-      const finalSoul = soul.trim() || `# ${trimmedName}\n\nDescribe this Bot's responsibilities and boundaries.`
+      const trimmedSoul = soul.trim()
       // Strictly valid protocol fields only (zero unknown keys on `upsert_bot`).
       const botRes = await client.command({
         op: 'upsert_bot',
         bot_id: null,
         display_name: trimmedName,
         color_token: 'c5',
-        soul_markdown: finalSoul,
+        soul_markdown: trimmedSoul,
         fallback_chain_id: chainRes.chain.chain_id,
         tool_permissions: { kind: 'standard_workspace' },
       })
