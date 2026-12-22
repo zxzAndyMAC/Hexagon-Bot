@@ -18,7 +18,12 @@ import type { AgentBackendStatus, MidTurnSwitchPolicy, ModelDescriptor } from '@
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { formatEffortCapsuleLabel, normalizeReasoningEffort, resolveVendorReasoning } from '@/lib/vendorReasoning'
 import { ProviderIcon } from '@/components/ProviderIcon'
-import { computeCascaderPortalStyle, isBackendReady, normalizeBackendModels } from './routeCascaderHelpers'
+import {
+  computeCascaderPortalStyle,
+  isBackendReady,
+  isDemoBackend,
+  normalizeBackendModels,
+} from './routeCascaderHelpers'
 import { RouteCascaderColumns } from './RouteCascaderColumns'
 
 export interface RouteTargetSelection {
@@ -42,6 +47,8 @@ export interface RouteTargetCascaderProps {
   onOpenChange?: (open: boolean) => void
   onCloseAutoFocus?: (e: Event) => void
   onOpenSettingsProviders?: () => void
+  onOpenSettingsPermissions?: () => void
+  onOpenEngines?: () => void
   ariaLabel?: string
   triggerDataAttrs?: Record<string, string | boolean | undefined>
   popoverDataSlot?: string
@@ -63,6 +70,8 @@ export function RouteTargetCascader({
   onOpenChange,
   onCloseAutoFocus,
   onOpenSettingsProviders,
+  onOpenSettingsPermissions,
+  onOpenEngines,
   ariaLabel,
   triggerDataAttrs,
   popoverDataSlot = 'route-target-cascader-popover',
@@ -93,18 +102,20 @@ export function RouteTargetCascader({
     [isControlled, onOpenChange, onCloseAutoFocus],
   )
 
-  const readyBackends = useMemo(() => {
-    const ready = backends.filter(isBackendReady)
-    return ready.length > 0 ? ready : backends
-  }, [backends])
+  const demoBackends = useMemo(() => backends.filter(isDemoBackend), [backends])
+  const realBackends = useMemo(() => backends.filter((b) => !isDemoBackend(b)), [backends])
+  const readyBackends = useMemo(() => realBackends.filter(isBackendReady), [realBackends])
   const unavailableBackends = useMemo(() => {
     const readyIds = new Set(readyBackends.map((b) => b.backend_id))
-    return backends.filter((b) => !readyIds.has(b.backend_id))
-  }, [backends, readyBackends])
+    return realBackends.filter((b) => !readyIds.has(b.backend_id))
+  }, [realBackends, readyBackends])
 
   const cliAgents = useMemo(() => readyBackends.filter((b) => b.kind === 'cli' || b.kind === 'acp'), [readyBackends])
   const directAgents = useMemo(() => readyBackends.filter((b) => b.kind === 'direct_llm'), [readyBackends])
-  const orderedAgents = useMemo(() => [...cliAgents, ...directAgents], [cliAgents, directAgents])
+  const orderedAgents = useMemo(() => {
+    const primary = [...cliAgents, ...directAgents, ...demoBackends]
+    return primary.length > 0 ? primary : backends
+  }, [cliAgents, directAgents, demoBackends, backends])
 
   const activeBackend = useMemo(
     () => backends.find((b) => b.backend_id === backendId) ?? orderedAgents[0] ?? null,
@@ -203,7 +214,7 @@ export function RouteTargetCascader({
 
   useLayoutEffect(() => {
     if (!open) return
-    setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 340, align))
+    setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 360, align))
   }, [open, align])
 
   useEffect(() => {
@@ -270,7 +281,7 @@ export function RouteTargetCascader({
     }
     const onScrollOrResize = (e: Event) => {
       if (e.type === 'scroll' && portalRef.current?.contains(e.target as Node)) return
-      setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 340, align))
+      setPortalStyle(computeCascaderPortalStyle(triggerRef.current, 600, 360, align))
     }
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('mousedown', onPointerDown)
@@ -388,6 +399,7 @@ export function RouteTargetCascader({
               cliAgents={cliAgents}
               directAgents={directAgents}
               unavailableBackends={unavailableBackends}
+              demoBackends={demoBackends}
               backendId={backendId}
               modelId={modelId}
               previewAgent={previewAgent}
@@ -406,6 +418,8 @@ export function RouteTargetCascader({
               resolveEffortFor={resolveEffortFor}
               onCommit={commitSelection}
               onOpenSettingsProviders={onOpenSettingsProviders}
+              onOpenSettingsPermissions={onOpenSettingsPermissions}
+              onOpenEngines={onOpenEngines}
               onClosePopover={() => setOpen(false, false)}
             />
           </div>,

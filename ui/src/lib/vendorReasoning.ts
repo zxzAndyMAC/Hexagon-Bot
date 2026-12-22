@@ -59,9 +59,9 @@ const LEVEL_LABELS: Record<string, { label: string; shortLabel: string; detail?:
   dynamic: { label: 'Dynamic', shortLabel: 'Dyn' },
 }
 
-function parseWireEffortLevel(raw: string): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | null {
+function parseWireEffortLevel(raw: string): 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | null {
   const s = raw.trim().toLowerCase()
-  if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high') return s
+  if (s === 'minimal' || s === 'low' || s === 'medium' || s === 'high' || s === 'max') return s
   return s === 'xhigh' || s === 'x-high' || s === 'very_high' ? 'xhigh' : null
 }
 
@@ -110,7 +110,8 @@ function formatProtocolLevel(value: string, family: VendorReasoningFamily): Vend
       low: { value, label: 'Low (4K)', shortLabel: '4K', detail: '4K' },
       medium: { value, label: 'Medium (16K)', shortLabel: '16K', detail: '16K' },
       high: { value, label: 'High (32K)', shortLabel: '32K', detail: '32K' },
-      max: { value, label: 'Max (64K)', shortLabel: '64K', detail: '64K' },
+      xhigh: { value, label: 'Extra High', shortLabel: 'xHigh' },
+      max: { value, label: 'Max (64K)', shortLabel: 'Max', detail: '64K' },
     }
     if (map[lower]) return map[lower]
   }

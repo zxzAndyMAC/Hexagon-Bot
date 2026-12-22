@@ -14,11 +14,12 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import {
   authStateLabel,
+  effectiveDispatchReadiness,
   fmtTime,
   installStateLabel,
-  primaryBadgeMeta,
   protocolStateLabel,
   quotaBarToneClass,
+  readinessBadgeMeta,
   subBadgeMeta,
 } from './enginesHelpers'
 import { HexCliStatusCard } from './HexCliStatusCard'
@@ -35,6 +36,7 @@ export function EnginesCatalogTab({
   const probeAllBackends = useAppStore((s) => s.probeAllBackends)
   const usageReport = useAppStore((s) => s.usageReport)
   const enginesViewMode = useAppStore((s) => s.enginesViewMode)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
 
   const [expandedDiagnostics, setExpandedDiagnostics] = useState<Record<string, boolean>>({})
 
@@ -77,12 +79,15 @@ export function EnginesCatalogTab({
         data-slot="backend-grid"
       >
         {filteredBackends.map((b) => {
-          const pMeta = primaryBadgeMeta(b.ui_status.primary, t)
+          const readiness = effectiveDispatchReadiness(b)
+          const rMeta = readinessBadgeMeta(b, t)
+          const needsRelaySetup = readiness === 'needs_direct_or_relay'
           const quotaEst = b.quota?.source === 'estimated'
           const avgSpeed = speedByBackend.get(b.backend_id) ?? null
           const diagOpen = Boolean(expandedDiagnostics[b.backend_id])
-          const primaryActionLabel =
-            b.ui_status.primary === 'not_installed'
+          const primaryActionLabel = needsRelaySetup
+            ? t('engines.actionConfigureRelay')
+            : b.ui_status.primary === 'not_installed'
               ? t('engines.actionInstall')
               : b.ui_status.primary === 'unauthenticated'
                 ? b.kind === 'direct_llm'
@@ -90,7 +95,9 @@ export function EnginesCatalogTab({
                   : t('engines.actionLogin')
                 : t('engines.actionGuide')
           const primaryActionVariant =
-            b.ui_status.primary === 'not_installed' || b.ui_status.primary === 'unauthenticated'
+            needsRelaySetup ||
+            b.ui_status.primary === 'not_installed' ||
+            b.ui_status.primary === 'unauthenticated'
               ? 'primary'
               : 'default'
 
@@ -99,6 +106,7 @@ export function EnginesCatalogTab({
               key={b.backend_id}
               data-backend-card={b.backend_id}
               data-primary-state={b.ui_status.primary}
+              data-dispatch-readiness={readiness}
               className="flex flex-col"
             >
               <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
@@ -106,10 +114,28 @@ export function EnginesCatalogTab({
                   <ProviderIcon iconKey={iconKeyForBackendStatus(b)} size={28} />
                   <CardTitle className="truncate">{b.display_name}</CardTitle>
                 </div>
-                <Badge variant="neutral" data-engine-status-pill>
-                  <Dot tone={pMeta.dot} />
-                  {pMeta.label}
-                </Badge>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Badge variant="neutral" data-engine-status-pill>
+                    {rMeta.hollow ? (
+                      <span
+                        aria-hidden="true"
+                        data-readiness-dot="hollow"
+                        className="inline-block size-[6px] shrink-0 rounded-full border border-ink-3 bg-transparent"
+                      />
+                    ) : (
+                      <Dot
+                        tone={rMeta.dot}
+                        data-readiness-dot={rMeta.dot === 'on' ? 'ready' : rMeta.dot}
+                      />
+                    )}
+                    <span>{rMeta.label}</span>
+                  </Badge>
+                  {rMeta.microBadge && !rMeta.hollow && (
+                    <Badge variant="line" data-engine-mode-badge={readiness}>
+                      {rMeta.microBadge}
+                    </Badge>
+                  )}
+                </div>
               </CardHeader>
 
               <CardContent className="flex flex-1 flex-col gap-3 pt-0">
@@ -172,7 +198,9 @@ export function EnginesCatalogTab({
                         size="xs"
                         variant={primaryActionVariant}
                         data-open-guide-btn={b.backend_id}
-                        onClick={() => onOpenGuide(b)}
+                        onClick={() =>
+                          needsRelaySetup ? openSettingsOnTab('permissions') : onOpenGuide(b)
+                        }
                       >
                         {primaryActionLabel}
                       </Button>

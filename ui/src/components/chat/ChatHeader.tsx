@@ -11,7 +11,6 @@ import {
   ExternalLink,
   GitBranch,
   LayoutGrid,
-  PanelRightClose,
   PanelRightOpen,
   Pencil,
   RectangleHorizontal,
@@ -22,7 +21,6 @@ import { useAppStore } from '@/store'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import type { SplitLayoutMode } from '@/stores/splitPaneSlice'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
-import { bindingFor, formatBinding } from '@/keymap'
 import { isMacDesktopTauri } from '@/transport'
 import type { BoundWorkspaceScope } from '@/lib/workspaceScope'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
@@ -390,21 +388,17 @@ export function ChatHeader({
           <SplitIcon className="size-3.5" />
         </button>
 
-        <button
-          type="button"
-          data-workbench-toggle-btn
-          aria-label={t('workbench.toggleRight')}
-          title={`${t('workbench.toggleRight')} · ${formatBinding(bindingFor('toggleBrowserSidecar'))}`}
-          onClick={toggleBrowserSidecar}
-          className={[
-            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
-            sidecarOpen
-              ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
-              : 'text-ink-2 hover:bg-hover hover:text-ink',
-          ].join(' ')}
-        >
-          {sidecarOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-        </button>
+        {!sidecarOpen && (
+          <IconButton
+            data-workbench-toggle-btn
+            label={t('workbench.expandRight')}
+            action="toggleBrowserSidecar"
+            onClick={toggleBrowserSidecar}
+            className="rounded-[7px]"
+          >
+            <PanelRightOpen className="size-[15px]" />
+          </IconButton>
+        )}
       </div>
 
       {splitMenuOpen &&

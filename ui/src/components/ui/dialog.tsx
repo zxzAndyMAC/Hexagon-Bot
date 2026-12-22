@@ -13,7 +13,42 @@ import { modalClass, overlayClass } from "@/components/ui/dialogStyles"
 
 const Dialog = DialogPrimitive.Root
 const DialogTrigger = DialogPrimitive.Trigger
-const DialogClose = DialogPrimitive.Close
+
+function DialogClose(props: React.ComponentProps<typeof DialogPrimitive.Close>) {
+  return <DialogPrimitive.Close data-dialog-close="true" {...props} />
+}
+
+const DIALOG_FOCUSABLE_SELECTOR = [
+  'input:not([disabled]):not([type="hidden"])',
+  'textarea:not([disabled])',
+  '[role="tab"]:not([aria-disabled="true"])',
+  '[role="radio"]:not([aria-disabled="true"])',
+  'button:not([disabled]):not([aria-disabled="true"])',
+  'a[href]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function isDialogCloseControl(el: HTMLElement): boolean {
+  if (el.hasAttribute('data-dialog-close') || el.closest('[data-dialog-close]')) return true
+  if (el.getAttribute('data-slot') === 'icon-button' && el.closest('[data-slot="dialog-header"]')) {
+    return true
+  }
+  return false
+}
+
+function focusInitialDialogTarget(contentEl: HTMLElement | null): void {
+  if (!contentEl) return
+  const candidates = Array.from(contentEl.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE_SELECTOR)).filter(
+    (el) =>
+      !isDialogCloseControl(el) &&
+      el.tabIndex >= 0 &&
+      !el.hidden &&
+      !el.closest('[hidden], [inert], [aria-hidden="true"]'),
+  )
+  const bodyCandidate = candidates.find((el) => !el.closest('[data-slot="dialog-header"]'))
+  const target = bodyCandidate ?? candidates[0] ?? contentEl
+  target.focus({ preventScroll: true })
+}
 
 // W5/I03 golden journey: a closed command palette kept its wrapper mounted
 // and silently intercepted every workbench approval. Bind to portal content;
@@ -41,6 +76,8 @@ function DialogContent({
   busy = false,
   container,
   children,
+  tabIndex,
+  onOpenAutoFocus,
   onEscapeKeyDown,
   onPointerDownOutside,
   onInteractOutside,
@@ -58,8 +95,15 @@ function DialogContent({
       <DialogPrimitive.Overlay data-slot="dialog-overlay" className={overlayClass} />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        tabIndex={tabIndex ?? -1}
         aria-busy={busy || undefined}
         className={cn(modalClass, className)}
+        onOpenAutoFocus={(e) => {
+          onOpenAutoFocus?.(e)
+          if (e.defaultPrevented) return
+          e.preventDefault()
+          focusInitialDialogTarget(e.currentTarget as HTMLElement | null)
+        }}
         onEscapeKeyDown={guardBusy(busy, onEscapeKeyDown)}
         onPointerDownOutside={(e) => {
           if (isInsideFloatingMenu(e as Event & { detail?: { originalEvent?: Event } })) {

@@ -2,8 +2,232 @@
 // into clear, actionable, localized plain-language messages across all 7 locales.
 // Never exposes raw Rust/wire enum names (e.g. ValidationFailed, Unauthorized, SharedCheckout,
 // unknown_side_effect_in_flight) in user-facing Toast text.
-import type { ProtocolError } from '@hexagon/protocol-ts'
+import type {
+  AgentBackendStatus,
+  ErrorCode,
+  ErrorRecoveryAction,
+  ProtocolError,
+} from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+
+export type StructuredErrorCategory =
+  | 'tier1_native_blocked'
+  | 'cli_unauthenticated'
+  | 'workspace_required'
+  | 'backend_transient'
+  | 'generic'
+
+export type StructuredErrorActionKind =
+  | 'open_permissions_settings'
+  | 'open_providers_settings'
+  | 'open_engines_usage'
+  | 'bind_workspace'
+  | 'retry_last_turn'
+  | 'switch_backend'
+  | 'inspect_unknown_side_effect'
+
+export interface StructuredErrorAction {
+  kind: StructuredErrorActionKind
+  label: string
+  turnId?: string
+}
+
+export interface StructuredErrorModel {
+  category: StructuredErrorCategory
+  title: string
+  reason: string
+  primaryAction: StructuredErrorAction | null
+  secondaryAction: StructuredErrorAction | null
+  rawCode: string | null
+  rawDetails: string | null
+}
+
+const BARE_ENUM_RE =
+  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized)$/i
+
+function lookupEngineLabel(
+  rawId: string | null | undefined,
+  backends?: AgentBackendStatus[],
+): string {
+  const cleaned = (rawId ?? '').trim()
+  if (!cleaned || BARE_ENUM_RE.test(cleaned)) {
+    return i18n.t('chat.structuredErrors.defaultEngine')
+  }
+  const matched = backends?.find(
+    (b) =>
+      b.backend_id.toLowerCase() === cleaned.toLowerCase() ||
+      b.brand_key?.toLowerCase() === cleaned.toLowerCase() ||
+      b.display_name.toLowerCase() === cleaned.toLowerCase(),
+  )
+  return matched?.display_name ?? cleaned
+}
+
+function lookupModelLabel(
+  rawModel: string | null | undefined,
+  rawEngine: string | null | undefined,
+  backends?: AgentBackendStatus[],
+): string {
+  const modelClean = (rawModel ?? '').trim()
+  if (modelClean && !BARE_ENUM_RE.test(modelClean)) {
+    for (const b of backends ?? []) {
+      const desc = b.model_descriptors?.find((m) => m.id === modelClean)
+      if (desc?.display_name) return desc.display_name
+    }
+    return modelClean
+  }
+  if (rawEngine) return lookupEngineLabel(rawEngine, backends)
+  return i18n.t('chat.structuredErrors.defaultModel')
+}
+
+export function isStructuredSystemNoticeError(
+  code?: string | null,
+  message?: string | null,
+): boolean {
+  if (code != null && String(code).trim().length > 0) return true
+  const msg = (message ?? '').trim()
+  if (!msg) return false
+  if (/^(?:tier1_native_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg)) {
+    return true
+  }
+  return BARE_ENUM_RE.test(msg)
+}
+
+export function parseStructuredChatError(input: {
+  code?: ErrorCode | string | null
+  message?: string | null
+  details?: string | null
+  recovery_action?: ErrorRecoveryAction | null
+  backends?: AgentBackendStatus[]
+}): StructuredErrorModel {
+  const code = input.code ? String(input.code) : null
+  const message = (input.message ?? '').trim()
+  const details = (input.details ?? '').trim()
+  const combined = `${message} ${details}`.trim()
+  const action = input.recovery_action ?? null
+  const rawDetails = [details, message && message !== details ? message : null]
+    .filter(Boolean)
+    .join('\n') || null
+
+  const tier1Match = /tier1_native_blocked(?::([^\s:,;]+))?/i.exec(combined)
+  if (action?.kind === 'open_permissions_settings' || tier1Match) {
+    const engine = lookupEngineLabel(tier1Match?.[1], input.backends)
+    return {
+      category: 'tier1_native_blocked',
+      title: i18n.t('chat.structuredErrors.tier1BlockedTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.tier1BlockedDesc'),
+      primaryAction: {
+        kind: 'open_permissions_settings',
+        label: i18n.t('chat.structuredErrors.actionEnableDirect'),
+      },
+      secondaryAction: {
+        kind: 'open_providers_settings',
+        label: i18n.t('chat.structuredErrors.actionBindRelay'),
+      },
+      rawCode: code ?? 'policy_hard_refusal',
+      rawDetails,
+    }
+  }
+
+  const unauthMatch = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(combined)
+  if (action?.kind === 'reauthenticate' || code === 'auth_expired' || unauthMatch) {
+    const engineId =
+      action?.kind === 'reauthenticate' ? action.backend_id : unauthMatch?.[1]
+    const engine = lookupEngineLabel(engineId, input.backends)
+    return {
+      category: 'cli_unauthenticated',
+      title: i18n.t('chat.structuredErrors.unauthTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.unauthDesc'),
+      primaryAction: {
+        kind: 'open_engines_usage',
+        label: i18n.t('chat.structuredErrors.actionGoLogin'),
+      },
+      secondaryAction: null,
+      rawCode: code ?? 'auth_expired',
+      rawDetails,
+    }
+  }
+
+  const wsMatch = /workspace_required(?::([^\s:,;]+))?/i.exec(combined)
+  if (action?.kind === 'bind_workspace' || code === 'unbound_workspace_memory_denied' || wsMatch) {
+    return {
+      category: 'workspace_required',
+      title: i18n.t('chat.structuredErrors.workspaceRequiredTitle'),
+      reason: i18n.t('chat.structuredErrors.workspaceRequiredDesc'),
+      primaryAction: {
+        kind: 'bind_workspace',
+        label: i18n.t('chat.structuredErrors.actionPickWorkspace'),
+      },
+      secondaryAction: null,
+      rawCode: code ?? 'policy_hard_refusal',
+      rawDetails,
+    }
+  }
+
+  const transientMatch = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(combined)
+  if (
+    action?.kind === 'switch_backend' ||
+    code === 'backend_unavailable' ||
+    transientMatch ||
+    /^BackendUnavailable$/i.test(message)
+  ) {
+    const model = lookupModelLabel(transientMatch?.[2], transientMatch?.[1], input.backends)
+    return {
+      category: 'backend_transient',
+      title: i18n.t('chat.structuredErrors.transientTitle', { model }),
+      reason: i18n.t('chat.structuredErrors.transientDesc'),
+      primaryAction: {
+        kind: 'retry_last_turn',
+        label: i18n.t('common.retry'),
+      },
+      secondaryAction: {
+        kind: 'switch_backend',
+        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+      },
+      rawCode: code ?? 'backend_unavailable',
+      rawDetails,
+    }
+  }
+
+  const normalizedMsg =
+    message && !BARE_ENUM_RE.test(message)
+      ? message
+      : formatProtocolErrorMessage({
+          code: (code as ErrorCode) ?? 'internal',
+          message,
+          details: details || null,
+          retryable: false,
+          recovery_action: action ?? { kind: 'none' },
+        })
+
+  let primaryAction: StructuredErrorAction | null = null
+  if (action?.kind === 'inspect_unknown_side_effect') {
+    primaryAction = {
+      kind: 'inspect_unknown_side_effect',
+      label: i18n.t('chat.errorInspectUnknown'),
+      turnId: action.turn_id,
+    }
+  } else if (action?.kind === 'open_engine_center') {
+    primaryAction = {
+      kind: 'open_engines_usage',
+      label: i18n.t('chat.errorOpenEngineCenter'),
+    }
+  } else if (action?.kind === 'request_os_permission') {
+    primaryAction = {
+      kind: 'open_permissions_settings',
+      label: i18n.t('chat.errorRequestPermission'),
+    }
+  }
+
+  return {
+    category: 'generic',
+    title: normalizedMsg,
+    reason: code === 'policy_hard_refusal' ? i18n.t('errors.policyHardRefusal') : '',
+    primaryAction,
+    secondaryAction: null,
+    rawCode: code,
+    rawDetails,
+  }
+}
 
 /**
  * Maps a structured `ProtocolError` to a localized plain-language message suitable for Toasts.
@@ -13,6 +237,28 @@ import i18n from '@/i18n'
  */
 export function formatProtocolErrorMessage(error: ProtocolError): string {
   const raw = `${error.message ?? ''} ${error.details ?? ''}`
+
+  if (/tier1_native_blocked/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
+    const m = /tier1_native_blocked(?::([^\s:,;]+))?/i.exec(raw)
+    return i18n.t('chat.structuredErrors.tier1BlockedTitle', {
+      engine: lookupEngineLabel(m?.[1]),
+    })
+  }
+  if (/cli_unauthenticated/i.test(raw)) {
+    const m = /cli_unauthenticated(?::([^\s:,;]+))?/i.exec(raw)
+    return i18n.t('chat.structuredErrors.unauthTitle', {
+      engine: lookupEngineLabel(m?.[1]),
+    })
+  }
+  if (/workspace_required/i.test(raw) || error.recovery_action?.kind === 'bind_workspace') {
+    return i18n.t('chat.structuredErrors.workspaceRequiredTitle')
+  }
+  if (/backend_transient/i.test(raw)) {
+    const m = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(raw)
+    return i18n.t('chat.structuredErrors.transientTitle', {
+      model: lookupModelLabel(m?.[2], m?.[1]),
+    })
+  }
 
   // Specific actionable patterns (checked before generic code fallbacks, while NEVER
   // misclassifying a genuine `unauthorized` error as a shared-checkout protection message).

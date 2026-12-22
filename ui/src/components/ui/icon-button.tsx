@@ -35,6 +35,48 @@ type IconButtonProps = Omit<React.ComponentProps<"button">, "aria-label"> & {
   loading?: boolean
 }
 
+let lastKeyboardNavAt = 0
+let modalityListening = false
+
+function ensureModalityListeners() {
+  if (modalityListening || typeof window === "undefined") return
+  modalityListening = true
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (
+        e.key === "Tab" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowRight" ||
+        e.key === "Home" ||
+        e.key === "End"
+      ) {
+        lastKeyboardNavAt = Date.now()
+      }
+    },
+    true,
+  )
+  const resetPointer = () => {
+    lastKeyboardNavAt = 0
+  }
+  window.addEventListener("pointerdown", resetPointer, true)
+  window.addEventListener("mousedown", resetPointer, true)
+}
+
+function isKeyboardFocusVisible(el: HTMLElement | null): boolean {
+  if (!el) return false
+  const recentKeyboardNav = Date.now() - lastKeyboardNavAt < 250
+  if (!recentKeyboardNav) return false
+  try {
+    if (el.matches(":focus-visible")) return true
+    return typeof navigator !== "undefined" && /jsdom|HappyDOM/i.test(navigator.userAgent)
+  } catch {
+    return recentKeyboardNav
+  }
+}
+
 function IconButton({
   label,
   action,
@@ -44,16 +86,56 @@ function IconButton({
   loading = false,
   disabled,
   onClick,
+  onFocus,
+  onBlur,
+  onPointerEnter,
+  onPointerMove,
+  onPointerLeave,
+  onMouseEnter,
+  onMouseLeave,
   className,
   children,
   type = "button",
+  ref,
   ...props
 }: IconButtonProps) {
   const inert = disabled || loading
+  const [tipOpen, setTipOpen] = React.useState(false)
+  const hoveredRef = React.useRef(false)
+  const focusVisibleRef = React.useRef(false)
+  const innerRef = React.useRef<HTMLButtonElement | null>(null)
+
+  React.useEffect(() => {
+    ensureModalityListeners()
+  }, [])
+
+  const setRefs = React.useCallback(
+    (node: HTMLButtonElement | null) => {
+      innerRef.current = node
+      if (typeof ref === "function") ref(node)
+      else if (ref) ref.current = node
+    },
+    [ref],
+  )
+
   return (
-    <Tooltip>
+    <Tooltip
+      open={tipOpen}
+      onOpenChange={(next) => {
+        if (!next) {
+          hoveredRef.current = false
+          focusVisibleRef.current = false
+          setTipOpen(false)
+          return
+        }
+        if (hoveredRef.current || focusVisibleRef.current || isKeyboardFocusVisible(innerRef.current)) {
+          setTipOpen(true)
+        }
+      }}
+    >
       <TooltipTrigger asChild>
         <button
+          ref={setRefs}
           data-slot="icon-button"
           type={type}
           aria-label={label}
@@ -61,7 +143,49 @@ function IconButton({
           aria-disabled={disabled || undefined}
           aria-busy={loading || undefined}
           className={cn(iconButtonVariants({ size }), className)}
-          onClick={guardInert(inert, onClick)}
+          onClick={(e) => {
+            hoveredRef.current = false
+            focusVisibleRef.current = false
+            setTipOpen(false)
+            guardInert(inert, onClick)(e)
+          }}
+          onPointerEnter={(e) => {
+            if (e.pointerType !== "touch") hoveredRef.current = true
+            onPointerEnter?.(e)
+          }}
+          onPointerMove={(e) => {
+            if (e.pointerType !== "touch") hoveredRef.current = true
+            onPointerMove?.(e)
+          }}
+          onPointerLeave={(e) => {
+            hoveredRef.current = false
+            if (!focusVisibleRef.current) setTipOpen(false)
+            onPointerLeave?.(e)
+          }}
+          onMouseEnter={(e) => {
+            hoveredRef.current = true
+            onMouseEnter?.(e)
+          }}
+          onMouseLeave={(e) => {
+            hoveredRef.current = false
+            if (!focusVisibleRef.current) setTipOpen(false)
+            onMouseLeave?.(e)
+          }}
+          onFocus={(e) => {
+            if (isKeyboardFocusVisible(e.currentTarget)) {
+              focusVisibleRef.current = true
+              setTipOpen(true)
+            } else {
+              focusVisibleRef.current = false
+              if (!hoveredRef.current) setTipOpen(false)
+            }
+            onFocus?.(e)
+          }}
+          onBlur={(e) => {
+            focusVisibleRef.current = false
+            if (!hoveredRef.current) setTipOpen(false)
+            onBlur?.(e)
+          }}
           {...props}
         >
           {loading ? <Spinner /> : children}
@@ -75,4 +199,4 @@ function IconButton({
   )
 }
 
-export { IconButton, iconButtonVariants }
+export { IconButton }

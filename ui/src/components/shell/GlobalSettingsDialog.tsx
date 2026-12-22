@@ -1,5 +1,6 @@
 // Wave 3 Multi-Tab Global Settings Dialog (P0-7 prototype tab order & standalone Diagnostics).
 // Tab order matches prototype 1:1: providers -> voice -> connectors -> mcp -> skills -> permissions -> general -> diagnostics.
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Activity, Cpu, HardDrive, Link2, Mic, Plug, Settings, Shield, Sparkles } from 'lucide-react'
 import { useAppStore, type SettingsTab } from '@/store'
@@ -42,6 +43,11 @@ export function GlobalSettingsDialog() {
   const activeTab = useAppStore((s) => s.settingsActiveTab)
   const setActiveTab = useAppStore((s) => s.setSettingsActiveTab)
   const clearDebugBundleEmptyNotice = useAppStore((s) => s.clearDebugBundleEmptyNotice)
+  const contentScrollRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    contentScrollRef.current?.scrollTo?.({ top: 0 })
+  }, [activeTab])
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
@@ -54,7 +60,7 @@ export function GlobalSettingsDialog() {
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         data-slot="global-settings-dialog"
-        className="flex max-h-[86vh] w-[min(860px,calc(100vw-32px))] flex-col overflow-hidden p-0"
+        className="flex h-[min(740px,86vh)] w-[min(860px,calc(100vw-32px))] flex-col overflow-hidden p-0"
         onEscapeKeyDown={(e) => {
           const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null
           const inlineGuard = target?.closest?.('[data-inline-edit-active="true"]') as HTMLElement | null
@@ -64,7 +70,7 @@ export function GlobalSettingsDialog() {
           }
         }}
       >
-        <div className="border-b border-line-soft px-5 py-3.5">
+        <div className="shrink-0 border-b border-line-soft px-5 py-3.5">
           <DialogHeader>
             <DialogIcon tone="mute">
               <Icon name="settings" size={16} />
@@ -73,7 +79,12 @@ export function GlobalSettingsDialog() {
               <DialogTitle>{t('settings.title')}</DialogTitle>
               <DialogDescription>{t('settings.subtitle')}</DialogDescription>
             </div>
-            <IconButton label={t('common.close')} size="sm" onClick={() => handleOpenChange(false)}>
+            <IconButton
+              data-dialog-close="true"
+              label={t('common.close')}
+              size="sm"
+              onClick={() => handleOpenChange(false)}
+            >
               <Icon name="close" size={14} />
             </IconButton>
           </DialogHeader>
@@ -84,7 +95,7 @@ export function GlobalSettingsDialog() {
           <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden sm:grid-cols-[190px_1fr]">
             <nav
               aria-label={t('settings.title')}
-              className="flex gap-1 overflow-x-auto border-b border-line-soft bg-page px-2.5 py-2 sm:flex-col sm:overflow-x-visible sm:overflow-y-auto sm:border-r sm:border-b-0 sm:py-3"
+              className="flex min-h-0 gap-1 overflow-x-auto border-b border-line-soft bg-page px-2.5 py-2 sm:flex-col sm:overflow-x-visible sm:overflow-y-auto sm:border-r sm:border-b-0 sm:py-3"
             >
               {NAV_ITEMS.map((item) => {
                 const NavIcon = item.icon
@@ -111,7 +122,11 @@ export function GlobalSettingsDialog() {
               })}
             </nav>
 
-            <div className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-5 py-4">
+            <div
+              ref={contentScrollRef}
+              data-slot="settings-content-scroll"
+              className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-5 py-4"
+            >
               {activeTab === 'providers' && <ModelProvidersTab />}
               {activeTab === 'voice' && <VoiceInputTab />}
               {(activeTab === 'connectors' || activeTab === 'mcp' || activeTab === 'skills') && (
@@ -127,7 +142,7 @@ export function GlobalSettingsDialog() {
           </div>
         )}
 
-        <div className="border-t border-line-soft px-5 py-3">
+        <div className="shrink-0 border-t border-line-soft px-5 py-3">
           <DialogFooter>
             <Button size="sm" variant="default" onClick={() => handleOpenChange(false)}>
               {t('common.close')}

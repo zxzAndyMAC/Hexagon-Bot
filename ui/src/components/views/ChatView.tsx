@@ -1,7 +1,7 @@
 // View 1: Instant Chat / Multi-Pane Workspace Shell (D40 <= 450 lines; P0-1 / P0-2 / P0-6 / P1-2 / P1-4).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { BotId, MidTurnSwitchPolicy, ProtocolError, TimelineEntry } from '@hexagon/protocol-ts'
+import type { BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { toastInfo } from '@/toast'
@@ -15,13 +15,16 @@ import {
 } from '@/lib/attachments'
 import { collectTrustedWorkspaces, makeDemoWorkspaceFromPath } from '@/lib/workspaceScope'
 import { toDaemonWireEffort } from '@/lib/vendorReasoning'
+import { saveBotFallbackSlots } from '@/lib/botRoutePersistence'
+import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
+import { parseStructuredChatError, type StructuredErrorActionKind } from '@/lib/formatProtocolError'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { isMac } from '@/keymap'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
-import { InlineError } from '@/components/ui/inline-error'
+import { isBackendReady } from '@/components/ui/routeCascaderHelpers'
 import { ChatHeader } from '@/components/chat/ChatHeader'
 import { ChatMessageList, type LiveTurnViewModel } from '@/components/chat/ChatMessageList'
 import { ChatWelcomeState } from '@/components/chat/ChatWelcomeState'
@@ -29,6 +32,7 @@ import { ChatComposer } from '@/components/chat/ChatComposer'
 import { ScrollToBottomPill } from '@/components/chat/ScrollToBottomPill'
 import { SplitChatPane } from '@/components/chat/SplitChatPane'
 import { ProposedPlanCard } from '@/components/chat/ProposedPlanCard'
+import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { HiringSuggestionCard } from '@/components/hiring/HiringSuggestionCard'
 import { detectPassiveHiringSuggestion } from '@/lib/hiringHelpers'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
@@ -66,6 +70,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const switchEmptySessionTarget = useAppStore((s) => s.switchEmptySessionTarget)
   const switchTurnBackend = useAppStore((s) => s.switchTurnBackend)
   const selectTurnModel = useAppStore((s) => s.selectTurnModel)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
   const setSessionBackendOverride = useAppStore((s) => s.setSessionBackendOverride)
   const setReasoningEffort = useAppStore((s) => s.setReasoningEffort)
   const setActiveView = useAppStore((s) => s.setActiveView)
@@ -233,6 +238,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     const id =
       liveTurn?.backend_id ??
       backendOverride?.backend_id ??
+      backends.find(isBackendReady)?.backend_id ??
       backends.find((b) => b.ui_status.primary === 'ready')?.backend_id ??
       backends[0]?.backend_id
     return backends.find((b) => b.backend_id === id) ?? null
@@ -345,14 +351,31 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     }
   }
 
-  const renderRecoveryActions = (error: ProtocolError) => {
-    const action = error.recovery_action
-    if (action.kind === 'open_engine_center') return <Button size="xs" variant="primary" onClick={() => setActiveView('usage')}><Icon name="gauge" size={12} />{t('chat.errorOpenEngineCenter')}</Button>
-    if (action.kind === 'switch_backend') return <Button size="xs" variant="primary" onClick={() => setComposerPopover('backend')}><Icon name="bolt" size={12} />{t('chat.errorSwitchBackend')}</Button>
-    if (action.kind === 'reauthenticate') return <Button size="xs" variant="primary" onClick={() => setActiveView('usage')}><Icon name="key" size={12} />{t('chat.errorReauth')}</Button>
-    if (action.kind === 'request_os_permission') return <Button size="xs" variant="primary" onClick={() => setActiveView('usage')}><Icon name="shield" size={12} />{t('chat.errorRequestPermission')}</Button>
-    if (action.kind === 'inspect_unknown_side_effect') return <Button size="xs" variant="primary" data-inspect-unknown-btn onClick={() => inspectUnknownSideEffect(action.turn_id)}><Icon name="warn" size={12} />{t('chat.errorInspectUnknown')}</Button>
-    return null
+  const handleStructuredErrorAction = (kind: StructuredErrorActionKind, turnId?: string) => {
+    switch (kind) {
+      case 'open_permissions_settings':
+        openSettingsOnTab('permissions')
+        break
+      case 'open_providers_settings':
+        openSettingsOnTab('providers')
+        break
+      case 'open_engines_usage':
+        setActiveView('usage')
+        break
+      case 'bind_workspace':
+        setComposerPopover('workspace')
+        break
+      case 'switch_backend':
+        setComposerPopover('backend')
+        break
+      case 'inspect_unknown_side_effect':
+        if (turnId) inspectUnknownSideEffect(turnId)
+        break
+      case 'retry_last_turn':
+        if (activeSessionId && canRetryLastTurn) void retryLastTurn(activeSessionId)
+        else void handleSend()
+        break
+    }
   }
 
   const handleTargetPick = (nextTarget: { kind: 'direct_bot'; bot_id: BotId } | { kind: 'group_chat'; group_id: string }, title: string) => {
@@ -400,9 +423,29 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     const wireEffort =
       client.mode === 'tauri' ? toDaemonWireEffort(selectedModelDesc, effort) : (effort ?? null)
 
+    const ensureInBotChainForTauri = async (): Promise<boolean> => {
+      if (inBotChainReady) return true
+      if (!targetBot) return false
+      const newSlot: FallbackSlot = {
+        backend_id: backendId,
+        model_id: modelId,
+        effort: effort ?? null,
+        permission_profile: botChain?.slots[0]?.permission_profile ?? 'standard_workspace',
+        health: { kind: 'ready' },
+      }
+      const rawSlots = dedupeFallbackSlots([newSlot, ...(botChain?.slots ?? [])]).slice(0, 32)
+      const ok = await saveBotFallbackSlots(targetBot, rawSlots, {
+        primaryUiEffort: effort ?? null,
+      })
+      if (!ok || useAppStore.getState().client !== client) return false
+      return true
+    }
+
     if (liveTurn) {
       if (client.mode === 'tauri') {
-        if (inBotChainReady) {
+        const readyInChain = await ensureInBotChainForTauri()
+        if (useAppStore.getState().client !== client) return
+        if (readyInChain) {
           const res = await selectTurnModel(targetSessionId, liveTurn.bot_id, backendId, modelId, wireEffort, policy)
           if (useAppStore.getState().client !== client) return
           setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
@@ -422,7 +465,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     } else {
       setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
       if (client.mode === 'tauri') {
-        if (inBotChainReady) {
+        const readyInChain = await ensureInBotChainForTauri()
+        if (useAppStore.getState().client !== client) return
+        if (readyInChain) {
           const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
           if (useAppStore.getState().client !== client) return
           setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
@@ -579,42 +624,34 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
               {inlineError && (
                 <div className="mt-4">
-                  <InlineError
-                    data-slot="session-inline-error"
-                    title={inlineError.error.message}
-                    code={inlineError.error.code}
-                    details={inlineError.error.details}
-                    actions={
-                      <>
-                        {renderRecoveryActions(inlineError.error)}
-                        {isTurnFailureError &&
-                          activeSessionId &&
-                          !liveTurn &&
-                          !isSessionArchived &&
-                          inlineError.error.code !== 'unknown_side_effect_in_flight' && (
-                            <Button
-                              size="xs"
-                              variant="default"
-                              loading={sessionDeepOpPending === `retry:${activeSessionId}`}
-                              data-retry-last-turn-btn
-                              onClick={() => void retryLastTurn(activeSessionId)}
-                            >
-                              <Icon name="refresh" size={12} />
-                              {t('chat.retryLastTurn')}
-                            </Button>
-                          )}
-                      </>
+                  <StructuredErrorCard
+                    slotName="session-inline-error"
+                    model={parseStructuredChatError({
+                      code: inlineError.error.code,
+                      message: inlineError.error.message,
+                      details: inlineError.error.details,
+                      recovery_action: inlineError.error.recovery_action,
+                      backends,
+                    })}
+                    canRetryTurn={Boolean(
+                      isTurnFailureError &&
+                        activeSessionId &&
+                        !liveTurn &&
+                        !isSessionArchived &&
+                        inlineError.error.code !== 'unknown_side_effect_in_flight',
+                    )}
+                    canResendDraft={Boolean(
+                      !isTurnFailureError &&
+                        inlineError.error.retryable &&
+                        !liveTurn &&
+                        !isSessionArchived,
+                    )}
+                    retrying={sessionDeepOpPending === `retry:${activeSessionId}`}
+                    onAction={handleStructuredErrorAction}
+                    onRetryTurn={
+                      activeSessionId ? () => void retryLastTurn(activeSessionId) : undefined
                     }
-                    onRetry={
-                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
-                        ? () => void handleSend()
-                        : undefined
-                    }
-                    retryLabel={
-                      !isTurnFailureError && inlineError.error.retryable && !liveTurn && !isSessionArchived
-                        ? t('common.retry')
-                        : undefined
-                    }
+                    onResendDraft={() => void handleSend()}
                   />
                 </div>
               )}

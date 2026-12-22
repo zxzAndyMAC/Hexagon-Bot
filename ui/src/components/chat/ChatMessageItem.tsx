@@ -11,6 +11,11 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import {
+  isStructuredSystemNoticeError,
+  parseStructuredChatError,
+  type StructuredErrorActionKind,
+} from '@/lib/formatProtocolError'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { useAppStore } from '@/store'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
@@ -22,6 +27,7 @@ import { Button } from '@/components/ui/button'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { MessageContextMenu } from './ChatContextMenus'
+import { StructuredErrorCard } from './StructuredErrorCard'
 import { ThinkingBlock } from './ThinkingBlock'
 import { AttachmentCard, MessageActionBar, SwitchoverBanner, ToolReceiptList } from './ChatMessageParts'
 export { AttachmentCard } from './ChatMessageParts'
@@ -90,6 +96,13 @@ export function ChatMessageItem({
   onResolveApproval,
 }: ChatMessageItemProps) {
   const backends = useAppStore((s) => s.backends)
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
+  const sessionErrors = useAppStore((s) => s.sessionErrors)
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
+  const retryLastTurn = useAppStore((s) => s.retryLastTurn)
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
@@ -249,6 +262,77 @@ export function ChatMessageItem({
   }
 
   if (k.kind === 'system_notice') {
+    if (isStructuredSystemNoticeError(k.code, k.message)) {
+      const model = parseStructuredChatError({
+        code: k.code,
+        message: k.message,
+        details: k.message,
+        backends,
+      })
+      const sessionSummary = sessionId
+        ? (sessions.find((s) => s.session_id === sessionId) ?? snapshots[sessionId]?.summary)
+        : undefined
+      const hasActiveSessionError = Boolean(sessionId && sessionErrors[sessionId])
+      const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
+      const isRetryableCategory =
+        model.category === 'tier1_native_blocked' ||
+        model.category === 'cli_unauthenticated' ||
+        model.category === 'workspace_required' ||
+        model.category === 'backend_transient'
+      const isForbiddenCode =
+        k.code === 'unknown_side_effect_in_flight' ||
+        k.code === 'conflict' ||
+        k.code === 'secret_redaction_blocked'
+      let isLatestUnansweredNotice = true
+      if (snapshotEntries && snapshotEntries.length > 0) {
+        let lastUserIdx = -1
+        for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
+          if (snapshotEntries[i].kind.kind === 'user_message') {
+            lastUserIdx = i
+            break
+          }
+        }
+        const trailing = lastUserIdx >= 0 ? snapshotEntries.slice(lastUserIdx + 1) : []
+        const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
+        const trailingNotices = trailing.filter((e) => e.kind.kind === 'system_notice')
+        const latestNotice = trailingNotices[trailingNotices.length - 1]
+        isLatestUnansweredNotice =
+          lastUserIdx >= 0 && !hasAnswerAfterUser && latestNotice?.seq === entry.seq
+      }
+      const canRetryNoticeTurn =
+        isRetryableCategory &&
+        !isForbiddenCode &&
+        Boolean(sessionId) &&
+        !liveTurnActive &&
+        !sessionSummary?.archived &&
+        !hasActiveSessionError &&
+        isLatestUnansweredNotice
+      const handleNoticeAction = (kind: StructuredErrorActionKind) => {
+        if (kind === 'open_permissions_settings') openSettingsOnTab('permissions')
+        else if (kind === 'open_providers_settings') openSettingsOnTab('providers')
+        else if (kind === 'open_engines_usage') setActiveView('usage')
+        else if (kind === 'bind_workspace') requestWorkspacePopoverOpen()
+        else if (kind === 'switch_backend') {
+          document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
+        } else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) {
+          void retryLastTurn(sessionId)
+        }
+      }
+      return (
+        <div
+          data-entry-seq={entry.seq}
+          data-turn-spacing={spacingKind}
+          className={`${spacingClass} ${highlightRing}`}
+        >
+          <StructuredErrorCard
+            model={model}
+            canRetryTurn={canRetryNoticeTurn}
+            onAction={handleNoticeAction}
+            onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
+          />
+        </div>
+      )
+    }
     return (
       <div
         role={k.severity === 'alert' ? 'alert' : 'status'}

@@ -1,0 +1,168 @@
+// D58 UX §3.2 Structured human-readable error card (<= 180L, D37 neutral surface + 2px left --red stripe).
+import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { AlertCircle, Check, ChevronDown, ChevronUp, Copy } from 'lucide-react'
+import type { StructuredErrorActionKind, StructuredErrorModel } from '@/lib/formatProtocolError'
+import { toastOk } from '@/toast'
+import { Button } from '@/components/ui/button'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+
+export interface StructuredErrorCardProps {
+  model: StructuredErrorModel
+  slotName?: string
+  canRetryTurn?: boolean
+  canResendDraft?: boolean
+  retrying?: boolean
+  onAction: (kind: StructuredErrorActionKind, turnId?: string) => void
+  onRetryTurn?: () => void
+  onResendDraft?: () => void
+  className?: string
+}
+
+export function StructuredErrorCard({
+  model, slotName = 'structured-error-card', canRetryTurn = false, canResendDraft = false,
+  retrying = false, onAction, onRetryTurn, onResendDraft, className,
+}: StructuredErrorCardProps) {
+  const { t } = useTranslation()
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current)
+  }, [])
+
+  const hasTechnicalDetails = Boolean(model.rawCode || model.rawDetails)
+  const copyPayload = [model.rawCode && `code: ${model.rawCode}`, model.rawDetails && `details: ${model.rawDetails}`]
+    .filter(Boolean)
+    .join('\n')
+
+  const handleCopy = () => {
+    if (!copyPayload) return
+    void navigator.clipboard?.writeText(copyPayload).catch(() => {})
+    setCopied(true)
+    toastOk(t('common.copied'))
+    if (timerRef.current) clearTimeout(timerRef.current)
+    timerRef.current = setTimeout(() => setCopied(false), 1800)
+  }
+
+  const primaryIsRetry = model.primaryAction?.kind === 'retry_last_turn'
+  const showPrimary = model.primaryAction != null && (!primaryIsRetry || canRetryTurn || canResendDraft)
+  const showExtraTurnRetry = canRetryTurn && !primaryIsRetry && Boolean(onRetryTurn)
+  const showExtraDraftRetry = !canRetryTurn && canResendDraft && !primaryIsRetry && Boolean(onResendDraft)
+  const showActions = showPrimary || model.secondaryAction != null || showExtraTurnRetry || showExtraDraftRetry
+
+  return (
+    <div
+      role="alert"
+      data-slot={slotName}
+      data-structured-error-card="true"
+      data-error-category={model.category}
+      className={[
+        'rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]',
+        className ?? '',
+      ].join(' ')}
+    >
+      <div className="flex items-start gap-2">
+        <AlertCircle className="mt-0.5 size-4 shrink-0 text-red" aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-semibold leading-snug text-ink" data-structured-error-title>{model.title}</div>
+          {model.reason && (
+            <p className="mt-1 mb-0 text-[12px] leading-relaxed text-ink-2" data-structured-error-reason>{model.reason}</p>
+          )}
+        </div>
+      </div>
+
+      {showActions && (
+        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pl-6">
+          {showPrimary && model.primaryAction && (
+            <Button
+              size="xs"
+              variant="primary"
+              loading={primaryIsRetry ? retrying : false}
+              data-error-primary-action={model.primaryAction.kind}
+              data-retry-last-turn-btn={primaryIsRetry && canRetryTurn ? '' : undefined}
+              data-inspect-unknown-btn={model.primaryAction.kind === 'inspect_unknown_side_effect' ? '' : undefined}
+              onClick={() => {
+                if (primaryIsRetry) {
+                  if (canRetryTurn && onRetryTurn) onRetryTurn()
+                  else if (canResendDraft && onResendDraft) onResendDraft()
+                } else {
+                  onAction(model.primaryAction!.kind, model.primaryAction!.turnId)
+                }
+              }}
+            >
+              {model.primaryAction.label}
+            </Button>
+          )}
+          {model.secondaryAction && (
+            <Button
+              size="xs"
+              variant="default"
+              data-error-secondary-action={model.secondaryAction.kind}
+              onClick={() => onAction(model.secondaryAction!.kind)}
+            >
+              {model.secondaryAction.label}
+            </Button>
+          )}
+          {showExtraTurnRetry && (
+            <Button size="xs" variant="default" loading={retrying} data-retry-last-turn-btn="" onClick={onRetryTurn}>
+              {t('chat.retryLastTurn')}
+            </Button>
+          )}
+          {showExtraDraftRetry && (
+            <Button size="xs" variant="default" onClick={onResendDraft}>
+              {t('common.retry')}
+            </Button>
+          )}
+        </div>
+      )}
+
+      {hasTechnicalDetails && (
+        <Collapsible open={detailsOpen} onOpenChange={setDetailsOpen} className="mt-2 pl-6">
+          <CollapsibleTrigger asChild>
+            <button
+              type="button"
+              data-structured-error-details-trigger
+              data-inline-error-details-trigger
+              aria-expanded={detailsOpen}
+              className="hx-focus inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-xs)] text-[11.5px] text-ink-3 hover:text-ink"
+            >
+              <span>{t('common.technicalDetails')}</span>
+              {detailsOpen ? <ChevronUp className="size-3" /> : <ChevronDown className="size-3" />}
+            </button>
+          </CollapsibleTrigger>
+          <CollapsibleContent>
+            <div
+              data-structured-error-details
+              data-inline-error-details
+              className="mt-1.5 flex items-start justify-between gap-2 rounded-[var(--r-sm)] bg-surface/90 px-2.5 py-2 font-mono text-[11.5px] text-ink-2 shadow-[inset_0_0_0_1px_var(--line)]"
+            >
+              <div className="flex min-w-0 flex-1 flex-col gap-0.5 break-all">
+                {model.rawCode && (
+                  <div data-inline-error-code>
+                    <span className="text-ink-3">{t('common.errorCodeLabel')}: </span>
+                    <span className="text-ink">{model.rawCode}</span>
+                  </div>
+                )}
+                {model.rawDetails && <div className="whitespace-pre-wrap text-ink-3">{model.rawDetails}</div>}
+              </div>
+              {copyPayload && (
+                <button
+                  type="button"
+                  data-structured-error-copy
+                  data-inline-error-copy
+                  onClick={handleCopy}
+                  className="hx-focus inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11px] text-ink-2 hover:bg-hover hover:text-ink"
+                >
+                  {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+                  <span>{copied ? t('common.copied') : t('common.copy')}</span>
+                </button>
+              )}
+            </div>
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+    </div>
+  )
+}

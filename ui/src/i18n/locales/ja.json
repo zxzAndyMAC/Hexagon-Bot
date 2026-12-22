@@ -256,7 +256,24 @@
     "forkFromHere": "ここから分岐",
     "retryLastTurn": "最後のターンを再試行",
     "retryLastTurnHint": "直前のターンが完了していません。最後のメッセージから再試行しますか？",
-    "jumpToBottom": "最新へ移動"
+    "jumpToBottom": "最新へ移動",
+    "structuredErrors": {
+      "defaultEngine": "このエンジン",
+      "defaultModel": "選択中のモデル",
+      "tier1BlockedTitle": "厳格ゼロネットモードのため {{engine}} に直接接続できません",
+      "tier1BlockedDesc": "権限設定でローカルログイン直結（Tier 2）を有効にするか、モデルサービスで API 中継を設定してください。",
+      "actionEnableDirect": "権限設定で直結を有効化",
+      "actionBindRelay": "API 中継を紐付け",
+      "unauthTitle": "{{engine}} は未ログインまたはセッション期限切れです",
+      "unauthDesc": "ローカルログインを完了するとすぐに対話を開始できます。",
+      "actionGoLogin": "ログイン認証へ →",
+      "workspaceRequiredTitle": "先にローカル作業ディレクトリを紐付けてください",
+      "workspaceRequiredDesc": "この操作を実行するには、許可済みのローカルプロジェクトフォルダが必要です。",
+      "actionPickWorkspace": "ローカルフォルダを選択",
+      "transientTitle": "{{model}} が一時的に応答していません",
+      "transientDesc": "しばらく待ってから再試行するか、別の利用可能なエンジンに切り替えてください。",
+      "actionSwitchEngine": "エンジンを切替"
+    }
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -520,7 +537,15 @@
     "tabUsage": "使用量とクォータ",
     "tabEngines": "CLI・ACP エンジン",
     "searchPlaceholder": "エンジンを検索…",
-    "filterActionNeeded": "要設定"
+    "filterActionNeeded": "要設定",
+    "nativeModeCapsuleDirect": "ネイティブ: ローカル直結",
+    "nativeModeCapsuleRelay": "ネイティブ: 厳格中継",
+    "modeDirect": "直結",
+    "modeRelay": "中継",
+    "modeDemo": "Offline demo",
+    "modeNeedsRelay": "要中継設定",
+    "stateNeedsRelay": "要中継設定",
+    "actionConfigureRelay": "設定へ"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -1486,7 +1511,12 @@
     "gitRequiresRepo": "Git リポジトリをバインドするとブランチと Worktree を表示できます。",
     "terminalDockHint": "PTY セッションは下部のワイドドロワーで実行されます。",
     "tabArtifact": "成果物",
-    "descArtifact": "Markdown・CSV・SVG・Mermaid・HTML をオフライン隔離サンドボックスで表示。"
+    "descArtifact": "Markdown・CSV・SVG・Mermaid・HTML をオフライン隔離サンドボックスで表示。",
+    "allTabs": "すべてのタブ",
+    "expandFullWidth": "全幅に展開",
+    "restoreSplit": "分割表示に戻す",
+    "expandRight": "右パネルを展開",
+    "collapseRight": "右パネルを折りたたむ"
   },
   "composerQueue": {
     "editItem": "キュー内のメッセージを編集",
@@ -1542,7 +1572,16 @@
       "unavailable": "利用不可"
     },
     "subtitle": "macOS のプライバシー権限を確認し、必要に応じて許可を要求します。",
-    "title": "システム権限とプライバシー"
+    "title": "システム権限とプライバシー",
+    "nativeModeTitle": "ネイティブ CLI 実行モード",
+    "nativeModeSubtitle": "サインイン済みのローカル CLI が直接接続するか、Tier 1 ゼロネットワーク中継に制限するかを選択します。",
+    "nativeModeTier2Title": "ローカルログイン直結（Tier 2）",
+    "nativeModeTier2Badge": "推奨",
+    "nativeModeTier2Desc": "サインイン済みのネイティブ CLI がローカル認証で直接対話できます。未紐付けチャットは安全な空サンドボックスを使用します。",
+    "nativeModeTier1Title": "厳格ゼロネット中継（Tier 1）",
+    "nativeModeTier1Badge": "高隔離",
+    "nativeModeTier1Desc": "ネイティブ CLI 子プロセスを完全にオフラインに保ち、設定で紐付けた API Key 中継のみ許可します。",
+    "nativeModeTier2Notice": "ネイティブ CLI はローカルのログイン済みアカウントで直接接続します。ファイル書き込みや高リスクコマンドは引き続き現在の承認モードで制御されます。"
   },
   "toolCard": {
     "approveOnceBtn": "今回のみ承認",
@@ -1756,7 +1795,8 @@
     "configureBtn": "設定",
     "tiersCount": "{{count}} 段階",
     "unsupportedShort": "固定",
-    "applyModelBtn": "モデルを適用"
+    "applyModelBtn": "モデルを適用",
+    "sectionDemo": "オフラインデモ（Offline demo）"
   },
   "activeRuns": {
     "cancelRun": "実行を停止",

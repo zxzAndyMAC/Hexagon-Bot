@@ -2,6 +2,7 @@
 import type {
   AgentBackendStatus,
   AuthState,
+  BackendDispatchReadiness,
   BackendUiPrimaryState,
   BackendUiSubBadge,
   InstallationState,
@@ -35,6 +36,61 @@ export function triggerFileDownload(filename: string, mimeType: string, content:
   a.download = filename
   a.click()
   setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+/** Honest dispatch readiness derived from `dispatch_readiness` with safe legacy fallback (D58 §4.1). */
+export function effectiveDispatchReadiness(b: AgentBackendStatus): BackendDispatchReadiness {
+  if (b.dispatch_readiness) return b.dispatch_readiness
+  switch (b.ui_status.primary) {
+    case 'ready':
+      return b.kind === 'direct_llm' ? 'ready_relay' : 'ready_direct'
+    case 'unauthenticated':
+      return 'needs_login'
+    case 'quota_exhausted':
+      return 'quota_exhausted'
+    case 'not_installed':
+    default:
+      return 'not_installed'
+  }
+}
+
+export function isBackendDispatchReady(b: AgentBackendStatus): boolean {
+  const readiness = effectiveDispatchReadiness(b)
+  return readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo'
+}
+
+/** D58 honest status dot + neutral micro-badge mapping (`needs_direct_or_relay` NEVER renders green). */
+export function readinessBadgeMeta(
+  b: AgentBackendStatus,
+  t: (k: string) => string,
+): { dot: 'on' | 'warn' | 'err' | 'off'; label: string; microBadge?: string; hollow?: boolean } {
+  const readiness = effectiveDispatchReadiness(b)
+  switch (readiness) {
+    case 'ready_direct':
+      return { dot: 'on', label: t('engines.stateReady'), microBadge: t('engines.modeDirect') }
+    case 'ready_relay':
+      return {
+        dot: 'on',
+        label: t('engines.stateReady'),
+        microBadge: b.kind === 'direct_llm' ? t('engines.filterApi') : t('engines.modeRelay'),
+      }
+    case 'ready_demo':
+      return { dot: 'off', label: t('engines.modeDemo') }
+    case 'needs_direct_or_relay':
+      return {
+        dot: 'off',
+        hollow: true,
+        label: t('engines.stateNeedsRelay'),
+        microBadge: t('engines.modeNeedsRelay'),
+      }
+    case 'needs_login':
+      return { dot: 'warn', label: t('engines.stateUnauthenticated') }
+    case 'quota_exhausted':
+      return { dot: 'err', label: t('engines.stateQuotaExhausted') }
+    case 'not_installed':
+    default:
+      return { dot: 'off', label: t('engines.stateNotInstalled') }
+  }
 }
 
 /** D37 neutral status pill metadata: always neutral surface + 6px dot tone (zero colored pill washes). */

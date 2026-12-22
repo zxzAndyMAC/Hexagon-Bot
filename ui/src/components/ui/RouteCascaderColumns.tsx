@@ -1,4 +1,5 @@
 // 3-Column body for shared RouteTargetCascader (Col 1: Agents/Providers, Col 2: Models, Col 3: Vendor-Native Reasoning).
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Brain, Check, ChevronRight, Lock, Zap } from 'lucide-react'
 import type { AgentBackendStatus, MidTurnSwitchPolicy, ModelDescriptor } from '@hexagon/protocol-ts'
@@ -6,13 +7,14 @@ import { iconKeyForBackendStatus } from '@/providerIcons'
 import { resolveVendorReasoning, type VendorReasoningSpec } from '@/lib/vendorReasoning'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
-import { formatContextShort } from './routeCascaderHelpers'
+import { formatContextShort, readinessMicroBadgeKey } from './routeCascaderHelpers'
 
 export interface RouteCascaderColumnsProps {
   baseId: string
   cliAgents: AgentBackendStatus[]
   directAgents: AgentBackendStatus[]
   unavailableBackends: AgentBackendStatus[]
+  demoBackends: AgentBackendStatus[]
   backendId: string
   modelId: string
   previewAgent: AgentBackendStatus | null
@@ -31,6 +33,8 @@ export interface RouteCascaderColumnsProps {
   resolveEffortFor: (agent: AgentBackendStatus, mod: ModelDescriptor) => string | null
   onCommit: (agent: AgentBackendStatus, mod: ModelDescriptor, effort: string | null, policy?: MidTurnSwitchPolicy) => void
   onOpenSettingsProviders?: () => void
+  onOpenSettingsPermissions?: () => void
+  onOpenEngines?: () => void
   onClosePopover: () => void
 }
 
@@ -39,6 +43,7 @@ export function RouteCascaderColumns({
   cliAgents,
   directAgents,
   unavailableBackends,
+  demoBackends,
   backendId,
   modelId,
   previewAgent,
@@ -57,14 +62,51 @@ export function RouteCascaderColumns({
   resolveEffortFor,
   onCommit,
   onOpenSettingsProviders,
+  onOpenSettingsPermissions,
+  onOpenEngines,
   onClosePopover,
 }: RouteCascaderColumnsProps) {
   const { t } = useTranslation()
+  const modelsColRef = useRef<HTMLDivElement | null>(null)
+  const effortColRef = useRef<HTMLDivElement | null>(null)
 
-  const renderAgentRows = (list: AgentBackendStatus[]) =>
+  const previewAgentId = previewAgent?.backend_id ?? null
+  const previewModelId = previewModel?.id ?? null
+
+  useEffect(() => {
+    if (modelsColRef.current) modelsColRef.current.scrollTop = 0
+    if (effortColRef.current) effortColRef.current.scrollTop = 0
+  }, [previewAgentId])
+
+  useEffect(() => {
+    if (effortColRef.current) effortColRef.current.scrollTop = 0
+  }, [previewModelId])
+
+  const handleConfigureUnavailable = (ag: AgentBackendStatus) => {
+    onClosePopover()
+    if (ag.dispatch_readiness === 'needs_direct_or_relay') {
+      if (onOpenSettingsPermissions) {
+        onOpenSettingsPermissions()
+        return
+      }
+    } else if (
+      ag.dispatch_readiness === 'needs_login' ||
+      ag.dispatch_readiness === 'not_installed' ||
+      ag.dispatch_readiness === 'quota_exhausted'
+    ) {
+      if (onOpenEngines) {
+        onOpenEngines()
+        return
+      }
+    }
+    onOpenSettingsProviders?.()
+  }
+
+  const renderAgentRows = (list: AgentBackendStatus[], isDemo = false) =>
     list.map((ag) => {
       const isPrev = previewAgent?.backend_id === ag.backend_id
       const isCur = ag.backend_id === backendId
+      const badgeKey = isDemo ? null : readinessMicroBadgeKey(ag)
       return (
         <button
           key={ag.backend_id}
@@ -73,6 +115,7 @@ export function RouteCascaderColumns({
           role="option"
           aria-selected={isPrev}
           data-cascader-agent={ag.backend_id}
+          data-cascader-demo={isDemo ? 'true' : undefined}
           onMouseEnter={() => {
             onSelectPreviewAgent(ag)
             onSetFocusCol(0)
@@ -88,11 +131,23 @@ export function RouteCascaderColumns({
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <ProviderIcon iconKey={iconKeyForBackendStatus(ag)} size={16} />
+            {!isDemo && (
+              <span
+                aria-hidden="true"
+                data-cascader-dot="ready"
+                className="size-[6px] shrink-0 rounded-full bg-green"
+              />
+            )}
             <span className="min-w-0 truncate" title={ag.display_name}>
               {ag.display_name}
             </span>
           </span>
           <span className="flex shrink-0 items-center gap-1">
+            {badgeKey && (
+              <span className="rounded bg-inset px-1 py-0.5 text-[9.5px] font-medium text-ink-3 ring-1 ring-line-soft">
+                {t(badgeKey)}
+              </span>
+            )}
             {isCur && <span className="size-1.5 rounded-full bg-ink-2" aria-hidden="true" />}
             <ChevronRight className="size-3 text-ink-3" aria-hidden="true" />
           </span>
@@ -103,50 +158,89 @@ export function RouteCascaderColumns({
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[minmax(150px,1.05fr)_minmax(180px,1.2fr)_minmax(150px,1fr)] divide-x divide-line-soft overflow-hidden">
       {/* Column 1: Agents / Direct Providers */}
-      <div role="listbox" aria-label={t('cascader.colAgents')} data-cascader-col="agents" className="overflow-y-auto p-1.5">
-        {cliAgents.length > 0 && (
-          <div className="mb-1">
-            <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionAgents')}</div>
-            {renderAgentRows(cliAgents)}
-          </div>
-        )}
-        {directAgents.length > 0 && (
-          <div className={cliAgents.length > 0 ? 'mt-1 border-t border-line-soft pt-1' : ''}>
-            <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionDirect')}</div>
-            {renderAgentRows(directAgents)}
-          </div>
-        )}
-        {unavailableBackends.length > 0 && (
-          <div className="mt-1 border-t border-line-soft pt-1">
-            <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionUnavailable')}</div>
-            {unavailableBackends.map((ag) => (
-              <div key={ag.backend_id} className="flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] text-ink-3">
-                <span className="flex min-w-0 items-center gap-1.5 opacity-65">
-                  <ProviderIcon iconKey={iconKeyForBackendStatus(ag)} size={14} />
-                  <span className="min-w-0 truncate" title={ag.display_name}>
-                    {ag.display_name}
-                  </span>
-                </span>
-                {onOpenSettingsProviders && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onClosePopover()
-                      onOpenSettingsProviders()
-                    }}
-                    className="shrink-0 cursor-pointer text-[10.5px] font-medium text-ink-2 hover:underline"
+      <div role="listbox" aria-label={t('cascader.colAgents')} data-cascader-col="agents" className="flex min-h-0 flex-col overflow-y-auto p-1.5">
+        <div className="flex-1">
+          {cliAgents.length > 0 && (
+            <div className="mb-1" data-cascader-ready-section>
+              <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionAgents')}</div>
+              {renderAgentRows(cliAgents)}
+            </div>
+          )}
+          {directAgents.length > 0 && (
+            <div className={cliAgents.length > 0 ? 'mt-1 border-t border-line-soft pt-1' : ''}>
+              <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionDirect')}</div>
+              {renderAgentRows(directAgents)}
+            </div>
+          )}
+          {unavailableBackends.length > 0 && (
+            <div className="mt-1 border-t border-line-soft pt-1" data-cascader-setup-section>
+              <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionUnavailable')}</div>
+              {unavailableBackends.map((ag) => {
+                const needsRelay = ag.dispatch_readiness === 'needs_direct_or_relay'
+                const canConfigure = Boolean(onOpenSettingsPermissions || onOpenEngines || onOpenSettingsProviders)
+                return (
+                  <div
+                    key={ag.backend_id}
+                    data-cascader-unavailable={ag.backend_id}
+                    data-dispatch-readiness={ag.dispatch_readiness ?? undefined}
+                    className="flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] text-ink-3"
                   >
-                    {t('cascader.configureBtn')}
-                  </button>
-                )}
-              </div>
-            ))}
+                    <span className="flex min-w-0 items-center gap-1.5 opacity-75">
+                      <ProviderIcon iconKey={iconKeyForBackendStatus(ag)} size={14} />
+                      {needsRelay && (
+                        <span
+                          aria-hidden="true"
+                          data-cascader-dot="hollow"
+                          className="size-[6px] shrink-0 rounded-full border border-ink-3 bg-transparent"
+                        />
+                      )}
+                      <span className="min-w-0 truncate" title={ag.display_name}>
+                        {ag.display_name}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      {needsRelay && (
+                        <span
+                          data-cascader-needs-relay-badge
+                          className="rounded bg-inset px-1 py-0.5 text-[9.5px] font-medium text-ink-3 ring-1 ring-line-soft"
+                        >
+                          {t('engines.modeNeedsRelay')}
+                        </span>
+                      )}
+                      {canConfigure && (
+                        <button
+                          type="button"
+                          data-cascader-configure={ag.backend_id}
+                          onClick={() => handleConfigureUnavailable(ag)}
+                          className="shrink-0 cursor-pointer text-[10.5px] font-medium text-ink-2 hover:underline"
+                        >
+                          {t('cascader.configureBtn')}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+
+        {demoBackends.length > 0 && (
+          <div className="mt-2 shrink-0 border-t border-line-soft pt-1.5" data-cascader-demo-section>
+            <div className="px-2 py-0.5 text-[10px] font-medium text-ink-3">{t('cascader.sectionDemo')}</div>
+            {renderAgentRows(demoBackends, true)}
           </div>
         )}
       </div>
 
       {/* Column 2: Models */}
-      <div role="listbox" aria-label={t('cascader.colModels')} data-cascader-col="models" className="overflow-y-auto p-1.5">
+      <div
+        ref={modelsColRef}
+        role="listbox"
+        aria-label={t('cascader.colModels')}
+        data-cascader-col="models"
+        className="min-h-0 overflow-y-auto p-1.5"
+      >
         {previewAgent &&
           previewModels.map((mod) => {
             const isPrevMod = previewModel?.id === mod.id
@@ -227,7 +321,14 @@ export function RouteCascaderColumns({
       </div>
 
       {/* Column 3: Vendor-Native Reasoning Effort */}
-      <div role="listbox" aria-label={t(previewSpec.labelKey)} data-cascader-col="effort" data-slot="reasoning-effort-column" className="overflow-y-auto p-1.5">
+      <div
+        ref={effortColRef}
+        role="listbox"
+        aria-label={t(previewSpec.labelKey)}
+        data-cascader-col="effort"
+        data-slot="reasoning-effort-column"
+        className="min-h-0 overflow-y-auto p-1.5"
+      >
         {previewAgent && previewModel ? (
           !previewSpec.supported || previewSpec.tiers.length === 0 ? (
             <div data-cascader-effort-unsupported="true" className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2">

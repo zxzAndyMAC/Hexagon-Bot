@@ -1239,7 +1239,15 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     })
 
     // While liveTurn is streaming, Engine/Model capsule reveals compact 2-option mid-turn switch choices
+    // (D58 Contract §1.2: ensure codex-acp is marked ready before testing mid-turn switch to it)
     await act(async () => {
+      useAppStore.setState((s) => ({
+        backends: s.backends.map((b) =>
+          b.backend_id === 'codex-acp'
+            ? { ...b, ui_status: { primary: 'ready', sub_badges: [], cooling_down_until_ms: null } }
+            : b,
+        ),
+      }))
       useAppStore.getState().applyStreamDelta({
         kind: 'turn_started',
         session_id: 'sess-demo-repo',
