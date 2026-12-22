@@ -34,7 +34,12 @@ import {
   type TurnDiffSnapshot,
   type UpgradeStatusSnapshot,
 } from '@hexagon/protocol-ts'
-import { applyDemoPromptCacheDefaults, applyDemoSteerCapabilityDefaults, demoSha256Hex } from './demoW3Seed'
+import {
+  applyDemoDispatchReadiness,
+  applyDemoPromptCacheDefaults,
+  applyDemoSteerCapabilityDefaults,
+  demoSha256Hex,
+} from './demoW3Seed'
 import { DemoW33aController } from './demoW33a'
 import { DemoW33bController } from './demoW33b'
 import { DemoW34aController } from './demo/w34aHandlers'
@@ -91,7 +96,7 @@ export interface DemoW3HostContext {
 }
 
 export class DemoW3Controller {
-  appSettings: AppSettings = makeDefaultAppSettings()
+  appSettings: AppSettings = { ...makeDefaultAppSettings(), native_execution_mode: 'tier1_zero_net_relay' }
   systemPermissions: SystemPermissionRow[] = makeDefaultSystemPermissions()
   shellPathStatus: ShellPathStatus = { status: 'loaded', directory_count: 8 }
   lastNotificationContext: DesktopNotificationContext = { sessionId: null, muteTurn: false, muteNeedsYou: false }
@@ -547,6 +552,10 @@ export class DemoW3Controller {
         }
         if (p.voice !== undefined) {
           next.voice = p.voice ? { ...p.voice } : undefined
+        }
+        if (p.native_execution_mode != null) {
+          next.native_execution_mode = p.native_execution_mode
+          applyDemoDispatchReadiness(this.host.backends, p.native_execution_mode)
         }
         this.appSettings = next
         return { op: 'app_settings_updated', settings: { ...next } }

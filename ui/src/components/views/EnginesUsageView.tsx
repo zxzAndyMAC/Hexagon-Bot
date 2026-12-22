@@ -4,6 +4,7 @@
 import { useMemo, useState } from 'react'
 import type { AgentBackendStatus } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
 import { EnginesToolbarAndUpdates } from './EnginesToolbarAndUpdates'
 import { UsageAnalyticsTab } from '@/components/engines/UsageAnalyticsTab'
 import { EnginesCatalogTab } from '@/components/engines/EnginesCatalogTab'
@@ -22,8 +23,8 @@ export function EnginesUsageView() {
     const q = engineSearch.trim().toLowerCase()
     return backends.filter((b) => {
       if (backendFilter && b.kind !== backendFilter) return false
-      if (enginesFilter === 'ready' && b.ui_status.primary !== 'ready') return false
-      if (enginesFilter === 'action_needed' && b.ui_status.primary === 'ready') return false
+      if (enginesFilter === 'ready' && !isBackendDispatchReady(b)) return false
+      if (enginesFilter === 'action_needed' && isBackendDispatchReady(b)) return false
       if (enginesFilter === 'acp' && b.kind !== 'acp') return false
       if (enginesFilter === 'cli' && b.kind !== 'cli') return false
       if (enginesFilter === 'direct' && b.kind !== 'direct_llm') return false

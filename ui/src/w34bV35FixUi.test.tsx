@@ -108,33 +108,36 @@ describe('Defect 1: RightWorkbench close button stays fixed in narrow containers
       )
 
       const header = el.querySelector<HTMLElement>('[data-slot="right-workbench-header"]')!
+      const rail = el.querySelector<HTMLElement>('[data-slot="right-workbench-rail"]')!
       const tabs = el.querySelector<HTMLElement>('[data-slot="right-workbench-tabs"]')!
       const actions = el.querySelector<HTMLElement>('[data-slot="right-workbench-actions"]')!
-      const addBtn = actions.querySelector<HTMLButtonElement>('[data-workbench-add-tab]')!
-      const closeBtn = actions.querySelector<HTMLButtonElement>('[data-workbench-close-btn]')!
+      const addBtn = rail.querySelector<HTMLButtonElement>('[data-workbench-add-tab]')!
+      const collapseBtn = actions.querySelector<HTMLButtonElement>('[data-workbench-collapse-btn]')!
 
       expect(header.className).toContain('overflow-hidden')
       if (clearMac) {
         expect(header.className).toContain('pl-[24px]')
       }
+      expect(rail.className).toContain('min-w-0')
+      expect(rail.className).toContain('flex-1')
       expect(tabs.className).toContain('min-w-0')
-      expect(tabs.className).toContain('flex-1')
       expect(tabs.className).toContain('flex-nowrap')
       expect(tabs.className).toContain('overflow-x-auto')
       expect(tabs.querySelectorAll('[data-workbench-tab]').length).toBe(6)
-      expect(tabs.contains(closeBtn)).toBe(false)
+      expect(tabs.contains(collapseBtn)).toBe(false)
       expect(tabs.contains(addBtn)).toBe(false)
+      expect(actions.querySelector('[data-workbench-close-btn]')).toBeNull()
 
       expect(actions.className).toContain('shrink-0')
       expect(actions.className).toContain('border-l')
       expect(actions.className).toContain('bg-page')
       expect(addBtn).not.toBeNull()
-      expect(closeBtn).not.toBeNull()
-      expect(closeBtn.className).toContain('shrink-0')
+      expect(collapseBtn).not.toBeNull()
+      expect(actions.querySelector('[data-workbench-fullwidth-btn]')).not.toBeNull()
 
       await act(async () => {
         useAppStore.setState({ sidecarOpen: true })
-        closeBtn.click()
+        collapseBtn.click()
       })
       expect(useAppStore.getState().sidecarOpen).toBe(false)
     }
@@ -155,7 +158,7 @@ describe('Defect 1: RightWorkbench close button stays fixed in narrow containers
     expect(pane.className).toContain('shrink')
     expect(pane.className).not.toContain('shrink-0')
     expect(pane.className).toContain('overflow-hidden')
-    expect(pane.querySelector('[data-workbench-close-btn]')).not.toBeNull()
+    expect(pane.querySelector('[data-workbench-collapse-btn]')).not.toBeNull()
   })
 })
 

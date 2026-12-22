@@ -180,12 +180,6 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
   const { vendorWindows, globalSpendWarn } = partitionQuotaWindows(quotaWindows)
   const appVersion = upgradeStatus?.current_version ?? '0.2.0'
 
-  const cycleTheme = () => {
-    const order = ['light', 'dark', 'system'] as const
-    const idx = order.indexOf(themePref === 'night' ? 'dark' : themePref)
-    setThemePref(order[(idx + 1) % order.length])
-  }
-
   const toggleMenu = (kind: Exclude<FooterMenuKind, null>) => {
     setLangSubOpen(false)
     setAwakeTipOpen(false)
@@ -451,7 +445,7 @@ export function SidebarFooterDock({ collapsed }: { collapsed: boolean }) {
           setOpenMenu(null)
           setCommandPaletteOpen(true)
         }}
-        onCycleTheme={cycleTheme}
+        onSelectTheme={(pref) => setThemePref(pref)}
         onOpenSettings={() => {
           setOpenMenu(null)
           setSettingsOpen(true)

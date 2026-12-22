@@ -10,6 +10,7 @@ import type {
   KeepAwakeState,
   LookAroundSuggestion,
   ModelDescriptor,
+  NativeExecutionMode,
   NeedsYouEntry,
   ProjectEntry,
   ProviderPresetView,
@@ -519,6 +520,37 @@ const DEMO_STEER_CAPABILITY_BY_BACKEND: Record<string, SteerCapability> = {
   'claude-code': 'cancel_and_requeue',
   'gemini-cli': 'cancel_and_requeue',
   'opencode-cli': 'unsupported',
+}
+
+export function applyDemoDispatchReadiness(
+  backends: AgentBackendStatus[],
+  mode: NativeExecutionMode,
+): void {
+  for (const backend of backends) {
+    if (
+      backend.backend_id === 'offline-demo' ||
+      backend.backend_id === 'offline/backup' ||
+      backend.backend_id === 'demo'
+    ) {
+      backend.dispatch_readiness = 'ready_demo'
+      continue
+    }
+    if (backend.ui_status.primary === 'not_installed') {
+      backend.dispatch_readiness = 'not_installed'
+    } else if (backend.ui_status.primary === 'quota_exhausted') {
+      backend.dispatch_readiness = 'quota_exhausted'
+    } else if (backend.ui_status.primary === 'unauthenticated') {
+      backend.dispatch_readiness = 'needs_login'
+    } else if (backend.kind === 'direct_llm') {
+      backend.dispatch_readiness = 'ready_relay'
+    } else if (mode === 'tier2_local_login_direct') {
+      backend.dispatch_readiness = 'ready_direct'
+    } else if (backend.credential_handle_id) {
+      backend.dispatch_readiness = 'ready_relay'
+    } else {
+      backend.dispatch_readiness = 'needs_direct_or_relay'
+    }
+  }
 }
 
 export function applyDemoSteerCapabilityDefaults(backends: AgentBackendStatus[]): void {

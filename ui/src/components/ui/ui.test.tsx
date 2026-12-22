@@ -83,7 +83,10 @@ describe('IconButton（A2）', () => {
     await render(<IconButton label="开关侧栏" action="toggleSidebar" on>x</IconButton>)
     const b = $('button[aria-label="开关侧栏"]')
     expect(b.getAttribute('aria-pressed')).toBe('true')
-    await act(async () => { b.focus() })
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+      b.focus()
+    })
     const tip = await vi.waitFor(() => {
       const t = document.querySelector('[data-slot="tooltip-content"]')
       if (!t) throw new Error('tooltip not open')
@@ -97,7 +100,10 @@ describe('IconButton（A2）', () => {
     const onClick = vi.fn()
     await render(<IconButton label="检测" disabled disabledReason="先填写 API Key" onClick={onClick}>x</IconButton>)
     const b = $('button[aria-label="检测"]')
-    await act(async () => { b.focus() })
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+      b.focus()
+    })
     const tip = await vi.waitFor(() => {
       const t = document.querySelector('[data-slot="tooltip-content"]')
       if (!t) throw new Error('tooltip not open')

@@ -152,14 +152,25 @@ export function shouldRouteAppSettingsNative(
   }
 
   // B4 fail-closed: when authoritative current settings have not loaded yet (`current == null`),
-  // treat any >= L2 tier or spend_guardrails mutation as privileged so we never under-route.
+  // treat any >= L2 tier, Tier 2 native direct escalation, or spend_guardrails mutation as privileged.
   if (current == null) {
     if (patch.default_autonomy_tier != null && autonomyTierRank(patch.default_autonomy_tier) >= 2) {
+      return true
+    }
+    if (patch.native_execution_mode === 'tier2_local_login_direct') {
       return true
     }
     if (patch.spend_guardrails != null) {
       return true
     }
+  }
+
+  const curNativeMode = current?.native_execution_mode ?? 'tier1_zero_net_relay'
+  if (
+    curNativeMode !== 'tier2_local_login_direct' &&
+    patch.native_execution_mode === 'tier2_local_login_direct'
+  ) {
+    return true
   }
 
   const curTier: AutonomyTier = current?.default_autonomy_tier ?? 'l1'

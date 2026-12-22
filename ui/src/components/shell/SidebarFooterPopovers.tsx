@@ -1,16 +1,14 @@
 // Extracted viewport-clamped createPortal popovers for SidebarFooterDock (P0-5 / D37 / D40).
-import type { CSSProperties, RefObject } from 'react'
+import { useRef, type CSSProperties, type KeyboardEvent, type RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { ArrowUpRight, Check, Globe, Languages, Pin, PinOff, RefreshCw, Settings, ShieldAlert, Square, Terminal } from 'lucide-react'
+import {
+  ArrowUpRight, Check, Globe, Languages, Monitor, Moon, Pin, PinOff,
+  RefreshCw, Settings, ShieldAlert, Square, Sun, Terminal,
+} from 'lucide-react'
 import type {
-  ActiveRunEntry,
-  AgentBackendStatus,
-  KeepAwakeMode,
-  QuotaWindow,
-  SessionId,
-  UsageAttributionDimension,
-  UsageReport,
+  ActiveRunEntry, AgentBackendStatus, KeepAwakeMode, QuotaWindow,
+  SessionId, UsageAttributionDimension, UsageReport,
 } from '@hexagon/protocol-ts'
 import { bindingFor } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
@@ -19,35 +17,15 @@ import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { ShortcutKbd } from '@/components/ui/kbd'
 import {
-  buildHonestQuotaCards,
-  classifyLocalSpendStage,
-  formatHonestPaygText,
-  formatQuotaResetCountdown,
-  formatQuotaResetUtc,
-  localSpendStageLabelKey,
+  buildHonestQuotaCards, classifyLocalSpendStage, formatHonestPaygText,
+  formatQuotaResetCountdown, formatQuotaResetUtc, localSpendStageLabelKey,
 } from '@/lib/quotaWindows'
 
 export function QuotaHoverCardPortal({
-  visible,
-  pos,
-  popRef,
-  tokPerSec,
-  quotaPinned,
-  clientMode,
-  backends,
-  usageReport,
-  lastBackendModelUsageReport,
-  usageDimension,
-  vendorWindows,
-  globalSpendWarn,
-  quotaRefreshing,
-  onRefreshQuota,
-  onOpenEngines,
-  onEnter,
-  onLeave,
-  onTogglePin,
-  onOpenUsage,
-  onOpenGeneralSettings,
+  visible, pos, popRef, tokPerSec, quotaPinned, clientMode, backends,
+  usageReport, lastBackendModelUsageReport, usageDimension, vendorWindows,
+  globalSpendWarn, quotaRefreshing, onRefreshQuota, onOpenEngines,
+  onEnter, onLeave, onTogglePin, onOpenUsage, onOpenGeneralSettings,
 }: {
   visible: boolean
   pos: CSSProperties | null
@@ -401,23 +379,16 @@ export function KeepAwakeMenuPortal({
   )
 }
 
+const QUICK_THEME_OPTIONS: { id: 'light' | 'dark' | 'system'; labelKey: string; IconComp: typeof Sun }[] = [
+  { id: 'light', labelKey: 'theme.light', IconComp: Sun },
+  { id: 'dark', labelKey: 'theme.dark', IconComp: Moon },
+  { id: 'system', labelKey: 'theme.system', IconComp: Monitor },
+]
+
 export function QuickMenuPortal({
-  open,
-  pos,
-  popRef,
-  sidecarOpen,
-  ptyDrawerOpen,
-  themePref,
-  langSubOpen,
-  appVersion,
-  onToggleLangSub,
-  onToggleWorkbench,
-  onTogglePty,
-  onOpenPalette,
-  onCycleTheme,
-  onOpenSettings,
-  onOpenDiagnostics,
-  onClose,
+  open, pos, popRef, sidecarOpen, ptyDrawerOpen, themePref, langSubOpen, appVersion,
+  onToggleLangSub, onToggleWorkbench, onTogglePty, onOpenPalette, onSelectTheme,
+  onOpenSettings, onOpenDiagnostics, onClose,
 }: {
   open: boolean
   pos: CSSProperties | null
@@ -431,13 +402,34 @@ export function QuickMenuPortal({
   onToggleWorkbench: () => void
   onTogglePty: () => void
   onOpenPalette: () => void
-  onCycleTheme: () => void
+  onSelectTheme: (pref: 'light' | 'dark' | 'system') => void
   onOpenSettings: () => void
   onOpenDiagnostics: () => void
   onClose: () => void
 }) {
   const { t, i18n } = useTranslation()
+  const themeBtnRefs = useRef<Array<HTMLButtonElement | null>>([])
   if (!open || !pos || typeof document === 'undefined') return null
+
+  const normalizedTheme: 'light' | 'dark' | 'system' =
+    themePref === 'light' ? 'light' : themePref === 'dark' || themePref === 'night' ? 'dark' : 'system'
+
+  const handleThemeKeyDown = (idx: number, id: 'light' | 'dark' | 'system', e: KeyboardEvent) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      e.preventDefault()
+      const next = (idx + 1) % QUICK_THEME_OPTIONS.length
+      onSelectTheme(QUICK_THEME_OPTIONS[next].id)
+      themeBtnRefs.current[next]?.focus()
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      e.preventDefault()
+      const prev = (idx + QUICK_THEME_OPTIONS.length - 1) % QUICK_THEME_OPTIONS.length
+      onSelectTheme(QUICK_THEME_OPTIONS[prev].id)
+      themeBtnRefs.current[prev]?.focus()
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault()
+      onSelectTheme(id)
+    }
+  }
 
   return createPortal(
     <div
@@ -494,21 +486,46 @@ export function QuickMenuPortal({
 
       <div className="my-1 border-t border-line-soft" />
 
-      <button
-        type="button"
-        role="menuitem"
-        onClick={onCycleTheme}
-        className="flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] text-ink-2 hover:bg-hover hover:text-ink"
+      <div
+        data-slot="quick-menu-theme-row"
+        className="flex h-8 items-center justify-between gap-2 rounded-[7px] px-2.5 text-[12px] text-ink-2"
       >
-        <span className="flex items-center gap-2">
-          <Icon
-            name={themePref === 'light' ? 'sun' : themePref === 'dark' || themePref === 'night' ? 'moon' : 'computer'}
-            size={13}
-          />
-          {t('theme.label')}
-        </span>
-        <span className="text-[11px] text-ink-3">{t(`theme.${themePref === 'night' ? 'dark' : themePref}`)}</span>
-      </button>
+        <span>{t('theme.label')}</span>
+        <div
+          role="radiogroup"
+          aria-label={t('theme.label')}
+          data-slot="quick-menu-theme-radiogroup"
+          className="inline-flex h-6 items-center gap-0.5 rounded-[var(--r-sm)] bg-inset p-0.5 ring-1 ring-line-soft"
+        >
+          {QUICK_THEME_OPTIONS.map((opt, idx) => {
+            const selected = normalizedTheme === opt.id
+            const OptIcon = opt.IconComp
+            return (
+              <button
+                key={opt.id}
+                ref={(node) => { themeBtnRefs.current[idx] = node }}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={t(opt.labelKey)}
+                title={t(opt.labelKey)}
+                tabIndex={selected ? 0 : -1}
+                data-quick-theme-option={opt.id}
+                onClick={() => onSelectTheme(opt.id)}
+                onKeyDown={(e) => handleThemeKeyDown(idx, opt.id, e)}
+                className={[
+                  'hx-press hx-focus inline-flex h-5 w-6 cursor-pointer items-center justify-center rounded-[6px] transition-colors duration-150',
+                  selected
+                    ? 'bg-surface text-ink shadow-[var(--shadow-xs)] ring-1 ring-line'
+                    : 'text-ink-3 hover:bg-hover/60 hover:text-ink',
+                ].join(' ')}
+              >
+                <OptIcon className="size-[13px]" aria-hidden="true" />
+              </button>
+            )
+          })}
+        </div>
+      </div>
 
       <button
         type="button"

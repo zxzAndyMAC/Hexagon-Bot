@@ -256,7 +256,24 @@
     "forkFromHere": "Bifurcar daqui",
     "retryLastTurn": "Tentar novamente último turno",
     "retryLastTurnHint": "O último turno não foi concluído. Tentar novamente a partir da sua última mensagem?",
-    "jumpToBottom": "Ir para o final"
+    "jumpToBottom": "Ir para o final",
+    "structuredErrors": {
+      "defaultEngine": "este motor",
+      "defaultModel": "O modelo selecionado",
+      "tier1BlockedTitle": "O modo estrito sem rede bloqueia o acesso direto a {{engine}}",
+      "tier1BlockedDesc": "Ative o login local direto (Tier 2) em Permissões ou vincule um relay de API em Serviços de modelos.",
+      "actionEnableDirect": "Ativar direto em Permissões",
+      "actionBindRelay": "Vincular relay de API",
+      "unauthTitle": "{{engine}} não está autenticado ou a sessão expirou",
+      "unauthDesc": "Conclua o login local para retomar a conversa imediatamente.",
+      "actionGoLogin": "Ir para autenticação →",
+      "workspaceRequiredTitle": "Vincule primeiro um diretório de trabalho local",
+      "workspaceRequiredDesc": "Esta operação exige uma pasta de projeto local autorizada antes de executar.",
+      "actionPickWorkspace": "Escolher pasta local",
+      "transientTitle": "{{model}} está temporariamente indisponível",
+      "transientDesc": "Tente novamente em instantes ou troque para outro motor pronto.",
+      "actionSwitchEngine": "Trocar motor"
+    }
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -520,7 +537,15 @@
     "tabUsage": "Uso e cotas",
     "tabEngines": "Motores CLI e ACP",
     "searchPlaceholder": "Filtrar motores…",
-    "filterActionNeeded": "A configurar"
+    "filterActionNeeded": "A configurar",
+    "nativeModeCapsuleDirect": "Motores nativos: Direto local",
+    "nativeModeCapsuleRelay": "Motores nativos: Relay estrito",
+    "modeDirect": "Direto",
+    "modeRelay": "Relay",
+    "modeDemo": "Offline demo",
+    "modeNeedsRelay": "Requer relay",
+    "stateNeedsRelay": "Requer relay",
+    "actionConfigureRelay": "Configurar modo"
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -1486,7 +1511,12 @@
     "gitRequiresRepo": "Vincule um repositório Git para ver branches e worktrees.",
     "terminalDockHint": "As sessões PTY abrem na gaveta inferior de largura total.",
     "tabArtifact": "Artefato",
-    "descArtifact": "Prévia offline isolada para Markdown, CSV, SVG, Mermaid e HTML."
+    "descArtifact": "Prévia offline isolada para Markdown, CSV, SVG, Mermaid e HTML.",
+    "allTabs": "Todas as abas",
+    "expandFullWidth": "Expandir em largura total",
+    "restoreSplit": "Restaurar visão dividida",
+    "expandRight": "Expandir painel direito",
+    "collapseRight": "Recolher painel direito"
   },
   "composerQueue": {
     "editItem": "Editar mensagem na fila",
@@ -1542,7 +1572,16 @@
       "unavailable": "Indisponível"
     },
     "subtitle": "Inspecione permissões de privacidade do macOS e solicite acesso sob demanda.",
-    "title": "Permissões do sistema e privacidade"
+    "title": "Permissões do sistema e privacidade",
+    "nativeModeTitle": "Modo de execução CLI nativo",
+    "nativeModeSubtitle": "Escolha se as CLIs nativas autenticadas localmente conectam diretamente ou ficam confinadas ao relay Tier 1 sem rede.",
+    "nativeModeTier2Title": "Login local direto (Tier 2)",
+    "nativeModeTier2Badge": "Recomendado",
+    "nativeModeTier2Desc": "Permite que CLIs nativas autenticadas conversem usando seu login local; chats sem projeto usam um diretório sandbox vazio e isolado.",
+    "nativeModeTier1Title": "Relay estrito sem rede (Tier 1)",
+    "nativeModeTier1Badge": "Alto isolamento",
+    "nativeModeTier1Desc": "Mantém subprocessos CLI estritamente offline e permite inferência apenas via relay de chave API vinculada ao host.",
+    "nativeModeTier2Notice": "As CLIs nativas conectarão diretamente usando sua conta local autenticada. Escritas de arquivos e comandos sensíveis continuam regidos pelo modo de permissão atual."
   },
   "toolCard": {
     "approveOnceBtn": "Aprovar uma vez",
@@ -1756,7 +1795,8 @@
     "configureBtn": "Configurar",
     "tiersCount": "{{count}} níveis",
     "unsupportedShort": "Fixo",
-    "applyModelBtn": "Aplicar modelo"
+    "applyModelBtn": "Aplicar modelo",
+    "sectionDemo": "Demonstração offline (Offline demo)"
   },
   "activeRuns": {
     "cancelRun": "Cancelar execução",

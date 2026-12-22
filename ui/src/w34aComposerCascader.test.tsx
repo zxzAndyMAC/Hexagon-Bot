@@ -66,6 +66,15 @@ beforeEach(async () => {
   await act(async () => {
     await useAppStore.getState().setClient(demo)
     await useAppStore.getState().bootstrap()
+    // D58 Contract §1.2: cascader only lists genuinely ready engines in the selectable ready rail;
+    // mark codex-acp and anthropic-api ready in this cascader suite's fixture so multi-agent & fallback tests run.
+    useAppStore.setState((s) => ({
+      backends: s.backends.map((b) =>
+        b.backend_id === 'codex-acp' || b.backend_id === 'anthropic-api'
+          ? { ...b, ui_status: { primary: 'ready', sub_badges: [], cooling_down_until_ms: null } }
+          : b,
+      ),
+    }))
   })
   container = document.createElement('div')
   document.body.appendChild(container)

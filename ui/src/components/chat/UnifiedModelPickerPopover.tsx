@@ -46,6 +46,7 @@ export function UnifiedModelPickerPopover({
   const bots = useAppStore((s) => s.bots)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+  const setActiveView = useAppStore((s) => s.setActiveView)
 
   const sessionSummary = useMemo(() => {
     if (!sessionId) return null
@@ -143,6 +144,8 @@ export function UnifiedModelPickerPopover({
       onOpenChange={onOpenChange}
       onCloseAutoFocus={onCloseAutoFocus}
       onOpenSettingsProviders={() => openSettingsOnTab('providers')}
+      onOpenSettingsPermissions={() => openSettingsOnTab('permissions')}
+      onOpenEngines={() => setActiveView('usage')}
       popoverDataSlot="backend-popover"
       triggerDataAttrs={{ 'data-backend-capsule': '' }}
       onChange={({ backendId, modelId, effort, policy }) => {

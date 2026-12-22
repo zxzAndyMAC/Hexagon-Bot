@@ -256,7 +256,24 @@
     "forkFromHere": "从此处分叉",
     "retryLastTurn": "重试上一回合",
     "retryLastTurnHint": "上一回合未完成，是否从最后一条消息重新执行？",
-    "jumpToBottom": "回到底部"
+    "jumpToBottom": "回到底部",
+    "structuredErrors": {
+      "defaultEngine": "该引擎",
+      "defaultModel": "当前模型",
+      "tier1BlockedTitle": "当前处于严格零网模式，无法直接调用 {{engine}}",
+      "tier1BlockedDesc": "可前往权限设置开启本地登录直连（Tier 2），或在模型服务中绑定 API 中继。",
+      "actionEnableDirect": "前往权限设置开启直连",
+      "actionBindRelay": "绑定 API 中继",
+      "unauthTitle": "{{engine}} 尚未登录或登录已过期",
+      "unauthDesc": "完成本机登录后即可立即对话。",
+      "actionGoLogin": "前往登录认证 →",
+      "workspaceRequiredTitle": "该操作需要先绑定一个本地工作目录",
+      "workspaceRequiredDesc": "请先为当前会话选择一个已授权的本地项目文件夹后再继续。",
+      "actionPickWorkspace": "选择本地目录",
+      "transientTitle": "{{model}} 暂时无响应，请稍后重试或切换其他引擎",
+      "transientDesc": "可能是临时网络波动或服务繁忙，您可以立即重试或切换至其他就绪引擎。",
+      "actionSwitchEngine": "切换引擎"
+    }
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -520,7 +537,15 @@
     "tabUsage": "用量与配额",
     "tabEngines": "CLI / ACP 引擎",
     "searchPlaceholder": "筛选引擎…",
-    "filterActionNeeded": "待配置"
+    "filterActionNeeded": "待配置",
+    "nativeModeCapsuleDirect": "原生引擎：本地直连",
+    "nativeModeCapsuleRelay": "原生引擎：严格中继",
+    "modeDirect": "直连",
+    "modeRelay": "中继",
+    "modeDemo": "离线演示",
+    "modeNeedsRelay": "需绑定中继",
+    "stateNeedsRelay": "需绑定中继",
+    "actionConfigureRelay": "前往配置"
   },
   "browser": {
     "title": "内置浏览器与 CUA",
@@ -1486,7 +1511,12 @@
     "gitRequiresRepo": "请先绑定一个 Git 仓库工作区以查看分支与 Worktree。",
     "terminalDockHint": "交互式 PTY 终端位于底部宽屏抽屉中，点击下方按钮立即展开。",
     "tabArtifact": "产物预览",
-    "descArtifact": "离线隔离沙箱预览 Markdown、CSV、SVG、Mermaid 与 HTML。"
+    "descArtifact": "离线隔离沙箱预览 Markdown、CSV、SVG、Mermaid 与 HTML。",
+    "allTabs": "全部标签页",
+    "expandFullWidth": "展开全宽",
+    "restoreSplit": "恢复并排",
+    "expandRight": "展开右侧区域",
+    "collapseRight": "收起右侧区域"
   },
   "composerQueue": {
     "editItem": "编辑排队消息",
@@ -1542,7 +1572,16 @@
       "unavailable": "不可用"
     },
     "subtitle": "查看 macOS 系统隐私权限并按需发起授权。",
-    "title": "系统权限与隐私"
+    "title": "系统权限与隐私",
+    "nativeModeTitle": "原生引擎执行模式",
+    "nativeModeSubtitle": "控制已登录的本地原生 CLI 是否允许直连厂商服务，或严格限定在 Tier 1 零网沙箱中继内运行。",
+    "nativeModeTier2Title": "本地登录直连（Tier 2）",
+    "nativeModeTier2Badge": "开箱即用",
+    "nativeModeTier2Desc": "允许已登录的原生 CLI 直接使用本机登录态对话；无项目纯聊自动分配安全空沙箱目录。",
+    "nativeModeTier1Title": "严格零网沙箱中继（Tier 1）",
+    "nativeModeTier1Badge": "高隔离",
+    "nativeModeTier1Desc": "原生 CLI 子进程完全断网，仅允许经设置页绑定的 API Key 中继推理。",
+    "nativeModeTier2Notice": "原生 CLI 将使用本机已登录账号直连厂商服务；本地文件写操作与高危命令仍严格受当前授权模式管控。"
   },
   "toolCard": {
     "approveOnceBtn": "仅批准本次",
@@ -1756,7 +1795,8 @@
     "configureBtn": "去配置",
     "tiersCount": "{{count}} 档",
     "unsupportedShort": "固定",
-    "applyModelBtn": "应用此模型"
+    "applyModelBtn": "应用此模型",
+    "sectionDemo": "离线演示（Offline demo）"
   },
   "activeRuns": {
     "cancelRun": "取消运行",
