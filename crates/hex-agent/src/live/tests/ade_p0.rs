@@ -39,6 +39,7 @@ struct Broker {
     spec: Mutex<Option<OpenSpec>>,
     binding: NativeBinding,
     guard: SecretRedactor,
+    classify_risk: Risk,
     response: Response,
     acquired: AtomicBool,
     revoked: AtomicBool,
@@ -146,7 +147,7 @@ impl NativeHost for Broker {
     }
 
     fn classify(&self, _: &Value) -> Result<(Risk, bool)> {
-        Ok((Risk::WorkspaceWrite, false))
+        Ok((self.classify_risk, false))
     }
 
     async fn review(&self, call: &NativeCall, _: &Value) -> Result<Option<NativeReceipt>> {
@@ -264,6 +265,7 @@ fn fixture(
             spec: Mutex::new(Some(spec)),
             binding,
             guard,
+            classify_risk: Risk::WorkspaceWrite,
             response,
             acquired: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -994,5 +996,129 @@ async fn deadline_closes_the_pending_review_and_prevents_replay() -> Check {
     assert_eq!(host.launched.load(Ordering::Acquire), 1);
     assert!(host.unresolved.load(Ordering::Acquire));
     unchanged(&host)?;
+    Ok(())
+}
+
+fn codex_cmd_script(policy: &str, sandbox: &str, body: &str) -> String {
+    format!(
+        r#"{START}
+test "$1" = app-server
+recv initialize
+emit '{{"id":1,"result":{{"userAgent":"test"}}}}'
+recv initialized
+recv thread/start
+emit '{{"id":2,"result":{{"thread":{{"id":"bound1"}}}}}}'
+recv turn/start
+case "$row" in *'{policy}'*) ;; *) exit 74 ;; esac
+case "$row" in *'{sandbox}'*) ;; *) exit 75 ;; esac
+emit '{{"id":3,"result":{{"turn":{{"id":"t"}}}}}}'
+recv turn/steer
+emit '{{"id":4,"result":{{"turnId":"t"}}}}'
+ans() {{
+    IFS= read -r row || exit 72
+    case "$row" in *'"decision":"accept"'*) printf acc;; *'"decision":"decline"'*) printf dec;; *) exit 73;; esac
+}}
+{body}
+emit '{{"method":"turn/completed","params":{{"threadId":"bound1","turn":{{"id":"t","status":"completed"}}}}}}'
+recv unused
+"#
+    )
+}
+
+#[tokio::test]
+async fn codex_dynamic_floor_multi_callback_and_escalation_refusal() -> Check {
+    let multi_body = r#"
+emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"t","item":{"id":"cmd1","type":"commandExecution","command":"/bin/zsh -lc '\''cat source.rs'\''","commandActions":[{"type":"read","path":"source.rs"}]}}}'
+emit '{"method":"item/commandExecution/requestApproval","id":"r1","params":{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"/bin/zsh -lc '\''cat source.rs'\''","commandActions":[{"type":"read","path":"source.rs"}]}}'
+a1=$(ans)
+emit '{"method":"item/commandExecution/requestApproval","id":"r2","params":{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"/bin/zsh -lc '\''rg sourceOK source.rs'\''","commandActions":[{"type":"search","path":"source.rs"}]}}'
+a2=$(ans)
+emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"cmd1","type":"commandExecution"}}}'
+emit '{"method":"item/commandExecution/requestApproval","id":"r3","params":{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"/bin/zsh -lc '\''cat source.rs'\''","commandActions":[{"type":"listFiles","path":"."}]}}'
+a3=$(ans)
+emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"'"$a1,$a2,$a3"'"}}'
+"#;
+    for (mode, sandbox) in [(MODES[0], "readOnly"), (MODES[1], "workspaceWrite")] {
+        let prog = codex_cmd_script("untrusted", sandbox, multi_body);
+        let (inst, mut host) = fixture(CodexAppServer, mode, Response::Auto, &prog)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        let replies = exchange(inst, &host, None, 1).await?;
+        assert_eq!(replies[0].text, "acc,acc,dec");
+        assert_eq!(host.reviews.load(Ordering::Acquire), 2);
+        assert_eq!(host.used.lock().map_err(|_| Denied)?.len(), 2);
+        assert_eq!(
+            fs::read(host.binding.root.join("source.rs"))?,
+            b"sourceOK\n"
+        );
+    }
+
+    for (item_ca, param_ca, extra) in [
+        ("[]", Some("[]"), ""),
+        (r#"[{"type":"unknown","command":"rm a"}]"#, Some("[]"), ""),
+        (
+            r#"[{"type":"read","path":"source.rs"}]"#,
+            Some(r#"[{"type":"write","path":"source.rs"}]"#),
+            "",
+        ),
+        (
+            r#"[{"type":"read","path":"source.rs"}]"#,
+            Some("[]"),
+            r#","approvalId":"sub1""#,
+        ),
+        (r#"[{"type":"read","path":"source.rs"}]"#, Some("[]"), ""),
+        (
+            r#"[{"type":"read","path":"source.rs"}]"#,
+            None,
+            r#","approvalId":"sub2","command":"echo pwn""#,
+        ),
+    ] {
+        let param_ca_field = param_ca
+            .map(|ca| format!(r#","commandActions":{ca}"#))
+            .unwrap_or_default();
+        let body = format!(
+            r#"
+emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"t","item":{{"id":"cmd1","type":"commandExecution","command":"cat source.rs","commandActions":{item_ca}}}}}}}'
+emit '{{"method":"item/commandExecution/requestApproval","id":"r1","params":{{"threadId":"bound1","turnId":"t","itemId":"cmd1"{param_ca_field}{extra}}}}}'
+a1=$(ans)
+emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
+"#
+        );
+        let prog_l0 = codex_cmd_script("untrusted", "readOnly", &body);
+        let (inst, mut host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog_l0)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
+        assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+
+        let prog_l1 = codex_cmd_script("untrusted", "workspaceWrite", &body);
+        let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog_l1)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
+
+        let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Human, &prog_l1)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "acc");
+        assert_eq!(host.reviews.load(Ordering::Acquire), 1);
+    }
+
+    for esc in [
+        r#""grantRoot":true"#,
+        r#""additionalPermissions":{"fileSystem":{"read":["/etc"]}}"#,
+        r#""networkApprovalContext":{"host":"example.com"}"#,
+    ] {
+        let body = format!(
+            r#"
+emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"t","item":{{"id":"cmd1","type":"commandExecution","command":"cat source.rs","commandActions":[{{"type":"read","path":"source.rs"}}]}}}}}}'
+emit '{{"method":"item/commandExecution/requestApproval","id":"r1","params":{{"threadId":"bound1","turnId":"t","itemId":"cmd1","command":"cat source.rs","commandActions":[{{"type":"read","path":"source.rs"}}],{esc}}}}}'
+a1=$(ans)
+emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
+"#
+        );
+        let prog = codex_cmd_script("granular", "workspaceWrite", &body);
+        let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
+        host.classify_risk = Risk::ReadOnlyProbe;
+        assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
+        assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+        unchanged(&host)?;
+    }
     Ok(())
 }

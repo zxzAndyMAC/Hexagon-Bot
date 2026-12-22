@@ -1,20 +1,12 @@
-//! Effective permission policy, native tool review and single-use commit.
-use super::*;
+//! Effective permission policy, native tool review and single-use commit (`<= 430L`).
+use super::{approval_parse::Operation, *};
 use crate::transport::wire::turns::approval as ledger;
+use ToolApprovalResolution as Res;
 use agent::live::{NativeAuthority, NativeCall, NativeReceipt};
 use hex_core::{
     SessionPermissionMode as Mode, ToolPermissionVerdict as Verdict, ToolRiskClass as Risk,
 };
 use serde_json::Value;
-
-fn mode(v: SessionPermissionMode) -> Mode {
-    match v {
-        SessionPermissionMode::ReadOnlyPlan => Mode::ReadOnlyPlan,
-        SessionPermissionMode::ControlledApproval => Mode::ControlledApproval,
-        SessionPermissionMode::WorkspaceAuto => Mode::WorkspaceAuto,
-        SessionPermissionMode::FullAutonomy => Mode::FullAutonomy,
-    }
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Policy {
@@ -22,16 +14,16 @@ pub(super) struct Policy {
     pub(super) ancestor: Mode,
     pub(super) organization: Mode,
     pub(super) capability: Mode,
+    pub(super) allow_shell: bool,
     tier: AutonomyTier,
 }
 
 impl Policy {
     pub(super) fn effective(&self) -> Mode {
+        let org = self.organization.to_autonomy_level();
+        let anc = Some(self.ancestor.to_autonomy_level());
         self.requested
-            .resolve_effective(
-                self.organization.to_autonomy_level(),
-                Some(self.ancestor.to_autonomy_level()),
-            )
+            .resolve_effective(org, anc)
             .min(self.capability)
     }
 }
@@ -43,33 +35,30 @@ impl NativePlan {
         lane: &Lane,
     ) -> Result<()> {
         require(self.rights == policy(db, lane)?)?;
-        if let Some(channel) = &self.channel {
-            return require(channel.current());
+        if let Some(ch) = &self.channel {
+            return require(ch.current());
         }
-        // A stateless read cannot restart a native session or repeat a dispatched turn.
-        require(
-            self.rights.effective() == Mode::ReadOnlyPlan
-                && !lane.has_tool()
-                && lane.pending.is_none(),
-        )?;
-        require(db.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM native_turns WHERE session=?
-                 AND (pending=1 OR (subject=? AND backend=? AND native_id IS NOT NULL)))
-             AND NOT EXISTS(SELECT 1 FROM live_grants WHERE turn=? AND request<>?)
-             AND NOT EXISTS(SELECT 1 FROM resume_checkpoints c WHERE c.turn=?
-                 AND NOT EXISTS(SELECT 1 FROM live_starts s JOIN live_grants g ON g.run=s.run
-                    WHERE g.request=? AND s.command=c.command AND c.attempts=0))",
-            rusqlite::params![
-                lane.active.session_id.as_str(),
-                lane.active.summary.bot_id.as_str(),
-                self.route.id.as_str(),
-                lane.active.turn_id.as_str(),
-                self.request,
-                parse::<Uuid>(lane.active.turn_id.as_str())?,
-                self.request,
-            ],
-            |r| r.get::<_, bool>(0),
-        )?)
+        let ro = self.rights.effective() == Mode::ReadOnlyPlan
+            && !lane.has_tool()
+            && lane.pending.is_none();
+        require(ro)?;
+        let a = &lane.active;
+        let q = "SELECT NOT EXISTS(SELECT 1 FROM native_turns WHERE session=?
+             AND (pending=1 OR (subject=? AND backend=? AND native_id IS NOT NULL)))
+         AND NOT EXISTS(SELECT 1 FROM live_grants WHERE turn=? AND request<>?)
+         AND NOT EXISTS(SELECT 1 FROM resume_checkpoints c WHERE c.turn=?
+             AND NOT EXISTS(SELECT 1 FROM live_starts s JOIN live_grants g ON g.run=s.run
+                WHERE g.request=? AND s.command=c.command AND c.attempts=0))";
+        let args = rusqlite::params![
+            a.session_id.as_str(),
+            a.summary.bot_id.as_str(),
+            self.route.id.as_str(),
+            a.turn_id.as_str(),
+            self.request,
+            parse::<Uuid>(a.turn_id.as_str())?,
+            self.request,
+        ];
+        require(db.query_row(q, args, |r| r.get::<_, bool>(0))?)
     }
 }
 
@@ -85,29 +74,27 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
         require(seen.len() < 64 && seen.insert(id.clone()))?;
         let s = SessionSummary::get(db, &id)?;
         require(!s.archived)?;
-        ancestor = ancestor.min(mode(s.permission_mode));
+        ancestor = ancestor.min(ledger::to_core_mode(s.permission_mode));
         parent = s.parent_session_id;
     }
-    let slot = lane
-        .state
-        .chain()
-        .slot(lane.state.active_slot_index().ok_or(Error::Stale)?)
-        .ok_or(Error::Stale)?;
+    let idx = lane.state.active_slot_index().ok_or(Error::Stale)?;
+    let slot = lane.state.chain().slot(idx).ok_or(Error::Stale)?;
     let chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
-    require(
-        chain
-            .slots
-            .iter()
-            .filter(|s| {
-                s.backend_id == lane.active.summary.backend_id
-                    && s.model_id == lane.active.summary.model_id
-                    && s.health == FallbackSlotHealth::Ready
-            })
-            .all(|s| s.permission_profile == slot.permission_profile),
-    )?;
+    let t = &lane.active.summary;
+    let ok = chain
+        .slots
+        .iter()
+        .filter(|s| {
+            s.backend_id == t.backend_id
+                && s.model_id == t.model_id
+                && s.health == FallbackSlotHealth::Ready
+        })
+        .all(|s| s.permission_profile == slot.permission_profile);
+    require(ok)?;
+    use ToolPermissionProfile::{Custom, StandardWorkspace};
     let capability = match bot.tool_permissions {
-        ToolPermissionProfile::StandardWorkspace
-        | ToolPermissionProfile::Custom {
+        StandardWorkspace
+        | Custom {
             allow_write: true, ..
         } => match slot.permission_profile.as_deref() {
             None | Some("full_autonomy") => Mode::FullAutonomy,
@@ -117,116 +104,35 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
         },
         _ => Mode::ReadOnlyPlan,
     };
+    let allow_shell = matches!(
+        bot.tool_permissions,
+        StandardWorkspace
+            | Custom {
+                allow_shell: true,
+                ..
+            }
+    );
+    let org = ledger::level(settings::load(db)?.default_autonomy_tier);
     Ok(Policy {
-        requested: mode(session.permission_mode),
+        requested: ledger::to_core_mode(session.permission_mode),
         ancestor,
         capability,
-        organization: Mode::from_autonomy_level(ledger::level(
-            settings::load(db)?.default_autonomy_tier,
-        )),
+        allow_shell,
+        organization: Mode::from_autonomy_level(org),
         tier: ledger::effective(db, &session)?,
     })
 }
 
-pub(super) enum Operation {
-    Read,
-    Write {
-        path: String,
-        text: String,
-        before: Option<String>,
-    },
-}
-
-impl Operation {
-    pub(super) fn risk(&self) -> Risk {
-        match self {
-            Self::Read => Risk::ReadOnlyProbe,
-            Self::Write {
-                before: Some(_), ..
-            } => Risk::DestructiveMutation,
-            Self::Write { .. } => Risk::WorkspaceWrite,
-        }
-    }
-
-    pub(super) fn parse(request: &Value, root: &w3_work::files::Root) -> Result<Self> {
-        let (input, tool) = if let Some(name) = request["tool_name"].as_str() {
-            (&request["input"], name)
-        } else if request["item"]["type"] == "fileChange" {
-            let changes = request["item"]["changes"].as_array().ok_or(Error::Denied)?;
-            require(changes.len() == 1 && changes[0]["kind"]["type"] == "add")?;
-            (&changes[0], "Add")
-        } else {
-            let call = &request["toolCall"];
-            let name = match call["kind"].as_str() {
-                Some("edit") => "Write",
-                Some("read" | "search") => "Read",
-                _ => return Err(Error::Denied),
-            };
-            (&call["rawInput"], name)
-        };
-        let raw = input["file_path"]
-            .as_str()
-            .or_else(|| input["path"].as_str())
-            .ok_or(Error::Denied)?;
-        let target = Path::new(raw);
-        let path = if target.is_absolute() {
-            target
-                .strip_prefix(root.path())
-                .map_err(|_| Error::Denied)?
-                .to_str()
-                .ok_or(Error::Denied)?
-        } else {
-            raw
-        };
-        require(
-            !path.is_empty()
-                && path.len() <= 240
-                && !path.chars().any(char::is_control)
-                && !path.split('/').any(|s| s.is_empty() || s.starts_with('.')),
-        )?;
-        tools::check_ancestors_and_file(&root.shield()?, path, false).map_err(|_| Error::Denied)?;
-        if matches!(tool, "Read" | "Grep" | "Glob") {
-            return Ok(Self::Read);
-        }
-        let existing = match root.text(path) {
-            Ok(old) => Some(old),
-            Err(Error::Rpc(ErrorCode::NotFound)) => None,
-            Err(err) => return Err(err),
-        };
-        let text = match tool {
-            "Add" if existing.is_none() => input["diff"].as_str().ok_or(Error::Denied)?.to_owned(),
-            "Write" => input["content"].as_str().ok_or(Error::Denied)?.to_owned(),
-            "Edit" => {
-                let old = existing.as_deref().ok_or(Error::Denied)?;
-                let from = input["old_string"].as_str().ok_or(Error::Denied)?;
-                let to = input["new_string"].as_str().ok_or(Error::Denied)?;
-                require(!from.is_empty() && old.matches(from).count() == 1)?;
-                old.replacen(from, to, 1)
-            }
-            _ => return Err(Error::Denied),
-        };
-        require(text.len() <= 48 * 1024)?;
-        Ok(Self::Write {
-            path: path.into(),
-            text,
-            before: existing.as_deref().map(w3_work::files::sha),
-        })
-    }
-}
-
 fn inspect_write(
-    redactor: &core::SecretRedactor,
+    red: &core::SecretRedactor,
     path: &str,
     text: &str,
     before: Option<&str>,
 ) -> Result<()> {
-    if before.is_some_and(|h| {
-        h.len() != 64 || !h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
-        return Err(Error::Denied);
-    }
-    redactor.inspect(path).map_err(|_| Error::Denied)?;
-    redactor.inspect(text).map_err(|_| Error::Denied)
+    let ok = |h: &str| h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    before.is_none_or(ok).then_some(()).ok_or(Error::Denied)?;
+    red.inspect(path).map_err(|_| Error::Denied)?;
+    red.inspect(text).map_err(|_| Error::Denied)
 }
 
 pub(super) struct Approved {
@@ -247,71 +153,95 @@ impl NativeRun {
         require(
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
-        let operation = Operation::parse(request, root)?;
-        require(call.risk == operation.risk())?;
+        let direct = self.channel.direct_home().is_some();
+        let op = Operation::parse(
+            request,
+            root,
+            &self.redactor,
+            direct,
+            self.policy.allow_shell,
+        )?;
+        require(call.risk == op.risk())?;
         let mut authority = NativeAuthority::Policy;
         let expires = self
             .binding
             .expires
-            .min(Instant::now() + Duration::from_secs(60));
-        if let Operation::Write { path, text, before } = &operation {
-            let effective = self.binding.mode();
-            require(effective != Mode::ReadOnlyPlan)?;
-            let human = call.verdict != Verdict::AutoAllow || effective == Mode::ControlledApproval;
-            inspect_write(&self.redactor, path, text, before.as_deref())?;
-            let call_id = call.digest.to_hex();
-            let target = format!(
-                "{path} {} → {} [{call_id}/{}]",
-                before.as_deref().unwrap_or("new"),
-                w3_work::files::sha(text),
-                self.binding.generation
-            );
+            .min(Instant::now() + Duration::from_secs(120));
+        let call_id = call.digest.to_hex();
+        let eff = self.binding.mode();
+        let base_h = call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
+        let clip = |s: &str| s[..s.floor_char_boundary(512.min(s.len()))].to_owned();
+        let spec = match &op {
+            Operation::Read => None,
+            Operation::Write(path, text, before) => {
+                require(eff != Mode::ReadOnlyPlan)?;
+                inspect_write(&self.redactor, path, text, before.as_deref())?;
+                let b = before.as_deref().unwrap_or("new");
+                let sha = w3_work::files::sha(text);
+                let t = format!("{path} {b} → {sha} [{call_id}/{}]", self.binding.generation);
+                Some(("native_write", t, base_h, true, "Native workspace edit"))
+            }
+            Operation::DirectWrite(_, summary, destructive) => {
+                require(eff != Mode::ReadOnlyPlan)?;
+                let t = clip(&format!(
+                    "{summary} [{call_id}/{}]",
+                    self.binding.generation
+                ));
+                Some((
+                    "native_write",
+                    t,
+                    base_h || *destructive,
+                    true,
+                    "Native workspace edit",
+                ))
+            }
+            Operation::DirectCommand(cmd, _, risk, hook) => {
+                require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
+                let high = *risk == Risk::DestructiveMutation || *hook;
+                Some((
+                    "native_command",
+                    clip(cmd),
+                    base_h || high,
+                    high,
+                    "Native workspace command",
+                ))
+            }
+        };
+        if let Some((tool_name, target, human, high_severity, note)) = spec {
             let input = guardian::GuardianInput {
                 session_id: &self.lane.active.session_id,
                 turn_id: &self.lane.active.turn_id,
                 tool_call_id: &call_id,
-                mode: guardian::to_guardian_mode(match effective {
-                    Mode::ReadOnlyPlan => SessionPermissionMode::ReadOnlyPlan,
-                    Mode::ControlledApproval => SessionPermissionMode::ControlledApproval,
-                    Mode::WorkspaceAuto => SessionPermissionMode::WorkspaceAuto,
-                    Mode::FullAutonomy => SessionPermissionMode::FullAutonomy,
-                }),
-                tool_name: "native_write",
+                mode: guardian::to_guardian_mode(ledger::from_core_mode(eff)),
+                tool_name,
                 command_or_target: &target,
                 workspace_bound_ok: true,
                 requires_host_receipt: human,
                 secret: &[],
                 parent_cancel: &self.parent,
             };
-            let decision = if human {
+            let dec = if human {
                 GuardianVerdictKind::EscalateNeedsYou
             } else {
                 GuardianVerdictKind::AllowLowRisk
             };
-            let annotation = guardian::record_deterministic(
-                &self.rt.store,
-                &input,
-                decision,
-                "Native workspace edit",
-            );
+            let ann = guardian::record_deterministic(&self.rt.store, &input, dec, note);
             if human {
-                let (id, rx) = self.approvals.register(
-                    &self.rt,
-                    tools::approval_broker::ApprovalRequestSpec {
-                        active: &self.lane.active,
-                        scope_id: Some(&root.scope),
-                        generation: Some(&root.generation),
-                        call_id: &call_id,
-                        tool_name: "native_write",
-                        target: &target,
-                        tier: self.policy.tier,
-                        requires_host_approval_receipt: true,
-                        high_severity: true,
-                        guardian: Some(annotation),
-                        mcp_min_autonomy: None,
-                    },
-                )?;
-                let response = std::future::poll_fn(move |cx| {
+                let req = tools::approval_broker::ApprovalRequestSpec {
+                    active: &self.lane.active,
+                    scope_id: Some(&root.scope),
+                    generation: Some(&root.generation),
+                    call_id: &call_id,
+                    tool_name,
+                    target: &target,
+                    tier: self.policy.tier,
+                    requires_host_approval_receipt: true,
+                    high_severity,
+                    guardian: Some(ann),
+                    mcp_min_autonomy: None,
+                };
+                let (id, rx) = self.approvals.register(&self.rt, req)?;
+                let res = std::future::poll_fn(move |cx| {
                     use std::task::Poll;
                     if Instant::now() >= expires
                         || self.parent.is_cancelled()
@@ -320,20 +250,20 @@ impl NativeRun {
                         return Poll::Ready(None);
                     }
                     match rx.try_recv() {
-                        Ok(value) => Poll::Ready(Some(value)),
+                        Ok(v) => Poll::Ready(Some(v)),
                         Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
                         Err(mpsc::TryRecvError::Empty) => {
-                            let Ok(mut wake) = self.wake.lock() else {
+                            let Ok(mut w) = self.wake.lock() else {
                                 return Poll::Ready(None);
                             };
-                            *wake = Some(cx.waker().clone());
+                            *w = Some(cx.waker().clone());
                             Poll::Pending
                         }
                     }
                 })
                 .await;
                 self.approvals.remove(&id);
-                if response != Some(ToolApprovalResolution::ApprovedOnce) {
+                if !matches!(res, Some(Res::ApprovedOnce | Res::ApprovedSession)) {
                     return Ok(None);
                 }
                 authority = NativeAuthority::Human;
@@ -346,7 +276,7 @@ impl NativeRun {
             call: call.clone(),
             authority,
             expires,
-            operation,
+            operation: op,
         });
         Ok(Some(NativeReceipt {
             call: call.clone(),
@@ -357,23 +287,36 @@ impl NativeRun {
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
         let root = self.root.as_ref().ok_or(Error::Denied)?;
-        let approved = self
+        let app = self
             .pending
             .lock()
             .map_err(|_| Error::Stopped)?
             .take()
             .ok_or(Error::Denied)?;
-        require(
-            receipt.call == approved.call
-                && receipt.expires == approved.expires
-                && receipt.authority == approved.authority
-                && Instant::now() < approved.expires
-                && self.active.load(Ordering::Acquire),
-        )?;
+        let ok = receipt.call == app.call
+            && receipt.expires == app.expires
+            && receipt.authority == app.authority
+            && Instant::now() < app.expires
+            && self.active.load(Ordering::Acquire);
+        require(ok)?;
         self.current()?;
-        if let Operation::Write { path, text, before } = approved.operation {
-            let installation = self.installation.clone();
-            installation.verify_content()?;
+        if !matches!(app.operation, Operation::Read) {
+            self.installation.verify_content()?;
+            let scm = matches!(
+                app.operation,
+                Operation::Write(..) | Operation::DirectWrite(..)
+            );
+            let _guard = scm
+                .then(|| {
+                    self.rt
+                        .store
+                        .scm
+                        .admission
+                        .try_read()
+                        .map_err(|_| Error::Denied)
+                })
+                .transpose()?;
+            let inst = self.installation.clone();
             let claim = self.checkpoint.clone();
             let root = root.clone();
             let expected = self.policy.clone();
@@ -381,31 +324,37 @@ impl NativeRun {
             let token = self.parent.clone();
             let channel = self.channel.clone();
             let route = self.route.clone();
-            let _guard = self
-                .rt
-                .store
-                .scm
-                .admission
-                .try_read()
-                .map_err(|_| Error::Denied)?;
+            let op = app.operation;
             self.rt.store.db.write(move |db| {
                 claim.check(db)?;
                 root.check(db)?;
-                require(policy(db, &lane)? == expected)?;
-                tools::check_ancestors_and_file(&root.shield()?, &path, false)
-                    .map_err(|_| Error::Denied)?;
-                let mut old = before.map(|sha| root.lock(&path, &sha)).transpose()?;
-                if let Some(lock) = old.as_mut() {
-                    root.prepare(&path, &text, lock)?;
-                }
+                let cur = policy(db, &lane)?;
+                require(cur == expected)?;
                 route.readiness()?;
-                require(
-                    channel.current()
-                        && !token.is_cancelled()
-                        && installation.current_identity()
-                        && Instant::now() < approved.expires,
-                )?;
-                root.replace(&path, &text, old.as_mut())
+                let live = channel.current()
+                    && !token.is_cancelled()
+                    && inst.current_identity()
+                    && Instant::now() < app.expires;
+                require(live)?;
+                match op {
+                    Operation::Read => Ok(()),
+                    Operation::Write(path, text, before) => {
+                        tools::check_ancestors_and_file(&root.shield()?, &path, false)
+                            .map_err(|_| Error::Denied)?;
+                        let mut old = before.map(|sha| root.lock(&path, &sha)).transpose()?;
+                        if let Some(lock) = old.as_mut() {
+                            root.prepare(&path, &text, lock)?;
+                        }
+                        root.replace(&path, &text, old.as_mut())
+                    }
+                    Operation::DirectWrite(paths, ..) => {
+                        approval_parse::recheck_direct_paths(&paths, &root)
+                    }
+                    Operation::DirectCommand(cmd, cwd, ..) => {
+                        require(cur.allow_shell)?;
+                        approval_parse::recheck_direct_command(&cmd, cwd.as_deref(), &root)
+                    }
+                }
             })?;
         }
         self.negotiated(true).map_err(|_| Error::Stale)
@@ -418,25 +367,22 @@ mod tests {
 
     #[test]
     fn native_write_checks_inputs_before_formatting_host_digests() -> Result<()> {
-        let guard = core::SecretRedactor::new();
-        let secret = "X9kLm2PqR7vW4nZ8yT1cB6dFaB9xK2mN";
-        assert!(guard.inspect(secret).is_err());
-        for (path, text) in [(secret, "ok"), ("note", secret)] {
-            assert!(matches!(
-                inspect_write(&guard, path, text, None),
-                Err(Error::Denied)
-            ));
+        let g = core::SecretRedactor::new();
+        let sec = "X9kLm2PqR7vW4nZ8yT1cB6dFaB9xK2mN";
+        assert!(g.inspect(sec).is_err());
+        for (p, t) in [(sec, "ok"), ("note", sec)] {
+            assert!(matches!(inspect_write(&g, p, t, None), Err(Error::Denied)));
         }
-        for bad in [
-            String::new(),
-            "a".repeat(63),
-            "a".repeat(65),
-            "A".repeat(64),
-            "g".repeat(64),
-            "é".repeat(32),
+        for b in [
+            "",
+            &"a".repeat(63),
+            &"a".repeat(65),
+            &"A".repeat(64),
+            &"g".repeat(64),
+            &"é".repeat(32),
         ] {
             assert!(matches!(
-                inspect_write(&guard, "note", "ok", Some(&bad)),
+                inspect_write(&g, "note", "ok", Some(b)),
                 Err(Error::Denied)
             ));
         }
@@ -445,28 +391,28 @@ mod tests {
         let scope = crate::memory::WorkspaceScope::resolve(Some(&dir))?
             .id()
             .ok_or(Error::Invalid)?;
+        let fp = crate::auth::workspace::fingerprint(&dir)?;
         let root = w3_work::files::Root::from_verified(
             SessionId::new(fresh()),
             scope.into(),
             "gen-1".into(),
-            crate::auth::workspace::fingerprint(&dir)?,
+            fp,
             dir,
         )?;
         let old = (0..128)
             .map(|i| format!("ordinary line {i}"))
-            .find(|s| guard.inspect(&w3_work::files::sha(s)).is_err())
+            .find(|s| g.inspect(&w3_work::files::sha(s)).is_err())
             .ok_or(Error::Invalid)?;
-        inspect_write(&guard, "note", &old, None)?;
+        inspect_write(&g, "note", &old, None)?;
         root.replace("note", &old, None)?;
-        let request = serde_json::json!({
-            "tool_name":"Write", "input":{"file_path":"note", "content":"revised"}
-        });
-        let Operation::Write { path, text, before } = Operation::parse(&request, &root)? else {
+        let req = serde_json::json!({"tool_name":"Write","input":{"file_path":"note","content":"revised"}});
+        let Operation::Write(path, text, before) = Operation::parse(&req, &root, &g, false, false)?
+        else {
             return Err(Error::Invalid);
         };
         let digest = before.ok_or(Error::Invalid)?;
         assert_eq!(digest, core::sha256(old.as_bytes()).to_hex());
-        inspect_write(&guard, &path, &text, Some(&digest))?;
+        inspect_write(&g, &path, &text, Some(&digest))?;
         let mut lock = root.lock(&path, &digest)?;
         root.prepare(&path, &text, &mut lock)?;
         root.replace(&path, &text, Some(&mut lock))?;

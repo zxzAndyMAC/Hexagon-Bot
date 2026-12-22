@@ -1,5 +1,5 @@
 //! Workspace confinement and A3 native host callbacks.
-use super::approval::Operation;
+use super::approval_parse::Operation;
 use super::*;
 use crate::transport::wire::turns::approval as ledger;
 use agent::live::{Cleanup, GroupExit, NativeCall, NativeHost, NativeReceipt};
@@ -422,9 +422,15 @@ impl NativeHost for NativeRun {
     }
 
     fn classify(&self, request: &Value) -> agent::Result<(Risk, bool)> {
-        let op =
-            Operation::parse(request, self.root.as_ref().ok_or(Denied)?).map_err(|_| Denied)?;
-        Ok((op.risk(), false))
+        let op = Operation::parse(
+            request,
+            self.root.as_ref().ok_or(Denied)?,
+            &self.redactor,
+            self.channel.direct_home().is_some(),
+            self.policy.allow_shell,
+        )
+        .map_err(|_| Denied)?;
+        Ok((op.risk(), op.is_push_or_hook()))
     }
 
     async fn review(

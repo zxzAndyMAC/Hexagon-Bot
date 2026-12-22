@@ -1,5 +1,6 @@
 //! Native CLI/ACP dispatch and per-turn driver state.
 mod approval;
+mod approval_parse;
 mod chat_dir;
 mod host;
 mod private_dir;

@@ -42,6 +42,32 @@ fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
 
+fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
+    let (pa, ia) = (&params["commandActions"], &item["commandActions"]);
+    if !(pa.is_null() || pa.is_array()) || !(ia.is_null() || ia.is_array()) {
+        return false;
+    }
+    if pa.as_array().is_some_and(Vec::is_empty) {
+        return false;
+    }
+    let sub = !params["approvalId"].is_null() && params["approvalId"].as_str() != Some("");
+    let pc = params["command"].as_str().filter(|s| !s.is_empty());
+    let ic = item["command"].as_str().filter(|s| !s.is_empty());
+    if sub && pa.is_null() && pc.is_some() && pc != ic {
+        return false;
+    }
+    let mut non_empty = 0usize;
+    let ok = [pa, ia]
+        .into_iter()
+        .filter_map(|v| v.as_array().filter(|a| !a.is_empty()))
+        .all(|arr| {
+            non_empty += 1;
+            arr.iter()
+                .all(|a| matches!(a["type"].as_str(), Some("read" | "listFiles" | "search")))
+        });
+    ok && non_empty > 0
+}
+
 impl<H: NativeHost> Run<'_, H> {
     async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.sequence = self.sequence.checked_add(1).ok_or(Stale)?;
@@ -175,27 +201,38 @@ impl<H: NativeHost> Run<'_, H> {
                 continue;
             };
             if let Some(id) = v.get("id") {
-                let floor = match method {
-                    "item/commandExecution/requestApproval" => Risk::CommandExec,
-                    "item/fileChange/requestApproval" => Risk::WorkspaceWrite,
+                let is_cmd = match method {
+                    "item/commandExecution/requestApproval" => true,
+                    "item/fileChange/requestApproval" => false,
                     _ => {
                         self.send(json!({"id":id,"error":{"code":-32601,"message":"Unsupported"}}))
                             .await?;
                         continue;
                     }
                 };
-                // Approval frames can contain only an item ID. Bind the
-                // previously observed operation, never a reason string alone.
-                let item = p["itemId"].as_str().and_then(|key| items.remove(key));
+                // Approval frames can contain only an item ID. Keep item until
+                // item/completed so multi-subcommand callbacks on one itemId succeed.
+                let item = p["itemId"].as_str().and_then(|key| items.get(key).cloned());
                 let allow = if let Some(item) = item {
+                    let no_escalation = p["grantRoot"].is_null()
+                        && p["additionalPermissions"].is_null()
+                        && p["networkApprovalContext"].is_null();
+                    let type_ok = if is_cmd {
+                        item["type"].as_str() == Some("commandExecution")
+                    } else {
+                        item["type"].as_str() == Some("fileChange")
+                    };
+                    let floor = if !is_cmd {
+                        Risk::WorkspaceWrite
+                    } else if no_escalation && is_readonly_command_actions(p, &item) {
+                        Risk::ReadOnlyProbe
+                    } else {
+                        Risk::CommandExec
+                    };
                     p["threadId"] == self.id
                         && p["turnId"] == active
-                        && p["grantRoot"].is_null()
-                        && matches!(
-                            (floor, item["type"].as_str()),
-                            (Risk::CommandExec, Some("commandExecution"))
-                                | (Risk::WorkspaceWrite, Some("fileChange"))
-                        )
+                        && no_escalation
+                        && type_ok
                         && self
                             .permit(id, &json!({"item":item,"request":v}), floor)
                             .await?
