@@ -278,19 +278,46 @@ fn map_protocol(protocol: &platform::Protocol) -> ProtocolState {
     }
 }
 
+fn project_descriptors(report: &probe::ProbeReport) -> (Vec<String>, Vec<ModelDescriptor>) {
+    if report.model_catalog.is_empty() {
+        let ids = report.available_models.clone();
+        let descriptors = ids
+            .iter()
+            .cloned()
+            .map(turns::selection::descriptor)
+            .collect();
+        return (ids, descriptors);
+    }
+    let mut ids = Vec::with_capacity(
+        report
+            .model_catalog
+            .len()
+            .max(report.available_models.len()),
+    );
+    let mut descriptors = Vec::with_capacity(ids.capacity());
+    for model in &report.model_catalog {
+        let mut desc = turns::selection::descriptor(model.id.clone());
+        desc.display_name = model.display_name.clone();
+        desc.effort_spec = model.effort_spec.clone();
+        ids.push(model.id.clone());
+        descriptors.push(desc);
+    }
+    for id in &report.available_models {
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.clone());
+            descriptors.push(turns::selection::descriptor(id.clone()));
+        }
+    }
+    (ids, descriptors)
+}
+
 fn project(b: &mut AgentBackendStatus, report: &probe::ProbeReport) {
     if let InstallationState::Available { version, .. } = &mut b.orthogonal.installation {
         *version = report.version.clone();
     }
     b.orthogonal.auth = map_auth(&report.auth);
     b.orthogonal.protocol = map_protocol(&report.protocol);
-    b.available_models = report.available_models.clone();
-    b.model_descriptors = b
-        .available_models
-        .iter()
-        .cloned()
-        .map(turns::selection::descriptor)
-        .collect();
+    (b.available_models, b.model_descriptors) = project_descriptors(report);
     b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
 }
 
@@ -810,6 +837,11 @@ impl Kernel {
                 }
             }
             route.describe(b);
+            if let Some(proof) = route.live_probe()
+                && !proof.report.model_catalog.is_empty()
+            {
+                (b.available_models, b.model_descriptors) = project_descriptors(&proof.report);
+            }
         }
         let direct = self.native_exec_mode.read().map_err(|_| Error::Stopped)?.0
             == NativeExecutionMode::Tier2LocalLoginDirect;
@@ -1292,5 +1324,113 @@ impl crate::transport::RelayControl {
         cache.snapshots.remove(&id);
         cache.candidates.insert(id, vec![]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_backend() -> AgentBackendStatus {
+        status(
+            BackendId::new(fresh()),
+            "claude",
+            InstallationState::Available {
+                resolved_path: Some("/opt/homebrew/bin/claude".into()),
+                version: None,
+                binary_fingerprint: None,
+            },
+            SafeU64::new(1).unwrap_or_default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn project_preserves_model_catalog_for_unauthenticated_backends() {
+        let mut backend = test_backend();
+        let spec = EffortSpec::Levels {
+            values: ["low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .to_vec(),
+            default_value: Some("medium".into()),
+        };
+        let report = probe::ProbeReport {
+            legacy_codex: false,
+            version: Some("2.1.346".into()),
+            auth: platform::Auth::SignedOut,
+            protocol: platform::Protocol::Cli,
+            model_catalog: vec![
+                platform::model_probe::ProbedModel {
+                    id: "default".into(),
+                    display_name: Some("Default".into()),
+                    effort_spec: spec.clone(),
+                    wire_variants: vec![],
+                },
+                platform::model_probe::ProbedModel {
+                    id: "sonnet".into(),
+                    display_name: Some("Claude Sonnet".into()),
+                    effort_spec: spec.clone(),
+                    wire_variants: vec![],
+                },
+            ],
+            available_models: vec!["default".into(), "sonnet".into(), "legacy-extra".into()],
+            observed: Instant::now(),
+        };
+
+        project(&mut backend, &report);
+
+        assert_eq!(backend.orthogonal.auth, AuthState::SignedOut);
+        assert_eq!(
+            backend.ui_status.primary,
+            BackendUiPrimaryState::Unauthenticated
+        );
+        assert_eq!(
+            backend.available_models,
+            vec!["default", "sonnet", "legacy-extra"]
+        );
+        assert_eq!(backend.model_descriptors.len(), 3);
+        assert_eq!(backend.model_descriptors[0].id, "default");
+        assert_eq!(
+            backend.model_descriptors[0].display_name.as_deref(),
+            Some("Default")
+        );
+        assert_eq!(backend.model_descriptors[0].effort_spec, spec);
+        assert_eq!(backend.model_descriptors[1].id, "sonnet");
+        assert_eq!(
+            backend.model_descriptors[1].display_name.as_deref(),
+            Some("Claude Sonnet")
+        );
+        assert_eq!(backend.model_descriptors[1].effort_spec, spec);
+        assert_eq!(backend.model_descriptors[2].id, "legacy-extra");
+        assert_eq!(backend.model_descriptors[2].display_name, None);
+        assert_eq!(
+            backend.model_descriptors[2].effort_spec,
+            EffortSpec::Unknown
+        );
+    }
+
+    #[test]
+    fn project_falls_back_to_available_models_when_catalog_empty() {
+        let mut backend = test_backend();
+        let report = probe::ProbeReport {
+            legacy_codex: false,
+            version: Some("2.1.346".into()),
+            auth: platform::Auth::SignedOut,
+            protocol: platform::Protocol::Cli,
+            model_catalog: vec![],
+            available_models: vec!["default".into(), "sonnet".into()],
+            observed: Instant::now(),
+        };
+
+        project(&mut backend, &report);
+
+        assert_eq!(backend.available_models, vec!["default", "sonnet"]);
+        assert_eq!(backend.model_descriptors.len(), 2);
+        assert!(
+            backend
+                .model_descriptors
+                .iter()
+                .all(|m| m.display_name.is_none() && m.effort_spec == EffortSpec::Unknown)
+        );
     }
 }

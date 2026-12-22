@@ -317,6 +317,210 @@ fn change(c: &mut Client, direct: bool, approve: bool) -> Test {
     Ok(())
 }
 #[test]
+fn claude_needs_login_preserves_catalog_and_rejects_dispatch() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().canonicalize()?;
+    for name in [
+        ".local",
+        ".local/bin",
+        ".hexagon",
+        ".hexagon/v2",
+        ".hexagon/v2/run",
+    ] {
+        let path = home.join(name);
+        fs::create_dir(&path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let claude_bin = home.join(".local/bin/claude");
+    fs::write(
+        &claude_bin,
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo 2.1.346; exit 0;;\nauth) echo '{\"loggedIn\":false}'; exit 0;;\n*) printf '%s\\n' \"$*\" > \"$HOME/claude_executed\"; exit 99;;\nesac\n",
+    )?;
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700))?;
+    let services = HostServices::default().with_home_dir(home.clone());
+    let run = home.join(".hexagon/v2/run");
+    let sock = run.join("daemon.sock");
+    let daemon = thread::spawn(move || serve_host(&run, KEY, services));
+    let start = Instant::now();
+    let mut client = loop {
+        match Client::connect(&sock, &AppKey::new(KEY)) {
+            Ok(c) => break c,
+            Err(_) if start.elapsed() < Duration::from_secs(8) => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| -> Test {
+        let expected_ids = ["default", "sonnet", "opus", "haiku"];
+        let expected_effort = EffortSpec::Levels {
+            values: ["low", "medium", "high", "xhigh", "max"]
+                .map(String::from)
+                .to_vec(),
+            default_value: Some("medium".into()),
+        };
+        let wait_start = Instant::now();
+        let claude = loop {
+            let b = backend(&mut client, Agent::Claude)?;
+            if b.orthogonal.auth == protocol::AuthState::SignedOut {
+                break b;
+            }
+            if wait_start.elapsed() > Duration::from_secs(10) {
+                return Err(format!("claude not signed out: {b:?}").into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            claude.ui_status.primary,
+            protocol::BackendUiPrimaryState::Unauthenticated
+        );
+        assert_eq!(claude.dispatch_readiness, Some(NeedsLogin));
+        assert!(!claude.capabilities.streaming);
+        assert_eq!(claude.available_models, expected_ids);
+        assert_eq!(claude.model_descriptors.len(), 4);
+        for (desc, expected_id) in claude.model_descriptors.iter().zip(expected_ids) {
+            assert_eq!(desc.id, expected_id);
+            assert_eq!(desc.display_name, None);
+            assert_eq!(desc.effort_spec, expected_effort);
+        }
+
+        // Switching to Tier2LocalLoginDirect must still keep unauthenticated claude fail-closed
+        // while preserving full 4/4 model catalog + 5-level effort metadata.
+        change(&mut client, true, true)?;
+        let claude_direct = backend(&mut client, Agent::Claude)?;
+        assert_eq!(
+            claude_direct.ui_status.primary,
+            protocol::BackendUiPrimaryState::Unauthenticated
+        );
+        assert_eq!(claude_direct.dispatch_readiness, Some(NeedsLogin));
+        assert!(!claude_direct.capabilities.streaming);
+        assert_eq!(claude_direct.model_descriptors, claude.model_descriptors);
+
+        let R::BotList { bots } = query(&mut client, Q::ListBots)? else {
+            return Err("bots".into());
+        };
+        let bot_id = bots[0].bot_id.clone();
+        let chain_id = bots[0].fallback_chain_id.clone();
+
+        // No active route exists for unauthenticated claude: effort-pinned chain upsert is denied.
+        let rejected_effort_upsert = client.ping(cmd_frame(C::UpsertFallbackChain {
+            chain_id: Some(chain_id.clone()),
+            name: "Unauth Claude Effort".into(),
+            shared: true,
+            slots: vec![protocol::FallbackSlot {
+                backend_id: claude.backend_id.clone(),
+                model_id: "sonnet".into(),
+                effort: Some("high".into()),
+                permission_profile: None,
+                health: protocol::FallbackSlotHealth::Ready,
+            }],
+        }))?;
+        assert!(matches!(rejected_effort_upsert, ServerFrame::Error { .. }));
+
+        let A::SessionCreated { session } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("session".into());
+        };
+
+        // Direct override targeting unauthenticated claude + sonnet must be strictly rejected.
+        let override_reply = client.ping(cmd_frame(C::SendMessage {
+            session_id: session.session_id.clone(),
+            text: "hello claude".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: Some(claude.backend_id.clone()),
+            override_model_id: Some("sonnet".into()),
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        }))?;
+        assert!(matches!(override_reply, ServerFrame::Error { .. }));
+
+        // Even if claude is placed on the bot's fallback chain, agent options mark it unselectable
+        // and SendMessage is strictly rejected without dispatching or spawning claude.
+        command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: Some(chain_id),
+                name: "Unauth Claude".into(),
+                shared: true,
+                slots: vec![protocol::FallbackSlot {
+                    backend_id: claude.backend_id.clone(),
+                    model_id: "sonnet".into(),
+                    effort: None,
+                    permission_profile: None,
+                    health: protocol::FallbackSlotHealth::Ready,
+                }],
+            },
+        )?;
+        let R::AgentOptions { options } = query(
+            &mut client,
+            Q::ListAgentOptions {
+                session_id: Some(session.session_id.clone()),
+                bot_id,
+            },
+        )?
+        else {
+            return Err("agent options".into());
+        };
+        assert_eq!(options.options.len(), 1);
+        assert!(!options.options[0].selectable);
+        assert_eq!(options.options[0].models.len(), 1);
+        assert_eq!(options.options[0].models[0].id, "sonnet");
+        assert_eq!(options.options[0].models[0].effort_spec, expected_effort);
+
+        let chain_reply = client.ping(cmd_frame(C::SendMessage {
+            session_id: session.session_id.clone(),
+            text: "hello claude via chain".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        }))?;
+        assert!(matches!(chain_reply, ServerFrame::Error { .. }));
+
+        let R::SessionLoaded { snapshot } = query(
+            &mut client,
+            Q::LoadSession {
+                session_id: session.session_id,
+                since_seq: None,
+                limit: None,
+            },
+        )?
+        else {
+            return Err("snapshot".into());
+        };
+        assert!(!snapshot.summary.is_running);
+        assert!(snapshot.active_turns.is_empty());
+        assert!(
+            !snapshot
+                .entries
+                .iter()
+                .any(|e| matches!(e.kind, protocol::TimelineEntryKind::AssistantMessage { .. }))
+        );
+        assert!(!home.join("claude_executed").exists());
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+#[test]
 fn direct_chat() -> Test {
     run_chat(false)
 }
