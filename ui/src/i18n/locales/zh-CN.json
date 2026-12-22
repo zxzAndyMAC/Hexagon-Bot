@@ -1186,7 +1186,9 @@
     "forceReapplySave": "确认覆盖保存",
     "candidateCopiedToast": "已复制你的修改到剪贴板",
     "candidatePreservedNotice": "已从磁盘加载最新版本，你之前的修改已保留备份。",
-    "restoreCandidate": "恢复我的修改"
+    "restoreCandidate": "恢复我的修改",
+    "modePreview": "预览",
+    "modeSource": "源码"
   },
   "keepAwake": {
     "title": "防休眠守护",

@@ -508,7 +508,9 @@ input[type='checkbox']:not([role='switch']):checked:focus-visible { box-shadow: 
 input[type='radio']:checked:focus-visible { box-shadow: inset 0 0 0 5px var(--accent), var(--focus-ring); }
 input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabled { opacity: .4; cursor: default; }
 
-input, textarea { font: inherit; color: var(--ink); }
+@layer base {
+  input, textarea { font: inherit; color: var(--ink); }
+}
 ::placeholder { color: var(--ink-3); }
 
 /* 时间线密度与语义节点（票 21） */
@@ -962,14 +964,62 @@ input, textarea { font: inherit; color: var(--ink); }
   box-shadow: var(--shadow-card);
 }
 
+[data-slot="ide-markdown-preview"] .msg-body.md-doc {
+  padding: 20px 28px;
+}
+[data-slot="ide-markdown-preview"] .msg-body.md-doc > * {
+  max-width: 100%;
+}
+.hx-ide-surface-text,
+[data-slot="ide-shiki-overlay"],
+.hx-ide-textarea {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 400;
+  line-height: 20px;
+  tab-size: 2;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  padding: 12px;
+  white-space: pre;
+  overflow-wrap: normal;
+  box-sizing: border-box;
+  border: 0;
+  margin: 0;
+}
+[data-slot="ide-shiki-overlay"] {
+  padding-right: 36px;
+  padding-bottom: 36px;
+}
+[data-slot="ide-shiki-overlay"] .hx-tk-k {
+  font-weight: 400;
+}
+[data-slot="ide-shiki-overlay"] .hx-tk-c {
+  font-style: normal;
+}
 .hx-ide-textarea {
   user-select: text;
   -webkit-user-select: text;
   pointer-events: auto;
+  color: var(--ink);
+  -webkit-text-fill-color: var(--ink);
+  caret-color: var(--ink);
+}
+.hx-ide-textarea[data-ide-overlay-active="true"] {
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--ink);
 }
 .hx-ide-textarea::selection {
   background: color-mix(in oklch, var(--accent) 34%, transparent);
   color: var(--ink);
+  -webkit-text-fill-color: var(--ink);
+}
+.hx-ide-textarea[data-ide-overlay-active="true"]::selection {
+  background: color-mix(in oklch, var(--accent) 34%, transparent);
+  color: transparent;
+  -webkit-text-fill-color: transparent;
 }
 
 @keyframes hx-voice-bar {

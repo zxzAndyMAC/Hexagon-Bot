@@ -1186,7 +1186,9 @@
     "forceReapplySave": "確認覆蓋儲存",
     "candidateCopiedToast": "已複製你的修改到剪貼簿",
     "candidatePreservedNotice": "已從磁碟載入最新版本，你先前的修改已保留備份。",
-    "restoreCandidate": "還原我的修改"
+    "restoreCandidate": "還原我的修改",
+    "modePreview": "預覽",
+    "modeSource": "原始碼"
   },
   "keepAwake": {
     "title": "防休眠守護",
