@@ -89,6 +89,8 @@ fn frame(io: Outbound) -> Result<Value> {
 pub(super) struct PersistentAcp {
     wire: Acp,
     prompt: Value,
+    meta_append_supported: bool,
+    resumed: bool,
 }
 
 impl<H: NativeHost> Run<'_, H> {
@@ -137,6 +139,10 @@ impl<H: NativeHost> Run<'_, H> {
         }
         self.send(frame(init)?).await?;
         let result = self.handshake_response(1).await?;
+        let supports_meta_append =
+            result["result"]["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"]
+                .as_bool()
+                == Some(true);
         let mut harness = crate::harness::Harness::default();
         let (_, next) = wire.receive(&result, "", &mut harness, self.guard())?;
         let mut open = frame(next.ok_or(Denied)?)?;
@@ -150,6 +156,21 @@ impl<H: NativeHost> Run<'_, H> {
             open["params"]["mcpServers"] = json!([{
                 "name":"ade","command":path,"args":[],"env":[]
             }]);
+        }
+        if resume.is_none()
+            && supports_meta_append
+            && let Some(sys) = self
+                .prompt_payload
+                .as_ref()
+                .and_then(|p| p.system_instructions.as_deref())
+        {
+            open["params"]["_meta"] = json!({
+                "antigravity": {
+                    "systemPrompt": {
+                        "append": sys
+                    }
+                }
+            });
         }
         self.send(open).await?;
         let result = self.handshake_response(2).await?;
@@ -187,6 +208,8 @@ impl<H: NativeHost> Run<'_, H> {
         Ok(PersistentAcp {
             wire,
             prompt: frame(next.ok_or(Denied)?)?,
+            meta_append_supported: supports_meta_append,
+            resumed: resume.is_some(),
         })
     }
 
@@ -240,7 +263,17 @@ impl<H: NativeHost> Run<'_, H> {
         self.sequence = id;
         let mut prompt = state.prompt.clone();
         prompt["id"] = json!(id);
-        prompt["params"]["prompt"][0]["text"] = json!(turn.prompt);
+        let text = if !state.resumed
+            && !state.meta_append_supported
+            && self.turn == 1
+            && let Some(payload) = &self.prompt_payload
+            && payload.system_instructions.is_some()
+        {
+            payload.format_turn1_fallback(&turn.prompt)
+        } else {
+            turn.prompt.clone()
+        };
+        prompt["params"]["prompt"][0]["text"] = json!(text);
         self.send(prompt).await?;
         let mut harness = crate::harness::Harness::default();
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;

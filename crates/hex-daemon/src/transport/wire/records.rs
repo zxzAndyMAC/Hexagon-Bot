@@ -40,12 +40,22 @@ pub(super) fn clean_model_id(s: &str) -> Result<()> {
     valid(s.len() <= 128 && crate::platform::probe::valid_model_id(s))
 }
 pub(super) fn clean_catalog_text(s: &str, max_len: usize, allow_multiline: bool) -> Result<()> {
+    valid(!s.trim().is_empty())?;
+    clean_optional_catalog_text(s, max_len, allow_multiline)
+}
+pub(super) fn clean_optional_catalog_text(
+    s: &str,
+    max_len: usize,
+    allow_multiline: bool,
+) -> Result<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
     hex_core::SecretRedactor::new()
         .inspect_workspace_source(s)
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
     valid(
-        !s.trim().is_empty()
-            && s.len() <= max_len
+        s.len() <= max_len
             && !s.chars().any(|c| {
                 matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}')
                     || (c.is_control() && !(allow_multiline && matches!(c, '\n' | '\r' | '\t')))

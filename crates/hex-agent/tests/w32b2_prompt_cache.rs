@@ -352,9 +352,13 @@ fn structured_prompt_validate_and_from_capsule() -> Check {
     let capsule = HandoffCapsule::build(input);
     let projected = StructuredPrompt::from_capsule(&capsule, &redactor)?;
     assert_eq!(projected.l0_system, "charter L0\n\nsoul L0");
+    let expected_l1 = format!(
+        "AGENTS.md L1\n\n## Memory\n{}\n<<<\nmemory L1\n>>>",
+        c::MEMORY_FENCE_HEADER
+    );
     assert_eq!(
         projected.l1_workspace_memory.as_deref(),
-        Some("AGENTS.md L1\n\nmemory L1")
+        Some(expected_l1.as_str())
     );
     assert_eq!(
         projected.l2_compaction_summary.as_deref(),
@@ -835,5 +839,279 @@ fn usage_parsing_covers_gemini_deepseek_anthropic_duplicate_guard_and_reasoning(
         assert_eq!(rec.counts.cache_write, Some(50));
         assert!(!rec.counts.cache_read_included_in_input);
     }
+    Ok(())
+}
+
+#[test]
+fn d60_placeholder_soul_filtering_all_seven_locales_and_real_souls() {
+    let placeholders = [
+        "",
+        "   \r\n\t  ",
+        "Offline local text analysis",
+        "Describe this Bot's responsibilities and boundaries.",
+        "# 手动建 Bot\n\nDescribe this Bot's responsibilities and boundaries.",
+        "# Bot\r\n\r\nDescribe this Bot's responsibilities and boundaries.",
+        "# Alpha\n\nDescribe this specialist's focus, constraints, and collaboration style.",
+        "# 架构师\n\n写清该成员的职责分工、边界与协作方式。",
+        "# 成員\n\n描述此成員的職責、邊界與協作方式。",
+        "# 担当\n\nこのメンバーの担当範囲・制約・協働方針を記述してください。",
+        "# Especialista\n\nDescribe el enfoque, los límites y el estilo de colaboración de este especialista.",
+        "# Spécialiste\n\nDécrivez le rôle, les limites et le style de collaboration de ce spécialiste.",
+        "# Especialista\n\nDescreva o foco, as restrições e o estilo de colaboração deste especialista.",
+    ];
+    for sample in placeholders {
+        assert!(
+            c::is_placeholder_soul(sample),
+            "expected placeholder soul to be stripped: {sample:?}"
+        );
+    }
+    let real_souls = [
+        "请用简短中文回答",
+        "# Reviewer\n\nFocus on concurrency.",
+        "Always return verified Rust examples.",
+        "# Helper\n\nDescribe this Bot's responsibilities and boundaries.\nExtra custom rule.",
+    ];
+    for sample in real_souls {
+        assert!(
+            !c::is_placeholder_soul(sample),
+            "expected custom soul to be preserved: {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn d60_codex_additional_context_utf8_chunking_ascii_cjk_emoji_lossless() {
+    for (label, text) in [
+        ("ascii", "a".repeat(9_500)),
+        ("cjk_3byte", "中".repeat(3_500)),
+        ("emoji_4byte", "🚀".repeat(2_500)),
+        ("mixed", "ab中文🚀\n".repeat(1_200)),
+    ] {
+        let chunks = c::chunk_codex_additional_context("hex_ctx", &text);
+        assert!(
+            chunks.len() >= 2,
+            "{label} should split into multiple chunks"
+        );
+        let mut rebuilt = String::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.key, format!("hex_ctx_{:02}", idx + 1));
+            assert!(
+                chunk.value.len() <= c::CODEX_ADDITIONAL_CONTEXT_MAX_BYTES,
+                "{label} chunk {} exceeded 4000 bytes: {}",
+                chunk.key,
+                chunk.value.len()
+            );
+            assert!(!chunk.value.is_empty());
+            rebuilt.push_str(&chunk.value);
+        }
+        assert_eq!(rebuilt, text, "{label} chunking must be lossless");
+    }
+    assert!(c::chunk_codex_additional_context("hex_ctx", "").is_empty());
+}
+
+#[test]
+fn d60_projectors_codex_claude_acp_digest_and_markdown_capsule() -> Check {
+    let redactor = SecretRedactor::new();
+
+    // 1. Codex: developerInstructions vs collaborationMode fallback vs resume vs untrusted.
+    let compiled = c::compile_prompt(&c::PromptCompileInput {
+        scenario: c::PromptScenario::CustomBotOrGroup,
+        workspace_bound: true,
+        soul_markdown: Some("请用简短中文回答".into()),
+        memory_snippets: vec!["Prefer minimal diffs.".into()],
+        workspace_instructions: Some("REPO AGENTS.MD".into()),
+        include_workspace_rules: false,
+        permission_guidance: Some("Request approval before writing files.".into()),
+        ade_tools_enabled: true,
+        plan_anchor: Some("## Approved Plan\n1. Ship D60".into()),
+        persona_overlay: None,
+        include_history: true,
+        timeline_digest: Some("User: hi\nAssistant: hello".into()),
+        decisions: vec!["Keep wire clean".into()],
+        completed_receipts: vec![("read_file".into(), "inspected lib.rs".into())],
+        group_room_history: vec![c::RoomHistoryMessage {
+            speaker: "Architect".into(),
+            role: "bot".into(),
+            text: "Use developerInstructions.".into(),
+        }],
+        untrusted_fragments: vec![c::UntrustedFragment {
+            label: "mcp_app".into(),
+            content: "External untrusted context payload.".into(),
+        }],
+        user_message: "hi".into(),
+        ..Default::default()
+    });
+    assert!(compiled.audit.workspace_rules_skipped_for_native);
+    let sys = compiled.system_instructions.as_deref().ok_or("sys")?;
+    assert!(!sys.contains("REPO AGENTS.MD"));
+    assert!(sys.contains("请用简短中文回答"));
+    assert!(sys.contains(c::MEMORY_FENCE_HEADER));
+    assert!(sys.contains("<<<\nPrefer minimal diffs.\n>>>"));
+    assert!(sys.contains("- [read_file] inspected lib.rs"));
+    assert!(
+        compiled
+            .user_message
+            .starts_with("hi\n\n<quoted_room_history>")
+    );
+    assert!(
+        compiled
+            .user_message
+            .contains("[Architect (bot)]: Use developerInstructions.")
+    );
+
+    // Codex without collaborationMode: developerInstructions set, untrusted in additionalContext.
+    let codex_std = project_codex(&compiled, false, false, &redactor)?;
+    assert_eq!(codex_std.system_instructions.as_deref(), Some(sys));
+    assert_eq!(codex_std.additional_context.len(), 1);
+    assert_eq!(
+        codex_std.additional_context[0].kind,
+        AdditionalContextKind::Untrusted
+    );
+    let extra_json = codex_std
+        .codex_additional_context_json()
+        .ok_or("extra json")?;
+    assert_eq!(extra_json["hex_untrusted_01_01"]["kind"], "untrusted");
+
+    // Codex with collaborationMode: system instructions chunked into application additionalContext.
+    let codex_collab = project_codex(&compiled, false, true, &redactor)?;
+    assert_eq!(codex_collab.system_instructions, None);
+    assert!(
+        codex_collab
+            .additional_context
+            .iter()
+            .any(|e| e.kind == AdditionalContextKind::Application && e.key == "hex_ctx_01")
+    );
+    assert!(
+        codex_collab
+            .additional_context
+            .iter()
+            .any(|e| e.kind == AdditionalContextKind::Untrusted)
+    );
+
+    // Codex with resume = true: omits developerInstructions, still projects untrusted.
+    let codex_resume = project_codex(&compiled, true, false, &redactor)?;
+    assert_eq!(codex_resume.system_instructions, None);
+    assert_eq!(codex_resume.additional_context.len(), 1);
+    assert_eq!(
+        codex_resume.additional_context[0].kind,
+        AdditionalContextKind::Untrusted
+    );
+
+    // Empty untrusted + non-collab => codex_additional_context_json() is None.
+    let unbound = c::compile_prompt(&c::PromptCompileInput {
+        scenario: c::PromptScenario::UnboundChat,
+        soul_markdown: Some(
+            "# 手动建 Bot\n\nDescribe this Bot's responsibilities and boundaries.".into(),
+        ),
+        user_message: "hi".into(),
+        ..Default::default()
+    });
+    assert!(unbound.audit.placeholder_soul_stripped);
+    assert_eq!(unbound.user_message, "hi");
+    let codex_unbound = project_codex(&unbound, false, false, &redactor)?;
+    assert!(codex_unbound.codex_additional_context_json().is_none());
+
+    // 2. Claude: <= 32 KiB inline vs > 32 KiB fallback vs resume = true.
+    let claude_ok = project_claude(&compiled, false, &redactor)?;
+    assert!(claude_ok.claude_inline_system_prompt().is_some());
+    assert!(
+        claude_ok
+            .user_message
+            .contains("<untrusted_context label=\"mcp_app\">")
+    );
+    assert!(
+        !claude_ok
+            .system_instructions
+            .as_deref()
+            .unwrap_or("")
+            .contains("External untrusted")
+    );
+
+    let huge_compiled = c::compile_prompt(&c::PromptCompileInput {
+        scenario: c::PromptScenario::BoundWorkspace,
+        workspace_bound: true,
+        soul_markdown: Some("x".repeat(CLAUDE_APPEND_SYSTEM_PROMPT_MAX_BYTES + 128)),
+        user_message: "hi".into(),
+        ..Default::default()
+    });
+    let claude_big = project_claude(&huge_compiled, false, &redactor)?;
+    assert!(claude_big.claude_inline_system_prompt().is_none());
+    assert!(
+        claude_big
+            .format_turn1_fallback("hi")
+            .contains("\n\n---\n\nhi")
+    );
+    let claude_resume = project_claude(&compiled, true, &redactor)?;
+    assert_eq!(claude_resume.system_instructions, None);
+
+    // 3. ACP: new vs resume + Turn 1 fallback.
+    let acp_new = project_acp(&unbound, false, &redactor)?;
+    assert!(acp_new.system_instructions.is_some());
+    assert!(
+        acp_new
+            .format_turn1_fallback("hi")
+            .contains("\n\n---\n\nhi")
+    );
+    let acp_resumed = project_acp(&unbound, true, &redactor)?;
+    assert_eq!(acp_resumed.system_instructions, None);
+
+    // 4. turn_digest backward-compat & domain separation.
+    let bare = NativePromptPayload {
+        system_instructions: None,
+        user_message: "go".into(),
+        additional_context: Vec::new(),
+        collaboration_mode_active: false,
+        audit: Default::default(),
+    };
+    assert_eq!(bare.turn_digest(), c::sha256(b"go"));
+    let mut with_sys = bare.clone();
+    with_sys.system_instructions = Some("Rule A".into());
+    assert_ne!(with_sys.turn_digest(), c::sha256(b"go"));
+    let mut tampered = with_sys.clone();
+    tampered.system_instructions = Some("Rule B".into());
+    assert_ne!(with_sys.turn_digest(), tampered.turn_digest());
+
+    // 5. Frame budget overflow -> Err(AgentError::Budget).
+    let overflow = NativePromptPayload {
+        system_instructions: Some("z".repeat(260 * 1024)),
+        user_message: "hi".into(),
+        additional_context: Vec::new(),
+        collaboration_mode_active: false,
+        audit: Default::default(),
+    };
+    assert_eq!(overflow.validate(&redactor), Err(AgentError::Budget));
+
+    // 6. draft::render & StructuredPrompt::from_capsule emit zero JSON & strip placeholders.
+    let spec = make_spec(c::BackendTransport::Cli, false);
+    let mut cap_in = base_capsule_input(spec.fence.token);
+    cap_in.goal = "hi".into();
+    cap_in.identity_header.soul_markdown = "Offline local text analysis".into();
+    cap_in.completed_tool_receipts.push(c::CapsuleToolReceipt {
+        action_slot: "s1".into(),
+        tool_name: "read_file".into(),
+        summary: "checked Cargo.toml".into(),
+        result_digest: c::sha256(b"ok"),
+    });
+    let cap = HandoffCapsule::build(cap_in);
+    let rendered = render(&cap, &redactor)?;
+    for forbidden in [
+        "schema_version",
+        "watermark",
+        "reply_slot",
+        "completed_receipts",
+        "Offline local text analysis",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "render() must not contain {forbidden:?}: {rendered}"
+        );
+    }
+    assert!(rendered.contains("- [read_file] checked Cargo.toml"));
+    let sp = StructuredPrompt::from_capsule(&cap, &redactor)?;
+    assert_eq!(sp.l0_system, "");
+    assert_eq!(
+        sp.l2_compaction_summary.as_deref(),
+        Some("- [read_file] checked Cargo.toml")
+    );
     Ok(())
 }

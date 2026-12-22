@@ -63,11 +63,17 @@ fn system_segment_includes_the_actual_chat_declarations_once() -> Test {
     let d = live::boot(h.path(), json!([route]))?;
     let mut c = d.client()?;
     let id = live::configure(&mut c, &[route])?;
+    let bot = c.bots()?.remove(0);
+    c.cmd(C::UpdateBotSoul {
+        bot_id: bot.bot_id,
+        expected_soul_rev: bot.soul.soul_rev,
+        markdown: "Verify every change carefully.".into(),
+    })?;
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
     let body = measured(&mut c, &d, &server)?;
     let system_text = body["messages"][0]["content"].as_str().ok_or("prompt")?;
-    let (permission, soul) = system_text.split_once("\n\n").ok_or("system")?;
-    let rules = soul.len().div_ceil(4) + permission.len().div_ceil(4);
+    assert_eq!(system_text, "Verify every change carefully.");
+    let rules = system_text.len().div_ceil(4);
     let system = rules as u64 + u64::from(tool_tokens(&body)?);
     let parts = usage.breakdown.ok_or("segments")?;
     assert_eq!(parts.system_rules.get(), system);
@@ -233,7 +239,7 @@ fn native_route_does_not_pay_for_chat_declarations() -> Test {
     set_budget(&mut c, &id, 2130)?;
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
     let parts = usage.breakdown.ok_or("parts")?;
-    assert_eq!(parts.system_rules.get(), 27);
+    assert_eq!(parts.system_rules.get(), 7);
     assert_eq!(parts.mcp_schemas.get(), 0);
     let mut p = d.client()?;
     p.sub("native", timeline(&id), None)?;

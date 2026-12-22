@@ -11,6 +11,8 @@ pub use harness::*;
 pub mod live;
 mod prompt;
 pub use prompt::*;
+pub mod prompt_projector;
+pub use prompt_projector::*;
 mod prompt_rounds;
 pub use prompt_rounds::*;
 mod provider_catalog;

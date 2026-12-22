@@ -61,8 +61,8 @@ pub fn clean_metadata_field(text: &str, redactor: &SecretRedactor) -> bool {
     })
 }
 
-/// Shared fail-closed verification for `HandoffCapsule` (used by `render` and `from_capsule`).
-pub(crate) fn validate_capsule(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<()> {
+/// Shared fail-closed verification for `HandoffCapsule` (used by `render`, `from_capsule`, and native turns).
+pub fn validate_capsule(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<()> {
     if !c.pending_effects.is_empty() {
         return Err(AgentError::UnknownWrite);
     }
@@ -87,18 +87,83 @@ pub(crate) fn validate_capsule(c: &HandoffCapsule, redactor: &SecretRedactor) ->
     Ok(())
 }
 
-/// Render an allowlist only. Native payload bytes, process state and raw paths
-/// are never projected into a prompt. Verify even fields we do not render.
-pub fn render(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<String> {
+/// Validates a `HandoffCapsule` fail-closed and compiles it into a clean natural-Markdown IR.
+pub fn render_capsule_payload(
+    c: &HandoffCapsule,
+    redactor: &SecretRedactor,
+    include_workspace_rules: bool,
+) -> Result<hex_core::CompiledPrompt> {
     validate_capsule(c, redactor)?;
     let identity = &c.identity_header;
-    let receipts:Vec<_>=c.completed_tool_receipts.iter().map(|r|json!({
-        "slot":r.action_slot,"tool":r.tool_name,"summary":r.summary,"digest":r.result_digest.to_string()
-    })).collect();
-    let text=json!({"schema_version":c.manifest.schema_version,"goal":c.goal,
-        "constraints":c.constraints,"reply_slot":c.reply_slot,"watermark":c.manifest.high_watermark.get().to_string(),
-        "completed_receipts":receipts,"decisions":c.decisions,"timeline_digest":c.timeline_digest,
-        "soul":identity.soul_markdown,"memory":identity.memory_snippets}).to_string();
+    let workspace_bound = !matches!(
+        c.workspace_snapshot.scope,
+        hex_core::WorkspaceScope::Unbound
+    );
+    let has_custom = !hex_core::is_placeholder_soul(&identity.soul_markdown)
+        || !identity.memory_snippets.is_empty()
+        || c.manifest.group_id.is_some();
+    let scenario = if has_custom {
+        hex_core::PromptScenario::CustomBotOrGroup
+    } else if workspace_bound {
+        hex_core::PromptScenario::BoundWorkspace
+    } else {
+        hex_core::PromptScenario::UnboundChat
+    };
+    let permission_guidance = c
+        .constraints
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ws_rules: Vec<&str> = c
+        .constraints
+        .iter()
+        .skip(1)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let workspace_instructions = (!ws_rules.is_empty()).then(|| ws_rules.join("\n\n"));
+    let completed_receipts = c
+        .completed_tool_receipts
+        .iter()
+        .map(|r| (r.tool_name.clone(), r.summary.clone()))
+        .collect::<Vec<_>>();
+    let include_history = !c.timeline_digest.trim().is_empty()
+        || !c.decisions.is_empty()
+        || !completed_receipts.is_empty();
+    let input = hex_core::PromptCompileInput {
+        scenario,
+        runtime_info_override: None,
+        workspace_bound,
+        soul_markdown: Some(identity.soul_markdown.clone()),
+        memory_snippets: identity.memory_snippets.clone(),
+        workspace_instructions,
+        include_workspace_rules,
+        permission_guidance,
+        ade_tools_enabled: false,
+        plan_anchor: None,
+        persona_overlay: None,
+        include_history,
+        timeline_digest: (!c.timeline_digest.trim().is_empty()).then(|| c.timeline_digest.clone()),
+        decisions: c.decisions.clone(),
+        completed_receipts,
+        group_room_history: Vec::new(),
+        untrusted_fragments: Vec::new(),
+        user_message: c.goal.clone(),
+    };
+    let compiled = hex_core::compile_prompt(&input);
+    let total_bytes = compiled.audit.system_bytes + compiled.audit.user_bytes;
+    if total_bytes > FRAME {
+        return Err(AgentError::Budget);
+    }
+    Ok(compiled)
+}
+
+/// Render an allowlist only as clean natural Markdown (never machine JSON envelopes).
+/// Native payload bytes, process state and raw paths are never projected into a prompt.
+pub fn render(c: &HandoffCapsule, redactor: &SecretRedactor) -> Result<String> {
+    let compiled = render_capsule_payload(c, redactor, true)?;
+    let text = hex_core::render_fallback_markdown(&compiled);
     if text.len() > FRAME {
         return Err(AgentError::Budget);
     }

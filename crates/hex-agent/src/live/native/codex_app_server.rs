@@ -90,6 +90,13 @@ impl<H: NativeHost> Run<'_, H> {
             params["threadId"] = json!(id);
             "thread/resume"
         } else {
+            if let Some(sys) = self
+                .prompt_payload
+                .as_ref()
+                .and_then(|p| p.system_instructions.as_deref())
+            {
+                params["developerInstructions"] = json!(sys);
+            }
             "thread/start"
         };
         let rpc = self.request(method, params).await?;
@@ -119,10 +126,18 @@ impl<H: NativeHost> Run<'_, H> {
     }
 
     pub(super) async fn codex_turn(&mut self, turn: &mut NativeTurn) -> Result<()> {
-        let rpc = self.request("turn/start", json!({
+        let mut params = json!({
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
             "approvalPolicy":approval(self.binding().mode()),"sandboxPolicy":sandbox(self.binding())
-        })).await?;
+        });
+        if let Some(extra) = self
+            .prompt_payload
+            .as_ref()
+            .and_then(|p| p.codex_additional_context_json())
+        {
+            params["additionalContext"] = extra;
+        }
+        let rpc = self.request("turn/start", params).await?;
         let result = self.response(rpc).await?;
         let active = identifier(&result["turn"]["id"])?;
         let mut pending: Option<(u64, String)> = None;
@@ -236,7 +251,15 @@ impl<H: NativeHost> Run<'_, H> {
 
     pub(super) async fn exec_turn(&mut self, prompt: &str) -> Result<()> {
         self.check()?;
-        self.pipe.exec_prompt(prompt).await?;
+        let rendered = if self.turn == 1
+            && let Some(payload) = &self.prompt_payload
+            && payload.system_instructions.is_some()
+        {
+            payload.format_turn1_fallback(prompt)
+        } else {
+            prompt.to_owned()
+        };
+        self.pipe.exec_prompt(&rendered).await?;
         loop {
             let event = self.pipe.read().await?;
             match event["type"].as_str() {
