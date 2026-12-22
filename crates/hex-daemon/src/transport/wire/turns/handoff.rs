@@ -124,7 +124,8 @@ pub(in crate::transport::wire) fn instruction(
     Ok(match approval::effective(db, s)? {
         AutonomyTier::L0 => "Only read-only inspection and planning are allowed.",
         AutonomyTier::L1 => {
-            "Request approval before writing files, running commands, or triggering external effects."
+            "Read-only workspace inspection (reading files, searching, listing directories, git status/diff) is permitted within the bound workspace. \
+             Request approval before writing files, running mutating commands, or triggering external effects."
         }
         AutonomyTier::L2 => {
             "Host-authorized workspace writes are permitted. \

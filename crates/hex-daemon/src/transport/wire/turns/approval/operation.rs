@@ -108,6 +108,26 @@ impl Proposal {
                 ))?;
                 Risk::WorkspaceWrite
             }
+            "native_command" => {
+                require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
+                require(matches!(
+                    bot.tool_permissions,
+                    StandardWorkspace
+                        | Custom {
+                            allow_shell: true,
+                            ..
+                        }
+                ))?;
+                let inner = live::tools::shell_risk::unwrap_single_login_shell(&self.target);
+                if live::tools::shell_risk::classify_shell_risk(inner) == Risk::DestructiveMutation
+                    || live::tools::shell_risk::is_push_or_setup_hook(inner)
+                    || tier == AutonomyTier::L3
+                {
+                    Risk::DestructiveMutation
+                } else {
+                    Risk::CommandExec
+                }
+            }
             "apply_patch" => {
                 require(s.workspace.scope_id().is_some() && mcp_min_autonomy.is_none())?;
                 require(matches!(
@@ -229,7 +249,7 @@ impl Ticket {
         };
         let bot = Bot::get(db, id)?;
         let (risk, subject) = match tool_name.as_str() {
-            "native_write" | "apply_patch" | "run_shell" | "mcp_invoke" => {
+            "native_write" | "native_command" | "apply_patch" | "run_shell" | "mcp_invoke" => {
                 proposal.check_live_tool(s, &bot, *tier, self.mcp_min_autonomy)?
             }
             _ => {
@@ -238,9 +258,9 @@ impl Ticket {
             }
         };
         let (current, verdict) = decision_for_session(db, s, risk)?;
-        // Only the host's live broker can create this ticket. Ordinary proposals
-        // cannot select native_write, including via an agent-supplied call id.
-        let expected_human = tool_name == "native_write"
+        // Only the host's live broker can create these tickets. Ordinary proposals
+        // cannot select native_write or native_command, including via an agent-supplied call id.
+        let expected_human = matches!(tool_name.as_str(), "native_write" | "native_command")
             || verdict == Verdict::RequireHumanApproval
             || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec);
         let expected_args = live_args_digest(&proposal, self.mcp_min_autonomy)?;
