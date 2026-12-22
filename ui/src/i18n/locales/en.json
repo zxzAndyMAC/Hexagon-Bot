@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "this engine",
       "defaultModel": "The selected model",
-      "tier1BlockedTitle": "Strict zero-network mode blocks direct access to {{engine}}",
-      "tier1BlockedDesc": "Enable local login direct mode (Tier 2) in Permissions, or bind an API key relay in Model Services.",
-      "actionEnableDirect": "Enable direct mode in Permissions",
-      "actionBindRelay": "Bind API relay",
+      "backendBlockedTitle": "Unable to start {{engine}} locally",
+      "backendBlockedDesc": "Verify local CLI login and binary integrity in Engines & Usage, or review OS permissions in Settings.",
+      "actionOpenPermissions": "Open Permissions",
+      "actionCheckEngines": "Review Engines",
       "unauthTitle": "{{engine}} is not signed in or its session expired",
       "unauthDesc": "Complete local sign-in to resume chatting immediately.",
       "actionGoLogin": "Go to Sign-in →",
@@ -538,14 +538,8 @@
     "tabEngines": "CLI & ACP Engines",
     "searchPlaceholder": "Filter engines…",
     "filterActionNeeded": "Needs setup",
-    "nativeModeCapsuleDirect": "Native engines: Local direct",
-    "nativeModeCapsuleRelay": "Native engines: Strict relay",
     "modeDirect": "Direct",
-    "modeRelay": "Relay",
-    "modeDemo": "Offline demo",
-    "modeNeedsRelay": "Needs relay",
-    "stateNeedsRelay": "Needs relay",
-    "actionConfigureRelay": "Configure mode"
+    "modeDemo": "Offline demo"
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "Unavailable"
     },
     "subtitle": "Inspect macOS privacy permissions and request access on demand.",
-    "title": "System Permissions & Privacy",
-    "nativeModeTitle": "Native CLI Execution Mode",
-    "nativeModeSubtitle": "Choose whether locally signed-in native CLIs connect directly or remain confined to Tier 1 API key relays.",
-    "nativeModeTier2Title": "Local login direct (Tier 2)",
-    "nativeModeTier2Badge": "Recommended",
-    "nativeModeTier2Desc": "Allow signed-in native CLIs to chat directly using local login; unbound chats use an isolated empty sandbox directory.",
-    "nativeModeTier1Title": "Zero-network relay (Tier 1)",
-    "nativeModeTier1Badge": "High isolation",
-    "nativeModeTier1Desc": "Keep native CLI subprocesses strictly offline and allow inference only through host-bound API key relays.",
-    "nativeModeTier2Notice": "Native CLIs will connect directly to vendor services using your local login. File writes and risky commands remain governed by your session permission mode."
+    "title": "System Permissions & Privacy"
   },
   "toolCard": {
     "approveOnceBtn": "Approve once",

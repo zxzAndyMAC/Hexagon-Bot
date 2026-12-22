@@ -3,11 +3,11 @@
 // enforces (backend_id, model_id) uniqueness + daemon wire-safe effort sanitization,
 // verifies authoritative wire acks & client identity, prunes invalidated session route caches,
 // and ONLY writes local `botReasoningPrefs` after persistence succeeds.
-import type { BackendId, Bot, FallbackChain, FallbackSlot } from '@hexagon/protocol-ts'
+import type { BackendId, Bot, FallbackChain, FallbackSlot, ResolvedModelSelection } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
-import { setBotReasoningPref } from '@/lib/botReasoningPrefs'
+import { clearBotReasoningPref, setBotReasoningPref, type StoredRouteReasoningPref } from '@/lib/botReasoningPrefs'
 import { dedupeFallbackSlots, sanitizeSlotsForWire } from '@/lib/fallbackSlotHelpers'
-import { normalizeProtocolError } from '@/transport'
+import { normalizeProtocolError, type HexClient } from '@/transport'
 
 export interface BotPrimaryRouteInput {
   backendId: BackendId
@@ -154,9 +154,102 @@ export async function saveBotPrimaryRoute(bot: Bot, next: BotPrimaryRouteInput):
         backend_id: next.backendId,
         model_id: next.modelId,
         effort: next.effort,
-        permission_profile: 'standard_workspace',
+        permission_profile: null,
         health: { kind: 'ready' },
       }
   const nextSlots: FallbackSlot[] = [slot0, ...(chain ? chain.slots.slice(1) : [])]
   return saveBotFallbackSlots(bot, nextSlots, { primaryUiEffort: next.effort })
+}
+
+export interface RollbackBotChainMutationParams {
+  expectedClient: HexClient
+  sessionId: string
+  prevBot: Bot
+  prevChain: FallbackChain | undefined
+  prevBotPref: StoredRouteReasoningPref | null
+  prevSelection: ResolvedModelSelection | null
+  isCurrent?: () => boolean
+}
+
+export async function rollbackBotChainMutation({
+  expectedClient,
+  sessionId,
+  prevBot,
+  prevChain,
+  prevBotPref,
+  prevSelection,
+  isCurrent,
+}: RollbackBotChainMutationParams): Promise<boolean> {
+  const stillCurrent = () =>
+    isCurrent ? isCurrent() : useAppStore.getState().client === expectedClient
+  if (!stillCurrent()) return false
+  const afterBot = useAppStore.getState().bots.find((b) => b.bot_id === prevBot.bot_id)
+  let rolledBack = false
+  try {
+    if (afterBot && afterBot.fallback_chain_id !== prevBot.fallback_chain_id) {
+      const botRes = await expectedClient.command({
+        op: 'upsert_bot',
+        bot_id: prevBot.bot_id,
+        display_name: prevBot.display_name,
+        color_token: prevBot.color_token,
+        soul_markdown: prevBot.soul.markdown,
+        fallback_chain_id: prevBot.fallback_chain_id,
+        tool_permissions: prevBot.tool_permissions,
+      })
+      if (!stillCurrent()) return false
+      if (botRes.op === 'bot_saved') {
+        useAppStore.setState((s) => ({
+          bots: s.bots.map((b) => (b.bot_id === prevBot.bot_id ? botRes.bot : b)),
+        }))
+        rolledBack = true
+      }
+    } else if (prevChain) {
+      const chainRes = await expectedClient.command({
+        op: 'upsert_fallback_chain',
+        chain_id: prevChain.chain_id,
+        name: prevChain.name,
+        shared: prevChain.shared,
+        slots: prevChain.slots,
+      })
+      if (!stillCurrent()) return false
+      if (chainRes.op === 'fallback_chain_saved') {
+        useAppStore.setState((s) => ({
+          fallbackChains: s.fallbackChains.map((c) =>
+            c.chain_id === prevChain.chain_id ? chainRes.chain : c,
+          ),
+        }))
+        rolledBack = true
+      }
+    }
+  } catch {
+    // Ignore wire rollback error; do NOT emit a duplicate error toast on top of selectTurnModel's failure toast.
+    rolledBack = false
+  }
+
+  if (!stillCurrent()) return false
+  if (rolledBack) {
+    if (prevBotPref) {
+      setBotReasoningPref(prevBot.bot_id, prevBotPref)
+    } else {
+      clearBotReasoningPref(prevBot.bot_id)
+    }
+    useAppStore.setState((s) => {
+      const nextSel = { ...s.activeModelSelectionBySession }
+      if (prevSelection === null) {
+        delete nextSel[sessionId]
+      } else {
+        nextSel[sessionId] = prevSelection
+      }
+      return { activeModelSelectionBySession: nextSel }
+    })
+    return true
+  }
+
+  useAppStore.setState((s) => {
+    if (!(sessionId in s.activeModelSelectionBySession)) return s
+    const nextSel = { ...s.activeModelSelectionBySession }
+    delete nextSel[sessionId]
+    return { activeModelSelectionBySession: nextSel }
+  })
+  return false
 }

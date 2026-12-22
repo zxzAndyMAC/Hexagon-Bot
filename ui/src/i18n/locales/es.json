@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "este motor",
       "defaultModel": "El modelo seleccionado",
-      "tier1BlockedTitle": "El modo estricto sin red bloquea el acceso directo a {{engine}}",
-      "tier1BlockedDesc": "Activa el acceso directo con sesión local (Tier 2) en Permisos o vincula una retransmisión API en Servicios de modelos.",
-      "actionEnableDirect": "Activar directo en Permisos",
-      "actionBindRelay": "Vincular retransmisión API",
+      "backendBlockedTitle": "No se puede iniciar {{engine}} localmente",
+      "backendBlockedDesc": "Verifica el inicio de sesión local de la CLI y la integridad binaria en Motores y uso, o revisa los permisos del sistema en Configuración.",
+      "actionOpenPermissions": "Abrir Permisos",
+      "actionCheckEngines": "Revisar motores",
       "unauthTitle": "{{engine}} no ha iniciado sesión o la sesión expiró",
       "unauthDesc": "Completa el inicio de sesión local para continuar conversando de inmediato.",
       "actionGoLogin": "Ir a inicio de sesión →",
@@ -538,14 +538,8 @@
     "tabEngines": "Motores CLI y ACP",
     "searchPlaceholder": "Filtrar motores…",
     "filterActionNeeded": "Pendientes",
-    "nativeModeCapsuleDirect": "Motores nativos: Directo local",
-    "nativeModeCapsuleRelay": "Motores nativos: Retransmisión estricta",
     "modeDirect": "Directo",
-    "modeRelay": "Retransmisión",
-    "modeDemo": "Offline demo",
-    "modeNeedsRelay": "Requiere retransmisión",
-    "stateNeedsRelay": "Requiere retransmisión",
-    "actionConfigureRelay": "Configurar modo"
+    "modeDemo": "Offline demo"
   },
   "browser": {
     "title": "Navegador integrado y CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "No disponible"
     },
     "subtitle": "Inspecciona los permisos de privacidad de macOS y solicita acceso bajo demanda.",
-    "title": "Permisos del sistema y privacidad",
-    "nativeModeTitle": "Modo de ejecución CLI nativo",
-    "nativeModeSubtitle": "Elige si las CLI nativas con sesión local se conectan directamente o permanecen en aislamiento Tier 1 con retransmisión.",
-    "nativeModeTier2Title": "Acceso directo con sesión local (Tier 2)",
-    "nativeModeTier2Badge": "Recomendado",
-    "nativeModeTier2Desc": "Permite que las CLI nativas conectadas conversen usando tu sesión local; los chats sin carpeta usan un directorio sandbox vacío.",
-    "nativeModeTier1Title": "Retransmisión sin red (Tier 1)",
-    "nativeModeTier1Badge": "Alto aislamiento",
-    "nativeModeTier1Desc": "Mantiene los subprocesos CLI sin acceso de red y solo permite inferencia mediante retransmisión con API Key vinculada.",
-    "nativeModeTier2Notice": "Las CLI nativas se conectarán directamente con tu cuenta local iniciada. Las escrituras de archivos y comandos riesgosos siguen regulados por el modo de permisos actual."
+    "title": "Permisos del sistema y privacidad"
   },
   "toolCard": {
     "approveOnceBtn": "Aprobar una vez",

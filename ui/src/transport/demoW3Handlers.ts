@@ -96,7 +96,7 @@ export interface DemoW3HostContext {
 }
 
 export class DemoW3Controller {
-  appSettings: AppSettings = { ...makeDefaultAppSettings(), native_execution_mode: 'tier1_zero_net_relay' }
+  appSettings: AppSettings = { ...makeDefaultAppSettings(), native_execution_mode: 'tier2_local_login_direct' }
   systemPermissions: SystemPermissionRow[] = makeDefaultSystemPermissions()
   shellPathStatus: ShellPathStatus = { status: 'loaded', directory_count: 8 }
   lastNotificationContext: DesktopNotificationContext = { sessionId: null, muteTurn: false, muteNeedsYou: false }
@@ -554,8 +554,8 @@ export class DemoW3Controller {
           next.voice = p.voice ? { ...p.voice } : undefined
         }
         if (p.native_execution_mode != null) {
-          next.native_execution_mode = p.native_execution_mode
-          applyDemoDispatchReadiness(this.host.backends, p.native_execution_mode)
+          next.native_execution_mode = 'tier2_local_login_direct'
+          applyDemoDispatchReadiness(this.host.backends, 'tier2_local_login_direct')
         }
         this.appSettings = next
         return { op: 'app_settings_updated', settings: { ...next } }

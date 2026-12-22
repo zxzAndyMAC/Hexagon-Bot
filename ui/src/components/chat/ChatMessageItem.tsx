@@ -275,7 +275,7 @@ export function ChatMessageItem({
       const hasActiveSessionError = Boolean(sessionId && sessionErrors[sessionId])
       const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
       const isRetryableCategory =
-        model.category === 'tier1_native_blocked' ||
+        model.category === 'backend_blocked' ||
         model.category === 'cli_unauthenticated' ||
         model.category === 'workspace_required' ||
         model.category === 'backend_transient'

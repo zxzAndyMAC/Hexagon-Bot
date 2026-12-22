@@ -11,7 +11,7 @@ import type {
 import i18n from '@/i18n'
 
 export type StructuredErrorCategory =
-  | 'tier1_native_blocked'
+  | 'backend_blocked'
   | 'cli_unauthenticated'
   | 'workspace_required'
   | 'backend_transient'
@@ -86,7 +86,7 @@ export function isStructuredSystemNoticeError(
   if (code != null && String(code).trim().length > 0) return true
   const msg = (message ?? '').trim()
   if (!msg) return false
-  if (/^(?:tier1_native_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg)) {
+  if (/^(?:backend_blocked|cli_unauthenticated|workspace_required|backend_transient)\b/i.test(msg)) {
     return true
   }
   return BARE_ENUM_RE.test(msg)
@@ -108,22 +108,25 @@ export function parseStructuredChatError(input: {
     .filter(Boolean)
     .join('\n') || null
 
-  const tier1Match = /tier1_native_blocked(?::([^\s:,;]+))?/i.exec(combined)
-  if (action?.kind === 'open_permissions_settings' || tier1Match) {
-    const engine = lookupEngineLabel(tier1Match?.[1], input.backends)
+  const blockedMatch = /backend_blocked(?::([^\s:,;]+))?/i.exec(combined)
+  if (action?.kind === 'open_permissions_settings' || code === 'backend_blocked' || blockedMatch) {
+    const engine = lookupEngineLabel(blockedMatch?.[1], input.backends)
+    const preferPermissions = action?.kind === 'open_permissions_settings'
+    const permAction: StructuredErrorAction = {
+      kind: 'open_permissions_settings',
+      label: i18n.t('chat.structuredErrors.actionOpenPermissions'),
+    }
+    const enginesAction: StructuredErrorAction = {
+      kind: 'open_engines_usage',
+      label: i18n.t('chat.structuredErrors.actionCheckEngines'),
+    }
     return {
-      category: 'tier1_native_blocked',
-      title: i18n.t('chat.structuredErrors.tier1BlockedTitle', { engine }),
-      reason: i18n.t('chat.structuredErrors.tier1BlockedDesc'),
-      primaryAction: {
-        kind: 'open_permissions_settings',
-        label: i18n.t('chat.structuredErrors.actionEnableDirect'),
-      },
-      secondaryAction: {
-        kind: 'open_providers_settings',
-        label: i18n.t('chat.structuredErrors.actionBindRelay'),
-      },
-      rawCode: code ?? 'policy_hard_refusal',
+      category: 'backend_blocked',
+      title: i18n.t('chat.structuredErrors.backendBlockedTitle', { engine }),
+      reason: i18n.t('chat.structuredErrors.backendBlockedDesc'),
+      primaryAction: preferPermissions ? permAction : enginesAction,
+      secondaryAction: preferPermissions ? enginesAction : permAction,
+      rawCode: code ?? 'backend_blocked',
       rawDetails,
     }
   }
@@ -238,9 +241,9 @@ export function parseStructuredChatError(input: {
 export function formatProtocolErrorMessage(error: ProtocolError): string {
   const raw = `${error.message ?? ''} ${error.details ?? ''}`
 
-  if (/tier1_native_blocked/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
-    const m = /tier1_native_blocked(?::([^\s:,;]+))?/i.exec(raw)
-    return i18n.t('chat.structuredErrors.tier1BlockedTitle', {
+  if (/backend_blocked(?::[^\s:,;]+)?/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
+    const m = /backend_blocked(?::([^\s:,;]+))?/i.exec(raw)
+    return i18n.t('chat.structuredErrors.backendBlockedTitle', {
       engine: lookupEngineLabel(m?.[1]),
     })
   }

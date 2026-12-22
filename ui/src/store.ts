@@ -72,6 +72,9 @@ import i18n from './i18n'
 import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './lib/attachments'
 import { formatBytes } from './lib/formatBytes'
 import { formatProtocolErrorMessage } from './lib/formatProtocolError'
+import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
+import { isBackendDispatchReady } from './components/engines/enginesHelpers'
+import { isDemoBackend, normalizeBackendModels } from './components/ui/routeCascaderHelpers'
 import { composeOutgoingMessage, type PastedSnippet } from './lib/markdownComposer'
 import {
   collectTrustedWorkspaces,
@@ -2177,12 +2180,39 @@ export const useAppStore = create<AppState>((set, get) => {
         if (override) {
           set((s) => {
             const cur = s.overrideBackendBySession[sessionId]
-            if (cur && cur.backend_id === override.backend_id && cur.model_id === override.model_id) {
-              return {
-                overrideBackendBySession: { ...s.overrideBackendBySession, [sessionId]: null },
+            if (!cur || cur.backend_id !== override.backend_id || cur.model_id !== override.model_id) {
+              return s
+            }
+            if (state.client.mode === 'tauri') {
+              const sel = s.activeModelSelectionBySession[sessionId]
+              const selMatches = Boolean(
+                sel &&
+                  sel.next_turn_backend_id === cur.backend_id &&
+                  sel.next_turn_model_id === cur.model_id,
+              )
+              const sessTarget =
+                s.snapshots[sessionId]?.summary.target ??
+                s.sessions.find((x) => x.session_id === sessionId)?.target
+              const bot =
+                sessTarget?.kind === 'direct_bot'
+                  ? s.bots.find((b) => b.bot_id === sessTarget.bot_id)
+                  : undefined
+              const chain = bot
+                ? s.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)
+                : undefined
+              const slot0 = chain?.slots[0]
+              const chainMatches = Boolean(
+                slot0 &&
+                  slot0.backend_id === cur.backend_id &&
+                  slot0.model_id === cur.model_id,
+              )
+              if (!selMatches && !chainMatches) {
+                return s
               }
             }
-            return s
+            return {
+              overrideBackendBySession: { ...s.overrideBackendBySession, [sessionId]: null },
+            }
           })
         }
         const loadRes = await state.client.query({
@@ -2786,20 +2816,55 @@ export const useAppStore = create<AppState>((set, get) => {
   clearSoulPolishPreview: () => set({ soulPolishPreview: null }),
 
   createManualBot: async (displayName) => {
-    const { client, fallbackChains } = get()
-    const chainId = fallbackChains[0]?.chain_id ?? 'chain-primary'
+    const { client, backends, fallbackChains } = get()
+    const trimmedName = displayName.trim() || 'New Bot'
+    const realBackend = backends.find((b) => isBackendDispatchReady(b) && !isDemoBackend(b)) ?? null
     try {
+      let chainId = fallbackChains[0]?.chain_id ?? 'chain-primary'
+      let savedChain: FallbackChain | null = null
+      if (realBackend) {
+        const m0 = normalizeBackendModels(realBackend)[0] ?? {
+          id: realBackend.available_models[0] ?? 'default',
+        }
+        const defaultEffort = resolveAuthoritativeDefaultEffort(m0)
+        const wireEffort = defaultEffort ? toDaemonWireEffort(m0, defaultEffort) : null
+        const chainRes = await client.command({
+          op: 'upsert_fallback_chain',
+          chain_id: null,
+          name: `${trimmedName} Chain`,
+          shared: false,
+          slots: [
+            {
+              backend_id: realBackend.backend_id,
+              model_id: m0.id,
+              effort: wireEffort,
+              permission_profile: null,
+              health: { kind: 'ready' },
+            },
+          ],
+        })
+        if (get().client !== client) return null
+        if (chainRes.op !== 'fallback_chain_saved') {
+          throw new Error('Failed to create dedicated fallback chain')
+        }
+        savedChain = chainRes.chain
+        chainId = savedChain.chain_id
+      }
       const res = await client.command({
         op: 'upsert_bot',
         bot_id: null,
-        display_name: displayName.trim() || 'New Bot',
+        display_name: trimmedName,
         color_token: 'c5',
-        soul_markdown: `# ${displayName.trim() || 'New Bot'}\n\nDescribe this Bot's responsibilities and boundaries.`,
+        soul_markdown: `# ${trimmedName}\n\nDescribe this Bot's responsibilities and boundaries.`,
         fallback_chain_id: chainId,
         tool_permissions: { kind: 'standard_workspace' },
       })
+      if (get().client !== client) return null
       if (res.op === 'bot_saved') {
         set((s) => ({
+          fallbackChains: savedChain
+            ? [...s.fallbackChains.filter((c) => c.chain_id !== savedChain.chain_id), savedChain]
+            : s.fallbackChains,
           bots: [...s.bots, res.bot],
           selectedBotId: res.bot.bot_id,
           selectedGroupId: null,
@@ -2808,8 +2873,10 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       return null
     } catch (err) {
-      const error = normalizeProtocolError(err)
-      pushErrorToast(error)
+      if (get().client === client) {
+        const error = normalizeProtocolError(err)
+        pushErrorToast(error)
+      }
       return null
     }
   },

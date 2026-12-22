@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "このエンジン",
       "defaultModel": "選択中のモデル",
-      "tier1BlockedTitle": "厳格ゼロネットモードのため {{engine}} に直接接続できません",
-      "tier1BlockedDesc": "権限設定でローカルログイン直結（Tier 2）を有効にするか、モデルサービスで API 中継を設定してください。",
-      "actionEnableDirect": "権限設定で直結を有効化",
-      "actionBindRelay": "API 中継を紐付け",
+      "backendBlockedTitle": "{{engine}} をローカルで起動できません",
+      "backendBlockedDesc": "「エンジンと使用量」でローカル CLI のログイン状態と署名検証を確認するか、設定でシステム権限を確認してください。",
+      "actionOpenPermissions": "システム権限を開く",
+      "actionCheckEngines": "エンジンを確認",
       "unauthTitle": "{{engine}} は未ログインまたはセッション期限切れです",
       "unauthDesc": "ローカルログインを完了するとすぐに対話を開始できます。",
       "actionGoLogin": "ログイン認証へ →",
@@ -538,14 +538,8 @@
     "tabEngines": "CLI・ACP エンジン",
     "searchPlaceholder": "エンジンを検索…",
     "filterActionNeeded": "要設定",
-    "nativeModeCapsuleDirect": "ネイティブ: ローカル直結",
-    "nativeModeCapsuleRelay": "ネイティブ: 厳格中継",
     "modeDirect": "直結",
-    "modeRelay": "中継",
-    "modeDemo": "Offline demo",
-    "modeNeedsRelay": "要中継設定",
-    "stateNeedsRelay": "要中継設定",
-    "actionConfigureRelay": "設定へ"
+    "modeDemo": "Offline demo"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "利用不可"
     },
     "subtitle": "macOS のプライバシー権限を確認し、必要に応じて許可を要求します。",
-    "title": "システム権限とプライバシー",
-    "nativeModeTitle": "ネイティブ CLI 実行モード",
-    "nativeModeSubtitle": "サインイン済みのローカル CLI が直接接続するか、Tier 1 ゼロネットワーク中継に制限するかを選択します。",
-    "nativeModeTier2Title": "ローカルログイン直結（Tier 2）",
-    "nativeModeTier2Badge": "推奨",
-    "nativeModeTier2Desc": "サインイン済みのネイティブ CLI がローカル認証で直接対話できます。未紐付けチャットは安全な空サンドボックスを使用します。",
-    "nativeModeTier1Title": "厳格ゼロネット中継（Tier 1）",
-    "nativeModeTier1Badge": "高隔離",
-    "nativeModeTier1Desc": "ネイティブ CLI 子プロセスを完全にオフラインに保ち、設定で紐付けた API Key 中継のみ許可します。",
-    "nativeModeTier2Notice": "ネイティブ CLI はローカルのログイン済みアカウントで直接接続します。ファイル書き込みや高リスクコマンドは引き続き現在の承認モードで制御されます。"
+    "title": "システム権限とプライバシー"
   },
   "toolCard": {
     "approveOnceBtn": "今回のみ承認",

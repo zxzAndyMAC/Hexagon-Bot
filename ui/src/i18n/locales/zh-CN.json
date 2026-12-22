@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "该引擎",
       "defaultModel": "当前模型",
-      "tier1BlockedTitle": "当前处于严格零网模式，无法直接调用 {{engine}}",
-      "tier1BlockedDesc": "可前往权限设置开启本地登录直连（Tier 2），或在模型服务中绑定 API 中继。",
-      "actionEnableDirect": "前往权限设置开启直连",
-      "actionBindRelay": "绑定 API 中继",
+      "backendBlockedTitle": "无法在本机启动 {{engine}}",
+      "backendBlockedDesc": "请在「引擎与用量」中检查本机 CLI 登录状态与二进制签名，或在「系统权限」设置中确认权限。",
+      "actionOpenPermissions": "查看系统权限",
+      "actionCheckEngines": "检查引擎状态",
       "unauthTitle": "{{engine}} 尚未登录或登录已过期",
       "unauthDesc": "完成本机登录后即可立即对话。",
       "actionGoLogin": "前往登录认证 →",
@@ -538,14 +538,8 @@
     "tabEngines": "CLI / ACP 引擎",
     "searchPlaceholder": "筛选引擎…",
     "filterActionNeeded": "待配置",
-    "nativeModeCapsuleDirect": "原生引擎：本地直连",
-    "nativeModeCapsuleRelay": "原生引擎：严格中继",
     "modeDirect": "直连",
-    "modeRelay": "中继",
-    "modeDemo": "离线演示",
-    "modeNeedsRelay": "需绑定中继",
-    "stateNeedsRelay": "需绑定中继",
-    "actionConfigureRelay": "前往配置"
+    "modeDemo": "离线演示"
   },
   "browser": {
     "title": "内置浏览器与 CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "不可用"
     },
     "subtitle": "查看 macOS 系统隐私权限并按需发起授权。",
-    "title": "系统权限与隐私",
-    "nativeModeTitle": "原生引擎执行模式",
-    "nativeModeSubtitle": "控制已登录的本地原生 CLI 是否允许直连厂商服务，或严格限定在 Tier 1 零网沙箱中继内运行。",
-    "nativeModeTier2Title": "本地登录直连（Tier 2）",
-    "nativeModeTier2Badge": "开箱即用",
-    "nativeModeTier2Desc": "允许已登录的原生 CLI 直接使用本机登录态对话；无项目纯聊自动分配安全空沙箱目录。",
-    "nativeModeTier1Title": "严格零网沙箱中继（Tier 1）",
-    "nativeModeTier1Badge": "高隔离",
-    "nativeModeTier1Desc": "原生 CLI 子进程完全断网，仅允许经设置页绑定的 API Key 中继推理。",
-    "nativeModeTier2Notice": "原生 CLI 将使用本机已登录账号直连厂商服务；本地文件写操作与高危命令仍严格受当前授权模式管控。"
+    "title": "系统权限与隐私"
   },
   "toolCard": {
     "approveOnceBtn": "仅批准本次",

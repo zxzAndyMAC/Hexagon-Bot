@@ -122,7 +122,7 @@ export function CreateBotForGroupDialog({
         backend_id: effectiveBackendId,
         model_id: effectiveModelId,
         effort: resolveWireSlotEffort(client.mode, backends, effectiveBackendId, effectiveModelId, effectiveEffort),
-        permission_profile: 'standard_workspace',
+        permission_profile: null,
         health: { kind: 'ready' },
       }
       // Fail-closed: MUST create dedicated fallback chain; NEVER fall back to fallbackChains[0].

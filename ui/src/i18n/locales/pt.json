@@ -260,10 +260,10 @@
     "structuredErrors": {
       "defaultEngine": "este motor",
       "defaultModel": "O modelo selecionado",
-      "tier1BlockedTitle": "O modo estrito sem rede bloqueia o acesso direto a {{engine}}",
-      "tier1BlockedDesc": "Ative o login local direto (Tier 2) em Permissões ou vincule um relay de API em Serviços de modelos.",
-      "actionEnableDirect": "Ativar direto em Permissões",
-      "actionBindRelay": "Vincular relay de API",
+      "backendBlockedTitle": "Não foi possível iniciar {{engine}} localmente",
+      "backendBlockedDesc": "Verifique o login local da CLI e a integridade do binário em Motores e uso, ou revise as permissões do sistema em Configurações.",
+      "actionOpenPermissions": "Abrir Permissões",
+      "actionCheckEngines": "Verificar motores",
       "unauthTitle": "{{engine}} não está autenticado ou a sessão expirou",
       "unauthDesc": "Conclua o login local para retomar a conversa imediatamente.",
       "actionGoLogin": "Ir para autenticação →",
@@ -538,14 +538,8 @@
     "tabEngines": "Motores CLI e ACP",
     "searchPlaceholder": "Filtrar motores…",
     "filterActionNeeded": "A configurar",
-    "nativeModeCapsuleDirect": "Motores nativos: Direto local",
-    "nativeModeCapsuleRelay": "Motores nativos: Relay estrito",
     "modeDirect": "Direto",
-    "modeRelay": "Relay",
-    "modeDemo": "Offline demo",
-    "modeNeedsRelay": "Requer relay",
-    "stateNeedsRelay": "Requer relay",
-    "actionConfigureRelay": "Configurar modo"
+    "modeDemo": "Offline demo"
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -1572,16 +1566,7 @@
       "unavailable": "Indisponível"
     },
     "subtitle": "Inspecione permissões de privacidade do macOS e solicite acesso sob demanda.",
-    "title": "Permissões do sistema e privacidade",
-    "nativeModeTitle": "Modo de execução CLI nativo",
-    "nativeModeSubtitle": "Escolha se as CLIs nativas autenticadas localmente conectam diretamente ou ficam confinadas ao relay Tier 1 sem rede.",
-    "nativeModeTier2Title": "Login local direto (Tier 2)",
-    "nativeModeTier2Badge": "Recomendado",
-    "nativeModeTier2Desc": "Permite que CLIs nativas autenticadas conversem usando seu login local; chats sem projeto usam um diretório sandbox vazio e isolado.",
-    "nativeModeTier1Title": "Relay estrito sem rede (Tier 1)",
-    "nativeModeTier1Badge": "Alto isolamento",
-    "nativeModeTier1Desc": "Mantém subprocessos CLI estritamente offline e permite inferência apenas via relay de chave API vinculada ao host.",
-    "nativeModeTier2Notice": "As CLIs nativas conectarão diretamente usando sua conta local autenticada. Escritas de arquivos e comandos sensíveis continuam regidos pelo modo de permissão atual."
+    "title": "Permissões do sistema e privacidade"
   },
   "toolCard": {
     "approveOnceBtn": "Aprovar uma vez",
