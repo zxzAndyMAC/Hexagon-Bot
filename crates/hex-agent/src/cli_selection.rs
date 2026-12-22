@@ -48,7 +48,10 @@ pub fn selection_args(
     {
         return Err(Denied);
     }
-    let mut args = vec!["--model".into(), target.model.into()];
+    let mut args = Vec::new();
+    if target.model != "default" {
+        args.extend([String::from("--model"), target.model.into()]);
+    }
     if let Some(level) = requested {
         if !proof.levels.contains(&level) {
             return Err(Denied);
@@ -74,6 +77,42 @@ mod tests {
     use super::*;
     use EffortLevel::*;
     use Product::*;
+    #[test]
+    fn d58_default_args() -> Result<()> {
+        for product in [Codex, Claude] {
+            let target = Target {
+                product,
+                version: "1.2.3",
+                binary: hex_core::sha256(b"fixture"),
+                model: "default",
+            };
+            let proof = Evidence {
+                target,
+                levels: &[Minimal, Max],
+            };
+            assert!(selection_args(target, None, Some(&proof))?.is_empty());
+            let args = selection_args(target, Some(Max), Some(&proof))?;
+            if product == Claude {
+                assert_eq!(args, ["--effort", "max"]);
+                let named = Target {
+                    model: "opus",
+                    ..target
+                };
+                let named_proof = Evidence {
+                    target: named,
+                    levels: proof.levels,
+                };
+                assert_eq!(
+                    selection_args(named, Some(Max), Some(&named_proof))?,
+                    ["--model", "opus", "--effort", "max"]
+                );
+                assert!(selection_args(target, Some(Minimal), Some(&proof)).is_err());
+            } else {
+                assert_eq!(args, ["--config", r#"model_reasoning_effort="max""#]);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn synthetic_pinned_records_only() -> Result<()> {
         let target = Target {

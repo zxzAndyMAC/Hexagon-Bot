@@ -1927,6 +1927,7 @@ impl Host {
         if let Some(agent) = native_agent {
             self.cwd = Some(NativeDirectory::prepare(
                 agent,
+                route.live_probe().is_some_and(|v| v.direct()),
                 self.lane.resources.root.as_ref(),
                 &self.rt.store,
                 &self.lane.active.session_id,
@@ -1961,6 +1962,9 @@ impl Host {
             .ledger
             .refresh_subscription(route.pool.parse().map_err(|_| Error::Invalid)?)?;
         let (auth, mut ready, protocol) = route.readiness()?;
+        if native && matches!(auth, agent::Auth::SignedOut | agent::Auth::Expired) {
+            return Err(Error::Rpc(ErrorCode::AuthExpired));
+        }
         if route.local_service() {
             // This stateless transport is authorized for this reservation only.
             let lane = self.lane.clone();
@@ -2207,8 +2211,19 @@ impl Host {
             .providers
             .route(&self.lane.active.summary.backend_id)
             .ok_or(Error::Denied)?;
+        if let Some(proof) = route.live_probe()
+            && self.lane.resources.root.is_none()
+            && !proof.direct()
+        {
+            return Err(Error::Rpc(if proof.relay_ready() {
+                ErrorCode::UnboundWorkspaceMemoryDenied
+            } else {
+                ErrorCode::BackendBlocked
+            }));
+        }
         if native
-            && self.lane.resources.root.is_some()
+            && (self.lane.resources.root.is_some()
+                || route.live_probe().is_some_and(|v| v.direct()))
             && let Some(plan) = self.native_plan(&route)?
         {
             let res = self.request_native(runtime, spec, driver.as_ref(), attr, plan);

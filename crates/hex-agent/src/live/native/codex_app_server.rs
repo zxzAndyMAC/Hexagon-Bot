@@ -4,11 +4,15 @@ use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
     command.args(["app-server", "--listen", "stdio://"]);
-    if let [_, model, options @ ..] = selection {
+    if let [flag, model, options @ ..] = selection
+        && flag == "--model"
+    {
         command
             .arg("--config")
             .arg(format!("model={}", json!(model)))
             .args(options);
+    } else {
+        command.args(selection);
     }
 }
 
@@ -332,4 +336,23 @@ stream_max_retries = 0
     cmd.env("CODEX_HOME", dir)
         .env("HEX_RELAY_TOKEN", relay.token.as_str());
     Ok(())
+}
+
+#[test]
+fn config_without_model_is_not_a_model_id() {
+    let effort = r#"model_reasoning_effort="max""#;
+    for (selection, expected) in [
+        (vec!["--config", effort], vec!["--config", effort]),
+        (
+            vec!["--model", "fixture", "--config", effort],
+            vec!["--config", r#"model="fixture""#, "--config", effort],
+        ),
+    ] {
+        let mut command = Command::new("codex");
+        configure(
+            &mut command,
+            &selection.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+        );
+        assert_eq!(command.get_args().skip(3).collect::<Vec<_>>(), expected);
+    }
 }

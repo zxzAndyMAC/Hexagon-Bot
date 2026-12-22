@@ -47,9 +47,17 @@ pub(in crate::transport::wire) struct DynamicNative {
     pub binary_sha256: core::ContentDigest,
     pub verified_node: Option<(std::path::PathBuf, core::ContentDigest)>,
     pub available_models: Vec<String>,
+    pub model_catalog: Vec<crate::platform::model_probe::ProbedModel>,
     pub home: Option<std::path::PathBuf>,
 }
 
+impl DynamicNative {
+    pub(super) fn entry(&self, id: &str) -> Option<&crate::platform::model_probe::ProbedModel> {
+        self.model_catalog
+            .iter()
+            .find(|m| m.id == id || m.wire_variants.iter().any(|(_, wire)| wire == id))
+    }
+}
 #[derive(Clone)]
 pub struct NativeProfile {
     pub approved_version: String,
@@ -213,19 +221,37 @@ impl NativeProfile {
                 .with_selection(proof.target, requested, Some(&proof))
                 .map_err(|_| Error::Denied);
         }
-        if requested.is_some() {
-            return Err(Error::Denied);
-        }
         if let Some(spec) = dynamic {
-            if model_id == "default" {
+            if model_id == "default" && requested.is_none() {
                 return Ok(install);
             }
-            if !spec.available_models.iter().any(|m| m == model_id) {
-                return Err(Error::Denied);
-            }
+            let entry = spec.entry(model_id);
+            require(entry.is_some() || spec.available_models.iter().any(|m| m == model_id))?;
             if self.agent == Agent::Agy {
-                return Ok(install);
+                let level = requested
+                    .map(|l| {
+                        selection::LEVELS
+                            .into_iter()
+                            .find(|(_, v)| *v == l)
+                            .map(|p| p.0)
+                            .ok_or(Error::Denied)
+                    })
+                    .transpose()?;
+                let wire = match entry {
+                    Some(m) => m.resolve(model_id, level).ok_or(Error::Denied)?,
+                    None if level.is_none() => model_id.into(),
+                    _ => return Err(Error::Denied),
+                };
+                return install.with_acp_model(wire).map_err(|_| Error::Denied);
             }
+            let levels: Vec<_> = match entry.map(|m| &m.effort_spec) {
+                Some(EffortSpec::Levels { values, .. }) => selection::LEVELS
+                    .into_iter()
+                    .filter(|(level, _)| values.iter().any(|v| v == level.as_str()))
+                    .map(|(_, level)| level)
+                    .collect(),
+                _ => Vec::new(),
+            };
             let Some(product) = cli_product(self.agent) else {
                 return Err(Error::Denied);
             };
@@ -236,12 +262,13 @@ impl NativeProfile {
                     binary: spec.binary_sha256,
                     model: model_id,
                 },
-                levels: &[],
+                levels: &levels,
             };
             return install
                 .with_selection(proof.target, requested, Some(&proof))
                 .map_err(|_| Error::Denied);
         }
+        require(requested.is_none())?;
         if model_id == "default" || !requires_selection(self.agent) {
             return Ok(install);
         }
@@ -586,6 +613,7 @@ mod tests {
                 };
                 let report = crate::platform::probe::ProbeReport {
                     legacy_codex: false,
+                    model_catalog: Vec::new(),
                     version: Some(version.to_owned()),
                     auth: crate::platform::Auth::Authenticated,
                     protocol: crate::platform::Protocol::Cli,
@@ -602,6 +630,7 @@ mod tests {
                     binary_sha256: sha,
                     verified_node: None,
                     available_models: models.iter().map(|s| (*s).to_owned()).collect(),
+                    model_catalog: Vec::new(),
                     home: Some(home.clone()),
                 };
                 let route = Arc::new(Route::native_dynamic(profile, dynamic)?);

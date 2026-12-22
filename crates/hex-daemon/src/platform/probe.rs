@@ -1,5 +1,5 @@
 //! Controlled, bounded, read-only CLI/ACP auth, version, and model probe.
-use super::{Agent, AgentRef, Auth, Protocol};
+use super::{Agent, AgentRef, Auth, Protocol, model_probe};
 use crate::{Error, Result};
 use Protocol::{Acp, Cli};
 use nix::sys::signal::{Signal, killpg};
@@ -102,6 +102,7 @@ pub struct ProbeReport {
     pub version: Option<String>,
     pub auth: Auth,
     pub protocol: Protocol,
+    pub model_catalog: Vec<model_probe::ProbedModel>,
     pub available_models: Vec<String>,
     pub observed: Instant,
 }
@@ -263,22 +264,14 @@ pub fn parse_claude_auth(success: bool, stdout: &str) -> Auth {
         .is_ok_and(|v| v["loggedIn"] == true || v["authenticated"] == true);
     auth_if(success && ok)
 }
+/// Legacy list API only. Production discovery uses the full catalog.
 pub fn parse_agy_models(success: bool, stdout: &str) -> (Auth, Vec<String>) {
-    let (mut out, hdr) = (Vec::new(), "model models id name available error error:");
-    let ok = |t: &str| !hdr.split(' ').any(|w| w.eq_ignore_ascii_case(t)) && valid_model_id(t);
-    for l in stdout.lines().filter(|_| success) {
-        let t = l.trim().trim_start_matches(['-', '*', '•']).trim();
-        if let Some(tok) = t.split_whitespace().next()
-            && ok(tok)
-            && !out.iter().any(|m: &String| m == tok)
-            && out.len() < 16
-        {
-            out.push(tok.to_owned());
-        }
-    }
+    let out: Vec<_> = model_probe::entries(if success { stdout } else { "" }, 16)
+        .into_iter()
+        .map(|m| m.wire_id)
+        .collect();
     (auth_if(!out.is_empty()), out)
 }
-
 fn read_gemini(home: &Path, name: &str) -> Option<Value> {
     let fl = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
     let mut o = std::fs::OpenOptions::new();
@@ -337,6 +330,7 @@ pub(crate) fn unknown() -> ProbeReport {
         auth: Auth::Unknown,
         protocol: Protocol::Unknown,
         available_models: Vec::new(),
+        model_catalog: vec![],
         observed: Instant::now(),
     }
 }
@@ -377,7 +371,12 @@ fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeRepo
         match agent.agent() {
             Agent::Codex => (parse_codex_auth(r.success, &r.stdout, &r.stderr), avail),
             Agent::Claude => (parse_claude_auth(r.success, &r.stdout), avail),
-            Agent::Agy => parse_agy_models(r.success, &r.stdout),
+            Agent::Agy => {
+                if r.success {
+                    rep.model_catalog = model_probe::agy(&r.stdout);
+                }
+                (auth_if(!rep.model_catalog.is_empty()), vec![])
+            }
             Agent::OpenCode => (parse_opencode_auth(r.success, &r.stdout), avail),
             _ => return rep,
         }
@@ -395,6 +394,25 @@ fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeRepo
         };
         rep.legacy_codex = has("exec") && !has("app-server");
     }
+    match agent.agent() {
+        Agent::Codex => rep.model_catalog = model_probe::codex(home),
+        Agent::Claude => {
+            rep.model_catalog = rep
+                .available_models
+                .iter()
+                .map(|id| model_probe::claude(id))
+                .collect()
+        }
+        Agent::Gemini => {
+            rep.model_catalog = rep
+                .available_models
+                .iter()
+                .map(|id| model_probe::simple(id, hex_protocol::EffortSpec::Unsupported))
+                .collect()
+        }
+        _ => {}
+    }
+    rep.available_models = rep.model_catalog.iter().map(|m| m.id.clone()).collect();
     (rep.protocol, rep.observed) = (proto, Instant::now());
     rep
 }

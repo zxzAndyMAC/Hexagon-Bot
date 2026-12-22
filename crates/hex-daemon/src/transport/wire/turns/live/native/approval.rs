@@ -242,11 +242,12 @@ impl NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> Result<Option<NativeReceipt>> {
+        let root = self.root.as_ref().ok_or(Error::Denied)?;
         self.current()?;
         require(
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
-        let operation = Operation::parse(request, &self.root)?;
+        let operation = Operation::parse(request, root)?;
         require(call.risk == operation.risk())?;
         let mut authority = NativeAuthority::Policy;
         let expires = self
@@ -298,8 +299,8 @@ impl NativeRun {
                     &self.rt,
                     tools::approval_broker::ApprovalRequestSpec {
                         active: &self.lane.active,
-                        scope_id: Some(&self.root.scope),
-                        generation: Some(&self.root.generation),
+                        scope_id: Some(&root.scope),
+                        generation: Some(&root.generation),
                         call_id: &call_id,
                         tool_name: "native_write",
                         target: &target,
@@ -355,6 +356,7 @@ impl NativeRun {
     }
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
+        let root = self.root.as_ref().ok_or(Error::Denied)?;
         let approved = self
             .pending
             .lock()
@@ -373,7 +375,7 @@ impl NativeRun {
             let installation = self.installation.clone();
             installation.verify_content()?;
             let claim = self.checkpoint.clone();
-            let root = self.root.clone();
+            let root = root.clone();
             let expected = self.policy.clone();
             let lane = self.lane.clone();
             let token = self.parent.clone();

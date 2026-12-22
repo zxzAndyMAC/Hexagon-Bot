@@ -63,6 +63,10 @@ pub(in crate::transport::wire::turns::live) struct NativeDirectory {
 }
 
 enum Directory {
+    EphemeralChat {
+        dir: chat_dir::ChatSandboxDir,
+        plan: Option<Arc<NativePlan>>,
+    },
     Bound {
         root: input::CheckedRoot,
         plan: Option<Arc<NativePlan>>,
@@ -75,6 +79,7 @@ enum Directory {
 impl NativeDirectory {
     pub(in crate::transport::wire::turns::live) fn prepare(
         agent: Agent,
+        direct: bool,
         root: Option<&input::Root>,
         store: &Store,
         session: &SessionId,
@@ -84,6 +89,10 @@ impl NativeDirectory {
                 root: root.prepare(store, session)?,
                 plan: None,
                 restricted: None,
+            },
+            None if direct => Directory::EphemeralChat {
+                dir: chat_dir::ChatSandboxDir::new()?,
+                plan: None,
             },
             None if matches!(agent, Agent::Claude | Agent::Gemini) => {
                 Directory::Restricted(RestrictedDir::new()?)
@@ -98,6 +107,7 @@ impl NativeDirectory {
 
     pub(in crate::transport::wire::turns::live) fn path(&self) -> Result<&str> {
         match &self.directory {
+            Directory::EphemeralChat { dir, .. } => Ok(dir.path()?),
             Directory::Private(p) => p.path().to_str().ok_or(Error::Denied),
             Directory::Bound {
                 root, restricted, ..
@@ -114,7 +124,9 @@ impl NativeDirectory {
     ) -> Result<Option<Arc<NativePlan>>> {
         self.path()?;
         match &self.directory {
-            Directory::Bound { plan, .. } => plan.clone().map(Some).ok_or(Error::Denied),
+            Directory::Bound { plan, .. } | Directory::EphemeralChat { plan, .. } => {
+                plan.clone().map(Some).ok_or(Error::Denied)
+            }
             _ => Ok(None),
         }
     }
@@ -131,13 +143,16 @@ impl Host {
                 && !self.token.is_cancelled()
                 && !self.unknown_side_effect.load(Ordering::Acquire),
         )?;
-        let Some(Directory::Bound {
-            root,
-            plan,
-            restricted,
-        }) = self.cwd.as_mut().map(|v| &mut v.directory)
-        else {
-            return Err(Error::Denied);
+        let direct = route.live_probe().is_some_and(|v| v.direct());
+        let (path, plan, restricted) = match &mut self.cwd.as_mut().ok_or(Error::Denied)?.directory
+        {
+            Directory::Bound {
+                root,
+                plan,
+                restricted,
+            } => (root.path()?, plan, Some(restricted)),
+            Directory::EphemeralChat { dir, plan } if direct => (dir.path()?, plan, None),
+            _ => return Err(Error::Denied),
         };
         require(plan.is_none())?;
         let lane = self.lane.clone();
@@ -155,9 +170,13 @@ impl Host {
             Agent::Agy => AgyAcp,
             _ => return Err(Error::Denied),
         };
-        let mode = rights.effective();
+        let mode = if restricted.is_none() {
+            core::SessionPermissionMode::ReadOnlyPlan
+        } else {
+            rights.effective()
+        };
         let channel = if let Some(proof) = route.live_probe() {
-            let meta = std::fs::symlink_metadata(root.path()?)?;
+            let meta = std::fs::symlink_metadata(path)?;
             let target = InferenceTarget {
                 agent,
                 backend: route.id.to_string(),
@@ -171,13 +190,21 @@ impl Host {
                 installation: proof.installation.identity_stamp(),
                 root: (meta.dev(), meta.ino()),
             };
-            let channel = proof.authorize(&target, u128::from_be_bytes(*self.run.as_bytes()))?;
+            let generation = u128::from_be_bytes(*self.run.as_bytes());
+            let channel = if direct {
+                Some(proof.direct_lease(&target, generation)?)
+            } else {
+                proof.authorize(&target, generation)?
+            };
             self.rt.changes.notify();
             channel
         } else {
             None
         };
         let legacy = channel.is_none() && mode == core::SessionPermissionMode::ReadOnlyPlan;
+        if channel.is_none() && !legacy && route.live_probe().is_some() {
+            return Err(Error::Rpc(ErrorCode::BackendBlocked));
+        }
         let selected = Arc::new(NativePlan {
             route: route.clone(),
             request,
@@ -191,7 +218,7 @@ impl Host {
             let lane = self.lane.clone();
             self.rt.store.db.call(move |db| initial.check(db, &lane))?;
             if matches!(agent, Agent::Claude | Agent::Gemini) {
-                *restricted = Some(RestrictedDir::new()?);
+                *restricted.ok_or(Error::Denied)? = Some(RestrictedDir::new()?);
             }
         }
         *plan = Some(selected.clone());
@@ -230,10 +257,17 @@ impl NativeRun {
         self.anchor.verify(&self.rt.store.root)?;
         self.private.verify()?;
         // Custom exclusion rules cannot be expressed by the static sandbox profile.
-        require(matches!(
-            self.root.shield()?.state(),
-            core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
-        ))?;
+        if let Some(root) = &self.root {
+            require(matches!(
+                root.shield()?.state(),
+                core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
+            ))?;
+        } else {
+            require(
+                self.binding.mode() == core::SessionPermissionMode::ReadOnlyPlan
+                    && self.binding.ade.is_none(),
+            )?;
+        }
         let m = self.binding.root.symlink_metadata()?;
         require(current == self.policy && m.is_dir() && (m.dev(), m.ino()) == self.binding.identity)
     }
@@ -316,9 +350,22 @@ impl NativeHost for NativeRun {
         Ok(())
     }
 
+    fn direct_revocation(&self) -> Option<&TurnCancel> {
+        self.channel.direct_revocation()
+    }
     fn launch(&self, binding: &NativeBinding, command: Command) -> agent::Result<Child> {
         if !self.registered.load(Ordering::Acquire) || self.binding()? != *binding {
             return Err(Denied);
+        }
+        if let Some(home) = self.channel.direct_home() {
+            let mut cmd = self
+                .installation
+                .direct_local_login(binding, command, home)
+                .map_err(|_| Denied)?;
+            if self.binding()? != *binding || !self.channel.current() {
+                return Err(Denied);
+            }
+            return cmd.spawn().map_err(|_| agent::AgentError::Unavailable);
         }
         let relay = self.channel.open_relay(
             binding,
@@ -408,7 +455,8 @@ impl NativeHost for NativeRun {
     }
 
     fn classify(&self, request: &Value) -> agent::Result<(Risk, bool)> {
-        let op = Operation::parse(request, &self.root).map_err(|_| Denied)?;
+        let op =
+            Operation::parse(request, self.root.as_ref().ok_or(Denied)?).map_err(|_| Denied)?;
         Ok((op.risk(), false))
     }
 

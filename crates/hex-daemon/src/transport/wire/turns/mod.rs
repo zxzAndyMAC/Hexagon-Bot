@@ -930,6 +930,7 @@ fn apply(
 }
 #[derive(Clone)]
 struct Lane {
+    explicit_route: Option<start::ExplicitRoute>,
     group: core::GroupLoopGuard,
     next: Option<Box<Lane>>,
     steps: core::ToolStepGuard,

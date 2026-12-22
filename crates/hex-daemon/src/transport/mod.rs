@@ -354,6 +354,7 @@ use crate::platform::Preview;
 use crate::platform::{Agent, Installation, Mode, Pin};
 use runtime::{Owners, Runtime};
 struct Kernel {
+    native_exec_mode: crate::platform::direct_launch::ModeState,
     turn_host: Arc<wire::context::TurnHost>,
     assets: Arc<crate::assets::AssetStore>,
     hiring: Arc<crate::hiring::HiringRuntime>,
@@ -367,7 +368,7 @@ struct Kernel {
     host: HostServices,
     online: Option<wire::Online>,
     providers: wire::Providers,
-    relay_authority: crate::platform::relay_authority::RelayAuthority,
+    relay_authority: Arc<crate::platform::relay_authority::RelayAuthority>,
     backends: std::sync::Mutex<wire::DiscoveryCache>,
     cua: wire::CuaSupervisor,
     logs: logs::Logs,
@@ -901,7 +902,11 @@ fn serve_configured(
         host.quota_source_factory.clone(),
     );
     let kernel = Arc::new(Kernel {
-        relay_authority: wire::services::load_relay_authority(&main, providers.clone())?,
+        native_exec_mode: wire::native_mode(&main)?,
+        relay_authority: Arc::new(wire::services::load_relay_authority(
+            &main,
+            providers.clone(),
+        )?),
         turn_host: Default::default(),
         assets,
         hiring: Arc::new(crate::hiring::HiringRuntime::default()),

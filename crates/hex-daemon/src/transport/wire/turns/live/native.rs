@@ -1,5 +1,6 @@
 //! Native CLI/ACP dispatch and per-turn driver state.
 mod approval;
+mod chat_dir;
 mod host;
 mod private_dir;
 
@@ -67,7 +68,7 @@ struct NativeRun {
     approvals: tools::LiveApprovalBroker,
     parent: TurnCancel,
     guard: AgentTreeTeardownGuard,
-    root: w3_work::files::Root,
+    root: Option<w3_work::files::Root>,
     installation: AgentRef,
     staging: tempfile::TempDir,
     private: private_dir::Private,
@@ -199,13 +200,21 @@ impl Host {
             .resources
             .root
             .as_ref()
-            .ok_or(Error::Denied)?
-            .to_work_root(self.lane.active.session_id.clone())?;
+            .map(|r| r.to_work_root(self.lane.active.session_id.clone()))
+            .transpose()?;
         let path = Path::new(self.cwd.as_ref().ok_or(Error::Denied)?.path()?);
-        require(path == root.path())?;
+        if let Some(root) = &root {
+            require(path == root.path())?;
+        } else {
+            require(channel.direct_home().is_some())?;
+        }
+
         let meta = path.symlink_metadata()?;
         let fence = spec.fence.clone();
         let mut stamp = self.rt.providers.binding_stamp(&route.id)?;
+        if channel.direct_home().is_some() {
+            stamp.push_str(":direct");
+        }
         if let Some(relay) = &channel.relay_plan {
             stamp.push_str(&relay.stamp);
         }
@@ -213,8 +222,8 @@ impl Host {
             json(&(
                 &self.lane.active.session_id,
                 &self.lane.active.summary.bot_id,
-                &root.generation,
-                &root.directory,
+                root.as_ref().map(|r| &r.generation),
+                root.as_ref().map(|r| &r.directory),
                 meta.dev(),
                 meta.ino(),
                 installation.identity_stamp(),
@@ -231,7 +240,9 @@ impl Host {
         .to_hex();
         let anchor = private_dir::Anchor::open(&self.rt.store.root, path)?;
         let scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
-        let private = private_dir::Private::new(protocol == CodexAppServer)?;
+        let private = private_dir::Private::new(
+            protocol == CodexAppServer && channel.direct_home().is_none(),
+        )?;
         let private_home = private.path();
         require(!private_home.starts_with(path))?;
         let checkpoint = Checkpoint {
@@ -243,7 +254,11 @@ impl Host {
             through: self.through.get().try_into().map_err(|_| Error::Invalid)?,
         };
         let previous = checkpoint.clone();
-        let resume = self.rt.store.db.call(move |db| previous.resume(db))?;
+        let resume = if root.is_some() {
+            self.rt.store.db.call(move |db| previous.resume(db))?
+        } else {
+            None
+        };
         let staging = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&self.rt.store.root)?;
@@ -263,8 +278,16 @@ impl Host {
             requested: rights.requested,
             ancestor: rights.ancestor,
             organization: rights.organization,
-            capability: rights.capability,
-            expires: Instant::now() + Duration::from_secs(60),
+            capability: if root.is_none() {
+                core::SessionPermissionMode::ReadOnlyPlan
+            } else {
+                rights.capability
+            },
+            expires: if channel.direct_home().is_some() {
+                channel.expires()
+            } else {
+                Instant::now() + Duration::from_secs(60)
+            },
             ade: None,
         };
         let prompt = agent::render(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
@@ -370,7 +393,7 @@ impl Host {
                 .map_err(|_| Error::Stale)?;
         }
         let checkpoint = bridge.checkpoint.clone();
-        let id = (protocol != LegacyCodex).then_some(reply.native_id);
+        let id = (bridge.root.is_some() && protocol != LegacyCodex).then_some(reply.native_id);
         let lane = self.lane.clone();
         let parent = self.token.clone();
         self.rt.store.db.write(move |db| {
@@ -415,7 +438,9 @@ impl NativeRun {
                 install.serve_blocking(self, self.resume.as_deref(), turns, cancel.clone())
             });
             while !worker.is_finished() {
-                if self.parent.is_cancelled() || !self.channel.current() {
+                if self.parent.is_cancelled()
+                    || (self.channel.direct_home().is_none() && !self.channel.current())
+                {
                     self.guard.trigger();
                 }
                 if let Ok(mut wake) = self.wake.lock()

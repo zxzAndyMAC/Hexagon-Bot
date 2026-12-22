@@ -114,7 +114,11 @@ impl<H: NativeHost> Run<'_, H> {
         }
     }
 
-    pub(super) async fn acp_open(&mut self, resume: Option<&str>) -> Result<PersistentAcp> {
+    pub(super) async fn acp_open(
+        &mut self,
+        resume: Option<&str>,
+        acp_model: Option<&str>,
+    ) -> Result<PersistentAcp> {
         let (session, init) = self.host().open_acp(AcpBackend {
             initialize_id: 1,
             load_session: resume.map(str::to_owned),
@@ -154,12 +158,45 @@ impl<H: NativeHost> Run<'_, H> {
             return Err(Denied);
         }
         self.id = identifier(&json!(wire.session))?.to_owned();
+        let r = &result["result"];
+        if self.binding().protocol == NativeProtocol::AgyAcp
+            && let Some(model) = acp_model
+            && model != "default"
+            && r.get("models").is_some()
+            && r["models"]["currentModelId"] != model
+        {
+            let id = wire.steer.reserve_id()?;
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_model","params":{"sessionId":self.id,"modelId":model}})).await?;
+            self.check_setting(id).await?;
+        }
+        let mode = match self.binding().mode() {
+            SessionPermissionMode::ReadOnlyPlan => "plan",
+            SessionPermissionMode::ControlledApproval => "default",
+            SessionPermissionMode::WorkspaceAuto => "accept-edits",
+            SessionPermissionMode::FullAutonomy => "auto",
+        };
+        if r["modes"]["currentModeId"] != mode
+            && r["modes"]["availableModes"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|v| v == mode || v["id"] == mode))
+        {
+            let id = wire.steer.reserve_id()?;
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode","params":{"sessionId":self.id,"modeId":mode}})).await?;
+            self.check_setting(id).await?;
+        }
         Ok(PersistentAcp {
             wire,
             prompt: frame(next.ok_or(Denied)?)?,
         })
     }
 
+    async fn check_setting(&mut self, id: u64) -> Result<()> {
+        let response = self.handshake_response(id).await?;
+        if response.get("error").is_some() || response.get("result").is_none() {
+            return Err(Denied);
+        }
+        Ok(())
+    }
     async fn acp_permission(&mut self, v: &Value) -> Result<()> {
         let p = &v["params"];
         let call = &p["toolCall"];

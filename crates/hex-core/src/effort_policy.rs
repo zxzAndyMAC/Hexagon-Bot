@@ -24,6 +24,7 @@ pub enum EffortLevel {
     Medium,
     High,
     XHigh,
+    Max,
 }
 
 /// Compatibility alias for discrete reasoning effort tiers.
@@ -38,12 +39,14 @@ impl EffortLevel {
             Self::Medium => "medium",
             Self::High => "high",
             Self::XHigh => "xhigh",
+            Self::Max => "max",
         }
     }
 
     #[must_use]
     pub fn parse_wire(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "max" => Some(Self::Max),
             "minimal" => Some(Self::Minimal),
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
@@ -696,9 +699,7 @@ fn intersect_budgets(a: BudgetRange, b: BudgetRange) -> EffortCapability {
     };
 
     let fits = |cand: u32| -> bool {
-        cand >= min_tokens
-            && cand <= max_tokens
-            && (cand - min_tokens).is_multiple_of(step_tokens)
+        cand >= min_tokens && cand <= max_tokens && (cand - min_tokens).is_multiple_of(step_tokens)
     };
     let default_tokens = if a.default_tokens == b.default_tokens {
         a.default_tokens.filter(|&d| fits(d))
@@ -794,17 +795,34 @@ mod tests {
     fn turn_effort_view_never_reports_unsent_selection_as_applied() {
         let mut view = TurnEffortView::new(EffortSelection::Level(EffortLevel::Medium))
             .with_next_turn_override(Some(EffortSelection::Level(EffortLevel::High)));
-        assert_eq!(view.saved_default(), EffortSelection::Level(EffortLevel::Medium));
+        assert_eq!(
+            view.saved_default(),
+            EffortSelection::Level(EffortLevel::Medium)
+        );
         assert_eq!(
             view.next_turn_override(),
             Some(EffortSelection::Level(EffortLevel::High))
         );
-        assert_eq!(view.planned_selection(), EffortSelection::Level(EffortLevel::High));
+        assert_eq!(
+            view.planned_selection(),
+            EffortSelection::Level(EffortLevel::High)
+        );
         assert_eq!(view.actual_sent(), None);
         assert!(!view.has_been_sent());
 
         view.record_actual_sent(ResolvedEffort::Level(EffortLevel::High));
-        assert_eq!(view.actual_sent(), Some(ResolvedEffort::Level(EffortLevel::High)));
+        assert_eq!(
+            view.actual_sent(),
+            Some(ResolvedEffort::Level(EffortLevel::High))
+        );
         assert!(view.has_been_sent());
     }
+}
+
+#[test]
+fn d58_max_wire() {
+    assert_eq!(
+        EffortLevel::parse_wire("max").map(EffortLevel::as_str),
+        Some("max")
+    );
 }
