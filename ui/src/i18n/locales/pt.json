@@ -266,6 +266,7 @@
     "localPreviewFailed": "Não foi possível abrir a visualização do arquivo local.",
     "fileLinkWorkspaceRequired": "Vincule primeiro um diretório de trabalho local para abrir links de arquivos do workspace.",
     "externalLinkOpenFailed": "Não foi possível abrir o link externo.",
+    "rejectedActionSettled": "A ação solicitada foi cancelada conforme sua decisão.",
     "structuredErrors": {
       "defaultEngine": "este motor",
       "defaultModel": "O modelo selecionado",
@@ -1592,6 +1593,7 @@
     "mcpOutput": "Saída",
     "rejectBtn": "Rejeitar",
     "rejected": "Rejeitado",
+    "rejectedByUser": "Recusado por você",
     "guardianSourceDeterministic": "Regra determinística",
     "guardianSourcePrewarmed": "Guardian pré-aquecido",
     "guardianSourceFallback": "Fallback seguro para aprovação manual"

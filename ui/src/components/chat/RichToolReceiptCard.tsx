@@ -3,7 +3,7 @@
 // and inline Approval anti-double-click lock + safe Reject-first focus for dangerous actions).
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, XCircle } from 'lucide-react'
+import { Ban, Check, XCircle } from 'lucide-react'
 import type { SessionId, ToolApprovalResolution, ToolReceiptPayload, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import { Icon } from '@/components/Icon'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
@@ -52,16 +52,26 @@ export function RichToolReceiptCard({
   const isOpen = forcedExpanded || isPendingApproval || expanded
   const isRunning = receipt.status === 'running'
   const isFailed = receipt.status === 'failed'
+  const isUserRejected =
+    isFailed && payload?.kind === 'approval' && payload.resolution === 'rejected'
+  const isExecutionFailed = isFailed && !isUserRejected
   const isUnknown = receipt.status === 'outcome_unknown'
 
   const statusText =
     receipt.status === 'committed'
       ? t('chat.toolStatusCommitted')
-      : isFailed
-        ? t('chat.toolStatusFailed')
-        : isUnknown
-          ? t('chat.toolStatusUnknown')
-          : t('chat.toolStatusRunning')
+      : isUserRejected
+        ? t('toolCard.rejected')
+        : isExecutionFailed
+          ? t('chat.toolStatusFailed')
+          : isUnknown
+            ? t('chat.toolStatusUnknown')
+            : t('chat.toolStatusRunning')
+
+  const displaySummary =
+    isUserRejected && receipt.summary.trim() === 'User denied tool execution'
+      ? t('toolCard.rejectedByUser')
+      : receipt.summary
 
   const headerIcon =
     payload?.kind === 'explore'
@@ -94,7 +104,7 @@ export function RichToolReceiptCard({
         onClick={() => setExpanded((v) => !v)}
         className="hx-focus flex w-full cursor-pointer items-center gap-2 rounded-[var(--r-card)] px-3 py-2 text-left text-[12.5px] transition-colors hover:bg-hover/70"
       >
-        {/* §1.2 Neutral status indicator: running 12px ink spinner / done neutral Check / failed red / unknown 6px orange dot */}
+        {/* §1.2 Neutral status indicator: running 12px ink spinner / done neutral Check / user rejected neutral Ban / execution failed red / unknown 6px orange dot */}
         {isRunning ? (
           <span
             aria-hidden="true"
@@ -103,7 +113,9 @@ export function RichToolReceiptCard({
           />
         ) : isUnknown ? (
           <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-orange" />
-        ) : isFailed ? (
+        ) : isUserRejected ? (
+          <Ban className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+        ) : isExecutionFailed ? (
           <XCircle className="size-3.5 shrink-0 text-red-ink" aria-hidden="true" />
         ) : (
           <Check className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
@@ -113,10 +125,16 @@ export function RichToolReceiptCard({
         <span
           className={[
             'min-w-0 flex-1 truncate',
-            isRunning ? 'hx-thinking-shimmer' : isFailed ? 'text-red-ink' : 'text-ink-2',
+            isRunning
+              ? 'hx-thinking-shimmer'
+              : isUserRejected
+                ? 'text-ink-3'
+                : isExecutionFailed
+                  ? 'text-red-ink'
+                  : 'text-ink-2',
           ].join(' ')}
         >
-          {receipt.summary}
+          {displaySummary}
         </span>
         {payload?.kind === 'file_edit' && (
           <span className="shrink-0 font-mono text-[11px] tabular-nums">
@@ -127,7 +145,7 @@ export function RichToolReceiptCard({
         <span
           className={[
             'inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium ring-1 ring-line-soft',
-            isFailed ? 'text-red-ink' : 'text-ink-2',
+            isExecutionFailed ? 'text-red-ink' : 'text-ink-2',
           ].join(' ')}
         >
           {statusText}
@@ -437,7 +455,7 @@ function PayloadBody({
           className="inline-flex h-[22px] w-fit items-center gap-1.5 rounded-full bg-surface px-2 text-[11.5px] font-medium text-ink-2 ring-1 ring-line-soft"
         >
           <span
-            className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-red' : 'bg-green'}`}
+            className={`size-1.5 rounded-full ${payload.resolution === 'rejected' ? 'bg-ink-3' : 'bg-green'}`}
             aria-hidden="true"
           />
           {payload.resolution === 'approved_once'

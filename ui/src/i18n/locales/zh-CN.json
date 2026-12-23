@@ -266,6 +266,7 @@
     "localPreviewFailed": "无法打开本地文件预览。",
     "fileLinkWorkspaceRequired": "请先绑定本地工作目录，再打开工作区内文件链接。",
     "externalLinkOpenFailed": "无法打开外部链接。",
+    "rejectedActionSettled": "已按你的决定取消该操作。",
     "structuredErrors": {
       "defaultEngine": "该引擎",
       "defaultModel": "当前模型",
@@ -1592,6 +1593,7 @@
     "mcpOutput": "输出",
     "rejectBtn": "拒绝",
     "rejected": "已拒绝",
+    "rejectedByUser": "已由你拒绝执行",
     "guardianSourceDeterministic": "确定性规则",
     "guardianSourcePrewarmed": "预热 Guardian",
     "guardianSourceFallback": "安全回退人工审批"

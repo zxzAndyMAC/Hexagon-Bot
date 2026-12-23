@@ -266,6 +266,7 @@
     "localPreviewFailed": "ローカルファイルのプレビューを開けませんでした。",
     "fileLinkWorkspaceRequired": "ワークスペース内のファイルリンクを開くには、先にローカルディレクトリをバインドしてください。",
     "externalLinkOpenFailed": "外部リンクを開けませんでした。",
+    "rejectedActionSettled": "ご判断に従い、この操作をキャンセルしました。",
     "structuredErrors": {
       "defaultEngine": "このエンジン",
       "defaultModel": "選択中のモデル",
@@ -1592,6 +1593,7 @@
     "mcpOutput": "出力",
     "rejectBtn": "拒否",
     "rejected": "拒否済み",
+    "rejectedByUser": "ユーザーにより拒否されました",
     "guardianSourceDeterministic": "決定論的ルール",
     "guardianSourcePrewarmed": "プリウォーム Guardian",
     "guardianSourceFallback": "安全フォールバック手動承認"

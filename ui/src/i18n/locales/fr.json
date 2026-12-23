@@ -266,6 +266,7 @@
     "localPreviewFailed": "Impossible d'ouvrir l'aperçu du fichier local.",
     "fileLinkWorkspaceRequired": "Associez d'abord un répertoire de travail local pour ouvrir les liens de fichiers de l'espace de travail.",
     "externalLinkOpenFailed": "Impossible d'ouvrir le lien externe.",
+    "rejectedActionSettled": "L'action demandée a été annulée selon votre décision.",
     "structuredErrors": {
       "defaultEngine": "ce moteur",
       "defaultModel": "Le modèle sélectionné",
@@ -1592,6 +1593,7 @@
     "mcpOutput": "Sortie",
     "rejectBtn": "Rejeter",
     "rejected": "Rejeté",
+    "rejectedByUser": "Refusé par vous",
     "guardianSourceDeterministic": "Règle déterministe",
     "guardianSourcePrewarmed": "Guardian préchauffé",
     "guardianSourceFallback": "Repli sécurisé vers approbation manuelle"
