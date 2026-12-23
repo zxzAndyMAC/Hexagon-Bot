@@ -405,6 +405,9 @@ impl<H: NativeHost> Run<'_, H> {
                         self.push_delta(&Value::String(text), &mut separate)?;
                     }
                     Payload::Terminal(Stop::Completed) => {
+                        if self.text.trim().is_empty() && rejected_tool && self.check().is_ok() {
+                            return self.settle_rejected_acp(wire, &mut separate);
+                        }
                         self.steering.extend(wire.steer.drain_settled());
                         return Ok(());
                     }

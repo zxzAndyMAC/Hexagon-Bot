@@ -1200,3 +1200,84 @@ read -r _eof || true
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn d74_4a_acp_reject_once_end_turn_empty_text_settles_cleanly() -> Check {
+    // Positive: reject_once + stopReason: "end_turn" with empty text -> neutral fallback emitted.
+    let script_empty = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"open index.html"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r resp
+case "$resp" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_empty, vec![false]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected reply on clean end_turn reject")?;
+    assert_eq!(reply.text, "Requested action was rejected.");
+    assert_eq!(chunks.concat(), "Requested action was rejected.");
+
+    // Non-empty text with reject_once + end_turn preserves original text unchanged.
+    let script_with_text = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-u1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Wrote index.html."}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc2","rawInput":{{"cmd":"open index.html"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r resp
+case "$resp" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_with_text, vec![false]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected reply on non-empty end_turn reject")?;
+    assert_eq!(reply.text, "Wrote index.html.");
+    assert_eq!(chunks.concat(), "Wrote index.html.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn d74_4a_acp_unrejected_or_reapproved_end_turn_empty_text_does_not_fabricate() -> Check {
+    // Negative 1: NO reject_once + stopReason: "end_turn" with empty text -> must stay empty.
+    let script_no_reject = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_no_reject, vec![]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected empty reply from acp_turn")?;
+    assert!(
+        reply.text.trim().is_empty(),
+        "un-rejected empty end_turn must not fabricate fallback text: {:?}",
+        reply.text
+    );
+    assert!(chunks.concat().trim().is_empty());
+
+    // Negative 2: reject_once -> subsequent tool approved -> stopReason: "end_turn" with empty text.
+    let script_reapproved = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"deny-me"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r r1
+case "$r1" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"edit","toolCallId":"tc2","rawInput":{{"path":"a.txt"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r r2
+case "$r2" in *'"optionId":"allow"'*) ;; *) exit 92;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_reapproved, vec![false, true]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected empty reply from re-approved acp_turn")?;
+    assert!(
+        reply.text.trim().is_empty(),
+        "reject -> approve must reset rejected_tool and not fabricate fallback text: {:?}",
+        reply.text
+    );
+    assert!(chunks.concat().trim().is_empty());
+    Ok(())
+}

@@ -2055,3 +2055,443 @@ test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-sm
     );
     d.stop()
 }
+
+fn session_in_list(c: &mut Client, sid: &SessionId) -> Test<protocol::SessionSummary> {
+    let R::SessionList { sessions } = query(
+        c,
+        Q::ListSessions {
+            search: None,
+            limit: Some(50),
+            include_archived: true,
+        },
+    )?
+    else {
+        return Err("ListSessions failed".into());
+    };
+    sessions
+        .into_iter()
+        .find(|s| &s.session_id == sid)
+        .ok_or_else(|| "session missing from ListSessions".into())
+}
+
+#[test]
+fn d74_loop_a_agy_edit_then_reject_end_turn_empty_text_settles_cleanly() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let agy_script = r#"#!/bin/bash
+case "$1" in
+--version) echo 1.6.3; exit 0;;
+models) printf 'neon\tNeon\n'; exit 0;;
+esac
+emit() { printf '%s\n' "$1"; }
+ans() {
+  IFS= read -r resp || exit 92
+  case "$resp" in
+    *'"outcome":"selected"'*'"optionId":"allow-once"'*|*'"optionId":"allow-once"'*'"outcome":"selected"'*) printf allow;;
+    *'"outcome":"selected"'*'"optionId":"reject-once"'*|*'"optionId":"reject-once"'*'"outcome":"selected"'*) printf reject_once;;
+    *'"outcome":"cancelled"'*) printf cancelled;;
+    *) exit 93;;
+  esac
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-d74-a","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}'
+      ;;
+    *'"method":"session/set_'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      emit '{"jsonrpc":"2.0","id":'"$rid"',"result":{}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      opts='[{"kind":"allow_once","optionId":"allow-once"},{"kind":"reject_once","optionId":"reject-once"}]'
+      case "$line" in
+        *CASE_END_TURN_REJECT*)
+          emit '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"agy-d74-a","toolCall":{"kind":"edit","toolCallId":"tc-1","rawInput":{"Path":"index.html","Content":"<h1>d74-loop-a</h1>\n","Overwrite":true},"locations":[{"path":"index.html"}],"content":[{"type":"diff","newText":"<h1>d74-loop-a</h1>\n"}]},"options":'"$opts"'}}'
+          r1=$(ans)
+          if [ "$r1" = "allow" ]; then printf '<h1>d74-loop-a</h1>\n' > index.html; fi
+          emit '{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{"sessionId":"agy-d74-a","toolCall":{"kind":"execute","toolCallId":"tc-2","rawInput":{"CommandLine":"python3 -m http.server 8000","Cwd":"'"$PWD"'"}},"options":'"$opts"'}}'
+          r2=$(ans)
+          if [ "$r2" != "reject_once" ]; then exit 94; fi
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"end_turn"}}'
+          ;;
+        *CASE_UNREJECTED_EMPTY*)
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"end_turn"}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+    write_exec(&home.join(".local/bin/agy"), agy_script)?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Agy, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+
+    let mut seen = Vec::new();
+    let t1 = send_msg(&mut c, &sid, "CASE_END_TURN_REJECT")?;
+    let (a1, e1, tn1, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn1, "native_write");
+    seen.push(a1.clone());
+    resolve_approval(&mut c, &sid, &a1, &e1, ToolApprovalResolution::ApprovedOnce)?;
+
+    let (a2, e2, tn2, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn2, "native_command");
+    seen.push(a2.clone());
+    resolve_approval(&mut c, &sid, &a2, &e2, ToolApprovalResolution::Rejected)?;
+
+    let snap1 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(snap1.active_turns.is_empty());
+    assert!(!snap1.summary.is_running);
+    assert!(!session_in_list(&mut c, &sid)?.is_running);
+    assert_eq!(
+        assistant_for_turn(&snap1, &t1).as_deref(),
+        Some("Requested action was rejected.")
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("index.html"))?,
+        "<h1>d74-loop-a</h1>\n"
+    );
+    assert!(!snap1.entries.iter().any(|e| matches!(
+        e.kind,
+        TimelineEntryKind::SystemNotice {
+            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            ..
+        }
+    )));
+    assert!(!snap1.entries.iter().any(|e| matches!(
+        &e.kind,
+        TimelineEntryKind::AssistantMessage { tool_receipts, .. }
+            if tool_receipts.iter().any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
+    )));
+
+    // Negative control: un-rejected empty end_turn must NOT fabricate "Requested action was rejected.";
+    // it fails downstream completion, triggering preserve_terminal -> PausedUnknownSideEffect with
+    // strictly 1 fallback OutcomeUnknown card and projected is_running == false.
+    let t2 = send_msg(&mut c, &sid, "CASE_UNREJECTED_EMPTY")?;
+    let snap2 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        snap2
+            .active_turns
+            .iter()
+            .any(|t| t.turn_id == t2 && t.state == TurnState::PausedUnknownSideEffect),
+        "un-rejected empty end_turn must fail downstream into preserve_terminal: {:?}",
+        snap2.active_turns
+    );
+    assert!(!snap2.summary.is_running);
+    assert!(!session_in_list(&mut c, &sid)?.is_running);
+    assert_ne!(
+        assistant_for_turn(&snap2, &t2).as_deref(),
+        Some("Requested action was rejected."),
+        "un-rejected empty end_turn must never fabricate rejection text"
+    );
+    let fallback_unknown_cards: usize = snap2
+        .entries
+        .iter()
+        .map(|e| match &e.kind {
+            TimelineEntryKind::AssistantMessage {
+                turn_id,
+                tool_receipts,
+                ..
+            } if turn_id == &t2 => tool_receipts
+                .iter()
+                .filter(|r| {
+                    r.status == ToolExecutionStatus::OutcomeUnknown
+                        && r.call_id == format!("native-unknown-{}", t2.as_str())
+                })
+                .count(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(
+        fallback_unknown_cards, 1,
+        "preserve_terminal must emit strictly 1 fallback OutcomeUnknown card end-to-end"
+    );
+    d.stop()
+}
+
+#[test]
+fn d74_loop_b_tier2_approval_commit_survives_route_swap_and_aborts_on_signout() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let logged_in = home.join("codex-logged-in");
+    fs::write(&logged_in, "ok")?;
+
+    let codex_script = format!(
+        r#"#!/bin/bash
+case "$1" in
+--version) echo 0.177.4; exit 0;;
+--help) printf 'exec\napp-server\n'; exit 0;;
+login)
+  if [ -f "{logged_in}" ]; then
+    echo 'Logged in using ChatGPT'
+    exit 0
+  else
+    echo 'Not logged in'
+    exit 1
+  fi
+  ;;
+esac
+recv() {{ IFS= read -r line || exit 0; case "$line" in *"$1"*) ;; *) exit 91;; esac; }}
+emit() {{ printf '%s\n' "$1"; }}
+ans() {{
+  IFS= read -r resp || exit 92
+  case "$resp" in
+    *'"decision":"accept"'*) printf acc;;
+    *'"decision":"decline"'*) printf dec;;
+    *) exit 93;;
+  esac
+}}
+recv initialize
+emit '{{"id":1,"result":{{"userAgent":"d74-codex"}}}}'
+recv initialized
+recv thread/
+emit '{{"id":2,"result":{{"thread":{{"id":"bound-d74-b"}}}}}}'
+turn_n=0
+while IFS= read -r line; do
+  case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
+  turn_n=$((turn_n+1))
+  tid="t$turn_n"
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  emit '{{"id":'"$req_id"',"result":{{"turn":{{"id":"'"$tid"'"}}}}}}'
+  cmd="cat > d74-loop-b.html <<'EOF'\n<html>ok</html>\nEOF"
+  emit '{{"method":"item/started","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution","command":"'"$cmd"'","cwd":"'"$PWD"'"}}}}}}'
+  emit '{{"method":"item/commandExecution/requestApproval","id":"appr-'"$turn_n"'","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","itemId":"c1","command":"'"$cmd"'","cwd":"'"$PWD"'"}}}}'
+  a=$(ans)
+  if [ "$a" = "acc" ]; then
+    printf '<html>ok</html>\n' > d74-loop-b.html
+  fi
+  emit '{{"method":"item/completed","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution"}}}}}}'
+  emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","delta":"commit-'"$a"'"}}}}'
+  emit '{{"method":"turn/completed","params":{{"threadId":"bound-d74-b","turn":{{"id":"'"$tid"'","status":"completed"}}}}}}'
+done
+"#,
+        logged_in = logged_in.display(),
+    );
+    write_exec(&home.join(".local/bin/codex"), &codex_script)?;
+
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Codex, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+
+    // 1. Mid-approval route swap (same binary pin/path, healthy auth): commit_operation MUST succeed!
+    let mut seen = Vec::new();
+    let t1 = send_msg(&mut c, &sid, "SWAP_BEFORE_COMMIT")?;
+    let (a1, e1, tn1, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn1, "native_command");
+    seen.push(a1.clone());
+
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5.4","priority":1},{"slug":"gpt-5.5","priority":2}]}"#,
+    )?;
+    let _ = command(
+        &mut c,
+        C::ProbeAllBackends {
+            include_login_shell_path: false,
+        },
+    )?;
+
+    resolve_approval(&mut c, &sid, &a1, &e1, ToolApprovalResolution::ApprovedOnce)?;
+    let snap1 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(snap1.active_turns.is_empty());
+    assert_eq!(
+        assistant_for_turn(&snap1, &t1).as_deref(),
+        Some("commit-acc")
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("d74-loop-b.html"))?,
+        "<html>ok</html>\n"
+    );
+
+    // 2. Negative control: auth revoked while approval pending -> turn aborts and cannot commit.
+    let t2 = send_msg(&mut c, &sid, "SIGNOUT_BEFORE_COMMIT")?;
+    let (a2, _e2, _, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    seen.push(a2);
+    fs::remove_file(&logged_in)?;
+    let _ = command(
+        &mut c,
+        C::ProbeAllBackends {
+            include_login_shell_path: false,
+        },
+    )?;
+    let snap2 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        assistant_for_turn(&snap2, &t2).is_none(),
+        "signed-out Tier 2 turn must fail closed during approval wait"
+    );
+    d.stop()
+}
+
+#[test]
+fn d74_loop_c_paused_unknown_projects_not_running_keeps_db_locks_and_active_running() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let agy_script = r#"#!/bin/bash
+case "$1" in
+--version) echo 1.6.3; exit 0;;
+models) printf 'neon\tNeon\n'; exit 0;;
+esac
+emit() { printf '%s\n' "$1"; }
+ans() {
+  IFS= read -r resp || exit 92
+  case "$resp" in
+    *'"outcome":"selected"'*'"optionId":"allow-once"'*|*'"optionId":"allow-once"'*'"outcome":"selected"'*) printf allow;;
+    *'"outcome":"selected"'*'"optionId":"reject-once"'*|*'"optionId":"reject-once"'*'"outcome":"selected"'*) printf reject_once;;
+    *'"outcome":"cancelled"'*) printf cancelled;;
+    *) exit 93;;
+  esac
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-d74-c","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}'
+      ;;
+    *'"method":"session/set_'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      emit '{"jsonrpc":"2.0","id":'"$rid"',"result":{}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      opts='[{"kind":"allow_once","optionId":"allow-once"},{"kind":"reject_once","optionId":"reject-once"}]'
+      emit '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"agy-d74-c","toolCall":{"kind":"edit","toolCallId":"tc-1","rawInput":{"Path":"crash.html","Content":"<h1>partial</h1>\n","Overwrite":true},"locations":[{"path":"crash.html"}],"content":[{"type":"diff","newText":"<h1>partial</h1>\n"}]},"options":'"$opts"'}}'
+      r1=$(ans)
+      if [ "$r1" = "allow" ]; then
+        printf '<h1>partial</h1>\n' > crash.html
+        exit 42
+      fi
+      ;;
+  esac
+done
+"#;
+    write_exec(&home.join(".local/bin/agy"), agy_script)?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Agy, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope.clone())?;
+    set_l1(&mut c, &sid)?;
+
+    let t1 = send_msg(&mut c, &sid, "CRASH_AFTER_WRITE")?;
+    let (a1, e1, tn1, _, _) = wait_approval(&mut c, &sid, &[])?;
+    assert_eq!(tn1, "native_write");
+
+    // Genuinely active turn (waiting on approval, NOT PausedUnknownSideEffect) MUST project is_running == true!
+    let R::SessionLoaded {
+        snapshot: running_snap,
+    } = query(
+        &mut c,
+        Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    )?
+    else {
+        return Err("LoadSession failed while running".into());
+    };
+    assert!(
+        running_snap.summary.is_running,
+        "genuinely active turn must still project summary.is_running == true"
+    );
+    assert!(
+        session_in_list(&mut c, &sid)?.is_running,
+        "ListSessions must still project is_running == true for genuinely active turn"
+    );
+
+    // Approve write -> stub writes crash.html and crashes -> PausedUnknownSideEffect.
+    resolve_approval(&mut c, &sid, &a1, &e1, ToolApprovalResolution::ApprovedOnce)?;
+    let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        snap.active_turns
+            .iter()
+            .any(|t| t.turn_id == t1 && t.state == TurnState::PausedUnknownSideEffect),
+        "post-write crash must retain PausedUnknownSideEffect in active_turns: {:?}",
+        snap.active_turns
+    );
+    assert!(
+        !snap.summary.is_running,
+        "LoadSession must project summary.is_running == false on PausedUnknownSideEffect"
+    );
+    assert!(
+        !session_in_list(&mut c, &sid)?.is_running,
+        "ListSessions must project summary.is_running == false on PausedUnknownSideEffect"
+    );
+
+    let unknown_card_count: usize = snap
+        .entries
+        .iter()
+        .map(|e| match &e.kind {
+            TimelineEntryKind::AssistantMessage {
+                turn_id,
+                tool_receipts,
+                ..
+            } if turn_id == &t1 => tool_receipts
+                .iter()
+                .filter(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
+                .count(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(
+        unknown_card_count, 1,
+        "timeline must contain strictly 1 OutcomeUnknown card"
+    );
+
+    // ALL DB-level write locks MUST remain 100% fail-closed!
+    for locked_cmd in [
+        C::SendMessage {
+            session_id: sid.clone(),
+            text: "blocked".into(),
+            attachments: vec![],
+            mentions: vec![],
+            override_backend_id: None,
+            override_model_id: None,
+            reply_to: None,
+            attachment_tokens: vec![],
+            reply_target: None,
+            diff_annotations: vec![],
+        },
+        C::DeleteSession {
+            session_id: sid.clone(),
+        },
+        C::UpdateSessionMeta {
+            session_id: sid.clone(),
+            title: None,
+            pinned: None,
+            archived: Some(true),
+        },
+        C::BindWorkspace {
+            session_id: sid.clone(),
+            workspace: scope.clone(),
+        },
+        C::SwitchWorkspace {
+            session_id: sid.clone(),
+            workspace: scope,
+        },
+        C::DetachWorkspace {
+            session_id: sid.clone(),
+        },
+    ] {
+        let frame = c.ping(cmd_frame(locked_cmd.clone()))?;
+        assert!(
+            !matches!(frame, ServerFrame::CommandAck { .. }),
+            "DB write lock must reject {locked_cmd:?} under PausedUnknownSideEffect, got {frame:?}"
+        );
+    }
+    d.stop()
+}

@@ -1981,6 +1981,13 @@ fn review_restart_after_native_terminal_without_exit_proof_requires_review() -> 
             c.turn("restart", 1)?.as_slice(),
             [
                 StreamDeltaEvent::TurnStarted { .. },
+                StreamDeltaEvent::ToolEvent {
+                    receipt: ToolReceiptSummary {
+                        status: ToolExecutionStatus::OutcomeUnknown,
+                        ..
+                    },
+                    ..
+                },
                 StreamDeltaEvent::TurnFailed {
                     failure: SwitchoverFailureKind::UnknownSideEffectInFlight,
                     ..
