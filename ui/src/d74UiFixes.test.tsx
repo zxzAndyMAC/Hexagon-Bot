@@ -1,5 +1,6 @@
-// D74-UI-QUOTE-IDE-DEDUP Regression Suite (D74-1 / D74-2 / D74-4)
-// 1. D74-1: Plain-text Markdown excerpt sanitizer (both selectedText & fallbackText, preserving snake_case)
+// D74/D75 UI Regression Suite (D74-1 + D75 wire INV-D68-01 / display-only sanitization / D74-2 / D74-4)
+// 1. D74-1 / D75: Wire INV-D68-01 integrity (verbatim selectedText & link-only fallbackText preserving \n\n, - , **)
+//    + display-only formatReplyExcerptForDisplay in QuickReplyBar & ChatMessageItem [data-slot="quoted-reply"]
 //    + flex min-w-0 / max-w-full / overflow-hidden / line-clamp-2 / break-words / [overflow-wrap:anywhere] guards.
 // 2. D74-2: Pre-opened IdeEditorPane event-driven 150ms debounced auto-refresh on resolveToolApproval
 //    (approved_once/approved_session, NOT rejected), mid-turn write_or_command_card tool_event,
@@ -13,12 +14,14 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   CanonicalSessionSnapshot,
+  CommandRequest,
   ErrorCode,
   QueryRequest,
   TimelineEntry,
   WorkspaceFileEntry,
 } from '@hexagon/protocol-ts'
 import { ChatView } from '@/components/views/ChatView'
+import { QuickReplyBar, formatReplyExcerptForDisplay } from '@/components/chat/ChatComposerExtras'
 import IdeEditorPane from '@/components/views/IdeEditorPane'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useAppStore } from '@/store'
@@ -141,66 +144,210 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-describe('D74-1: Long quote bubble overflow root fix + plain-text excerpt sanitizer', () => {
-  it('sanitizes full Markdown syntax in both fallbackText and selectedText while preserving snake_case', async () => {
+// Mirror of crates/hex-daemon/src/transport/wire/w3_work.rs `markdown_plain_text` (`INV-D68-01`).
+function backendMarkdownPlainText(input: string): string {
+  const parseLink = (rest: string): [string, number] | null => {
+    if (!rest.startsWith('[')) return null
+    const afterOpen = rest.slice(1)
+    let labelEnd = -1
+    for (let idx = 0; idx < afterOpen.length; idx += 1) {
+      const ch = afterOpen[idx]
+      if (ch === '\n' || ch === '[') return null
+      if (ch === ']') {
+        labelEnd = idx
+        break
+      }
+    }
+    if (labelEnd <= 0) return null
+    const label = afterOpen.slice(0, labelEnd)
+    const afterBracket = afterOpen.slice(labelEnd + 1)
+    if (!afterBracket.startsWith('(')) return null
+    const afterParen = afterBracket.slice(1)
+    let depth = 1
+    for (let idx = 0; idx < afterParen.length; idx += 1) {
+      const ch = afterParen[idx]
+      if (ch === '\n') return null
+      if (ch === '(') depth += 1
+      else if (ch === ')') {
+        depth -= 1
+        if (depth === 0) {
+          if (idx === 0) return null
+          return [label, 1 + labelEnd + 1 + 1 + idx + 1]
+        }
+      }
+    }
+    return null
+  }
+
+  let collapsed = ''
+  for (let i = 0; i < input.length; ) {
+    const rest = input.slice(i)
+    const parsed = rest.startsWith('[') ? parseLink(rest) : null
+    if (parsed) {
+      collapsed += parsed[0]
+      i += parsed[1]
+      continue
+    }
+    collapsed += rest[0]
+    i += 1
+  }
+
+  const isAsciiAlnum = (ch: string | undefined) => Boolean(ch && /^[0-9A-Za-z]$/.test(ch))
+  let plain = ''
+  for (let j = 0; j < collapsed.length; ) {
+    if (collapsed.startsWith('**', j)) {
+      j += 2
+      continue
+    }
+    if (collapsed.startsWith('__', j)) {
+      const prevAlnum = j > 0 && isAsciiAlnum(collapsed[j - 1])
+      const nextAlnum = isAsciiAlnum(collapsed[j + 2])
+      if (!(prevAlnum && nextAlnum)) {
+        j += 2
+        continue
+      }
+    }
+    const ch = collapsed[j]
+    if (ch !== '`') plain += ch
+    j += 1
+  }
+  return plain
+}
+
+function satisfiesInvD6801(sourceText: string, wireExcerpt: string): boolean {
+  return sourceText.includes(wireExcerpt) || backendMarkdownPlainText(sourceText).includes(wireExcerpt)
+}
+
+describe('D74-1 / D75: Wire INV-D68-01 excerpt integrity + display-only sanitization + long quote overflow fix', () => {
+  it('preserves wire INV-D68-01 integrity on multiline bold bulleted assistant replies and verbatim selectedText', async () => {
     const sid = 'sess-demo-repo'
     await act(async () => {
       await useAppStore.getState().selectSession(sid)
     })
     const baseSnap = useAppStore.getState().snapshots[sid]!
 
-    const markdownBody = [
-      '# **Heading**',
-      '> __under__ snake_case *italic* ~~strike~~',
-      '- [link](https://example.com) ![img](https://example.com/a.png) `inline_code`',
-      '1. item_one',
-      '```ts',
-      'const my_var = 42',
-      '```',
-    ].join('\n')
+    // Exact 05d-quote-error.png multiline bold bulleted assistant reply
+    const exact05dReply =
+      '我可以帮你处理多种任务，主要包括：\n\n- **编程与开发**：编写、重构、调试代码与解释技术概念。\n- **信息查询与研究**：汇总资料、提炼要点与对比方案。'
+    const linkedReply =
+      '请查看 [架构文档](https://example.com/arch) 了解：\n\n- 保持 wire 原始换行与列表前缀不变。'
 
-    const nextSnap: CanonicalSessionSnapshot = {
+    let currentSnap: CanonicalSessionSnapshot = {
       ...baseSnap,
-      head_seq: 1,
-      entries: [makeAssistantEntry(sid, 1, 'turn-d74-md', markdownBody)],
+      head_seq: 2,
+      entries: [
+        makeAssistantEntry(sid, 1, 'turn-d75-05d', exact05dReply),
+        makeAssistantEntry(sid, 2, 'turn-d75-link', linkedReply),
+      ],
       summary: { ...baseSnap.summary, is_running: false },
     }
     await act(async () => {
       useAppStore.setState((s) => ({
-        snapshots: { ...s.snapshots, [sid]: nextSnap },
+        snapshots: { ...s.snapshots, [sid]: currentSnap },
       }))
+    })
+
+    const sentCommands: CommandRequest[] = []
+    const origCommand = demo.command.bind(demo)
+    const origQuery = demo.query.bind(demo)
+    vi.spyOn(demo, 'query').mockImplementation((req: QueryRequest) => {
+      if (req.op === 'load_session' && req.session_id === sid) {
+        return Promise.resolve({ op: 'session_loaded', snapshot: currentSnap })
+      }
+      return origQuery(req)
+    })
+    vi.spyOn(demo, 'command').mockImplementation((req: CommandRequest) => {
+      sentCommands.push(req)
+      if (req.op === 'send_message') {
+        const nextSeq = currentSnap.head_seq + 1
+        currentSnap = {
+          ...currentSnap,
+          head_seq: nextSeq,
+          entries: [
+            ...currentSnap.entries,
+            makeUserEntry(sid, nextSeq, req.text, { replyTo: req.reply_to ?? null }),
+          ],
+          summary: { ...currentSnap.summary, last_seq: nextSeq, is_running: false },
+        }
+        return Promise.resolve({
+          op: 'message_accepted',
+          session_id: req.session_id,
+          user_entry_seq: nextSeq,
+          dispatched_turn_ids: [`turn-wire-${nextSeq}`],
+        })
+      }
+      return origCommand(req)
     })
 
     const el = await mountNode(<ChatView />)
 
-    // 1. Fallback excerpt via reply button sanitizes all Markdown & preserves snake_case
-    const replyBtn = el.querySelector<HTMLButtonElement>('[data-entry-seq="1"] [data-msg-reply]')!
-    expect(replyBtn).not.toBeNull()
+    // 1. Clicking [data-msg-reply] on exact 05d reply and sending follow-up keeps \n\n, "- ", "**" intact on wire
+    const replyBtn1 = el.querySelector<HTMLButtonElement>('[data-entry-seq="1"] [data-msg-reply]')!
+    expect(replyBtn1).not.toBeNull()
     await act(async () => {
-      replyBtn.click()
+      replyBtn1.click()
     })
-    const fallbackExcerpt = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
-    expect(fallbackExcerpt).toContain('Heading')
-    expect(fallbackExcerpt).toContain('under snake_case italic strike')
-    expect(fallbackExcerpt).toContain('link img inline_code')
-    expect(fallbackExcerpt).toContain('item_one')
-    expect(fallbackExcerpt).toContain('const my_var = 42')
-    expect(fallbackExcerpt).not.toMatch(/[*~`#>[\]]|https?:\/\//)
-    expect(fallbackExcerpt.length).toBeLessThanOrEqual(120)
 
-    // 2. Selected text excerpt via MessageContextMenu quick reply also sanitizes Markdown & slices to 120 chars
+    // QuickReplyBar displays sanitized plain text while store retains exact wire excerpt
+    const quickBar = el.querySelector<HTMLElement>('[data-slot="quick-reply-bar"]')!
+    expect(quickBar).not.toBeNull()
+    expect(quickBar.textContent).toContain('我可以帮你处理多种任务，主要包括： 编程与开发：编写、重构、调试代码与解释技术概念。')
+    expect(quickBar.textContent).not.toContain('**')
+    expect(quickBar.textContent).not.toContain('- ')
+
+    const storeExcerpt1 = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
+    expect(storeExcerpt1).toBe(exact05dReply.slice(0, 120))
+    expect(storeExcerpt1).toContain('\n\n')
+    expect(storeExcerpt1).toContain('- ')
+    expect(storeExcerpt1).toContain('**')
+
+    await act(async () => {
+      await useAppStore.getState().sendMessage(sid, '请详细展开编程与开发部分')
+    })
+    const send1 = sentCommands.find((c) => c.op === 'send_message')
+    expect(send1 && send1.op === 'send_message').toBe(true)
+    if (send1 && send1.op === 'send_message') {
+      const wireExcerpt = send1.reply_to?.excerpt ?? ''
+      expect(wireExcerpt).toBe(exact05dReply.slice(0, 120))
+      expect(wireExcerpt).toContain('\n\n')
+      expect(wireExcerpt).toContain('- ')
+      expect(wireExcerpt).toContain('**')
+      expect(satisfiesInvD6801(exact05dReply, wireExcerpt)).toBe(true)
+    }
+
+    // Rendered quoted-reply bubble on the sent follow-up message displays clean plain text
+    const sentQuoted = el.querySelector<HTMLElement>('[data-entry-seq="3"] [data-slot="quoted-reply"]')!
+    expect(sentQuoted).not.toBeNull()
+    expect(sentQuoted.children[1]?.textContent).toContain('我可以帮你处理多种任务，主要包括： 编程与开发：编写、重构、调试代码与解释技术概念。')
+    expect(sentQuoted.children[1]?.textContent).not.toContain('**')
+    expect(sentQuoted.children[1]?.textContent).not.toContain('- ')
+
+    // 2. Fallback reply on linked multiline message folds only the Markdown link while preserving \n\n and "- "
+    const replyBtn2 = el.querySelector<HTMLButtonElement>('[data-entry-seq="2"] [data-msg-reply]')!
+    expect(replyBtn2).not.toBeNull()
+    await act(async () => {
+      replyBtn2.click()
+    })
+    const linkedWireExcerpt = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
+    expect(linkedWireExcerpt).toBe('请查看 架构文档 了解：\n\n- 保持 wire 原始换行与列表前缀不变。')
+    expect(linkedWireExcerpt).not.toContain('https://example.com/arch')
+    expect(satisfiesInvD6801(linkedReply, linkedWireExcerpt)).toBe(true)
+
+    // 3. Selected text with multiline/Markdown via MessageContextMenu quickReply is preserved VERBATIM (.trim().slice(0, 120))
     const msgHost = el.querySelector<HTMLElement>('[data-msg-menu-host="asst-1"]')!
     expect(msgHost).not.toBeNull()
-    const longSelected =
-      '~~~py\n# **Selected** __foo__ snake_case *bar* ~~baz~~ [doc](https://x.io) ![pic](https://x.io/i.png) `code_1` ' +
-      'A'.repeat(140) +
-      '\n~~~'
+    const rawSelected =
+      '  主要包括：\n\n- **编程与开发**：编写、重构、调试代码与解释技术概念。\n- **信息查询与研究**：汇总资料、提炼要点与对比方案。' +
+      ' [raw](https://example.com/keep) ' +
+      'A'.repeat(90) +
+      '  '
+    const expectedVerbatim = rawSelected.trim().slice(0, 120)
     const getSelectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
       isCollapsed: false,
       rangeCount: 1,
       anchorNode: msgHost,
       focusNode: msgHost,
-      toString: () => longSelected,
+      toString: () => rawSelected,
     } as unknown as Selection)
 
     await act(async () => {
@@ -213,10 +360,132 @@ describe('D74-1: Long quote bubble overflow root fix + plain-text excerpt saniti
     })
     getSelectionSpy.mockRestore()
 
-    const selectedExcerpt = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
-    expect(selectedExcerpt.startsWith('Selected foo snake_case bar baz doc pic code_1 ')).toBe(true)
-    expect(selectedExcerpt).not.toMatch(/[*~`#>[\]]|https?:\/\//)
-    expect(selectedExcerpt.length).toBe(120)
+    const selectedWireExcerpt = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
+    expect(selectedWireExcerpt).toBe(expectedVerbatim)
+    expect(selectedWireExcerpt).toContain('\n\n- **编程与开发**')
+    expect(selectedWireExcerpt.length).toBe(120)
+
+    await act(async () => {
+      await useAppStore.getState().sendMessage(sid, '按选中片段继续')
+    })
+    const sendCalls = sentCommands.filter((c) => c.op === 'send_message')
+    const send2 = sendCalls[sendCalls.length - 1]
+    expect(send2 && send2.op === 'send_message').toBe(true)
+    if (send2 && send2.op === 'send_message') {
+      expect(send2.reply_to?.excerpt).toBe(expectedVerbatim)
+    }
+
+    // 4. Rendered selection substring directly inside exact05dReply satisfies INV-D68-01 verbatim on the wire
+    const renderedSubSelection = '  - **编程与开发**：编写、重构、调试代码与解释技术概念。\n- **信息查询与研究**  '
+    const getSelectionSpy2 = vi.spyOn(window, 'getSelection').mockReturnValue({
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: msgHost,
+      focusNode: msgHost,
+      toString: () => renderedSubSelection,
+    } as unknown as Selection)
+    await act(async () => {
+      msgHost.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))
+    })
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-ctx-item="quickReply"]')!.click()
+    })
+    getSelectionSpy2.mockRestore()
+
+    const wireSub = useAppStore.getState().replyToBySession[sid]?.excerpt ?? ''
+    expect(wireSub).toBe(renderedSubSelection.trim())
+    expect(satisfiesInvD6801(exact05dReply, wireSub)).toBe(true)
+  })
+
+  it('sanitizes Markdown purely at display time in formatReplyExcerptForDisplay, QuickReplyBar, and historical [data-slot="quoted-reply"] while preserving snake_case and pure-punctuation fallback', async () => {
+    const markdownExcerpt = [
+      '# **Heading**',
+      '> __under__ snake_case *italic* ~~strike~~',
+      '- [link](https://example.com) ![img](https://example.com/a.png) `inline_code`',
+      '1. item_one',
+      '```ts',
+      'const my_var = 42',
+      '```',
+    ].join('\n')
+
+    const formatted = formatReplyExcerptForDisplay(markdownExcerpt)
+    expect(formatted).toBe(
+      'Heading under snake_case italic strike link img inline_code item_one const my_var = 42',
+    )
+    expect(formatted).not.toMatch(/[*~`#>[\]]|https?:\/\//)
+    expect(formatted).toContain('snake_case')
+    expect(formatted).toContain('inline_code')
+    expect(formatted).toContain('item_one')
+    expect(formatted).toContain('my_var')
+
+    // Pure-punctuation / marker-only excerpts fall back to non-empty collapsed text
+    expect(formatReplyExcerptForDisplay('***')).toBe('***')
+    expect(formatReplyExcerptForDisplay('  >   **__~~**  \n  ')).toBe('> **__~~**')
+    expect(formatReplyExcerptForDisplay('```\n```')).toBe('``` ```')
+
+    // 1. QuickReplyBar renders clean sanitized display text without mutating replyTo.excerpt
+    const sid = 'sess-demo-repo'
+    await act(async () => {
+      await useAppStore.getState().selectSession(sid)
+    })
+    const quickBarHost = await mountNode(
+      <QuickReplyBar
+        replyTo={{
+          target_session_id: sid,
+          target_seq: 1,
+          author_display: 'Architect',
+          excerpt: markdownExcerpt,
+        }}
+        onClear={() => {}}
+      />,
+    )
+    const quickBarText = quickBarHost.querySelector<HTMLElement>('[data-slot="quick-reply-bar"]')?.textContent ?? ''
+    expect(quickBarText).toContain(formatted)
+    expect(quickBarText).not.toMatch(/[*~`#>[\]]|https?:\/\//)
+
+    // 2. Historical persisted raw-Markdown excerpt inside ChatMessageItem [data-slot="quoted-reply"]
+    //    renders clean plain text while keeping all D74-1 anti-overflow classes intact
+    const baseSnap = useAppStore.getState().snapshots[sid]!
+    const historicalRawExcerpt =
+      '我可以帮你处理多种任务，主要包括：\n\n- **编程与开发**：`snake_case` [文档](https://example.com/doc) ~~旧~~ *斜* __粗__'
+    const historicalUserEntry = makeUserEntry(sid, 1, '收到，继续。', {
+      replyTo: {
+        target_session_id: sid,
+        target_seq: 0,
+        author_display: 'Architect',
+        excerpt: historicalRawExcerpt,
+      },
+    })
+    await act(async () => {
+      useAppStore.setState((s) => ({
+        snapshots: {
+          ...s.snapshots,
+          [sid]: {
+            ...baseSnap,
+            head_seq: 1,
+            entries: [historicalUserEntry],
+            summary: { ...baseSnap.summary, is_running: false },
+          },
+        },
+      }))
+    })
+
+    const el = await mountNode(<ChatView />)
+    const quoted = el.querySelector<HTMLElement>('[data-slot="quoted-reply"]')!
+    expect(quoted).not.toBeNull()
+    expect(quoted.className).toContain('min-w-0')
+    expect(quoted.className).toContain('max-w-full')
+    expect(quoted.className).toContain('overflow-hidden')
+    const authorLine = quoted.children[0] as HTMLElement
+    const excerptLine = quoted.children[1] as HTMLElement
+    expect(authorLine.className).toContain('truncate')
+    expect(excerptLine.className).toContain('line-clamp-2')
+    expect(excerptLine.className).toContain('break-words')
+    expect(excerptLine.className).toContain('[overflow-wrap:anywhere]')
+    expect(excerptLine.textContent).toBe(
+      '我可以帮你处理多种任务，主要包括： 编程与开发：snake_case 文档 旧 斜 粗',
+    )
+    expect(excerptLine.textContent).not.toMatch(/[*~`#>[\]]|https?:\/\//)
   })
 
   it('applies min-w-0, max-w-full, overflow-hidden, line-clamp-2, break-words, and [overflow-wrap:anywhere] to long-quote user bubbles and inline edit', async () => {

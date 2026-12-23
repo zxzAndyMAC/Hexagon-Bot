@@ -27,6 +27,7 @@ import { Button } from '@/components/ui/button'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { PixelGrid, Shimmer } from '@/components/ui/spinner'
 import { MessageContextMenu } from './ChatContextMenus'
+import { formatReplyExcerptForDisplay } from './ChatComposerExtras'
 import { StructuredErrorCard } from './StructuredErrorCard'
 import { ThinkingBlock } from './ThinkingBlock'
 import { AttachmentCard, MessageActionBar, SwitchoverBanner, ToolReceiptList } from './ChatMessageParts'
@@ -198,7 +199,7 @@ export function ChatMessageItem({
                   <div className="truncate font-medium text-ink">
                     {k.reply_to.author_display === 'User' ? t('common.you') : k.reply_to.author_display}
                   </div>
-                  <div className="line-clamp-2 break-words [overflow-wrap:anywhere] text-ink-3">{k.reply_to.excerpt}</div>
+                  <div className="line-clamp-2 break-words [overflow-wrap:anywhere] text-ink-3">{formatReplyExcerptForDisplay(k.reply_to.excerpt)}</div>
                 </div>
               )}
               <div className="hx-md-user min-w-0 max-w-full">
