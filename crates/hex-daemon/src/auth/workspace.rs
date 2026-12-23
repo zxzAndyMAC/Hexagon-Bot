@@ -144,7 +144,7 @@ pub(crate) fn safe_leaf(name: &str) -> bool {
             .and_then(Path::file_name)
             .and_then(|s| s.to_str())
             .is_some_and(|s| lower.contains(&s.to_lowercase()))
-        && crate::memory::validate(name).is_ok()
+        && crate::memory::validate_workspace_leaf(name).is_ok()
 }
 pub(crate) fn describe(id: &str) -> Result<WorkspaceScope> {
     named(id, None)
@@ -579,6 +579,107 @@ mod tests {
             ));
         }
         reject(&session);
+        Ok(())
+    }
+
+    #[test]
+    fn safe_leaf_matrix_accepts_benign_names_and_rejects_sensitive_or_opaque_names() {
+        for name in [
+            "hex-v374-pelican-project",
+            "hexagon-desktop-app",
+            "HexagonDesktop-v3.7.4",
+            "w35-daemon-hiring-voice",
+            "中文项目-hex-v374-pelican",
+            "md-check",
+        ] {
+            assert!(
+                safe_leaf(name),
+                "expected safe_leaf to accept benign directory name: {name}"
+            );
+        }
+        for name in [
+            "private-folder",
+            "token-unsafe",
+            "dot.env",
+            "bad\u{202e}name",
+            "A9k7g2Zt5Q1hM3xP",
+            "aB9k-7G2z-T5q1-H8mN",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "9f86-d081-884c-7d65",
+            "k9x2-m7q4-p8w3-z6v1",
+            "proj-A8b3C9d2E7f1G5h4",
+            "AbCdEfGhIjKlMnOpQrSt",
+        ] {
+            assert!(
+                !safe_leaf(name),
+                "expected safe_leaf to reject sensitive/opaque directory name: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn bind_directory_uses_basename_for_benign_leaves_and_falls_back_for_unsafe_leaves()
+    -> Result<()> {
+        let store_dir = tempfile::tempdir()?;
+        let store = Store::open(store_dir.path())?;
+        let gate = AuthGate::new([42; 32]);
+        let session = gate.session(true);
+        let parent = tempfile::tempdir()?;
+
+        fn display_name(scope: &WorkspaceScope) -> Result<&str> {
+            match scope {
+                WorkspaceScope::Directory { display_name, .. }
+                | WorkspaceScope::GitRepo { display_name, .. } => Ok(display_name.as_str()),
+                WorkspaceScope::Unbound => Err(Error::Invalid),
+            }
+        }
+
+        for name in [
+            "hex-v374-pelican-project",
+            "hexagon-desktop-app",
+            "HexagonDesktop-v3.7.4",
+            "w35-daemon-hiring-voice",
+            "中文项目-hex-v374-pelican",
+            "md-check",
+        ] {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir)?;
+            let bound = store.bind_directory(&gate, &session, &dir)?;
+            assert_eq!(display_name(&bound)?, name);
+        }
+
+        for (idx, name) in [
+            "private-folder",
+            "token-unsafe",
+            "dot.env",
+            "bad\u{202e}name",
+            "A9k7g2Zt5Q1hM3xP",
+            "aB9k-7G2z-T5q1-H8mN",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "9f86-d081-884c-7d65",
+            "k9x2-m7q4-p8w3-z6v1",
+            "proj-A8b3C9d2E7f1G5h4",
+            "AbCdEfGhIjKlMnOpQrSt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = parent.path().join(name);
+            std::fs::create_dir(&dir)?;
+            let bound = store.bind_directory(&gate, &session, &dir)?;
+            let expected = if idx == 0 {
+                "Workspace".to_owned()
+            } else {
+                format!("Workspace {}", idx + 1)
+            };
+            assert_eq!(display_name(&bound)?, expected);
+        }
+
+        // Verify same-generation PickedLeaf stability: re-binding an already-bound
+        // directory preserves its existing stored PickedLeaf record in place.
+        let existing = parent.path().join("hex-v374-pelican-project");
+        let existing_bound = store.bind_directory(&gate, &session, &existing)?;
+        assert_eq!(display_name(&existing_bound)?, "hex-v374-pelican-project");
         Ok(())
     }
 }
