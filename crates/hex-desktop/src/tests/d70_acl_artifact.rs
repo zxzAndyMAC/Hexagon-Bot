@@ -990,3 +990,129 @@ fn d72_export_artifact_result_serializes_safe_basename_only() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn d74_map_confirm_answer_distinguishes_focus_loss_from_proof_failure() -> Test {
+    assert_eq!(
+        native::text::Language::En.focus_lost_cancelled(),
+        "Confirmation cancelled because Hexagon lost focus. Keep Hexagon active and retry."
+    );
+    assert_eq!(
+        native::text::Language::Hans.focus_lost_cancelled(),
+        "窗口失去焦点，本次确认已取消。请保持 Hexagon 在前台后重试。"
+    );
+
+    for lang in ALL_NATIVE_LANGUAGES {
+        let focus_msg = lang.focus_lost_cancelled();
+        assert!(
+            !focus_msg.trim().is_empty(),
+            "focus_lost_cancelled must be non-empty for {lang:?}"
+        );
+        assert!(
+            !focus_msg.contains("{{") && !focus_msg.contains("}}"),
+            "focus_lost_cancelled has unexpanded placeholder for {lang:?}: {focus_msg}"
+        );
+        assert!(
+            !focus_msg.contains("Untrusted daemon endpoint or proof"),
+            "focus_lost_cancelled must not misreport proof error for {lang:?}"
+        );
+
+        let focus_err = native::map_confirm_answer(-2, lang)
+            .err()
+            .ok_or("expected Err for answer == -2")?;
+        assert_eq!(focus_err.code, ErrorCode::UserCancelled);
+        assert_eq!(focus_err.message, focus_msg);
+        assert!(
+            !focus_err
+                .message
+                .contains("Untrusted daemon endpoint or proof")
+        );
+
+        let cancel_err = native::map_confirm_answer(0, lang)
+            .err()
+            .ok_or("expected Err for answer == 0")?;
+        assert_eq!(cancel_err.code, ErrorCode::UserCancelled);
+        assert_eq!(cancel_err.message, lang.cancelled());
+
+        // Negative control: invariant/buffer failure (-1) and out-of-range answers remain denied().
+        assert_eq!(native::map_confirm_answer(-1, lang), Err(denied()));
+        assert_eq!(native::map_confirm_answer(-3, lang), Err(denied()));
+        assert_eq!(native::map_confirm_answer(4097, lang), Err(denied()));
+
+        assert_eq!(native::map_confirm_answer(1, lang), Ok(1));
+        assert_eq!(native::map_confirm_answer(64, lang), Ok(64));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn d74_optional_scope_name_propagates_transport_errors_and_rejects_duplicates() -> Test {
+    let scope_id = WorkspaceScopeId::new("a".repeat(64));
+    let other_scope_id = WorkspaceScopeId::new("b".repeat(64));
+    let repo = WorkspaceScope::GitRepo {
+        scope_id: scope_id.clone(),
+        common_dir_hash: Sha256Hex::new("c".repeat(64)),
+        display_name: "demo-app".into(),
+        branch: Some("main".into()),
+        dirty_count: 0,
+    };
+    let other_repo = WorkspaceScope::GitRepo {
+        scope_id: other_scope_id,
+        common_dir_hash: Sha256Hex::new("d".repeat(64)),
+        display_name: "other-app".into(),
+        branch: Some("main".into()),
+        dirty_count: 0,
+    };
+
+    // (a) Missing scope_id returns Ok(None) (and positive control: single match returns Some).
+    for (workspaces, expected) in [
+        (vec![repo.clone()], Ok(Some("demo-app".to_owned()))),
+        (vec![other_repo], Ok(None)),
+        (vec![], Ok(None)),
+        // (c) Duplicate scope_id preserves fail-closed denied().
+        (vec![repo.clone(), repo.clone()], Err(denied())),
+    ] {
+        let m = mock()?;
+        let call = approval::review::optional_scope_name(&m.peer, &scope_id);
+        let (result, server) = tokio::join!(call, async {
+            let mut q = m.accept(true).await?;
+            let ClientFrame::Query {
+                request_id,
+                query: QueryRequest::ListBoundWorkspaces,
+            } = read(&mut q).await?
+            else {
+                return Err("expected ListBoundWorkspaces".into());
+            };
+            send(
+                &mut q,
+                &ServerFrame::QueryResult {
+                    request_id,
+                    result: QueryResponse::BoundWorkspaces { workspaces },
+                },
+            )
+            .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(q)
+        });
+        let _held = server?;
+        assert_eq!(result, expected);
+    }
+
+    // (b) Transient transport failure propagates Err instead of silently folding into Ok(None).
+    let m = mock()?;
+    let call = approval::review::optional_scope_name(&m.peer, &scope_id);
+    let (result, server) = tokio::join!(call, async {
+        let mut q = m.accept(true).await?;
+        let ClientFrame::Query {
+            query: QueryRequest::ListBoundWorkspaces,
+            ..
+        } = read(&mut q).await?
+        else {
+            return Err("expected ListBoundWorkspaces".into());
+        };
+        drop(q);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+    server?;
+    assert_eq!(result, Err(unavailable()));
+    Ok(())
+}

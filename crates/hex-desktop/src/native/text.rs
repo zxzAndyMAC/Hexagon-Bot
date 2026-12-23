@@ -156,6 +156,15 @@ messages! {
     cancel => ["取消", "取消", "Cancel", "キャンセル", "Cancelar", "Cancelar", "Annuler"];
     confirm => ["确认", "確認", "Confirm", "確認", "Confirmar", "Confirmar", "Confirmer"];
     cancelled => ["已取消", "已取消", "Cancelled", "キャンセルしました", "Se canceló", "Cancelado", "Opération annulée"];
+    focus_lost_cancelled => [
+        "窗口失去焦点，本次确认已取消。请保持 Hexagon 在前台后重试。",
+        "視窗失去焦點，本次確認已取消。請保持 Hexagon 在前景後重試。",
+        "Confirmation cancelled because Hexagon lost focus. Keep Hexagon active and retry.",
+        "Hexagon がフォーカスを失ったため確認をキャンセルしました。Hexagon をアクティブな状態に保って再試行してください。",
+        "Confirmación cancelada porque Hexagon perdió el foco. Mantén Hexagon activo e inténtalo de nuevo.",
+        "Confirmação cancelada porque o Hexagon perdeu o foco. Mantenha o Hexagon ativo e tente novamente.",
+        "Confirmation annulée car Hexagon a perdu le focus. Gardez Hexagon actif et réessayez."
+    ];
     secret => ["API 密钥或令牌", "API 金鑰或權杖", "API key or token", "API キーまたはトークン", "Clave de API o token", "Chave de API ou token", "Clé d’API ou jeton"];
     yes => ["是", "是", "Yes", "はい", "Sí", "Sim", "Oui"];
     no => ["否", "否", "No", "いいえ", "No", "Não", "Non"];

@@ -36,6 +36,25 @@ async fn scope(peer: &Peer, id: &WorkspaceScopeId) -> Result<WorkspaceScope> {
     found.next().is_none().then_some(w).ok_or_else(denied)
 }
 
+// D74-3: Distinguish missing workspace scope (Ok(None) -> "—") from transient
+// IPC transport failures (propagated via `?`) and duplicate scope IDs (denied).
+pub(crate) async fn optional_scope_name(
+    peer: &Peer,
+    id: &WorkspaceScopeId,
+) -> Result<Option<String>> {
+    let S::BoundWorkspaces { workspaces } = query(peer, Q::ListBoundWorkspaces).await? else {
+        return Err(denied());
+    };
+    let mut found = workspaces.into_iter().filter(|w| w.scope_id() == Some(id));
+    let Some(w) = found.next() else {
+        return Ok(None);
+    };
+    if found.next().is_some() {
+        return Err(denied());
+    }
+    Ok(workspace_display_name(&w).map(str::to_owned))
+}
+
 pub(crate) fn clean_approval_target(target: &str) -> &str {
     let trimmed = target.trim();
     let Some(without_close) = trimmed.strip_suffix(']') else {
@@ -251,10 +270,7 @@ async fn tool(peer: &Peer, c: &C) -> Result<Option<Review>> {
         return Ok(None);
     }
     let workspace_name = match &e.workspace_scope_id {
-        Some(id) => scope(peer, id)
-            .await
-            .ok()
-            .and_then(|w| workspace_display_name(&w).map(str::to_owned)),
+        Some(id) => optional_scope_name(peer, id).await?,
         None => None,
     };
     let details = tool_review_details(
