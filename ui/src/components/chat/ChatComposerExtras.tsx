@@ -318,6 +318,22 @@ export function GroupReplyTargetControl({
   )
 }
 
+// oxlint-disable-next-line react/only-export-components
+export function formatReplyExcerptForDisplay(excerpt: string): string {
+  const cleaned = excerpt
+    .replace(/^[ \t]*(?:`{3,}|~{3,})[^\r\n]*$/gm, '')
+    .replace(
+      /!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
+      '$1',
+    )
+    .replace(/^[ \t]*(?:>\s+|#{1,6}\s+|[-*+]\s+|\d+\.\s+)+/gm, '')
+    .replace(/`+/g, '')
+    .replace(/\*\*|__|~~|\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned || excerpt.replace(/\s+/g, ' ').trim()
+}
+
 export function QuickReplyBar({
   replyTo,
   onClear,
@@ -335,7 +351,7 @@ export function QuickReplyBar({
       <div className="flex min-w-0 items-center gap-1.5 text-ink-2">
         <Reply className="size-3.5 shrink-0 text-ink-3" />
         <span className="shrink-0 font-medium text-ink">{t('chat.replyingTo', { author: replyTo.author_display === 'User' ? t('common.you') : replyTo.author_display })}</span>
-        <span className="truncate text-ink-3">{replyTo.excerpt}</span>
+        <span className="truncate text-ink-3">{formatReplyExcerptForDisplay(replyTo.excerpt)}</span>
       </div>
       <button
         type="button"

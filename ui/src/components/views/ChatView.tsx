@@ -47,14 +47,10 @@ type ComposerPopover = 'target' | 'workspace' | 'backend' | null
 const UNBOUND_WORKSPACE = { kind: 'unbound' as const }
 
 function foldMarkdownLinksForExcerpt(text: string): string {
-  return text
-    .replace(/^[ \t]*(?:`{3,}|~{3,})[^\r\n]*$/gm, '')
-    .replace(/!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g, '$1')
-    .replace(/^[ \t]*(?:>\s+|#{1,6}\s+|[-*+]\s+|\d+\.\s+)+/gm, '')
-    .replace(/`+/g, '')
-    .replace(/\*\*|__|~~|\*/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
+  return text.replace(
+    /!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
+    '$1',
+  )
 }
 
 export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
@@ -764,8 +760,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   onReply={(seq, author, selectedText, fallbackText) => {
                     if (!activeSessionId) return
                     const excerptSource =
-                      foldMarkdownLinksForExcerpt(selectedText?.trim() || '') ||
-                      foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
+                      selectedText?.trim() || foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
                     setReplyTo(activeSessionId, {
                       target_session_id: activeSessionId,
                       target_seq: seq,
