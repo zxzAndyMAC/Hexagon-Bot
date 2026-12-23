@@ -153,12 +153,42 @@ fn credential_prefix(word: &str) -> bool {
         .any(|p| word.starts_with(p))
 }
 
-pub(crate) fn non_secret(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn no_api_key_markers(lower: &str) -> bool {
     !["api_key", "api-key", "api key", "apikey"]
         .iter()
         .any(|s| lower.contains(s))
-        && no_credentials(&lower)
+}
+
+fn no_credential_tokens(lower: &str) -> bool {
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(credential_prefix)
+    {
+        return false;
+    }
+    ![
+        "authorization:",
+        "bearer ",
+        "token=",
+        "password=",
+        "secret=",
+        "-----begin ",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn non_secret(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    no_api_key_markers(&lower) && no_credentials(&lower)
+}
+
+/// Prose/Markdown-safe credential check (`INV-D68-01`, `INV-D68-03`).
+/// Retains all secret keyword and token prefix checks while permitting
+/// `file:` links and percent-encoded paths in user text and local previews.
+pub(crate) fn non_secret_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    no_api_key_markers(&lower) && no_credential_tokens(&lower)
 }
 
 fn safe_component(lower: &str) -> bool {
@@ -169,26 +199,10 @@ fn safe_component(lower: &str) -> bool {
 }
 
 fn no_credentials(lower: &str) -> bool {
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
-        .any(credential_prefix)
-    {
-        return false;
-    }
-    ![
-        "file:",
-        "%2f",
-        "%5c",
-        "%25",
-        "authorization:",
-        "bearer ",
-        "token=",
-        "password=",
-        "secret=",
-        "-----begin ",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker))
+    no_credential_tokens(lower)
+        && !["file:", "%2f", "%5c", "%25"]
+            .iter()
+            .any(|marker| lower.contains(marker))
 }
 
 // auth/workspace.rs publishes a bounded basename or a hash label. The

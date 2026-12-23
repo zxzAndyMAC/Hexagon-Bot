@@ -98,6 +98,100 @@ pub(super) fn inspect(text: &str) -> Result<()> {
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))
 }
 
+/// Collapses inline Markdown links `[label](dest)` -> `label` and strips
+/// inline backticks and `**`/`__` bold markers so rendered user selections
+/// match source messages without weakening forged-excerpt checks (`INV-D68-01`).
+fn markdown_plain_text(input: &str) -> String {
+    let mut collapsed = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let rest = &input[i..];
+        if rest.starts_with('[')
+            && let Some((label, consumed)) = parse_markdown_link(rest)
+        {
+            collapsed.push_str(label);
+            i += consumed;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        collapsed.push(ch);
+        i += ch.len_utf8();
+    }
+    let mut plain = String::with_capacity(collapsed.len());
+    let mut j = 0;
+    while j < collapsed.len() {
+        let rest = &collapsed[j..];
+        if rest.starts_with("**") {
+            j += 2;
+            continue;
+        }
+        if rest.starts_with("__") {
+            let prev_alnum = collapsed[..j]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            let next_alnum = collapsed[j + 2..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !(prev_alnum && next_alnum) {
+                j += 2;
+                continue;
+            }
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch != '`' {
+            plain.push(ch);
+        }
+        j += ch.len_utf8();
+    }
+    plain
+}
+
+fn parse_markdown_link(rest: &str) -> Option<(&str, usize)> {
+    let after_open = rest.strip_prefix('[')?;
+    let mut label_end = None;
+    for (idx, ch) in after_open.char_indices() {
+        if ch == '\n' || ch == '[' {
+            return None;
+        }
+        if ch == ']' {
+            label_end = Some(idx);
+            break;
+        }
+    }
+    let label_end = label_end?;
+    let label = &after_open[..label_end];
+    if label.is_empty() {
+        return None;
+    }
+    let after_bracket = after_open.get(label_end + 1..)?;
+    let after_paren = after_bracket.strip_prefix('(')?;
+    let mut depth: u32 = 1;
+    for (idx, ch) in after_paren.char_indices() {
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '(' {
+            depth = depth.saturating_add(1);
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                if idx == 0 {
+                    return None;
+                }
+                let consumed = 1 + label_end + 1 + 1 + idx + 1;
+                return Some((label, consumed));
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn reply(
     db: &Connection,
     s: &SessionSummary,
@@ -119,15 +213,21 @@ pub(super) fn reply(
         .ok_or(Error::Invalid)?,
     )?;
     valid(source.session_id == s.session_id && source.seq == r.target_seq)?;
-    let (author, text) = match source.kind {
-        TimelineEntryKind::UserMessage { text, .. } => ("User".to_owned(), text),
-        TimelineEntryKind::AssistantMessage { bot_id, text, .. } => {
-            (Bot::get(db, &bot_id)?.display_name, text)
-        }
+    let (author_ok, text) = match source.kind {
+        TimelineEntryKind::UserMessage { text, .. } => (
+            matches!(r.author_display.as_str(), "User" | "You" | "你"),
+            text,
+        ),
+        TimelineEntryKind::AssistantMessage { bot_id, text, .. } => (
+            r.author_display == Bot::get(db, &bot_id)?.display_name,
+            text,
+        ),
         _ => return Err(Error::Invalid),
     };
     inspect(&text)?;
-    valid(r.author_display == author && text.contains(&r.excerpt))?;
+    valid(
+        author_ok && (text.contains(&r.excerpt) || markdown_plain_text(&text).contains(&r.excerpt)),
+    )?;
     Ok(Some(r))
 }
 
@@ -971,6 +1071,131 @@ mod ade_p0_plan_tests {
         let (_, rev_stale) =
             latest_approved_plan(&db, &session)?.ok_or("missing plan after stale")?;
         assert_eq!(rev_stale, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn d68_reply_supports_user_aliases_rendered_markdown_and_rejects_forged() -> TestResult {
+        let (db, mut session, _) = setup_plan_db()?;
+        db.execute_batch(
+            "CREATE TABLE wire_timeline(session TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(session, seq));",
+        )?;
+        let bot_id = BotId::new(fresh());
+        let ts = SafeU64::from_u32(1_000);
+        let bot = Bot {
+            bot_id: bot_id.clone(),
+            display_name: "Architect".into(),
+            color_token: "bot-0".into(),
+            soul: Soul {
+                markdown: String::new(),
+                soul_rev: SafeU64::from_u32(1),
+                estimated_tokens: 0,
+                updated_at_ms: ts,
+            },
+            fallback_chain_id: FallbackChainId::new("default"),
+            tool_permissions: ToolPermissionProfile::StandardWorkspace,
+            default_workspace_id: None,
+            capability_overrides: Vec::new(),
+            estimated_mcp_context_tokens: 0,
+            look_around: LookAroundConfig::default(),
+            avatar: None,
+            persona: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        };
+        bot.save(&db)?;
+
+        let user_entry = TimelineEntry {
+            seq: SafeU64::from_u32(1),
+            session_id: session.session_id.clone(),
+            timestamp_ms: ts,
+            kind: TimelineEntryKind::UserMessage {
+                text: "请看 **方案** `[implementation_plan.md](file:///tmp/demo/implementation_plan.md)`".into(),
+                mentions: Vec::new(),
+                attachments: Vec::new(),
+                reply_to: None,
+            },
+        };
+        let assistant_entry = TimelineEntry {
+            seq: SafeU64::from_u32(2),
+            session_id: session.session_id.clone(),
+            timestamp_ms: ts,
+            kind: TimelineEntryKind::AssistantMessage {
+                bot_id: bot_id.clone(),
+                turn_id: TurnId::new(fresh()),
+                attempt_epoch: SafeU64::from_u32(1),
+                backend_id: BackendId::new("claude"),
+                model_id: "claude-opus".into(),
+                text: "实施方案：[implementation_plan.md](file:///tmp/demo/.gemini/implementation_plan.md) 包含 **核心步骤** 和 `cargo test` 以及 __收尾__。".into(),
+                reasoning_summary: None,
+                tool_receipts: Vec::new(),
+                routing_rationale: None,
+            },
+        };
+        db.execute(
+            "INSERT INTO wire_timeline VALUES(?, ?, ?)",
+            params![session.session_id.as_str(), 1i64, json(&user_entry)?],
+        )?;
+        db.execute(
+            "INSERT INTO wire_timeline VALUES(?, ?, ?)",
+            params![session.session_id.as_str(), 2i64, json(&assistant_entry)?],
+        )?;
+        session.last_seq = SafeU64::from_u32(2);
+
+        // 1. UserMessage accepts "User" | "You" | "你" and rejects spoofed author.
+        for author in ["User", "You", "你"] {
+            let r = ReplyReference {
+                target_session_id: session.session_id.clone(),
+                target_seq: SafeU64::from_u32(1),
+                author_display: author.into(),
+                excerpt: "请看 方案".into(),
+            };
+            assert_eq!(reply(&db, &session, Some(r.clone()))?, Some(r));
+        }
+        let spoofed_author = ReplyReference {
+            target_session_id: session.session_id.clone(),
+            target_seq: SafeU64::from_u32(1),
+            author_display: "Architect".into(),
+            excerpt: "请看 方案".into(),
+        };
+        assert!(matches!(
+            reply(&db, &session, Some(spoofed_author)),
+            Err(Error::Invalid)
+        ));
+
+        // 2. AssistantMessage matches BOTH raw Markdown excerpt and rendered plain-text excerpt.
+        let rendered = ReplyReference {
+            target_session_id: session.session_id.clone(),
+            target_seq: SafeU64::from_u32(2),
+            author_display: "Architect".into(),
+            excerpt: "实施方案：implementation_plan.md 包含 核心步骤 和 cargo test 以及 收尾。"
+                .into(),
+        };
+        assert_eq!(
+            reply(&db, &session, Some(rendered.clone()))?,
+            Some(rendered)
+        );
+
+        let raw_md = ReplyReference {
+            target_session_id: session.session_id.clone(),
+            target_seq: SafeU64::from_u32(2),
+            author_display: "Architect".into(),
+            excerpt: "[implementation_plan.md](file:///tmp/demo/.gemini/implementation_plan.md)"
+                .into(),
+        };
+        assert_eq!(reply(&db, &session, Some(raw_md.clone()))?, Some(raw_md));
+
+        // 3. Forged excerpt still fails closed with Error::Invalid (ValidationFailed).
+        let forged = ReplyReference {
+            target_session_id: session.session_id.clone(),
+            target_seq: SafeU64::from_u32(2),
+            author_display: "Architect".into(),
+            excerpt: "这段文字从未出现在消息中".into(),
+        };
+        assert!(matches!(
+            reply(&db, &session, Some(forged)),
+            Err(Error::Invalid)
+        ));
         Ok(())
     }
 }

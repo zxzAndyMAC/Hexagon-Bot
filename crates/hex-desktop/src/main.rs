@@ -11,6 +11,7 @@ mod guide_session;
 mod host;
 mod invoke;
 mod links;
+mod local_preview;
 mod media;
 mod monitor;
 mod native;
