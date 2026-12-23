@@ -1,27 +1,32 @@
 // Toast（components A18，feedback#toast）。shadcn Sonner 改写为项目形制：
 // 38 高胶囊、--tooltip-bg / --tooltip-fg、13px、--shadow-lg；前置 16 图标（circleCheck 绿 / undo / circleX 红）；
-// 至多一个文字动作。浮在输入条上方居中，约 3.5s，悬停暂停（Sonner 自带），不抢焦点。
+// 至多一个文字动作。浮在右上角顶栏下方（Plan B1），约 3.5s，支持手动 × 关闭与 store 墙钟硬 TTL，不抢焦点。
 // 错误行 role="alert"（A18 错误态）；其余 role="status"（容器本身 aria-live=polite）。
 // 未用 shadcn 生成件的 next-themes：主题由 html[data-theme] 的 CSS 变量决定，Sonner 只当计时与堆叠容器（unstyled）。
 import { Toaster as Sonner, type ToasterProps } from "sonner"
 import { cn } from "@/lib/utils"
 import { Icon } from "@/components/Icon"
 
-/** 无输入条（启动页 / 设置）时的底距；有输入条时 ToastHost 量输入框顶边再加 8（「浮在输入条上方」）。 */
-export const TOAST_MIN_OFFSET = 72
+/** Plan B1 顶右浮层默认顶距/右距（避开顶部标题栏；CUA 状态胶囊可见时下移至 TOAST_CUA_TOP_OFFSET 或胶囊底边+8）。 */
+export const TOAST_TOP_OFFSET = 56
+export const TOAST_CUA_TOP_OFFSET = 108
+export const TOAST_RIGHT_OFFSET = 16
 export const TOAST_DURATION_MS = 3500
+
+const DEFAULT_TOAST_OFFSET = { top: TOAST_TOP_OFFSET, right: TOAST_RIGHT_OFFSET } as const
 
 function Toaster(props: ToasterProps) {
   return (
     <Sonner
-      position="bottom-center"
-      offset={TOAST_MIN_OFFSET}
+      position="top-right"
+      offset={DEFAULT_TOAST_OFFSET}
+      mobileOffset={DEFAULT_TOAST_OFFSET}
       duration={TOAST_DURATION_MS}
       gap={8}
-      visibleToasts={3}
+      visibleToasts={2}
       // 同时出现的几条都读得到（feedback#toast 竖排），不折叠成一摞
       expand
-      toastOptions={{ unstyled: true, className: "flex w-full justify-center" }}
+      toastOptions={{ unstyled: true, className: "flex w-full justify-end" }}
       {...props}
     />
   )
@@ -30,13 +35,15 @@ function Toaster(props: ToasterProps) {
 export type ToastTone = "info" | "ok" | "err"
 
 /** 胶囊本体：给 toast.custom 渲染，也给静态比对用。 */
-function ToastPill({ tone, icon, text, code, action, onAction, className }: {
+function ToastPill({ tone, icon, text, code, action, onAction, onDismiss, dismissLabel, className }: {
   tone: ToastTone
   icon?: "undo"
   text: string
   code?: string
   action?: string
   onAction?: () => void
+  onDismiss?: () => void
+  dismissLabel?: string
   className?: string
 }) {
   const glyph = icon === "undo"
@@ -72,6 +79,17 @@ function ToastPill({ tone, icon, text, code, action, onAction, className }: {
           onClick={onAction}
         >
           {action}
+        </button>
+      )}
+      {onDismiss && (
+        <button
+          type="button"
+          data-toast-close
+          aria-label={dismissLabel ?? "Close"}
+          onClick={onDismiss}
+          className="hx-focus -mr-1 ml-1 inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-tooltip-fg opacity-60 transition-opacity live:hover:opacity-100"
+        >
+          <Icon name="close" size={14} />
         </button>
       )}
     </div>

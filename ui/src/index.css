@@ -241,7 +241,7 @@
   @keyframes hx-spin { to { transform: rotate(360deg); } }
   @keyframes hx-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
   @keyframes hx-skl { from { background-position: 100% 0; } to { background-position: -100% 0; } }
-  @keyframes hx-jumpin { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes hx-jumpin { from { transform: translateY(6px); } to { transform: translateY(0); } }
 }
 
 /* 主题切换走 html[data-theme]（store.ts），shadcn 的 dark: 变体跟随它 */
@@ -706,12 +706,12 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
    reduced-motion 由上方全局媒体查询统一熔断——动画停、信息不丢；
    靠动画推进状态的组件须另留静态兜底（LoadingState 格冻结 dim 态）。 */
 @keyframes fade-up {
-  from { opacity: 0; transform: translateY(5px); }
-  to { opacity: 1; transform: none; }
+  from { transform: translateY(5px); }
+  to { transform: none; }
 }
 @keyframes stream-in {
-  from { opacity: 0; filter: blur(4px); }
-  to { opacity: 1; filter: blur(0); }
+  from { transform: translateY(2px); }
+  to { transform: translateY(0); }
 }
 @keyframes shimmer-text {
   from { background-position: 200% 0; }
@@ -724,8 +724,8 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   38%, 100% { opacity: 0.15; }
 }
 @keyframes pop-in {
-  from { opacity: 0; transform: scale(0.92); }
-  to { opacity: 1; transform: none; }
+  from { transform: scale(0.96); }
+  to { transform: none; }
 }
 /* TaskRows 票 05：运行环旋转（SpinnerRing 的 dash 弧） */
 @keyframes spin {
@@ -856,8 +856,8 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 
 /* W3-UI-V3 D33 / D36 / D37 utility classes (zero new CSS variables; 100% existing 142 OKLCH tokens) */
 @keyframes hx-reveal {
-  from { opacity: 0; transform: translateY(4px) scale(0.99); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { transform: translateY(4px) scale(0.99); }
+  to { transform: translateY(0) scale(1); }
 }
 .hx-reveal { animation: hx-reveal 160ms var(--ease) both; }
 
@@ -907,8 +907,8 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 }
 
 @keyframes hx-enter-subtle {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
+  from { transform: translateY(4px); }
+  to { transform: translateY(0); }
 }
 .hx-enter-subtle {
   animation: hx-enter-subtle 160ms var(--ease) both;
@@ -1052,4 +1052,14 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   .hx-thinking-grid {
     transition: none !important;
   }
+}
+
+/* macOS WKWebView occlusion suspends CSS transitions; never mount active top Sonner toasts
+   at opacity: 0 or translateY(-100%), while keeping dismiss/overflow/swipe and expanded stacking intact. */
+[data-sonner-toast][data-y-position='top']:not([data-removed='true']):not([data-visible='false']):not([data-swiping='true']) {
+  opacity: 1;
+  transition: none;
+}
+[data-sonner-toast][data-y-position='top'][data-mounted='false']:not([data-removed='true']):not([data-visible='false']):not([data-swiping='true']) {
+  transform: none;
 }

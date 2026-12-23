@@ -139,7 +139,7 @@ export function ChatMessageItem({
         data-entry-kind="user_message"
         data-search-highlighted={isHighlighted ? 'true' : undefined}
         data-turn-spacing={spacingKind}
-        className={`hx-enter-subtle group/msg relative flex w-full flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
+        className={`group/msg relative flex w-full flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
       >
         <div className="flex max-w-[82%] flex-col items-end gap-1.5">
           {editing ? (
@@ -361,7 +361,7 @@ export function ChatMessageItem({
       data-search-highlighted={isHighlighted ? 'true' : undefined}
       data-turn-spacing={spacingKind}
       data-group-chat={isGroupChat ? 'true' : 'false'}
-      className={`hx-enter-subtle group/msg relative grid w-full grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass} ${highlightRing}`}
+      className={`group/msg relative grid w-full grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass} ${highlightRing}`}
     >
       <div className="flex flex-col items-center">
         {!isGroupedContinuation ? (

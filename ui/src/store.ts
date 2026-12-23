@@ -136,6 +136,7 @@ export interface Toast {
   icon?: 'undo'
   text: string
   code?: string
+  replaceKey?: string
   durationMs?: number
   action?: { label: string; run: () => unknown | Promise<unknown> }
 }
@@ -523,7 +524,25 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
 
 let toastSeq = 1
 let sessionLoadToken = 0
+const DEFAULT_TOAST_DURATION_MS = 3500
 const ERROR_TOAST_DURATION_MS = 4000
+const toastHardTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+function clearToastHardTimer(id: number): void {
+  const timer = toastHardTimers.get(id)
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    toastHardTimers.delete(id)
+  }
+}
+
+function clearAllToastHardTimers(): void {
+  for (const timer of toastHardTimers.values()) {
+    clearTimeout(timer)
+  }
+  toastHardTimers.clear()
+}
+
 const ptyUtf8Encoder = new TextEncoder()
 
 function splitUtf8ByMaxBytes(input: string, maxBytes: number): string[] {
@@ -1240,6 +1259,7 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disposeTransport: async () => {
+      clearAllToastHardTimers()
       resetBrowserState()
       await cleanupSubscriptions()
       const client = get().client
@@ -3338,6 +3358,7 @@ export const useAppStore = create<AppState>((set, get) => {
           get().pushToast({
             tone: 'ok',
             text: i18n.t('engines.probeCompleteToast', { ready, needsAuth }),
+            replaceKey: 'engines:probe-complete',
           })
         }
         return res.backends
@@ -3636,7 +3657,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   pushToast: (t) => {
     // Deduplicate active identical error toasts so repeated failures do not stack endlessly.
-    if (t.tone === 'err') {
+    if (!t.replaceKey && t.tone === 'err') {
       const existing = get().toasts.find(
         (x) => x.tone === 'err' && x.text === t.text && x.code === t.code,
       )
@@ -3644,11 +3665,40 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     const id = toastSeq++
     const durationMs = t.durationMs ?? (t.tone === 'err' ? ERROR_TOAST_DURATION_MS : undefined)
-    set((s) => ({ toasts: [...s.toasts.slice(-4), { ...t, durationMs, id }] }))
+    set((s) => {
+      const remaining = t.replaceKey
+        ? s.toasts.filter((x) => {
+            if (x.replaceKey === t.replaceKey) {
+              clearToastHardTimer(x.id)
+              return false
+            }
+            return true
+          })
+        : s.toasts
+      if (remaining.length > 4) {
+        for (const evicted of remaining.slice(0, remaining.length - 4)) {
+          clearToastHardTimer(evicted.id)
+        }
+      }
+      return { toasts: [...remaining.slice(-4), { ...t, durationMs, id }] }
+    })
+    const baseMs = durationMs ?? DEFAULT_TOAST_DURATION_MS
+    if (Number.isFinite(baseMs)) {
+      const safeBaseMs = Math.max(0, baseMs)
+      const hardTtlMs = safeBaseMs <= 5000 ? Math.min(safeBaseMs + 3000, 8000) : safeBaseMs + 2000
+      const timer = setTimeout(() => {
+        toastHardTimers.delete(id)
+        useAppStore.getState().dismissToast(id)
+      }, hardTtlMs)
+      toastHardTimers.set(id, timer)
+    }
     return id
   },
 
-  dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })),
+  dismissToast: (id) => {
+    clearToastHardTimer(id)
+    set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }))
+  },
 
   requestConfirm: (confirmReq) => set({ confirmReq }),
   clearConfirm: () => set({ confirmReq: null }),
