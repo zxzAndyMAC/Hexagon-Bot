@@ -96,6 +96,25 @@ pub fn cancelled() -> ProtocolError {
     ProtocolError::new(ErrorCode::UserCancelled, text::current().cancelled())
 }
 
+fn focus_lost(lang: text::Language) -> ProtocolError {
+    ProtocolError::new(ErrorCode::UserCancelled, lang.focus_lost_cancelled())
+}
+
+// D74-3: Map AppKit prompt status without weakening anti-clickjacking checks.
+// Focus loss (-2) never approves or issues a receipt, and reports UserCancelled
+// instead of misreporting an untrusted daemon endpoint or proof (-1).
+pub(crate) fn map_confirm_answer(answer: i32, lang: text::Language) -> Result<usize> {
+    match answer {
+        -2 => Err(focus_lost(lang)),
+        0 => Err(ProtocolError::new(
+            ErrorCode::UserCancelled,
+            lang.cancelled(),
+        )),
+        1..=4096 => usize::try_from(answer).map_err(|_| denied()),
+        _ => Err(denied()),
+    }
+}
+
 pub async fn confirm(view: &WebviewWindow, page: u64, body: String) -> Result<()> {
     panel(view, page, body, false).await.map(|_| ())
 }
@@ -129,12 +148,17 @@ async fn panel_held(
             let _hold = hold;
             let ask = || {
                 let state = window.state::<Desktop>();
-                if !workspace::valid_document(&window, &state, page)
-                    || !window.is_focused().unwrap_or(false)
-                {
+                if !workspace::valid_document(&window, &state, page) {
                     return Err(denied());
                 }
+                let lang = text::current();
+                if !window.is_focused().unwrap_or(false) {
+                    return Err(focus_lost(lang));
+                }
                 let epoch = Native::focus();
+                if epoch == 0 {
+                    return Err(focus_lost(lang));
+                }
                 let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4096 + 16));
                 let output = if secure {
                     bytes.resize(4096, 0);
@@ -142,7 +166,6 @@ async fn panel_held(
                 } else {
                     None
                 };
-                let lang = text::current();
                 let answer = Native::prompt(
                     &buffer(&body).ok_or_else(denied)?,
                     epoch,
@@ -151,13 +174,11 @@ async fn panel_held(
                     &buffer(lang.confirm()).ok_or_else(denied)?,
                     &buffer(lang.secret()).ok_or_else(denied)?,
                 );
-                if !workspace::valid_document(&window, &state, page) || answer < 0 {
+                if !workspace::valid_document(&window, &state, page) {
                     return Err(denied());
                 }
-                if answer == 0 {
-                    return Err(cancelled());
-                }
-                bytes.truncate(answer as usize);
+                let len = map_confirm_answer(answer, lang)?;
+                bytes.truncate(len);
                 Ok(bytes)
             };
             let _ = tx.send(ask());

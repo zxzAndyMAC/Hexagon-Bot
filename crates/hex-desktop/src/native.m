@@ -236,7 +236,10 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
 + (int)prompt:(const Buffer *)details epoch:(uint64_t)epoch output:(Buffer *)output
         cancel:(const Buffer *)cancel confirm:(const Buffer *)confirm placeholder:(const Buffer *)placeholder {
     @autoreleasepool {
-    if (!epoch || epoch != [self focus]) return -1;
+    // D74-3: Return -2 specifically for focus loss / focus-epoch change so Rust
+    // distinguishes focus-loss cancellation from untrusted-proof failures (-1)
+    // without weakening anti-clickjacking focus enforcement.
+    if (!epoch || epoch != [self focus]) return -2;
     NSString *body = string(details);
     NSString *no = string(cancel), *yes = string(confirm), *hint = string(placeholder);
     if (!body || !no || !yes || !hint) return -1;
@@ -259,7 +262,7 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     reviewWindow = nil;
     focusIfReady();
     int result = 0;
-    if (epoch != [self focus]) result = -1;
+    if (answer == NSModalResponseAbort || epoch != [self focus]) result = -2;
     else if (answer == NSAlertSecondButtonReturn) {
         result = 1;
         if (field) {
@@ -373,7 +376,26 @@ __attribute__((constructor)) static void monitorApplication(void) {
         }];
         [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             ++focusEpoch;
-            if (reviewWindow && NSApp.modalWindow == reviewWindow) [NSApp abortModal];
+            // D74-3: On macOS 26, abortModal alone can leave the modal runloop
+            // idle until the user clicks the stale dialog; orderOut + wake event
+            // dismisses it immediately on focus loss.
+            NSWindow *modal = reviewWindow;
+            if (modal && NSApp.modalWindow == modal) {
+                [NSApp abortModal];
+                [modal orderOut:nil];
+                NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                                   location:NSZeroPoint
+                                              modifierFlags:0
+                                                  timestamp:0
+                                               windowNumber:0
+                                                    context:nil
+                                                    subtype:0
+                                                      data1:0
+                                                      data2:0];
+                if (wake != nil) {
+                    [NSApp postEvent:wake atStart:YES];
+                }
+            }
         }];
         [center addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.hexagon.app"]) {
