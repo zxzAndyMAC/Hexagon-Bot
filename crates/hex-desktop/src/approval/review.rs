@@ -36,6 +36,133 @@ async fn scope(peer: &Peer, id: &WorkspaceScopeId) -> Result<WorkspaceScope> {
     found.next().is_none().then_some(w).ok_or_else(denied)
 }
 
+pub(crate) fn clean_approval_target(target: &str) -> &str {
+    let trimmed = target.trim();
+    let Some(without_close) = trimmed.strip_suffix(']') else {
+        return trimmed;
+    };
+    let Some((prefix, bracket_inner)) = without_close.rsplit_once('[') else {
+        return trimmed;
+    };
+    let Some((hex_part, gen_part)) = bracket_inner.split_once('/') else {
+        return trimmed;
+    };
+    let valid_hex = hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid_gen = !gen_part.is_empty() && gen_part.bytes().all(|b| b.is_ascii_digit());
+    if valid_hex && valid_gen {
+        let cleaned = prefix.trim_end();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    trimmed
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut end = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&trimmed[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
+fn workspace_display_name(workspace: &WorkspaceScope) -> Option<&str> {
+    match workspace {
+        WorkspaceScope::Unbound => None,
+        WorkspaceScope::GitRepo { display_name, .. }
+        | WorkspaceScope::Directory { display_name, .. } => {
+            let trimmed = display_name.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+    }
+}
+
+fn tool_resolution_label(
+    lang: native::text::Language,
+    resolution: ToolApprovalResolution,
+) -> &'static str {
+    match resolution {
+        ToolApprovalResolution::ApprovedOnce => lang.resolution_approved_once(),
+        ToolApprovalResolution::ApprovedSession => lang.resolution_approved_session(),
+        ToolApprovalResolution::Rejected => lang.deny(),
+    }
+}
+
+fn permission_mode_label(
+    lang: native::text::Language,
+    mode: SessionPermissionMode,
+) -> &'static str {
+    match mode {
+        SessionPermissionMode::ReadOnlyPlan => lang.permission_read_only(),
+        SessionPermissionMode::ControlledApproval => lang.permission_controlled(),
+        SessionPermissionMode::WorkspaceAuto => lang.permission_workspace_auto(),
+        SessionPermissionMode::FullAutonomy => lang.permission_full_autonomy(),
+    }
+}
+
+pub(crate) fn tool_review_details(
+    lang: native::text::Language,
+    tool_name: &str,
+    target: &str,
+    workspace_name: Option<&str>,
+    resolution: ToolApprovalResolution,
+    note: Option<&str>,
+) -> Result<String> {
+    let tool = truncate_utf8(lang.tool_label(tool_name), 128);
+    let cleaned_target = clean_approval_target(target);
+    let target_label = if cleaned_target.is_empty() {
+        "—".to_owned()
+    } else {
+        truncate_utf8(cleaned_target, 1024)
+    };
+    let workspace = workspace_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "—".to_owned(), |s| truncate_utf8(s, 128));
+    let decision = tool_resolution_label(lang, resolution);
+    let fields = lang.tool_details((&tool, &target_label, &workspace, &decision))?;
+    let mut details = format!("{}\n{fields}", lang.tool_action());
+    if let Some(trimmed_note) = note.map(str::trim).filter(|s| !s.is_empty()) {
+        let bounded_note = truncate_utf8(trimmed_note, 512);
+        let note_line = lang.tool_note((&bounded_note,))?;
+        details.push('\n');
+        details.push_str(&note_line);
+    }
+    Ok(details)
+}
+
+pub(crate) fn session_review_details(
+    lang: native::text::Language,
+    summary: &SessionSummary,
+    target_mode: SessionPermissionMode,
+) -> Result<String> {
+    let title = summary.title.trim();
+    let session_label = if title.is_empty() {
+        "—".to_owned()
+    } else {
+        truncate_utf8(title, 256)
+    };
+    let workspace = workspace_display_name(&summary.workspace)
+        .map_or_else(|| lang.unbound().to_owned(), |s| truncate_utf8(s, 128));
+    let from = permission_mode_label(lang, summary.permission_mode);
+    let to = permission_mode_label(lang, target_mode);
+    let fields = lang.session_details((&session_label, &workspace, &from, &to))?;
+    Ok(format!("{}\n{fields}", lang.session_action()))
+}
+
 impl Review {
     fn new(
         kind: Kind,
@@ -105,6 +232,8 @@ async fn tool(peer: &Peer, c: &C) -> Result<Option<Review>> {
     let e = found.next().ok_or_else(denied)?;
     let NeedsYouDetail::ToolApproval {
         session_id: s,
+        tool_name,
+        target,
         requires_host_approval_receipt: required,
         ..
     } = &e.detail
@@ -121,6 +250,21 @@ async fn tool(peer: &Peer, c: &C) -> Result<Option<Review>> {
     {
         return Ok(None);
     }
+    let workspace_name = match &e.workspace_scope_id {
+        Some(id) => scope(peer, id)
+            .await
+            .ok()
+            .and_then(|w| workspace_display_name(&w).map(str::to_owned)),
+        None => None,
+    };
+    let details = tool_review_details(
+        lang,
+        tool_name,
+        target,
+        workspace_name.as_deref(),
+        *resolution,
+        note.as_deref(),
+    )?;
     Ok(Some(Review::new(
         Kind::ResolveToolApproval,
         approval_id.to_string(),
@@ -133,12 +277,7 @@ async fn tool(peer: &Peer, c: &C) -> Result<Option<Review>> {
             resolution,
             note,
         ))?,
-        format!(
-            "{}\n{:?}\n{:?}\n{resolution:?} {note:?}",
-            lang.tool_action(),
-            e.detail,
-            e.workspace_scope_id
-        ),
+        details,
     )?))
 }
 async fn session(peer: &Peer, c: &C) -> Result<Option<Review>> {
@@ -184,7 +323,7 @@ async fn session(peer: &Peer, c: &C) -> Result<Option<Review>> {
         s.updated_at_ms.to_string(),
         digest(&resource)?,
         digest(&("SetSessionPermissionMode", session_id, mode))?,
-        format!("{}\n{resource:?} → {mode:?}", lang.session_action()),
+        session_review_details(lang, s, *mode)?,
     )?))
 }
 async fn proposed_plan(peer: &Peer, c: &C) -> Result<Option<Review>> {

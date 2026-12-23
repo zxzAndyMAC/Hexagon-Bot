@@ -418,3 +418,575 @@ fn tauri_conf_csp_and_invoke_args_invariants() -> Test {
     );
     Ok(())
 }
+
+const FORBIDDEN_CONFIRM_TOKENS: &[&str] = &[
+    "ToolApproval",
+    "WorkspaceScopeId",
+    "SessionPermissionMode",
+    "SessionId",
+    "Some(",
+    "None",
+    "ApprovedOnce",
+    "ApprovedSession",
+];
+
+const ALL_NATIVE_LANGUAGES: [native::text::Language; 7] = [
+    native::text::Language::Hans,
+    native::text::Language::Hant,
+    native::text::Language::En,
+    native::text::Language::Ja,
+    native::text::Language::Es,
+    native::text::Language::Pt,
+    native::text::Language::Fr,
+];
+
+fn assert_clean_confirm_body(body: &str, context: &str) {
+    assert!(
+        body.len() < 4096,
+        "{context}: body len {} exceeded 4096 B budget",
+        body.len()
+    );
+    for forbidden in FORBIDDEN_CONFIRM_TOKENS {
+        assert!(
+            !body.contains(forbidden),
+            "{context}: confirmation body leaked raw token `{forbidden}`:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn d72_clean_approval_target_strips_only_valid_internal_suffixes() {
+    let hex64 = "0123456789abcdef".repeat(4);
+    let upper64 = "0123456789ABCDEF".repeat(4);
+
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("index.html [{hex64}/3]")),
+        "index.html"
+    );
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("  src/app.rs [{upper64}/42]  \n")),
+        "src/app.rs"
+    );
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("cmd [arg] [{hex64}/0]")),
+        "cmd [arg]"
+    );
+
+    // Non-matching suffixes and suffix-only strings remain intact.
+    assert_eq!(
+        approval::review::clean_approval_target("python3 -m http.server 8000"),
+        "python3 -m http.server 8000"
+    );
+    assert_eq!(approval::review::clean_approval_target("arr[0]"), "arr[0]");
+    assert_eq!(
+        approval::review::clean_approval_target("foo [deadbeef/1]"),
+        "foo [deadbeef/1]"
+    );
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("foo [{hex64}/abc]")),
+        format!("foo [{hex64}/abc]")
+    );
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("foo [{hex64}/]")),
+        format!("foo [{hex64}/]")
+    );
+    assert_eq!(
+        approval::review::clean_approval_target(&format!("[{hex64}/1]")),
+        format!("[{hex64}/1]")
+    );
+}
+
+#[test]
+fn d72_tool_approval_confirm_copy_is_localized_clean_and_bounded() -> Test {
+    let hex64 = "a".repeat(64);
+    let decision_hex = "b".repeat(64);
+
+    for lang in ALL_NATIVE_LANGUAGES {
+        let sig = lang
+            .decision_hash((&decision_hex,))
+            .map_err(|e| format!("{e:?}"))?;
+
+        // 1. native_write + trailing [<64hex>/<gen>] + bound workspace + ApprovedOnce + None note
+        let write_details = approval::review::tool_review_details(
+            lang,
+            "native_write",
+            &format!("src/index.html [{hex64}/7]"),
+            Some("demo-app"),
+            ToolApprovalResolution::ApprovedOnce,
+            None,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let write_body = format!("{write_details}\n{sig}");
+        assert_clean_confirm_body(&write_body, &format!("tool write {lang:?}"));
+        assert!(write_body.contains(lang.tool_native_write()));
+        assert!(write_body.contains("src/index.html"));
+        assert!(!write_body.contains(&hex64));
+        assert!(write_body.contains("demo-app"));
+        assert!(write_body.contains(lang.resolution_approved_once()));
+        assert!(!write_body.contains("native_write"));
+
+        // 2. native_command + no workspace + ApprovedSession + Some(note)
+        let cmd_details = approval::review::tool_review_details(
+            lang,
+            "native_command",
+            "python3 -m http.server 8000",
+            None,
+            ToolApprovalResolution::ApprovedSession,
+            Some("Start local preview"),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let cmd_body = format!("{cmd_details}\n{sig}");
+        assert_clean_confirm_body(&cmd_body, &format!("tool cmd {lang:?}"));
+        assert!(cmd_body.contains(lang.tool_native_command()));
+        assert!(cmd_body.contains("python3 -m http.server 8000"));
+        assert!(cmd_body.contains("—"));
+        assert!(cmd_body.contains(lang.resolution_approved_session()));
+        assert!(cmd_body.contains("Start local preview"));
+        assert!(!cmd_body.contains("native_command"));
+
+        // 3. Unknown tool falls back to raw tool_name; blank note is omitted.
+        let custom_details = approval::review::tool_review_details(
+            lang,
+            "mcp_custom_tool",
+            "resource/path",
+            None,
+            ToolApprovalResolution::Rejected,
+            Some("   "),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let custom_body = format!("{custom_details}\n{sig}");
+        assert_clean_confirm_body(&custom_body, &format!("tool custom {lang:?}"));
+        assert!(custom_body.contains("mcp_custom_tool"));
+        assert!(custom_body.contains(lang.deny()));
+        let empty_note = lang.tool_note((&"",)).map_err(|e| format!("{e:?}"))?;
+        assert!(!custom_body.contains(empty_note.as_str()));
+
+        // 4. Oversized CJK target & note stay safely under 4096 B budget.
+        let huge_target = "汉".repeat(3000);
+        let huge_note = "注".repeat(1500);
+        let bounded_details = approval::review::tool_review_details(
+            lang,
+            "native_command",
+            &huge_target,
+            Some(&"工".repeat(200)),
+            ToolApprovalResolution::ApprovedSession,
+            Some(&huge_note),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let bounded_body = format!("{bounded_details}\n{sig}");
+        assert_clean_confirm_body(&bounded_body, &format!("tool bounded {lang:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn d72_session_permission_confirm_copy_is_localized_clean_and_bounded() -> Test {
+    let decision_hex = "c".repeat(64);
+    let repo_ws = WorkspaceScope::GitRepo {
+        scope_id: WorkspaceScopeId::new("d".repeat(64)),
+        common_dir_hash: Sha256Hex::new("e".repeat(64)),
+        display_name: "kahawai".into(),
+        branch: Some("main".into()),
+        dirty_count: 0,
+    };
+    let dir_ws = WorkspaceScope::Directory {
+        scope_id: WorkspaceScopeId::new("f".repeat(64)),
+        dir_hash: Sha256Hex::new("1".repeat(64)),
+        display_name: "scratch-dir".into(),
+    };
+
+    for lang in ALL_NATIVE_LANGUAGES {
+        let sig = lang
+            .decision_hash((&decision_hex,))
+            .map_err(|e| format!("{e:?}"))?;
+
+        let mut s_repo = summary(repo_ws.clone());
+        s_repo.title = "Release polish".into();
+        s_repo.permission_mode = SessionPermissionMode::ControlledApproval;
+        let repo_details = approval::review::session_review_details(
+            lang,
+            &s_repo,
+            SessionPermissionMode::WorkspaceAuto,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let repo_body = format!("{repo_details}\n{sig}");
+        assert_clean_confirm_body(&repo_body, &format!("session repo {lang:?}"));
+        assert!(repo_body.contains("Release polish"));
+        assert!(repo_body.contains("kahawai"));
+        assert!(repo_body.contains(lang.permission_controlled()));
+        assert!(repo_body.contains(lang.permission_workspace_auto()));
+        assert!(!repo_body.contains("WorkspaceAuto"));
+        assert!(!repo_body.contains("ControlledApproval"));
+
+        let mut s_dir = summary(dir_ws.clone());
+        s_dir.title = String::new();
+        s_dir.permission_mode = SessionPermissionMode::ReadOnlyPlan;
+        let dir_details = approval::review::session_review_details(
+            lang,
+            &s_dir,
+            SessionPermissionMode::FullAutonomy,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let dir_body = format!("{dir_details}\n{sig}");
+        assert_clean_confirm_body(&dir_body, &format!("session dir {lang:?}"));
+        assert!(dir_body.contains("—"));
+        assert!(dir_body.contains("scratch-dir"));
+        assert!(dir_body.contains(lang.permission_read_only()));
+        assert!(dir_body.contains(lang.permission_full_autonomy()));
+        assert!(!dir_body.contains("FullAutonomy"));
+        assert!(!dir_body.contains("ReadOnlyPlan"));
+
+        let mut s_unbound = summary(WorkspaceScope::Unbound);
+        s_unbound.title = "会".repeat(2000);
+        s_unbound.permission_mode = SessionPermissionMode::ControlledApproval;
+        let unbound_details = approval::review::session_review_details(
+            lang,
+            &s_unbound,
+            SessionPermissionMode::FullAutonomy,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let unbound_body = format!("{unbound_details}\n{sig}");
+        assert_clean_confirm_body(&unbound_body, &format!("session unbound {lang:?}"));
+        assert!(unbound_body.contains(lang.unbound()));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn d72_dispatch_tool_and_session_confirm_copy_resolves_scope_and_preserves_digests() -> Test {
+    let hex64 = "0123456789abcdef".repeat(4);
+    let scope_id = WorkspaceScopeId::new("b".repeat(64));
+    let bound_repo = WorkspaceScope::GitRepo {
+        scope_id: scope_id.clone(),
+        common_dir_hash: Sha256Hex::new("a".repeat(64)),
+        display_name: "demo-app".into(),
+        branch: Some("main".into()),
+        dirty_count: 0,
+    };
+
+    // Case 1 & 2: ResolveToolApproval with bound workspace found vs missing (fallback to "—").
+    for (workspaces, expected_ws) in [(vec![bound_repo.clone()], "demo-app"), (vec![], "—")] {
+        let m = mock()?;
+        let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+        host.ready.send_replace(Some(m.peer.clone()));
+        let state = Desktop::new(host, Shortcut::default());
+
+        let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+        let approval_id: ToolApprovalId = uuid::Uuid::now_v7().to_string().into();
+        let entry = NeedsYouEntry {
+            item_id: uuid::Uuid::now_v7().to_string().into(),
+            title: "Write file".into(),
+            summary: "Confirm write".into(),
+            severity: NeedsYouSeverity::High,
+            workspace_scope_id: Some(scope_id.clone()),
+            bot_id: None,
+            detail: NeedsYouDetail::ToolApproval {
+                session_id: sid.clone(),
+                turn_id: Some(uuid::Uuid::now_v7().to_string().into()),
+                approval_id: approval_id.clone(),
+                tool_name: "native_write".into(),
+                target: format!("index.html [{hex64}/3]"),
+                tier: AutonomyTier::L1,
+                requires_host_approval_receipt: true,
+            },
+            requires_host_approval_receipt: true,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: SafeU64::from_u32(1_000),
+        };
+        let command = CommandRequest::ResolveToolApproval {
+            session_id: sid.clone(),
+            approval_id: approval_id.clone(),
+            resolution: ToolApprovalResolution::ApprovedOnce,
+            note: None,
+            host_approval_receipt_id: None,
+        };
+        let frame = ClientFrame::Command {
+            request_id: uuid::Uuid::now_v7().to_string().into(),
+            command,
+        };
+        let expected_hex = hex64.clone();
+        let call = approval::dispatch(
+            &state,
+            &m.peer,
+            approval::Intent::Command(Box::new(frame)),
+            || true,
+            |body| async move {
+                assert_clean_confirm_body(&body, "dispatch tool");
+                assert!(body.contains("index.html"));
+                assert!(!body.contains(&expected_hex));
+                assert!(body.contains(expected_ws));
+                Ok(())
+            },
+        );
+        let expected_resource = approval::digest(&entry).map_err(|e| format!("{e:?}"))?;
+        let expected_decision = approval::digest(&(
+            "ResolveToolApproval",
+            &sid,
+            &approval_id,
+            ToolApprovalResolution::ApprovedOnce,
+            None::<String>,
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+
+        let (result, server) = tokio::join!(call, async {
+            let mut q = m.accept(true).await?;
+            for _ in 0..2 {
+                let ClientFrame::Query {
+                    request_id,
+                    query: QueryRequest::ListNeedsYou { .. },
+                } = read(&mut q).await?
+                else {
+                    return Err("expected ListNeedsYou".into());
+                };
+                send(
+                    &mut q,
+                    &ServerFrame::QueryResult {
+                        request_id,
+                        result: QueryResponse::NeedsYouList {
+                            entries: vec![entry.clone()],
+                        },
+                    },
+                )
+                .await?;
+                let ClientFrame::Query {
+                    request_id,
+                    query: QueryRequest::ListBoundWorkspaces,
+                } = read(&mut q).await?
+                else {
+                    return Err("expected ListBoundWorkspaces".into());
+                };
+                send(
+                    &mut q,
+                    &ServerFrame::QueryResult {
+                        request_id,
+                        result: QueryResponse::BoundWorkspaces {
+                            workspaces: workspaces.clone(),
+                        },
+                    },
+                )
+                .await?;
+            }
+            let mut p = m.accept(true).await?;
+            let attested: serde_json::Value =
+                serde_json::from_slice(&wire::read(&mut p).await.map_err(|e| format!("{e:?}"))?)?;
+            assert_eq!(
+                attested,
+                serde_json::json!({
+                    "AttestHumanApproval": {
+                        "kind": "ResolveToolApproval",
+                        "target_id": approval_id,
+                        "resource_digest": expected_resource,
+                        "expected_rev_or_pin": "1",
+                        "decision_digest": expected_decision,
+                    }
+                })
+            );
+            let receipt_id = ApprovalReceiptId::new(uuid::Uuid::now_v7().to_string());
+            send(&mut p, &serde_json::json!({"ApprovalAttested": receipt_id})).await?;
+
+            let mut c = m.accept(true).await?;
+            let ClientFrame::Command {
+                request_id,
+                command:
+                    CommandRequest::ResolveToolApproval {
+                        host_approval_receipt_id,
+                        ..
+                    },
+            } = read(&mut c).await?
+            else {
+                return Err("expected ResolveToolApproval command".into());
+            };
+            assert_eq!(host_approval_receipt_id, Some(receipt_id));
+            send(
+                &mut c,
+                &ServerFrame::CommandAck {
+                    request_id,
+                    result: CommandResponse::ToolApprovalResolved {
+                        session_id: sid.clone(),
+                        approval_id: approval_id.clone(),
+                        resolution: ToolApprovalResolution::ApprovedOnce,
+                        resolved_at_ms: SafeU64::from_u32(2_000),
+                    },
+                },
+            )
+            .await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(vec![q, p, c])
+        });
+        let _held = server?;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    // Case 3: SetSessionPermissionMode confirms with readable session/workspace/mode copy and identical digests.
+    let m = mock()?;
+    let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+    host.ready.send_replace(Some(m.peer.clone()));
+    let state = Desktop::new(host, Shortcut::default());
+
+    let sid: SessionId = uuid::Uuid::now_v7().to_string().into();
+    let mut s = summary(bound_repo);
+    s.session_id = sid.clone();
+    s.title = "Release prep".into();
+    s.permission_mode = SessionPermissionMode::ControlledApproval;
+    s.updated_at_ms = SafeU64::from_u32(5_000);
+    let expected_resource =
+        approval::digest(&(&s.session_id, &s.target, &s.workspace, s.permission_mode))
+            .map_err(|e| format!("{e:?}"))?;
+    let expected_decision = approval::digest(&(
+        "SetSessionPermissionMode",
+        &sid,
+        SessionPermissionMode::WorkspaceAuto,
+    ))
+    .map_err(|e| format!("{e:?}"))?;
+
+    let frame = ClientFrame::Command {
+        request_id: uuid::Uuid::now_v7().to_string().into(),
+        command: CommandRequest::SetSessionPermissionMode {
+            session_id: sid.clone(),
+            mode: SessionPermissionMode::WorkspaceAuto,
+            host_approval_receipt_id: None,
+        },
+    };
+    let call = approval::dispatch(
+        &state,
+        &m.peer,
+        approval::Intent::Command(Box::new(frame)),
+        || true,
+        |body| async move {
+            assert_clean_confirm_body(&body, "dispatch session");
+            assert!(body.contains("Release prep"));
+            assert!(body.contains("demo-app"));
+            assert!(!body.contains("WorkspaceAuto"));
+            Ok(())
+        },
+    );
+    let (result, server) = tokio::join!(call, async {
+        let mut q = m.accept(true).await?;
+        for _ in 0..2 {
+            let ClientFrame::Query {
+                request_id,
+                query: QueryRequest::LoadSession { limit: Some(0), .. },
+            } = read(&mut q).await?
+            else {
+                return Err("expected LoadSession".into());
+            };
+            let snapshot = Box::new(CanonicalSessionSnapshot {
+                summary: s.clone(),
+                from_seq: SafeU64::ZERO,
+                head_seq: SafeU64::from_u32(1),
+                truncated: false,
+                entries: vec![],
+                active_turns: vec![],
+                active_cua: None,
+                context_usage: None,
+                proposed_plans: vec![],
+            });
+            send(
+                &mut q,
+                &ServerFrame::QueryResult {
+                    request_id,
+                    result: QueryResponse::SessionLoaded { snapshot },
+                },
+            )
+            .await?;
+        }
+        let mut p = m.accept(true).await?;
+        let attested: serde_json::Value =
+            serde_json::from_slice(&wire::read(&mut p).await.map_err(|e| format!("{e:?}"))?)?;
+        assert_eq!(
+            attested,
+            serde_json::json!({
+                "AttestHumanApproval": {
+                    "kind": "SetSessionPermissionMode",
+                    "target_id": sid,
+                    "resource_digest": expected_resource,
+                    "expected_rev_or_pin": "5000",
+                    "decision_digest": expected_decision,
+                }
+            })
+        );
+        let receipt_id = ApprovalReceiptId::new(uuid::Uuid::now_v7().to_string());
+        send(&mut p, &serde_json::json!({"ApprovalAttested": receipt_id})).await?;
+
+        let mut c = m.accept(true).await?;
+        let ClientFrame::Command {
+            request_id,
+            command:
+                CommandRequest::SetSessionPermissionMode {
+                    host_approval_receipt_id,
+                    ..
+                },
+        } = read(&mut c).await?
+        else {
+            return Err("expected SetSessionPermissionMode command".into());
+        };
+        assert_eq!(host_approval_receipt_id, Some(receipt_id));
+        send(
+            &mut c,
+            &ServerFrame::CommandAck {
+                request_id,
+                result: CommandResponse::SessionPermissionModeUpdated {
+                    session_id: sid.clone(),
+                    mode: SessionPermissionMode::WorkspaceAuto,
+                },
+            },
+        )
+        .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(vec![q, p, c])
+    });
+    let _held = server?;
+    assert!(result.is_ok(), "{result:?}");
+    Ok(())
+}
+
+#[test]
+fn d72_export_artifact_result_serializes_safe_basename_only() -> Test {
+    let cancelled = invoke::ExportArtifactResult {
+        saved: false,
+        byte_len: SafeU64::ZERO,
+        file_name: None,
+    };
+    let cancelled_json = serde_json::to_value(&cancelled)?;
+    assert_eq!(
+        cancelled_json,
+        serde_json::json!({"saved": false, "byte_len": 0})
+    );
+    assert!(cancelled_json.get("file_name").is_none());
+
+    let saved = invoke::ExportArtifactResult {
+        saved: true,
+        byte_len: SafeU64::from_u32(128),
+        file_name: invoke::safe_export_file_name(std::path::Path::new(
+            "/tmp/private-dir/exported-pelican.html",
+        )),
+    };
+    assert_eq!(saved.file_name.as_deref(), Some("exported-pelican.html"));
+    let saved_json = serde_json::to_value(&saved)?;
+    assert_eq!(
+        saved_json,
+        serde_json::json!({
+            "saved": true,
+            "byte_len": 128,
+            "file_name": "exported-pelican.html"
+        })
+    );
+    assert!(!saved_json.to_string().contains("private-dir"));
+
+    // Reject path separators, root/empty/parent-traversal paths.
+    assert_eq!(
+        invoke::safe_export_file_name(std::path::Path::new("")),
+        None
+    );
+    assert_eq!(
+        invoke::safe_export_file_name(std::path::Path::new("/")),
+        None
+    );
+    assert_eq!(
+        invoke::safe_export_file_name(std::path::Path::new("dir/..")),
+        None
+    );
+    assert_eq!(
+        invoke::safe_export_file_name(std::path::Path::new(r"nested\exported-pelican.html")),
+        None
+    );
+    Ok(())
+}

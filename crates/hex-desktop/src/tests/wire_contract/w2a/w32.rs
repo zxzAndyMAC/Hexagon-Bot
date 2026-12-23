@@ -179,6 +179,24 @@ async fn inbox(io: &mut UnixStream, item: &NeedsYouEntry) -> Test {
     .await
 }
 
+async fn empty_workspaces(io: &mut UnixStream) -> Test {
+    let ClientFrame::Query {
+        request_id,
+        query: Q::ListBoundWorkspaces,
+    } = read(io).await?
+    else {
+        return Err("workspaces".into());
+    };
+    send(
+        io,
+        &ServerFrame::QueryResult {
+            request_id,
+            result: S::BoundWorkspaces { workspaces: vec![] },
+        },
+    )
+    .await
+}
+
 fn tool(required: bool) -> Test<NeedsYouEntry> {
     let (body, _) = include_str!("../../attestation-vectors.txt")
         .lines()
@@ -237,7 +255,9 @@ async fn tool_proof_uses_authoritative_pending_item_and_normalized_decision() ->
             let mut held = vec![];
             let mut proof = None;
             if approval {
+                empty_workspaces(&mut q).await?;
                 inbox(&mut q, &item).await?;
+                empty_workspaces(&mut q).await?;
                 let mut p = m.accept(true).await?;
                 let request = private(&mut p).await?;
                 assert_eq!(
