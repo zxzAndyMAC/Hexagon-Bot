@@ -235,10 +235,19 @@ pub(crate) struct ExportArtifactArgs {
     pub encoding: ArtifactExportEncoding,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ExportArtifactResult {
     pub saved: bool,
     pub byte_len: SafeU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+}
+
+pub(crate) fn safe_export_file_name(dest: &std::path::Path) -> Option<String> {
+    dest.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -467,15 +476,18 @@ async fn export_artifact(
         return Ok(ExportArtifactResult {
             saved: false,
             byte_len: SafeU64::ZERO,
+            file_name: None,
         });
     };
     if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }
+    let file_name = safe_export_file_name(&dest);
     let byte_len = files::blocking(move || write_artifact_atomic_0600(&dest, &bytes)).await??;
     Ok(ExportArtifactResult {
         saved: true,
         byte_len,
+        file_name,
     })
 }
 

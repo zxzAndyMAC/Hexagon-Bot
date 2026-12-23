@@ -209,7 +209,14 @@ async fn new_scope_and_session_commands_need_a_panel_and_never_accept_page_proof
                 f,
                 || true,
                 |body| async move {
-                    assert!(body.contains(if session { "WorkspaceAuto" } else { "example" }));
+                    assert!(body.contains(if session {
+                        native::text::current().permission_workspace_auto()
+                    } else {
+                        "example"
+                    }));
+                    if session {
+                        assert!(!body.contains("WorkspaceAuto"));
+                    }
                     if accept {
                         Ok(())
                     } else {

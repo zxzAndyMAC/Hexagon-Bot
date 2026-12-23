@@ -46,6 +46,14 @@ impl Language {
     pub fn flag(self, value: bool) -> &'static str {
         if value { self.yes() } else { self.no() }
     }
+
+    pub fn tool_label(self, tool_name: &str) -> &str {
+        match tool_name {
+            "native_write" => self.tool_native_write(),
+            "native_command" => self.tool_native_command(),
+            other => other,
+        }
+    }
 }
 
 // Only the named interpolation subset of i18next is needed by native dialogs.
@@ -119,7 +127,18 @@ messages! {
     stage_failed => ["附件暂存失败","附件暫存失敗","Could not stage attachment","添付を準備できません","No se pudo preparar el adjunto","Não foi possível preparar o anexo","Préparation de la pièce jointe impossible"];
 
     tool_action => ["授权工具调用。请核对目标与授权期限。","授權工具呼叫。請核對目標與授權期限。","Allow tool use. Check the target and duration.","ツール利用の対象と期間を確認してください。","Autorizar herramienta. Revisa destino y duración.","Autorizar ferramenta. Confira destino e duração.","Autoriser l’outil. Vérifiez la cible et la durée."];
+    tool_native_write => ["写入文件","寫入檔案","Write file","ファイル書き込み","Escribir archivo","Escrever arquivo","Écrire un fichier"];
+    tool_native_command => ["执行命令","執行命令","Run command","コマンド実行","Ejecutar comando","Executar comando","Exécuter une commande"];
+    resolution_approved_once => ["仅本次允许","僅本次允許","Allow once","今回のみ許可","Permitir una vez","Permitir uma vez","Autoriser une fois"];
+    resolution_approved_session => ["本会话允许","本工作階段允許","Allow for session","このセッションで許可","Permitir en esta sesión","Permitir nesta sessão","Autoriser pour la session"];
+    tool_details(tool,target,workspace,decision) => ["操作 {{tool}}\n目标 {{target}}\n工作区 {{workspace}}\n授权 {{decision}}","操作 {{tool}}\n目標 {{target}}\n工作區 {{workspace}}\n授權 {{decision}}","Action {{tool}}\nTarget {{target}}\nWorkspace {{workspace}}\nDecision {{decision}}","操作 {{tool}}\n対象 {{target}}\nワークスペース {{workspace}}\n決定 {{decision}}","Acción {{tool}}\nDestino {{target}}\nEspacio de trabajo {{workspace}}\nDecisión {{decision}}","Ação {{tool}}\nDestino {{target}}\nEspaço de trabalho {{workspace}}\nDecisão {{decision}}","Action {{tool}}\nCible {{target}}\nEspace de travail {{workspace}}\nDécision {{decision}}"];
+    tool_note(note) => ["备注 {{note}}","備註 {{note}}","Note {{note}}","メモ {{note}}","Nota {{note}}","Nota {{note}}","Note {{note}}"];
     session_action => ["提高会话自主权限，可能自动执行操作。","提高對話自主權限，可能自動執行操作。","Raise session permissions. Actions may run automatically.","会話の権限を上げます。操作が自動実行される場合があります。","Elevar permisos. Puede haber acciones automáticas.","Elevar permissões. Ações podem ser automáticas.","Élever les autorisations. Des actions pourront être automatiques."];
+    permission_read_only => ["只读规划","唯讀規劃","Read-only Plan","読み取り専用プラン","Solo lectura","Plano somente leitura","Plan lecture seule"];
+    permission_controlled => ["受控审批","受控審批","Controlled Approval","承認付き実行","Aprobación controlada","Aprovação controlada","Approbation contrôlée"];
+    permission_workspace_auto => ["工作区自动","工作區自動","Workspace Auto","ワークスペース自動","Auto en workspace","Auto no workspace","Auto dans l’espace"];
+    permission_full_autonomy => ["全自动执行","全自動執行","Full Autonomy","フル自律","Autonomía completa","Autonomia total","Autonomie complète"];
+    session_details(session,workspace,from,to) => ["会话 {{session}}\n工作区 {{workspace}}\n权限 {{from}} → {{to}}","工作階段 {{session}}\n工作區 {{workspace}}\n權限 {{from}} → {{to}}","Session {{session}}\nWorkspace {{workspace}}\nPermission {{from}} → {{to}}","セッション {{session}}\nワークスペース {{workspace}}\n権限 {{from}} → {{to}}","Sesión {{session}}\nEspacio de trabajo {{workspace}}\nPermisos {{from}} → {{to}}","Sessão {{session}}\nEspaço de trabalho {{workspace}}\nPermissão {{from}} → {{to}}","Session {{session}}\nEspace de travail {{workspace}}\nAutorisation {{from}} → {{to}}"];
     settings_action => ["更改全局设置。请检查防护和限制。","變更全域設定。請檢查防護和限制。","Change global settings. Check safeguards and limits.","全体設定を変更します。保護と制限を確認してください。","Cambiar ajustes globales. Revisa protecciones y límites.","Alterar ajustes globais. Confira proteções e limites.","Modifier les réglages globaux. Vérifiez les protections et limites."];
     mcp_action => ["添加 MCP 服务，可能启动进程或连接远程主机。","新增 MCP 服務，可能啟動程序或連線遠端主機。","Add an MCP server. It may start a process or connect remotely.","MCPサーバーを追加します。プロセス起動や外部接続が可能です。","Añadir servidor MCP. Puede iniciar procesos o conectarse remotamente.","Adicionar servidor MCP. Pode iniciar processos ou conexões remotas.","Ajouter un serveur MCP. Il pourra lancer un processus ou se connecter à distance."];
     skill_details(scope,name,trigger,slash,hook,hash,preview) => ["范围 {{scope}}\n名称 {{name}}\n触发条件 {{trigger}}\n斜杠命令 {{slash}}\n生命周期钩子 {{hook}}\n正文 SHA-256 {{hash}}\n正文开头 {{preview}}","範圍 {{scope}}\n名稱 {{name}}\n觸發條件 {{trigger}}\n斜線命令 {{slash}}\n生命週期掛鉤 {{hook}}\n正文 SHA-256 {{hash}}\n正文開頭 {{preview}}","Scope {{scope}}\nName {{name}}\nTrigger {{trigger}}\nSlash command {{slash}}\nLifecycle hook {{hook}}\nBody SHA-256 {{hash}}\nStart of body {{preview}}","範囲 {{scope}}\n名前 {{name}}\nトリガー {{trigger}}\nスラッシュコマンド {{slash}}\nライフサイクルフック {{hook}}\n本文 SHA-256 {{hash}}\n本文の先頭 {{preview}}","Ámbito {{scope}}\nNombre {{name}}\nActivación {{trigger}}\nComando de barra {{slash}}\nHook de ciclo de vida {{hook}}\nSHA-256 del texto {{hash}}\nInicio del texto {{preview}}","Escopo {{scope}}\nNome {{name}}\nGatilho {{trigger}}\nComando de barra {{slash}}\nHook de ciclo de vida {{hook}}\nSHA-256 do texto {{hash}}\nInício do texto {{preview}}","Portée {{scope}}\nNom {{name}}\nDéclencheur {{trigger}}\nCommande slash {{slash}}\nHook du cycle de vie {{hook}}\nSHA-256 du texte {{hash}}\nDébut du texte {{preview}}"];
