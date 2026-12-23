@@ -3,11 +3,17 @@ identifier = "allow-desktop"
 description = "Main local WebView protocol operations"
 commands.allow = [
   "pick_composer_attachments", "pick_avatar_image", "paste_composer_image",
-  "reveal_in_finder", "open_with",
+  "reveal_in_finder", "open_with", "open_in_editor", "open_in_terminal",
   "hex_cancel_media_batch", "hex_shell_path_status", "hex_events_ready", "hex_system_permissions_status", "hex_request_system_permission", "hex_open_system_permission_settings",
   "pick_and_bind_workspace", "protocol_version", "hex_connection_status", "hex_query", "hex_command",
   "hex_native_command", "hex_confirm_backend_update",
   "hex_cli_status", "hex_install_cli", "hex_enable_notifications", "hex_notification_context",
   "hex_stream_subscribe", "hex_stream_unsubscribe",
-  "hex_read_local_preview_file"
+  "hex_read_local_preview_file",
+  "hex_export_artifact", "hex_open_external_https",
+  "hex_stage_artifact_preview", "hex_revoke_artifact_preview",
+  "hex_backend_login_start", "hex_backend_login_write", "hex_backend_login_close",
+  "hex_voice_start_capture", "hex_voice_stop_and_transcribe", "hex_voice_cancel_capture", "hex_voice_start_interview_capture", "hex_voice_barge_in_interrupt",
+  "hex_speech_enroll_credential",
+  "hex_apply_app_update_restart", "hex_restart_daemon", "hex_read_third_party_notices"
 ]

@@ -253,6 +253,18 @@ pub(crate) struct ReadLocalPreviewFileArgs {
     pub path: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct StageArtifactPreviewArgs {
+    pub html: String,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RevokeArtifactPreviewArgs {
+    pub token: String,
+}
+
 pub(crate) fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
     if input.is_empty() || input.len() > MAX_EXPORT_BASE64_BYTES || !input.len().is_multiple_of(4) {
         return Err(invalid());
@@ -538,6 +550,31 @@ async fn read_local_preview_file(
         return Err(denied());
     }
     Ok(file)
+}
+
+fn stage_artifact_preview(
+    view: &tauri::WebviewWindow,
+    page: u64,
+    args: StageArtifactPreviewArgs,
+) -> Result<artifact_preview::StagedArtifactPreview> {
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(view, &state, page) {
+        return Err(denied());
+    }
+    state.artifact_previews.stage(args.html)
+}
+
+fn revoke_artifact_preview(
+    view: &tauri::WebviewWindow,
+    page: u64,
+    args: RevokeArtifactPreviewArgs,
+) -> Result<()> {
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(view, &state, page) {
+        return Err(denied());
+    }
+    state.artifact_previews.revoke(&args.token);
+    Ok(())
 }
 
 const MAX_GUIDE_ID_BYTES: usize = 128;
@@ -987,6 +1024,16 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                 respond(invoke.resolver, interactive.enter(), |_| async move {
                     read_local_preview_file(window, page, args).await
                 })
+            }
+            "hex_stage_artifact_preview" => {
+                let result =
+                    invoke_args(body).and_then(|args| stage_artifact_preview(&window, page, args));
+                invoke.resolver.respond(result.map_err(Into::into));
+            }
+            "hex_revoke_artifact_preview" => {
+                let result =
+                    invoke_args(body).and_then(|args| revoke_artifact_preview(&window, page, args));
+                invoke.resolver.respond(result.map_err(Into::into));
             }
             "hex_backend_login_start" => {
                 let args: GuideLoginStartArgs = match invoke_args(body) {
