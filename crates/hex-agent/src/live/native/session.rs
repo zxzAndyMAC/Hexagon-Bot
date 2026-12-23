@@ -35,6 +35,7 @@ pub struct NativeBinding {
     pub ancestor: Mode,
     pub organization: Mode,
     pub capability: Mode,
+    pub workspace_bound: bool,
     pub expires: Instant,
     /// Host-pinned local ADE stdio launcher. Never accept model-supplied config.
     pub ade: Option<(PathBuf, ContentDigest)>,
@@ -148,6 +149,7 @@ struct Lease<'a, H: NativeHost> {
     cancel: TurnCancel,
     unresolved: bool,
     _root: File,
+    _policy: Option<gemini::Policy>,
 }
 
 impl<H: NativeHost> Drop for Lease<'_, H> {
@@ -382,7 +384,7 @@ impl Installation {
         if let Some((path, digest)) = &binding.ade {
             trust::verify_path(home, path, *digest, None)?;
         }
-        let mut cmd = self.persistent_command(home, &binding, resume)?;
+        let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
         cmd.env("HOME", private).env("TMPDIR", private);
         binding.current(host, &cancel)?;
         host.register(&binding, &cancel)?;
@@ -392,6 +394,7 @@ impl Installation {
             cancel: cancel.clone(),
             unresolved: false,
             _root: root,
+            _policy,
         };
         lease.binding.current(host, &cancel)?;
         let child = host.launch(&lease.binding, cmd)?;

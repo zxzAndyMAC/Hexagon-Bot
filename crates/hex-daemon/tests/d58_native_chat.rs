@@ -161,8 +161,8 @@ use hex_daemon::{
 use hex_protocol::{
     self as protocol, AppSettingsPatch, BackendDispatchReadiness::*, ClientFrame,
     CommandRequest as C, CommandResponse as A, EffortSpec, ErrorCode, MidTurnSwitchPolicy,
-    NativeExecutionMode::*, QueryRequest as Q, QueryResponse as R, ServerFrame, SessionTarget,
-    SoulPolishMode, ToolPermissionProfile, WorkspaceScope,
+    NativeExecutionMode::*, QueryRequest as Q, QueryResponse as R, ServerFrame,
+    SessionPermissionMode, SessionTarget, SoulPolishMode, ToolPermissionProfile, WorkspaceScope,
 };
 use std::{
     path::Path,
@@ -745,8 +745,6 @@ recv session/new
 echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"offline","models":{},"modes":{"availableModes":["plan"]}}}'
 if test -e "$HOME/low"; then recv neon-low; else recv neon-high; fi
 echo '{"jsonrpc":"2.0","id":4,"result":{}}'
-recv plan
-echo '{"jsonrpc":"2.0","id":5,"result":{}}'
 recv session/prompt
 echo '{"jsonrpc":"2.0","id":"edit","method":"session/request_permission","params":{"sessionId":"offline","toolCall":{"kind":"edit","toolCallId":"change","rawInput":{"path":"a","content":"bad"}},"options":[{"kind":"allow_once","optionId":"once"}]}}'
 recv cancelled
@@ -776,8 +774,6 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"echo-sess","models":{},"mod
 read -r model_line || exit 91
 selected=$(printf '%s' "$model_line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
 echo '{"jsonrpc":"2.0","id":4,"result":{}}'
-read -r _mode || exit 91
-echo '{"jsonrpc":"2.0","id":5,"result":{}}'
 read -r _prompt || exit 91
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"echo-sess","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ran:%s"}}}}\n' "$selected"
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
@@ -2489,6 +2485,495 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
                 .unwrap_or("")
                 .contains("Check lifetime bound here")
         );
+        Ok(())
+    })();
+    client.request(&Request::Shutdown)?;
+    daemon.join().map_err(|_| "join")??;
+    result
+}
+
+const D67_AGY_MODE_PEER: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo 1.6.1; exit 0;;
+models) printf 'neon-high\tNeon (High)\nneon-low\tNeon (Low)\n'; exit 0;;
+esac
+start_mode="default"
+if [ -f "$HOME/agy_start_mode" ]; then
+  start_mode=$(cat "$HOME/agy_start_mode")
+fi
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/agy_wire.jsonl"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy-d67","models":{},"modes":{"currentModeId":"%s","availableModes":[{"id":"default"},{"id":"plan"}]}}}\n' "$id" "$start_mode"
+      ;;
+    *'"method":"session/set_model"'*|*'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":"perm1","method":"session/request_permission","params":{"sessionId":"agy-d67","toolCall":{"kind":"edit","toolCallId":"e1","rawInput":{"file":"x.txt"}},"options":[{"kind":"allow_once","optionId":"once"}]}}\n'
+      IFS= read -r perm_reply || exit 72
+      printf '%s\n' "$perm_reply" >> "$HOME/agy_perm.jsonl"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d67","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"agy-d67-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+const D67_GEMINI_MODE_PEER: &str = r#"#!/bin/sh
+case "$1" in
+--version) echo 0.38.1; exit 0;;
+esac
+{
+  printf '===INVOCATION===\n'
+  prev=""
+  for arg in "$@"; do
+    printf 'ARG:%s\n' "$(printf '%s' "$arg" | tr '\n' ' ')"
+    if [ "$prev" = "--policy" ]; then
+      printf '%s\n' "$arg" > "$HOME/gemini_policy_path"
+      if [ -f "$arg" ]; then
+        cat "$arg" > "$HOME/gemini_policy_seen.toml"
+      fi
+    fi
+    prev="$arg"
+  done
+} >> "$HOME/gemini_args.log"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/gemini_wire.jsonl"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"gem-d67","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gem-d67","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gemini-d67-ok"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+#[test]
+fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
+    let tmp = tempfile::Builder::new()
+        .prefix("hx-d67-")
+        .tempdir_in("/private/tmp")?;
+    let home = tmp.path().canonicalize()?;
+    setup_home_dirs(&home)?;
+    fs::create_dir_all(home.join(".gemini"))?;
+    fs::write(
+        home.join(".gemini/oauth_creds.json"),
+        r#"{"expiry_date":9999999999999}"#,
+    )?;
+    for (name, script) in [
+        ("agy", D67_AGY_MODE_PEER),
+        ("claude", D60_CLAUDE_CAPTURE_PEER),
+        ("gemini", D67_GEMINI_MODE_PEER),
+    ] {
+        let bin = home.join(".local/bin").join(name);
+        fs::write(&bin, script)?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+    }
+    let ws = tempfile::Builder::new()
+        .prefix("hx-d67-")
+        .tempdir_in("/private/tmp")?;
+    let ws_root = ws.path().canonicalize()?;
+    let (mut client, daemon) = spawn_daemon(&home)?;
+    let result = (|| -> Test {
+        let agy = wait_ready(&mut client, Agent::Agy)?;
+        let claude = wait_ready(&mut client, Agent::Claude)?;
+        let gemini = wait_ready(&mut client, Agent::Gemini)?;
+
+        let A::FallbackChainSaved { chain } = command(
+            &mut client,
+            C::UpsertFallbackChain {
+                chain_id: None,
+                name: "D67 Engines".into(),
+                shared: true,
+                slots: vec![
+                    protocol::FallbackSlot {
+                        backend_id: agy.backend_id.clone(),
+                        model_id: "neon".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: claude.backend_id.clone(),
+                        model_id: "sonnet".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                    protocol::FallbackSlot {
+                        backend_id: gemini.backend_id.clone(),
+                        model_id: "default".into(),
+                        effort: None,
+                        permission_profile: None,
+                        health: protocol::FallbackSlotHealth::Ready,
+                    },
+                ],
+            },
+        )?
+        else {
+            return Err("chain".into());
+        };
+        let A::BotSaved { bot } = command(
+            &mut client,
+            C::UpsertBot {
+                bot_id: None,
+                display_name: "D67 Bot".into(),
+                color_token: "accent".into(),
+                soul_markdown: "".into(),
+                fallback_chain_id: chain.chain_id,
+                tool_permissions: ToolPermissionProfile::StandardWorkspace,
+                default_workspace_id: None,
+                capability_overrides: None,
+                look_around: None,
+            },
+        )?
+        else {
+            return Err("bot".into());
+        };
+
+        // --- Part 1: Unbound pure chat (WorkspaceScope::Unbound) ---
+        // 1a. Agy starting in "default": 0 session/set_mode RPCs + fail-closed cancelled permission + 0 popups.
+        fs::write(home.join("agy_start_mode"), "default")?;
+        let A::SessionCreated { session: u_agy1 } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("u_agy1".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: u_agy1.session_id.clone(),
+                text: "hi unbound default".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id.clone()),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &u_agy1.session_id, 1)?;
+        let frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        assert!(
+            frames.iter().all(|f| f["method"] != "session/set_mode"),
+            "unbound agy in default must send 0 session/set_mode RPCs: {frames:?}"
+        );
+        let perms = read_jsonl(&home.join("agy_perm.jsonl"))?;
+        assert_eq!(perms.len(), 1);
+        assert_eq!(perms[0]["result"]["outcome"]["outcome"], "cancelled");
+        let R::NeedsYouList { entries } = query(
+            &mut client,
+            Q::ListNeedsYou {
+                workspace_scope_id: None,
+                include_resolved: true,
+            },
+        )?
+        else {
+            return Err("ListNeedsYou".into());
+        };
+        assert!(
+            !entries
+                .iter()
+                .any(|e| matches!(e.detail, protocol::NeedsYouDetail::ToolApproval { .. })),
+            "unbound permission must produce 0 tool-approval popups: {entries:?}"
+        );
+
+        // 1b. Agy starting in "plan": MUST switch back to "default" (NEVER "plan") + fail-closed cancelled.
+        let _ = fs::remove_file(home.join("agy_wire.jsonl"));
+        let _ = fs::remove_file(home.join("agy_perm.jsonl"));
+        fs::write(home.join("agy_start_mode"), "plan")?;
+        let A::SessionCreated { session: u_agy2 } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("u_agy2".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: u_agy2.session_id.clone(),
+                text: "hi unbound from plan".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id.clone()),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &u_agy2.session_id, 1)?;
+        let frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        let mode_calls: Vec<_> = frames
+            .iter()
+            .filter(|f| f["method"] == "session/set_mode")
+            .collect();
+        assert_eq!(mode_calls.len(), 1);
+        assert_eq!(mode_calls[0]["params"]["modeId"], "default");
+        let perms = read_jsonl(&home.join("agy_perm.jsonl"))?;
+        assert_eq!(perms[0]["result"]["outcome"]["outcome"], "cancelled");
+
+        // 1c. Claude unbound: --permission-mode default AND --tools "" (NO plan, NO Read,Grep,Glob).
+        let A::SessionCreated { session: u_claude } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("u_claude".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: u_claude.session_id.clone(),
+                text: "hi claude unbound".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(claude.backend_id.clone()),
+                override_model_id: Some("sonnet".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &u_claude.session_id, 1)?;
+        let claude_log = fs::read_to_string(home.join("claude_args.log"))?;
+        assert!(claude_log.contains("ARG:--permission-mode\nARG:default\n"));
+        assert!(claude_log.contains("ARG:--tools\nARG:\n"));
+        assert!(!claude_log.contains("ARG:--permission-mode\nARG:plan\n"));
+
+        // 1d. Gemini unbound: --approval-mode default + --policy <DENY_TOOLS> + RAII cleanup.
+        let A::SessionCreated { session: u_gemini } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: WorkspaceScope::Unbound,
+                title: None,
+                is_instant: true,
+            },
+        )?
+        else {
+            return Err("u_gemini".into());
+        };
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: u_gemini.session_id.clone(),
+                text: "hi gemini unbound".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(gemini.backend_id.clone()),
+                override_model_id: Some("default".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &u_gemini.session_id, 1)?;
+        let gem_log = fs::read_to_string(home.join("gemini_args.log"))?;
+        assert!(gem_log.contains("ARG:--approval-mode\nARG:default\n"));
+        assert!(!gem_log.contains("ARG:--approval-mode\nARG:plan\n"));
+        assert!(gem_log.contains("ARG:--policy\n"));
+        let policy_toml = fs::read_to_string(home.join("gemini_policy_seen.toml"))?;
+        assert!(policy_toml.contains(r#"toolName = "*""#));
+        assert!(policy_toml.contains(r#"decision = "deny""#));
+        let policy_path = fs::read_to_string(home.join("gemini_policy_path"))?;
+        assert!(
+            !Path::new(policy_path.trim()).exists(),
+            "temporary gemini policy file must be cleaned up after turn"
+        );
+
+        // --- Part 2: Bound workspace explicit ReadOnlyPlan (WorkspaceScope::Bound) ---
+        let A::WorkspaceBound { scope } = command(
+            &mut client,
+            C::BindWorkspacePath {
+                raw_path: ws_root.to_string_lossy().into_owned(),
+            },
+        )?
+        else {
+            return Err("bind ws".into());
+        };
+
+        // 2a. Agy bound Plan: MUST send session/set_mode("plan").
+        let _ = fs::remove_file(home.join("agy_wire.jsonl"));
+        fs::write(home.join("agy_start_mode"), "default")?;
+        let A::SessionCreated { session: b_agy } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: scope.clone(),
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("b_agy".into());
+        };
+        command(
+            &mut client,
+            C::SetSessionPermissionMode {
+                session_id: b_agy.session_id.clone(),
+                mode: SessionPermissionMode::ReadOnlyPlan,
+                host_approval_receipt_id: None,
+            },
+        )?;
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: b_agy.session_id.clone(),
+                text: "plan bound agy".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(agy.backend_id),
+                override_model_id: Some("neon".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &b_agy.session_id, 1)?;
+        let frames = read_jsonl(&home.join("agy_wire.jsonl"))?;
+        let mode_calls: Vec<_> = frames
+            .iter()
+            .filter(|f| f["method"] == "session/set_mode")
+            .collect();
+        assert_eq!(mode_calls.len(), 1);
+        assert_eq!(mode_calls[0]["params"]["modeId"], "plan");
+
+        // 2b. Claude bound Plan: --permission-mode plan + --tools Read,Grep,Glob.
+        let _ = fs::remove_file(home.join("claude_args.log"));
+        let A::SessionCreated { session: b_claude } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                workspace: scope.clone(),
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("b_claude".into());
+        };
+        command(
+            &mut client,
+            C::SetSessionPermissionMode {
+                session_id: b_claude.session_id.clone(),
+                mode: SessionPermissionMode::ReadOnlyPlan,
+                host_approval_receipt_id: None,
+            },
+        )?;
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: b_claude.session_id.clone(),
+                text: "plan bound claude".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(claude.backend_id),
+                override_model_id: Some("sonnet".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &b_claude.session_id, 1)?;
+        let claude_log = fs::read_to_string(home.join("claude_args.log"))?;
+        assert!(claude_log.contains("ARG:--permission-mode\nARG:plan\n"));
+        assert!(claude_log.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
+
+        // 2c. Gemini bound Plan: --approval-mode plan + NO --policy.
+        let _ = fs::remove_file(home.join("gemini_args.log"));
+        let A::SessionCreated { session: b_gemini } = command(
+            &mut client,
+            C::CreateSession {
+                target: SessionTarget::DirectBot { bot_id: bot.bot_id },
+                workspace: scope,
+                title: None,
+                is_instant: false,
+            },
+        )?
+        else {
+            return Err("b_gemini".into());
+        };
+        command(
+            &mut client,
+            C::SetSessionPermissionMode {
+                session_id: b_gemini.session_id.clone(),
+                mode: SessionPermissionMode::ReadOnlyPlan,
+                host_approval_receipt_id: None,
+            },
+        )?;
+        command(
+            &mut client,
+            C::SendMessage {
+                session_id: b_gemini.session_id.clone(),
+                text: "plan bound gemini".into(),
+                attachments: vec![],
+                mentions: vec![],
+                override_backend_id: Some(gemini.backend_id),
+                override_model_id: Some("default".into()),
+                reply_to: None,
+                attachment_tokens: vec![],
+                reply_target: None,
+                diff_annotations: vec![],
+            },
+        )?;
+        let _ = wait_for_assistant_count(&mut client, &b_gemini.session_id, 1)?;
+        let gem_log = fs::read_to_string(home.join("gemini_args.log"))?;
+        assert!(gem_log.contains("ARG:--approval-mode\nARG:plan\n"));
+        assert!(!gem_log.contains("ARG:--policy\n"));
         Ok(())
     })();
     client.request(&Request::Shutdown)?;

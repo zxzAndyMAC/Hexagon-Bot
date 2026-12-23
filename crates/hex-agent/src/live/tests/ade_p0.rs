@@ -252,6 +252,7 @@ fn fixture(
         ancestor: Permission::FullAutonomy,
         organization: Permission::FullAutonomy,
         capability: Permission::FullAutonomy,
+        workspace_bound: true,
         ade: None,
         expires: Instant::now() + Duration::from_secs(10),
     };
@@ -1244,6 +1245,242 @@ emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnI
             "extra={extra}"
         );
         assert_eq!(host.reviews.load(Ordering::Acquire), expected_reviews);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn d67_unbound_chat_eliminates_plan_mode_hijack_while_preserving_bound_plan() -> Check {
+    // 0. NativeBinding PartialEq distinguishes workspace_bound true vs false.
+    let (_, broker_eq) = fixture(AgyAcp, Permission::ReadOnlyPlan, Response::Deny, "")?;
+    let mut unbound_eq = broker_eq.binding.clone();
+    unbound_eq.workspace_bound = false;
+    assert!(broker_eq.binding != unbound_eq);
+
+    // 1a. Agy unbound (currentModeId == "default"): 0 session/set_mode RPCs, permission fail-closed cancelled.
+    let agy_unbound_default = format!(
+        r#"{START}
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","id":"req_edit","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"edit","toolCallId":"e1","rawInput":{{"file":"approved"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+IFS= read -r perm1 || exit 72
+case "$perm1" in *'"outcome":"cancelled"'*) ;; *) exit 79 ;; esac
+emit '{{"jsonrpc":"2.0","id":"req_read","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"read","toolCallId":"r1","rawInput":{{"file":"source.rs"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+IFS= read -r perm2 || exit 72
+case "$perm2" in *'"outcome":"cancelled"'*) ;; *) exit 80 ;; esac
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"unbound-default-ok"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(
+        AgyAcp,
+        Permission::ReadOnlyPlan,
+        Response::Deny,
+        &agy_unbound_default,
+    )?;
+    host.binding.capability = Permission::ReadOnlyPlan;
+    host.binding.workspace_bound = false;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "unbound-default-ok");
+    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+    unchanged(&host)?;
+
+    // 1a-ii. Agy unbound (minimal stub: no currentModeId in modes): 0 session/set_mode RPCs.
+    let agy_unbound_minimal = format!(
+        r#"{START}
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"availableModes":["plan","default"]}}}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"unbound-minimal-ok"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(
+        AgyAcp,
+        Permission::ReadOnlyPlan,
+        Response::Deny,
+        &agy_unbound_minimal,
+    )?;
+    host.binding.capability = Permission::ReadOnlyPlan;
+    host.binding.workspace_bound = false;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "unbound-minimal-ok");
+    unchanged(&host)?;
+
+    // 1b. Agy unbound (currentModeId == "plan"): switches back to "default" (NEVER "plan") + fail-closed permission.
+    let agy_unbound_from_plan = format!(
+        r#"{START}
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"plan","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+recv session/set_mode
+case "$row" in *'"modeId":"default"'*) ;; *) exit 81 ;; esac
+set_id=$(printf '%s' "$row" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+emit '{{"jsonrpc":"2.0","id":'"$set_id"',"result":{{}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","id":"req_edit","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"edit","toolCallId":"e1","rawInput":{{"file":"approved"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+IFS= read -r perm1 || exit 72
+case "$perm1" in *'"outcome":"cancelled"'*) ;; *) exit 82 ;; esac
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"unbound-switched-default"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(
+        AgyAcp,
+        Permission::ReadOnlyPlan,
+        Response::Deny,
+        &agy_unbound_from_plan,
+    )?;
+    host.binding.capability = Permission::ReadOnlyPlan;
+    host.binding.workspace_bound = false;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "unbound-switched-default");
+    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+    unchanged(&host)?;
+
+    // 1c. Agy bound workspace explicit Plan (workspace_bound == true, ReadOnlyPlan): MUST still send session/set_mode("plan").
+    let agy_bound_plan = format!(
+        r#"{START}
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+recv session/set_mode
+case "$row" in *'"modeId":"plan"'*) ;; *) exit 83 ;; esac
+set_id=$(printf '%s' "$row" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+emit '{{"jsonrpc":"2.0","id":'"$set_id"',"result":{{}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"bound-plan-ok"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, host) = fixture(
+        AgyAcp,
+        Permission::ReadOnlyPlan,
+        Response::Human,
+        &agy_bound_plan,
+    )?;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "bound-plan-ok");
+    unchanged(&host)?;
+
+    // 2. Claude unbound vs bound Plan.
+    let (inst, mut host) = fixture(
+        ClaudeStream,
+        Permission::ReadOnlyPlan,
+        Response::Deny,
+        &script(ClaudeStream, Permission::ReadOnlyPlan, false),
+    )?;
+    host.binding.capability = Permission::ReadOnlyPlan;
+    host.binding.workspace_bound = false;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "sourceOK [REDACTED] done");
+    {
+        let args = host.args.lock().map_err(|_| Denied)?;
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "default"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--tools", ""]));
+        assert!(!args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(!args.iter().any(|a| a == "Read,Grep,Glob"));
+    }
+    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+    unchanged(&host)?;
+
+    let (inst, host) = fixture(
+        ClaudeStream,
+        Permission::ReadOnlyPlan,
+        Response::Human,
+        &script(ClaudeStream, Permission::ReadOnlyPlan, false),
+    )?;
+    let _ = exchange(inst, &host, None, 1).await?;
+    {
+        let args = host.args.lock().map_err(|_| Denied)?;
+        assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
+    }
+
+    // 3. Gemini unbound (--approval-mode default + --policy DENY_TOOLS + RAII cleanup) vs bound Plan (--approval-mode plan).
+    let gemini_unbound_script = format!(
+        r#"{START}
+policy=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--policy" ]; then
+        policy="$arg"
+        break
+    fi
+    prev="$arg"
+done
+test -n "$policy" || exit 84
+test -f "$policy" || exit 85
+grep -q 'toolName = "\*"' "$policy" || exit 86
+grep -q 'decision = "deny"' "$policy" || exit 87
+recv initialize
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+recv session/new
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+recv session/prompt
+emit '{{"jsonrpc":"2.0","id":"req_edit","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"edit","toolCallId":"e1","rawInput":{{"file":"approved"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+IFS= read -r perm1 || exit 72
+case "$perm1" in *'"outcome":"cancelled"'*) ;; *) exit 88 ;; esac
+emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"gemini-unbound-ok"}}}}}}}}'
+emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
+recv unused
+"#
+    );
+    let (inst, mut host) = fixture(
+        GeminiAcp,
+        Permission::ReadOnlyPlan,
+        Response::Deny,
+        &gemini_unbound_script,
+    )?;
+    host.binding.capability = Permission::ReadOnlyPlan;
+    host.binding.workspace_bound = false;
+    let replies = exchange(inst, &host, None, 1).await?;
+    assert_eq!(replies[0].text, "gemini-unbound-ok");
+    {
+        let args = host.args.lock().map_err(|_| Denied)?;
+        assert!(args.windows(2).any(|w| w == ["--approval-mode", "default"]));
+        assert!(!args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+        let policy_idx = args.iter().position(|a| a == "--policy").ok_or(Denied)?;
+        let policy_path = std::path::Path::new(&args[policy_idx + 1]);
+        assert!(
+            policy_path.starts_with(&host.binding.private_home),
+            "policy file must live inside private_home: {}",
+            policy_path.display()
+        );
+        assert!(
+            !policy_path.exists(),
+            "RAII Policy drop must remove temporary DENY_TOOLS file: {}",
+            policy_path.display()
+        );
+    }
+    assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+    unchanged(&host)?;
+
+    let (inst, host) = fixture(
+        GeminiAcp,
+        Permission::ReadOnlyPlan,
+        Response::Human,
+        &script(GeminiAcp, Permission::ReadOnlyPlan, false),
+    )?;
+    let _ = exchange(inst, &host, None, 1).await?;
+    {
+        let args = host.args.lock().map_err(|_| Denied)?;
+        assert!(args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+        assert!(!args.iter().any(|a| a == "--policy"));
     }
     Ok(())
 }
