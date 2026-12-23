@@ -6,6 +6,8 @@ use std::{collections::VecDeque, iter::Peekable, str::Chars};
 
 #[path = "heredoc_plan.rs"]
 mod heredoc_plan;
+#[path = "zone2_verify.rs"]
+mod zone2_verify;
 pub(crate) use heredoc_plan::{HeredocPlan, validate_heredoc_write_sinks};
 
 const LOGIN_SH: &str =
@@ -31,6 +33,12 @@ pub(crate) enum ShellTokenKind {
     Command,
     Arg,
     RedirectTarget,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RedirKind {
+    Input,
+    Output,
+    ReadWrite,
 }
 fn is_login(w: &str) -> bool {
     LOGIN_SH.split(' ').any(|x| x == w)
@@ -146,22 +154,47 @@ fn consume_fd_dup(it: &mut Peekable<Chars<'_>>) -> Option<bool> {
     }
     Some(false)
 }
-
+fn scan_cmd_subst(it: &mut Peekable<Chars<'_>>) -> Option<String> {
+    (it.next() == Some('(') && it.peek() != Some(&'(')).then_some(())?;
+    let (mut out, mut depth, mut iq) = (String::new(), 1usize, None::<char>);
+    while let Some(c) = it.next() {
+        (!matches!(c, '\n' | '\r' | '\0')).then_some(())?;
+        match (iq, c) {
+            (Some('\''), '\'') | (Some('"'), '"') => iq = None,
+            (Some('"') | None, '\\') => {
+                let n = it.next()?;
+                (!matches!(n, '\n' | '\r' | '\0')).then_some(())?;
+                out.extend(['\\', n]);
+                continue;
+            }
+            (Some('"') | None, '`') => return None,
+            (Some('"') | None, '$') if it.peek() == Some(&'(') => return None,
+            (None, '\'' | '"') => iq = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') if depth == 1 => return Some(out),
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
+        out.push(c);
+    }
+    None
+}
 type Segs = Vec<(bool, Vec<(ShellTokenKind, String)>)>;
-
-struct LexTok {
+pub(crate) struct LexTok {
     pub kind: ShellTokenKind,
     pub val: String,
     pub is_hdoc: bool,
-    pub shell_exp: bool,
+    pub redir_kind: Option<RedirKind>,
+    pub unquoted_subst: bool,
+    pub cmd_substs: Vec<String>,
+    pub has_other_exp: bool,
 }
-struct LexSeg<'a> {
+pub(crate) struct LexSeg<'a> {
     pub after_pipe: bool,
     pub raw: &'a str,
     pub toks: Vec<LexTok>,
     pub has_any_redir: bool,
 }
-
 #[derive(Default)]
 struct Lex<'a> {
     segs: Vec<LexSeg<'a>>,
@@ -170,19 +203,23 @@ struct Lex<'a> {
     on: bool,
     quoted: bool,
     has_cmd: bool,
-    redir: bool,
+    redir: Option<RedirKind>,
     hdoc: bool,
     any_redir: bool,
-    exp: bool,
+    other_exp: bool,
+    unquoted_subst: bool,
+    u_glob: bool,
+    substs: Vec<String>,
     pipe: bool,
     strict_op: u8, // 0=none, 1=seq, 2=and_or_pipe
     seg_start: usize,
 }
 impl<'a> Lex<'a> {
     fn flush(&mut self) {
-        if std::mem::take(&mut self.on) {
-            let is_hdoc = std::mem::take(&mut self.hdoc);
-            let kind = if std::mem::take(&mut self.redir) {
+        use std::mem::take;
+        if take(&mut self.on) {
+            let (is_hdoc, redir_kind) = (take(&mut self.hdoc), self.redir.take());
+            let kind = if redir_kind.is_some() {
                 ShellTokenKind::RedirectTarget
             } else if !self.has_cmd && !is_hdoc {
                 self.has_cmd = true;
@@ -190,11 +227,17 @@ impl<'a> Lex<'a> {
             } else {
                 ShellTokenKind::Arg
             };
+            let (cmd_substs, u_glob) = (take(&mut self.substs), take(&mut self.u_glob));
+            let unquoted_subst =
+                take(&mut self.unquoted_subst) || (!cmd_substs.is_empty() && u_glob);
             self.seg.push(LexTok {
                 kind,
-                val: std::mem::take(&mut self.cur),
+                val: take(&mut self.cur),
                 is_hdoc,
-                shell_exp: std::mem::take(&mut self.exp),
+                redir_kind,
+                unquoted_subst,
+                cmd_substs,
+                has_other_exp: take(&mut self.other_exp),
             });
             self.quoted = false;
         }
@@ -212,16 +255,30 @@ impl<'a> Lex<'a> {
 }
 
 fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
-    let (mut s, mut q, mut it) = (Lex::default(), None, script.chars().peekable());
-    let mut pos = 0usize;
+    let (mut s, mut q, mut it, mut pos) = (Lex::default(), None, script.chars().peekable(), 0usize);
+    let rem = |i: &Peekable<Chars<'_>>| script.len() - i.clone().map(char::len_utf8).sum::<usize>();
     while let Some(ch) = it.next() {
         let idx = pos;
         pos += ch.len_utf8();
+        if q != Some('\'') && ch == '$' && it.peek() == Some(&'(') {
+            let mut probe = it.clone();
+            if let Some(inner) = scan_cmd_subst(&mut probe) {
+                (pos, it) = (rem(&probe), probe);
+                s.cur.push_str(&format!("$({inner})"));
+                s.substs.push(inner);
+                (s.unquoted_subst, s.on) = (s.unquoted_subst || q.is_none(), s.on || q.is_none());
+                continue;
+            }
+            (!strict).then_some(())?;
+            (s.other_exp, s.on) = (true, s.on || q.is_none());
+            s.cur.push('$');
+            continue;
+        }
         if q.is_some() {
-            let before = it.clone().count();
-            step_q(&mut q, ch, &mut it, &mut s.cur, &mut s.exp)?;
-            if it.clone().count() < before {
-                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+            let bs = q == Some('"') && ch == '\\';
+            step_q(&mut q, ch, &mut it, &mut s.cur, &mut s.other_exp)?;
+            if bs {
+                pos = rem(&it);
             }
             continue;
         }
@@ -229,30 +286,30 @@ fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
             '\'' | '"' => (q, s.on, s.quoted) = (Some(ch), true, true),
             '\\' => {
                 step_bs(&mut it, &mut s.cur, &mut s.on)?;
-                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+                pos = rem(&it);
             }
             '&' if it.peek() == Some(&'>') => {
                 s.flush();
-                (!s.redir && !s.hdoc).then_some(())?;
+                (s.redir.is_none() && !s.hdoc).then_some(())?;
                 let _ = (it.next(), it.next_if_eq(&'>'));
-                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
-                (s.redir, s.any_redir) = (true, true);
+                (pos, s.redir, s.any_redir) = (rem(&it), Some(RedirKind::Output), true);
             }
             '>' | '<' => {
-                if s.on
+                let fd = s.on
                     && !s.quoted
                     && !s.cur.is_empty()
-                    && s.cur.bytes().all(|b| b.is_ascii_digit())
-                {
+                    && s.cur.bytes().all(|b| b.is_ascii_digit());
+                if fd {
                     s.cur.clear();
                     s.on = false;
                 } else {
                     s.flush();
                 }
-                (!s.redir && !s.hdoc).then_some(())?;
+                (s.redir.is_none() && !s.hdoc).then_some(())?;
                 s.any_redir = true;
                 s.redir = match (ch, it.peek().copied()) {
-                    ('>', Some('>' | '|')) | ('<', Some('>')) => it.next().is_some(),
+                    ('>', Some('>' | '|')) => it.next().map(|_| RedirKind::Output),
+                    ('<', Some('>')) => it.next().map(|_| RedirKind::ReadWrite),
                     ('<', Some('<')) => {
                         let _ = it.next();
                         if it.peek() == Some(&'<') {
@@ -262,19 +319,24 @@ fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
                             let _ = it.next_if_eq(&'-');
                             s.hdoc = true;
                         }
-                        false
+                        None
                     }
                     ('>' | '<', Some('&')) => {
                         let _ = it.next();
-                        !consume_fd_dup(&mut it)?
+                        match (consume_fd_dup(&mut it)?, ch) {
+                            (true, _) => None,
+                            (false, '>') => Some(RedirKind::Output),
+                            (false, _) => Some((!strict).then_some(RedirKind::Input)?),
+                        }
                     }
-                    _ => true,
+                    ('>', _) => Some(RedirKind::Output),
+                    _ => Some(RedirKind::Input),
                 };
-                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+                pos = rem(&it);
             }
             c if is_sep(c) => {
                 s.flush();
-                (!s.redir && !s.hdoc).then_some(())?;
+                (s.redir.is_none() && !s.hdoc).then_some(())?;
                 if strict {
                     match (c, it.peek().copied()) {
                         ('(' | ')' | '{' | '}' | '`', _) | ('|', Some('|' | '&')) => return None,
@@ -303,7 +365,7 @@ fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
                         ('(' | '{', _) => s.seg.is_empty() && s.pipe,
                         _ => false,
                     };
-                    pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+                    pos = rem(&it);
                     if !s.seg.is_empty() {
                         s.push(script, idx, pos, next_pipe, 0);
                     } else {
@@ -314,21 +376,21 @@ fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
             }
             c if c.is_ascii_whitespace() => s.flush(),
             '$' => {
-                s.exp |= it.peek().is_some_and(|&n| is_exp_next(n));
+                let p = it.peek().copied();
+                s.other_exp |= p.is_some_and(|n| is_exp_next(n) || matches!(n, '\'' | '"'));
                 s.cur.push('$');
                 s.on = true;
             }
             c => {
+                s.u_glob |= matches!(c, '*' | '?' | '[');
                 s.cur.push(c);
                 s.on = true;
             }
         }
     }
-    (q.is_none() && {
-        s.flush();
-        !s.redir && !s.hdoc
-    })
-    .then_some(())?;
+    q.is_none().then_some(())?;
+    s.flush();
+    (s.redir.is_none() && !s.hdoc).then_some(())?;
     if !s.seg.is_empty() {
         s.push(script, script.len(), script.len(), false, 1);
     } else if strict && s.strict_op == 2 {
@@ -339,17 +401,22 @@ fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
 
 /// Quote-aware command segmentation with POSIX §2.2 unescaping and redirection tagging.
 pub(crate) fn split_shell_commands(script: &str) -> Option<Segs> {
-    Some(
-        lex_script(script, false)?
-            .into_iter()
-            .map(|s| {
-                (
-                    s.after_pipe,
-                    s.toks.into_iter().map(|t| (t.kind, t.val)).collect(),
-                )
-            })
-            .collect(),
-    )
+    let mut out = Vec::new();
+    for s in lex_script(script, false)? {
+        let (mut subs, mut toks) = (Vec::new(), Vec::with_capacity(s.toks.len()));
+        for t in s.toks {
+            subs.extend(t.cmd_substs);
+            toks.push((t.kind, t.val));
+        }
+        out.push((s.after_pipe, toks));
+        for sub in subs {
+            for i in lex_script(&sub, false)? {
+                let ts = i.toks.into_iter().map(|t| (t.kind, t.val)).collect();
+                out.push((i.after_pipe, ts));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Separates POSIX §2.7.4 quoted heredocs (`<<'DELIM'`, `<<-'DELIM'`, `<<"DELIM"`, `<<-"DELIM"`)

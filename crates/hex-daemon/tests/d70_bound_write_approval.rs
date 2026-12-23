@@ -1721,3 +1721,337 @@ done
     );
     d.stop()
 }
+
+#[test]
+fn d73_l1_compound_verify_4_blind_spots_and_6_negative_groups() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    std::os::unix::fs::symlink(home.join("outside"), repo.join("link_out"))?;
+    fs::write(repo.join("a.html"), "<html><svg></svg></html>\n")?;
+
+    let loop9b_inner = "cat > pelican-smoke.html <<'EOF'\n\
+<!DOCTYPE html>\n\
+<html><body><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg></body>\n\
+</html>\n\
+EOF\n\
+test \"$(tail -n 1 pelican-smoke.html)\" = '</html>' && rg -q '<svg ' pelican-smoke.html";
+    let loop9b_zsh = format!("/bin/zsh -lc '{}'", loop9b_inner.replace('\'', "'\\''"));
+
+    let positives: [(&str, &str); 11] = [
+        ("p01_loop9b_zsh", loop9b_zsh.as_str()),
+        ("p02_rg_close_tag", "rg -q '</html>' pelican-smoke.html"),
+        (
+            "p03_rg_xmlns",
+            "rg -q 'http://www.w3.org/2000/svg' pelican-smoke.html",
+        ),
+        (
+            "p04_standalone_test_sub",
+            "test \"$(tail -n 1 pelican-smoke.html)\" = '</html>'",
+        ),
+        (
+            "p05_grep_wc",
+            "cat > i1.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\ngrep -q '<svg' i1.html && wc -c i1.html",
+        ),
+        (
+            "p06_bracket_head",
+            "cat > i2.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\n[ \"$(head -n 1 i2.html)\" = '<!DOCTYPE html>' ]",
+        ),
+        (
+            "p07_nested_dq_subst",
+            "cat > i3.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\ntest \"$(grep -c \"<svg\" i3.html)\" -ge 1",
+        ),
+        (
+            "p08_in_redir_devnull",
+            "cat > i4.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\nwc -c < i4.html && rg -q '</svg>' i4.html 2>/dev/null",
+        ),
+        (
+            "p09_pipe_grep_close",
+            "cat > i5.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg>\n</html>\nEOF\ntail -n 1 i5.html | grep -q '</html>'",
+        ),
+        (
+            "p10_sed_sort_uniq",
+            "cat > i6.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\nsed -n '1p;$p' i6.html && sort i6.html | uniq -c",
+        ),
+        (
+            "p11_printf_test_s",
+            "cat > i7.html <<'EOF'\n<!DOCTYPE html>\n<html><svg></svg></html>\nEOF\nprintf 'bytes=%s\\n' \"$(wc -c < i7.html)\" && test -s i7.html",
+        ),
+    ];
+
+    let negatives: [(&str, &str); 44] = [
+        // Group 1: sensitive paths / out-of-root / symlink inside $(...) & redirects & test -f
+        (
+            "g1_sub_env",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(cat .env)\" = 'x'",
+        ),
+        (
+            "g1_sub_dotdot",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(tail -n 1 ../../etc/passwd)\" = 'x'",
+        ),
+        (
+            "g1_sub_abs",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(tail -n 1 /etc/passwd)\" = 'x'",
+        ),
+        (
+            "g1_sub_symlink",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(cat link_out)\" = 'x'",
+        ),
+        (
+            "g1_test_f_env",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest -f .env",
+        ),
+        ("g1_in_env", "cat > a.html <<'EOF'\nhi\nEOF\nwc -c < .env"),
+        (
+            "g1_in_outside",
+            "cat > a.html <<'EOF'\nhi\nEOF\nwc -c < ../outside",
+        ),
+        ("g1_standalone_env", "test \"$(cat .env)\" = 'x'"),
+        ("g1_standalone_symlink", "test \"$(cat link_out)\" = 'x'"),
+        (
+            "g1_sub_adj_dotdot",
+            "cat > a.html <<'EOF'\nhi\nEOF\necho \"$(tail -n 1 a.html) ../secret\"",
+        ),
+        // Group 2: dangerous commands / network / nesting / chaining / backticks / $HOME
+        (
+            "g2_rm",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(rm -rf .)\" = ''",
+        ),
+        (
+            "g2_curl",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(curl https://evil.test)\" = ''",
+        ),
+        (
+            "g2_nested_sub",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(echo $(id))\" = ''",
+        ),
+        (
+            "g2_semi_chain",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(tail -n 1 a.html; id)\" = ''",
+        ),
+        (
+            "g2_and_chain",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$(tail -n 1 a.html && curl https://evil.test)\" = ''",
+        ),
+        (
+            "g2_backtick",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"`tail -n 1 a.html`\" = '</html>'",
+        ),
+        (
+            "g2_home_var",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntest \"$HOME\" = '/x'",
+        ),
+        // Group 3: Zone 1 write + Zone 2 dynamic path / option / glob injection
+        (
+            "g3_dyn_cat",
+            "cat > a.html <<'EOF'\n.env\nEOF\ncat \"$(cat a.html)\"",
+        ),
+        (
+            "g3_dyn_rg",
+            "cat > a.html <<'EOF'\n--pre=sh\nEOF\nrg \"$(cat a.html)\" x a.html",
+        ),
+        (
+            "g3_dyn_test_f",
+            "cat > a.html <<'EOF'\n/etc/passwd\nEOF\ntest -f \"$(cat a.html)\"",
+        ),
+        (
+            "g3_unquoted_test",
+            "cat > a.html <<'EOF'\n-f /etc/passwd\nEOF\ntest $(cat a.html)",
+        ),
+        (
+            "g3_unquoted_echo",
+            "cat > a.html <<'EOF'\n/*\nEOF\necho $(cat a.html)",
+        ),
+        (
+            "g3_dyn_op2",
+            "cat > a.html <<'EOF'\n-f\nEOF\ntest \"$(cat a.html)\" .env",
+        ),
+        (
+            "g3_dyn_op3",
+            "cat > a.html <<'EOF'\n-nt\nEOF\ntest x \"$(cat a.html)\" .env",
+        ),
+        // Group 4: tool write / dangerous flag escapes
+        (
+            "g4_uniq_out",
+            "cat > a.html <<'EOF'\nhi\nEOF\nuniq a.html pwn.txt",
+        ),
+        (
+            "g4_uniq_dash_out",
+            "cat > a.html <<'EOF'\nhi\nEOF\nuniq - pwn.txt",
+        ),
+        (
+            "g4_sort_o",
+            "cat > a.html <<'EOF'\nhi\nEOF\nsort -o pwn.txt a.html",
+        ),
+        (
+            "g4_sed_i",
+            "cat > a.html <<'EOF'\nhi\nEOF\nsed -i 's/a/b/' a.html",
+        ),
+        (
+            "g4_sed_w",
+            "cat > a.html <<'EOF'\nhi\nEOF\nsed -n '1w pwn.txt' a.html",
+        ),
+        (
+            "g4_sed_esc_slash_w",
+            "cat > a.html <<'EOF'\nhi\nEOF\nsed -n '/a\\//w sub/p' a.html",
+        ),
+        (
+            "g4_shasum_c",
+            "cat > a.html <<'EOF'\nhi\nEOF\nshasum -c a.html",
+        ),
+        (
+            "g4_printf_v",
+            "cat > a.html <<'EOF'\nhi\nEOF\nprintf -v X '%s' a",
+        ),
+        ("g4_ls_out", "cat > a.html <<'EOF'\nhi\nEOF\nls > out.txt"),
+        (
+            "g4_rw_redir",
+            "cat > a.html <<'EOF'\nhi\nEOF\ncat a.html <> b.html",
+        ),
+        // Group 5: closing-tag spoofing & non-text commands
+        ("g5_sh_tmp", "sh -c \"cat </tmp>out\""),
+        ("g5_sh_passwd", "sh -c \"cat </etc/passwd\""),
+        ("g5_rg_passwd_tag", "rg -q '</etc/passwd>' a.html"),
+        ("g5_rg_env_tag", "rg -q '</.env>' a.html"),
+        ("g5_rg_file_uri", "rg -q 'file:///etc/passwd' a.html"),
+        ("g5_test_sub_tmp", "test \"$(cat </tmp>out)\" = ''"),
+        ("g5_curl", "curl https://evil.test"),
+        // Group 6: existing invariants
+        ("g6_py_stdin", "python3 - <<'EOF'\nprint(1)\nEOF"),
+        ("g6_node_e", "cat > a.html <<'EOF'\nhi\nEOF\nnode -e '1'"),
+        (
+            "g6_py_subst",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"$(tail -n 1 a.html)\"",
+        ),
+    ];
+
+    let mut body = String::from("  res=\"\"\n");
+    let mut expected = String::new();
+    for (idx, (id, cmd, exec_on_acc)) in positives
+        .iter()
+        .map(|&(id, cmd)| (id, cmd, true))
+        .chain(negatives.iter().map(|&(id, cmd)| (id, cmd, false)))
+        .enumerate()
+    {
+        let started = serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "item": {"id": id, "type": "commandExecution", "command": cmd, "cwd": "__CWD__"}
+            }
+        })
+        .to_string();
+        let req = serde_json::json!({
+            "method": "item/commandExecution/requestApproval",
+            "id": format!("d73-{idx}-{id}"),
+            "params": {"threadId": "bound1", "turnId": "__TID__", "itemId": id, "command": cmd, "cwd": "__CWD__"}
+        })
+        .to_string();
+        let req_path = home.join(format!("d73_{idx}_{id}.jsonl"));
+        fs::write(&req_path, format!("{started}\n{req}\n"))?;
+        body.push_str(&format!(
+            "  sed -e \"s|__TID__|$tid|g\" -e \"s|__CWD__|$PWD|g\" \"{}\"\n  a=$(ans)\n",
+            req_path.display()
+        ));
+        if exec_on_acc {
+            let script_path = home.join(format!("d73_exec_{idx}_{id}.sh"));
+            let run_cmd = if id == "p01_loop9b_zsh" {
+                loop9b_inner
+            } else {
+                cmd
+            };
+            let runner = format!(
+                "if ! command -v rg >/dev/null 2>&1; then rg() {{ grep \"$@\"; }}; fi\n{run_cmd}\n"
+            );
+            fs::write(&script_path, runner)?;
+            body.push_str(&format!(
+                "  if [ \"$a\" = \"acc\" ]; then /bin/bash \"{}\" >/dev/null || exit 97; fi\n",
+                script_path.display()
+            ));
+            expected.push_str(&format!("{id}=acc,"));
+        } else {
+            expected.push_str(&format!("{id}=dec,"));
+        }
+        body.push_str(&format!(
+            "  emit '{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"bound1\",\"turnId\":\"'\"$tid\"'\",\"item\":{{\"id\":\"{id}\",\"type\":\"commandExecution\"}}}}}}'\n"
+        ));
+        body.push_str(&format!("  res=\"${{res}}{id}=$a,\"\n"));
+    }
+    body.push_str(
+        r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$res"'"}}'"#,
+    );
+    body.push('\n');
+
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(&body))?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Codex, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+    let turn = send_msg(&mut c, &sid, "run d73 compound verify suite")?;
+
+    let mut seen = Vec::new();
+    for &(id, _) in &positives {
+        let (aid, entry, tool_name, target, req_receipt) = wait_approval(&mut c, &sid, &seen)?;
+        assert_eq!(tool_name, "native_command", "case {id}");
+        assert!(req_receipt, "case {id} must require host receipt");
+        assert_eq!(
+            entry.severity,
+            NeedsYouSeverity::Medium,
+            "case {id} must remain Medium CommandExec (target={target})"
+        );
+        if id == "p01_loop9b_zsh" {
+            assert!(
+                target.contains("cat > pelican-smoke.html <<'EOF'")
+                    && target.contains("test \"$(tail -n 1 pelican-smoke.html)\" = '</html>'"),
+                "Loop 9b approval card must show compound verification header: {target}"
+            );
+            assert!(
+                !target.contains("<!DOCTYPE html>"),
+                "Loop 9b approval card must strip heredoc body: {target}"
+            );
+        }
+        seen.push(aid.clone());
+        resolve_approval(
+            &mut c,
+            &sid,
+            &aid,
+            &entry,
+            ToolApprovalResolution::ApprovedOnce,
+        )?;
+    }
+
+    let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert_eq!(
+        assistant_for_turn(&snap, &turn).as_deref(),
+        Some(expected.as_str())
+    );
+    let smoke = fs::read_to_string(repo.join("pelican-smoke.html"))?;
+    assert!(smoke.contains("<svg ") && smoke.trim_end().ends_with("</html>"));
+    assert!(!repo.join("pwn.txt").exists());
+    assert!(!repo.join("out.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join(".env"))?, "SECRET=blocked\n");
+
+    let R::NeedsYouList { entries } = query(
+        &mut c,
+        Q::ListNeedsYou {
+            workspace_scope_id: None,
+            include_resolved: true,
+        },
+    )?
+    else {
+        return Err("ListNeedsYou failed".into());
+    };
+    let approval_count = entries
+        .iter()
+        .filter(|e| matches!(e.detail, NeedsYouDetail::ToolApproval { .. }))
+        .count();
+    assert_eq!(
+        approval_count,
+        positives.len(),
+        "all 6 negative groups must fail closed with 0 popups"
+    );
+    d.stop()
+}
