@@ -257,6 +257,9 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     }
     [alert addButtonWithTitle:no];
     [alert addButtonWithTitle:yes];
+    // D75-3: Materialize and lay out the alert window before binding reviewWindow
+    // so NSApplicationDidResignActiveNotification always holds the live modal window.
+    [alert layout];
     reviewWindow = alert.window;
     NSModalResponse answer = [alert runModal];
     reviewWindow = nil;
@@ -376,13 +379,19 @@ __attribute__((constructor)) static void monitorApplication(void) {
         }];
         [center addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
             ++focusEpoch;
-            // D74-3: On macOS 26, abortModal alone can leave the modal runloop
-            // idle until the user clicks the stale dialog; orderOut + wake event
-            // dismisses it immediately on focus loss.
+            // D75-3: abortModal throws NSAbortModalException, which is swallowed
+            // at the NSNotificationCenter boundary and leaves orderOut + wake as
+            // unreachable dead code on macOS 26. stopModalWithCode: is non-throwing,
+            // so orderOut and the ApplicationDefined wake event dismiss the modal
+            // immediately (< 100 ms) on focus loss.
             NSWindow *modal = reviewWindow;
-            if (modal && NSApp.modalWindow == modal) {
-                [NSApp abortModal];
+            if (modal != nil) {
+                [NSApp stopModalWithCode:NSModalResponseAbort];
                 [modal orderOut:nil];
+                NSWindow *activeModal = NSApp.modalWindow;
+                if (activeModal != nil && activeModal != modal) {
+                    [activeModal orderOut:nil];
+                }
                 NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                                    location:NSZeroPoint
                                               modifierFlags:0

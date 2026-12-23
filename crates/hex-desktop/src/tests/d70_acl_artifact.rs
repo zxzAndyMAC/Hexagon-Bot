@@ -1116,3 +1116,251 @@ async fn d74_optional_scope_name_propagates_transport_errors_and_rejects_duplica
     assert_eq!(result, Err(unavailable()));
     Ok(())
 }
+
+#[test]
+fn d75_modal_guard_raii_nested_and_early_return_restores_zero() {
+    let tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+    let mut rx = tx.subscribe();
+    assert_eq!(*rx.borrow_and_update(), 0);
+
+    let g1 = native::ModalGuard::enter_on(Arc::clone(&tx));
+    assert_eq!(*rx.borrow_and_update(), 1);
+    let g2 = native::ModalGuard::enter_on(Arc::clone(&tx));
+    assert_eq!(*rx.borrow_and_update(), 2);
+    drop(g2);
+    assert_eq!(*rx.borrow_and_update(), 1);
+    drop(g1);
+    assert_eq!(*rx.borrow_and_update(), 0);
+
+    fn early_abort(
+        tx: &Arc<tokio::sync::watch::Sender<usize>>,
+        rx: &mut tokio::sync::watch::Receiver<usize>,
+    ) -> std::result::Result<(), &'static str> {
+        let _guard = native::ModalGuard::enter_on(Arc::clone(tx));
+        assert_eq!(*rx.borrow_and_update(), 1);
+        Err("aborted")
+    }
+    assert_eq!(early_abort(&tx, &mut rx), Err("aborted"));
+    assert_eq!(*rx.borrow_and_update(), 0);
+
+    let mut global_rx = native::modal_depth();
+    let before = *global_rx.borrow_and_update();
+    let global_guard = native::enter_modal();
+    assert_eq!(*global_rx.borrow_and_update(), before + 1);
+    drop(global_guard);
+    assert_eq!(*global_rx.borrow_and_update(), before);
+}
+
+#[tokio::test]
+async fn d75_wait_receipt_pauses_during_modal_then_succeeds_or_times_out() -> Test {
+    let limit = Duration::from_millis(120);
+
+    // (a) Active modal held 300ms (> 120ms limit) pauses timer; post-modal receipt succeeds.
+    let resume_succeeds = async {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let (receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let started = Instant::now();
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(guard);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = receipt_tx.send(true).await;
+        });
+        let ok =
+            streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit).await;
+        let elapsed = started.elapsed();
+        driver.await?;
+        assert!(ok, "receipt arriving within post-modal limit must succeed");
+        assert!(
+            elapsed >= Duration::from_millis(280),
+            "timer must remain paused during 300ms modal, got {elapsed:?}"
+        );
+        Test::Ok(())
+    };
+
+    // (b) Active modal held 300ms (> 120ms limit) then dropped without receipt times out after limit.
+    let resume_times_out = async {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let (_receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let started = Instant::now();
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(guard);
+        });
+        let ok =
+            streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit).await;
+        let elapsed = started.elapsed();
+        driver.await?;
+        assert!(!ok, "missing receipt must time out after modal closes");
+        assert!(
+            elapsed >= Duration::from_millis(390),
+            "timeout must wait for 300ms modal plus 120ms post-modal limit, got {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timeout must not stall after modal closes, got {elapsed:?}"
+        );
+        Test::Ok(())
+    };
+
+    // (c) Repeated modal entries (0 -> 1 -> 0 -> 1 -> 0) pause cleanly each time.
+    let repeated_modals = async {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let (receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let driver = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let g1 = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            drop(g1);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let g2 = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            drop(g2);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = receipt_tx.send(true).await;
+        });
+        let ok =
+            streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit).await;
+        driver.await?;
+        assert!(ok, "repeated modal entries must pause timer cleanly");
+        Test::Ok(())
+    };
+
+    // (d) Immediate receipt while modal depth > 0 completes without waiting for modal dismissal.
+    let immediate_during_modal = async {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let _guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let (receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        receipt_tx
+            .send(true)
+            .await
+            .map_err(|_| "send immediate receipt")?;
+        let ok = timeout(
+            Duration::from_millis(100),
+            streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit),
+        )
+        .await?;
+        assert!(ok);
+        Test::Ok(())
+    };
+
+    let (a, b, c, d) = tokio::join!(
+        resume_succeeds,
+        resume_times_out,
+        repeated_modals,
+        immediate_during_modal
+    );
+    a?;
+    b?;
+    c?;
+    d?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn d75_wait_receipt_modal_pause_interrupts_immediately_on_peer_document_and_cancel() -> Test {
+    let limit = Duration::from_millis(120);
+    let interrupt_budget = Duration::from_millis(250);
+
+    // 1. peer.ended() interrupts immediately while modal depth > 0.
+    {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let _guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let (_receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let peer = Arc::new(Peer::new(
+            PathBuf::new(),
+            0,
+            zeroize::Zeroizing::new([0; 32]),
+        ));
+        let ender = Arc::clone(&peer);
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ender.end(wire::End::Lost);
+        });
+        let interrupted = timeout(interrupt_budget, async {
+            tokio::select! {
+                biased;
+                end = peer.ended() => Some(end),
+                _ = streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit) => None,
+            }
+        })
+        .await?;
+        trigger.await?;
+        assert_eq!(interrupted, Some(wire::End::Lost));
+    }
+
+    // 2. document.changed() interrupts immediately while modal depth > 0.
+    {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let _guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let (_receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let streams = Arc::new(streams::Streams::default());
+        let mut document = streams
+            .document(streams.page())
+            .map_err(|e| format!("{e:?}"))?;
+        let nav = Arc::clone(&streams);
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            nav.navigate();
+        });
+        let interrupted = timeout(interrupt_budget, async {
+            tokio::select! {
+                biased;
+                res = document.changed() => res.is_ok(),
+                _ = streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit) => false,
+            }
+        })
+        .await?;
+        trigger.await?;
+        assert!(interrupted);
+    }
+
+    // 3. cancel signal interrupts immediately while modal depth > 0.
+    {
+        let modal_tx = Arc::new(tokio::sync::watch::channel(0usize).0);
+        let mut modal_rx = modal_tx.subscribe();
+        let _guard = native::ModalGuard::enter_on(Arc::clone(&modal_tx));
+        let (_receipt_tx, mut receipt_rx) = tokio::sync::mpsc::channel(1);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = cancel_tx.send(());
+        });
+        let interrupted = timeout(interrupt_budget, async {
+            tokio::select! {
+                biased;
+                res = cancel_rx => res.is_ok(),
+                _ = streams::wait_receipt_with_modal_pause(&mut receipt_rx, &mut modal_rx, limit) => false,
+            }
+        })
+        .await?;
+        trigger.await?;
+        assert!(interrupted);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn d75_resolve_tool_approval_reply_budget_is_15s() {
+    let frame = ClientFrame::Command {
+        request_id: RequestId::new("req-d75-approval"),
+        command: CommandRequest::ResolveToolApproval {
+            session_id: SessionId::new("s-d75"),
+            approval_id: ToolApprovalId::new("ap-d75"),
+            resolution: ToolApprovalResolution::ApprovedOnce,
+            note: None,
+            host_approval_receipt_id: None,
+        },
+    };
+    assert_eq!(bridge::reply_budget(&frame), Duration::from_secs(15));
+    assert!(!bridge::execution(&frame));
+}
