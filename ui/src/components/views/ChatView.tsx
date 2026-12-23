@@ -156,7 +156,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const snapshot = activeSessionId ? snapshots[activeSessionId] : undefined
   const liveTurn = activeSessionId ? (liveTurns[activeSessionId] as LiveTurnViewModel | undefined) : undefined
-  const inlineError = activeSessionId ? sessionErrors[activeSessionId] : null
+  const rawInlineError = activeSessionId ? sessionErrors[activeSessionId] ?? null : null
   const draft = activeSessionId ? draftsBySession[activeSessionId] ?? '' : ''
   const pastedSnippets = useMemo(
     () => (activeSessionId ? pastedSnippetsBySession[activeSessionId] ?? [] : []),
@@ -216,6 +216,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (lastUserIdx < 0) return false
     return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
   }, [entries])
+  const inlineError =
+    rawInlineError &&
+    rawInlineError.turn_id &&
+    !hasUnansweredLastUser &&
+    rawInlineError.error.code !== 'unknown_side_effect_in_flight'
+      ? null
+      : rawInlineError
   const isTurnFailureError = Boolean(inlineError && (Boolean(inlineError.turn_id) || hasUnansweredLastUser))
   const canRetryLastTurn =
     Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser

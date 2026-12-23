@@ -126,7 +126,11 @@ export function RouteTargetCascader({
   )
   const activeModels = useMemo(() => (activeBackend ? normalizeBackendModels(activeBackend) : []), [activeBackend])
   const activeModelDesc: ModelDescriptor = useMemo(
-    () => activeModels.find((m) => m.id === modelId) ?? activeModels[0] ?? { id: modelId || 'default' },
+    () =>
+      activeModels.find((m) => m.id === modelId) ??
+      (modelId && modelId !== 'default'
+        ? { id: modelId }
+        : (activeModels[0] ?? { id: 'default' })),
     [activeModels, modelId],
   )
   const activeReasoningSpec = useMemo(
