@@ -164,7 +164,11 @@ function isVoiceTranscriptionResult(v: unknown): v is VoiceTranscriptionResult {
 
 function isExportArtifactResult(v: unknown): v is ExportArtifactResult {
   if (!isRecord(v)) return false
-  return typeof v.saved === 'boolean' && typeof v.byte_len === 'number'
+  return (
+    typeof v.saved === 'boolean' &&
+    typeof v.byte_len === 'number' &&
+    (v.file_name === undefined || v.file_name === null || typeof v.file_name === 'string')
+  )
 }
 
 const ARTIFACT_PREVIEW_URL_PREFIX = 'hex-artifact://localhost/'
@@ -1031,7 +1035,11 @@ export class TauriDesktopBridge {
           recovery_action: { kind: 'none' },
         })
       }
-      return { saved: res.saved, byte_len: res.byte_len }
+      const rawFileName = typeof res.file_name === 'string' ? res.file_name.trim() : ''
+      const fileName = rawFileName ? (rawFileName.split(/[\\/]/).pop()?.trim() ?? '') : ''
+      return fileName
+        ? { saved: res.saved, byte_len: res.byte_len, file_name: fileName }
+        : { saved: res.saved, byte_len: res.byte_len }
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

@@ -223,6 +223,33 @@ function applyMonotonicSnapshotPlans(
   return { snapshot, planVersionById: reconciled.planVersionById }
 }
 
+function hasAssistantAfterLastUser(snapshot: CanonicalSessionSnapshot | undefined): boolean {
+  const entries = snapshot?.entries
+  if (!entries || entries.length === 0) return false
+  let lastUserIdx = -1
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (entries[i].kind.kind === 'user_message') {
+      lastUserIdx = i
+      break
+    }
+  }
+  if (lastUserIdx < 0) return false
+  for (let i = lastUserIdx + 1; i < entries.length; i += 1) {
+    if (entries[i].kind.kind === 'assistant_message') return true
+  }
+  return false
+}
+
+function clearSessionError(
+  sessionErrors: Record<SessionId, SessionInlineError | null>,
+  sessionId: SessionId,
+): Record<SessionId, SessionInlineError | null> {
+  if (!(sessionId in sessionErrors)) return sessionErrors
+  const next = { ...sessionErrors }
+  delete next[sessionId]
+  return next
+}
+
 function isOverrideValidForSession(
   sessionId: SessionId,
   override: { backend_id: BackendId; model_id: string },
@@ -1125,7 +1152,10 @@ export const useAppStore = create<AppState>((set, get) => {
                     return { backends: next }
                   })
                   if (probeToastSettlementUntilMs > 0) {
-                    if (Date.now() <= probeToastSettlementUntilMs) {
+                    const hasLiveProbeToast = get().toasts.some(
+                      (t) => t.replaceKey === 'engines:probe-complete',
+                    )
+                    if (hasLiveProbeToast && Date.now() <= probeToastSettlementUntilMs) {
                       const { text, tone, summary } = formatEngineProbeToast(updatedBackends)
                       if (summary.probing === 0) {
                         probeToastSettlementUntilMs = 0
@@ -1884,6 +1914,7 @@ export const useAppStore = create<AppState>((set, get) => {
       void get().syncNotificationContext(sessionId)
     }
     const { client } = get()
+    const epoch = transportSessionEpoch
 
     // Unsubscribe previous session timeline before binding new one.
     if (subRegistry.sessionSub) {
@@ -1897,8 +1928,15 @@ export const useAppStore = create<AppState>((set, get) => {
         client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null }),
         get().hydrateSessionDraft(sessionId),
       ])
-      // Race isolation: drop stale load_session result if user already switched away.
-      if (token !== sessionLoadToken || get().activeSessionId !== sessionId) return
+      // Race isolation: drop stale load_session result if user already switched away or transport changed.
+      if (
+        token !== sessionLoadToken ||
+        transportSessionEpoch !== epoch ||
+        get().client !== client ||
+        get().activeSessionId !== sessionId
+      ) {
+        return
+      }
 
       if (res.op === 'session_loaded') {
         const snap = res.snapshot
@@ -1912,6 +1950,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return {
             snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
             planVersionById: mergedSnap.planVersionById,
+            sessionErrors: clearSessionError(s.sessionErrors, sessionId),
             cuaSnapshot: snap.active_cua ?? fromGlobal,
             permissionModeBySession: snap.summary.permission_mode
               ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
@@ -1925,11 +1964,13 @@ export const useAppStore = create<AppState>((set, get) => {
           { kind: 'session_timeline', session_id: sessionId },
           {
             onEvent: (payload) => {
+              if (transportSessionEpoch !== epoch || get().client !== client) return
               if (payload.channel === 'session_delta') {
                 get().applyStreamDelta(payload.delta)
               }
             },
             onError: (error) => {
+              if (transportSessionEpoch !== epoch || get().client !== client) return
               set((s) => ({
                 sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
               }))
@@ -1937,14 +1978,14 @@ export const useAppStore = create<AppState>((set, get) => {
           },
           { sinceSeq: null },
         )
-        if (token !== sessionLoadToken) {
+        if (token !== sessionLoadToken || transportSessionEpoch !== epoch || get().client !== client) {
           await handle.unsubscribe().catch(() => {})
           return
         }
         subRegistry.sessionSub = handle
       }
     } catch (err) {
-      if (token !== sessionLoadToken) return
+      if (token !== sessionLoadToken || transportSessionEpoch !== epoch || get().client !== client) return
       set((s) => ({
         sessionErrors: {
           ...s.sessionErrors,
@@ -2594,13 +2635,15 @@ export const useAppStore = create<AppState>((set, get) => {
           const sessions = s.sessions.map((x) =>
             x.session_id === sessionId ? { ...x, is_running: false } : x,
           )
+          const nextSessionErrors = clearSessionError(s.sessionErrors, sessionId)
           if (blockedByInFlightDispatch) {
             const nextLive = { ...s.liveTurns }
             delete nextLive[sessionId]
-            return { liveTurns: nextLive, sessions }
+            return { liveTurns: nextLive, sessions, sessionErrors: nextSessionErrors }
           }
           return {
             sessions,
+            sessionErrors: nextSessionErrors,
             ...(activeLive
               ? {
                   liveTurns: {
@@ -2652,6 +2695,11 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_failed': {
+        const currentState = get()
+        const isLiveMatchingTurn = currentState.liveTurns[sessionId]?.turn_id === delta.turn_id
+        if (!isLiveMatchingTurn && hasAssistantAfterLastUser(currentState.snapshots[sessionId])) {
+          break
+        }
         get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
@@ -2665,6 +2713,14 @@ export const useAppStore = create<AppState>((set, get) => {
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
           }
         })
+        const expectedClient = get().client
+        const expectedEpoch = transportSessionEpoch
+        void Promise.resolve()
+          .then(() => {
+            if (get().client !== expectedClient || transportSessionEpoch !== expectedEpoch) return undefined
+            return get().refreshSessionSnapshot(sessionId)
+          })
+          .catch(() => {})
         break
       }
 
@@ -3806,6 +3862,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
   dismissToast: (id) => {
     clearToastTimers(id)
+    const dismissed = get().toasts.find((x) => x.id === id)
+    if (dismissed?.replaceKey === 'engines:probe-complete') {
+      probeToastSettlementUntilMs = 0
+    }
     set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }))
   },
 

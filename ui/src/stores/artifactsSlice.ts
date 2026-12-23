@@ -8,6 +8,7 @@ import {
   ProtocolErrorException,
   type ArtifactExportEncoding,
   type ArtifactExportKind,
+  type ExportArtifactResult,
 } from '@/transport'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
@@ -181,7 +182,8 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
         try {
           const res = await client.exportArtifact({ kind, filenameSuggested, content, encoding })
           if (res.saved) {
-            get().pushToast({ tone: 'ok', text: i18n.t('artifacts.exportSuccess', { filename: filenameSuggested }) })
+            const savedFilename = res.file_name?.trim() || filenameSuggested
+            get().pushToast({ tone: 'ok', text: i18n.t('artifacts.exportSuccess', { filename: savedFilename }) })
           }
           return res.saved
         } catch (err) {
@@ -194,11 +196,13 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
       }
 
       // Demo / Web mode: notify demo handler if present and trigger browser Blob download with immediate revoke.
+      let demoRes: ExportArtifactResult | undefined
       try {
-        await client.exportArtifact?.({ kind, filenameSuggested, content, encoding })
+        demoRes = await client.exportArtifact?.({ kind, filenameSuggested, content, encoding })
       } catch {
         // ignore optional demo recorder error
       }
+      const savedFilename = demoRes?.file_name?.trim() || filenameSuggested
       if (typeof document !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
         const mime = MIME_BY_EXPORT_KIND[kind]
         const blobPart: BlobPart = encoding === 'base64' ? base64ToUint8Array(content) : content
@@ -207,7 +211,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
         try {
           const a = document.createElement('a')
           a.href = url
-          a.download = filenameSuggested
+          a.download = savedFilename
           a.style.display = 'none'
           document.body.appendChild(a)
           a.click()
@@ -216,7 +220,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
           URL.revokeObjectURL(url)
         }
       }
-      get().pushToast({ tone: 'ok', text: i18n.t('artifacts.exportSuccess', { filename: filenameSuggested }) })
+      get().pushToast({ tone: 'ok', text: i18n.t('artifacts.exportSuccess', { filename: savedFilename }) })
       return true
     },
 

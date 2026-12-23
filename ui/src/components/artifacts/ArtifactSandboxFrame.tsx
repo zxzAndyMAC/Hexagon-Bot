@@ -83,6 +83,7 @@ export function ArtifactSandboxFrame({
   const [sandboxSession, setSandboxSession] = useState<SandboxSession | null>(null)
   const [destroyedSrc, setDestroyedSrc] = useState<string | null>(null)
   const [frameHeight, setFrameHeight] = useState(420)
+  const [hasExplicitResize, setHasExplicitResize] = useState(false)
   const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null)
   const [openingExternal, setOpeningExternal] = useState(false)
 
@@ -116,6 +117,10 @@ export function ArtifactSandboxFrame({
   // Depends ONLY on [content, revision, client] so theme_sync NEVER rebuilds/restages or reloads the iframe.
   useEffect(() => {
     let cancelled = false
+    if (pendingHeightTimerRef.current) {
+      clearTimeout(pendingHeightTimerRef.current)
+      pendingHeightTimerRef.current = null
+    }
     const loadCountsBySrc = loadCountsBySrcRef.current
     const token = generateChannelToken()
     const initialTheme = readHostThemeTokens()
@@ -160,6 +165,7 @@ export function ArtifactSandboxFrame({
           setPendingExternalUrl(null)
           setOpeningExternal(false)
           setDestroyedSrc(null)
+          setHasExplicitResize(false)
           setFrameHeight(420)
           setSandboxSession(nextSession)
         })
@@ -206,6 +212,7 @@ export function ArtifactSandboxFrame({
       setPendingExternalUrl(null)
       setOpeningExternal(false)
       setDestroyedSrc(null)
+      setHasExplicitResize(false)
       setFrameHeight(420)
       setSandboxSession(nextSession)
     })
@@ -270,12 +277,14 @@ export function ArtifactSandboxFrame({
         const elapsed = now - lastHeightUpdateRef.current
         if (elapsed >= ARTIFACT_HEIGHT_THROTTLE_MS) {
           lastHeightUpdateRef.current = now
+          setHasExplicitResize(true)
           setFrameHeight(clamped)
         } else {
           if (pendingHeightTimerRef.current) clearTimeout(pendingHeightTimerRef.current)
           pendingHeightTimerRef.current = setTimeout(() => {
             pendingHeightTimerRef.current = null
             lastHeightUpdateRef.current = Date.now()
+            setHasExplicitResize(true)
             setFrameHeight(clamped)
           }, ARTIFACT_HEIGHT_THROTTLE_MS - elapsed)
         }
@@ -374,7 +383,8 @@ export function ArtifactSandboxFrame({
     >
       <div
         className={[
-          'min-h-[120px] overflow-hidden rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] ring-1 ring-line transition-[width] duration-150',
+          'flex flex-col min-h-[120px] overflow-hidden rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] ring-1 ring-line transition-[width] duration-150',
+          hasExplicitResize ? 'h-fit shrink-0' : 'h-full',
           viewportMode === 'mobile' ? 'w-[390px] max-w-full' : 'w-full',
           isResizing ? 'pointer-events-none' : '',
         ].join(' ')}
@@ -392,6 +402,7 @@ export function ArtifactSandboxFrame({
             style={{ height: `${frameHeight}px` }}
             className={[
               'block w-full border-0 bg-surface',
+              hasExplicitResize ? '' : 'min-h-0 flex-1',
               isResizing ? 'pointer-events-none' : '',
             ].join(' ')}
           />

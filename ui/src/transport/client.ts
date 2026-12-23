@@ -444,6 +444,7 @@ export interface ExportArtifactArgs {
 export interface ExportArtifactResult {
   saved: boolean
   byte_len: SafeU64
+  file_name?: string
 }
 
 /** D68-UI / INV-D68-03 bounded read-only local preview result (`hex_read_local_preview_file`). */

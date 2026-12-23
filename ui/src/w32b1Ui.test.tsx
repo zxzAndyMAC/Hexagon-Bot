@@ -441,8 +441,30 @@ describe('W32B1-UI: B1 InlineError Retry Routing & Inline Edit Draft Retention',
 
     // 1. Turn failure (with turn_id + retryable: true): renders 1 [data-retry-last-turn-btn] and clicking dispatches retry_last_turn
     demo.w32b.markSessionFailed('sess-demo-repo', false)
+    const completedRepoSnap = useAppStore.getState().snapshots['sess-demo-repo']!
     await act(async () => {
-      useAppStore.setState({
+      useAppStore.setState((s) => ({
+        snapshots: {
+          ...s.snapshots,
+          'sess-demo-repo': {
+            ...completedRepoSnap,
+            head_seq: completedRepoSnap.head_seq + 1,
+            entries: [
+              ...completedRepoSnap.entries,
+              {
+                seq: completedRepoSnap.head_seq + 1,
+                session_id: 'sess-demo-repo',
+                timestamp_ms: Date.now(),
+                kind: {
+                  kind: 'user_message',
+                  text: 'Retryable failed turn prompt',
+                  attachments: [],
+                  mentions: [],
+                },
+              },
+            ],
+          },
+        },
         sessionErrors: {
           'sess-demo-repo': {
             session_id: 'sess-demo-repo',
@@ -450,7 +472,7 @@ describe('W32B1-UI: B1 InlineError Retry Routing & Inline Edit Draft Retention',
             error: { code: 'rate_limited', message: 'Rate limited', retryable: true, recovery_action: { kind: 'none' } },
           },
         },
-      })
+      }))
     })
     const turnErrBox = document.querySelector('[data-slot="session-inline-error"]')!
     expect(turnErrBox.querySelectorAll('[data-retry-last-turn-btn]').length).toBe(1)
@@ -480,15 +502,19 @@ describe('W32B1-UI: B1 InlineError Retry Routing & Inline Edit Draft Retention',
     // 3. Pre-send failure (completed session, no turn_id, retryable: true + restored draft): renders 1 non-turn retry button dispatching send_message (NOT retry_last_turn)
     cmdSpy.mockClear()
     await act(async () => {
-      useAppStore.setState({
-        draftsBySession: { ...useAppStore.getState().draftsBySession, 'sess-demo-repo': 'Resend restored draft' },
+      useAppStore.setState((s) => ({
+        snapshots: {
+          ...s.snapshots,
+          'sess-demo-repo': completedRepoSnap,
+        },
+        draftsBySession: { ...s.draftsBySession, 'sess-demo-repo': 'Resend restored draft' },
         sessionErrors: {
           'sess-demo-repo': {
             session_id: 'sess-demo-repo',
             error: { code: 'backend_unavailable', message: 'Transient send failure', retryable: true, recovery_action: { kind: 'retry' } },
           },
         },
-      })
+      }))
     })
     const preSendBox = document.querySelector('[data-slot="session-inline-error"]')!
     expect(preSendBox.querySelectorAll('[data-retry-last-turn-btn]').length).toBe(0)
