@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+mod artifact_preview;
 mod audio;
 mod bridge;
 mod composer;
@@ -93,6 +94,7 @@ struct Desktop {
     commands: Arc<Semaphore>,
     emergencies: Arc<Semaphore>,
     prepared_upgrade: std::sync::Mutex<Option<(u64, SafeU64, upgrade_launcher::PreparedUpgrade)>>,
+    artifact_previews: artifact_preview::ArtifactPreviewStore,
 }
 
 fn busy() -> ProtocolError {
@@ -125,6 +127,7 @@ impl Desktop {
             commands: Arc::new(Semaphore::new(8)),
             emergencies: Arc::new(Semaphore::new(1)),
             prepared_upgrade: std::sync::Mutex::new(None),
+            artifact_previews: Default::default(),
         }
     }
 
@@ -580,9 +583,29 @@ fn reveal(app: &AppHandle, focus: bool) {
 
 fn main() -> tauri::Result<()> {
     let app = tauri::Builder::default()
+        .register_uri_scheme_protocol(artifact_preview::SCHEME, |ctx, req| {
+            let mut dest_iter = req.headers().get_all("sec-fetch-dest").iter();
+            let sec_fetch_dest = dest_iter.next().map(|v| {
+                if dest_iter.next().is_some() {
+                    ""
+                } else {
+                    v.to_str().unwrap_or_default()
+                }
+            });
+            match ctx.app_handle().try_state::<Desktop>() {
+                Some(state) => {
+                    state
+                        .artifact_previews
+                        .build_response(req.method(), req.uri(), sec_fetch_dest)
+                }
+                None => artifact_preview::status_response(tauri::http::StatusCode::NOT_FOUND),
+            }
+        })
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("main-origin")
-                .on_navigation(trust::navigation)
+                .on_navigation(|view, url| {
+                    trust::navigation(view, url) || trust::artifact_frame(view, url)
+                })
                 .build(),
         )
         .invoke_handler(invoke::handler())
@@ -615,6 +638,7 @@ fn main() -> tauri::Result<()> {
                     state.voice.clear_inflight();
                     state.guide.close_all();
                     state.clear_prepared_upgrade();
+                    state.artifact_previews.clear();
                     if state.navigate() {
                         #[cfg(target_os = "macos")]
                         native::Native::retire_targets();
@@ -645,6 +669,7 @@ fn main() -> tauri::Result<()> {
             state.voice.stop_downlink();
             state.voice.clear_inflight();
             state.guide.close_all();
+            state.artifact_previews.clear();
             state.host.begin_close();
             state.shortcut.release(app);
             tauri::async_runtime::block_on(async {

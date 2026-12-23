@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
-use tauri::{Url, Webview};
+use tauri::{Manager, Url, Webview};
 
 pub const EMBEDDED: bool = cfg!(feature = "custom-protocol");
 
@@ -31,6 +31,21 @@ pub fn navigation(view: &Webview, url: &Url) -> bool {
 
 pub fn trusted(view: &Webview) -> bool {
     view.url().is_ok_and(|url| navigation(view, &url))
+}
+
+pub(crate) fn artifact_frame_url(
+    store: &crate::artifact_preview::ArtifactPreviewStore,
+    url: &Url,
+) -> bool {
+    crate::artifact_preview::extract_token(url).is_some_and(|token| store.contains_token(token))
+}
+
+pub(crate) fn artifact_frame(view: &Webview, url: &Url) -> bool {
+    view.label() == "main"
+        && trusted(view)
+        && view
+            .try_state::<crate::Desktop>()
+            .is_some_and(|state| artifact_frame_url(&state.artifact_previews, url))
 }
 
 #[derive(PartialEq, Eq)]
