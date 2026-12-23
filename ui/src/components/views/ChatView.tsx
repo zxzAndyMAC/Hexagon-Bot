@@ -210,15 +210,19 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       ? highlightedMessageSeq.seq
       : null
 
-  const { scrollRef, showScrollButton, hasNewContent, onScroll, scrollToBottom, pinToBottom, cancelPin } =
-    useStickToBottom([
+  const { scrollRef, showScrollButton, hasNewContent, onScroll, onWheel, scrollToBottom, pinToBottom, cancelPin } =
+    useStickToBottom(
+      [
+        activeSessionId,
+        sendSeq,
+        entries.length,
+        liveTurn?.text.length ?? 0,
+        liveTurn?.reasoning.length ?? 0,
+        liveTurn?.tool_receipts.length ?? 0,
+      ],
+      48,
       activeSessionId,
-      sendSeq,
-      entries.length,
-      liveTurn?.text.length ?? 0,
-      liveTurn?.reasoning.length ?? 0,
-      liveTurn?.tool_receipts.length ?? 0,
-    ])
+    )
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -647,7 +651,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             paneCount > 1 && focusedPaneIndex === 0 ? 'ring-1 ring-inset ring-[var(--accent)]/40' : '',
           ].join(' ')}
         >
-          <div ref={scrollRef} onScroll={onScroll} onWheel={cancelPin} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="flex-1 overflow-y-auto px-6 pt-6 pb-14" style={{ scrollPaddingBottom: 180 }}>
+          <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="min-h-0 flex-1 overflow-y-auto px-6 pt-6 pb-14 [overflow-anchor:none]" style={{ scrollPaddingBottom: 180, overflowAnchor: 'none' }}>
             <div className={isColdStart ? 'mx-auto flex min-h-full w-full flex-col justify-center gap-4' : 'mx-auto flex w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
               {isColdStart ? (
                 <ChatWelcomeState workspaceBound={workspace.kind !== 'unbound'} starters={starters} onPickStarter={(chip) => void handleSend(chip)} />
@@ -682,7 +686,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               )}
 
               {proposedPlans.length > 0 && activeSessionId && (
-                <div data-slot="chat-proposed-plans" className="mt-2 flex flex-col gap-2">
+                <div data-slot="chat-proposed-plans" className="mt-2 flex w-full flex-col gap-2">
                   {proposedPlans.map((plan) => (
                     <ProposedPlanCard
                       key={plan.plan_id}
@@ -716,7 +720,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 })()}
 
               {inlineError && (
-                <div className="mt-4">
+                <div className="mt-4 w-full">
                   <StructuredErrorCard
                     slotName="session-inline-error"
                     model={parseStructuredChatError({
@@ -752,7 +756,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               {canRetryLastTurn && !inlineError && activeSessionId && (
                 <div
                   data-slot="retry-last-turn-bar"
-                  className="mt-4 flex items-center justify-between gap-2 rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                  className="mt-4 flex w-full items-center justify-between gap-2 rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
                 >
                   <span>{t('chat.retryLastTurnHint')}</span>
                   <Button

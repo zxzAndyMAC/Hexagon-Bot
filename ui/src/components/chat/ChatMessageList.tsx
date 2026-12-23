@@ -1,8 +1,10 @@
-// P0-6 + P0-10 Virtualized ChatMessageList powered by `react-virtuoso`.
-// Preserves D33 cross-speaker (24px / mt-6) vs same-speaker (6px / mt-1.5) turn spacing,
-// supports dynamic heights, streaming stick-to-bottom with calm jump-to-bottom pill,
-// jump-to-anchor (`scrollToIndex`), and smooth 500+ message rendering.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+// P0-6 + P0-10 + D67 ChatMessageList:
+// - Normal-sized sessions (entries.length <= CHAT_VIRTUALIZE_THRESHOLD): pure native flex-col normal flow
+//   so horizontal overlap, chronological inversion, error-card occlusion, and estimateSize jitter are impossible.
+// - Very long sessions (> CHAT_VIRTUALIZE_THRESHOLD): react-virtuoso with zero external margins (padding-top inside
+//   flow-root BFC wrappers) and a stable module-level Footer component + context prop for LiveTurnMessageItem
+//   so virtualized items never collapse margins, overflow, invert, or remount during streaming text_delta updates.
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowDown } from 'lucide-react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
@@ -30,12 +32,73 @@ export interface LiveTurnViewModel {
   text: string
 }
 
+/** Sessions at or below this entry count render in pure normal-flow flex column for exact geometry. */
+export const CHAT_VIRTUALIZE_THRESHOLD = 150
 const VIRTUAL_INITIAL_ITEM_CAP = 50
+const AT_BOTTOM_THRESHOLD_PX = 48
+
+interface VirtuosoListContext {
+  visibleLiveTurn: LiveTurnViewModel | undefined
+  hasEntries: boolean
+  sessionId: SessionId | null
+  isGroupChat: boolean
+  switched: boolean
+  bots: Bot[]
+  resolveBotAvatar: (botId: string, hash?: string | null) => CustomAvatarMeta | undefined
+  backendDisplayName: (backendId: string) => string
+  forcedExpandedCalls: Record<string, boolean>
+  highlightedCallId: string | null
+  resolvingToolApprovalId: string | null
+  onOpenFile?: (path: string, line?: number) => void
+  onResolveApproval?: (args: {
+    sessionId: SessionId
+    approvalId: string
+    resolution: ToolApprovalResolution
+    requiresHostReceipt: boolean
+  }) => Promise<unknown>
+}
+
+// Stable module-level Footer component (never inline!) so react-virtuoso updates context in place
+// without unmounting/remounting LiveTurnMessageItem on streaming text_delta ticks.
+function VirtuosoLiveTurnFooter({ context }: { context?: VirtuosoListContext }) {
+  if (!context?.visibleLiveTurn) return null
+  return (
+    <div className="w-full flow-root" data-slot="live-turn-row">
+      <LiveTurnMessageItem
+        liveTurn={context.visibleLiveTurn}
+        sessionId={context.sessionId}
+        isGroupChat={context.isGroupChat}
+        switched={context.switched}
+        spacingClass={context.hasEntries ? 'pt-6' : ''}
+        bots={context.bots}
+        resolveBotAvatar={context.resolveBotAvatar}
+        backendDisplayName={context.backendDisplayName}
+        forcedExpandedCalls={context.forcedExpandedCalls}
+        highlightedCallId={context.highlightedCallId}
+        resolvingToolApprovalId={context.resolvingToolApprovalId}
+        onOpenFile={context.onOpenFile}
+        onResolveApproval={context.onResolveApproval}
+      />
+    </div>
+  )
+}
+
+const VIRTUOSO_COMPONENTS = {
+  Footer: VirtuosoLiveTurnFooter,
+}
 
 function speakerKeyForEntry(entry: TimelineEntry): string | null {
   if (entry.kind.kind === 'user_message') return 'user'
   if (entry.kind.kind === 'assistant_message') return `bot:${entry.kind.bot_id}`
   return null
+}
+
+function advanceScrollElementToBottom(el: HTMLElement | undefined) {
+  if (!el) return
+  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
+  if (maxScrollTop - el.scrollTop > 1) {
+    el.scrollTop = el.scrollHeight
+  }
 }
 
 function findScrollParent(node: HTMLElement | null): HTMLElement | undefined {
@@ -97,13 +160,30 @@ export function ChatMessageList({
   const { t } = useTranslation()
   const listRef = useRef<HTMLDivElement | null>(null)
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
-  const [scrollParent, setScrollParent] = useState<HTMLElement | undefined>(undefined)
+  const scrollParentRef = useRef<HTMLElement | undefined>(undefined)
+  const isAtBottomRef = useRef(true)
+  const userScrolledUpRef = useRef(false)
+  const prevScrollTopRef = useRef(0)
+  const prevSessionIdRef = useRef<SessionId | null>(sessionId)
+  const [scrollHost, setScrollHost] = useState<{ resolved: boolean; el: HTMLElement | undefined }>({
+    resolved: false,
+    el: undefined,
+  })
   const [isAtBottom, setIsAtBottom] = useState(true)
   const isTestDom = typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)
 
+  const scrollParent = scrollHost.el
+  const isVirtualized = entries.length > CHAT_VIRTUALIZE_THRESHOLD
+  const hostProvidesScrollPill = Boolean(scrollParent?.matches('[data-slot="chat-scroll-region"]'))
+
   const handleListRef = useCallback((node: HTMLDivElement | null) => {
     listRef.current = node
-    setScrollParent(findScrollParent(node))
+    if (!node) return
+    const parent = findScrollParent(node)
+    scrollParentRef.current = parent
+    setScrollHost((prev) =>
+      prev.resolved && prev.el === parent ? prev : { resolved: true, el: parent },
+    )
   }, [])
 
   const isLiveTurnPersisted = useMemo(
@@ -119,25 +199,93 @@ export function ChatMessageList({
   const liveTurnReasoning = visibleLiveTurn?.reasoning
   const liveTurnReceiptsLen = visibleLiveTurn?.tool_receipts.length ?? 0
 
+  // Standalone scroll containers (e.g. SplitChatPane without ChatView's useStickToBottom) track
+  // at-bottom state directly with directional upward-wheel protection and zero smooth-scroll loops.
   useEffect(() => {
-    if (!hasLiveTurn || !isAtBottom || !scrollParent) return
-    scrollParent.scrollTo?.({ top: scrollParent.scrollHeight, behavior: 'smooth' })
-  }, [hasLiveTurn, liveTurnText, liveTurnReasoning, liveTurnReceiptsLen, isAtBottom, scrollParent])
+    if (!scrollParent || hostProvidesScrollPill) return
+    prevScrollTopRef.current = scrollParent.scrollTop
+    const syncAtBottom = () => {
+      const distance = scrollParent.scrollHeight - scrollParent.scrollTop - scrollParent.clientHeight
+      if (userScrolledUpRef.current) {
+        const scrolledDownToBottom =
+          scrollParent.scrollTop > prevScrollTopRef.current && distance <= AT_BOTTOM_THRESHOLD_PX
+        const notScrollable = scrollParent.scrollHeight <= scrollParent.clientHeight + 1
+        const reachedExactBottom =
+          notScrollable || (distance <= 2 && scrollParent.scrollTop >= prevScrollTopRef.current)
+        if (scrolledDownToBottom || reachedExactBottom) {
+          userScrolledUpRef.current = false
+          isAtBottomRef.current = true
+          setIsAtBottom(true)
+        } else {
+          isAtBottomRef.current = false
+          setIsAtBottom(false)
+        }
+        prevScrollTopRef.current = scrollParent.scrollTop
+        return
+      }
+      const near = distance <= AT_BOTTOM_THRESHOLD_PX
+      isAtBottomRef.current = near
+      setIsAtBottom(near)
+      prevScrollTopRef.current = scrollParent.scrollTop
+    }
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0 && scrollParent.scrollHeight > scrollParent.clientHeight + 1) {
+        prevScrollTopRef.current = scrollParent.scrollTop
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        setIsAtBottom(false)
+      }
+    }
+    syncAtBottom()
+    scrollParent.addEventListener('scroll', syncAtBottom, { passive: true })
+    scrollParent.addEventListener('wheel', handleWheel, { passive: true })
+    return () => {
+      scrollParent.removeEventListener('scroll', syncAtBottom)
+      scrollParent.removeEventListener('wheel', handleWheel)
+    }
+  }, [scrollParent, hostProvidesScrollPill])
 
-  // Jump-to-anchor via Virtuoso scrollToIndex with DOM fallback for highlight sync.
+  useLayoutEffect(() => {
+    const sessionChanged = !Object.is(prevSessionIdRef.current, sessionId)
+    prevSessionIdRef.current = sessionId
+    if (sessionChanged) {
+      userScrolledUpRef.current = false
+      isAtBottomRef.current = true
+      setIsAtBottom(true)
+    }
+    if (hostProvidesScrollPill || !isAtBottomRef.current) return
+    advanceScrollElementToBottom(scrollParentRef.current)
+    if (scrollParentRef.current) {
+      prevScrollTopRef.current = scrollParentRef.current.scrollTop
+    }
+  }, [
+    sessionId,
+    hostProvidesScrollPill,
+    scrollParent,
+    entries.length,
+    hasLiveTurn,
+    liveTurnText,
+    liveTurnReasoning,
+    liveTurnReceiptsLen,
+  ])
+
+  // Jump-to-anchor via Virtuoso scrollToIndex (when virtualized) with DOM fallback for normal flow.
   useEffect(() => {
     if (highlightedSeq == null) return
-    const targetIdx = entries.findIndex((e) => e.seq === highlightedSeq)
-    if (targetIdx >= 0) {
-      virtuosoRef.current?.scrollToIndex({
-        index: targetIdx,
-        align: 'center',
-        behavior: 'smooth',
-      })
+    if (isVirtualized) {
+      const targetIdx = entries.findIndex((e) => e.seq === highlightedSeq)
+      if (targetIdx >= 0) {
+        virtuosoRef.current?.scrollToIndex({
+          index: targetIdx,
+          align: 'center',
+          behavior: 'auto',
+        })
+        return
+      }
     }
     const target = listRef.current?.querySelector<HTMLElement>(`[data-entry-seq="${highlightedSeq}"]`)
     target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-  }, [highlightedSeq, entries])
+  }, [highlightedSeq, entries, isVirtualized])
 
   const switchoverTurnIds = useMemo(() => {
     const ids = new Set<string>()
@@ -187,36 +335,40 @@ export function ChatMessageList({
 
       const spacingKind: 'first' | 'same' | 'cross' =
         idx === 0 ? 'first' : isSameSpeaker ? 'same' : 'cross'
-      const spacingClass = idx === 0 ? '' : isSameSpeaker ? 'mt-1.5' : 'mt-6'
+      // Padding-based spacing inside a flow-root BFC guarantees zero margin collapse so
+      // Virtuoso's measured offsetHeight matches the true rendered row box to the pixel.
+      const rowPaddingClass = idx === 0 ? '' : isSameSpeaker ? 'pt-1.5' : 'pt-6'
       const switched =
         entry.kind.kind === 'assistant_message' &&
         (switchoverTurnIds.has(entry.kind.turn_id) || entry.kind.attempt_epoch > 1)
 
       return (
-        <ChatMessageItem
-          entry={entry}
-          sessionId={sessionId}
-          isGroupChat={isGroupChat}
-          isGroupedContinuation={isGroupedContinuation}
-          spacingClass={spacingClass}
-          spacingKind={spacingKind}
-          retryPrompt={retryPrompts[idx] ?? null}
-          liveTurnActive={Boolean(visibleLiveTurn)}
-          switched={switched}
-          bots={bots}
-          resolveBotAvatar={resolveBotAvatar}
-          backendDisplayName={backendDisplayName}
-          forcedExpandedCalls={forcedExpandedCalls}
-          highlightedCallId={highlightedCallId}
-          isHighlighted={highlightedSeq === entry.seq}
-          resolvingToolApprovalId={resolvingToolApprovalId}
-          onReply={onReply}
-          onRetry={onRetry}
-          onEditAndRegenerate={onEditAndRegenerate}
-          onForkFromHere={onForkFromHere}
-          onOpenFile={onOpenFile}
-          onResolveApproval={onResolveApproval}
-        />
+        <div className={`w-full flow-root ${rowPaddingClass}`}>
+          <ChatMessageItem
+            entry={entry}
+            sessionId={sessionId}
+            isGroupChat={isGroupChat}
+            isGroupedContinuation={isGroupedContinuation}
+            spacingClass=""
+            spacingKind={spacingKind}
+            retryPrompt={retryPrompts[idx] ?? null}
+            liveTurnActive={hasLiveTurn}
+            switched={switched}
+            bots={bots}
+            resolveBotAvatar={resolveBotAvatar}
+            backendDisplayName={backendDisplayName}
+            forcedExpandedCalls={forcedExpandedCalls}
+            highlightedCallId={highlightedCallId}
+            isHighlighted={highlightedSeq === entry.seq}
+            resolvingToolApprovalId={resolvingToolApprovalId}
+            onReply={onReply}
+            onRetry={onRetry}
+            onEditAndRegenerate={onEditAndRegenerate}
+            onForkFromHere={onForkFromHere}
+            onOpenFile={onOpenFile}
+            onResolveApproval={onResolveApproval}
+          />
+        </div>
       )
     },
     [
@@ -225,7 +377,7 @@ export function ChatMessageList({
       retryPrompts,
       sessionId,
       isGroupChat,
-      visibleLiveTurn,
+      hasLiveTurn,
       bots,
       resolveBotAvatar,
       backendDisplayName,
@@ -242,60 +394,129 @@ export function ChatMessageList({
     ],
   )
 
+  const liveTurnSwitched = Boolean(
+    visibleLiveTurn &&
+      (visibleLiveTurn.attempt_epoch > 1 || switchoverTurnIds.has(visibleLiveTurn.turn_id)),
+  )
+
+  const virtuosoContext = useMemo<VirtuosoListContext>(
+    () => ({
+      visibleLiveTurn,
+      hasEntries: entries.length > 0,
+      sessionId,
+      isGroupChat,
+      switched: liveTurnSwitched,
+      bots,
+      resolveBotAvatar,
+      backendDisplayName,
+      forcedExpandedCalls,
+      highlightedCallId,
+      resolvingToolApprovalId,
+      onOpenFile,
+      onResolveApproval,
+    }),
+    [
+      visibleLiveTurn,
+      entries.length,
+      sessionId,
+      isGroupChat,
+      liveTurnSwitched,
+      bots,
+      resolveBotAvatar,
+      backendDisplayName,
+      forcedExpandedCalls,
+      highlightedCallId,
+      resolvingToolApprovalId,
+      onOpenFile,
+      onResolveApproval,
+    ],
+  )
+
+  const handleVirtuosoAtBottomChange = useCallback(
+    (atBottom: boolean) => {
+      if (hostProvidesScrollPill) return
+      if (userScrolledUpRef.current && atBottom) return
+      isAtBottomRef.current = atBottom
+      setIsAtBottom(atBottom)
+    },
+    [hostProvidesScrollPill],
+  )
+
   const handleJumpToBottom = () => {
-    if (entries.length === 0) return
-    virtuosoRef.current?.scrollToIndex({
-      index: entries.length - 1,
-      align: 'end',
-      behavior: 'smooth',
-    })
+    userScrolledUpRef.current = false
+    isAtBottomRef.current = true
     setIsAtBottom(true)
+    if (isVirtualized && entries.length > 0) {
+      virtuosoRef.current?.scrollToIndex({
+        index: entries.length - 1,
+        align: 'end',
+        behavior: 'auto',
+      })
+    }
+    advanceScrollElementToBottom(scrollParentRef.current)
+    if (scrollParentRef.current) {
+      prevScrollTopRef.current = scrollParentRef.current.scrollTop
+    }
   }
 
   const initialItemCount = Math.min(entries.length, VIRTUAL_INITIAL_ITEM_CAP)
-  const hostProvidesScrollPill = Boolean(scrollParent?.matches('[data-slot="chat-scroll-region"]'))
 
   return (
     <div
       ref={handleListRef}
-      className="relative flex w-full flex-col"
+      className="relative flex w-full flex-col [overflow-anchor:none]"
+      style={{ overflowAnchor: 'none' }}
       data-slot="chat-message-list"
-      data-virtualized="true"
+      data-virtualized={isVirtualized ? 'true' : 'false'}
       data-total-items={entries.length}
     >
-      {entries.length > 0 && (
-        <Virtuoso
-          key={isTestDom ? `test-${sessionId ?? ''}-${initialItemCount}` : `virt-${sessionId ?? ''}`}
-          ref={virtuosoRef}
-          data={entries}
-          customScrollParent={scrollParent}
-          useWindowScroll={false}
-          initialItemCount={initialItemCount}
-          computeItemKey={computeItemKey}
-          itemContent={renderItem}
-          followOutput={(atBottom) => (atBottom ? 'smooth' : false)}
-          atBottomStateChange={setIsAtBottom}
-          atBottomThreshold={48}
-          increaseViewportBy={{ top: 320, bottom: 320 }}
-          style={scrollParent ? undefined : { height: '100%', minHeight: 240 }}
-        />
-      )}
-
-      {visibleLiveTurn && (
-        <LiveTurnMessageItem
-          liveTurn={visibleLiveTurn}
-          sessionId={sessionId}
-          isGroupChat={isGroupChat}
-          switched={visibleLiveTurn.attempt_epoch > 1 || switchoverTurnIds.has(visibleLiveTurn.turn_id)}
-          bots={bots}
-          resolveBotAvatar={resolveBotAvatar}
-          backendDisplayName={backendDisplayName}
-          forcedExpandedCalls={forcedExpandedCalls}
-          highlightedCallId={highlightedCallId}
-          resolvingToolApprovalId={resolvingToolApprovalId}
-          onOpenFile={onOpenFile}
-          onResolveApproval={onResolveApproval}
-        />
+      {isVirtualized ? (
+        scrollHost.resolved && (
+          <Virtuoso
+            key={isTestDom ? `test-${sessionId ?? ''}-${initialItemCount}` : `virt-${sessionId ?? ''}`}
+            ref={virtuosoRef}
+            data={entries}
+            context={virtuosoContext}
+            components={VIRTUOSO_COMPONENTS}
+            customScrollParent={scrollParent}
+            useWindowScroll={false}
+            initialItemCount={initialItemCount}
+            computeItemKey={computeItemKey}
+            itemContent={renderItem}
+            followOutput={false}
+            atBottomStateChange={handleVirtuosoAtBottomChange}
+            atBottomThreshold={AT_BOTTOM_THRESHOLD_PX}
+            increaseViewportBy={{ top: 320, bottom: 320 }}
+            style={scrollParent ? undefined : { height: '100%', minHeight: 240 }}
+          />
+        )
+      ) : (
+        <>
+          {entries.map((entry, idx) => (
+            <div key={computeItemKey(idx, entry)} className="w-full">
+              {renderItem(idx, entry)}
+            </div>
+          ))}
+          {visibleLiveTurn && (
+            <div className="w-full flow-root" data-slot="live-turn-row">
+              <LiveTurnMessageItem
+                liveTurn={visibleLiveTurn}
+                sessionId={sessionId}
+                isGroupChat={isGroupChat}
+                switched={liveTurnSwitched}
+                spacingClass={entries.length > 0 ? 'pt-6' : ''}
+                bots={bots}
+                resolveBotAvatar={resolveBotAvatar}
+                backendDisplayName={backendDisplayName}
+                forcedExpandedCalls={forcedExpandedCalls}
+                highlightedCallId={highlightedCallId}
+                resolvingToolApprovalId={resolvingToolApprovalId}
+                onOpenFile={onOpenFile}
+                onResolveApproval={onResolveApproval}
+              />
+            </div>
+          )}
+        </>
       )}
 
       {!hostProvidesScrollPill && !isAtBottom && entries.length > 0 && (
