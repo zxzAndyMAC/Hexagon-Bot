@@ -9,10 +9,11 @@ use hex_daemon::{
 use hex_protocol::{
     self as protocol, AppSettingsPatch, ApprovalReceiptId, AutonomyTier, BackendId, ClientFrame,
     CommandRequest as C, CommandResponse as A, ErrorCode, FallbackSlot, FallbackSlotHealth,
-    NeedsYouDetail, NeedsYouEntry, NeedsYouSeverity, QueryRequest as Q, QueryResponse as R,
-    ServerFrame, SessionId, SessionPermissionMode, SessionTarget, TimelineEntryKind,
-    ToolApprovalId, ToolApprovalResolution, ToolExecutionStatus, ToolPermissionProfile, TurnId,
-    TurnState, WorkspaceScope,
+    GuardianReviewSource, GuardianVerdictKind, NeedsYouDetail, NeedsYouEntry, NeedsYouSeverity,
+    QueryRequest as Q, QueryResponse as R, ServerFrame, SessionId, SessionPermissionMode,
+    SessionTarget, TimelineEntryKind, ToolApprovalId, ToolApprovalResolution, ToolExecutionStatus,
+    ToolPermissionProfile, ToolReceiptPayload, ToolReceiptSummary, TurnId, TurnState,
+    WorkspaceScope,
 };
 use rusqlite::Connection;
 use std::{
@@ -436,6 +437,30 @@ fn assistant_for_turn(
         } if tid == turn_id => Some(text.clone()),
         _ => None,
     })
+}
+
+fn assistant_receipts_for_turn<'a>(
+    snapshot: &'a protocol::CanonicalSessionSnapshot,
+    turn_id: &TurnId,
+) -> Option<&'a [ToolReceiptSummary]> {
+    snapshot.entries.iter().find_map(|e| match &e.kind {
+        TimelineEntryKind::AssistantMessage {
+            tool_receipts,
+            turn_id: tid,
+            ..
+        } if tid == turn_id => Some(tool_receipts.as_slice()),
+        _ => None,
+    })
+}
+
+fn db_approval_call_id(home: &Path, approval_id: &ToolApprovalId) -> Test<String> {
+    let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let call_id: String = db.query_row(
+        "SELECT json_extract(body, '$.call') FROM tool_approvals WHERE id=?",
+        [approval_id.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(call_id)
 }
 
 fn codex_stub(turn_body: &str) -> String {
@@ -2172,6 +2197,94 @@ done
             if tool_receipts.iter().any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
     )));
 
+    // D75: Fresh Q::LoadSession reload MUST persist both settled approval receipts in order
+    // (0 loss, 0 duplicates, matching call_id, status, resolution, non-empty summary, guardian).
+    let R::SessionLoaded { snapshot: reload1 } = query(
+        &mut c,
+        Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    )?
+    else {
+        return Err("LoadSession reload failed in d74_loop_a".into());
+    };
+    let receipts1 = assistant_receipts_for_turn(&reload1, &t1)
+        .ok_or("missing persisted AssistantMessage for d74_loop_a t1")?;
+    assert_eq!(
+        receipts1.len(),
+        2,
+        "d74_loop_a must persist strictly 2 approval receipts (0 loss, 0 duplicates): {receipts1:?}"
+    );
+    let call1 = db_approval_call_id(&home, &a1)?;
+    let call2 = db_approval_call_id(&home, &a2)?;
+    assert_ne!(call1, call2);
+
+    assert_eq!(receipts1[0].call_id, call1);
+    assert_eq!(receipts1[0].tool_name, "native_write");
+    assert_eq!(receipts1[0].status, ToolExecutionStatus::Committed);
+    assert!(!receipts1[0].summary.trim().is_empty());
+    match &receipts1[0].payload {
+        Some(ToolReceiptPayload::Approval {
+            approval_id,
+            resolution,
+            guardian_verdict,
+            guardian_source,
+            guardian_risk_note,
+            ..
+        }) => {
+            assert_eq!(approval_id, &a1);
+            assert_eq!(*resolution, Some(ToolApprovalResolution::ApprovedOnce));
+            assert_eq!(
+                *guardian_verdict,
+                Some(GuardianVerdictKind::EscalateNeedsYou)
+            );
+            assert_eq!(
+                *guardian_source,
+                Some(GuardianReviewSource::DeterministicRule)
+            );
+            assert!(
+                guardian_risk_note
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+            );
+        }
+        other => return Err(format!("step 1 unexpected payload: {other:?}").into()),
+    }
+
+    assert_eq!(receipts1[1].call_id, call2);
+    assert_eq!(receipts1[1].tool_name, "native_command");
+    assert_eq!(receipts1[1].status, ToolExecutionStatus::Failed);
+    assert!(!receipts1[1].summary.trim().is_empty());
+    match &receipts1[1].payload {
+        Some(ToolReceiptPayload::Approval {
+            approval_id,
+            resolution,
+            guardian_verdict,
+            guardian_source,
+            guardian_risk_note,
+            ..
+        }) => {
+            assert_eq!(approval_id, &a2);
+            assert_eq!(*resolution, Some(ToolApprovalResolution::Rejected));
+            assert_eq!(
+                *guardian_verdict,
+                Some(GuardianVerdictKind::EscalateNeedsYou)
+            );
+            assert_eq!(
+                *guardian_source,
+                Some(GuardianReviewSource::DeterministicRule)
+            );
+            assert!(
+                guardian_risk_note
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+            );
+        }
+        other => return Err(format!("step 2 unexpected payload: {other:?}").into()),
+    }
+
     // Negative control: un-rejected empty end_turn must NOT fabricate "Requested action was rejected.";
     // it fails downstream completion, triggering preserve_terminal -> PausedUnknownSideEffect with
     // strictly 1 fallback OutcomeUnknown card and projected is_running == false.
@@ -2314,6 +2427,60 @@ done
         fs::read_to_string(repo.join("d74-loop-b.html"))?,
         "<html>ok</html>\n"
     );
+
+    // D75: Fresh Q::LoadSession reload on normal single-step approved turn MUST persist strictly 1 receipt.
+    let R::SessionLoaded {
+        snapshot: reload_b1,
+    } = query(
+        &mut c,
+        Q::LoadSession {
+            session_id: sid.clone(),
+            since_seq: None,
+            limit: None,
+        },
+    )?
+    else {
+        return Err("LoadSession reload failed in d74_loop_b".into());
+    };
+    let receipts_b1 = assistant_receipts_for_turn(&reload_b1, &t1)
+        .ok_or("missing persisted AssistantMessage for d74_loop_b t1")?;
+    assert_eq!(
+        receipts_b1.len(),
+        1,
+        "d74_loop_b single-step approved turn must persist strictly 1 receipt: {receipts_b1:?}"
+    );
+    let call_b1 = db_approval_call_id(&home, &a1)?;
+    assert_eq!(receipts_b1[0].call_id, call_b1);
+    assert_eq!(receipts_b1[0].tool_name, "native_command");
+    assert_eq!(receipts_b1[0].status, ToolExecutionStatus::Committed);
+    assert!(!receipts_b1[0].summary.trim().is_empty());
+    match &receipts_b1[0].payload {
+        Some(ToolReceiptPayload::Approval {
+            approval_id,
+            resolution,
+            guardian_verdict,
+            guardian_source,
+            guardian_risk_note,
+            ..
+        }) => {
+            assert_eq!(approval_id, &a1);
+            assert_eq!(*resolution, Some(ToolApprovalResolution::ApprovedOnce));
+            assert_eq!(
+                *guardian_verdict,
+                Some(GuardianVerdictKind::EscalateNeedsYou)
+            );
+            assert_eq!(
+                *guardian_source,
+                Some(GuardianReviewSource::DeterministicRule)
+            );
+            assert!(
+                guardian_risk_note
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty())
+            );
+        }
+        other => return Err(format!("d74_loop_b unexpected payload: {other:?}").into()),
+    }
 
     // 2. Negative control: auth revoked while approval pending -> turn aborts and cannot commit.
     let t2 = send_msg(&mut c, &sid, "SIGNOUT_BEFORE_COMMIT")?;
