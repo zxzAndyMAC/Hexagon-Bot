@@ -1,5 +1,6 @@
 mod ade_p0;
 mod attestation;
+mod d65_select_model;
 mod offline_sample;
 mod scope;
 mod w34a;

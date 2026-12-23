@@ -790,6 +790,15 @@ fn apply(
             .save(db)?;
             return selection::publish(db, session_id, bot_id, None, *policy);
         }
+        if let Some(lane) = lanes
+            .values_mut()
+            .find(|l| l.active.session_id == *session_id && l.active.summary.bot_id == *bot_id)
+            && let Some(slot_index) = lane.state.chain().slots().iter().position(|x| {
+                x.backend_id.to_string() == backend_id.as_str() && x.model_id == *model_id
+            })
+        {
+            lane.manual_effort = Some((slot_index, effort.clone()));
+        }
         apply(
             db,
             lanes,

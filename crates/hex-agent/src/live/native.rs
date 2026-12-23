@@ -20,6 +20,7 @@ mod gemini;
 mod prepare;
 mod process;
 pub mod session;
+mod stream;
 mod trust;
 #[cfg(test)]
 pub(super) use prepare::reserve_all;
