@@ -226,23 +226,12 @@ impl Host {
     }
 }
 
-fn check_live_route(
+pub(super) fn check_route_liveness(
     providers: &providers::Providers,
     route: &Arc<providers::Route>,
     installation: &AgentRef,
     channel: &InferenceLease,
-    parent: &TurnCancel,
-    guard: &AgentTreeTeardownGuard,
-    expires: Instant,
 ) -> Result<()> {
-    require(
-        channel.current()
-            && !parent.is_cancelled()
-            && !guard.is_cancelled()
-            && !guard.cancel_token().is_cancelled()
-            && installation.current_identity()
-            && Instant::now() < expires,
-    )?;
     if channel.direct_home().is_some() {
         let cur = providers.route(&route.id).ok_or(Error::Denied)?;
         let probe = cur.live_probe().ok_or(Error::Denied)?;
@@ -264,6 +253,26 @@ fn check_live_route(
         route.readiness()?;
     }
     Ok(())
+}
+
+fn check_live_route(
+    providers: &providers::Providers,
+    route: &Arc<providers::Route>,
+    installation: &AgentRef,
+    channel: &InferenceLease,
+    parent: &TurnCancel,
+    guard: &AgentTreeTeardownGuard,
+    expires: Instant,
+) -> Result<()> {
+    require(
+        channel.current()
+            && !parent.is_cancelled()
+            && !guard.is_cancelled()
+            && !guard.cancel_token().is_cancelled()
+            && installation.current_identity()
+            && Instant::now() < expires,
+    )?;
+    check_route_liveness(providers, route, installation, channel)
 }
 
 impl NativeRun {
@@ -686,6 +695,14 @@ mod tests {
             make_route(id, inst.clone(), Auth::Authenticated, expired_at, &home)?;
         assert!(!live_stale.current(), "probe must be past 25s CACHE_TTL");
         providers.sync_native(vec![route_stale.clone()])?;
+        assert!(
+            check_route_liveness(&providers, &route_stale, &inst, &tier2_lease).is_ok(),
+            "Tier 2 check_route_liveness must survive 25s CACHE_TTL expiry"
+        );
+        assert!(
+            check_route_liveness(&providers, &route_stale, &inst, &tier1_lease).is_err(),
+            "Tier 1 check_route_liveness must fail closed on 25s CACHE_TTL expiry"
+        );
         assert!(
             check_live_route(
                 &providers,

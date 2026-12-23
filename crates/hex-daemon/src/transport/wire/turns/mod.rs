@@ -648,6 +648,25 @@ impl Active {
         s.save(db)?;
         Ok(s)
     }
+    fn has_unknown_outcome_receipt(&self, db: &Connection) -> Result<bool> {
+        let mut stmt = db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq")?;
+        for row in stmt.query_map([self.session_id.as_str()], |r| r.get::<_, String>(0))? {
+            let entry: TimelineEntry = decode(row?)?;
+            if let TimelineEntryKind::AssistantMessage {
+                turn_id,
+                tool_receipts,
+                ..
+            } = entry.kind
+                && turn_id == self.turn_id
+                && tool_receipts
+                    .iter()
+                    .any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     // Completion has already been reduced. Until cleanup is confirmed, a
     // cancellation or crash must retain the unresolved terminal for review.
     fn preserve_terminal(&mut self, db: &Connection) -> Result<bool> {
@@ -660,6 +679,21 @@ impl Active {
             approval::cancel_turn(db, self)?;
             usage::stop(db, &self.turn_id)?;
             admission::release(db, &admission::owner_key(&self.turn_id, false))?;
+            if !self.has_unknown_outcome_receipt(db)? {
+                let card = ToolReceiptSummary {
+                    call_id: format!("native-unknown-{}", self.turn_id.as_str()),
+                    tool_name: "native".into(),
+                    tier: ToolExecutionTier::WriteOrCommandCard,
+                    status: ToolExecutionStatus::OutcomeUnknown,
+                    summary:
+                        "Unverified native turn completion — read-only reconciliation required"
+                            .into(),
+                    digest: None,
+                    affected_target: None,
+                    payload: None,
+                };
+                self.publish_tool(db, card, Some(String::new()))?;
+            }
             self.pause_unknown(db)?;
             return Ok(true);
         }
@@ -1093,5 +1127,128 @@ impl Providers {
             demo.iter()
                 .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
         }
+    }
+}
+
+#[cfg(test)]
+mod d74_preserve_terminal_tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn count_unknown_cards(db: &Connection, sid: &SessionId, tid: &TurnId) -> Result<usize> {
+        let mut stmt = db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq")?;
+        let mut n = 0usize;
+        for row in stmt.query_map([sid.as_str()], |r| r.get::<_, String>(0))? {
+            let entry: TimelineEntry = decode(row?)?;
+            if let TimelineEntryKind::AssistantMessage {
+                turn_id,
+                tool_receipts,
+                ..
+            } = entry.kind
+                && turn_id == *tid
+            {
+                n += tool_receipts
+                    .iter()
+                    .filter(|r| {
+                        r.status == ToolExecutionStatus::OutcomeUnknown
+                            && r.call_id == format!("native-unknown-{}", tid.as_str())
+                    })
+                    .count();
+            }
+        }
+        Ok(n)
+    }
+
+    #[test]
+    fn d74_4cd_preserve_terminal_emits_idempotent_unknown_card_and_projects_not_running()
+    -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let mut unbound = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                Some("d74-unbound".into()),
+            )?;
+            unbound.is_running = true;
+            unbound.save(db)?;
+
+            let tid = TurnId::new(fresh());
+            let mut active = Active {
+                sent_effort: None,
+                online: true,
+                turn_id: tid.clone(),
+                session_id: unbound.session_id.clone(),
+                summary: TurnSummary {
+                    turn_id: tid.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    attempt_epoch: 1.into(),
+                    backend_id: BackendId::new(fresh()),
+                    model_id: "neon".into(),
+                    state: TurnState::Streaming,
+                    started_at_ms: now()?,
+                    finished_at_ms: None,
+                },
+            };
+            active.save(db)?;
+            db.execute(
+                "INSERT INTO live_grants(request,run,turn,attempt,draft,fingerprint,phase,origin)
+                 VALUES(?,?,?,?,0,'fp','draining','{}')",
+                params![fresh(), fresh(), tid.as_str(), fresh()],
+            )?;
+
+            // While genuinely Streaming, project_labels MUST keep is_running == true.
+            let mut live_list = vec![SessionSummary::get(db, &unbound.session_id)?];
+            sessions::project_labels(db, &mut live_list)?;
+            assert!(live_list[0].is_running);
+
+            // First preserve_terminal call must emit strictly 1 OutcomeUnknown card.
+            assert!(active.preserve_terminal(db)?);
+            assert_eq!(count_unknown_cards(db, &unbound.session_id, &tid)?, 1);
+            assert_eq!(active.summary.state, TurnState::PausedUnknownSideEffect);
+
+            // Second preserve_terminal call (if re-entered with an existing OutcomeUnknown card)
+            // MUST remain idempotent with 0 duplicate cards.
+            db.execute(
+                "UPDATE live_grants SET phase='draining' WHERE turn=?",
+                [tid.as_str()],
+            )?;
+            assert!(active.preserve_terminal(db)?);
+            assert_eq!(count_unknown_cards(db, &unbound.session_id, &tid)?, 1);
+
+            // DB still stores is_running == true (fail-closed lock), while wire projection
+            // projects is_running == false even on an Unbound session!
+            let raw = SessionSummary::get(db, &unbound.session_id)?;
+            assert!(raw.is_running, "DB write lock must stay is_running == true");
+            let mut projected = vec![raw];
+            sessions::project_labels(db, &mut projected)?;
+            assert!(
+                !projected[0].is_running,
+                "wire projection must clear is_running on PausedUnknownSideEffect"
+            );
+
+            // BindWorkspace on this unbound PausedUnknownSideEffect session MUST fail closed!
+            let fake_scope = WorkspaceScope::Directory {
+                scope_id: WorkspaceScopeId::new(fresh()),
+                dir_hash: Sha256Hex::new("0".repeat(64)),
+                display_name: "repo".into(),
+            };
+            let bind_res = sessions::command(
+                db,
+                C::BindWorkspace {
+                    session_id: unbound.session_id.clone(),
+                    workspace: fake_scope,
+                },
+            );
+            assert!(
+                bind_res.is_err(),
+                "BindWorkspace must stay fail-closed under PausedUnknownSideEffect"
+            );
+            Ok(())
+        })
     }
 }

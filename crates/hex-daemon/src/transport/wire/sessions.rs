@@ -327,6 +327,16 @@ pub(super) fn matches_search(s: &str, q: &Option<String>) -> bool {
 pub(super) fn project_labels(db: &Connection, sessions: &mut [SessionSummary]) -> Result<()> {
     let labels = workspace::labels(db)?;
     for s in sessions {
+        if s.is_running {
+            let active = turns::active(db, &s.session_id)?;
+            if active.is_empty()
+                || active
+                    .iter()
+                    .all(|t| t.state == TurnState::PausedUnknownSideEffect)
+            {
+                s.is_running = false;
+            }
+        }
         let (scope, name) = match &mut s.workspace {
             WorkspaceScope::Unbound => continue,
             WorkspaceScope::Directory {

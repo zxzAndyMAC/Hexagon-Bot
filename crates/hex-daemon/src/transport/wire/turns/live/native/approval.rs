@@ -323,6 +323,7 @@ impl NativeRun {
             let lane = self.lane.clone();
             let token = self.parent.clone();
             let channel = self.channel.clone();
+            let providers = self.rt.providers.clone();
             let route = self.route.clone();
             let op = app.operation;
             self.rt.store.db.write(move |db| {
@@ -330,7 +331,7 @@ impl NativeRun {
                 root.check(db)?;
                 let cur = policy(db, &lane)?;
                 require(cur == expected)?;
-                route.readiness()?;
+                super::host::check_route_liveness(&providers, &route, &inst, &channel)?;
                 let live = channel.current()
                     && !token.is_cancelled()
                     && inst.current_identity()
