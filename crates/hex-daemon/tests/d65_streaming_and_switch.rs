@@ -1121,3 +1121,167 @@ echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-sec","turnI
 
     Ok(())
 }
+
+#[test]
+fn d66_zero_delay_startup_window_abort_and_handoff() -> Test {
+    let (_tmp, home) = temp_home()?;
+    write_codex_cache(&home)?;
+    let pid_file = home.join("d66_slow_codex.pid");
+    let pid_tmp = home.join("d66_slow_codex.pid.tmp");
+    let codex_stub = format!(
+        r#"#!/bin/sh
+set -eu
+case "${{1:-}}" in
+--version) echo 1.2.3; exit 0;;
+login) echo Logged in; exit 0;;
+--help) echo 'app-server'; exit 0;;
+esac
+case "$*" in
+*gpt-6.2-astra*)
+  read -r _init
+  echo '{{"id":1,"result":{{}}}}'
+  read -r _inited
+  read -r _thread
+  echo '{{"id":2,"result":{{"thread":{{"id":"th-d66"}}}}}}'
+  read -r _turn
+  echo '{{"id":3,"result":{{"turn":{{"id":"tu-d66"}}}}}}'
+  echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d66","turnId":"tu-d66","itemId":"m1","delta":"d66 target ok"}}}}'
+  echo '{{"method":"turn/completed","params":{{"threadId":"th-d66","turn":{{"id":"tu-d66","status":"completed"}}}}}}'
+  read -r _eof || true
+  ;;
+*)
+  printf '%s\n' "$$" > "{}"
+  mv "{}" "{}"
+  /bin/sleep 30
+  ;;
+esac
+"#,
+        pid_tmp.display(),
+        pid_tmp.display(),
+        pid_file.display()
+    );
+    write_exec(&home.join(".local/bin/codex"), &codex_stub)?;
+
+    let daemon = DaemonHandle::start(&home, HostServices::default().with_home_dir(home.clone()))?;
+    let mut ctrl = daemon.peer()?;
+    let codex = wait_ready(&mut ctrl, Agent::Codex)?;
+    let R::BotList { bots } = ctrl.query(Q::ListBots)? else {
+        return Err("bots".into());
+    };
+    let bot_id = bots[0].bot_id.clone();
+    let chain_id = bots[0].fallback_chain_id.clone();
+
+    let slow_slot = FallbackSlot {
+        backend_id: codex.backend_id.clone(),
+        model_id: "gpt-5.4-codex".into(),
+        effort: Some("medium".into()),
+        permission_profile: None,
+        health: FallbackSlotHealth::Ready,
+    };
+    let target_slot = FallbackSlot {
+        backend_id: codex.backend_id.clone(),
+        model_id: "gpt-6.2-astra".into(),
+        effort: Some("low".into()),
+        permission_profile: None,
+        health: FallbackSlotHealth::Ready,
+    };
+    ctrl.cmd(C::UpsertFallbackChain {
+        chain_id: Some(chain_id.clone()),
+        name: "D66 Initial Native Chain".into(),
+        shared: true,
+        slots: vec![slow_slot.clone(), target_slot.clone()],
+    })?;
+    let A::SessionCreated { session } = ctrl.cmd(C::CreateSession {
+        target: SessionTarget::DirectBot {
+            bot_id: bot_id.clone(),
+        },
+        workspace: WorkspaceScope::Unbound,
+        title: None,
+        is_instant: true,
+    })?
+    else {
+        return Err("create session".into());
+    };
+
+    let A::MessageAccepted { .. } =
+        ctrl.cmd(send_msg(session.session_id.clone(), "zero delay switch"))?
+    else {
+        return Err("message accepted".into());
+    };
+
+    // 0ms immediate ChatView.tsx:488-496 sequence: reorder target to slot 0 while preserving original slot 0 in slot 1, then AbortAndHandoff.
+    let A::FallbackChainSaved { chain: t3_chain } = ctrl.cmd(C::UpsertFallbackChain {
+        chain_id: Some(chain_id),
+        name: "D66 Reordered Native Chain".into(),
+        shared: true,
+        slots: vec![target_slot, slow_slot],
+    })?
+    else {
+        return Err("upsert t3".into());
+    };
+    let A::TurnModelSelected {
+        resolution,
+        handoff: Some(capsule),
+    } = ctrl.cmd(C::SelectTurnModel {
+        session_id: session.session_id.clone(),
+        bot_id: bot_id.clone(),
+        backend_id: codex.backend_id.clone(),
+        model_id: "gpt-6.2-astra".into(),
+        effort: Some("high".into()),
+        expected_rev: t3_chain.updated_at_ms,
+        policy: MidTurnSwitchPolicy::AbortAndHandoff,
+    })?
+    else {
+        return Err("expected TurnModelSelected with handoff".into());
+    };
+
+    // Strict v3.rs:491-498 7-field + handoff capsule validation.
+    assert_eq!(resolution.session_id, session.session_id);
+    assert_eq!(resolution.bot_id, bot_id);
+    assert_eq!(resolution.next_turn_backend_id, codex.backend_id);
+    assert_eq!(resolution.next_turn_model_id, "gpt-6.2-astra");
+    assert_eq!(resolution.next_turn_effort.as_deref(), Some("high"));
+    assert_eq!(
+        resolution.applied_policy,
+        MidTurnSwitchPolicy::AbortAndHandoff
+    );
+    assert_eq!(resolution.rev, t3_chain.updated_at_ms);
+    assert_eq!(capsule.to_backend_id, resolution.next_turn_backend_id);
+    assert_eq!(capsule.to_model_id, resolution.next_turn_model_id);
+    assert_eq!(capsule.to_effort, resolution.next_turn_effort);
+
+    let snapshot = wait_settled(&mut ctrl, &session.session_id)?;
+    if pid_file.exists() {
+        let child_pid: i32 = fs::read_to_string(&pid_file)?.trim().parse()?;
+        assert!(
+            wait_pid_dead(child_pid),
+            "slow slot-0 codex pid {child_pid} survived 0ms AbortAndHandoff"
+        );
+    }
+    assert!(snapshot.entries.iter().any(|e| matches!(
+        &e.kind,
+        TimelineEntryKind::SwitchoverNotice { trace }
+            if trace.from_model_id == "gpt-5.4-codex"
+                && trace.to_model_id.as_deref() == Some("gpt-6.2-astra")
+                && trace.handoff_used
+    )));
+    let assistant_msgs: Vec<_> = snapshot
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            TimelineEntryKind::AssistantMessage {
+                text,
+                backend_id,
+                model_id,
+                ..
+            } => Some((text.as_str(), backend_id, model_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assistant_msgs.len(), 1);
+    assert_eq!(assistant_msgs[0].0, "d66 target ok");
+    assert_eq!(assistant_msgs[0].1, &codex.backend_id);
+    assert_eq!(assistant_msgs[0].2, "gpt-6.2-astra");
+
+    daemon.shutdown()
+}
