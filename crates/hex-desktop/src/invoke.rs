@@ -247,6 +247,12 @@ pub(crate) struct OpenExternalHttpsArgs {
     pub href: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReadLocalPreviewFileArgs {
+    pub path: String,
+}
+
 pub(crate) fn decode_base64_strict(input: &str) -> Result<Vec<u8>> {
     if input.is_empty() || input.len() > MAX_EXPORT_BASE64_BYTES || !input.len().is_multiple_of(4) {
         return Err(invalid());
@@ -515,6 +521,23 @@ async fn open_external_https(
             "External HTTPS open is supported on macOS only",
         ))
     }
+}
+
+async fn read_local_preview_file(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: ReadLocalPreviewFileArgs,
+) -> Result<local_preview::LocalPreviewFile> {
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let path = args.path;
+    let file = files::blocking(move || local_preview::read_local_preview_file(&path)).await??;
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    Ok(file)
 }
 
 const MAX_GUIDE_ID_BYTES: usize = 128;
@@ -951,6 +974,18 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                 };
                 respond(invoke.resolver, interactive.enter(), |_| async move {
                     open_external_https(window, page, args).await
+                })
+            }
+            "hex_read_local_preview_file" => {
+                let args: ReadLocalPreviewFileArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    read_local_preview_file(window, page, args).await
                 })
             }
             "hex_backend_login_start" => {

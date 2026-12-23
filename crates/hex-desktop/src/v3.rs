@@ -21,9 +21,8 @@ pub fn reply(session: &SessionId, r: &ReplyReference) -> bool {
         && id(session.as_str())
         && id(&r.author_display)
         && r.excerpt.chars().count() <= MAX_REPLY_EXCERPT_CHARS
-        && [&r.author_display, &r.excerpt]
-            .iter()
-            .all(|s| crate::workspace::non_secret(s))
+        && crate::workspace::non_secret(&r.author_display)
+        && crate::workspace::non_secret_text(&r.excerpt)
 }
 
 pub(crate) fn endpoint(url: &str, local: bool) -> bool {
