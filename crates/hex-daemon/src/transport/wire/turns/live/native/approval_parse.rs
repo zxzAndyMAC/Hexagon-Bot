@@ -47,10 +47,8 @@ impl Operation {
     }
 }
 pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
-    for p in ps {
-        validate_path(p, root, false)?;
-    }
-    Ok(())
+    ps.iter()
+        .try_for_each(|p| validate_path(p, root, false).map(|_| ()))
 }
 fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
     v.is_null()
@@ -76,10 +74,8 @@ fn codex_hdr_ok(p: &Value) -> bool {
         && p["networkApprovalContext"].is_null()
 }
 fn check_rel(rel: &str, canon: &Path, sh: &Shield) -> Result<bool> {
-    require(
-        !rel.split(['/', '\\'])
-            .any(core::is_builtin_high_risk_segment),
-    )?;
+    let hr = core::is_builtin_high_risk_segment;
+    require(!rel.split(['/', '\\']).any(hr))?;
     match sh.evaluate(rel, false) {
         Dec::Allowed => {
             let j = canon.join(rel);
@@ -102,17 +98,25 @@ fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
     Ok((hdr, docs))
 }
 pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<()> {
-    if let Some(c) = cwd {
-        check_cwd_path(c, root)?;
-    }
+    recheck_direct_command_inner(cmd, cwd, root).map(|_| ())
+}
+fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<bool> {
+    cwd.map_or(Ok(()), |c| check_cwd_path(c, root))?;
     let (hdr, docs) = unwrap_heredoc(cmd)?;
+    let (mut py, mut scan_buf) = (false, String::new());
     if !docs.is_empty() {
         let ds: Vec<&str> = docs.iter().map(|(d, _)| d.as_str()).collect();
-        let ts = shell_lex::validate_heredoc_write_sinks(&hdr, &ds).ok_or(Error::Denied)?;
-        recheck_direct_paths(&ts, root)?;
+        let p: shell_lex::HeredocPlan =
+            shell_lex::validate_heredoc_write_sinks(&hdr, &ds).ok_or(Error::Denied)?;
+        recheck_direct_paths(&p.write_targets, root)?;
+        for rp in &p.read_paths {
+            validate_path(rp, root, true)?;
+        }
+        (scan_buf, py) = (p.scan_header, p.has_inline_verifier);
     }
+    let scan = if docs.is_empty() { &hdr } else { &scan_buf };
     let sens = shell_risk::has_sensitive_shell;
-    let cands = shell_risk::expand_command_candidates(&hdr).ok_or(Error::Denied)?;
+    let cands = shell_risk::expand_command_candidates(scan).ok_or(Error::Denied)?;
     let (canon, sh) = root_healthy(root)?;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
     let hr = |s: &str| s.split(['/', '\\']).any(core::is_builtin_high_risk_segment);
@@ -125,23 +129,19 @@ pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) 
     for (k, cand) in cands {
         let c = cand.as_str();
         require(!c.contains("..") && !c.starts_with('~'))?;
-        if k == Kind::RedirectTarget {
-            if c != "/dev/null" {
-                validate_path(c, root, false)?;
-            }
+        if c == "/dev/null" {
+            continue;
+        } else if k == Kind::RedirectTarget {
+            validate_path(c, root, false)?;
         } else if c.starts_with('/') {
-            let bin = k == Kind::Command && (c.starts_with("/bin/") || c.starts_with("/usr/bin/"));
-            if c != "/dev/null" && !bin {
+            if k != Kind::Command || !(c.starts_with("/bin/") || c.starts_with("/usr/bin/")) {
                 validate_path(c, root, true)?;
             }
         } else {
             require(!c.strip_prefix('$').is_some_and(hr))?;
             let cl = c.strip_prefix("./").unwrap_or(c).trim_end_matches('/');
-            if c.starts_with('-')
-                || matches!(c, "." | "./")
-                || cl.is_empty()
-                || check_rel(cl, &canon, &sh)?
-            {
+            let skip = c.starts_with('-') || matches!(c, "." | "./") || cl.is_empty();
+            if skip || check_rel(cl, &canon, &sh)? {
                 continue;
             }
             let c1 = col(cl);
@@ -156,7 +156,7 @@ pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) 
             }
         }
     }
-    Ok(())
+    Ok(py)
 }
 fn req_str<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or(Error::Denied)
@@ -214,12 +214,9 @@ impl ParseCtx<'_> {
         }
     }
     fn scan_keys(&self, tot: &mut usize, v: &Value, keys: &str) -> Result<()> {
-        for k in keys.split(' ') {
-            if let Some(s) = v[k].as_str() {
-                self.body(tot, s)?;
-            }
-        }
-        Ok(())
+        keys.split(' ')
+            .filter_map(|k| v[k].as_str())
+            .try_for_each(|s| self.body(tot, s))
     }
     fn parse_acp(&self, tc: &Value) -> Result<Operation> {
         const P: &str = "file_path path file Path FilePath directory Directory";
@@ -241,9 +238,9 @@ impl ParseCtx<'_> {
                 for e in inp["Edits"].as_array().into_iter().flatten() {
                     self.scan_keys(&mut tot, e, E)?;
                 }
-                for item in tc["content"].as_array().into_iter().flatten() {
-                    if item["type"] == "diff" {
-                        self.scan_keys(&mut tot, item, "newText oldText")?;
+                for i in tc["content"].as_array().into_iter().flatten() {
+                    if i["type"] == "diff" {
+                        self.scan_keys(&mut tot, i, "newText oldText")?;
                     }
                 }
                 let sum = format!("{kind} {rel}");
@@ -274,11 +271,10 @@ impl ParseCtx<'_> {
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
             let cwd = pcwd.or(icwd);
             recheck_direct_command(cmd, cwd, self.root)?;
-            return if self.codex_ro(cmd, pc, ic, p, item) {
-                Ok(Operation::Read)
-            } else {
-                self.parse_cmd(cmd, cwd)
-            };
+            if self.codex_ro(cmd, pc, ic, p, item) {
+                return Ok(Operation::Read);
+            }
+            return self.parse_cmd(cmd, cwd);
         }
         require(kind == "fileChange")?;
         let chs = item["changes"].as_array().ok_or(Error::Denied)?;
@@ -297,10 +293,9 @@ impl ParseCtx<'_> {
                 self.body(&mut tot, req_str(ch, "diff")?)?;
             }
         }
-        let sum = if paths.len() == 1 {
-            paths[0].clone()
-        } else {
-            format!("{} (+{} more)", paths[0], paths.len() - 1)
+        let sum = match paths.len() {
+            1 => paths[0].clone(),
+            n => format!("{} (+{} more)", paths[0], n - 1),
         };
         Ok(Operation::DirectWrite(paths, sum, del))
     }
@@ -326,10 +321,9 @@ impl ParseCtx<'_> {
         {
             cnt += 1;
             ok_l &= l.iter().all(|a| {
+                let p = a["path"].as_str();
                 let p_ok = a["path"].is_null()
-                    || a["path"]
-                        .as_str()
-                        .is_some_and(|s| s.is_empty() || validate_path(s, self.root, true).is_ok());
+                    || p.is_some_and(|s| s.is_empty() || validate_path(s, self.root, true).is_ok());
                 p_ok && matches!(a["type"].as_str(), Some("read" | "listFiles" | "search"))
             });
         }
@@ -349,11 +343,11 @@ impl ParseCtx<'_> {
         let display = hdr.trim().to_owned();
         require(!display.is_empty() && self.red.inspect_workspace_source(&hdr).is_ok())?;
         let mut tot = 0usize;
-        for (_, b) in &docs {
-            self.body(&mut tot, b)?;
+        docs.iter().try_for_each(|(_, b)| self.body(&mut tot, b))?;
+        let mut r = shell_risk::classify_shell_risk(&display).max(Risk::CommandExec);
+        if recheck_direct_command_inner(cmd, cwd, self.root)? {
+            r = Risk::DestructiveMutation;
         }
-        recheck_direct_command(cmd, cwd, self.root)?;
-        let r = shell_risk::classify_shell_risk(&display).max(Risk::CommandExec);
         let h = shell_risk::is_push_or_setup_hook(&display);
         let c = cwd.map(str::to_owned);
         Ok(Operation::DirectCommand(cmd.into(), display, c, r, h))

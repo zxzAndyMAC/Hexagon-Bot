@@ -4,6 +4,10 @@
 
 use std::{collections::VecDeque, iter::Peekable, str::Chars};
 
+#[path = "heredoc_plan.rs"]
+mod heredoc_plan;
+pub(crate) use heredoc_plan::{HeredocPlan, validate_heredoc_write_sinks};
+
 const LOGIN_SH: &str =
     "zsh bash sh /bin/zsh /bin/bash /bin/sh /usr/bin/zsh /usr/bin/bash /usr/bin/sh";
 
@@ -34,11 +38,16 @@ fn is_login(w: &str) -> bool {
 fn is_sep(c: char) -> bool {
     ";|&\n\r(){}`".contains(c)
 }
+fn is_exp_next(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '(' | '{' | '_' | '@' | '*' | '#' | '?' | '!' | '$' | '-')
+}
 fn step_q(
     q: &mut Option<char>,
     ch: char,
-    it: &mut impl Iterator<Item = char>,
+    it: &mut Peekable<Chars<'_>>,
     cur: &mut String,
+    exp: &mut bool,
 ) -> Option<()> {
     match (*q, ch) {
         (Some('\''), '\'') | (Some('"'), '"') => *q = None,
@@ -47,6 +56,14 @@ fn step_q(
             c @ ('"' | '\\' | '$' | '`') => cur.push(c),
             c => cur.extend(['\\', c]),
         },
+        (Some('"'), '`') => {
+            *exp = true;
+            cur.push('`');
+        }
+        (Some('"'), '$') => {
+            *exp |= it.peek().is_some_and(|&n| is_exp_next(n));
+            cur.push('$');
+        }
         (_, c) => cur.push(c),
     }
     Some(())
@@ -64,11 +81,12 @@ fn step_bs(it: &mut impl Iterator<Item = char>, cur: &mut String, on: &mut bool)
 /// Splits `input` into words using POSIX §2.2 quoting/escaping (preserves `''`/`""`).
 /// Returns `None` fail-closed on unclosed quotes or a trailing lone unquoted `\`.
 pub(crate) fn posix_split_words(input: &str) -> Option<Vec<String>> {
-    let (mut out, mut cur, mut on, mut q) = (Vec::new(), String::new(), false, None);
-    let mut it = input.chars();
+    let (mut out, mut cur, mut on, mut q, mut exp) =
+        (Vec::new(), String::new(), false, None, false);
+    let mut it = input.chars().peekable();
     while let Some(ch) = it.next() {
         if q.is_some() {
-            step_q(&mut q, ch, &mut it, &mut cur)?;
+            step_q(&mut q, ch, &mut it, &mut cur, &mut exp)?;
         } else if matches!(ch, '\'' | '"') {
             (q, on) = (Some(ch), true);
         } else if ch == '\\' {
@@ -131,50 +149,94 @@ fn consume_fd_dup(it: &mut Peekable<Chars<'_>>) -> Option<bool> {
 
 type Segs = Vec<(bool, Vec<(ShellTokenKind, String)>)>;
 
+struct LexTok {
+    pub kind: ShellTokenKind,
+    pub val: String,
+    pub is_hdoc: bool,
+    pub shell_exp: bool,
+}
+struct LexSeg<'a> {
+    pub after_pipe: bool,
+    pub raw: &'a str,
+    pub toks: Vec<LexTok>,
+    pub has_any_redir: bool,
+}
+
 #[derive(Default)]
-struct Lex {
-    segs: Segs,
-    seg: Vec<(ShellTokenKind, String)>,
+struct Lex<'a> {
+    segs: Vec<LexSeg<'a>>,
+    seg: Vec<LexTok>,
     cur: String,
     on: bool,
     quoted: bool,
     has_cmd: bool,
     redir: bool,
+    hdoc: bool,
+    any_redir: bool,
+    exp: bool,
     pipe: bool,
+    strict_op: u8, // 0=none, 1=seq, 2=and_or_pipe
+    seg_start: usize,
 }
-impl Lex {
+impl<'a> Lex<'a> {
     fn flush(&mut self) {
         if std::mem::take(&mut self.on) {
-            let k = if std::mem::take(&mut self.redir) {
+            let is_hdoc = std::mem::take(&mut self.hdoc);
+            let kind = if std::mem::take(&mut self.redir) {
                 ShellTokenKind::RedirectTarget
-            } else if !self.has_cmd {
+            } else if !self.has_cmd && !is_hdoc {
                 self.has_cmd = true;
                 ShellTokenKind::Command
             } else {
                 ShellTokenKind::Arg
             };
-            self.seg.push((k, std::mem::take(&mut self.cur)));
+            self.seg.push(LexTok {
+                kind,
+                val: std::mem::take(&mut self.cur),
+                is_hdoc,
+                shell_exp: std::mem::take(&mut self.exp),
+            });
             self.quoted = false;
         }
     }
+    fn push(&mut self, script: &'a str, end: usize, next_start: usize, next_pipe: bool, op: u8) {
+        self.segs.push(LexSeg {
+            after_pipe: self.pipe,
+            raw: script[self.seg_start..end].trim(),
+            toks: std::mem::take(&mut self.seg),
+            has_any_redir: std::mem::take(&mut self.any_redir),
+        });
+        (self.has_cmd, self.pipe, self.strict_op, self.seg_start) =
+            (false, next_pipe, op, next_start);
+    }
 }
 
-/// Quote-aware command segmentation with POSIX §2.2 unescaping and redirection tagging.
-pub(crate) fn split_shell_commands(script: &str) -> Option<Segs> {
+fn lex_script(script: &str, strict: bool) -> Option<Vec<LexSeg<'_>>> {
     let (mut s, mut q, mut it) = (Lex::default(), None, script.chars().peekable());
+    let mut pos = 0usize;
     while let Some(ch) = it.next() {
+        let idx = pos;
+        pos += ch.len_utf8();
         if q.is_some() {
-            step_q(&mut q, ch, &mut it, &mut s.cur)?;
+            let before = it.clone().count();
+            step_q(&mut q, ch, &mut it, &mut s.cur, &mut s.exp)?;
+            if it.clone().count() < before {
+                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+            }
             continue;
         }
         match ch {
             '\'' | '"' => (q, s.on, s.quoted) = (Some(ch), true, true),
-            '\\' => step_bs(&mut it, &mut s.cur, &mut s.on)?,
+            '\\' => {
+                step_bs(&mut it, &mut s.cur, &mut s.on)?;
+                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+            }
             '&' if it.peek() == Some(&'>') => {
                 s.flush();
-                (!s.redir).then_some(())?;
+                (!s.redir && !s.hdoc).then_some(())?;
                 let _ = (it.next(), it.next_if_eq(&'>'));
-                s.redir = true;
+                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+                (s.redir, s.any_redir) = (true, true);
             }
             '>' | '<' => {
                 if s.on
@@ -187,37 +249,75 @@ pub(crate) fn split_shell_commands(script: &str) -> Option<Segs> {
                 } else {
                     s.flush();
                 }
-                (!s.redir).then_some(())?;
+                (!s.redir && !s.hdoc).then_some(())?;
+                s.any_redir = true;
                 s.redir = match (ch, it.peek().copied()) {
                     ('>', Some('>' | '|')) | ('<', Some('>')) => it.next().is_some(),
                     ('<', Some('<')) => {
-                        let _ = (it.next(), it.next_if(|c| matches!(c, '<' | '-')));
+                        let _ = it.next();
+                        if it.peek() == Some(&'<') {
+                            (!strict).then_some(())?;
+                            let _ = it.next();
+                        } else {
+                            let _ = it.next_if_eq(&'-');
+                            s.hdoc = true;
+                        }
                         false
                     }
                     ('>' | '<', Some('&')) => {
-                        it.next();
+                        let _ = it.next();
                         !consume_fd_dup(&mut it)?
                     }
                     _ => true,
                 };
+                pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
             }
             c if is_sep(c) => {
                 s.flush();
-                (!s.redir).then_some(())?;
-                let next_pipe = match (c, it.peek()) {
-                    ('|', Some('|')) | ('&', Some('&')) => it.next().is_none(),
-                    ('|', Some('&')) => it.next().is_some(),
-                    ('|', _) => true,
-                    ('(' | '{', _) => s.seg.is_empty() && s.pipe,
-                    _ => false,
-                };
-                if !s.seg.is_empty() {
-                    s.segs.push((s.pipe, std::mem::take(&mut s.seg)));
-                    s.has_cmd = false;
+                (!s.redir && !s.hdoc).then_some(())?;
+                if strict {
+                    match (c, it.peek().copied()) {
+                        ('(' | ')' | '{' | '}' | '`', _) | ('|', Some('|' | '&')) => return None,
+                        ('&', Some('&')) => {
+                            let _ = it.next();
+                            pos += 1;
+                            (!s.seg.is_empty()).then_some(())?;
+                            s.push(script, idx, pos, false, 2);
+                        }
+                        ('&', _) => return None,
+                        ('|', _) => {
+                            (!s.seg.is_empty()).then_some(())?;
+                            s.push(script, idx, pos, true, 2);
+                        }
+                        (';' | '\n' | '\r', _) if !s.seg.is_empty() => {
+                            s.push(script, idx, pos, false, 1);
+                        }
+                        (';', _) if s.strict_op == 2 => return None,
+                        _ => s.seg_start = pos,
+                    }
+                } else {
+                    let next_pipe = match (c, it.peek()) {
+                        ('|', Some('|')) | ('&', Some('&')) => it.next().is_none(),
+                        ('|', Some('&')) => it.next().is_some(),
+                        ('|', _) => true,
+                        ('(' | '{', _) => s.seg.is_empty() && s.pipe,
+                        _ => false,
+                    };
+                    pos = script.len() - it.clone().map(char::len_utf8).sum::<usize>();
+                    if !s.seg.is_empty() {
+                        s.push(script, idx, pos, next_pipe, 0);
+                    } else {
+                        s.pipe = next_pipe;
+                        s.seg_start = pos;
+                    }
                 }
-                s.pipe = next_pipe;
             }
             c if c.is_ascii_whitespace() => s.flush(),
+            '$' => {
+                s.exp |= it.peek().is_some_and(|&n| is_exp_next(n));
+                s.cur.push('$');
+                s.on = true;
+            }
             c => {
                 s.cur.push(c);
                 s.on = true;
@@ -226,13 +326,30 @@ pub(crate) fn split_shell_commands(script: &str) -> Option<Segs> {
     }
     (q.is_none() && {
         s.flush();
-        !s.redir
+        !s.redir && !s.hdoc
     })
     .then_some(())?;
     if !s.seg.is_empty() {
-        s.segs.push((s.pipe, s.seg));
+        s.push(script, script.len(), script.len(), false, 1);
+    } else if strict && s.strict_op == 2 {
+        return None;
     }
     Some(s.segs)
+}
+
+/// Quote-aware command segmentation with POSIX §2.2 unescaping and redirection tagging.
+pub(crate) fn split_shell_commands(script: &str) -> Option<Segs> {
+    Some(
+        lex_script(script, false)?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.after_pipe,
+                    s.toks.into_iter().map(|t| (t.kind, t.val)).collect(),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// Separates POSIX §2.7.4 quoted heredocs (`<<'DELIM'`, `<<-'DELIM'`, `<<"DELIM"`, `<<-"DELIM"`)
@@ -374,101 +491,6 @@ pub(crate) fn strip_quoted_heredocs(script: &str) -> Option<(String, Vec<(String
     Some((header, bodies))
 }
 
-/// Restricts commands carrying quoted heredocs strictly to inert file-write sinks (`cat` / `tee`),
-/// optionally preceded/accompanied by harmless prep (`mkdir [-p] <dir>...` or `set -C`), with ZERO
-/// pipes and every heredoc delimiter consumed by a valid sink. Returns any `tee` target file paths
-/// so the caller can validate them against the workspace shield.
-pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Option<Vec<String>> {
-    let segs = split_shell_commands(header)?;
-    let mut remaining: Vec<&str> = delims.to_vec();
-    let mut tee_targets = Vec::new();
-    let mut sinks = 0usize;
-    for (after_pipe, seg) in segs {
-        if after_pipe {
-            return None;
-        }
-        let mut cmd: Option<&str> = None;
-        let mut args: Vec<&str> = Vec::new();
-        let mut redirs = 0usize;
-        for (kind, tok) in &seg {
-            match kind {
-                ShellTokenKind::Command => {
-                    if cmd.is_some() {
-                        return None;
-                    }
-                    cmd = Some(tok.as_str());
-                }
-                ShellTokenKind::Arg => args.push(tok.as_str()),
-                ShellTokenKind::RedirectTarget => redirs += 1,
-            }
-        }
-        match cmd? {
-            "mkdir" | "/bin/mkdir" | "/usr/bin/mkdir" => {
-                if redirs != 0 {
-                    return None;
-                }
-                let mut dirs = 0usize;
-                for a in args {
-                    if a == "-p" {
-                        continue;
-                    }
-                    if a.is_empty() || a.starts_with('-') {
-                        return None;
-                    }
-                    dirs += 1;
-                }
-                if dirs == 0 {
-                    return None;
-                }
-            }
-            "set" => {
-                if redirs != 0 || args != ["-C"] {
-                    return None;
-                }
-            }
-            "cat" | "/bin/cat" => {
-                if redirs == 0 {
-                    return None;
-                }
-                let mut consumed = 0usize;
-                for a in args {
-                    let pos = remaining.iter().position(|&d| d == a)?;
-                    remaining.remove(pos);
-                    consumed += 1;
-                }
-                if consumed == 0 {
-                    return None;
-                }
-                sinks += 1;
-            }
-            "tee" | "/usr/bin/tee" => {
-                let mut consumed = 0usize;
-                let mut targets = 0usize;
-                for a in args {
-                    if a == "-a" {
-                        continue;
-                    }
-                    if let Some(pos) = remaining.iter().position(|&d| d == a) {
-                        remaining.remove(pos);
-                        consumed += 1;
-                    } else if !a.is_empty() && !a.starts_with('-') {
-                        tee_targets.push(a.to_owned());
-                        targets += 1;
-                    } else {
-                        return None;
-                    }
-                }
-                if consumed == 0 || (targets == 0 && redirs == 0) {
-                    return None;
-                }
-                sinks += 1;
-            }
-            _ => return None,
-        }
-    }
-    (remaining.is_empty() && sinks >= 1).then_some(tee_targets)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,48 +505,5 @@ mod tests {
             .unwrap_or_default();
         assert!(hdr2.contains("foo#bar"));
         assert_eq!(docs2, vec![("EOF".to_owned(), "hi\n".to_owned())]);
-    }
-
-    #[test]
-    fn validate_heredoc_sinks_allows_inert_writes_and_blocks_interpreters_and_pipes() {
-        assert_eq!(
-            validate_heredoc_write_sinks("cat <<'EOF' > art.svg", &["EOF"]),
-            Some(vec![])
-        );
-        assert_eq!(
-            validate_heredoc_write_sinks(
-                "mkdir -p sub/dir && set -C && cat <<'EOF' > sub/dir/a.svg",
-                &["EOF"]
-            ),
-            Some(vec![])
-        );
-        assert_eq!(
-            validate_heredoc_write_sinks("tee -a out.txt <<'EOF'", &["EOF"]),
-            Some(vec!["out.txt".to_owned()])
-        );
-        assert_eq!(
-            validate_heredoc_write_sinks("tee .env <<'EOF'", &["EOF"]),
-            Some(vec![".env".to_owned()])
-        );
-        for bad in [
-            "sh <<'EOF'",
-            "bash <<'EOF'",
-            "python3 - <<'EOF'",
-            "node <<'EOF'",
-            "perl <<'EOF'",
-            "cat <<'EOF' | sh",
-            "cat <<'EOF' | python3",
-            "cat <<'EOF'",
-            "cat .env <<'EOF' > out.txt",
-            "tee <<'EOF'",
-            "mkdir -p a > out.txt && cat <<'EOF' > b.txt",
-            "set -e && cat <<'EOF' > b.txt",
-        ] {
-            assert_eq!(
-                validate_heredoc_write_sinks(bad, &["EOF"]),
-                None,
-                "must reject {bad}"
-            );
-        }
     }
 }

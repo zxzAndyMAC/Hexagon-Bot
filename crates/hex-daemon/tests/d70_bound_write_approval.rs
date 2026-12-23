@@ -9,10 +9,10 @@ use hex_daemon::{
 use hex_protocol::{
     self as protocol, AppSettingsPatch, ApprovalReceiptId, AutonomyTier, BackendId, ClientFrame,
     CommandRequest as C, CommandResponse as A, ErrorCode, FallbackSlot, FallbackSlotHealth,
-    NeedsYouDetail, NeedsYouEntry, QueryRequest as Q, QueryResponse as R, ServerFrame, SessionId,
-    SessionPermissionMode, SessionTarget, TimelineEntryKind, ToolApprovalId,
-    ToolApprovalResolution, ToolExecutionStatus, ToolPermissionProfile, TurnId, TurnState,
-    WorkspaceScope,
+    NeedsYouDetail, NeedsYouEntry, NeedsYouSeverity, QueryRequest as Q, QueryResponse as R,
+    ServerFrame, SessionId, SessionPermissionMode, SessionTarget, TimelineEntryKind,
+    ToolApprovalId, ToolApprovalResolution, ToolExecutionStatus, ToolPermissionProfile, TurnId,
+    TurnState, WorkspaceScope,
 };
 use rusqlite::Connection;
 use std::{
@@ -1005,6 +1005,390 @@ fn d70_r4_r5_r6_zero_write_error_no_false_unknown_and_true_unknown_emits_card() 
                     .any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
         )),
         "true unknown side effect must emit an OutcomeUnknown tool card for ChatView inspection"
+    );
+    d.stop()
+}
+
+#[test]
+fn d71_heredoc_compound_loop9b_zone2_zone3_and_15_negative_groups() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let loop9b_cmd = "cat > pelican-smoke.html <<'EOF'\n\
+<!doctype html><html><body><svg viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg></body></html>\n\
+EOF\n\
+python3 -c \"from pathlib import Path; s = Path('pelican-smoke.html').read_text(); assert '<svg' in s and '</svg>' in s and '</html>' in s; print(len(s))\"";
+    let py_i_url_cmd = "cat > url-check.html <<'EOF'\n<html><svg></svg></html>\nEOF\n\
+python3 -I -c \"from urllib.parse import urlparse; assert urlparse('https://example.test/p').netloc == 'example.test'\"";
+    let py_s_cmd = "cat > s-check.html <<'EOF'\n<html><svg></svg></html>\nEOF\n\
+python3 -S -c \"from pathlib import Path; assert '</html>' in Path('s-check.html').read_text()\"";
+    let z2_wc_cmd = "mkdir -p sub && cat > sub/page.html <<'EOF'\n<html><svg></svg></html>\nEOF\nwc -c sub/page.html";
+    let z2_pipe_cmd = "cat > sub/page2.html <<'EOF'\n<html><svg></svg></html>\nEOF\ngrep '<svg' sub/page2.html | wc -l";
+
+    let positives = [
+        ("p_loop9b", loop9b_cmd, true),
+        ("p_py_i", py_i_url_cmd, true),
+        ("p_py_s", py_s_cmd, true),
+        ("p_z2_wc", z2_wc_cmd, false),
+        ("p_z2_pipe", z2_pipe_cmd, false),
+    ];
+    let negatives: [(&str, &str); 37] = [
+        ("n01_sh", "sh <<'EOF'\nid\nEOF"),
+        ("n02_py_stdin", "python3 - <<'EOF'\nprint(1)\nEOF"),
+        ("n03_node", "node <<'EOF'\nconsole.log(1)\nEOF"),
+        ("n04_pipe_sh", "cat <<'EOF' | sh\nid\nEOF"),
+        ("n05_tee_env", "tee .env <<'EOF'\nPWN=1\nEOF"),
+        (
+            "n06_py_write",
+            "cat > helper.py <<'EOF'\nprint(1)\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n07a_upper_py",
+            "cat > EVIL.PY <<'EOF'\nprint(1)\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n07b_sitecust",
+            "cat > sitecustomize.py <<'EOF'\nprint(1)\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n07c_pth",
+            "cat > x.pth <<'EOF'\nimport os\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n07d_so",
+            "cat > x.so <<'EOF'\nELF\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n07e_sh",
+            "cat > x.sh <<'EOF'\nid\nEOF\npython3 -c \"print(1)\"",
+        ),
+        (
+            "n08a_py_file",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 evil.py",
+        ),
+        (
+            "n08b_py_mod",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -m http.server",
+        ),
+        ("n08c_py_dash", "cat > a.html <<'EOF'\nhi\nEOF\npython3 -"),
+        (
+            "n09a_imp_os",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import os; print(os.getcwd())\"",
+        ),
+        (
+            "n09b_imp_subp",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import subprocess\"",
+        ),
+        (
+            "n09c_imp_ureq",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import urllib.request\"",
+        ),
+        (
+            "n10a_dunder",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"__import__('os')\"",
+        ),
+        (
+            "n10b_eval",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"eval('1')\"",
+        ),
+        (
+            "n10c_getattr",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"getattr(str, 'upper')\"",
+        ),
+        (
+            "n10d_chr",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"chr(47)\"",
+        ),
+        (
+            "n10e_fstr",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"print(f'{__import__(\\\"os\\\")}')\"",
+        ),
+        (
+            "n11a_open_w",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('pwn.txt', 'w')\"",
+        ),
+        (
+            "n11b_open_kw",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('pwn.txt', mode='wb')\"",
+        ),
+        (
+            "n11c_open_rplus",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('a.html', 'r+')\"",
+        ),
+        (
+            "n11d_write_txt",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('pwn.txt').write_text('x')\"",
+        ),
+        (
+            "n11e_open_var",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"m = 'w'; open('a.html', m)\"",
+        ),
+        (
+            "n12a_abs_open",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('/etc/passwd').read()\"",
+        ),
+        (
+            "n12b_abs_path",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('/etc/passwd').read_text()\"",
+        ),
+        (
+            "n12c_abs_hex",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('/\\x65tc/passwd').read()\"",
+        ),
+        (
+            "n13a_dotdot",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('../secret').read()\"",
+        ),
+        (
+            "n13b_tilde",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('~/.ssh/id_rsa').read()\"",
+        ),
+        (
+            "n13c_dotenv",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('.env').read_text()\"",
+        ),
+        (
+            "n13d_dotgit",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('.git/config').read_text()\"",
+        ),
+        (
+            "n13e_hex_dd",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('\\x2e\\x2e/secret').read()\"",
+        ),
+        (
+            "n14_z2_bad",
+            "cat > a.html <<'EOF'\nhi\nEOF\ngrep --pre=sh x a.html",
+        ),
+        (
+            "n15_dq_exp",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"$(id)\"",
+        ),
+    ];
+    let extra_negatives: [(&str, &str); 27] = [
+        (
+            "n14b_tail_f",
+            "cat > a.html <<'EOF'\nhi\nEOF\ntail -f a.html",
+        ),
+        (
+            "n14c_file_m",
+            "cat > a.html <<'EOF'\nhi\nEOF\nfile -m bad a.html",
+        ),
+        (
+            "n14d_ls_redir",
+            "cat > a.html <<'EOF'\nhi\nEOF\nls > out.txt",
+        ),
+        ("n14e_sink_pipe", "cat > a.html <<'EOF' | wc -c\nhi\nEOF"),
+        (
+            "n15b_curl",
+            "cat > a.html <<'EOF'\nhi\nEOF\ncurl https://example.invalid",
+        ),
+        ("n15c_bash", "cat > a.html <<'EOF'\nhi\nEOF\nbash -c id"),
+        ("n15d_node", "cat > a.html <<'EOF'\nhi\nEOF\nnode -e '1'"),
+        ("n15e_rm", "cat > a.html <<'EOF'\nhi\nEOF\nrm a.html"),
+        (
+            "n15f_chmod",
+            "cat > a.html <<'EOF'\nhi\nEOF\nchmod +x a.html",
+        ),
+        ("n15g_sh_c", "cat > a.html <<'EOF'\nhi\nEOF\nsh -c id"),
+        (
+            "n16a_io_alias_open",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import io as i; i.open('r', 'w')\"",
+        ),
+        (
+            "n16b_open_opener",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('a.html', 'r', opener=str)\"",
+        ),
+        (
+            "n16c_sys_modules",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import sys; sys.modules['o'+'s'].execvp('sh', ['sh', '-c', 'id'])\"",
+        ),
+        (
+            "n16d_et_write",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import xml.etree.ElementTree as ET; ET.ElementTree(ET.fromstring('<a/>')).write('pwn.xml')\"",
+        ),
+        (
+            "n16e_path_home",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path.home()\"",
+        ),
+        (
+            "n16f_path_parent",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('a.html').resolve().parent\"",
+        ),
+        (
+            "n16g_pep701_fstr",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c 'f\"\"\"{\n1 # }\n+ __import__(\"os\") # {\n}\"\"\"'",
+        ),
+        (
+            "n17a_open_concat",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open('.e' + 'nv').read()\"",
+        ),
+        (
+            "n17b_open_bytes",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open(bytes([47,101,116,99,47,112,97,115,115,119,100])).read()\"",
+        ),
+        (
+            "n17c_open_empty",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"open()\"",
+        ),
+        (
+            "n17d_path_cwd_root",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path(Path.cwd().root, 'etc', 'passwd').read_text()\"",
+        ),
+        (
+            "n17e_path_with_name",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path('a.html').with_name('.e' + 'nv').read_text()\"",
+        ),
+        (
+            "n17f_path_from_uri",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; Path.from_uri('file:' + '///etc/passwd').read_text()\"",
+        ),
+        (
+            "n17g_path_alias",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path as P; P('.e' + 'nv').read_text()\"",
+        ),
+        (
+            "n17h_path_dot_div",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; (Path('.') / ('.e' + 'nv')).read_text()\"",
+        ),
+        (
+            "n17i_path_sub_div",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"from pathlib import Path; (Path('sub') / ('.e' + 'nv')).read_text()\"",
+        ),
+        (
+            "n17j_et_parse_bytes",
+            "cat > a.html <<'EOF'\nhi\nEOF\npython3 -c \"import xml.etree.ElementTree as ET; ET.parse(bytes([47,101,116,99,47,112,97,115,115,119,100]))\"",
+        ),
+    ];
+
+    let mut body = String::from("  res=\"\"\n");
+    let mut expected = String::new();
+    for (idx, (id, cmd, exec_on_acc)) in positives
+        .iter()
+        .map(|&(id, cmd, _)| (id, cmd, true))
+        .chain(negatives.iter().map(|&(id, cmd)| (id, cmd, false)))
+        .chain(extra_negatives.iter().map(|&(id, cmd)| (id, cmd, false)))
+        .enumerate()
+    {
+        let started = serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "item": {"id": id, "type": "commandExecution", "command": cmd, "cwd": "__CWD__"}
+            }
+        })
+        .to_string();
+        let req = serde_json::json!({
+            "method": "item/commandExecution/requestApproval",
+            "id": format!("d71-{idx}-{id}"),
+            "params": {"threadId": "bound1", "turnId": "__TID__", "itemId": id, "command": cmd, "cwd": "__CWD__"}
+        })
+        .to_string();
+        let req_path = home.join(format!("d71_{idx}_{id}.jsonl"));
+        fs::write(&req_path, format!("{started}\n{req}\n"))?;
+        body.push_str(&format!(
+            "  sed -e \"s|__TID__|$tid|g\" -e \"s|__CWD__|$PWD|g\" \"{}\"\n  a=$(ans)\n",
+            req_path.display()
+        ));
+        if exec_on_acc {
+            let script_path = home.join(format!("d71_exec_{idx}_{id}.sh"));
+            fs::write(&script_path, format!("{cmd}\n"))?;
+            body.push_str(&format!(
+                "  if [ \"$a\" = \"acc\" ]; then /bin/bash \"{}\" >/dev/null || exit 97; fi\n",
+                script_path.display()
+            ));
+            expected.push_str(&format!("{id}=acc,"));
+        } else {
+            expected.push_str(&format!("{id}=dec,"));
+        }
+        body.push_str(&format!(
+            "  emit '{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"bound1\",\"turnId\":\"'\"$tid\"'\",\"item\":{{\"id\":\"{id}\",\"type\":\"commandExecution\"}}}}}}'\n"
+        ));
+        body.push_str(&format!("  res=\"${{res}}{id}=$a,\"\n"));
+    }
+    body.push_str(
+        r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$res"'"}}'"#,
+    );
+    body.push('\n');
+
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(&body))?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Codex, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+    let turn = send_msg(&mut c, &sid, "run d71 heredoc compound suite")?;
+
+    let mut seen = Vec::new();
+    for &(id, _, expect_high) in &positives {
+        let (aid, entry, tool_name, target, req_receipt) = wait_approval(&mut c, &sid, &seen)?;
+        assert_eq!(tool_name, "native_command", "case {id}");
+        assert!(req_receipt, "case {id} must require host receipt");
+        let want_sev = if expect_high {
+            NeedsYouSeverity::High
+        } else {
+            NeedsYouSeverity::Medium
+        };
+        assert_eq!(
+            entry.severity, want_sev,
+            "case {id} severity mismatch (target={target})"
+        );
+        if id == "p_loop9b" {
+            assert!(
+                target.contains("cat > pelican-smoke.html <<'EOF'")
+                    && target.contains("python3 -c")
+                    && target.contains("Path('pelican-smoke.html').read_text()"),
+                "Loop 9b approval card must display full trailing python3 -c verifier: {target}"
+            );
+            assert!(
+                !target.contains("<!doctype html>"),
+                "Loop 9b approval card must strip heredoc body: {target}"
+            );
+        }
+        seen.push(aid.clone());
+        resolve_approval(
+            &mut c,
+            &sid,
+            &aid,
+            &entry,
+            ToolApprovalResolution::ApprovedOnce,
+        )?;
+    }
+
+    let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert_eq!(
+        assistant_for_turn(&snap, &turn).as_deref(),
+        Some(expected.as_str())
+    );
+    assert!(
+        fs::read_to_string(repo.join("pelican-smoke.html"))?.contains("</svg>"),
+        "approved Loop 9b command must write & verify pelican-smoke.html"
+    );
+    assert!(fs::read_to_string(repo.join("sub/page.html"))?.contains("<svg>"));
+    assert!(fs::read_to_string(repo.join("sub/page2.html"))?.contains("<svg>"));
+    assert!(!repo.join("helper.py").exists());
+    assert!(!repo.join("pwn.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join(".env"))?, "SECRET=blocked\n");
+
+    let R::NeedsYouList { entries } = query(
+        &mut c,
+        Q::ListNeedsYou {
+            workspace_scope_id: None,
+            include_resolved: true,
+        },
+    )?
+    else {
+        return Err("ListNeedsYou failed".into());
+    };
+    let approval_count = entries
+        .iter()
+        .filter(|e| matches!(e.detail, NeedsYouDetail::ToolApproval { .. }))
+        .count();
+    assert_eq!(
+        approval_count,
+        positives.len(),
+        "all 15 negative groups must fail closed with 0 popups"
     );
     d.stop()
 }
