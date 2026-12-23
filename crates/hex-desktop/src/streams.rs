@@ -368,6 +368,57 @@ fn conflict() -> ProtocolError {
     )
 }
 
+fn modal_open(modal_depth: &mut watch::Receiver<usize>) -> bool {
+    *modal_depth.borrow_and_update() > 0
+}
+
+// D75-2: Suspend the receipt timeout while a blocking native modal holds the
+// macOS main runloop (preventing WKWebView eval_with_callback from completing).
+// Callers poll this inside peer.ended() / document.changed() / cancel select!
+// barriers so peer loss, navigation, and cancellation still interrupt immediately.
+pub(crate) async fn wait_receipt_with_modal_pause(
+    receipt: &mut Receipt,
+    modal_depth: &mut watch::Receiver<usize>,
+    limit: Duration,
+) -> bool {
+    let mut watch_open = true;
+    loop {
+        while watch_open && modal_open(modal_depth) {
+            tokio::select! {
+                biased;
+                res = receipt.recv() => return matches!(res, Some(true)),
+                changed = modal_depth.changed() => {
+                    if changed.is_err() {
+                        watch_open = false;
+                    }
+                }
+            }
+        }
+
+        let deadline = tokio::time::sleep(limit);
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                res = receipt.recv() => return matches!(res, Some(true)),
+                changed = modal_depth.changed(), if watch_open => {
+                    match changed {
+                        Ok(()) => {
+                            if modal_open(modal_depth) {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            watch_open = false;
+                        }
+                    }
+                }
+                _ = &mut deadline => return false,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_EPOCH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -487,6 +538,7 @@ impl Subscription {
     async fn pump(&mut self, io: &mut UnixStream, peer: &Peer) -> Result<ServerFrame> {
         let mut backend = None;
         let mut done = false;
+        let mut modal_depth = crate::native::modal_depth();
         loop {
             // A buffered old tail can run before select! polls cancellation
             // again. It must not revoke the shared peer on EOF or wrong epoch.
@@ -540,7 +592,12 @@ impl Subscription {
                     // One outstanding evaluation per paced stream. Await off
                     // AppKit, inside the cancellation and generation barriers.
                     if let Some(mut receipt) = (self.emit)(&frame).map_err(|_| unavailable())?
-                        && !matches!(timeout(wire::LIMIT, receipt.recv()).await, Ok(Some(true)))
+                        && !wait_receipt_with_modal_pause(
+                            &mut receipt,
+                            &mut modal_depth,
+                            wire::LIMIT,
+                        )
+                        .await
                     {
                         return Err(unavailable());
                     }

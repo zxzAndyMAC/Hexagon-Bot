@@ -105,6 +105,8 @@ pub fn execution(frame: &ClientFrame) -> bool {
         )
 }
 
+// D75-2: ResolveToolApproval waits for post-confirmation daemon commit; give it
+// a 15s reply budget instead of 3s wire::LIMIT without entering execution().
 pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
     match frame {
         ClientFrame::Command {
@@ -119,7 +121,8 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
             command:
                 CommandRequest::CaptureBrowserFrame { .. }
                 | CommandRequest::UploadAvatar { .. }
-                | CommandRequest::TestSpeechRoute { .. },
+                | CommandRequest::TestSpeechRoute { .. }
+                | CommandRequest::ResolveToolApproval { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),

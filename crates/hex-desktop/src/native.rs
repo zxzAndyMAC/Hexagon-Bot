@@ -4,7 +4,42 @@ pub(crate) mod text;
 pub use crate::notifications::Notifications;
 use crate::{Desktop, Result, denied, events::Hold, unavailable, workspace};
 use hex_protocol::{ErrorCode, ProtocolError};
+use std::sync::{Arc, OnceLock};
 use tauri::{Manager, WebviewWindow};
+use tokio::sync::watch;
+
+static MODAL_DEPTH: OnceLock<Arc<watch::Sender<usize>>> = OnceLock::new();
+
+fn modal_depth_sender() -> &'static Arc<watch::Sender<usize>> {
+    MODAL_DEPTH.get_or_init(|| Arc::new(watch::channel(0).0))
+}
+
+// D75-2: Observe active blocking AppKit modal depth so stream receipt timers
+// pause while the main thread is inside [NSAlert runModal].
+pub(crate) fn modal_depth() -> watch::Receiver<usize> {
+    modal_depth_sender().subscribe()
+}
+
+pub(crate) struct ModalGuard {
+    tx: Arc<watch::Sender<usize>>,
+}
+
+impl ModalGuard {
+    pub(crate) fn enter_on(tx: Arc<watch::Sender<usize>>) -> Self {
+        tx.send_modify(|n| *n = n.saturating_add(1));
+        Self { tx }
+    }
+}
+
+impl Drop for ModalGuard {
+    fn drop(&mut self) {
+        self.tx.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+pub(crate) fn enter_modal() -> ModalGuard {
+    ModalGuard::enter_on(Arc::clone(modal_depth_sender()))
+}
 
 #[cfg(target_os = "macos")]
 mod mac {
@@ -166,14 +201,23 @@ async fn panel_held(
                 } else {
                     None
                 };
-                let answer = Native::prompt(
-                    &buffer(&body).ok_or_else(denied)?,
-                    epoch,
-                    output,
-                    &buffer(lang.cancel()).ok_or_else(denied)?,
-                    &buffer(lang.confirm()).ok_or_else(denied)?,
-                    &buffer(lang.secret()).ok_or_else(denied)?,
-                );
+                let body_buf = buffer(&body).ok_or_else(denied)?;
+                let cancel_buf = buffer(lang.cancel()).ok_or_else(denied)?;
+                let confirm_buf = buffer(lang.confirm()).ok_or_else(denied)?;
+                let secret_buf = buffer(lang.secret()).ok_or_else(denied)?;
+                // D75-2: Hold modal_depth > 0 across the blocking AppKit modal
+                // window so stream receipt timers pause while WKWebView is blocked.
+                let answer = {
+                    let _modal = enter_modal();
+                    Native::prompt(
+                        &body_buf,
+                        epoch,
+                        output,
+                        &cancel_buf,
+                        &confirm_buf,
+                        &secret_buf,
+                    )
+                };
                 if !workspace::valid_document(&window, &state, page) {
                     return Err(denied());
                 }
