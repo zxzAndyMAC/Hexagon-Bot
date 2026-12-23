@@ -477,3 +477,289 @@ fn exact_stream_product_version_digest_model_and_effort_are_required() -> Check 
     }
     Ok(())
 }
+
+struct RecordingHost {
+    binding: session::NativeBinding,
+    redactor: SecretRedactor,
+    deltas: std::sync::Mutex<Vec<String>>,
+    gate_file: Option<PathBuf>,
+    gate_after: usize,
+}
+
+impl RecordingHost {
+    fn dummy() -> std::io::Result<(tempfile::TempDir, Self)> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("ws");
+        let private_home = dir.path().join("priv");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&private_home)?;
+        let root = root.canonicalize()?;
+        let private_home = private_home.canonicalize()?;
+        let meta = root.metadata()?;
+        let binding = session::NativeBinding {
+            subject: hex_core::BotId::from_uuid(hex_core::UuidV7::from_parts(1, 0, [1; 8])),
+            session: hex_core::SessionId::from_uuid(hex_core::UuidV7::from_parts(2, 0, [2; 8])),
+            generation: 1,
+            root,
+            identity: (meta.dev(), meta.ino()),
+            private_home,
+            protocol: session::NativeProtocol::CodexAppServer,
+            binary: hex_core::sha256(b"dummy"),
+            requested: SessionPermissionMode::ReadOnlyPlan,
+            ancestor: SessionPermissionMode::ReadOnlyPlan,
+            organization: SessionPermissionMode::ReadOnlyPlan,
+            capability: SessionPermissionMode::ReadOnlyPlan,
+            expires: std::time::Instant::now() + Duration::from_secs(60),
+            ade: None,
+        };
+        Ok((
+            dir,
+            Self {
+                binding,
+                redactor: SecretRedactor::new(),
+                deltas: std::sync::Mutex::new(Vec::new()),
+                gate_file: None,
+                gate_after: 0,
+            },
+        ))
+    }
+
+    fn chunks(&self) -> Vec<String> {
+        self.deltas.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl session::NativeHost for RecordingHost {
+    fn binding(&self) -> Result<session::NativeBinding> {
+        Ok(self.binding.clone())
+    }
+
+    fn redactor(&self) -> &SecretRedactor {
+        &self.redactor
+    }
+
+    fn register(&self, _: &session::NativeBinding, _: &TurnCancel) -> Result<()> {
+        Ok(())
+    }
+
+    fn launch(&self, _: &session::NativeBinding, mut cmd: Command) -> Result<std::process::Child> {
+        cmd.spawn().map_err(|_| Unavailable)
+    }
+
+    fn resume(&self, _: &session::NativeBinding, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn begin_turn(
+        &self,
+        _: &session::NativeBinding,
+        _: u64,
+        _: hex_core::ContentDigest,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_delta(&self, delta: &str) -> Result<()> {
+        let count = {
+            let mut guard = self.deltas.lock().map_err(|_| Stale)?;
+            guard.push(delta.to_owned());
+            guard.len()
+        };
+        if let Some(gate) = &self.gate_file
+            && count >= self.gate_after
+            && !gate.exists()
+        {
+            let _ = fs::write(gate, b"go");
+        }
+        Ok(())
+    }
+
+    fn quiesce(&self, _: &session::NativeBinding, _: u64) -> Result<()> {
+        Ok(())
+    }
+
+    fn classify(&self, _: &Value) -> Result<(hex_core::ToolRiskClass, bool)> {
+        Ok((hex_core::ToolRiskClass::ReadOnlyProbe, false))
+    }
+
+    async fn review(
+        &self,
+        _: &session::NativeCall,
+        _: &Value,
+    ) -> Result<Option<session::NativeReceipt>> {
+        Ok(None)
+    }
+
+    fn consume(&self, _: session::NativeReceipt) -> Result<()> {
+        Ok(())
+    }
+
+    fn finish(&self, _: &session::NativeBinding, _: Option<GroupExit>, _: bool) {}
+}
+
+#[tokio::test]
+async fn d65_streaming_emits_deltas_before_turn_completed_with_cjk_and_d64_breaks() -> Check {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let bin = home.join(".local/bin");
+    let root = home.join("ws");
+    let private_home = home.join("priv");
+    for path in [&home, &home.join(".local"), &bin, &root, &private_home] {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let gate = private_home.join("release_complete");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+read -r _init
+echo '{{"id":1,"result":{{}}}}'
+read -r _inited
+read -r _thread
+echo '{{"id":2,"result":{{"thread":{{"id":"th-d65"}}}}}}'
+read -r _turn
+echo '{{"id":3,"result":{{"turn":{{"id":"tu-d65"}}}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"Hello world "}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"你好"}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"世界"}}}}'
+echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m2","delta":"完成"}}}}'
+i=0
+while [ ! -f "{}" ] && [ "$i" -lt 400 ]; do
+  /bin/sleep 0.01
+  i=$((i + 1))
+done
+if [ ! -f "{}" ]; then
+  exit 91
+fi
+echo '{{"method":"turn/completed","params":{{"threadId":"th-d65","turn":{{"id":"tu-d65","status":"completed"}}}}}}'
+read -r _eof || true
+"#,
+        gate.display(),
+        gate.display()
+    );
+    let codex_path = bin.join("codex");
+    fs::write(&codex_path, script.as_bytes())?;
+    fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o700))?;
+    let digest = hex_core::sha256(script.as_bytes());
+    let install =
+        Installation::from_verified_path_with_home("codex", home, codex_path, digest, None)?;
+    let meta = root.metadata()?;
+    let host = RecordingHost {
+        binding: session::NativeBinding {
+            subject: hex_core::BotId::from_uuid(hex_core::UuidV7::from_parts(3, 0, [3; 8])),
+            session: hex_core::SessionId::from_uuid(hex_core::UuidV7::from_parts(4, 0, [4; 8])),
+            generation: 1,
+            root,
+            identity: (meta.dev(), meta.ino()),
+            private_home,
+            protocol: session::NativeProtocol::CodexAppServer,
+            binary: digest,
+            requested: SessionPermissionMode::ReadOnlyPlan,
+            ancestor: SessionPermissionMode::ReadOnlyPlan,
+            organization: SessionPermissionMode::ReadOnlyPlan,
+            capability: SessionPermissionMode::ReadOnlyPlan,
+            expires: std::time::Instant::now() + Duration::from_secs(30),
+            ade: None,
+        },
+        redactor: SecretRedactor::new(),
+        deltas: std::sync::Mutex::new(Vec::new()),
+        gate_file: Some(gate.clone()),
+        gate_after: 3,
+    };
+    let (tx, rx) = session::native_mailbox();
+    let (turn, _steer, done) = session::NativeTurn::prepare("stream test".into());
+    tx.send(turn).await?;
+    drop(tx);
+    let cancel = TurnCancel::default();
+    install.serve(&host, None, rx, cancel).await?;
+    let reply = done.await?;
+    let chunks = host.chunks();
+    assert!(
+        gate.exists(),
+        "host must receive >= 3 on_delta callbacks before turn/completed"
+    );
+    assert!(
+        chunks.len() >= 3,
+        "expected >= 3 live chunks, got {chunks:?}"
+    );
+    assert_eq!(chunks.concat(), reply.text);
+    assert_eq!(reply.text, "Hello world 你好世界\n\n完成");
+    Ok(())
+}
+
+#[test]
+fn d65_stream_sanitizer_strips_cross_chunk_ansi_csi_and_osc() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    let mut sanitizer = stream::StreamSanitizer::default();
+    let parts = [
+        "\x1b",
+        "[31mhello ",
+        "\x1b]0;window-title",
+        "\x07world ",
+        "\x1b]0;st-title\x1b",
+        "\\ok",
+    ];
+    for part in parts {
+        sanitizer.push(part, host.redactor(), &host)?;
+    }
+    let full = sanitizer.finish(host.redactor(), &host)?;
+    let chunks = host.chunks();
+    assert_eq!(chunks.concat(), full);
+    assert_eq!(full, "hello world ok");
+    assert_eq!(full, stream::sanitize(&parts.concat(), host.redactor()));
+    assert!(chunks.iter().all(|c| !c.contains('\x1b')));
+    Ok(())
+}
+
+#[test]
+fn d65_stream_sanitizer_blocks_cross_chunk_secret_leak_and_cross_boundary_bearer() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    let mut sanitizer = stream::StreamSanitizer::default();
+    for part in [
+        "prefix ",
+        "sk-proj-",
+        "1234567890abcdefghijklmnop",
+        " suffix",
+    ] {
+        sanitizer.push(part, host.redactor(), &host)?;
+    }
+    let full = sanitizer.finish(host.redactor(), &host)?;
+    let chunks = host.chunks();
+    assert_eq!(chunks.concat(), full);
+    assert!(full.contains("[REDACTED]"));
+    for chunk in &chunks {
+        assert!(!chunk.contains("sk-proj-"), "leaked prefix: {chunk:?}");
+        assert!(
+            !chunk.contains("1234567890"),
+            "leaked secret payload: {chunk:?}"
+        );
+    }
+
+    // Cross-boundary multi-token secret ("Bearer " + token) must fail closed before emission.
+    let (_dir2, host2) = RecordingHost::dummy()?;
+    let mut sanitizer2 = stream::StreamSanitizer::default();
+    sanitizer2.push("Bearer ", host2.redactor(), &host2)?;
+    let err = sanitizer2.push("abcdefgh1234 ", host2.redactor(), &host2);
+    assert_eq!(err, Err(AgentError::Denied));
+    assert!(
+        host2.chunks().iter().all(|c| !c.contains("abcdefgh1234")),
+        "secret token must never be emitted before fail-closed check"
+    );
+    Ok(())
+}
+
+#[test]
+fn d65_stream_sanitizer_rejects_overflow_over_64kib_fail_closed() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    let mut sanitizer = stream::StreamSanitizer::default();
+    let block = "a".repeat(16_384);
+    for _ in 0..4 {
+        sanitizer.push(&block, host.redactor(), &host)?;
+    }
+    assert_eq!(
+        sanitizer.push("x", host.redactor(), &host),
+        Err(AgentError::TooLarge)
+    );
+    Ok(())
+}

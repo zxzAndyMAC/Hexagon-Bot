@@ -391,33 +391,6 @@ pub(super) fn alive(id: Pid) -> bool {
     true
 }
 
-/// Only finalized, bounded message text leaves the protocol decoder. In
-/// particular, never publish partial deltas on error, truncation or EOF.
-pub(super) fn sanitize(raw: &str, redactor: &SecretRedactor) -> String {
-    let mut visible = Zeroizing::new(String::new());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\x1b' => match chars.next() {
-                Some('[') => {
-                    let _ = chars.find(|c| ('@'..='~').contains(c));
-                }
-                Some(']' | 'P' | '_' | '^') => {
-                    let _ = chars.find(|&c| matches!(c, '\x07' | '\x1b'));
-                    if chars.clone().next() == Some('\\') {
-                        let _ = chars.next();
-                    }
-                }
-                _ => {}
-            },
-            '\n' | '\t' => visible.push(c),
-            _ if !c.is_control() => visible.push(c),
-            _ => {}
-        }
-    }
-    redactor.redact_for_diagnostic(&visible)
-}
-
 impl<H: session::NativeHost> session::Run<'_, H> {
     pub async fn send(&mut self, frame: Value) -> Result<()> {
         self.check()?;
@@ -437,14 +410,5 @@ impl<H: session::NativeHost> session::Run<'_, H> {
         let frame = self.pipe.read().await?;
         self.check()?;
         Ok(frame)
-    }
-
-    pub fn delta(&mut self, text: &Value) -> Result<()> {
-        let part = text.as_str().ok_or(AgentError::InvalidFrame)?;
-        if self.text.len() + part.len() > 65536 {
-            return Err(AgentError::TooLarge);
-        }
-        self.text.push_str(part);
-        Ok(())
     }
 }

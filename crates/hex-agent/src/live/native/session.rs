@@ -1,7 +1,7 @@
 //! A registered, isolated process is the unit of persistence. The daemon owns
 //! CheckedRoot, OS confinement, the approval ledger and the transcript watermark.
 use super::{
-    process::{Channel, alive, sanitize},
+    process::{Channel, alive},
     *,
 };
 use hex_core::{
@@ -119,6 +119,9 @@ pub trait NativeHost: Sync {
     fn resume(&self, binding: &NativeBinding, native_id: &str) -> Result<()>;
     /// Claim the next authorized host turn and open its effect fence only after Pre.
     fn begin_turn(&self, binding: &NativeBinding, turn: u64, prompt: ContentDigest) -> Result<()>;
+    fn on_delta(&self, _delta: &str) -> Result<()> {
+        Ok(())
+    }
     /// Revoke write access and confirm quiescence before exposing success.
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> Result<()>;
     /// Deterministic tool/path checks may raise risk or deny, never lower it.
@@ -165,6 +168,7 @@ pub(super) struct Run<'a, H: NativeHost> {
     pub id: String,
     pub sequence: u64,
     pub text: Zeroizing<String>,
+    pub(super) stream: super::stream::StreamSanitizer,
     pub steering: Vec<(String, SteerDisposition)>,
 }
 
@@ -180,8 +184,8 @@ pub(super) fn identifier(v: &Value) -> Result<&str> {
         .ok_or(AgentError::InvalidFrame)
 }
 
-impl<H: NativeHost> Run<'_, H> {
-    pub fn host(&self) -> &H {
+impl<'a, H: NativeHost> Run<'a, H> {
+    pub fn host(&self) -> &'a H {
         self.lease.host
     }
 
@@ -296,11 +300,7 @@ impl<H: NativeHost> Run<'_, H> {
             self.binding()
                 .current(self.lease.host, &self.lease.cancel)?;
             self.guard().inspect(&self.id).map_err(|_| Denied)?;
-            let text = sanitize(&self.text, self.guard());
-            if text.len() > 65536 || self.guard().inspect(&text).is_err() {
-                return Err(Denied);
-            }
-            self.text = Zeroizing::default();
+            let text = self.finish_stream()?;
             turn.done
                 .send(NativeReply {
                     native_id: self.id.clone(),
@@ -408,6 +408,7 @@ impl Installation {
             id: resume.unwrap_or_default().to_owned(),
             sequence: 0,
             text: Zeroizing::default(),
+            stream: super::stream::StreamSanitizer::default(),
             steering: Vec::new(),
         };
         let direct_revocation = async {

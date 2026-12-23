@@ -89,6 +89,7 @@ struct NativeRun {
     pending: Mutex<Option<Approved>>,
     steer: steer::SteerMailbox,
     wake: Mutex<Option<std::task::Waker>>,
+    delta_tx: std::sync::mpsc::Sender<String>,
 }
 
 impl Host {
@@ -245,6 +246,7 @@ impl Host {
             .ok_or(Error::Denied)?;
         let prompt_digest = payload.turn_digest();
         let prompt_text = payload.user_message;
+        let (delta_tx, delta_rx) = std::sync::mpsc::channel();
         let bridge = NativeRun {
             channel,
             rt: self.rt.clone(),
@@ -273,22 +275,39 @@ impl Host {
             pending: Mutex::new(None),
             steer: self.control.steer(),
             wake: Mutex::new(None),
+            delta_tx,
         };
-        let result = bridge.serve(install, prompt_text);
+        let mut seq: u64 = 0;
+        let result = bridge.serve(install, prompt_text, || {
+            while let Ok(chunk) = delta_rx.try_recv() {
+                require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
+                seq += 1;
+                runtime
+                    .port(self)
+                    .emit(agent::Event {
+                        fence: fence.clone(),
+                        seq,
+                        origin: agent::Origin::Live,
+                        payload: agent::Payload::Delta("native".into(), chunk),
+                    })
+                    .map_err(|_| Error::Stale)?;
+            }
+            Ok(())
+        });
         let result = bridge.private.finish(result).and_then(|reply| {
             bridge.anchor.verify(&self.rt.store.root)?;
             Ok(reply)
         });
-        if result.is_err()
-            && let Some(proof) = route.live_probe()
-        {
-            let _ = proof.record(bridge.generation, Handshake::default());
-            self.rt.changes.notify();
-        }
         if result.is_err() {
+            self.coalescer.close();
+            if let Some(proof) = route.live_probe() {
+                let _ = proof.record(bridge.generation, Handshake::default());
+                self.rt.changes.notify();
+            }
             self.lease.take();
         }
         if bridge.registered.load(Ordering::Acquire) && !bridge.clean.load(Ordering::Acquire) {
+            self.coalescer.close();
             self.unknown_side_effect.store(true, Ordering::Release);
             if !self.token.is_cancelled() {
                 let turn = self.lane.active.turn_id.clone();
@@ -315,37 +334,69 @@ impl Host {
             }
             other => other?,
         };
-        require(self.current(&fence) && !self.control.manual_pending())?;
-        for (id, disposition) in reply.steering {
-            self.resolve_steer(&fence, &id, disposition)
-                .map_err(|_| Error::Stale)?;
-        }
-        let checkpoint = bridge.checkpoint.clone();
-        let id = (bridge.root.is_some() && protocol != LegacyCodex).then_some(reply.native_id);
-        let lane = self.lane.clone();
-        let parent = self.token.clone();
-        self.rt.store.db.write(move |db| {
-            checkpoint.check(db)?;
-            plan.check(db, &lane)?;
-            require(!parent.is_cancelled())?;
-            checkpoint.settle(db, id.as_deref())
-        })?;
-        let mut port = runtime.port(self);
-        for (seq, payload) in [
-            (1, agent::Payload::Delta("native".into(), reply.text)),
-            (2, agent::Payload::Terminal(agent::Stop::Completed)),
-        ] {
+        let settled = (|| -> Result<()> {
+            require(self.current(&fence) && !self.control.manual_pending())?;
+            for (id, disposition) in reply.steering {
+                self.resolve_steer(&fence, &id, disposition)
+                    .map_err(|_| Error::Stale)?;
+            }
+            let checkpoint = bridge.checkpoint.clone();
+            let id = (bridge.root.is_some() && protocol != LegacyCodex).then_some(reply.native_id);
+            let lane = self.lane.clone();
+            let parent = self.token.clone();
+            self.rt.store.db.write(move |db| {
+                checkpoint.check(db)?;
+                plan.check(db, &lane)?;
+                require(!parent.is_cancelled())?;
+                checkpoint.settle(db, id.as_deref())
+            })?;
+            while let Ok(chunk) = delta_rx.try_recv() {
+                require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
+                seq += 1;
+                runtime
+                    .port(self)
+                    .emit(agent::Event {
+                        fence: fence.clone(),
+                        seq,
+                        origin: agent::Origin::Live,
+                        payload: agent::Payload::Delta("native".into(), chunk),
+                    })
+                    .map_err(|_| Error::Stale)?;
+            }
+            if self.output != reply.text {
+                let Some(suffix) = reply.text.strip_prefix(&self.output) else {
+                    return Err(Error::Stale);
+                };
+                if !suffix.is_empty() {
+                    require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
+                    seq += 1;
+                    runtime
+                        .port(self)
+                        .emit(agent::Event {
+                            fence: fence.clone(),
+                            seq,
+                            origin: agent::Origin::Live,
+                            payload: agent::Payload::Delta("native".into(), suffix.to_owned()),
+                        })
+                        .map_err(|_| Error::Stale)?;
+                }
+            }
             require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
-            port.emit(agent::Event {
-                fence: fence.clone(),
-                seq,
-                origin: agent::Origin::Live,
-                payload,
-            })
-            .map_err(|_| Error::Stale)?;
-        }
+            seq += 1;
+            runtime
+                .port(self)
+                .emit(agent::Event {
+                    fence: fence.clone(),
+                    seq,
+                    origin: agent::Origin::Live,
+                    payload: agent::Payload::Terminal(agent::Stop::Completed),
+                })
+                .map_err(|_| Error::Stale)?;
+            Ok(())
+        })();
         self.coalescer.close();
         self.lease.take();
+        settled?;
         Ok(agent::Stop::Completed)
     }
 
@@ -490,12 +541,14 @@ impl NativeRun {
         &self,
         install: agent::live::Installation,
         prompt: String,
+        mut on_tick: impl FnMut() -> Result<()>,
     ) -> Result<agent::live::NativeReply> {
         let (send, turns) = native_mailbox();
         let (turn, steer, mut done) = NativeTurn::prepare(prompt);
         send.try_send(turn).map_err(|_| Error::Denied)?;
         drop(send);
         let cancel = self.guard.cancel_token();
+        let mut stream_err = None;
         let result = thread::scope(|scope| {
             let worker = scope.spawn(|| {
                 install.serve_blocking(self, self.resume.as_deref(), turns, cancel.clone())
@@ -505,6 +558,13 @@ impl NativeRun {
                     || (self.channel.direct_home().is_none() && !self.channel.current())
                 {
                     self.guard.trigger();
+                }
+                if stream_err.is_none()
+                    && let Err(err) = on_tick()
+                {
+                    self.guard.trigger();
+                    cancel.cancel();
+                    stream_err = Some(err);
                 }
                 if let Ok(mut wake) = self.wake.lock()
                     && let Some(waker) = wake.take()
@@ -522,8 +582,12 @@ impl NativeRun {
             }
             worker.join().map_err(|_| Error::OutcomeUnknown)
         })?;
+        if let Some(err) = stream_err {
+            return Err(err);
+        }
         result.map_err(|_| Error::Denied)?;
         require(self.clean.load(Ordering::Acquire) && !self.parent.is_cancelled())?;
+        on_tick()?;
         done.try_recv().map_err(|_| Error::Stale)
     }
 }

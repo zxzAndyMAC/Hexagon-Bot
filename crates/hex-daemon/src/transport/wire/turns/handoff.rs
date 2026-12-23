@@ -430,6 +430,24 @@ impl Lane {
         t.model_id = target.model_id.clone();
         self.active.save(db)?;
         if reason == SwitchoverReason::ManualSwitch {
+            if self
+                .manual_effort
+                .as_ref()
+                .is_some_and(|(slot, _)| *slot == *slot_index)
+            {
+                let chain = FallbackChain::get(
+                    db,
+                    &Bot::get(db, &self.active.summary.bot_id)?.fallback_chain_id,
+                )?;
+                Choice {
+                    id: format!("{}/{}", self.active.session_id, self.active.summary.bot_id),
+                    backend: self.active.summary.backend_id.clone(),
+                    model: self.active.summary.model_id.clone(),
+                    effort: self.effort(*slot_index).map(str::to_owned),
+                    rev: Some(chain.updated_at_ms),
+                }
+                .save(db)?;
+            }
             let capsule = HandoffCapsule {
                 from_backend_id: trace.from_backend_id,
                 from_model_id: trace.from_model_id,

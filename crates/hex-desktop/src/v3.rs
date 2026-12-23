@@ -495,7 +495,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 && model_id == &r.next_turn_model_id
                 && effort == &r.next_turn_effort
                 && policy == &r.applied_policy
-                && *expected_rev < r.rev
+                && *expected_rev == r.rev
                 && selection(r, handoff.as_deref())
         }
         (C::SetKeepAwakeMode { mode, .. }, A::KeepAwakeUpdated { state }) => mode == &state.mode,

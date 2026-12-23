@@ -407,6 +407,18 @@ impl NativeHost for NativeRun {
         self.negotiated(false)
     }
 
+    fn on_delta(&self, delta: &str) -> agent::Result<()> {
+        if self.parent.is_cancelled() || !self.channel.current() {
+            return Err(agent::AgentError::Stale);
+        }
+        if !delta.is_empty() {
+            self.delta_tx
+                .send(delta.to_owned())
+                .map_err(|_| agent::AgentError::Stale)?;
+        }
+        Ok(())
+    }
+
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> agent::Result<()> {
         if turn != 1
             || self.binding()? != *binding
