@@ -266,6 +266,7 @@
     "localPreviewFailed": "Unable to open local file preview.",
     "fileLinkWorkspaceRequired": "Bind a local workspace first to open workspace file links.",
     "externalLinkOpenFailed": "Unable to open external link.",
+    "rejectedActionSettled": "Requested action was rejected.",
     "structuredErrors": {
       "defaultEngine": "this engine",
       "defaultModel": "The selected model",
@@ -1592,6 +1593,7 @@
     "mcpOutput": "Output",
     "rejectBtn": "Reject",
     "rejected": "Rejected",
+    "rejectedByUser": "Declined by you",
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
     "guardianSourceFallback": "Fail-closed fallback"

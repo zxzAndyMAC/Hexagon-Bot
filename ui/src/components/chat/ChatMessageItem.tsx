@@ -33,6 +33,11 @@ import { ThinkingBlock } from './ThinkingBlock'
 import { AttachmentCard, MessageActionBar, SwitchoverBanner, ToolReceiptList } from './ChatMessageParts'
 export { AttachmentCard } from './ChatMessageParts'
 
+const REJECTED_ACTION_SENTINEL = 'Requested action was rejected.'
+function hasRejectedApprovalReceipt(receipts: readonly ToolReceiptSummary[]): boolean {
+  return receipts.some((r) => r.payload?.kind === 'approval' && r.payload.resolution === 'rejected')
+}
+
 function formatMessageTime(tsMs?: number | null): string {
   if (!tsMs) return ''
   try {
@@ -342,8 +347,10 @@ export function ChatMessageItem({
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')
     ? botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')
     : null
+  const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL && hasRejectedApprovalReceipt(k.tool_receipts)
+  const displayAssistantText = isRejectedActionSentinel ? t('chat.rejectedActionSettled') : k.text
   const triggerAssistantReply = (selectedText?: string | null) =>
-    onReply(entry.seq, botName(k.bot_id), selectedText, k.text)
+    onReply(entry.seq, botName(k.bot_id), isRejectedActionSentinel ? null : selectedText, k.text)
 
   return (
     <article
@@ -439,7 +446,7 @@ export function ChatMessageItem({
             forkDisabled={liveTurnActive}
             className="msg-body max-w-none border-0 bg-transparent p-0"
           >
-            <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{k.text}</MarkdownBody>
+            <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{displayAssistantText}</MarkdownBody>
           </MessageContextMenu>
         </div>
 
@@ -507,6 +514,10 @@ export function LiveTurnMessageItem({
   const backends = useAppStore((s) => s.backends)
   const botObj = bots.find((b) => b.bot_id === liveTurn.bot_id)
   const label = botObj?.display_name ?? liveTurn.bot_id
+  const displayLiveText =
+    liveTurn.text.trim() === REJECTED_ACTION_SENTINEL && hasRejectedApprovalReceipt(liveTurn.tool_receipts)
+      ? t('chat.rejectedActionSettled')
+      : liveTurn.text
 
   return (
     <article
@@ -572,7 +583,7 @@ export function LiveTurnMessageItem({
           />
           {liveTurn.text ? (
             <div className="msg-body live max-w-none border-0 bg-transparent p-0" data-streaming-caret="true">
-              <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{liveTurn.text}</MarkdownBody>
+              <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{displayLiveText}</MarkdownBody>
             </div>
           ) : (
             <div role="status" className="inline-flex items-center gap-2 text-[12.5px] text-ink-2">
