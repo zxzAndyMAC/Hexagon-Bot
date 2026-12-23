@@ -226,23 +226,57 @@ impl Host {
     }
 }
 
+fn check_live_route(
+    providers: &providers::Providers,
+    route: &Arc<providers::Route>,
+    installation: &AgentRef,
+    channel: &InferenceLease,
+    parent: &TurnCancel,
+    guard: &AgentTreeTeardownGuard,
+    expires: Instant,
+) -> Result<()> {
+    require(
+        channel.current()
+            && !parent.is_cancelled()
+            && !guard.is_cancelled()
+            && !guard.cancel_token().is_cancelled()
+            && installation.current_identity()
+            && Instant::now() < expires,
+    )?;
+    if channel.direct_home().is_some() {
+        let cur = providers.route(&route.id).ok_or(Error::Denied)?;
+        let probe = cur.live_probe().ok_or(Error::Denied)?;
+        require(
+            probe.installation.pin() == installation.pin()
+                && probe.installation.path() == installation.path()
+                && probe.installation.current_identity()
+                && !matches!(
+                    probe.report.auth,
+                    crate::platform::Auth::SignedOut | crate::platform::Auth::Expired
+                ),
+        )?;
+    } else {
+        require(
+            providers
+                .route(&route.id)
+                .is_some_and(|r| Arc::ptr_eq(&r, route)),
+        )?;
+        route.readiness()?;
+    }
+    Ok(())
+}
+
 impl NativeRun {
     pub(super) fn current(&self) -> Result<()> {
-        require(
-            self.channel.current()
-                && !self.parent.is_cancelled()
-                && !self.guard.is_cancelled()
-                && !self.guard.cancel_token().is_cancelled()
-                && self.installation.current_identity()
-                && Instant::now() < self.binding.expires,
+        check_live_route(
+            &self.rt.providers,
+            &self.route,
+            &self.installation,
+            &self.channel,
+            &self.parent,
+            &self.guard,
+            self.binding.expires,
         )?;
-        require(
-            self.rt
-                .providers
-                .route(&self.route.id)
-                .is_some_and(|r| Arc::ptr_eq(&r, &self.route)),
-        )?;
-        self.route.readiness()?;
         let lane = self.lane.clone();
         let claim = self
             .registered
@@ -280,23 +314,32 @@ impl NativeRun {
         if tools {
             self.tools_confirmed.store(true, Ordering::Release);
         }
-        if let Some(proof) = self.route.live_probe() {
-            proof
-                .record(
-                    self.generation,
-                    Handshake {
-                        channel: Some(self.channel.clone()),
-                        tools: self.tools_confirmed.load(Ordering::Acquire),
-                        resume: self.resume.is_some(),
-                        mcp: false,
-                        steer: codex,
-                        acp: matches!(
-                            self.binding.protocol,
-                            NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp
-                        ),
-                    },
-                )
-                .map_err(|_| Denied)?;
+        let target_probe = if self.channel.direct_home().is_some() {
+            self.rt
+                .providers
+                .route(&self.route.id)
+                .and_then(|r| r.live_probe().cloned())
+        } else {
+            self.route.live_probe().cloned()
+        };
+        if let Some(proof) = target_probe {
+            let res = proof.record(
+                self.generation,
+                Handshake {
+                    channel: Some(self.channel.clone()),
+                    tools: self.tools_confirmed.load(Ordering::Acquire),
+                    resume: self.resume.is_some(),
+                    mcp: false,
+                    steer: codex,
+                    acp: matches!(
+                        self.binding.protocol,
+                        NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp
+                    ),
+                },
+            );
+            if self.channel.direct_home().is_none() {
+                res.map_err(|_| Denied)?;
+            }
         }
         if codex {
             self.steer
@@ -474,5 +517,365 @@ impl NativeHost for NativeRun {
             .store(cleared.is_ok() && reaped, Ordering::Release);
         self.clean
             .store(cleared.is_ok() && !unresolved && reaped, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{
+        Auth, Protocol,
+        probe::{ProbeReport, cache_epoch},
+        probe_cache::Live,
+    };
+
+    fn make_route(
+        id: uuid::Uuid,
+        installation: AgentRef,
+        auth: Auth,
+        observed: Instant,
+        home: &std::path::Path,
+    ) -> Result<(Arc<Live>, Arc<providers::Route>)> {
+        let report = ProbeReport {
+            legacy_codex: false,
+            version: Some("0.177.4".into()),
+            auth,
+            protocol: Protocol::Cli,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            observed,
+        };
+        let mut live = Live::new(installation.clone(), report, cache_epoch());
+        live.execution = Some(crate::platform::direct_launch::Execution {
+            home: home.to_path_buf(),
+        });
+        let live = Arc::new(live);
+        let pin = installation.pin();
+        let evidence = live.clone();
+        let profile = providers::NativeProfile {
+            approved_version: "0.177.4".into(),
+            probe: Arc::new(move || {
+                require(evidence.current())?;
+                Ok(providers::NativeEvidence {
+                    pin,
+                    version: "0.177.4".into(),
+                    observed: evidence.observed()?,
+                    auth: agent::Auth::Authenticated,
+                    session_ready: agent::Ready::Ready,
+                    protocol: core::ProtocolAxis::Cli,
+                })
+            }),
+            id,
+            agent: Agent::Codex,
+            pin,
+        };
+        let dynamic = providers::DynamicNative {
+            live: live.clone(),
+            canonical_path: installation.path().to_path_buf(),
+            binary_sha256: installation.binary_sha256(),
+            verified_node: None,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            home: Some(home.to_path_buf()),
+        };
+        let route = Arc::new(providers::Route::native_dynamic(profile, dynamic)?);
+        Ok((live, route))
+    }
+
+    fn make_target(id: uuid::Uuid, installation: &AgentRef) -> InferenceTarget {
+        InferenceTarget {
+            agent: Agent::Codex,
+            backend: id.to_string(),
+            model: "gpt-5.4".into(),
+            session: "s1".into(),
+            subject: "b1".into(),
+            request: "r1".into(),
+            protocol: NativeProtocol::CodexAppServer,
+            mode: core::SessionPermissionMode::ReadOnlyPlan,
+            binary: installation.binary_sha256(),
+            installation: installation.identity_stamp(),
+            root: (1, 1),
+        }
+    }
+
+    #[test]
+    fn d72_5_tier2_route_check_survives_ttl_and_same_pin_swap_and_fails_closed() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d72-5-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin_dir = home.join(".local/bin");
+        let run = home.join(".hexagon/v2/run");
+        for dir in [
+            &home,
+            &home.join(".local"),
+            &bin_dir,
+            &home.join(".hexagon"),
+            &home.join(".hexagon/v2"),
+            &run,
+        ] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        let codex_bin = bin_dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, Permissions::from_mode(0o700))?;
+
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(run.join("daemon.lock"))?;
+        lock.try_lock().map_err(|_| Error::Denied)?;
+        let boot = crate::upgrade::locked(&run, lock, &crate::upgrade::System)?;
+        struct NoopStore;
+        impl crate::platform::SecretStore for NoopStore {
+            fn put(&self, _: uuid::Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: uuid::Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn remove(&self, _: uuid::Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let vault = Arc::new(crate::platform::Vault::new(
+            Box::new(NoopStore) as crate::platform::LocalStore
+        ));
+        let providers =
+            providers::Providers::stored([72u8; 32], &boot.store, vault, Default::default())?;
+
+        let id = uuid::Uuid::now_v7();
+        let driver_id: crate::ids::BackendId = id.try_into()?;
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            driver_id,
+            1,
+            None,
+        )?
+        .selected()?;
+
+        let (live_initial, route_initial) =
+            make_route(id, inst.clone(), Auth::Authenticated, Instant::now(), &home)?;
+        let target = make_target(id, &inst);
+        let tier2_lease = live_initial.direct_lease(&target, 1)?;
+        assert!(tier2_lease.direct_home().is_some());
+        let tier1_lease = InferenceLease::new(
+            &target,
+            Instant::now() + Duration::from_secs(60),
+            TurnCancel::default(),
+        );
+        assert!(tier1_lease.direct_home().is_none());
+
+        let parent = TurnCancel::default();
+        let guard = AgentTreeTeardownGuard::new(TeardownScope::Turn, None);
+        let expires = Instant::now() + Duration::from_secs(600);
+
+        // Positive 1: Tier 2 returns Ok(()) when cached probe age exceeds 25s CACHE_TTL.
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .ok_or(Error::Stale)?;
+        let (live_stale, route_stale) =
+            make_route(id, inst.clone(), Auth::Authenticated, expired_at, &home)?;
+        assert!(!live_stale.current(), "probe must be past 25s CACHE_TTL");
+        providers.sync_native(vec![route_stale.clone()])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_stale,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_ok(),
+            "Tier 2 must survive 25s CACHE_TTL expiry"
+        );
+        // Tier 1 negative control: MUST STILL fail closed when probe exceeds 25s CACHE_TTL.
+        assert!(
+            check_live_route(
+                &providers,
+                &route_stale,
+                &inst,
+                &tier1_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 1 must still fail closed on 25s CACHE_TTL expiry"
+        );
+
+        // Positive 2: Tier 2 returns Ok(()) when providers swaps in a new Arc<Route> with same pin/path.
+        providers.sync_native(vec![route_initial.clone()])?;
+        let (_live_fresh, route_replaced) =
+            make_route(id, inst.clone(), Auth::Authenticated, Instant::now(), &home)?;
+        live_initial.retire();
+        providers.sync_native(vec![route_replaced.clone()])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_ok(),
+            "Tier 2 must survive same-binary Arc<Route> replacement"
+        );
+        // Tier 1 negative control: MUST STILL fail closed on Arc<Route> replacement.
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier1_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 1 must still fail closed when Arc<Route> is replaced"
+        );
+
+        // Negative 1a: Auth::SignedOut immediately fails closed.
+        let (_l_out, route_signed_out) =
+            make_route(id, inst.clone(), Auth::SignedOut, Instant::now(), &home)?;
+        providers.sync_native(vec![route_signed_out])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed on Auth::SignedOut"
+        );
+
+        // Negative 1b: Auth::Expired immediately fails closed.
+        let (_l_exp, route_expired) =
+            make_route(id, inst.clone(), Auth::Expired, Instant::now(), &home)?;
+        providers.sync_native(vec![route_expired])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed on Auth::Expired"
+        );
+
+        // Negative 1c: Route removed from providers immediately fails closed.
+        providers.sync_native(vec![])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed when route is removed"
+        );
+
+        // Restore healthy route, then test Negative 3: direct_revocation & parent cancel.
+        providers.sync_native(vec![route_replaced.clone()])?;
+        let cancelled_parent = TurnCancel::default();
+        cancelled_parent.cancel();
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &cancelled_parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed on parent cancellation"
+        );
+
+        let revocable_lease = live_replaced_lease(&route_replaced, &target)?;
+        revocable_lease
+            .direct_revocation()
+            .ok_or(Error::Stale)?
+            .cancel();
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &revocable_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed on direct_revocation"
+        );
+
+        // Negative 2: Binary drifts on disk -> different pin/inode -> immediately fails closed!
+        std::fs::remove_file(&codex_bin)?;
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.5\n")?;
+        std::fs::set_permissions(&codex_bin, Permissions::from_mode(0o700))?;
+        let inst_new = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            driver_id,
+            1,
+            None,
+        )?
+        .selected()?;
+        let (_l_new, route_new_bin) =
+            make_route(id, inst_new, Auth::Authenticated, Instant::now(), &home)?;
+        providers.sync_native(vec![route_new_bin])?;
+        assert!(
+            check_live_route(
+                &providers,
+                &route_initial,
+                &inst,
+                &tier2_lease,
+                &parent,
+                &guard,
+                expires,
+            )
+            .is_err(),
+            "Tier 2 must fail closed on binary drift / pin mismatch"
+        );
+        Ok(())
+    }
+
+    fn live_replaced_lease(
+        route: &Arc<providers::Route>,
+        target: &InferenceTarget,
+    ) -> Result<InferenceLease> {
+        route
+            .live_probe()
+            .ok_or(Error::Stale)?
+            .direct_lease(target, 2)
     }
 }

@@ -1392,3 +1392,332 @@ python3 -S -c \"from pathlib import Path; assert '</html>' in Path('s-check.html
     );
     d.stop()
 }
+
+#[test]
+fn d72_1a_agy_clean_reject_no_false_unknown_and_crash_still_emits_outcome_unknown() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let agy_script = r#"#!/bin/bash
+case "$1" in
+--version) echo 1.6.3; exit 0;;
+models) printf 'neon\tNeon\n'; exit 0;;
+esac
+emit() { printf '%s\n' "$1"; }
+ans() {
+  IFS= read -r resp || exit 92
+  case "$resp" in
+    *'"outcome":"selected"'*'"optionId":"allow-once"'*|*'"optionId":"allow-once"'*'"outcome":"selected"'*) printf allow;;
+    *'"outcome":"selected"'*'"optionId":"reject-once"'*|*'"optionId":"reject-once"'*'"outcome":"selected"'*) printf reject_once;;
+    *'"outcome":"cancelled"'*) printf cancelled;;
+    *) exit 93;;
+  esac
+}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      emit '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+      ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*)
+      emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-d72","modes":{"currentModeId":"default","availableModes":[{"id":"default"},{"id":"plan"}]}}}'
+      ;;
+    *'"method":"session/set_'*)
+      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      emit '{"jsonrpc":"2.0","id":'"$rid"',"result":{}}'
+      ;;
+    *'"method":"session/prompt"'*)
+      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      opts='[{"kind":"allow_once","optionId":"allow-once"},{"kind":"reject_once","optionId":"reject-once"}]'
+      case "$line" in
+        *CASE_CANCELLED*)
+          emit '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"agy-d72","toolCall":{"kind":"edit","toolCallId":"tc-1","rawInput":{"Path":"index.html","Content":"<h1>d72-ok</h1>\n","Overwrite":true},"locations":[{"path":"index.html"}],"content":[{"type":"diff","newText":"<h1>d72-ok</h1>\n"}]},"options":'"$opts"'}}'
+          r1=$(ans)
+          if [ "$r1" = "allow" ]; then printf '<h1>d72-ok</h1>\n' > index.html; fi
+          emit '{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{"sessionId":"agy-d72","toolCall":{"kind":"execute","toolCallId":"tc-2","rawInput":{"CommandLine":"python3 -m http.server 8000","Cwd":"'"$PWD"'"}},"options":'"$opts"'}}'
+          r2=$(ans)
+          if [ "$r2" != "reject_once" ]; then exit 94; fi
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"result":{"stopReason":"cancelled"}}'
+          ;;
+        *CASE_JSONRPC_ERR*)
+          emit '{"jsonrpc":"2.0","id":"p3","method":"session/request_permission","params":{"sessionId":"agy-d72","toolCall":{"kind":"edit","toolCallId":"tc-3","rawInput":{"Path":"second.html","Content":"<h1>d72-second</h1>\n","Overwrite":true},"locations":[{"path":"second.html"}],"content":[{"type":"diff","newText":"<h1>d72-second</h1>\n"}]},"options":'"$opts"'}}'
+          r1=$(ans)
+          if [ "$r1" = "allow" ]; then printf '<h1>d72-second</h1>\n' > second.html; fi
+          emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d72","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Saved second.html."}}}}'
+          emit '{"jsonrpc":"2.0","id":"p4","method":"session/request_permission","params":{"sessionId":"agy-d72","toolCall":{"kind":"execute","toolCallId":"tc-4","rawInput":{"CommandLine":"python3 -m http.server 8001","Cwd":"'"$PWD"'"}},"options":'"$opts"'}}'
+          r2=$(ans)
+          if [ "$r2" != "reject_once" ]; then exit 95; fi
+          emit '{"jsonrpc":"2.0","id":'"$pid"',"error":{"code":-32000,"message":"user rejected command"}}'
+          ;;
+        *CASE_CRASH*)
+          emit '{"jsonrpc":"2.0","id":"p5","method":"session/request_permission","params":{"sessionId":"agy-d72","toolCall":{"kind":"edit","toolCallId":"tc-5","rawInput":{"Path":"crash.html","Content":"<h1>partial</h1>\n","Overwrite":true},"locations":[{"path":"crash.html"}],"content":[{"type":"diff","newText":"<h1>partial</h1>\n"}]},"options":'"$opts"'}}'
+          r1=$(ans)
+          if [ "$r1" = "allow" ]; then
+            printf '<h1>partial</h1>\n' > crash.html
+            exit 42
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done
+"#;
+    write_exec(&home.join(".local/bin/agy"), agy_script)?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Agy, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+
+    let mut seen = Vec::new();
+
+    // 1. Step 1 edit approved -> Step 2 command rejected -> stopReason: "cancelled" settles cleanly.
+    let t1 = send_msg(&mut c, &sid, "CASE_CANCELLED")?;
+    let (a1, e1, tn1, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn1, "native_write");
+    seen.push(a1.clone());
+    resolve_approval(&mut c, &sid, &a1, &e1, ToolApprovalResolution::ApprovedOnce)?;
+    let (a2, e2, tn2, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn2, "native_command");
+    seen.push(a2.clone());
+    resolve_approval(&mut c, &sid, &a2, &e2, ToolApprovalResolution::Rejected)?;
+
+    let snap1 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        snap1.active_turns.is_empty(),
+        "clean reject must not pause in PausedUnknownSideEffect: {:?}",
+        snap1.active_turns
+    );
+    assert_eq!(
+        assistant_for_turn(&snap1, &t1).as_deref(),
+        Some("Requested action was rejected.")
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("index.html"))?,
+        "<h1>d72-ok</h1>\n"
+    );
+    assert!(!snap1.entries.iter().any(|e| matches!(
+        e.kind,
+        TimelineEntryKind::SystemNotice {
+            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            ..
+        }
+    )));
+    assert!(!snap1.entries.iter().any(|e| matches!(
+        &e.kind,
+        TimelineEntryKind::AssistantMessage { tool_receipts, .. }
+            if tool_receipts.iter().any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
+    )));
+
+    // 2. Step 1 edit approved -> Step 2 command rejected -> JSON-RPC error settles cleanly.
+    let t2 = send_msg(&mut c, &sid, "CASE_JSONRPC_ERR")?;
+    let (a3, e3, tn3, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn3, "native_write");
+    seen.push(a3.clone());
+    resolve_approval(&mut c, &sid, &a3, &e3, ToolApprovalResolution::ApprovedOnce)?;
+    let (a4, e4, tn4, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn4, "native_command");
+    seen.push(a4.clone());
+    resolve_approval(&mut c, &sid, &a4, &e4, ToolApprovalResolution::Rejected)?;
+
+    let snap2 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(snap2.active_turns.is_empty());
+    assert_eq!(
+        assistant_for_turn(&snap2, &t2).as_deref(),
+        Some("Saved second.html.")
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("second.html"))?,
+        "<h1>d72-second</h1>\n"
+    );
+    assert!(!snap2.entries.iter().any(|e| matches!(
+        e.kind,
+        TimelineEntryKind::SystemNotice {
+            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            ..
+        }
+    )));
+
+    // 3. Negative control: Step 1 edit approved -> stub crashes (exit 42, no terminal response)
+    //    MUST STILL trigger UnknownSideEffectInFlight + OutcomeUnknown card!
+    let t3 = send_msg(&mut c, &sid, "CASE_CRASH")?;
+    let (a5, e5, tn5, _, _) = wait_approval(&mut c, &sid, &seen)?;
+    assert_eq!(tn5, "native_write");
+    seen.push(a5.clone());
+    resolve_approval(&mut c, &sid, &a5, &e5, ToolApprovalResolution::ApprovedOnce)?;
+
+    let snap3 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        snap3
+            .active_turns
+            .iter()
+            .any(|t| t.turn_id == t3 && t.state == TurnState::PausedUnknownSideEffect),
+        "post-write crash must enter PausedUnknownSideEffect: {:?}",
+        snap3.active_turns
+    );
+    assert!(snap3.entries.iter().any(|e| matches!(
+        e.kind,
+        TimelineEntryKind::SystemNotice {
+            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            ..
+        }
+    )));
+    assert!(snap3.entries.iter().any(|e| matches!(
+        &e.kind,
+        TimelineEntryKind::AssistantMessage {
+            turn_id,
+            tool_receipts,
+            ..
+        } if turn_id == &t3
+            && tool_receipts
+                .iter()
+                .any(|r| r.status == ToolExecutionStatus::OutcomeUnknown)
+    )));
+    d.stop()
+}
+
+#[test]
+fn d72_5_tier2_codex_survives_route_swap_and_aborts_on_signout() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    let logged_in = home.join("codex-logged-in");
+    let inflight1 = home.join("inflight-1");
+    let release1 = home.join("release-1");
+    let inflight2 = home.join("inflight-2");
+    fs::write(&logged_in, "ok")?;
+
+    let codex_script = format!(
+        r#"#!/bin/bash
+case "$1" in
+--version) echo 0.177.4; exit 0;;
+--help) printf 'exec\napp-server\n'; exit 0;;
+login)
+  if [ -f "{logged_in}" ]; then
+    echo 'Logged in using ChatGPT'
+    exit 0
+  else
+    echo 'Not logged in'
+    exit 1
+  fi
+  ;;
+esac
+recv() {{ IFS= read -r line || exit 0; case "$line" in *"$1"*) ;; *) exit 91;; esac; }}
+emit() {{ printf '%s\n' "$1"; }}
+recv initialize
+emit '{{"id":1,"result":{{"userAgent":"d72-codex"}}}}'
+recv initialized
+recv thread/
+emit '{{"id":2,"result":{{"thread":{{"id":"bound-d72"}}}}}}'
+turn_n=0
+while IFS= read -r line; do
+  case "$line" in *'"method":"turn/start"'*) ;; *) continue;; esac
+  turn_n=$((turn_n+1))
+  tid="t$turn_n"
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  emit '{{"id":'"$req_id"',"result":{{"turn":{{"id":"'"$tid"'"}}}}}}'
+  case "$line" in
+    *TURN_SWAP*)
+      printf '1' > "{inflight1}"
+      i=0
+      while [ ! -f "{release1}" ] && [ "$i" -lt 400 ]; do
+        /bin/sleep 0.02
+        i=$((i + 1))
+      done
+      emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound-d72","turnId":"'"$tid"'","delta":"survived-route-swap"}}}}'
+      emit '{{"method":"turn/completed","params":{{"threadId":"bound-d72","turn":{{"id":"'"$tid"'","status":"completed"}}}}}}'
+      ;;
+    *TURN_SIGNOUT*)
+      printf '2' > "{inflight2}"
+      i=0
+      while [ "$i" -lt 400 ]; do
+        /bin/sleep 0.02
+        i=$((i + 1))
+      done
+      emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound-d72","turnId":"'"$tid"'","delta":"should-have-aborted"}}}}'
+      emit '{{"method":"turn/completed","params":{{"threadId":"bound-d72","turn":{{"id":"'"$tid"'","status":"completed"}}}}}}'
+      ;;
+  esac
+done
+"#,
+        logged_in = logged_in.display(),
+        inflight1 = inflight1.display(),
+        release1 = release1.display(),
+        inflight2 = inflight2.display(),
+    );
+    write_exec(&home.join(".local/bin/codex"), &codex_script)?;
+
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Codex, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+
+    // 1. Mid-turn ~/.codex/models_cache.json refresh + ProbeAllBackends replaces Arc<Route>
+    //    (same pin/path, healthy auth) -> Tier 2 turn MUST survive and complete cleanly!
+    let t1 = send_msg(&mut c, &sid, "TURN_SWAP")?;
+    let wait_start = Instant::now();
+    while !inflight1.exists() && wait_start.elapsed() < Duration::from_secs(8) {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        inflight1.exists(),
+        "codex turn 1 did not enter in-flight state"
+    );
+
+    fs::write(
+        home.join(".codex/models_cache.json"),
+        r#"{"models":[{"slug":"gpt-5.4","priority":1},{"slug":"gpt-5.5","priority":2}]}"#,
+    )?;
+    let A::BackendsProbed { backends, .. } = command(
+        &mut c,
+        C::ProbeAllBackends {
+            include_login_shell_path: false,
+        },
+    )?
+    else {
+        return Err("expected BackendsProbed".into());
+    };
+    let codex_row = backends
+        .iter()
+        .find(|b| b.display_name == "codex")
+        .ok_or("missing codex after reprobe")?;
+    assert!(codex_row.available_models.iter().any(|m| m == "gpt-5.5"));
+
+    // Wait > 3x the 50ms native binding poll interval before releasing turn 1.
+    thread::sleep(Duration::from_millis(200));
+    fs::write(&release1, "go")?;
+    let snap1 = wait_snapshot_settled(&mut c, &sid)?;
+    assert_eq!(
+        assistant_for_turn(&snap1, &t1).as_deref(),
+        Some("survived-route-swap"),
+        "in-flight Tier 2 Codex turn must survive same-binary Arc<Route> replacement"
+    );
+
+    // 2. Negative control: mid-turn Auth::SignedOut + ProbeAllBackends unmounts route
+    //    -> in-flight Tier 2 turn MUST abort promptly without completing!
+    let t2 = send_msg(&mut c, &sid, "TURN_SIGNOUT")?;
+    let wait_start = Instant::now();
+    while !inflight2.exists() && wait_start.elapsed() < Duration::from_secs(8) {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        inflight2.exists(),
+        "codex turn 2 did not enter in-flight state"
+    );
+
+    fs::remove_file(&logged_in)?;
+    let _ = command(
+        &mut c,
+        C::ProbeAllBackends {
+            include_login_shell_path: false,
+        },
+    )?;
+    let snap2 = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        assistant_for_turn(&snap2, &t2).is_none(),
+        "in-flight Tier 2 turn must abort when auth is revoked"
+    );
+    d.stop()
+}

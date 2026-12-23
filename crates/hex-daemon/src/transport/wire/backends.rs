@@ -570,7 +570,6 @@ impl Kernel {
                         let explicit = request.as_ref();
                         if explicit.is_some() {
                             wake = ProbeEvent::ExplicitRequest;
-                            probe::invalidate_cache();
                         }
                         for route in kernel
                             .providers
@@ -932,18 +931,29 @@ impl Kernel {
             let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
             require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
             if explicit.is_some() || !cache.candidates.contains_key(id) {
-                if let Some(old) = cache.live.remove(id) {
-                    old.retire();
-                }
-                cache.snapshots.remove(id);
-                if let Some(agent) = &selected {
-                    cache.snapshots.insert(
-                        id.clone(),
-                        Arc::new(Live::new(agent.clone(), probe::unknown(), epoch)),
-                    );
-                }
-                if let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id) {
-                    *row = b.clone();
+                let keep_live = explicit.is_some()
+                    && cache.live.get(id).is_some_and(|old| {
+                        old.current()
+                            && selected.as_ref().is_some_and(|a| {
+                                old.installation.pin() == a.pin()
+                                    && old.installation.path() == a.path()
+                                    && old.installation.current_identity()
+                            })
+                    });
+                if !keep_live {
+                    if let Some(old) = cache.live.remove(id) {
+                        old.retire();
+                    }
+                    cache.snapshots.remove(id);
+                    if let Some(agent) = &selected {
+                        cache.snapshots.insert(
+                            id.clone(),
+                            Arc::new(Live::new(agent.clone(), probe::unknown(), epoch)),
+                        );
+                    }
+                    if let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id) {
+                        *row = b.clone();
+                    }
                 }
                 cache.candidates.insert(id.clone(), rows.clone());
                 cache.inspected.notify_all();
@@ -957,7 +967,20 @@ impl Kernel {
         let mut live = None;
         let mut route = None;
         if let Some(agent) = selected {
-            let key = probe_cache::Key::verified(&agent)?;
+            let retire_live = || {
+                if let Ok(mut cache) = self.backends.lock()
+                    && let Some(old) = cache.live.remove(id)
+                {
+                    old.retire();
+                }
+            };
+            let key = match probe_cache::Key::verified(&agent) {
+                Ok(key) => key,
+                Err(err) => {
+                    retire_live();
+                    return Err(err);
+                }
+            };
             let observer = observer.filter(|o| o.key == key);
             if let Some(o) = observer {
                 o.record(wake);
@@ -985,23 +1008,28 @@ impl Kernel {
                     self.changes.notify();
                 }
             }
+            let age = if explicit.is_some() {
+                Duration::ZERO
+            } else {
+                probe::refresh_interval(a)
+            };
             let report = if a != Agent::Devin && (explicit.is_some() || self.providers.dynamic()) {
                 probe::refresh(
                     &agent,
                     &self.home()?,
                     stop,
                     key.clone(),
-                    probe::refresh_interval(a),
+                    age,
                     observer.map(|o| (o, generation)),
                 )
             } else {
                 probe::unknown()
             };
-            require(
-                epoch == probe::cache_epoch()
-                    && !stop.load(Ordering::Acquire)
-                    && agent.current_identity(),
-            )?;
+            if !agent.current_identity() {
+                retire_live();
+                return Err(Error::Stale);
+            }
+            require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
             let save = report.clone();
             require(
                 self.store
@@ -1023,6 +1051,12 @@ impl Kernel {
             if let Some(old) = previous
                 && old.renew(&proof)?
             {
+                if let Ok(mut cache) = self.backends.lock()
+                    && let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id)
+                {
+                    row.orthogonal.inspected_at_ms = ts;
+                }
+                self.changes.notify();
                 return Ok(());
             }
             if self.providers.dynamic() {
@@ -1370,5 +1404,305 @@ mod tests {
                 .iter()
                 .all(|m| m.display_name.is_none() && m.effort_spec == EffortSpec::Unknown)
         );
+    }
+
+    #[test]
+    fn d72_4a_explicit_reprobe_keeps_models_and_route_and_retires_on_change() -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d72-4a-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        for rel in [
+            "",
+            ".local",
+            ".local/bin",
+            ".hexagon",
+            ".hexagon/v2",
+            ".hexagon/v2/run",
+        ] {
+            let p = if rel.is_empty() {
+                home.clone()
+            } else {
+                home.join(rel)
+            };
+            std::fs::create_dir_all(&p)?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let models_file = home.join("agy-models.txt");
+        let gate_file = home.join("agy-gate");
+        let entered_file = home.join("agy-entered");
+        std::fs::write(&models_file, "gemini-4-neon\tGemini 4 Neon\n")?;
+        let agy_bin = home.join(".local/bin/agy");
+        let agy_script = format!(
+            r#"#!/bin/bash
+case "$1" in
+--version) echo 1.6.3; exit 0;;
+models)
+  if [ -f "{gate}" ]; then
+    printf 'in' > "{entered}"
+    i=0
+    while [ -f "{gate}" ] && [ "$i" -lt 200 ]; do
+      /bin/sleep 0.02
+      i=$((i + 1))
+    done
+  fi
+  if [ -f "{models}" ]; then
+    cat "{models}"
+    exit 0
+  fi
+  exit 1
+  ;;
+esac
+"#,
+            gate = gate_file.display(),
+            entered = entered_file.display(),
+            models = models_file.display()
+        );
+        std::fs::write(&agy_bin, &agy_script)?;
+        std::fs::set_permissions(&agy_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let run = home.join(".hexagon/v2/run");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(run.join("daemon.lock"))?;
+        lock.try_lock().map_err(|_| Error::Denied)?;
+        let crate::upgrade::Boot {
+            store: main,
+            epoch,
+            enabled,
+            telemetry,
+        } = crate::upgrade::locked(&run, lock, &crate::upgrade::System)?;
+        let data_root = crate::upgrade::data_root(&run).canonicalize()?;
+        let assets = Arc::new(crate::assets::AssetStore::open(&data_root)?);
+        let spool = Arc::new(crate::spool::SpoolStore::open(&data_root)?);
+        struct NoopStore;
+        impl crate::platform::SecretStore for NoopStore {
+            fn put(&self, _: uuid::Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: uuid::Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn remove(&self, _: uuid::Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let logs = crate::transport::logs::Logs::new(&run, enabled, main.clone())?;
+        let changes = super::Changes::default();
+        let vault = Arc::new(crate::platform::Vault::new(
+            Box::new(NoopStore) as crate::platform::LocalStore
+        ));
+        let key = [72u8; 32];
+        let providers = super::Providers::stored(key, &main, vault.clone(), Default::default())?;
+        providers.install(&main)?;
+        let runtime_state = super::w3_runtime::State::load(&main)?;
+        let host = HostServices::default().with_home_dir(home.clone());
+        let quota_collector = crate::telemetry_store::collectors::ReadOnlyQuotaCollector::new(
+            host.quota_source_factory.clone(),
+        );
+        let kernel = Arc::new(Kernel {
+            turn_host: Default::default(),
+            assets,
+            hiring: Arc::new(crate::hiring::HiringRuntime::default()),
+            voice: Arc::new(crate::voice::VoiceRuntime::new()),
+            receipts: Default::default(),
+            drafts: Default::default(),
+            resources: super::Resources::default(),
+            app_update: Default::default(),
+            quota_collector,
+            host,
+            epoch,
+            backends: Default::default(),
+            cua: Default::default(),
+            logs: logs.clone(),
+            turns: super::Engine::new(
+                main.clone(),
+                changes.clone(),
+                logs,
+                telemetry.clone(),
+                providers.clone(),
+                runtime_state.clone(),
+                Some(spool),
+            )?,
+            runtime_state,
+            online: super::Online::new(
+                main.clone(),
+                changes.clone(),
+                telemetry.clone(),
+                providers.clone(),
+            )?,
+            providers,
+            changes,
+            cleanup_check: || true,
+            vault,
+            accounts: Default::default(),
+            plans: Default::default(),
+            composer: None,
+            installer: None,
+            owners: Default::default(),
+            native: Default::default(),
+            gate: crate::auth::AuthGate::new(key),
+            store: main,
+            telemetry,
+        });
+        let _guard = kernel.start_probes()?;
+
+        // Wait for startup probe to mount agy with gemini-4-neon.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let agy_id = loop {
+            let list = kernel.backends(true)?;
+            if let Some(b) = list
+                .iter()
+                .find(|b| b.display_name == "agy" && b.available_models == ["gemini-4-neon"])
+                && kernel.providers.route(&b.backend_id).is_some()
+            {
+                break b.backend_id.clone();
+            }
+            assert!(Instant::now() < deadline, "agy startup probe timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let route_before = kernel.providers.route(&agy_id).ok_or(Error::Stale)?;
+        let live_before = kernel
+            .backends
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .live
+            .get(&agy_id)
+            .cloned()
+            .ok_or(Error::Stale)?;
+        let route_ptr_before = Arc::as_ptr(&route_before);
+        let live_ptr_before = Arc::as_ptr(&live_before);
+
+        // 1. Explicit re-probe on unchanged binary (gated so we inspect MID-PROBE too!):
+        //    available_models MUST NEVER clear, changes MUST notify, Arc::as_ptr MUST stay identical!
+        std::fs::write(&gate_file, "hold")?;
+        let mut listener = kernel.changes.listen()?;
+        let (dummy_a, _dummy_b) = std::os::unix::net::UnixStream::pair()?;
+        dummy_a.set_nonblocking(true)?;
+        let k_scan = kernel.clone();
+        let scan_thread = std::thread::spawn(move || k_scan.scan(Some(false)));
+
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !entered_file.exists() && Instant::now() < enter_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entered_file.exists(),
+            "explicit probe must re-run agy models"
+        );
+
+        // Mid-probe snapshot check: available_models must STILL be ["gemini-4-neon"]!
+        let mid_list = kernel.backends(true)?;
+        let mid_agy = mid_list
+            .iter()
+            .find(|b| b.backend_id == agy_id)
+            .ok_or(Error::Stale)?;
+        assert_eq!(mid_agy.available_models, vec!["gemini-4-neon"]);
+        assert!(live_before.current());
+
+        // Drain any earlier startup/other-agent wakes before releasing the agy probe.
+        listener.wait(
+            &dummy_a,
+            &mut super::Streams::default(),
+            Some(Duration::ZERO),
+        )?;
+
+        // Release the probe and wait for scan() to finish.
+        std::fs::remove_file(&gate_file)?;
+        let after_list = scan_thread.join().map_err(|_| Error::Stopped)??;
+        let after_agy = after_list
+            .iter()
+            .find(|b| b.backend_id == agy_id)
+            .ok_or(Error::Stale)?;
+        assert_eq!(after_agy.available_models, vec!["gemini-4-neon"]);
+
+        let wait_start = Instant::now();
+        listener.wait(
+            &dummy_a,
+            &mut super::Streams::default(),
+            Some(Duration::from_millis(800)),
+        )?;
+        assert!(
+            wait_start.elapsed() < Duration::from_millis(300),
+            "changes must notify after renew fast-path completes"
+        );
+
+        let route_after = kernel.providers.route(&agy_id).ok_or(Error::Stale)?;
+        let live_after = kernel
+            .backends
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .live
+            .get(&agy_id)
+            .cloned()
+            .ok_or(Error::Stale)?;
+        assert_eq!(
+            Arc::as_ptr(&route_after),
+            route_ptr_before,
+            "unchanged explicit re-probe must keep identical Arc<Route> pointer"
+        );
+        assert_eq!(
+            Arc::as_ptr(&live_after),
+            live_ptr_before,
+            "unchanged explicit re-probe must keep identical Arc<Live> pointer"
+        );
+
+        // 2. Negative control A: model catalog changes -> old Live retired & Arc<Route> replaced.
+        std::fs::write(
+            &models_file,
+            "gemini-4-neon\tGemini 4 Neon\ngemini-4-pro\tGemini 4 Pro\n",
+        )?;
+        let changed_list = kernel.scan(Some(false))?;
+        let changed_agy = changed_list
+            .iter()
+            .find(|b| b.backend_id == agy_id)
+            .ok_or(Error::Stale)?;
+        assert_eq!(
+            changed_agy.available_models,
+            vec!["gemini-4-neon", "gemini-4-pro"]
+        );
+        assert!(
+            !live_before.current(),
+            "old Live must be retired on model change"
+        );
+        let route_changed = kernel.providers.route(&agy_id).ok_or(Error::Stale)?;
+        assert_ne!(
+            Arc::as_ptr(&route_changed),
+            route_ptr_before,
+            "model change must install a new Arc<Route>"
+        );
+        let live_changed = kernel
+            .backends
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .live
+            .get(&agy_id)
+            .cloned()
+            .ok_or(Error::Stale)?;
+
+        // 3. Negative control B: auth sign-out -> old Live retired & Route unmounted.
+        std::fs::remove_file(&models_file)?;
+        let signed_out = kernel.scan(Some(false))?;
+        let agy_out = signed_out
+            .iter()
+            .find(|b| b.backend_id == agy_id)
+            .ok_or(Error::Stale)?;
+        assert_eq!(agy_out.orthogonal.auth, AuthState::SignedOut);
+        assert!(
+            !live_changed.current(),
+            "old Live must be retired on sign-out"
+        );
+        assert!(
+            kernel.providers.route(&agy_id).is_none(),
+            "route must be unmounted on sign-out"
+        );
+        Ok(())
     }
 }

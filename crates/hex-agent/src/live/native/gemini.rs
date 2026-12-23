@@ -250,7 +250,7 @@ impl<H: NativeHost> Run<'_, H> {
         }
         Ok(())
     }
-    async fn acp_permission(&mut self, v: &Value) -> Result<()> {
+    async fn acp_permission(&mut self, v: &Value, rejected_tool: &mut bool) -> Result<()> {
         let p = &v["params"];
         let call = &p["toolCall"];
         let id = &v["id"];
@@ -271,6 +271,7 @@ impl<H: NativeHost> Run<'_, H> {
             && options.iter().filter(|o| o["optionId"] == selected).count() == 1
         {
             if self.permit(id, p, floor).await? {
+                *rejected_tool = false;
                 outcome = json!({"outcome":"selected","optionId":selected});
             } else if self.check().is_ok()
                 && let Some(reject) = options.iter().find(|o| o["kind"] == "reject_once")
@@ -281,11 +282,24 @@ impl<H: NativeHost> Run<'_, H> {
                     .count()
                     == 1
             {
+                *rejected_tool = true;
                 outcome = json!({"outcome":"selected","optionId":reject_id});
             }
         }
         self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
             .await
+    }
+
+    fn settle_rejected_acp(&mut self, wire: &mut Acp, separate: &mut bool) -> Result<()> {
+        if self.text.trim().is_empty() {
+            self.push_delta(
+                &Value::String("Requested action was rejected.".into()),
+                separate,
+            )?;
+        }
+        wire.steer.expire_pending_into_settled();
+        self.steering.extend(wire.steer.drain_settled());
+        Ok(())
     }
 
     pub(super) async fn acp_turn(
@@ -320,6 +334,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
         let mut deadline = None;
         let mut separate = false;
+        let mut rejected_tool = false;
         loop {
             let mut v = tokio::select! {
                 biased;
@@ -355,7 +370,7 @@ impl<H: NativeHost> Run<'_, H> {
                 if !self.text.is_empty() {
                     separate = true;
                 }
-                self.acp_permission(&v).await?;
+                self.acp_permission(&v, &mut rejected_tool).await?;
                 continue;
             }
             if v["method"] == "session/update"
@@ -366,6 +381,9 @@ impl<H: NativeHost> Run<'_, H> {
             }
             if v.get("method").is_none() {
                 if v["id"] == id {
+                    if v.get("error").is_some() && rejected_tool && self.check().is_ok() {
+                        return self.settle_rejected_acp(wire, &mut separate);
+                    }
                     v["id"] = json!(3);
                 } else if wire.steer.handle_response(&v) {
                     self.steering.extend(wire.steer.drain_settled());
@@ -389,6 +407,11 @@ impl<H: NativeHost> Run<'_, H> {
                     Payload::Terminal(Stop::Completed) => {
                         self.steering.extend(wire.steer.drain_settled());
                         return Ok(());
+                    }
+                    Payload::Terminal(Stop::Cancelled | Stop::Refused)
+                        if rejected_tool && self.check().is_ok() =>
+                    {
+                        return self.settle_rejected_acp(wire, &mut separate);
                     }
                     Payload::Terminal(_) => return Err(Unavailable),
                     _ => {}

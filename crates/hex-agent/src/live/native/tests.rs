@@ -793,3 +793,410 @@ fn d70_stream_sanitizer_allows_benign_code_and_html_over_64kib() -> Check {
     assert_eq!(host.chunks().concat(), full);
     Ok(())
 }
+
+struct AcpUnitPort {
+    verifier: hex_core::PlatformHandleVerifier,
+    redactor: SecretRedactor,
+    workspace: String,
+    claimed: Option<TurnDispatch>,
+    queue: std::collections::VecDeque<Outbound>,
+}
+
+impl ResourcePort for AcpUnitPort {
+    fn attachments(&mut self, _: &TurnDispatch, _: &str) -> Result<AuthorizedAttachments> {
+        Ok(Default::default())
+    }
+    fn read(&mut self, _: &TurnDispatch, _: ScopedRead) -> Result<String> {
+        Err(Denied)
+    }
+}
+
+impl AgentHostPort for AcpUnitPort {
+    fn verifier(&self) -> &hex_core::PlatformHandleVerifier {
+        &self.verifier
+    }
+    fn redactor(&self) -> &SecretRedactor {
+        &self.redactor
+    }
+    fn now(&self) -> hex_core::LogicalTime {
+        hex_core::LogicalTime::new(1)
+    }
+    fn workspace(&self, _: &hex_core::RunRef) -> Result<String> {
+        Ok(self.workspace.clone())
+    }
+    fn claim_start(&mut self, s: &OpenSpec) -> Result<()> {
+        self.claimed = Some(s.fence.clone());
+        Ok(())
+    }
+    fn current(&self, f: &TurnDispatch) -> bool {
+        self.claimed.as_ref().is_none_or(|b| b == f)
+    }
+    fn send(
+        &mut self,
+        _: &hex_core::RunRef,
+        _: &TurnDispatch,
+        _: Option<&hex_core::SecretHandle>,
+        io: Outbound,
+    ) -> Result<()> {
+        self.queue.push_back(io);
+        Ok(())
+    }
+    fn emit(&mut self, _: Event) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct AcpTestHost {
+    binding: session::NativeBinding,
+    redactor: SecretRedactor,
+    deltas: std::sync::Mutex<Vec<String>>,
+    decisions: std::sync::Mutex<std::collections::VecDeque<bool>>,
+    acp_open_state: std::sync::Mutex<Option<(OpenSpec, AcpUnitPort)>>,
+}
+
+impl AcpTestHost {
+    fn new(
+        script: &str,
+        decisions: Vec<bool>,
+    ) -> std::result::Result<(tempfile::TempDir, Installation, Self), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        struct FixedEntropy([u8; 32]);
+        impl hex_core::Entropy for FixedEntropy {
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                dest.copy_from_slice(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
+        let bin = home.join(".local/bin");
+        let root = home.join("ws");
+        let private_home = home.join("priv");
+        for path in [&home, &home.join(".local"), &bin, &root, &private_home] {
+            fs::create_dir_all(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let agy_path = bin.join("agy");
+        let program = format!("#!/bin/sh\nset -eu\n{script}\n");
+        fs::write(&agy_path, program.as_bytes())?;
+        fs::set_permissions(&agy_path, fs::Permissions::from_mode(0o700))?;
+        let digest = hex_core::sha256(program.as_bytes());
+        let install =
+            Installation::from_verified_path_with_home("agy", home, agy_path, digest, None)?;
+        let meta = root.metadata()?;
+        let uid = |n: u16| hex_core::UuidV7::from_parts(72, n, [7; 8]);
+        let session_id = hex_core::SessionId::from_uuid(uid(1));
+        let bot_id = hex_core::BotId::from_uuid(uid(2));
+        let turn_id = hex_core::TurnId::from_uuid(uid(3));
+        let epoch = hex_core::ExecutionEpoch::initial();
+        let (issuer, verifier) =
+            hex_core::PlatformHandlePair::bootstrap(&mut FixedEntropy([72; 32]));
+        let host_id = hex_core::ExecutionHostId::local_host();
+        let run_ref = issuer.mint_run_ref(uid(7), host_id.clone());
+        let fence = TurnDispatch {
+            token: hex_core::FencingToken::new(session_id, bot_id, turn_id, epoch),
+            slot: 0,
+            backend_id: hex_core::BackendId::from_uuid(uid(4)),
+            attempt: hex_core::AttemptId::from_uuid(uid(9)),
+            request: hex_core::RequestId::from_uuid(uid(10)),
+            membership_revision: hex_core::MemberVersion::initial(),
+        };
+        let prompt = hex_core::HandoffCapsule::build(hex_core::HandoffCapsuleInput {
+            capsule_id: hex_core::CapsuleId::from_uuid(uid(11)),
+            session_id,
+            group_id: None,
+            bot_id,
+            turn_id,
+            source_epoch: epoch,
+            high_watermark: hex_core::Seq::ZERO,
+            policy_revision: hex_core::Revision::initial(),
+            goal: "acp test".into(),
+            constraints: vec![],
+            reply_slot: "m".into(),
+            workspace_snapshot: hex_core::WorkspaceSnapshot {
+                scope: hex_core::WorkspaceScope::Unbound,
+                git_branch: None,
+                git_head: None,
+                dirty_files: vec![],
+            },
+            decisions: vec![],
+            completed_tool_receipts: vec![],
+            pending_effects: vec![],
+            timeline_digest: String::new(),
+            identity_header: hex_core::CapsuleIdentityHeader {
+                bot_id,
+                soul_rev: hex_core::SoulRev::initial(),
+                soul_markdown: String::new(),
+                memory_snippets: vec![],
+            },
+            payload_bytes: vec![],
+        });
+        let mut backend = hex_core::AgentBackend::new(
+            fence.backend_id,
+            host_id,
+            "local",
+            hex_core::BackendTransport::Acp,
+            hex_core::CapabilityMask::all(),
+            hex_core::ExecutionMode::Opaque,
+            4096,
+        );
+        backend.installation = hex_core::InstallationAxis::Available;
+        backend.auth = Auth::Authenticated;
+        backend.session_ready = Ready::Ready;
+        let spec = OpenSpec {
+            fence,
+            run: run_ref,
+            credential_ref: None,
+            deadline_ms: u64::MAX,
+            backend,
+            prompt,
+        };
+        let port = AcpUnitPort {
+            verifier,
+            redactor: SecretRedactor::new(),
+            workspace: root.to_string_lossy().into_owned(),
+            claimed: None,
+            queue: Default::default(),
+        };
+        let binding = session::NativeBinding {
+            subject: bot_id,
+            session: session_id,
+            generation: 1,
+            root,
+            identity: (meta.dev(), meta.ino()),
+            private_home,
+            protocol: session::NativeProtocol::AgyAcp,
+            binary: digest,
+            requested: SessionPermissionMode::ControlledApproval,
+            ancestor: SessionPermissionMode::FullAutonomy,
+            organization: SessionPermissionMode::FullAutonomy,
+            capability: SessionPermissionMode::FullAutonomy,
+            workspace_bound: true,
+            expires: std::time::Instant::now() + Duration::from_secs(30),
+            ade: None,
+        };
+        Ok((
+            dir,
+            install,
+            Self {
+                binding,
+                redactor: SecretRedactor::new(),
+                deltas: std::sync::Mutex::new(Vec::new()),
+                decisions: std::sync::Mutex::new(decisions.into()),
+                acp_open_state: std::sync::Mutex::new(Some((spec, port))),
+            },
+        ))
+    }
+
+    fn chunks(&self) -> Vec<String> {
+        self.deltas.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl session::NativeHost for AcpTestHost {
+    fn binding(&self) -> Result<session::NativeBinding> {
+        Ok(self.binding.clone())
+    }
+    fn redactor(&self) -> &SecretRedactor {
+        &self.redactor
+    }
+    fn register(&self, _: &session::NativeBinding, _: &TurnCancel) -> Result<()> {
+        Ok(())
+    }
+    fn launch(&self, _: &session::NativeBinding, mut cmd: Command) -> Result<std::process::Child> {
+        cmd.spawn().map_err(|_| Unavailable)
+    }
+    fn open_acp(&self, backend: AcpBackend) -> Result<(Session, Outbound)> {
+        let (spec, mut port) = self
+            .acp_open_state
+            .lock()
+            .map_err(|_| Denied)?
+            .take()
+            .ok_or(Denied)?;
+        let session = backend.open(spec, &mut port)?;
+        Ok((session, port.queue.pop_front().ok_or(Denied)?))
+    }
+    fn resume(&self, _: &session::NativeBinding, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn begin_turn(
+        &self,
+        _: &session::NativeBinding,
+        _: u64,
+        _: hex_core::ContentDigest,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn on_delta(&self, delta: &str) -> Result<()> {
+        self.deltas
+            .lock()
+            .map_err(|_| Stale)?
+            .push(delta.to_owned());
+        Ok(())
+    }
+    fn quiesce(&self, _: &session::NativeBinding, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn classify(&self, _: &Value) -> Result<(hex_core::ToolRiskClass, bool)> {
+        Ok((hex_core::ToolRiskClass::CommandExec, false))
+    }
+    async fn review(
+        &self,
+        call: &session::NativeCall,
+        _: &Value,
+    ) -> Result<Option<session::NativeReceipt>> {
+        let allow = self
+            .decisions
+            .lock()
+            .map_err(|_| Denied)?
+            .pop_front()
+            .unwrap_or(false);
+        if allow {
+            Ok(Some(session::NativeReceipt {
+                call: call.clone(),
+                expires: call.binding.expires,
+                authority: session::NativeAuthority::Human,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+    fn consume(&self, _: session::NativeReceipt) -> Result<()> {
+        Ok(())
+    }
+    fn finish(&self, _: &session::NativeBinding, _: Option<GroupExit>, _: bool) {}
+}
+
+async fn run_acp_turn(
+    script: &str,
+    decisions: Vec<bool>,
+) -> std::result::Result<
+    (Result<()>, Option<session::NativeReply>, Vec<String>),
+    Box<dyn std::error::Error>,
+> {
+    let (_dir, install, host) = AcpTestHost::new(script, decisions)?;
+    let (tx, rx) = session::native_mailbox();
+    let (turn, _steer, done) = session::NativeTurn::prepare("acp test".into());
+    tx.send(turn).await?;
+    drop(tx);
+    let res = install.serve(&host, None, rx, TurnCancel::default()).await;
+    let reply = done.await.ok();
+    Ok((res, reply, host.chunks()))
+}
+
+const ACP_HANDSHAKE: &str = r#"
+read -r _init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
+read -r _new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"agy-u1","modes":{"currentModeId":"default","availableModes":[{"id":"default"}]}}}'
+read -r _prompt
+"#;
+
+#[tokio::test]
+async fn d72_1a_acp_reject_once_cancelled_and_refusal_settle_cleanly() -> Check {
+    // 1. reject_once + stopReason: "cancelled" with empty text -> neutral fallback emitted.
+    let script_cancelled = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"http.server"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r resp
+case "$resp" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"cancelled"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_cancelled, vec![false]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected reply on clean cancelled reject")?;
+    assert_eq!(reply.text, "Requested action was rejected.");
+    assert_eq!(chunks.concat(), "Requested action was rejected.");
+
+    // 2. reject_once + stopReason: "refusal" with prior text -> existing text preserved.
+    let script_refusal = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-u1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Created index.html."}}}}}}}}'
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc2","rawInput":{{"cmd":"http.server"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r resp
+case "$resp" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"refusal"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script_refusal, vec![false]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected reply on clean refusal reject")?;
+    assert_eq!(reply.text, "Created index.html.");
+    assert_eq!(chunks.concat(), "Created index.html.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn d72_1a_acp_reject_once_jsonrpc_error_settles_cleanly() -> Check {
+    let script = format!(
+        r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"http.server"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r resp
+case "$resp" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":3,"error":{{"code":-32000,"message":"tool rejected by user"}}}}'
+read -r _eof || true
+"#
+    );
+    let (res, reply, chunks) = run_acp_turn(&script, vec![false]).await?;
+    assert_eq!(res, Ok(()));
+    let reply = reply.ok_or("expected reply on clean jsonrpc error reject")?;
+    assert_eq!(reply.text, "Requested action was rejected.");
+    assert_eq!(chunks.concat(), "Requested action was rejected.");
+    Ok(())
+}
+
+#[tokio::test]
+async fn d72_1a_acp_reject_then_approve_resets_flag_and_fails_closed() -> Check {
+    for terminal in [
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"step 3 failed"}}"#,
+    ] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"execute","toolCallId":"tc1","rawInput":{{"cmd":"deny-me"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r r1
+case "$r1" in *'"optionId":"reject"'*) ;; *) exit 91;; esac
+echo '{{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{{"sessionId":"agy-u1","toolCall":{{"kind":"edit","toolCallId":"tc2","rawInput":{{"path":"a.txt"}}}},"options":[{{"kind":"allow_once","optionId":"allow"}},{{"kind":"reject_once","optionId":"reject"}}]}} }}'
+read -r r2
+case "$r2" in *'"optionId":"allow"'*) ;; *) exit 92;; esac
+echo '{terminal}'
+read -r _eof || true
+"#
+        );
+        let (res, reply, _) = run_acp_turn(&script, vec![false, true]).await?;
+        assert_eq!(
+            res,
+            Err(AgentError::UnknownWrite),
+            "subsequent approved tool must reset rejected_tool and fail closed: {terminal}"
+        );
+        assert!(reply.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn d72_1a_acp_without_rejection_still_fails_closed() -> Check {
+    for terminal in [
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"refusal"}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"unprompted error"}}"#,
+    ] {
+        let script = format!(
+            r#"{ACP_HANDSHAKE}
+echo '{terminal}'
+read -r _eof || true
+"#
+        );
+        let (res, reply, _) = run_acp_turn(&script, vec![]).await?;
+        assert_eq!(
+            res,
+            Err(AgentError::UnknownWrite),
+            "terminal without prior reject_once must still fail closed: {terminal}"
+        );
+        assert!(reply.is_none());
+    }
+    Ok(())
+}
