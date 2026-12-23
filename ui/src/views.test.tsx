@@ -1966,10 +1966,11 @@ describe('W1-DEMO-P1-UI (Real-Device QA 5 P1 Polish Behavioral Coverage)', () =>
 
     const probeToast = useAppStore
       .getState()
-      .toasts.find((toastItem) => toastItem.text.includes('Engine check complete'))
+      .toasts.find((toastItem) => toastItem.replaceKey === 'engines:probe-complete')
     expect(probeToast).toBeDefined()
-    expect(probeToast!.text).toContain('1 ready')
-    expect(probeToast!.text).toContain('1 need sign-in')
+    expect(probeToast!.text).toContain('1/5 ready')
+    expect(probeToast!.text).toContain('1 verifying')
+    expect(probeToast!.text).toContain('4 need action')
 
     // 2. Open Settings via quick menu -> standalone Diagnostics tab -> export renders banner + copy button
     await act(async () => {

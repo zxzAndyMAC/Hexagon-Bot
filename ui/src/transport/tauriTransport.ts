@@ -64,6 +64,7 @@ import {
   type ShellPathStatus,
   type SpeechEnrollArgs,
   type SpeechEnrollResult,
+  type StagedArtifactPreview,
   type StreamHandlers,
   type StreamSubscriptionHandle,
   type SubscribeOptions,
@@ -963,6 +964,14 @@ export class TauriTransport implements HexClient {
 
   exportArtifact(args: ExportArtifactArgs): Promise<ExportArtifactResult> {
     return this.desktop.exportArtifact(args)
+  }
+
+  stageArtifactPreview(html: string): Promise<StagedArtifactPreview> {
+    return this.desktop.stageArtifactPreview(html)
+  }
+
+  revokeArtifactPreview(token: string): Promise<void> {
+    return this.desktop.revokeArtifactPreview(token)
   }
 
   async subscribe(

@@ -256,6 +256,7 @@
     "forkFromHere": "Bifurcar daqui",
     "retryLastTurn": "Tentar novamente último turno",
     "retryLastTurnHint": "O último turno não foi concluído. Tentar novamente a partir da sua última mensagem?",
+    "unknownSideEffectNoCardHint": "Nenhum cartão de gravação não verificada foi encontrado nesta conversa. Revise os avisos recentes ou os arquivos do espaço de trabalho antes de tentar novamente.",
     "jumpToBottom": "Ir para o final",
     "localPreviewNotFound": "Arquivo não encontrado ou já foi removido.",
     "localPreviewBlocked": "A política de segurança bloqueou a visualização deste arquivo local.",
@@ -499,7 +500,8 @@
     "exportJson": "Exportar JSON",
     "exportDone": "Exportado {{filename}} ({{count}} linhas)",
     "exportDoneOne": "Exportado {{filename}} ({{count}} linha)",
-    "probeCompleteToast": "Verificação de motores concluída: {{ready}} pronto(s), {{needsAuth}} aguardando login",
+    "probeCompleteToast": "Verificação de motores concluída: {{ready}}/{{total}} prontos, {{actionNeeded}} precisam de ação",
+    "probeScanningToast": "Verificando motores: {{ready}}/{{total}} prontos, {{probing}} em verificação, {{actionNeeded}} precisam de ação",
     "kpiThroughput": "Vazão ao vivo",
     "kpiTotalTokens": "Tokens totais e custo",
     "kpiPrimaryQuota": "Cota do motor principal",
@@ -1260,7 +1262,9 @@
     "workspaceAuto": "Auto no workspace",
     "workspaceAutoDesc": "Executa edições e testes automaticamente aqui.",
     "fullAutonomy": "Autonomia total",
-    "fullAutonomyDesc": "Executa com pausas mínimas — use com cautela."
+    "fullAutonomyDesc": "Executa com pausas mínimas — use com cautela.",
+    "readOnlyBotBadge": "Bot somente leitura (L0)",
+    "readOnlyBotTooltip": "Este Bot está configurado com permissões de ferramenta somente leitura (L0) e não pode gravar arquivos nem executar comandos de modificação mesmo em um espaço de trabalho vinculado."
   },
   "presence": {
     "idle": "Ocioso",

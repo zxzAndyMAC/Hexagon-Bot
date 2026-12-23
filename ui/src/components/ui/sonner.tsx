@@ -1,41 +1,33 @@
-// Toast（components A18，feedback#toast）。shadcn Sonner 改写为项目形制：
+// Toast（components A18，feedback#toast）。纯 React + Zustand 受控胶囊：
 // 38 高胶囊、--tooltip-bg / --tooltip-fg、13px、--shadow-lg；前置 16 图标（circleCheck 绿 / undo / circleX 红）；
-// 至多一个文字动作。浮在右上角顶栏下方（Plan B1），约 3.5s，支持手动 × 关闭与 store 墙钟硬 TTL，不抢焦点。
+// 至多一个文字动作。浮在主内容区顶部居中（top-center），约 3.5s，支持手动 × 即时卸载与 store 墙钟硬 TTL，不抢焦点。
 // 错误行 role="alert"（A18 错误态）；其余 role="status"（容器本身 aria-live=polite）。
-// 未用 shadcn 生成件的 next-themes：主题由 html[data-theme] 的 CSS 变量决定，Sonner 只当计时与堆叠容器（unstyled）。
-import { Toaster as Sonner, type ToasterProps } from "sonner"
+// Type-only compatibility re-export (0 runtime bytes in ui/dist; manifest removal deferred).
+export type { ToasterProps } from "sonner"
 import { cn } from "@/lib/utils"
 import { Icon } from "@/components/Icon"
 
-/** Plan B1 顶右浮层默认顶距/右距（避开顶部标题栏；CUA 状态胶囊可见时下移至 TOAST_CUA_TOP_OFFSET 或胶囊底边+8）。 */
-export const TOAST_TOP_OFFSET = 56
+/** 主内容区 top-center 浮层默认顶距（避开顶部标题栏；与 CUA 状态胶囊水平重叠时下移至 TOAST_CUA_TOP_OFFSET 或胶囊底边+8）。 */
+export const TOAST_TOP_OFFSET = 52
 export const TOAST_CUA_TOP_OFFSET = 108
-export const TOAST_RIGHT_OFFSET = 16
 export const TOAST_DURATION_MS = 3500
-
-const DEFAULT_TOAST_OFFSET = { top: TOAST_TOP_OFFSET, right: TOAST_RIGHT_OFFSET } as const
-
-function Toaster(props: ToasterProps) {
-  return (
-    <Sonner
-      position="top-right"
-      offset={DEFAULT_TOAST_OFFSET}
-      mobileOffset={DEFAULT_TOAST_OFFSET}
-      duration={TOAST_DURATION_MS}
-      gap={8}
-      visibleToasts={2}
-      // 同时出现的几条都读得到（feedback#toast 竖排），不折叠成一摞
-      expand
-      toastOptions={{ unstyled: true, className: "flex w-full justify-end" }}
-      {...props}
-    />
-  )
-}
 
 export type ToastTone = "info" | "ok" | "err"
 
-/** 胶囊本体：给 toast.custom 渲染，也给静态比对用。 */
-function ToastPill({ tone, icon, text, code, action, onAction, onDismiss, dismissLabel, className }: {
+/** 胶囊本体：给 ToastHost 渲染，也给静态比对用。 */
+function ToastPill({
+  tone,
+  icon,
+  text,
+  code,
+  action,
+  onAction,
+  onDismiss,
+  onPointerEnter,
+  onPointerLeave,
+  dismissLabel,
+  className,
+}: {
   tone: ToastTone
   icon?: "undo"
   text: string
@@ -43,6 +35,8 @@ function ToastPill({ tone, icon, text, code, action, onAction, onDismiss, dismis
   action?: string
   onAction?: () => void
   onDismiss?: () => void
+  onPointerEnter?: () => void
+  onPointerLeave?: () => void
   dismissLabel?: string
   className?: string
 }) {
@@ -60,6 +54,8 @@ function ToastPill({ tone, icon, text, code, action, onAction, onDismiss, dismis
       data-tone={tone}
       data-toast-code={code}
       role={tone === "err" ? "alert" : "status"}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
       className={cn(
         "pointer-events-auto inline-flex min-h-[38px] max-w-[min(560px,80vw)] animate-hx-jumpin items-center gap-2 rounded-[19px] bg-tooltip py-2 pr-3.5 pl-3 text-[13px] leading-[18px] text-tooltip-fg shadow-[var(--shadow-lg)]",
         className,
@@ -96,4 +92,4 @@ function ToastPill({ tone, icon, text, code, action, onAction, onDismiss, dismis
   )
 }
 
-export { Toaster, ToastPill }
+export { ToastPill }

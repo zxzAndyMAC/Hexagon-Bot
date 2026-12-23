@@ -256,6 +256,7 @@
     "forkFromHere": "Bifurquer à partir d'ici",
     "retryLastTurn": "Réessayer le dernier tour",
     "retryLastTurnHint": "Le dernier tour ne s'est pas terminé. Réessayer depuis votre dernier message ?",
+    "unknownSideEffectNoCardHint": "Aucune carte d'écriture non vérifiée n'a été trouvée dans cette conversation. Vérifiez les avis récents ou les fichiers de l'espace de travail avant de réessayer.",
     "jumpToBottom": "Aller au plus récent",
     "localPreviewNotFound": "Fichier introuvable ou déjà supprimé.",
     "localPreviewBlocked": "La politique de sécurité bloque l'aperçu de ce fichier local.",
@@ -499,7 +500,8 @@
     "exportJson": "Exporter JSON",
     "exportDone": "Exporté {{filename}} ({{count}} lignes)",
     "exportDoneOne": "Exporté {{filename}} ({{count}} ligne)",
-    "probeCompleteToast": "Vérification des moteurs terminée : {{ready}} prêt(s), {{needsAuth}} connexion(s) requise(s)",
+    "probeCompleteToast": "Vérification des moteurs terminée : {{ready}}/{{total}} prêts, {{actionNeeded}} à configurer",
+    "probeScanningToast": "Vérification des moteurs : {{ready}}/{{total}} prêts, {{probing}} en vérification, {{actionNeeded}} à configurer",
     "kpiThroughput": "Débit en direct",
     "kpiTotalTokens": "Jetons totaux et coût",
     "kpiPrimaryQuota": "Quota du moteur principal",
@@ -1260,7 +1262,9 @@
     "workspaceAuto": "Auto dans l’espace",
     "workspaceAutoDesc": "Exécute éditions et tests dans cet espace.",
     "fullAutonomy": "Autonomie complète",
-    "fullAutonomyDesc": "Exécution quasi sans pause — à utiliser avec prudence."
+    "fullAutonomyDesc": "Exécution quasi sans pause — à utiliser avec prudence.",
+    "readOnlyBotBadge": "Bot en lecture seule (L0)",
+    "readOnlyBotTooltip": "Ce Bot dispose d'autorisations d'outils en lecture seule (L0) et ne peut ni modifier de fichiers ni exécuter de commandes de modification, même dans un espace de travail lié."
   },
   "presence": {
     "idle": "Inactif",

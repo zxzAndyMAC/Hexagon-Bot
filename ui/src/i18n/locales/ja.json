@@ -256,6 +256,7 @@
     "forkFromHere": "ここから分岐",
     "retryLastTurn": "最後のターンを再試行",
     "retryLastTurnHint": "直前のターンが完了していません。最後のメッセージから再試行しますか？",
+    "unknownSideEffectNoCardHint": "この会話に未確認の書き込みカードは見つかりませんでした。再試行する前にタイムラインの通知やワークスペースの変更を確認してください。",
     "jumpToBottom": "最新へ移動",
     "localPreviewNotFound": "ファイルが見つからないか、すでに削除されています。",
     "localPreviewBlocked": "セキュリティポリシーにより、このローカルファイルはプレビューできません。",
@@ -499,7 +500,8 @@
     "exportJson": "JSON 出力",
     "exportDone": "{{filename}} を出力しました（{{count}} 行）",
     "exportDoneOne": "{{filename}} を出力しました（{{count}} 行）",
-    "probeCompleteToast": "エンジン検出が完了しました：準備完了 {{ready}} 件、サインイン待ち {{needsAuth}} 件",
+    "probeCompleteToast": "エンジン検出が完了しました：{{ready}}/{{total}} 準備完了、{{actionNeeded}} 件要対応",
+    "probeScanningToast": "エンジン検出中：{{ready}}/{{total}} 準備完了、{{probing}} 件確認中、{{actionNeeded}} 件要対応",
     "kpiThroughput": "リアルタイムスループット",
     "kpiTotalTokens": "合計トークンと費用",
     "kpiPrimaryQuota": "主力エンジン残量",
@@ -1260,7 +1262,9 @@
     "workspaceAuto": "ワークスペース自動",
     "workspaceAutoDesc": "このワークスペース内の編集とテストを自動実行。",
     "fullAutonomy": "フル自律",
-    "fullAutonomyDesc": "確認を最小限にして実行します（注意）。"
+    "fullAutonomyDesc": "確認を最小限にして実行します（注意）。",
+    "readOnlyBotBadge": "読み取り専用 Bot (L0)",
+    "readOnlyBotTooltip": "この Bot は読み取り専用ツール権限 (L0) に設定されているため、ワークスペースをバインドしてもファイル書き込みや変更コマンドは実行できません。"
   },
   "presence": {
     "idle": "待機中",

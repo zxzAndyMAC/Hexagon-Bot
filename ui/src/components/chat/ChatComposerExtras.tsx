@@ -19,27 +19,34 @@ const PERMISSION_MODES: { id: PermissionMode; labelKey: string; descKey: string 
 
 export function PermissionShieldControl({
   mode,
+  readOnlyBot = false,
   onChange,
 }: {
   mode: PermissionMode
+  readOnlyBot?: boolean
   onChange: (mode: PermissionMode) => void
 }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
+  const [prevReadOnlyBot, setPrevReadOnlyBot] = useState(readOnlyBot)
+  if (prevReadOnlyBot !== readOnlyBot) {
+    setPrevReadOnlyBot(readOnlyBot)
+    if (readOnlyBot && open) setOpen(false)
+  }
   const [pos, setPos] = useState<CSSProperties | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const popRef = useRef<HTMLDivElement | null>(null)
 
   useLayoutEffect(() => {
-    if (!open) return
+    if (!open || readOnlyBot) return
     const update = () => setPos(computeUpwardPopoverStyle(triggerRef.current, 290))
     update()
     window.addEventListener('resize', update)
     return () => window.removeEventListener('resize', update)
-  }, [open])
+  }, [open, readOnlyBot])
 
   useEffect(() => {
-    if (!open) return
+    if (!open || readOnlyBot) return
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node
       if (triggerRef.current?.contains(target) || popRef.current?.contains(target)) return
@@ -54,9 +61,35 @@ export function PermissionShieldControl({
       document.removeEventListener('mousedown', onDown)
       window.removeEventListener('keydown', onKey)
     }
-  }, [open])
+  }, [open, readOnlyBot])
+
+  if (readOnlyBot) {
+    const badgeLabel = t('permission.readOnlyBotBadge')
+    const badgeTooltip = t('permission.readOnlyBotTooltip')
+    return (
+      <span
+        role="status"
+        data-slot="readonly-bot-badge"
+        data-permission-level="L0"
+        title={badgeTooltip}
+        aria-label={`${badgeLabel} — ${badgeTooltip}`}
+        className="inline-flex h-[26px] items-center gap-1 rounded-[7px] bg-inset px-2 text-[11px] font-medium text-ink-2 ring-1 ring-line-soft select-none"
+      >
+        <Shield className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
+        <span>{badgeLabel}</span>
+      </span>
+    )
+  }
 
   const isCaution = mode === 'full_autonomy'
+  const permissionLevel =
+    mode === 'read_only_plan'
+      ? 'L0'
+      : mode === 'controlled_approval'
+        ? 'L1'
+        : mode === 'workspace_auto'
+          ? 'L2'
+          : 'L3'
 
   return (
     <div className="relative">
@@ -64,6 +97,7 @@ export function PermissionShieldControl({
         ref={triggerRef}
         type="button"
         data-permission-shield-btn
+        data-permission-level={permissionLevel}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={t('permission.title')}

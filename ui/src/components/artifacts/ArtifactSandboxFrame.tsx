@@ -1,9 +1,10 @@
-// Wave 3.4B Strict Offline HTML Artifact Sandbox Frame (D42-2).
-// - `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" src={blobUrl}>`
+// Wave 3.4B + D70 Strict Offline HTML Artifact Sandbox Frame (D42-2 / INV-D70-08).
+// - Tauri mode: stages HTML via `stageArtifactPreview` -> `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" src="hex-artifact://localhost/...">`
+// - Non-Tauri (Demo/browser/Vitest) mode: preserves existing Blob URL path verbatim.
 // - Triple-verified postMessage (`event.source === iframe.contentWindow && event.origin === 'null' && channel === channelToken`)
 // - 4 whitelisted channels: resize (16ms throttle + [120,4000] clamp), export_request (intent only),
-//   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero Blob reload).
-// - Tripwire: `load >= 2` on the same blobUrl immediately destroys iframe, revokes Blob URL, and falls back to source.
+//   link_click (strict https:// + 5s cooldown + AlertDialog default Cancel), theme_sync (zero reload).
+// - Tripwire: `load >= 2` immediately destroys iframe, revokes staged token or Blob URL, and falls back to source.
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ExternalLink, ShieldAlert } from 'lucide-react'
@@ -31,6 +32,17 @@ import {
 } from './artifactCsp'
 
 const VALID_EXPORT_KINDS = new Set<ArtifactExportKind>(['html', 'svg', 'png', 'md', 'csv', 'json'])
+const ARTIFACT_PREVIEW_URL_PREFIX = 'hex-artifact://localhost/'
+
+function isValidArtifactPreviewToken(token: unknown): token is string {
+  return typeof token === 'string' && token.length > 0 && !/[\s/?#\\]/.test(token)
+}
+
+interface SandboxSession {
+  channelToken: string
+  frameSrc: string
+  stagedToken: string | null
+}
 
 export interface ArtifactSandboxFrameProps {
   content: string
@@ -58,17 +70,29 @@ export function ArtifactSandboxFrame({
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const mountedRef = useRef(true)
-  const loadCountRef = useRef(0)
+  const loadCountsBySrcRef = useRef(new Map<string, number>())
   const lastHeightUpdateRef = useRef(0)
   const pendingHeightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastLinkClickAtRef = useRef(0)
   const blobUrlRef = useRef<string | null>(null)
+  const activeSessionRef = useRef<SandboxSession | null>(null)
+  const revokedTokensRef = useRef<Set<string>>(new Set())
+  const onFallbackRef = useRef(onFallback)
+  const fallbackSecurityMsgRef = useRef(t('artifacts.fallbackSecurityIntercept'))
 
-  const [sandboxSession, setSandboxSession] = useState<{ channelToken: string; blobUrl: string } | null>(null)
-  const [destroyedBlobUrl, setDestroyedBlobUrl] = useState<string | null>(null)
+  const [sandboxSession, setSandboxSession] = useState<SandboxSession | null>(null)
+  const [destroyedSrc, setDestroyedSrc] = useState<string | null>(null)
   const [frameHeight, setFrameHeight] = useState(420)
   const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null)
   const [openingExternal, setOpeningExternal] = useState(false)
+
+  useEffect(() => {
+    onFallbackRef.current = onFallback
+  }, [onFallback])
+
+  useEffect(() => {
+    fallbackSecurityMsgRef.current = t('artifacts.fallbackSecurityIntercept')
+  }, [t])
 
   useEffect(() => {
     mountedRef.current = true
@@ -77,24 +101,113 @@ export function ArtifactSandboxFrame({
     }
   }, [])
 
-  // StrictMode-safe Blob lifecycle: createObjectURL strictly inside useEffect and revoke in cleanup.
-  // Depends ONLY on [content, revision] so theme_sync NEVER rebuilds the Blob or reloads the iframe.
+  const revokeStagedTokenOnce = (
+    revokeFn: ((token: string) => Promise<void>) | undefined,
+    token: string | null,
+  ) => {
+    if (!token || !revokeFn || revokedTokensRef.current.has(token)) return
+    revokedTokensRef.current.add(token)
+    void revokeFn(token).catch(() => {})
+  }
+
+  // StrictMode-safe preview lifecycle:
+  // - Tauri mode (`client.stageArtifactPreview` present): stage via `hex-artifact://localhost/<token>` and revoke on cleanup/race/tripwire.
+  // - Browser/Demo/Vitest mode: preserve Blob URL lifecycle verbatim.
+  // Depends ONLY on [content, revision, client] so theme_sync NEVER rebuilds/restages or reloads the iframe.
   useEffect(() => {
     let cancelled = false
-    loadCountRef.current = 0
+    const loadCountsBySrc = loadCountsBySrcRef.current
     const token = generateChannelToken()
     const initialTheme = readHostThemeTokens()
     const htmlDoc = buildSandboxedHtmlDocument(content, token, initialTheme)
+    const stagePreview = client.stageArtifactPreview?.bind(client)
+    const revokePreview = client.revokeArtifactPreview?.bind(client)
+
+    if (stagePreview) {
+      let stagedTokenForCleanup: string | null = null
+      let cleanupFrameSrc: string | null = null
+      void stagePreview(htmlDoc)
+        .then((staged) => {
+          const hasValidToken = Boolean(staged) && isValidArtifactPreviewToken(staged.token)
+          const valid =
+            hasValidToken &&
+            typeof staged.url === 'string' &&
+            staged.url === `${ARTIFACT_PREVIEW_URL_PREFIX}${staged.token}`
+          if (!valid) {
+            if (hasValidToken) {
+              revokeStagedTokenOnce(revokePreview, staged.token)
+            }
+            if (!cancelled && mountedRef.current) {
+              activeSessionRef.current = null
+              setSandboxSession(null)
+              onFallbackRef.current(fallbackSecurityMsgRef.current)
+            }
+            return
+          }
+          if (cancelled || !mountedRef.current) {
+            revokeStagedTokenOnce(revokePreview, staged.token)
+            return
+          }
+          stagedTokenForCleanup = staged.token
+          cleanupFrameSrc = staged.url
+          loadCountsBySrc.delete(staged.url)
+          const nextSession: SandboxSession = {
+            channelToken: token,
+            frameSrc: staged.url,
+            stagedToken: staged.token,
+          }
+          activeSessionRef.current = nextSession
+          setPendingExternalUrl(null)
+          setOpeningExternal(false)
+          setDestroyedSrc(null)
+          setFrameHeight(420)
+          setSandboxSession(nextSession)
+        })
+        .catch(() => {
+          if (cancelled || !mountedRef.current) return
+          activeSessionRef.current = null
+          setSandboxSession(null)
+          onFallbackRef.current(fallbackSecurityMsgRef.current)
+        })
+
+      return () => {
+        cancelled = true
+        if (pendingHeightTimerRef.current) {
+          clearTimeout(pendingHeightTimerRef.current)
+          pendingHeightTimerRef.current = null
+        }
+        const srcToClear = cleanupFrameSrc
+        if (srcToClear) {
+          loadCountsBySrc.delete(srcToClear)
+        }
+        activeSessionRef.current = null
+        if (mountedRef.current && srcToClear) {
+          setSandboxSession((cur) => (cur?.frameSrc === srcToClear ? null : cur))
+        }
+        if (stagedTokenForCleanup) {
+          revokeStagedTokenOnce(revokePreview, stagedTokenForCleanup)
+          stagedTokenForCleanup = null
+        }
+      }
+    }
+
     const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     blobUrlRef.current = url
+    loadCountsBySrc.delete(url)
+    const nextSession: SandboxSession = {
+      channelToken: token,
+      frameSrc: url,
+      stagedToken: null,
+    }
+    activeSessionRef.current = nextSession
     queueMicrotask(() => {
       if (cancelled || !mountedRef.current) return
       setPendingExternalUrl(null)
       setOpeningExternal(false)
-      setDestroyedBlobUrl(null)
+      setDestroyedSrc(null)
       setFrameHeight(420)
-      setSandboxSession({ channelToken: token, blobUrl: url })
+      setSandboxSession(nextSession)
     })
     return () => {
       cancelled = true
@@ -102,16 +215,23 @@ export function ArtifactSandboxFrame({
         clearTimeout(pendingHeightTimerRef.current)
         pendingHeightTimerRef.current = null
       }
+      loadCountsBySrc.delete(url)
       if (blobUrlRef.current === url) {
         blobUrlRef.current = null
       }
+      if (activeSessionRef.current?.frameSrc === url) {
+        activeSessionRef.current = null
+      }
+      if (mountedRef.current) {
+        setSandboxSession((cur) => (cur?.frameSrc === url ? null : cur))
+      }
       URL.revokeObjectURL(url)
     }
-  }, [content, revision])
+  }, [content, revision, client])
 
   const channelToken = sandboxSession?.channelToken ?? null
-  const activeBlobUrl =
-    sandboxSession && destroyedBlobUrl !== sandboxSession.blobUrl ? sandboxSession.blobUrl : null
+  const activeFrameSrc =
+    sandboxSession && destroyedSrc !== sandboxSession.frameSrc ? sandboxSession.frameSrc : null
 
   // Hot-sync D37 light/dark CSS tokens into iframe via postMessage (zero Blob rebuild / zero reload).
   useEffect(() => {
@@ -188,14 +308,23 @@ export function ArtifactSandboxFrame({
     return () => window.removeEventListener('message', onMessage)
   }, [channelToken, title, onExportRequest])
 
-  const handleLoad = () => {
-    loadCountRef.current += 1
-    if (loadCountRef.current >= 2) {
-      // Tripwire: same blobUrl loaded >= 2 times -> destroy iframe, revoke Blob URL, fallback to source.
-      const currentUrl = blobUrlRef.current ?? sandboxSession?.blobUrl ?? null
+  const handleLoad = (expectedSrc: string) => {
+    if (activeSessionRef.current?.frameSrc !== expectedSrc) return
+    const nextCount = (loadCountsBySrcRef.current.get(expectedSrc) ?? 0) + 1
+    loadCountsBySrcRef.current.set(expectedSrc, nextCount)
+    if (nextCount >= 2) {
+      // Tripwire: same frame loaded >= 2 times -> destroy iframe, revoke staged token or Blob URL, fallback to source.
+      const session = activeSessionRef.current
+      const currentStagedToken = session?.stagedToken ?? null
       blobUrlRef.current = null
-      setDestroyedBlobUrl(currentUrl)
-      if (currentUrl) URL.revokeObjectURL(currentUrl)
+      activeSessionRef.current = null
+      loadCountsBySrcRef.current.delete(expectedSrc)
+      setDestroyedSrc(expectedSrc)
+      if (currentStagedToken) {
+        revokeStagedTokenOnce(client.revokeArtifactPreview?.bind(client), currentStagedToken)
+      } else {
+        URL.revokeObjectURL(expectedSrc)
+      }
       onFallback(t('artifacts.fallbackSecurityIntercept'))
       return
     }
@@ -250,15 +379,16 @@ export function ArtifactSandboxFrame({
           isResizing ? 'pointer-events-none' : '',
         ].join(' ')}
       >
-        {activeBlobUrl && (
+        {activeFrameSrc && (
           <iframe
+            key={activeFrameSrc}
             ref={iframeRef}
             data-slot="artifact-sandbox-iframe"
             title={title}
             sandbox={ARTIFACT_IFRAME_SANDBOX}
             referrerPolicy="no-referrer"
-            src={activeBlobUrl}
-            onLoad={handleLoad}
+            src={activeFrameSrc}
+            onLoad={() => handleLoad(activeFrameSrc)}
             style={{ height: `${frameHeight}px` }}
             className={[
               'block w-full border-0 bg-surface',

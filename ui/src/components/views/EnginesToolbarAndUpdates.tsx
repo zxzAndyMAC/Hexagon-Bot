@@ -14,7 +14,7 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
-import { isBackendDispatchReady } from '@/components/engines/enginesHelpers'
+import { summarizeEngineReadiness } from '@/components/engines/enginesHelpers'
 import {
   classifyLocalSpendStage,
   formatQuotaResetUtc,
@@ -50,8 +50,8 @@ export function EnginesToolbarAndUpdates({
   const [checkingUpdates, setCheckingUpdates] = useState(false)
   const [preparingId, setPreparingId] = useState<BackendId | null>(null)
 
-  const readyCount = backends.filter(isBackendDispatchReady).length
-  const actionNeededCount = backends.filter((b) => !isBackendDispatchReady(b)).length
+  const { ready: readyCount, total: totalEngines, actionNeeded: actionNeededCount } =
+    summarizeEngineReadiness(backends)
   const acpCount = backends.filter((b) => b.kind === 'acp').length
   const cliCount = backends.filter((b) => b.kind === 'cli').length
   const directCount = backends.filter((b) => b.kind === 'direct_llm').length
@@ -80,7 +80,7 @@ export function EnginesToolbarAndUpdates({
   }
 
   const filterPills: { id: EnginesFilterKey; label: string; count: number }[] = [
-    { id: 'all', label: t('common.all'), count: backends.length },
+    { id: 'all', label: t('common.all'), count: totalEngines },
     { id: 'ready', label: t('engines.stateReady'), count: readyCount },
     { id: 'action_needed', label: t('engines.filterActionNeeded'), count: actionNeededCount },
     { id: 'acp', label: t('engines.filterAcp'), count: acpCount },
@@ -103,7 +103,7 @@ export function EnginesToolbarAndUpdates({
         >
           <span className="text-[11px] text-ink-3">{t('engines.kpiReadyEngines')}</span>
           <span className="font-mono text-[18px] font-semibold text-ink tabular-nums">
-            {readyCount}/{backends.length}
+            {readyCount}/{totalEngines}
           </span>
         </button>
 

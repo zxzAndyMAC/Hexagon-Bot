@@ -256,6 +256,7 @@
     "forkFromHere": "从此处分叉",
     "retryLastTurn": "重试上一回合",
     "retryLastTurnHint": "上一回合未完成，是否从最后一条消息重新执行？",
+    "unknownSideEffectNoCardHint": "当前对话未找到待核查的写入卡片，请先查看时间线提示或工作区文件变更后再重试。",
     "jumpToBottom": "回到底部",
     "localPreviewNotFound": "文件不存在或已被清理。",
     "localPreviewBlocked": "受安全策略限制，无法预览该本地文件。",
@@ -499,7 +500,8 @@
     "exportJson": "导出 JSON",
     "exportDone": "已导出 {{filename}}（{{count}} 行）",
     "exportDoneOne": "已导出 {{filename}}（{{count}} 行）",
-    "probeCompleteToast": "已完成引擎检测：{{ready}} 个就绪，{{needsAuth}} 个待登录",
+    "probeCompleteToast": "已完成引擎检测：{{ready}}/{{total}} 就绪，{{actionNeeded}} 项待处理",
+    "probeScanningToast": "引擎检测中：{{ready}}/{{total}} 就绪，{{probing}} 项验证中，{{actionNeeded}} 项待处理",
     "kpiThroughput": "实时吞吐",
     "kpiTotalTokens": "周期总消耗与费用",
     "kpiPrimaryQuota": "主力引擎剩余额度",
@@ -1260,7 +1262,9 @@
     "workspaceAuto": "工作区自动",
     "workspaceAutoDesc": "自动执行当前工作区内的编辑与测试。",
     "fullAutonomy": "全自动执行",
-    "fullAutonomyDesc": "极少暂停确认 — 请谨慎使用。"
+    "fullAutonomyDesc": "极少暂停确认 — 请谨慎使用。",
+    "readOnlyBotBadge": "只读 Bot (L0)",
+    "readOnlyBotTooltip": "当前 Bot 已配置为只读工具权限 (L0)，即使已绑定工作目录，也不会执行文件写入或修改命令。"
   },
   "presence": {
     "idle": "空闲",
