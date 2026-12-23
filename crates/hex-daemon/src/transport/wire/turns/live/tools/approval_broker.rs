@@ -7,6 +7,23 @@ use std::sync::{Arc, Mutex, mpsc};
 
 /// Stored JSON shape compatible with `turns::approval::entries` (`ListNeedsYou`) and
 /// `turns::approval::cancel_turn` so live coding-tool approvals unify cleanly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredGuardian {
+    verdict: GuardianVerdictKind,
+    source: GuardianReviewSource,
+    risk_note: String,
+}
+
+impl From<&guardian::GuardianAnnotation> for StoredGuardian {
+    fn from(g: &guardian::GuardianAnnotation) -> Self {
+        Self {
+            verdict: g.verdict,
+            source: g.source,
+            risk_note: g.risk_note.clone(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct LiveTicket {
     entry: NeedsYouEntry,
@@ -17,17 +34,14 @@ struct LiveTicket {
     call: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp_min_autonomy: Option<AutonomyTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guardian: Option<StoredGuardian>,
 }
 
 struct PendingWaiter {
     session_id: SessionId,
     turn_id: TurnId,
-    tool_name: String,
-    target: String,
-    call_id: String,
-    tier: AutonomyTier,
     requires_host_approval_receipt: bool,
-    guardian: Option<guardian::GuardianAnnotation>,
     tx: Option<mpsc::SyncSender<ToolApprovalResolution>>,
 }
 
@@ -103,6 +117,7 @@ impl ApprovalBroker {
                 guardian_risk_note: spec.guardian.as_ref().map(|g| g.risk_note.clone()),
             }),
         };
+        let stored_guardian = spec.guardian.as_ref().map(StoredGuardian::from);
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut map = self.pending.lock().map_err(|_| Error::Stopped)?;
@@ -111,12 +126,7 @@ impl ApprovalBroker {
                 PendingWaiter {
                     session_id: spec.active.session_id.clone(),
                     turn_id: spec.active.turn_id.clone(),
-                    tool_name: spec.tool_name.to_owned(),
-                    target: target_bounded.clone(),
-                    call_id: spec.call_id.to_owned(),
-                    tier: spec.tier,
                     requires_host_approval_receipt: spec.requires_host_approval_receipt,
-                    guardian: spec.guardian,
                     tx: Some(tx),
                 },
             );
@@ -147,6 +157,7 @@ impl ApprovalBroker {
                 subject,
                 call: call_id,
                 mcp_min_autonomy,
+                guardian: stored_guardian,
             };
             db.execute(
                 "INSERT INTO tool_approvals(id,session,scope,body) VALUES(?,?,?,?)",
@@ -191,7 +202,7 @@ impl ApprovalBroker {
             return Ok(None);
         };
         let _decision = k.turns.decisions.lock().map_err(|_| Error::Stopped)?;
-        let (tid, tool_name, target, call_id, tier, req_host_receipt, guardian) = {
+        let (tid, req_host_receipt) = {
             let map = self.pending.lock().map_err(|_| Error::Stopped)?;
             let Some(entry) = map.get(approval_id) else {
                 return Ok(None);
@@ -199,15 +210,7 @@ impl ApprovalBroker {
             if entry.session_id != *session_id {
                 return Err(Error::Denied);
             }
-            (
-                entry.turn_id.clone(),
-                entry.tool_name.clone(),
-                entry.target.clone(),
-                entry.call_id.clone(),
-                entry.tier,
-                entry.requires_host_approval_receipt,
-                entry.guardian.clone(),
-            )
+            (entry.turn_id.clone(), entry.requires_host_approval_receipt)
         };
         if let Some(n) = note.as_ref().filter(|v| !v.trim().is_empty()) {
             valid(n.len() <= 1024)?;
@@ -245,36 +248,15 @@ impl ApprovalBroker {
             )?;
             require(updated == 1)?;
             w3_bots::refresh_pending(db, &sid)?;
-            if let Ok(active) = Active::get(db, &tid) {
-                let status = if res == ToolApprovalResolution::Rejected {
-                    ToolExecutionStatus::Failed
-                } else {
-                    ToolExecutionStatus::Committed
-                };
-                let receipt = ToolReceiptSummary {
-                    call_id,
-                    tool_name: tool_name.clone(),
-                    tier: ToolExecutionTier::WriteOrCommandCard,
-                    status,
-                    summary: if res == ToolApprovalResolution::Rejected {
-                        "User denied tool execution".into()
-                    } else {
-                        format!("{tool_name} approved")
-                    },
-                    digest: None,
-                    affected_target: Some(target.clone()),
-                    payload: Some(ToolReceiptPayload::Approval {
-                        approval_id: aid.clone(),
-                        tool_name,
-                        target,
-                        tier,
-                        requires_host_approval_receipt: db_req_host,
-                        resolution: Some(res),
-                        guardian_verdict: guardian.as_ref().map(|g| g.verdict),
-                        guardian_source: guardian.as_ref().map(|g| g.source),
-                        guardian_risk_note: guardian.as_ref().map(|g| g.risk_note.clone()),
-                    }),
-                };
+            if let Ok(active) = Active::get(db, &tid)
+                && let Ok(raw) = db.query_row(
+                    "SELECT body FROM tool_approvals WHERE id=?",
+                    [aid.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                && let Ok(ticket) = decode::<LiveTicket>(raw)
+                && let Some(receipt) = build_settled_receipt(&ticket, res)
+            {
                 let _ = active.publish_tool(db, receipt, None);
             }
             Ok(A::ToolApprovalResolved {
@@ -317,10 +299,275 @@ impl ApprovalBroker {
     }
 }
 
+fn build_settled_receipt(
+    ticket: &LiveTicket,
+    resolution: ToolApprovalResolution,
+) -> Option<ToolReceiptSummary> {
+    let NeedsYouDetail::ToolApproval {
+        approval_id,
+        tool_name,
+        target,
+        tier,
+        requires_host_approval_receipt,
+        ..
+    } = &ticket.entry.detail
+    else {
+        return None;
+    };
+    let rejected = resolution == ToolApprovalResolution::Rejected;
+    Some(ToolReceiptSummary {
+        call_id: ticket.call.clone(),
+        tool_name: tool_name.clone(),
+        tier: ToolExecutionTier::WriteOrCommandCard,
+        status: if rejected {
+            ToolExecutionStatus::Failed
+        } else {
+            ToolExecutionStatus::Committed
+        },
+        summary: if rejected {
+            "User denied tool execution".into()
+        } else {
+            format!("{tool_name} approved")
+        },
+        digest: None,
+        affected_target: Some(target.clone()),
+        payload: Some(ToolReceiptPayload::Approval {
+            approval_id: approval_id.clone(),
+            tool_name: tool_name.clone(),
+            target: target.clone(),
+            tier: *tier,
+            requires_host_approval_receipt: *requires_host_approval_receipt
+                || ticket.entry.requires_host_approval_receipt,
+            resolution: Some(resolution),
+            guardian_verdict: ticket.guardian.as_ref().map(|g| g.verdict),
+            guardian_source: ticket.guardian.as_ref().map(|g| g.source),
+            guardian_risk_note: ticket.guardian.as_ref().map(|g| g.risk_note.clone()),
+        }),
+    })
+}
+
+pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<Vec<ToolReceiptSummary>> {
+    let mut stmt = db.prepare(
+        "SELECT body, resolution FROM tool_approvals
+         WHERE session=? AND json_extract(body,'$.turn.turn_id')=?
+           AND resolution IS NOT NULL
+         ORDER BY rowid ASC",
+    )?;
+    let mut receipts = Vec::new();
+    for row in stmt.query_map(params![session_id.as_str(), turn_id.as_str()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (raw_body, raw_res) = row?;
+        let Ok(resolution) = serde_json::from_str::<ToolApprovalResolution>(&raw_res) else {
+            continue;
+        };
+        let ticket: LiveTicket = decode(raw_body)?;
+        if ticket.turn.turn_id != *turn_id {
+            continue;
+        }
+        if let Some(receipt) = build_settled_receipt(&ticket, resolution) {
+            receipts.push(receipt);
+        }
+    }
+    Ok(receipts)
+}
+
 fn truncate_utf8(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_owned()
     } else {
         s[..s.floor_char_boundary(max)].to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ticket(
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        approval_id: &str,
+        call: &str,
+        tool_name: &str,
+        target: &str,
+        guardian: Option<StoredGuardian>,
+    ) -> LiveTicket {
+        LiveTicket {
+            entry: NeedsYouEntry {
+                item_id: fresh().into(),
+                title: "Tool permission".into(),
+                summary: format!("{tool_name} — {target}"),
+                severity: NeedsYouSeverity::Medium,
+                workspace_scope_id: None,
+                bot_id: Some(BotId::new("bot-1")),
+                detail: NeedsYouDetail::ToolApproval {
+                    session_id: session_id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    approval_id: approval_id.into(),
+                    tool_name: tool_name.into(),
+                    target: target.into(),
+                    tier: AutonomyTier::L1,
+                    requires_host_approval_receipt: true,
+                },
+                requires_host_approval_receipt: true,
+                rev: 1.into(),
+                created_at_ms: SafeU64::ZERO,
+            },
+            generation: None,
+            turn: TurnSummary {
+                turn_id: turn_id.clone(),
+                bot_id: BotId::new("bot-1"),
+                state: TurnState::Streaming,
+                attempt_epoch: 1.into(),
+                backend_id: BackendId::new("agy"),
+                model_id: "neon".into(),
+                started_at_ms: SafeU64::ZERO,
+                finished_at_ms: None,
+            },
+            args: [1; 32],
+            subject: [2; 32],
+            call: call.into(),
+            mcp_min_autonomy: None,
+            guardian,
+        }
+    }
+
+    type TestRes = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn legacy_live_ticket_without_guardian_deserializes_cleanly() -> TestRes {
+        let sid = SessionId::new("s-legacy");
+        let tid = TurnId::new("t-legacy");
+        let ticket = sample_ticket(
+            &sid,
+            &tid,
+            "ap-legacy",
+            "call-legacy",
+            "native_write",
+            "a.rs",
+            None,
+        );
+        let mut val = serde_json::to_value(&ticket)?;
+        val.as_object_mut()
+            .ok_or("ticket JSON is not an object")?
+            .remove("guardian");
+        let raw = serde_json::to_string(&val)?;
+        assert!(!raw.contains("\"guardian\""));
+
+        let decoded: LiveTicket = decode(raw)?;
+        assert!(decoded.guardian.is_none());
+        let receipt = build_settled_receipt(&decoded, ToolApprovalResolution::ApprovedOnce)
+            .ok_or("missing settled receipt")?;
+        assert_eq!(receipt.call_id, "call-legacy");
+        assert_eq!(receipt.status, ToolExecutionStatus::Committed);
+        assert_eq!(receipt.summary, "native_write approved");
+        match receipt.payload {
+            Some(ToolReceiptPayload::Approval {
+                resolution,
+                guardian_verdict,
+                guardian_source,
+                guardian_risk_note,
+                ..
+            }) => {
+                assert_eq!(resolution, Some(ToolApprovalResolution::ApprovedOnce));
+                assert!(guardian_verdict.is_none());
+                assert!(guardian_source.is_none());
+                assert!(guardian_risk_note.is_none());
+            }
+            other => return Err(format!("unexpected payload: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn settled_receipts_for_turn_preserves_rowid_order_and_matches_resolve_builder() -> TestRes {
+        let db = Connection::open_in_memory()?;
+        approval::init(&db)?;
+        let sid = SessionId::new("s-1");
+        let tid = TurnId::new("t-1");
+        let other_tid = TurnId::new("t-other");
+        let g = |note: &str| {
+            Some(StoredGuardian {
+                verdict: GuardianVerdictKind::EscalateNeedsYou,
+                source: GuardianReviewSource::DeterministicRule,
+                risk_note: note.into(),
+            })
+        };
+        let t1 = sample_ticket(
+            &sid,
+            &tid,
+            "a1",
+            "c1",
+            "native_write",
+            "index.html",
+            g("edit note"),
+        );
+        let t_pending = sample_ticket(&sid, &tid, "a2", "c2", "native_command", "ls", g("pending"));
+        let t_other = sample_ticket(
+            &sid,
+            &other_tid,
+            "a3",
+            "c3",
+            "native_write",
+            "x.rs",
+            g("other"),
+        );
+        let t_sup = sample_ticket(&sid, &tid, "a4", "c4", "propose_plan", "plan", None);
+        let t5 = sample_ticket(
+            &sid,
+            &tid,
+            "a5",
+            "c5",
+            "native_command",
+            "cargo test",
+            g("sess note"),
+        );
+        let t6 = sample_ticket(
+            &sid,
+            &tid,
+            "a6",
+            "c6",
+            "native_command",
+            "rm -rf /",
+            g("rej note"),
+        );
+
+        let ins = |id: &str, tk: &LiveTicket, res: Option<&str>| -> TestRes {
+            db.execute(
+                "INSERT INTO tool_approvals(id,session,scope,body,resolution,reusable) VALUES(?,?,NULL,?,?,0)",
+                params![id, sid.as_str(), json(tk)?, res],
+            )?;
+            Ok(())
+        };
+        let r_once = json(&ToolApprovalResolution::ApprovedOnce)?;
+        let r_sess = json(&ToolApprovalResolution::ApprovedSession)?;
+        let r_rej = json(&ToolApprovalResolution::Rejected)?;
+        ins("a1", &t1, Some(&r_once))?;
+        ins("a2", &t_pending, None)?;
+        ins("a3", &t_other, Some(&r_once))?;
+        ins("a4", &t_sup, Some("\"superseded\""))?;
+        ins("a5", &t5, Some(&r_sess))?;
+        ins("a6", &t6, Some(&r_rej))?;
+
+        let got = settled_receipts_for_turn(&db, &sid, &tid)?;
+        let expected = vec![
+            build_settled_receipt(&t1, ToolApprovalResolution::ApprovedOnce).ok_or("r1")?,
+            build_settled_receipt(&t5, ToolApprovalResolution::ApprovedSession).ok_or("r5")?,
+            build_settled_receipt(&t6, ToolApprovalResolution::Rejected).ok_or("r6")?,
+        ];
+        assert_eq!(got.len(), 3);
+        assert_eq!(
+            serde_json::to_string(&got)?,
+            serde_json::to_string(&expected)?
+        );
+        assert_eq!(got[0].status, ToolExecutionStatus::Committed);
+        assert_eq!(got[1].status, ToolExecutionStatus::Committed);
+        assert_eq!(got[2].status, ToolExecutionStatus::Failed);
+        Ok(())
     }
 }
