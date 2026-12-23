@@ -47,10 +47,14 @@ type ComposerPopover = 'target' | 'workspace' | 'backend' | null
 const UNBOUND_WORKSPACE = { kind: 'unbound' as const }
 
 function foldMarkdownLinksForExcerpt(text: string): string {
-  return text.replace(
-    /!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
-    '$1',
-  )
+  return text
+    .replace(/^[ \t]*(?:`{3,}|~{3,})[^\r\n]*$/gm, '')
+    .replace(/!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g, '$1')
+    .replace(/^[ \t]*(?:>\s+|#{1,6}\s+|[-*+]\s+|\d+\.\s+)+/gm, '')
+    .replace(/`+/g, '')
+    .replace(/\*\*|__|~~|\*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
 export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
@@ -106,6 +110,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const dismissHiringSuggestion = useAppStore((s) => s.dismissHiringSuggestion)
   const dismissedHiringSuggestionsBySession = useAppStore((s) => s.dismissedHiringSuggestionsBySession)
   const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
+  const unknownSideEffectInspectReq = useAppStore((s) => s.unknownSideEffectInspectReq)
 
   const splitLayout = useAppStore((s) => s.splitLayout)
   const splitPaneSessionIds = useAppStore((s) => s.splitPaneSessionIds)
@@ -137,6 +142,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const [sendSeq, setSendSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const backendSelectSeqRef = useRef(0)
+  const lastHandledInspectSeqRef = useRef(unknownSideEffectInspectReq?.seq ?? 0)
 
   useEffect(() => {
     openComposerPopoverRef.current = openComposerPopover
@@ -383,7 +389,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (normalized) await bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(normalized))
   }
 
-  const inspectUnknownSideEffect = (turnId?: string) => {
+  const inspectUnknownSideEffect = useCallback((turnId?: string) => {
     setActiveView('chat')
     let matchedCallId: string | null = null
     if (turnId) {
@@ -448,24 +454,37 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       }
     }
     if (matchedNoticeSeq !== null && activeSessionId) {
-      const targetNotice = { sessionId: activeSessionId, seq: matchedNoticeSeq }
-      setHighlightedCallId(null)
-      setHighlightedNotice(targetNotice)
-      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
-      highlightTimerRef.current = setTimeout(
-        () =>
-          setHighlightedNotice((cur) =>
-            cur?.sessionId === targetNotice.sessionId && cur.seq === targetNotice.seq ? null : cur,
-          ),
-        2400,
-      )
-      paneRoot
-        .querySelector<HTMLElement>(`[data-entry-seq="${matchedNoticeSeq}"]`)
-        ?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-      return
+      const noticeEl = paneRoot.querySelector<HTMLElement>(`[data-entry-seq="${matchedNoticeSeq}"]`)
+      if (noticeEl) {
+        const targetNotice = { sessionId: activeSessionId, seq: matchedNoticeSeq }
+        setHighlightedCallId(null)
+        setHighlightedNotice(targetNotice)
+        if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = setTimeout(
+          () =>
+            setHighlightedNotice((cur) =>
+              cur?.sessionId === targetNotice.sessionId && cur.seq === targetNotice.seq ? null : cur,
+            ),
+          2400,
+        )
+        noticeEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+        return
+      }
+      const inlineErrEl = paneRoot.querySelector<HTMLElement>('[data-slot="session-inline-error"]')
+      if (inlineErrEl) {
+        inlineErrEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+        return
+      }
     }
     toastInfo(t('chat.unknownSideEffectNoCardHint'))
-  }
+  }, [setActiveView, entries, liveTurn, scrollRef, activeSessionId, t])
+
+  useEffect(() => {
+    if (!unknownSideEffectInspectReq || unknownSideEffectInspectReq.sessionId !== activeSessionId) return
+    if (unknownSideEffectInspectReq.seq === lastHandledInspectSeqRef.current) return
+    lastHandledInspectSeqRef.current = unknownSideEffectInspectReq.seq
+    inspectUnknownSideEffect(unknownSideEffectInspectReq.turnId)
+  }, [unknownSideEffectInspectReq, activeSessionId, inspectUnknownSideEffect])
 
   const handleStructuredErrorAction = (kind: StructuredErrorActionKind, turnId?: string) => {
     switch (kind) {
@@ -745,7 +764,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   onReply={(seq, author, selectedText, fallbackText) => {
                     if (!activeSessionId) return
                     const excerptSource =
-                      selectedText?.trim() || foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
+                      foldMarkdownLinksForExcerpt(selectedText?.trim() || '') ||
+                      foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
                     setReplyTo(activeSessionId, {
                       target_session_id: activeSessionId,
                       target_seq: seq,

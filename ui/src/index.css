@@ -616,7 +616,7 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   padding: 1px 5px;
   border-radius: var(--r-xs);
 }
-.hx-md-user .code-block { margin: 6px 0; text-align: left; }
+.hx-md-user .code-block { margin: 6px 0; max-width: 100%; text-align: left; }
 .hx-md-user .shiki-wrap {
   padding: 8px 10px;
   background: var(--page);

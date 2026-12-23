@@ -213,6 +213,11 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
               (e) => !(e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId),
             ),
           }) as Partial<T>)
+          if (resolution !== 'rejected') {
+            const st = get()
+            const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
+            if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
+          }
           void get().refreshSessionSnapshot(sessionId)
           get().pushToast({ tone: 'ok', text: i18n.t('needsYou.resolvedToast') })
           return 'resolved'

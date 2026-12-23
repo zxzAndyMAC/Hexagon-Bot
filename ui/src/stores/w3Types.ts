@@ -297,6 +297,8 @@ export interface WorkbenchSlice {
   richAttachmentsBySession: Record<SessionId, RichComposerAttachment[]>
   workspaceFilesByKey: Record<string, WorkspaceFileEntry[]>
   workspaceFilesErrorByKey: Record<string, ProtocolError | null>
+  workspaceTreeVersionByScope: Record<WorkspaceScopeId, number>
+  unknownSideEffectInspectReq: { seq: number; sessionId: SessionId; turnId?: string } | null
   ideOpenTabs: string[]
   ideActivePath: string | null
   ideContentByPath: Record<string, string>
@@ -316,7 +318,14 @@ export interface WorkbenchSlice {
   addRichAttachments: (sessionId: SessionId, items: RichComposerAttachment[]) => void
   removeRichAttachment: (sessionId: SessionId, id: string) => void
   clearRichAttachments: (sessionId: SessionId, revoke?: boolean) => void
-  loadWorkspaceFiles: (sessionId: SessionId, scopeId: WorkspaceScopeId, relDir?: string | null) => Promise<WorkspaceFileEntry[]>
+  loadWorkspaceFiles: (
+    sessionId: SessionId,
+    scopeId: WorkspaceScopeId,
+    relDir?: string | null,
+    opts?: { silent?: boolean },
+  ) => Promise<WorkspaceFileEntry[]>
+  bumpWorkspaceTreeVersion: (scopeId: WorkspaceScopeId) => void
+  requestInspectUnknownSideEffect: (sessionId: SessionId, turnId?: string) => void
   openWorkspaceFile: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string, line?: number) => Promise<boolean>
   openVirtualPreviewFile: (virtualPath: string, content: string) => void
   updateIdeDraft: (relPath: string, content: string) => void

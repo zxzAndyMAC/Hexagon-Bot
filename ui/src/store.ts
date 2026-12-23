@@ -2578,11 +2578,20 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'tool_event': {
+        let shouldBumpTree = false
         set((s) => {
           const cur = s.liveTurns[sessionId]
           if (!cur || cur.turn_id !== delta.turn_id) return s
           if (delta.attempt_epoch < cur.attempt_epoch) return s
           const idx = cur.tool_receipts.findIndex((r) => r.call_id === delta.receipt.call_id)
+          const prevStatus = idx >= 0 ? cur.tool_receipts[idx].status : null
+          if (
+            delta.receipt.tier === 'write_or_command_card' &&
+            (delta.receipt.status === 'committed' || delta.receipt.status === 'outcome_unknown') &&
+            prevStatus !== delta.receipt.status
+          ) {
+            shouldBumpTree = true
+          }
           const receipts = [...cur.tool_receipts]
           if (idx >= 0) receipts[idx] = delta.receipt
           else receipts.push(delta.receipt)
@@ -2598,6 +2607,11 @@ export const useAppStore = create<AppState>((set, get) => {
             },
           }
         })
+        if (shouldBumpTree) {
+          const st = get()
+          const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
+          if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
+        }
         break
       }
 
@@ -2628,6 +2642,11 @@ export const useAppStore = create<AppState>((set, get) => {
         const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
         if (blockedByInFlightDispatch && matchesActiveLive) {
           get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)
+        }
+        if (matchesActiveLive) {
+          const st = get()
+          const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
+          if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
         }
         set((s) => {
           const activeLive = s.liveTurns[sessionId]
@@ -2700,6 +2719,8 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!isLiveMatchingTurn && hasAssistantAfterLastUser(currentState.snapshots[sessionId])) {
           break
         }
+        const failedWs = currentState.snapshots[sessionId]?.summary.workspace ?? currentState.sessions.find((x) => x.session_id === sessionId)?.workspace
+        if (failedWs && failedWs.kind !== 'unbound') currentState.bumpWorkspaceTreeVersion(failedWs.scope_id)
         get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }
@@ -2725,6 +2746,9 @@ export const useAppStore = create<AppState>((set, get) => {
       }
 
       case 'turn_cancelled': {
+        const st = get()
+        const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
+        if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
         get().clearCompletedWhileSteering(sessionId)
         set((s) => {
           const nextLive = { ...s.liveTurns }

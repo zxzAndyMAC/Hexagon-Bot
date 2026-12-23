@@ -101,6 +101,7 @@ export function ChatMessageItem({
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
+  const requestInspectUnknownSideEffect = useAppStore((s) => s.requestInspectUnknownSideEffect)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
@@ -141,11 +142,11 @@ export function ChatMessageItem({
         data-turn-spacing={spacingKind}
         className={`group/msg relative flex w-full flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
       >
-        <div className="flex max-w-[82%] flex-col items-end gap-1.5">
+        <div className="flex min-w-0 max-w-[82%] flex-col items-end gap-1.5">
           {editing ? (
             <div
               data-slot="inline-edit-regenerate"
-              className="flex w-full min-w-[280px] flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3 ring-1 ring-line-strong"
+              className="flex w-full min-w-[min(280px,100%)] max-w-full flex-col gap-2 rounded-[var(--r-card)] bg-surface p-3 ring-1 ring-line-strong"
             >
               <textarea
                 autoFocus
@@ -187,27 +188,27 @@ export function ChatMessageItem({
               editDisabled={liveTurnActive}
               onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
               forkDisabled={liveTurnActive}
-              className="min-w-0 rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink"
+              className="min-w-0 max-w-full overflow-hidden rounded-[18px] bg-[var(--bubble)] px-4 py-2.5 text-[14px] leading-[1.6] text-ink"
             >
               {k.reply_to && (
                 <div
                   data-slot="quoted-reply"
-                  className="mb-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
+                  className="mb-1.5 min-w-0 max-w-full overflow-hidden rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
                 >
-                  <div className="font-medium text-ink">
+                  <div className="truncate font-medium text-ink">
                     {k.reply_to.author_display === 'User' ? t('common.you') : k.reply_to.author_display}
                   </div>
-                  <div className="truncate text-ink-3">{k.reply_to.excerpt}</div>
+                  <div className="line-clamp-2 break-words [overflow-wrap:anywhere] text-ink-3">{k.reply_to.excerpt}</div>
                 </div>
               )}
-              <div className="hx-md-user">
+              <div className="hx-md-user min-w-0 max-w-full">
                 <MarkdownBody preserveLineBreaks workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{k.text}</MarkdownBody>
               </div>
             </MessageContextMenu>
           )}
 
           {k.attachments.length > 0 && (
-            <div className="flex flex-col items-end gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-col items-end gap-1.5">
               {k.attachments.map((att, idx) => (
                 <AttachmentCard key={idx} attachment={att} onOpenFile={onOpenFile} />
               ))}
@@ -264,60 +265,49 @@ export function ChatMessageItem({
 
   if (k.kind === 'system_notice') {
     if (isStructuredSystemNoticeError(k.code, k.message)) {
+      const activeSessionError = sessionId ? sessionErrors[sessionId] : undefined
+      const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
+      let lastUserIdx = -1
+      if (snapshotEntries && snapshotEntries.length > 0) {
+        for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
+          if (snapshotEntries[i].kind.kind === 'user_message') { lastUserIdx = i; break }
+        }
+      }
+      const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
+      if (k.code === 'unknown_side_effect_in_flight' && activeSessionError?.error.code === 'unknown_side_effect_in_flight') {
+        const hasCompletedUnrelatedAnswer = trailing.some(
+          (e) => e.kind.kind === 'assistant_message' && e.kind.turn_id !== activeSessionError.turn_id && !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
+        )
+        const latestUnknownNotice = [...trailing].reverse().find((e) => e.kind.kind === 'system_notice' && e.kind.code === 'unknown_side_effect_in_flight')
+        if (!snapshotEntries || snapshotEntries.length === 0 || (lastUserIdx >= 0 && !hasCompletedUnrelatedAnswer && latestUnknownNotice?.seq === entry.seq)) return null
+      }
       const model = parseStructuredChatError({
         code: k.code,
         message: k.message,
         details: k.message,
+        recovery_action: k.code === 'unknown_side_effect_in_flight' && sessionId ? { kind: 'inspect_unknown_side_effect', session_id: sessionId, turn_id: '' } : undefined,
         backends,
       })
-      const sessionSummary = sessionId
-        ? (sessions.find((s) => s.session_id === sessionId) ?? snapshots[sessionId]?.summary)
-        : undefined
-      const hasActiveSessionError = Boolean(sessionId && sessionErrors[sessionId])
-      const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
+      const sessionSummary = sessionId ? (sessions.find((s) => s.session_id === sessionId) ?? snapshots[sessionId]?.summary) : undefined
       const isRetryableCategory =
-        model.category === 'backend_blocked' ||
-        model.category === 'cli_unauthenticated' ||
-        model.category === 'workspace_required' ||
-        model.category === 'backend_transient'
-      const isForbiddenCode =
-        k.code === 'unknown_side_effect_in_flight' ||
-        k.code === 'conflict' ||
-        k.code === 'secret_redaction_blocked'
+        model.category === 'backend_blocked' || model.category === 'cli_unauthenticated' ||
+        model.category === 'workspace_required' || model.category === 'backend_transient'
+      const isForbiddenCode = k.code === 'unknown_side_effect_in_flight' || k.code === 'conflict' || k.code === 'secret_redaction_blocked'
       let isLatestUnansweredNotice = true
       if (snapshotEntries && snapshotEntries.length > 0) {
-        let lastUserIdx = -1
-        for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
-          if (snapshotEntries[i].kind.kind === 'user_message') {
-            lastUserIdx = i
-            break
-          }
-        }
-        const trailing = lastUserIdx >= 0 ? snapshotEntries.slice(lastUserIdx + 1) : []
         const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
         const trailingNotices = trailing.filter((e) => e.kind.kind === 'system_notice')
-        const latestNotice = trailingNotices[trailingNotices.length - 1]
-        isLatestUnansweredNotice =
-          lastUserIdx >= 0 && !hasAnswerAfterUser && latestNotice?.seq === entry.seq
+        isLatestUnansweredNotice = lastUserIdx >= 0 && !hasAnswerAfterUser && trailingNotices[trailingNotices.length - 1]?.seq === entry.seq
       }
-      const canRetryNoticeTurn =
-        isRetryableCategory &&
-        !isForbiddenCode &&
-        Boolean(sessionId) &&
-        !liveTurnActive &&
-        !sessionSummary?.archived &&
-        !hasActiveSessionError &&
-        isLatestUnansweredNotice
-      const handleNoticeAction = (kind: StructuredErrorActionKind) => {
+      const canRetryNoticeTurn = isRetryableCategory && !isForbiddenCode && Boolean(sessionId) && !liveTurnActive && !sessionSummary?.archived && !activeSessionError && isLatestUnansweredNotice
+      const handleNoticeAction = (kind: StructuredErrorActionKind, turnId?: string) => {
         if (kind === 'open_permissions_settings') openSettingsOnTab('permissions')
         else if (kind === 'open_providers_settings') openSettingsOnTab('providers')
         else if (kind === 'open_engines_usage') setActiveView('usage')
         else if (kind === 'bind_workspace') requestWorkspacePopoverOpen()
-        else if (kind === 'switch_backend') {
-          document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
-        } else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) {
-          void retryLastTurn(sessionId)
-        }
+        else if (kind === 'switch_backend') document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
+        else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
+        else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
       }
       return (
         <div
