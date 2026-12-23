@@ -49,7 +49,9 @@ interface VirtuosoListContext {
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
   resolvingToolApprovalId: string | null
+  workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
     sessionId: SessionId
     approvalId: string
@@ -76,7 +78,9 @@ function VirtuosoLiveTurnFooter({ context }: { context?: VirtuosoListContext }) 
         forcedExpandedCalls={context.forcedExpandedCalls}
         highlightedCallId={context.highlightedCallId}
         resolvingToolApprovalId={context.resolvingToolApprovalId}
+        workspaceRootPath={context.workspaceRootPath}
         onOpenFile={context.onOpenFile}
+        onOpenLocalPreviewFile={context.onOpenLocalPreviewFile}
         onResolveApproval={context.onResolveApproval}
       />
     </div>
@@ -131,7 +135,9 @@ export function ChatMessageList({
   onRetry,
   onEditAndRegenerate,
   onForkFromHere,
+  workspaceRootPath,
   onOpenFile,
+  onOpenLocalPreviewFile,
   onResolveApproval,
 }: {
   entries: TimelineEntry[]
@@ -149,7 +155,9 @@ export function ChatMessageList({
   onRetry?: (prompt: string) => void
   onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
   onForkFromHere?: (seq: number) => Promise<unknown>
+  workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
     sessionId: SessionId
     approvalId: string
@@ -365,7 +373,9 @@ export function ChatMessageList({
             onRetry={onRetry}
             onEditAndRegenerate={onEditAndRegenerate}
             onForkFromHere={onForkFromHere}
+            workspaceRootPath={workspaceRootPath}
             onOpenFile={onOpenFile}
+            onOpenLocalPreviewFile={onOpenLocalPreviewFile}
             onResolveApproval={onResolveApproval}
           />
         </div>
@@ -389,7 +399,9 @@ export function ChatMessageList({
       onRetry,
       onEditAndRegenerate,
       onForkFromHere,
+      workspaceRootPath,
       onOpenFile,
+      onOpenLocalPreviewFile,
       onResolveApproval,
     ],
   )
@@ -412,7 +424,9 @@ export function ChatMessageList({
       forcedExpandedCalls,
       highlightedCallId,
       resolvingToolApprovalId,
+      workspaceRootPath,
       onOpenFile,
+      onOpenLocalPreviewFile,
       onResolveApproval,
     }),
     [
@@ -427,7 +441,9 @@ export function ChatMessageList({
       forcedExpandedCalls,
       highlightedCallId,
       resolvingToolApprovalId,
+      workspaceRootPath,
       onOpenFile,
+      onOpenLocalPreviewFile,
       onResolveApproval,
     ],
   )
@@ -511,7 +527,9 @@ export function ChatMessageList({
                 forcedExpandedCalls={forcedExpandedCalls}
                 highlightedCallId={highlightedCallId}
                 resolvingToolApprovalId={resolvingToolApprovalId}
+                workspaceRootPath={workspaceRootPath}
                 onOpenFile={onOpenFile}
+                onOpenLocalPreviewFile={onOpenLocalPreviewFile}
                 onResolveApproval={onResolveApproval}
               />
             </div>

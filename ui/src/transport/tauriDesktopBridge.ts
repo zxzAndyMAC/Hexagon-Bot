@@ -35,6 +35,7 @@ import {
   type DesktopPickedAttachment,
   type ExportArtifactArgs,
   type ExportArtifactResult,
+  type LocalPreviewFileResult,
   type RestartDaemonResult,
   type ShellPathStatus,
   type SpeechEnrollArgs,
@@ -163,6 +164,19 @@ function isVoiceTranscriptionResult(v: unknown): v is VoiceTranscriptionResult {
 function isExportArtifactResult(v: unknown): v is ExportArtifactResult {
   if (!isRecord(v)) return false
   return typeof v.saved === 'boolean' && typeof v.byte_len === 'number'
+}
+
+function isLocalPreviewFileResult(v: unknown): v is LocalPreviewFileResult {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.file_name === 'string' &&
+    v.file_name.length > 0 &&
+    typeof v.display_path === 'string' &&
+    typeof v.content_utf8 === 'string' &&
+    typeof v.byte_len === 'number' &&
+    Number.isFinite(v.byte_len) &&
+    v.byte_len >= 0
+  )
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -747,6 +761,30 @@ export class TauriDesktopBridge {
     try {
       // Exact camelCase contract with crates/hex-desktop/src/invoke.rs::OpenExternalHttpsArgs ({ href }).
       await bridge.invoke<void>('hex_open_external_https', { href: url })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async readLocalPreviewFile(path: string): Promise<LocalPreviewFileResult> {
+    const bridge = await this.getBridge()
+    try {
+      // Exact contract with crates/hex-desktop/src/invoke.rs (`{ path }`; host binds `page` server-side).
+      const res = await bridge.invoke<unknown>('hex_read_local_preview_file', { path })
+      if (!isLocalPreviewFileResult(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_read_local_preview_file',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return {
+        file_name: res.file_name,
+        display_path: res.display_path,
+        content_utf8: res.content_utf8,
+        byte_len: res.byte_len,
+      }
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

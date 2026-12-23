@@ -105,6 +105,7 @@ import {
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type LocalPreviewFileResult,
   type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
@@ -1421,6 +1422,121 @@ export class DemoTransport implements HexClient {
   enrollSpeechCredential(args: Parameters<NonNullable<HexClient['enrollSpeechCredential']>>[0]) { return this.w3.w35.enrollSpeechCredential(args) }
   exportArtifact(args: Parameters<NonNullable<HexClient['exportArtifact']>>[0]) { return this.w3.w34b.exportArtifact(args) }
   openExternalHttps(url: string) { return this.w3.w34b.openExternalHttps(url) }
+
+  public localPreviewFiles: Record<string, string> = {
+    '/Users/demo/.gemini/antigravity/implementation_plan.md': '# Implementation Plan\n\n- Step 1: Verify link routing\n- Step 2: Preview markdown artifacts safely\n',
+    '/Users/demo/notes/spec.markdown': '# Spec Notes\n\nRead-only local markdown preview fixture.\n',
+    '/Users/demo/notes/summary.txt': 'Demo local text preview fixture.\nLine 2: plain UTF-8 content.\n',
+  }
+  public lastReadLocalPreviewPath: string | null = null
+
+  async readLocalPreviewFile(rawPath: string): Promise<LocalPreviewFileResult> {
+    this.lastReadLocalPreviewPath = rawPath
+    const trimmed = rawPath.trim()
+    const withoutFrag = trimmed.split('#')[0] ?? ''
+    const withoutQuery = withoutFrag.split('?')[0] ?? ''
+    let candidate = withoutQuery
+    if (/^file:/i.test(candidate)) {
+      if (/^file:\/\/localhost\//i.test(candidate)) {
+        candidate = candidate.slice('file://localhost'.length)
+      } else if (/^file:\/\/\//i.test(candidate)) {
+        candidate = candidate.slice('file://'.length)
+      } else {
+        throw new ProtocolErrorException({
+          code: 'validation_failed',
+          message: 'Unsupported file URL host',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+    }
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(candidate)
+    } catch {
+      throw new ProtocolErrorException({
+        code: 'validation_failed',
+        message: 'Malformed percent-encoding in local path',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    let hasControl = false
+    for (let i = 0; i < decoded.length; i += 1) {
+      const c = decoded.charCodeAt(i)
+      if (c <= 0x1f || c === 0x7f) { hasControl = true; break }
+    }
+    if (!decoded.startsWith('/') || decoded.includes('\\') || hasControl) {
+      throw new ProtocolErrorException({
+        code: 'validation_failed',
+        message: 'Invalid local preview path',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const rawSegs = decoded.split('/')
+    if (rawSegs.some((s) => s === '..')) {
+      throw new ProtocolErrorException({
+        code: 'validation_failed',
+        message: 'Path traversal is not allowed',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const segs = rawSegs.filter((s) => s.length > 0 && s !== '.')
+    const normalized = `/${segs.join('/')}`
+    const lowerSegs = segs.map((s) => s.toLowerCase())
+    const fileName = segs[segs.length - 1] ?? ''
+    const lowerFile = fileName.toLowerCase()
+    const isSensitive =
+      lowerSegs.some((s) =>
+        s === '.ssh' || s === '.aws' || s === '.gnupg' || s === '.kube' || s === '.docker' ||
+        s === 'keychains' || s === 'cookies' || s === '.env' || s.startsWith('.env.') ||
+        s === '.npmrc' || s === '.netrc' || s === '.pypirc' || s === '.git-credentials' ||
+        s === 'auth.json' || s === 'credentials' || s.startsWith('id_rsa') || s.startsWith('id_ed25519') ||
+        s.startsWith('wallet'),
+      ) || /\.(?:pem|key|p12|pfx|kdbx)$/i.test(lowerFile)
+    if (isSensitive) {
+      throw new ProtocolErrorException({
+        code: 'secret_redaction_blocked',
+        message: 'Sensitive credential path blocked from local preview',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const allowedExt = /\.(?:md|markdown|txt|json|yaml|yml|toml|log|diff|patch|csv|html|htm|svg|mermaid|rs|ts|tsx|js|jsx|py|go|css|sql|xml)$/i
+    if (!allowedExt.test(lowerFile)) {
+      throw new ProtocolErrorException({
+        code: 'validation_failed',
+        message: 'File extension is not allowed for local preview',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    const content = this.localPreviewFiles[normalized]
+    if (content === undefined) {
+      throw new ProtocolErrorException({
+        code: 'not_found',
+        message: 'Local file not found',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (/(?:-----BEGIN |sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{16,}|Bearer\s+\S+)/i.test(content)) {
+      throw new ProtocolErrorException({
+        code: 'secret_redaction_blocked',
+        message: 'File content contains credentials and cannot be previewed',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    return {
+      file_name: fileName,
+      display_path: normalized,
+      content_utf8: content,
+      byte_len: new TextEncoder().encode(content).byteLength,
+    }
+  }
 
   async setNotificationContext(ctx: DesktopNotificationContext): Promise<void> {
     this.w3.setNotificationContext(ctx)

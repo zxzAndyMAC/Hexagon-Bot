@@ -43,7 +43,7 @@ export interface StructuredErrorModel {
 }
 
 const BARE_ENUM_RE =
-  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized)$/i
+  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|unsupported|invalid_frame|max_bot_hops_reached)$/i
 
 function lookupEngineLabel(
   rawId: string | null | undefined,
@@ -348,8 +348,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
       const trimmed = (error.message ?? '').trim()
       const looksLikeRawEnumOrJargon =
         !trimmed ||
+        BARE_ENUM_RE.test(trimmed) ||
         /^[A-Za-z0-9_.-]+$/.test(trimmed) ||
-        /\b(ValidationFailed|Unauthorized|SharedCheckout|QuotaExhausted|RateLimited|NotFound|BackendUnavailable|UnknownSideEffect|unknown_side_effect_in_flight|validation_failed|unauthorized)\b/.test(
+        /\b(ValidationFailed|Unauthorized|SharedCheckout|QuotaExhausted|RateLimited|NotFound|BackendUnavailable|UnknownSideEffect|SecretRedactionBlocked|Unsupported|InvalidFrame|MaxBotHopsReached|unknown_side_effect_in_flight|validation_failed|unauthorized|secret_redaction_blocked|max_bot_hops_reached)\b/.test(
           trimmed,
         )
       return looksLikeRawEnumOrJargon ? i18n.t('errors.internal') : trimmed

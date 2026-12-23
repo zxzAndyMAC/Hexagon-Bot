@@ -42,6 +42,13 @@ export { AttachmentCard } from '@/components/chat/ChatMessageParts'
 type ComposerPopover = 'target' | 'workspace' | 'backend' | null
 const UNBOUND_WORKSPACE = { kind: 'unbound' as const }
 
+function foldMarkdownLinksForExcerpt(text: string): string {
+  return text.replace(
+    /!?\[([^\]]+)\]\((?:<[^>\r\n]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+(?:"[^"]*"|'[^']*'))?\)/g,
+    '$1',
+  )
+}
+
 export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const { t } = useTranslation()
   const mac = macOverride ?? isMac
@@ -160,6 +167,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const proposedPlans = useMemo(() => snapshot?.proposed_plans ?? [], [snapshot?.proposed_plans])
   const workspace = snapshot?.summary.workspace ?? UNBOUND_WORKSPACE
+  const workspaceRootPath =
+    workspace.kind !== 'unbound' && workspace.display_name.startsWith('/') ? workspace.display_name : null
   const target = snapshot?.summary.target
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
   const sessionTitle = snapshot?.summary.title ?? activeSessionSummary?.title ?? t('sidebar.newChat')
@@ -670,7 +679,14 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   resolvingToolApprovalId={resolvingToolApprovalId}
                   onReply={(seq, author, selectedText, fallbackText) => {
                     if (!activeSessionId) return
-                    setReplyTo(activeSessionId, { target_session_id: activeSessionId, target_seq: seq, author_display: author, excerpt: (selectedText?.trim() || fallbackText?.trim() || '').slice(0, 120) })
+                    const excerptSource =
+                      selectedText?.trim() || foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
+                    setReplyTo(activeSessionId, {
+                      target_session_id: activeSessionId,
+                      target_seq: seq,
+                      author_display: author,
+                      excerpt: excerptSource.slice(0, 120),
+                    })
                     textareaRef.current?.focus()
                   }}
                   onRetry={(prompt) => void handleSend(prompt)}
@@ -680,6 +696,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                       : undefined
                   }
                   onForkFromHere={activeSessionId ? (seq) => forkSession(activeSessionId, seq) : undefined}
+                  workspaceRootPath={workspaceRootPath}
                   onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
                 />
@@ -720,7 +737,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                 })()}
 
               {inlineError && (
-                <div className="mt-4 w-full">
+                <div className="relative z-10 mt-4 w-full">
                   <StructuredErrorCard
                     slotName="session-inline-error"
                     model={parseStructuredChatError({
