@@ -756,12 +756,40 @@ fn d65_stream_sanitizer_rejects_overflow_over_64kib_fail_closed() -> Check {
     let (_dir, host) = RecordingHost::dummy()?;
     let mut sanitizer = stream::StreamSanitizer::default();
     let block = "a".repeat(16_384);
-    for _ in 0..4 {
+    // D70 R5 raised MAX_TEXT from 64 KiB to 256 KiB (16 * 16_384).
+    for _ in 0..16 {
         sanitizer.push(&block, host.redactor(), &host)?;
     }
     assert_eq!(
         sanitizer.push("x", host.redactor(), &host),
         Err(AgentError::TooLarge)
     );
+    Ok(())
+}
+
+#[test]
+fn d70_stream_sanitizer_allows_benign_code_and_html_over_64kib() -> Check {
+    let (_dir, host) = RecordingHost::dummy()?;
+    let mut sanitizer = stream::StreamSanitizer::default();
+    // Benign code with `token = '...'` and `session: '...'` split across chunks must NOT fail or wipe.
+    for part in [
+        "const token = ",
+        "'abc12345';\n",
+        "const cfg = { session: ",
+        "'local-demo', theme: 'dark' };\n",
+    ] {
+        sanitizer.push(part, host.redactor(), &host)?;
+    }
+    // Stream > 64 KiB of benign SVG/HTML cleanly under the 256 KiB cap.
+    let svg_chunk =
+        "<rect x=\"0\" y=\"0\" width=\"10\" height=\"10\" fill=\"#223344\"/>\n".repeat(256);
+    for _ in 0..6 {
+        sanitizer.push(&svg_chunk, host.redactor(), &host)?;
+    }
+    let full = sanitizer.finish(host.redactor(), &host)?;
+    assert!(full.len() > 65_536);
+    assert!(full.contains("const token = 'abc12345';"));
+    assert!(full.contains("session: 'local-demo'"));
+    assert_eq!(host.chunks().concat(), full);
     Ok(())
 }

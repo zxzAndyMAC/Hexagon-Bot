@@ -84,6 +84,8 @@ struct NativeRun {
     registered: AtomicBool,
     active: Arc<AtomicBool>,
     tools_confirmed: AtomicBool,
+    effect_dispatched: AtomicBool,
+    group_confirmed: AtomicBool,
     clean: AtomicBool,
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
@@ -269,6 +271,8 @@ impl Host {
             redactor: core::SecretRedactor::new(),
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
+            effect_dispatched: AtomicBool::new(false),
+            group_confirmed: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             active: Arc::default(),
             clean: AtomicBool::new(false),
@@ -309,12 +313,42 @@ impl Host {
         }
         if bridge.registered.load(Ordering::Acquire) && !bridge.clean.load(Ordering::Acquire) {
             self.coalescer.close();
+            if !bridge.effect_dispatched.load(Ordering::Acquire)
+                && bridge.group_confirmed.load(Ordering::Acquire)
+            {
+                let checkpoint = bridge.checkpoint.clone();
+                let _ = self
+                    .rt
+                    .store
+                    .db
+                    .write(move |db| checkpoint.settle(db, None));
+                self.finish_turn_shadow_checkpoint(true, "native_zero_effect_quiesced")?;
+                return Err(result
+                    .err()
+                    .unwrap_or(Error::Rpc(ErrorCode::BackendUnavailable)));
+            }
             self.unknown_side_effect.store(true, Ordering::Release);
             if !self.token.is_cancelled() {
                 let turn = self.lane.active.turn_id.clone();
+                let reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
+                    "Unverified native write/command outcome — read-only reconciliation required"
+                } else {
+                    "Native process group cleanup unconfirmed — read-only reconciliation required"
+                };
                 let _ = self.rt.store.db.write(move |db| {
                     let mut active = Active::get(db, &turn)?;
                     if !active.preserve_terminal(db)? {
+                        let card = ToolReceiptSummary {
+                            call_id: format!("native-unknown-{}", turn.as_str()),
+                            tool_name: "native".into(),
+                            tier: ToolExecutionTier::WriteOrCommandCard,
+                            status: ToolExecutionStatus::OutcomeUnknown,
+                            summary: reason.into(),
+                            digest: None,
+                            affected_target: None,
+                            payload: None,
+                        };
+                        active.publish_tool(db, card, Some(String::new()))?;
                         active.pause_unknown(db)?;
                     }
                     Ok(())
@@ -586,7 +620,28 @@ impl NativeRun {
         if let Some(err) = stream_err {
             return Err(err);
         }
-        result.map_err(|_| Error::Denied)?;
+        result.map_err(|e| match e {
+            agent::AgentError::TooLarge => Error::Rpc(ErrorCode::ContextOverflow),
+            agent::AgentError::Timeout | agent::AgentError::Unavailable => {
+                Error::Rpc(ErrorCode::BackendUnavailable)
+            }
+            agent::AgentError::InvalidFrame => Error::Rpc(ErrorCode::InvalidFrame),
+            agent::AgentError::Stale => Error::Stale,
+            agent::AgentError::UnknownWrite => {
+                if !self.effect_dispatched.load(Ordering::Acquire)
+                    && self.group_confirmed.load(Ordering::Acquire)
+                {
+                    if self.parent.is_cancelled() {
+                        Error::Stale
+                    } else {
+                        Error::Rpc(ErrorCode::BackendUnavailable)
+                    }
+                } else {
+                    Error::OutcomeUnknown
+                }
+            }
+            _ => Error::Denied,
+        })?;
         require(self.clean.load(Ordering::Acquire) && !self.parent.is_cancelled())?;
         on_tick()?;
         done.try_recv().map_err(|_| Error::Stale)

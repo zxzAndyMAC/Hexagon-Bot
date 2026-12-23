@@ -98,7 +98,7 @@ pub(super) fn policy(db: &Connection, lane: &Lane) -> Result<Policy> {
             allow_write: true, ..
         } => match slot.permission_profile.as_deref() {
             None | Some("full_autonomy") => Mode::FullAutonomy,
-            Some("workspace_auto") => Mode::WorkspaceAuto,
+            Some("workspace_auto" | "standard_workspace") => Mode::WorkspaceAuto,
             Some("controlled_approval") => Mode::ControlledApproval,
             _ => Mode::ReadOnlyPlan,
         },
@@ -166,7 +166,7 @@ impl NativeRun {
         let expires = self
             .binding
             .expires
-            .min(Instant::now() + Duration::from_secs(120));
+            .min(Instant::now() + Duration::from_secs(300));
         let call_id = call.digest.to_hex();
         let eff = self.binding.mode();
         let base_h = call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
@@ -356,6 +356,7 @@ impl NativeRun {
                     }
                 }
             })?;
+            self.effect_dispatched.store(true, Ordering::Release);
         }
         self.negotiated(true).map_err(|_| Error::Stale)
     }
