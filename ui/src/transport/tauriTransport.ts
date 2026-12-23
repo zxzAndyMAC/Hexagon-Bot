@@ -56,6 +56,7 @@ import {
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type LocalPreviewFileResult,
   type PickWorkspaceResult,
   type RestartDaemonResult,
   type ResyncNotice,
@@ -922,6 +923,10 @@ export class TauriTransport implements HexClient {
 
   openExternalHttps(url: string): Promise<void> {
     return this.desktop.openExternalHttps(url)
+  }
+
+  readLocalPreviewFile(path: string): Promise<LocalPreviewFileResult> {
+    return this.desktop.readLocalPreviewFile(path)
   }
 
   startVoiceCapture(): Promise<VoiceCaptureStarted> {

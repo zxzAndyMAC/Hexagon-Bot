@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent,
   type ReactElement,
   type ReactNode,
 } from 'react'
@@ -15,8 +16,10 @@ import { useTranslation } from 'react-i18next'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { FileCode2 } from 'lucide-react'
+import i18n from '@/i18n'
 import { Icon } from '@/components/Icon'
 import { normalizeCodeLang, tokenizeCode } from '@/lib/codeHighlight'
+import { normalizeProtocolError } from '@/transport/client'
 import { useAppStore } from '@/store'
 import type { ArtifactKind } from '@/stores/artifactsSlice'
 
@@ -202,40 +205,372 @@ function remarkSoftBreaks() {
 
 const REMARK_PLUGINS_DEFAULT = [remarkGfm]
 const REMARK_PLUGINS_SOFT_BREAKS = [remarkGfm, remarkSoftBreaks]
+const ALLOWED_URL_SCHEMES = new Set(['http', 'https', 'mailto', 'file'])
+const LINE_FRAGMENT_RE = /^#?L(\d+)(?:-L?\d+)?$/i
 
-const markdownComponents: Components = {
-  pre: ({ children }: { children?: ReactNode }) => {
-    const child = (Array.isArray(children) ? children[0] : children) as
-      | ReactElement<{ className?: string; children?: ReactNode }>
-      | undefined
-    if (isValidElement(child)) {
-      const match = /language-([^\s]+)/.exec(child.props.className ?? '')
-      const raw = child.props.children
-      const text = Array.isArray(raw) ? raw.join('') : String(raw ?? '')
-      return <CodeBlock code={text} lang={match?.[1]} />
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+function markdownUrlTransform(rawUrl: string): string {
+  if (!rawUrl || hasControlChars(rawUrl)) return ''
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.startsWith('//')) return ''
+  if (trimmed.startsWith('#')) return trimmed
+
+  const colonIdx = trimmed.indexOf(':')
+  let firstDelim = -1
+  for (const ch of ['/', '?', '#']) {
+    const idx = trimmed.indexOf(ch)
+    if (idx !== -1 && (firstDelim === -1 || idx < firstDelim)) firstDelim = idx
+  }
+
+  if (colonIdx >= 0 && (firstDelim === -1 || colonIdx < firstDelim)) {
+    const scheme = trimmed.slice(0, colonIdx).toLowerCase()
+    if (!/^[a-z][a-z0-9+.-]*$/.test(scheme) || !ALLOWED_URL_SCHEMES.has(scheme)) {
+      return ''
     }
-    return <pre>{children}</pre>
-  },
-  code: ({ children }: { children?: ReactNode }) => <code>{children}</code>,
-  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
-    <a href={href || undefined} target="_blank" rel="noopener noreferrer">
-      {children}
-    </a>
-  ),
+    if (scheme === 'http' || scheme === 'https') {
+      try {
+        const parsed = new URL(trimmed)
+        return parsed.protocol === `${scheme}:` ? trimmed : ''
+      } catch {
+        return ''
+      }
+    }
+    if (scheme === 'file') {
+      return /^file:\/\/(?:localhost)?\//i.test(trimmed) ? trimmed : ''
+    }
+    return trimmed
+  }
+
+  return trimmed
+}
+
+function splitUrlParts(href: string): { pathPart: string; line?: number } {
+  const hashIdx = href.indexOf('#')
+  const beforeHash = hashIdx >= 0 ? href.slice(0, hashIdx) : href
+  const fragment = hashIdx >= 0 ? href.slice(hashIdx + 1) : ''
+  const queryIdx = beforeHash.indexOf('?')
+  const pathPart = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash
+  const lineMatch = fragment ? LINE_FRAGMENT_RE.exec(fragment) : null
+  const parsedLine = lineMatch ? Number(lineMatch[1]) : undefined
+  const line = parsedLine && Number.isInteger(parsedLine) && parsedLine >= 1 ? parsedLine : undefined
+  return { pathPart, line }
+}
+
+function normalizeRootPath(root: string | null | undefined): string | null {
+  if (!root) return null
+  const trimmed = root.trim()
+  if (!trimmed.startsWith('/') || trimmed.includes('\\') || hasControlChars(trimmed)) return null
+  const segs = trimmed.split('/')
+  if (segs.some((s) => s === '..')) return null
+  const cleaned = segs.filter((s) => s.length > 0 && s !== '.')
+  return cleaned.length === 0 ? '/' : `/${cleaned.join('/')}`
+}
+
+function normalizeAbsoluteFileHref(href: string): { absPath: string; line?: number } | null {
+  const { pathPart, line } = splitUrlParts(href)
+  let rawPath = pathPart
+  if (/^file:/i.test(rawPath)) {
+    if (/^file:\/\/localhost\//i.test(rawPath)) {
+      rawPath = rawPath.slice('file://localhost'.length)
+    } else if (/^file:\/\/\//i.test(rawPath)) {
+      rawPath = rawPath.slice('file://'.length)
+    } else {
+      return null
+    }
+  }
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(rawPath)
+  } catch {
+    return null
+  }
+  if (!decoded.startsWith('/') || decoded.includes('\\') || hasControlChars(decoded)) return null
+  const rawSegs = decoded.split('/')
+  if (rawSegs.some((s) => s === '..')) return null
+  const cleaned = rawSegs.filter((s) => s.length > 0 && s !== '.')
+  if (cleaned.length === 0) return null
+  return { absPath: `/${cleaned.join('/')}`, line }
+}
+
+function normalizeRelativeFileHref(href: string): { relPath: string; line?: number } | null {
+  const { pathPart, line } = splitUrlParts(href)
+  let decoded: string
+  try {
+    decoded = decodeURIComponent(pathPart)
+  } catch {
+    return null
+  }
+  if (!decoded || decoded.startsWith('/') || decoded.includes('\\') || hasControlChars(decoded)) return null
+  const rawSegs = decoded.split('/')
+  if (rawSegs.some((s) => s === '..')) return null
+  const cleaned = rawSegs.filter((s) => s.length > 0 && s !== '.')
+  if (cleaned.length === 0) return null
+  return { relPath: cleaned.join('/'), line }
+}
+
+let localPreviewSeq = 0
+
+function pushBlockedPreviewToast(cleanedPath: string, code = 'validation_failed'): void {
+  useAppStore.getState().pushToast({
+    tone: 'err',
+    text: i18n.t('chat.localPreviewBlocked'),
+    code,
+    action: {
+      label: i18n.t('chat.localPreviewCopyPath'),
+      run: () => {
+        const writeText = navigator.clipboard?.writeText
+        if (!writeText) return
+        return writeText
+          .call(navigator.clipboard, cleanedPath)
+          .then(() => {
+            useAppStore.getState().pushToast({
+              tone: 'ok',
+              text: i18n.t('chat.localPreviewPathCopied'),
+            })
+          })
+          .catch(() => {})
+      },
+    },
+  })
+}
+
+async function openLocalPreviewFileFromLink(absPath: string): Promise<void> {
+  const seq = ++localPreviewSeq
+  const state = useAppStore.getState()
+  const client = state.client
+  if (!client.readLocalPreviewFile) {
+    state.pushToast({
+      tone: 'err',
+      text: i18n.t('chat.localPreviewUnsupported'),
+      code: 'unsupported',
+    })
+    return
+  }
+  try {
+    const res = await client.readLocalPreviewFile(absPath)
+    if (seq !== localPreviewSeq || useAppStore.getState().client !== client) return
+    if (/\.(?:md|markdown)$/i.test(res.file_name)) {
+      useAppStore.getState().openArtifactPreview({
+        id: `local-preview:${res.display_path}`,
+        title: res.file_name,
+        kind: 'markdown',
+        content: res.content_utf8,
+      })
+    } else {
+      const normalizedDisplay = res.display_path.replace(/^\/+/, '')
+      const virtualPath = `attached/local-preview/${normalizedDisplay || res.file_name}`
+      useAppStore.getState().openVirtualPreviewFile(virtualPath, res.content_utf8)
+    }
+  } catch (err) {
+    if (seq !== localPreviewSeq || useAppStore.getState().client !== client) return
+    const pe = normalizeProtocolError(err)
+    if (pe.code === 'not_found') {
+      useAppStore.getState().pushToast({
+        tone: 'err',
+        text: i18n.t('chat.localPreviewNotFound'),
+        code: 'not_found',
+      })
+    } else if (
+      pe.code === 'validation_failed' ||
+      pe.code === 'secret_redaction_blocked' ||
+      pe.code === 'unauthorized'
+    ) {
+      pushBlockedPreviewToast(absPath, pe.code)
+    } else {
+      useAppStore.getState().pushToast({
+        tone: 'err',
+        text: i18n.t('chat.localPreviewFailed'),
+        code: pe.code,
+      })
+    }
+  }
+}
+
+function buildMarkdownComponents(opts: {
+  workspaceRootPath?: string | null
+  onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
+}): Components {
+  const { workspaceRootPath, onOpenFile, onOpenLocalPreviewFile } = opts
+  return {
+    pre: ({ children }: { children?: ReactNode }) => {
+      const child = (Array.isArray(children) ? children[0] : children) as
+        | ReactElement<{ className?: string; children?: ReactNode }>
+        | undefined
+      if (isValidElement(child)) {
+        const match = /language-([^\s]+)/.exec(child.props.className ?? '')
+        const raw = child.props.children
+        const text = Array.isArray(raw) ? raw.join('') : String(raw ?? '')
+        return <CodeBlock code={text} lang={match?.[1]} />
+      }
+      return <pre>{children}</pre>
+    },
+    code: ({ children }: { children?: ReactNode }) => <code>{children}</code>,
+    a: ({ href, children }: { href?: string; children?: ReactNode }) => {
+      const safeHref = href ? markdownUrlTransform(href) : ''
+      const isExternalHttps = /^https:\/\//i.test(safeHref)
+      const handleClick = (e: MouseEvent<HTMLAnchorElement>) => {
+        e.preventDefault()
+        if (!safeHref) return
+
+        // Branch 1: Pure #anchor (safe decodeURIComponent + getElementById, zero querySelector injection)
+        if (safeHref.startsWith('#')) {
+          const rawId = safeHref.slice(1)
+          if (!rawId) return
+          let decodedId: string
+          try {
+            decodedId = decodeURIComponent(rawId)
+          } catch {
+            return
+          }
+          if (!decodedId || hasControlChars(decodedId)) return
+          document.getElementById(decodedId)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+          return
+        }
+
+        // Branch 2: External web link (https:// -> client.openExternalHttps with error handling)
+        if (isExternalHttps) {
+          const client = useAppStore.getState().client
+          if (client.openExternalHttps) {
+            void client.openExternalHttps(safeHref).catch((err) => {
+              const pe = normalizeProtocolError(err)
+              useAppStore.getState().pushToast({
+                tone: 'err',
+                text: i18n.t('chat.externalLinkOpenFailed'),
+                code: pe.code,
+              })
+            })
+          } else {
+            useAppStore.getState().pushToast({
+              tone: 'err',
+              text: i18n.t('chat.externalLinkOpenFailed'),
+              code: 'unsupported',
+            })
+          }
+          return
+        }
+
+        if (/^(?:http:\/\/|mailto:)/i.test(safeHref)) {
+          useAppStore.getState().pushToast({
+            tone: 'info',
+            text: i18n.t('chat.externalLinkOpenFailed'),
+          })
+          return
+        }
+
+        // Branch 3 & 4: file:// or absolute path vs scheme-less relative path
+        if (/^file:/i.test(safeHref) || safeHref.startsWith('/')) {
+          const parsed = normalizeAbsoluteFileHref(safeHref)
+          if (!parsed) {
+            pushBlockedPreviewToast(safeHref, 'validation_failed')
+            return
+          }
+          const normalizedRoot = normalizeRootPath(workspaceRootPath)
+          if (
+            normalizedRoot &&
+            (parsed.absPath === normalizedRoot ||
+              (normalizedRoot === '/'
+                ? parsed.absPath.startsWith('/')
+                : parsed.absPath.startsWith(`${normalizedRoot}/`)))
+          ) {
+            const relPath =
+              parsed.absPath === normalizedRoot
+                ? ''
+                : normalizedRoot === '/'
+                  ? parsed.absPath.slice(1)
+                  : parsed.absPath.slice(normalizedRoot.length + 1)
+            if (relPath) {
+              if (onOpenFile) {
+                onOpenFile(relPath, parsed.line)
+              } else {
+                useAppStore.getState().pushToast({
+                  tone: 'info',
+                  text: i18n.t('chat.fileLinkWorkspaceRequired'),
+                })
+              }
+            } else {
+              pushBlockedPreviewToast(parsed.absPath, 'validation_failed')
+            }
+            return
+          }
+          if (onOpenLocalPreviewFile) {
+            void Promise.resolve(onOpenLocalPreviewFile(safeHref)).catch((err) => {
+              const pe = normalizeProtocolError(err)
+              useAppStore.getState().pushToast({
+                tone: 'err',
+                text: i18n.t('chat.localPreviewFailed'),
+                code: pe.code,
+              })
+            })
+          } else {
+            void openLocalPreviewFileFromLink(parsed.absPath)
+          }
+          return
+        }
+
+        // Scheme-less workspace relative path
+        const rel = normalizeRelativeFileHref(safeHref)
+        if (!rel) {
+          pushBlockedPreviewToast(safeHref, 'validation_failed')
+          return
+        }
+        if (onOpenFile) {
+          onOpenFile(rel.relPath, rel.line)
+        } else {
+          useAppStore.getState().pushToast({
+            tone: 'info',
+            text: i18n.t('chat.fileLinkWorkspaceRequired'),
+          })
+        }
+      }
+
+      return (
+        <a
+          href={safeHref || undefined}
+          target={isExternalHttps ? '_blank' : undefined}
+          rel={isExternalHttps ? 'noopener noreferrer' : undefined}
+          onClick={handleClick}
+        >
+          {children}
+        </a>
+      )
+    },
+  }
 }
 
 export const MarkdownBody = memo(function MarkdownBody({
   children,
   preserveLineBreaks = false,
   className,
+  workspaceRootPath,
+  onOpenFile,
+  onOpenLocalPreviewFile,
 }: {
   children: string
   preserveLineBreaks?: boolean
   className?: string
+  workspaceRootPath?: string | null
+  onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
 }) {
   const plugins = preserveLineBreaks ? REMARK_PLUGINS_SOFT_BREAKS : REMARK_PLUGINS_DEFAULT
+  const components = useMemo(
+    () => buildMarkdownComponents({ workspaceRootPath, onOpenFile, onOpenLocalPreviewFile }),
+    [workspaceRootPath, onOpenFile, onOpenLocalPreviewFile],
+  )
   const content = (
-    <ReactMarkdown remarkPlugins={plugins} components={markdownComponents}>
+    <ReactMarkdown
+      remarkPlugins={plugins}
+      urlTransform={markdownUrlTransform}
+      components={components}
+    >
       {children}
     </ReactMarkdown>
   )

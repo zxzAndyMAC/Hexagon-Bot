@@ -48,14 +48,76 @@ export class ProtocolErrorException extends Error {
   }
 }
 
+const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
+  'protocol_version_mismatch',
+  'unauthorized',
+  'invalid_frame',
+  'unsupported',
+  'internal',
+  'not_found',
+  'conflict',
+  'validation_failed',
+  'safe_integer_overflow',
+  'quota_exhausted',
+  'rate_limited',
+  'auth_expired',
+  'backend_unavailable',
+  'backend_blocked',
+  'backend_ambiguous',
+  'context_overflow',
+  'unknown_side_effect_in_flight',
+  'policy_hard_refusal',
+  'permission_denied_by_user',
+  'user_cancelled',
+  'stale_attempt_epoch',
+  'unbound_workspace_memory_denied',
+  'secret_redaction_blocked',
+  'max_bot_hops_reached',
+  'cua_unsupported',
+  'cua_permission_missing',
+  'cua_focus_lost',
+  'browser_unavailable',
+])
+
+function tryParseProtocolErrorJson(raw: string): ProtocolError | null {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+  try {
+    const parsed = JSON.parse(trimmed) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const candidate = parsed as Partial<ProtocolError>
+    if (
+      typeof candidate.code === 'string' &&
+      KNOWN_ERROR_CODES.has(candidate.code) &&
+      typeof candidate.message === 'string'
+    ) {
+      return normalizeProtocolError(candidate)
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 export function normalizeProtocolError(err: unknown): ProtocolError {
   if (err instanceof ProtocolErrorException) {
     return err.protocolError
+  }
+  if (typeof err === 'string') {
+    const parsed = tryParseProtocolErrorJson(err)
+    if (parsed) return parsed
+    return {
+      code: 'internal',
+      message: err,
+      retryable: true,
+      recovery_action: { kind: 'retry' },
+    }
   }
   if (err && typeof err === 'object') {
     const e = err as Partial<ProtocolError>
     if (
       typeof e.code === 'string' &&
+      KNOWN_ERROR_CODES.has(e.code) &&
       typeof e.message === 'string' &&
       typeof e.retryable === 'boolean' &&
       e.recovery_action &&
@@ -63,7 +125,21 @@ export function normalizeProtocolError(err: unknown): ProtocolError {
     ) {
       return e as ProtocolError
     }
+    if (typeof e.code === 'string' && KNOWN_ERROR_CODES.has(e.code) && typeof e.message === 'string') {
+      return {
+        code: e.code as ProtocolError['code'],
+        message: e.message,
+        details: typeof e.details === 'string' ? e.details : undefined,
+        retryable: typeof e.retryable === 'boolean' ? e.retryable : false,
+        recovery_action:
+          e.recovery_action && typeof e.recovery_action === 'object'
+            ? e.recovery_action
+            : { kind: 'none' },
+      }
+    }
     if (typeof e.message === 'string') {
+      const parsed = tryParseProtocolErrorJson(e.message)
+      if (parsed) return parsed
       return {
         code: 'internal',
         message: e.message,
@@ -74,7 +150,7 @@ export function normalizeProtocolError(err: unknown): ProtocolError {
   }
   return {
     code: 'internal',
-    message: typeof err === 'string' ? err : 'Unexpected transport error',
+    message: 'Unexpected transport error',
     retryable: true,
     recovery_action: { kind: 'retry' },
   }
@@ -370,6 +446,14 @@ export interface ExportArtifactResult {
   byte_len: SafeU64
 }
 
+/** D68-UI / INV-D68-03 bounded read-only local preview result (`hex_read_local_preview_file`). */
+export interface LocalPreviewFileResult {
+  file_name: string
+  display_path: string
+  content_utf8: string
+  byte_len: SafeU64
+}
+
 export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
 export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
 export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
@@ -412,6 +496,8 @@ export interface HexClient {
   subscribeBackendLoginEvents?(handlers: BackendLoginEventHandlers): Promise<() => void>
   /** Stage 1 validated HTTPS external browser open (`hex_open_external_https({ href })`). */
   openExternalHttps?(url: string): Promise<void>
+  /** D68-UI bounded read-only local preview file read (`hex_read_local_preview_file({ path })`). */
+  readLocalPreviewFile?(path: string): Promise<LocalPreviewFileResult>
   /** Wave 3.4B native zero-JS-audio voice capture & transcription invokes (`hex_voice_*` + `hex://voice-level`). */
   startVoiceCapture?(): Promise<VoiceCaptureStarted>
   stopAndTranscribeVoice?(args: VoiceStopAndTranscribeArgs): Promise<VoiceTranscriptionResult>

@@ -300,7 +300,7 @@ export function QuickReplyBar({
     >
       <div className="flex min-w-0 items-center gap-1.5 text-ink-2">
         <Reply className="size-3.5 shrink-0 text-ink-3" />
-        <span className="shrink-0 font-medium text-ink">{t('chat.replyingTo', { author: replyTo.author_display })}</span>
+        <span className="shrink-0 font-medium text-ink">{t('chat.replyingTo', { author: replyTo.author_display === 'User' ? t('common.you') : replyTo.author_display })}</span>
         <span className="truncate text-ink-3">{replyTo.excerpt}</span>
       </div>
       <button

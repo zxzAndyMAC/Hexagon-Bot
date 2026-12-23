@@ -62,7 +62,9 @@ export interface ChatMessageItemProps {
   onRetry?: (prompt: string) => void
   onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
   onForkFromHere?: (seq: number) => Promise<unknown>
+  workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
     sessionId: SessionId
     approvalId: string
@@ -90,10 +92,7 @@ export function ChatMessageItem({
   resolvingToolApprovalId,
   onReply,
   onRetry,
-  onEditAndRegenerate,
-  onForkFromHere,
-  onOpenFile,
-  onResolveApproval,
+  onEditAndRegenerate, onForkFromHere, workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
 }: ChatMessageItemProps) {
   const backends = useAppStore((s) => s.backends)
   const sessions = useAppStore((s) => s.sessions)
@@ -116,7 +115,7 @@ export function ChatMessageItem({
 
   if (k.kind === 'user_message') {
     const triggerReply = (selectedText?: string | null) =>
-      onReply(entry.seq, t('common.you'), selectedText, k.text)
+      onReply(entry.seq, 'User', selectedText, k.text)
     const openInlineEdit = () => {
       if (liveTurnActive || !onEditAndRegenerate) return
       setEditDraft(k.text)
@@ -195,12 +194,14 @@ export function ChatMessageItem({
                   data-slot="quoted-reply"
                   className="mb-1.5 rounded-[var(--r-xs)] border-l-2 border-l-[var(--accent)] bg-inset/70 px-2 py-1 text-[11.5px] text-ink-2"
                 >
-                  <div className="font-medium text-ink">{k.reply_to.author_display}</div>
+                  <div className="font-medium text-ink">
+                    {k.reply_to.author_display === 'User' ? t('common.you') : k.reply_to.author_display}
+                  </div>
                   <div className="truncate text-ink-3">{k.reply_to.excerpt}</div>
                 </div>
               )}
               <div className="hx-md-user">
-                <MarkdownBody preserveLineBreaks>{k.text}</MarkdownBody>
+                <MarkdownBody preserveLineBreaks workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{k.text}</MarkdownBody>
               </div>
             </MessageContextMenu>
           )}
@@ -447,7 +448,7 @@ export function ChatMessageItem({
             forkDisabled={liveTurnActive}
             className="msg-body max-w-none border-0 bg-transparent p-0"
           >
-            <MarkdownBody>{k.text}</MarkdownBody>
+            <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{k.text}</MarkdownBody>
           </MessageContextMenu>
         </div>
 
@@ -477,8 +478,7 @@ export function LiveTurnMessageItem({
   forcedExpandedCalls,
   highlightedCallId,
   resolvingToolApprovalId,
-  onOpenFile,
-  onResolveApproval,
+  workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
 }: {
   liveTurn: {
     turn_id: string
@@ -502,7 +502,9 @@ export function LiveTurnMessageItem({
   forcedExpandedCalls: Record<string, boolean>
   highlightedCallId: string | null
   resolvingToolApprovalId: string | null
+  workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
+  onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
     sessionId: SessionId
     approvalId: string
@@ -579,7 +581,7 @@ export function LiveTurnMessageItem({
           />
           {liveTurn.text ? (
             <div className="msg-body live max-w-none border-0 bg-transparent p-0" data-streaming-caret="true">
-              <MarkdownBody>{liveTurn.text}</MarkdownBody>
+              <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{liveTurn.text}</MarkdownBody>
             </div>
           ) : (
             <div role="status" className="inline-flex items-center gap-2 text-[12.5px] text-ink-2">
