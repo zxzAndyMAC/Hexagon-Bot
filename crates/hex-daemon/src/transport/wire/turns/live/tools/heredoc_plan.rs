@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 //! Strict 3-zone heredoc compound validator & read-only inline Python verifier.
 
-use super::{ShellTokenKind, lex_script};
+use super::{
+    ShellTokenKind, lex_script,
+    zone2_verify::{validate_zone2_segment, zone2_base},
+};
 use std::{iter::Peekable, str::CharIndices};
 
-const RO_CMDS: &str = "ls wc stat head tail file nl rg grep pwd tree cat";
 const PY_CMDS: &str = "python3 /usr/bin/python3 python /usr/bin/python";
 const EXEC_EXTS: &str =
     ".py .pyw .pyc .pyo .pth .so .dylib .sh .bash .zsh .ksh .js .mjs .cjs .rb .pl";
@@ -43,44 +45,6 @@ fn has_w(list: &str, w: &str) -> bool {
     list.split(' ').any(|x| x == w)
 }
 
-fn validate_ro_args(base: &str, args: &[&str]) -> Option<()> {
-    let mut dd = false;
-    for &a in args {
-        if !dd && a == "--" {
-            dd = true;
-        } else if !dd && a.starts_with('-') && a.len() > 1 {
-            let opt = |p: &str| a == p || a.strip_prefix(p).is_some_and(|r| r.starts_with('='));
-            let sh = !a.starts_with("--");
-            let bad = a == "-o"
-                || opt("--output")
-                || match base {
-                    "rg" | "grep" => {
-                        [
-                            "--pre",
-                            "--hostname-bin",
-                            "--file",
-                            "--ignore-file",
-                            "--exclude-from",
-                        ]
-                        .into_iter()
-                        .any(opt)
-                            || (sh && a[1..].contains('f'))
-                    }
-                    "tail" => opt("--follow") || (sh && a[1..].contains(['f', 'F'])),
-                    "file" => {
-                        ["--files-from", "--magic-file", "--compile"]
-                            .into_iter()
-                            .any(opt)
-                            || (sh && a[1..].contains(['f', 'm', 'C']))
-                    }
-                    _ => false,
-                };
-            (!bad).then_some(())?;
-        }
-    }
-    Some(())
-}
-
 /// Validates a 3-zone heredoc compound command header (Zone 1 write sinks, Zone 2 read-only
 /// inspection, Zone 3 audited read-only inline Python verifier). Returns `None` fail-closed.
 pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Option<HeredocPlan> {
@@ -89,7 +53,6 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
     let (mut read_paths, mut scan_header) = (Vec::new(), String::new());
     let (mut sinks, mut seen_post, mut has_py, mut prev) = (0usize, false, false, None::<Zone>);
     for seg in segs {
-        (!seg.toks.iter().any(|t| t.shell_exp)).then_some(())?;
         let (mut cmd, mut args, mut redirs, mut hdocs) = (None, Vec::new(), Vec::new(), Vec::new());
         for t in &seg.toks {
             if t.is_hdoc {
@@ -113,14 +76,15 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
             out.push_str(piece);
         };
         let z1_cat = matches!(cmd, "cat" | "/bin/cat") && !seen_post && !hdocs.is_empty();
-        let ro_cmd = cmd
-            .strip_prefix("/usr/bin/")
-            .or_else(|| cmd.strip_prefix("/bin/"))
-            .unwrap_or(cmd);
         if !seen_post
             && (has_w("mkdir /bin/mkdir /usr/bin/mkdir set tee /usr/bin/tee", cmd) || z1_cat)
         {
-            (!seg.after_pipe).then_some(())?;
+            (!seg.after_pipe
+                && !seg
+                    .toks
+                    .iter()
+                    .any(|t| t.has_other_exp || !t.cmd_substs.is_empty()))
+            .then_some(())?;
             match cmd {
                 "mkdir" | "/bin/mkdir" | "/usr/bin/mkdir" => {
                     (!seg.has_any_redir && hdocs.is_empty()).then_some(())?;
@@ -171,19 +135,21 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
             }
             push(&mut scan_header, seg.raw, false);
             prev = Some(Zone::Sink);
-        } else if !ro_cmd.contains('/') && has_w(RO_CMDS, ro_cmd) {
-            (sinks >= 1 && rem.is_empty() && !seg.has_any_redir && hdocs.is_empty())
-                .then_some(())?;
+        } else if let Some(ro_cmd) = zone2_base(cmd) {
+            (sinks >= 1 && rem.is_empty() && hdocs.is_empty()).then_some(())?;
             (!seg.after_pipe || prev == Some(Zone::ReadOnly)).then_some(())?;
-            validate_ro_args(ro_cmd, &args)?;
+            validate_zone2_segment(&seg, ro_cmd, true, &mut read_paths, &mut scan_header)?;
             (seen_post, prev) = (true, Some(Zone::ReadOnly));
-            push(&mut scan_header, seg.raw, seg.after_pipe);
         } else if has_w(PY_CMDS, cmd) {
             (sinks >= 1
                 && rem.is_empty()
                 && !seg.after_pipe
                 && !seg.has_any_redir
-                && hdocs.is_empty())
+                && hdocs.is_empty()
+                && !seg
+                    .toks
+                    .iter()
+                    .any(|t| t.has_other_exp || !t.cmd_substs.is_empty()))
             .then_some(())?;
             let code = match args.as_slice() {
                 ["-c", c] | ["-I" | "-S", "-c", c] => *c,

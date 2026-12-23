@@ -1,4 +1,4 @@
-//! Fail-closed shell risk classifier and lexical analyzers (`<= 380L`).
+//! Fail-closed shell risk classifier and lexical analyzers (`<= 425L`).
 use super::shell_lex::{self, ShellTokenKind as Kind};
 use hex_core::ToolRiskClass;
 
@@ -22,6 +22,8 @@ const SENSITIVE: &str = "~/.ssh ~/.hexagon ~/.aws ~/.gnupg $home/.ssh $home/.hex
 $home/.aws $home/.gnupg /.ssh /.hexagon /.aws /.gnupg /etc/passwd /etc/shadow";
 const SENSITIVE_ENV: &str = "HOME PWD OLDPWD USERPROFILE XDG_CONFIG_HOME XDG_DATA_HOME \
 TMPDIR TEMP TMP APPDATA LOCALAPPDATA";
+const LOCAL_TEXT_CMDS: &str = "test [ rg grep egrep fgrep sed echo printf tr cut head tail wc \
+cat ls stat file nl cmp diff sort uniq shasum sha256sum md5 cksum od basename dirname true false";
 
 fn has_word(list: &str, tok: &str) -> bool {
     !list.is_empty() && list.split(' ').any(|x| x == tok)
@@ -53,7 +55,31 @@ pub(crate) fn has_sensitive_shell(text: &str) -> bool {
     };
     SENSITIVE.split(' ').any(|p| low.contains(p)) || text.split('$').skip(1).any(var)
 }
-fn push_cands(a: &str, k: Kind, out: &mut Vec<(Kind, String)>) {
+fn std_bin(c: &str) -> &str {
+    let b = c.strip_prefix("/usr").unwrap_or(c);
+    b.strip_prefix("/bin/").unwrap_or(c)
+}
+fn strip_tags(s: &str) -> String {
+    let (mut out, mut r) = (String::with_capacity(s.len()), s);
+    let ok = |t: &str| {
+        t.starts_with(|c: char| c.is_ascii_alphabetic())
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b))
+    };
+    while let Some((pre, a)) = r.split_once("</") {
+        let (p, n) = a.split_once('>').filter(|x| ok(x.0)).unwrap_or(("</", a));
+        out.extend([pre, p]);
+        r = n;
+    }
+    out + r
+}
+fn is_http_part(prev: &str, r: &str) -> bool {
+    let w = prev.rsplit(|c: char| !c.is_ascii_alphabetic()).next();
+    r.starts_with("//")
+        && !r.starts_with("///")
+        && w.is_some_and(|w| has_word("http https", &w.to_ascii_lowercase()))
+}
+fn push_cands(a: &str, k: Kind, http: bool, out: &mut Vec<(Kind, String)>) {
     let d = a.strip_prefix('-').filter(|t| !t.starts_with('-'));
     let t = d.and_then(|s| s.get(1..)).filter(|s| !s.is_empty());
     let xs = [
@@ -67,8 +93,12 @@ fn push_cands(a: &str, k: Kind, out: &mut Vec<(Kind, String)>) {
     for (ck, c) in xs.into_iter().flatten() {
         if !c.is_empty() || ck == Kind::RedirectTarget {
             out.push((ck, c.to_owned()));
-            for r in c.split(':').skip(1).filter(|r| !r.is_empty()) {
-                out.push((Kind::Arg, r.to_owned()));
+            let mut prev = "";
+            for (i, r) in c.split(':').enumerate() {
+                if i > 0 && !r.is_empty() && !(http && is_http_part(prev, r)) {
+                    out.push((Kind::Arg, r.to_owned()));
+                }
+                prev = r;
             }
         }
     }
@@ -79,12 +109,16 @@ pub(crate) fn expand_command_candidates(inner: &str) -> Option<Vec<(Kind, String
     let (segs, mut out) = (shell_lex::split_shell_commands(inner)?, Vec::new());
     let sep = |c: char| c.is_ascii_whitespace() || ";|&<>()`".contains(c);
     for (_, seg) in segs {
+        let is_txt = |c: &str| has_word(LOCAL_TEXT_CMDS, std_bin(c));
+        let txt = seg.iter().any(|(k, c)| *k == Kind::Command && is_txt(c));
         for (k, tok) in seg {
-            push_cands(&tok, k, &mut out);
-            if tok.contains(sep) {
-                for s in tok.split(sep).map(|r| r.trim_matches(['\'', '"'])) {
+            let ta = txt && k == Kind::Arg && !tok.contains("$(") && !tok.contains('`');
+            push_cands(&tok, k, ta, &mut out);
+            let scan = if ta { strip_tags(&tok) } else { tok };
+            if scan.contains(sep) {
+                for s in scan.split(sep).map(|r| r.trim_matches(['\'', '"'])) {
                     if !s.is_empty() {
-                        push_cands(s, Kind::Arg, &mut out);
+                        push_cands(s, Kind::Arg, ta, &mut out);
                     }
                 }
             }
@@ -124,6 +158,7 @@ pub(crate) fn is_push_or_setup_hook(inner: &str) -> bool {
 /// Pure lexical read-only command validator + path extractor (`1..=2` single-pipe segments).
 pub(crate) fn extract_readonly_inspection_paths(inner: &str) -> Option<Vec<String>> {
     let t = inner.trim();
+    (!t.contains("$(") && !t.contains('`')).then_some(())?;
     let ok = !t.is_empty() && !t.starts_with('|') && !t.ends_with('|');
     let segs = (ok && !t.chars().any(|c| METACHARS.contains(c)))
         .then(|| shell_lex::split_shell_commands(t))??;
@@ -132,8 +167,7 @@ pub(crate) fn extract_readonly_inspection_paths(inner: &str) -> Option<Vec<Strin
     for (_, seg) in segs {
         let toks: Vec<String> = seg.into_iter().map(|(_, w)| w).collect();
         let (first, args) = toks.split_first()?;
-        let bin = first.strip_prefix("/usr/bin/").unwrap_or(first);
-        let bin = bin.strip_prefix("/bin/").unwrap_or(bin);
+        let bin = std_bin(first);
         (!bin.contains('/')).then_some(())?;
         match bin {
             "find" => extract_find(args, &mut paths)?,
@@ -157,17 +191,27 @@ fn extract_find(args: &[String], paths: &mut Vec<String>) -> Option<()> {
     Some(())
 }
 fn safe_sed(s: &str) -> bool {
-    let mut r = s.trim();
-    for _ in 0..2 {
-        r = r.trim_start_matches(|c: char| c.is_ascii_digit() || ", !".contains(c));
-        if let Some(rest) = r.strip_prefix('/') {
-            let Some((_, tail)) = rest.split_once('/') else {
-                return false;
-            };
-            r = tail;
+    let (mut n, mut it) = (0usize, s.split([';', '\n']).map(str::trim));
+    it.all(|mut r| {
+        if r.is_empty() {
+            return true;
         }
-    }
-    has_word("p d q = l", r.trim_start_matches([',', ' ', '!']))
+        n += 1;
+        for _ in 0..2 {
+            r = r.trim_start_matches(|c: char| c.is_ascii_digit() || "$, !".contains(c));
+            if let Some(rest) = r.strip_prefix('/') {
+                let Some((_, tail)) = rest.split_once('/').filter(|x| !x.0.contains('\\')) else {
+                    return false;
+                };
+                r = tail;
+            }
+        }
+        has_word("p d q = l", r.trim_start_matches([',', ' ', '!']))
+    }) && n > 0
+}
+pub(crate) fn is_safe_ro_sed_args(args: &[&str]) -> bool {
+    let owned: Vec<String> = args.iter().map(|&s| s.to_owned()).collect();
+    extract_tool("sed", &owned, &mut Vec::new()).is_some()
 }
 fn extract_git(args: &[String], paths: &mut Vec<String>) -> Option<()> {
     let mut it = args.iter();
@@ -270,7 +314,8 @@ fn is_destructive(cmd: &str) -> bool {
     segs.into_iter().any(|(after_pipe, seg)| {
         let mut toks = Vec::with_capacity(seg.len());
         for (k, t) in seg {
-            if k == Kind::RedirectTarget && (t.starts_with(['/', '~']) || t.starts_with("..")) {
+            let ext = t != "/dev/null" && (t.starts_with(['/', '~']) || t.starts_with(".."));
+            if k == Kind::RedirectTarget && ext {
                 return true;
             }
             if k != Kind::RedirectTarget {
