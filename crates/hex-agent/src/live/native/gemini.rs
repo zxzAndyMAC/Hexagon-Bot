@@ -12,8 +12,15 @@ pub(in crate::live) struct Policy(PathBuf);
 
 impl Policy {
     pub(super) fn attach(cmd: &mut Command, mode: SessionPermissionMode) -> Result<Self> {
+        Self::attach_in(cmd, mode, &std::env::temp_dir())
+    }
+
+    pub(super) fn attach_in(
+        cmd: &mut Command,
+        mode: SessionPermissionMode,
+        root: &Path,
+    ) -> Result<Self> {
         if mode == SessionPermissionMode::ReadOnlyPlan {
-            let root = std::env::temp_dir();
             let permissions = root.metadata().map_err(|_| Denied)?.mode();
             // --policy splits on commas. Shared directories must protect the entry.
             if !root.is_absolute()
@@ -54,13 +61,14 @@ use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
 use serde_json::json;
 
-pub(super) fn configure(command: &mut Command, binding: &NativeBinding) {
+pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Result<Option<Policy>> {
     if binding.protocol == NativeProtocol::GeminiAcp {
-        let mode = if binding.mode() == SessionPermissionMode::ReadOnlyPlan {
-            "plan"
-        } else {
-            "default"
-        };
+        let mode =
+            if binding.workspace_bound && binding.mode() == SessionPermissionMode::ReadOnlyPlan {
+                "plan"
+            } else {
+                "default"
+            };
         command.args([
             "--experimental-acp",
             "--approval-mode",
@@ -68,6 +76,13 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) {
             "--extensions",
             "none",
         ]);
+        if !binding.workspace_bound {
+            return Ok(Some(Policy::attach_in(
+                command,
+                binding.mode(),
+                &binding.private_home,
+            )?));
+        }
     } else {
         command.args([
             "acp",
@@ -77,6 +92,7 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) {
             "/dev/null",
         ]);
     }
+    Ok(None)
 }
 
 fn frame(io: Outbound) -> Result<Value> {
@@ -190,13 +206,27 @@ impl<H: NativeHost> Run<'_, H> {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_model","params":{"sessionId":self.id,"modelId":model}})).await?;
             self.check_setting(id).await?;
         }
-        let mode = match self.binding().mode() {
-            SessionPermissionMode::ReadOnlyPlan => "plan",
-            SessionPermissionMode::ControlledApproval => "default",
-            SessionPermissionMode::WorkspaceAuto => "accept-edits",
-            SessionPermissionMode::FullAutonomy => "auto",
+        let (mode, require_explicit_current) = if !self.binding().workspace_bound {
+            ("default", true)
+        } else {
+            (
+                match self.binding().mode() {
+                    SessionPermissionMode::ReadOnlyPlan => "plan",
+                    SessionPermissionMode::ControlledApproval => "default",
+                    SessionPermissionMode::WorkspaceAuto => "accept-edits",
+                    SessionPermissionMode::FullAutonomy => "auto",
+                },
+                false,
+            )
         };
-        if r["modes"]["currentModeId"] != mode
+        let needs_switch = if require_explicit_current {
+            r["modes"]["currentModeId"]
+                .as_str()
+                .is_some_and(|current| current != mode)
+        } else {
+            r["modes"]["currentModeId"] != mode
+        };
+        if needs_switch
             && r["modes"]["availableModes"]
                 .as_array()
                 .is_some_and(|m| m.iter().any(|v| v == mode || v["id"] == mode))

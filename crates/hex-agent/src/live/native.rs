@@ -384,14 +384,17 @@ impl Installation {
         home: &Path,
         binding: &NativeBinding,
         resume: Option<&str>,
-    ) -> Result<Command> {
+    ) -> Result<(Command, Option<gemini::Policy>)> {
         use NativeProtocol::*;
         if binding.protocol == LegacyCodex {
-            return Ok(self
-                .command(home, &binding.root, Some(CodexExecV1), binding.mode())?
-                .0);
+            return Ok((
+                self.command(home, &binding.root, Some(CodexExecV1), binding.mode())?
+                    .0,
+                None,
+            ));
         }
         let mut cmd = self.base_command(home, &binding.root)?;
+        let mut policy = None;
         if binding.protocol == CodexAppServer {
             codex_app_server::configure(&mut cmd, &self.selection);
         } else {
@@ -403,11 +406,11 @@ impl Installation {
                     self.prompt_payload.as_deref(),
                 )?;
             } else {
-                gemini::configure(&mut cmd, binding);
+                policy = gemini::configure(&mut cmd, binding)?;
             }
             cmd.args(&self.selection);
         }
-        Ok(cmd)
+        Ok((cmd, policy))
     }
 
     // Legacy profiles carry no workspace write grant. Persistent profiles use

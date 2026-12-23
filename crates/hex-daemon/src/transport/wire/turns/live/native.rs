@@ -200,6 +200,7 @@ impl Host {
             } else {
                 rights.capability
             },
+            workspace_bound: root.is_some(),
             expires: if channel.direct_home().is_some() {
                 channel.expires()
             } else {

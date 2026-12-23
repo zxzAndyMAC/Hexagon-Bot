@@ -8,10 +8,14 @@ pub(super) fn configure(
     resume: Option<&str>,
     payload: Option<&crate::prompt_projector::NativePromptPayload>,
 ) -> Result<()> {
-    let (mode, tools) = match binding.mode() {
-        Mode::ReadOnlyPlan => ("plan", "Read,Grep,Glob"),
-        Mode::ControlledApproval | Mode::WorkspaceAuto | Mode::FullAutonomy => {
-            ("default", "Read,Grep,Glob,Edit,Write,Bash")
+    let (mode, tools) = if !binding.workspace_bound {
+        ("default", "")
+    } else {
+        match binding.mode() {
+            Mode::ReadOnlyPlan => ("plan", "Read,Grep,Glob"),
+            Mode::ControlledApproval | Mode::WorkspaceAuto | Mode::FullAutonomy => {
+                ("default", "Read,Grep,Glob,Edit,Write,Bash")
+            }
         }
     };
     command

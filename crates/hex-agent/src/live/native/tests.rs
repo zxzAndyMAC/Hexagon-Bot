@@ -509,6 +509,7 @@ impl RecordingHost {
             ancestor: SessionPermissionMode::ReadOnlyPlan,
             organization: SessionPermissionMode::ReadOnlyPlan,
             capability: SessionPermissionMode::ReadOnlyPlan,
+            workspace_bound: true,
             expires: std::time::Instant::now() + Duration::from_secs(60),
             ade: None,
         };
@@ -659,6 +660,7 @@ read -r _eof || true
             ancestor: SessionPermissionMode::ReadOnlyPlan,
             organization: SessionPermissionMode::ReadOnlyPlan,
             capability: SessionPermissionMode::ReadOnlyPlan,
+            workspace_bound: true,
             expires: std::time::Instant::now() + Duration::from_secs(30),
             ade: None,
         },
