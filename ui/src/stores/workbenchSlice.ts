@@ -77,6 +77,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     set(typeof p === 'function' ? (s) => p(s as T & WorkbenchIdeExtensions) as Partial<T> : (p as Partial<T>))
   let diffAnnSeq = 0
   let openFileSeq = 0
+  let inspectUnknownSeq = 0
   const loadFilesSeqByKey = new Map<string, number>()
   const inFlightSaves = new Set<string>()
   let workbenchEpoch = 0
@@ -263,7 +264,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
 
   return {
     turnDiffBySession: {}, replyToBySession: {}, richAttachmentsBySession: {},
-    workspaceFilesByKey: {}, workspaceFilesErrorByKey: {},
+    workspaceFilesByKey: {}, workspaceFilesErrorByKey: {}, workspaceTreeVersionByScope: {}, unknownSideEffectInspectReq: null,
     ideOpenTabs: [], ideActivePath: null, ideContentByPath: {}, ideDraftsByPath: {},
     ideShaByPath: {}, ideByteLengthByPath: {}, ideConflictByPath: {},
     ideCandidateBackupByPath: {}, ideFileErrorByPath: {}, ideTruncatedByPath: {},
@@ -293,7 +294,7 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
       get().onSessionDraftMutated(sessionId, 'attachments')
     },
 
-    loadWorkspaceFiles: async (sessionId, scopeId, relDir = null) => {
+    loadWorkspaceFiles: async (sessionId, scopeId, relDir = null, opts) => {
       const client = get().client
       const key = `${scopeId}:${relDir ?? ''}`
       const rootKey = `${scopeId}:`
@@ -322,9 +323,22 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           return []
         }
         set((s) => ({ workspaceFilesErrorByKey: { ...s.workspaceFilesErrorByKey, [key]: pe } }) as Partial<T>)
-        notifyErr(pe)
+        if (!opts?.silent) notifyErr(pe)
         return []
       }
+    },
+
+    bumpWorkspaceTreeVersion: (scopeId) =>
+      set((s) => ({
+        workspaceTreeVersionByScope: {
+          ...s.workspaceTreeVersionByScope,
+          [scopeId]: (s.workspaceTreeVersionByScope[scopeId] ?? 0) + 1,
+        },
+      }) as Partial<T>),
+
+    requestInspectUnknownSideEffect: (sessionId, turnId) => {
+      inspectUnknownSeq += 1
+      set({ unknownSideEffectInspectReq: { seq: inspectUnknownSeq, sessionId, turnId } } as Partial<T>)
     },
 
     openWorkspaceFile: (sessionId, scopeId, relPath, line) => performOpenWorkspaceFile(sessionId, scopeId, relPath, line, false),
@@ -477,7 +491,8 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
     resetWorkbenchTransient: () => {
       workbenchEpoch += 1; openFileSeq += 1; loadFilesSeqByKey.clear(); inFlightSaves.clear()
       setExt({
-        workspaceFilesErrorByKey: {}, revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
+        workspaceFilesErrorByKey: {}, workspaceTreeVersionByScope: {}, unknownSideEffectInspectReq: null,
+        revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
         turnDiffBySession: {}, ideByteLengthByPath: {}, ideCandidateBackupByPath: {}, ideFileErrorByPath: {},
       })
     },

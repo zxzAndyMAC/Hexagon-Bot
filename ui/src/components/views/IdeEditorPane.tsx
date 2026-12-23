@@ -27,6 +27,7 @@ export default function IdeEditorPane() {
   const snapshots = useAppStore((s) => s.snapshots)
   const workspaceFilesByKey = useAppStore((s) => s.workspaceFilesByKey)
   const workspaceFilesErrorByKey = useAppStore((s) => s.workspaceFilesErrorByKey)
+  const workspaceTreeVersionByScope = useAppStore((s) => s.workspaceTreeVersionByScope)
   const pickingWorkspace = useAppStore((s) => s.pickingWorkspace)
   const ideOpenTabs = useAppStore((s) => s.ideOpenTabs)
   const ideActivePath = useAppStore((s) => s.ideActivePath)
@@ -68,14 +69,14 @@ export default function IdeEditorPane() {
   const [markdownModeByPath, setMarkdownModeByPath] = useState<Record<string, 'preview' | 'source'>>({})
   const [reauthorizing, setReauthorizing] = useState(false)
   const mountedRef = useRef(true)
+  const expandedDirsRef = useRef<Record<string, boolean>>({})
+  const seenTreeVersionRef = useRef<{ key: string; version: number }>({ key: '', version: 0 })
   const previewTabRef = useRef<HTMLButtonElement | null>(null)
   const sourceTabRef = useRef<HTMLButtonElement | null>(null)
   const lastHandledJumpNonceRef = useRef<number | null>(null)
 
-  useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
+  useEffect(() => { expandedDirsRef.current = expandedDirs }, [expandedDirs])
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
 
   const workspace = activeSessionId
     ? (snapshots[activeSessionId]?.summary.workspace ??
@@ -83,17 +84,39 @@ export default function IdeEditorPane() {
         ({ kind: 'unbound' as const }))
     : ({ kind: 'unbound' as const })
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+  const treeScopeKey = activeSessionId && scopeId ? `${activeSessionId}:${scopeId}` : ''
+  const workspaceTreeVersion = scopeId ? (workspaceTreeVersionByScope[scopeId] ?? 0) : 0
 
   useEffect(() => {
-    if (activeSessionId && scopeId) {
-      void loadWorkspaceFiles(activeSessionId, scopeId, null)
+    if (!activeSessionId || !scopeId) {
+      seenTreeVersionRef.current = { key: '', version: 0 }
+      return
     }
+    const curVersion = useAppStore.getState().workspaceTreeVersionByScope[scopeId] ?? 0
+    seenTreeVersionRef.current = { key: `${activeSessionId}:${scopeId}`, version: curVersion }
+    void loadWorkspaceFiles(activeSessionId, scopeId, null)
   }, [activeSessionId, scopeId, loadWorkspaceFiles])
 
   const rootKey = scopeId ? `${scopeId}:` : ''
   const rootEntries = useMemo(() => workspaceFilesByKey[rootKey] ?? [], [workspaceFilesByKey, rootKey])
   const rootError = rootKey ? (workspaceFilesErrorByKey[rootKey] ?? null) : null
   const isWorkspaceUnauthorized = rootError?.code === 'unauthorized'
+
+  useEffect(() => {
+    if (!activeSessionId || !scopeId || workspaceTreeVersion <= 0 || seenTreeVersionRef.current.key !== treeScopeKey) return
+    if (isWorkspaceUnauthorized) {
+      seenTreeVersionRef.current = { key: treeScopeKey, version: workspaceTreeVersion }
+      return
+    }
+    if (workspaceTreeVersion === seenTreeVersionRef.current.version) return
+    const timer = setTimeout(() => {
+      seenTreeVersionRef.current = { key: treeScopeKey, version: workspaceTreeVersion }
+      void loadWorkspaceFiles(activeSessionId, scopeId, null, { silent: true })
+      const dirs = Object.entries(expandedDirsRef.current).filter(([, open]) => open).map(([dir]) => dir).slice(0, 8)
+      for (const dir of dirs) void loadWorkspaceFiles(activeSessionId, scopeId, dir, { silent: true })
+    }, 150)
+    return () => clearTimeout(timer)
+  }, [activeSessionId, scopeId, treeScopeKey, workspaceTreeVersion, isWorkspaceUnauthorized, loadWorkspaceFiles])
   const filteredRootEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
     if (!q) return rootEntries
@@ -237,6 +260,10 @@ export default function IdeEditorPane() {
       if (cur.client !== startClient || cur.activeSessionId !== targetSessionId) return
       if (result && result.status === 'bound' && result.scope.kind !== 'unbound') {
         setExpandedDirs({})
+        seenTreeVersionRef.current = {
+          key: `${targetSessionId}:${result.scope.scope_id}`,
+          version: useAppStore.getState().workspaceTreeVersionByScope[result.scope.scope_id] ?? 0,
+        }
         await loadWorkspaceFiles(targetSessionId, result.scope.scope_id, null)
       }
     } finally {
