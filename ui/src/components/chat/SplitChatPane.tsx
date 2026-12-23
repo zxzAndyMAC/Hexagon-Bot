@@ -126,7 +126,11 @@ export function SplitChatPane({
       </div>
 
       {/* Real Session Timeline */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">
+      <div
+        data-slot="split-chat-scroll-region"
+        className="min-h-0 flex-1 overflow-y-auto px-5 py-5 [overflow-anchor:none]"
+        style={{ overflowAnchor: 'none' }}
+      >
         {!sessionId ? (
           <div className="flex h-full items-center justify-center text-[12.5px] text-ink-3">
             {t('chat.splitSelectSession')}
@@ -136,7 +140,7 @@ export function SplitChatPane({
             {t('chat.greetingSubtitle')}
           </div>
         ) : (
-          <div className="mx-auto w-full max-w-[680px]">
+          <div className="mx-auto flex w-full max-w-[680px] flex-col">
             <ChatMessageList
               entries={entries}
               liveTurn={liveTurn}

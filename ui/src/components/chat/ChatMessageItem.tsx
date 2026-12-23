@@ -140,7 +140,7 @@ export function ChatMessageItem({
         data-entry-kind="user_message"
         data-search-highlighted={isHighlighted ? 'true' : undefined}
         data-turn-spacing={spacingKind}
-        className={`hx-enter-subtle group/msg relative flex flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
+        className={`hx-enter-subtle group/msg relative flex w-full flex-col items-end gap-1 ${spacingClass} ${highlightRing}`}
       >
         <div className="flex max-w-[82%] flex-col items-end gap-1.5">
           {editing ? (
@@ -234,7 +234,7 @@ export function ChatMessageItem({
   if (k.kind === 'switchover_notice') {
     const targetBackendId = k.trace.to_backend_id ?? k.trace.from_backend_id
     return (
-      <div className={`${spacingClass} ${highlightRing}`} data-entry-seq={entry.seq} data-turn-spacing={spacingKind}>
+      <div className={`w-full ${spacingClass} ${highlightRing}`} data-entry-seq={entry.seq} data-turn-spacing={spacingKind}>
         <SwitchoverBanner
           trace={k.trace}
           botLabel={botName(k.trace.bot_id)}
@@ -252,7 +252,7 @@ export function ChatMessageItem({
     return (
       <div
         data-entry-seq={entry.seq}
-        className={`sysrow justify-center text-[11.5px] text-ink-3 ${spacingClass} ${highlightRing}`}
+        className={`sysrow w-full justify-center text-[11.5px] text-ink-3 ${spacingClass} ${highlightRing}`}
         data-turn-spacing={spacingKind}
       >
         <Icon name="folder" size={12} />
@@ -322,7 +322,7 @@ export function ChatMessageItem({
         <div
           data-entry-seq={entry.seq}
           data-turn-spacing={spacingKind}
-          className={`${spacingClass} ${highlightRing}`}
+          className={`w-full ${spacingClass} ${highlightRing}`}
         >
           <StructuredErrorCard
             model={model}
@@ -338,7 +338,7 @@ export function ChatMessageItem({
         role={k.severity === 'alert' ? 'alert' : 'status'}
         data-entry-seq={entry.seq}
         data-turn-spacing={spacingKind}
-        className={`rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
+        className={`w-full rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
       >
         {k.message}
       </div>
@@ -360,7 +360,7 @@ export function ChatMessageItem({
       data-search-highlighted={isHighlighted ? 'true' : undefined}
       data-turn-spacing={spacingKind}
       data-group-chat={isGroupChat ? 'true' : 'false'}
-      className={`hx-enter-subtle group/msg relative grid grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass} ${highlightRing}`}
+      className={`hx-enter-subtle group/msg relative grid w-full grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass} ${highlightRing}`}
     >
       <div className="flex flex-col items-center">
         {!isGroupedContinuation ? (
@@ -470,6 +470,7 @@ export function LiveTurnMessageItem({
   sessionId,
   isGroupChat,
   switched,
+  spacingClass = 'pt-6',
   bots,
   resolveBotAvatar,
   backendDisplayName,
@@ -494,6 +495,7 @@ export function LiveTurnMessageItem({
   sessionId: SessionId | null
   isGroupChat: boolean
   switched: boolean
+  spacingClass?: string
   bots: Bot[]
   resolveBotAvatar: (botId: string, hash?: string | null) => CustomAvatarMeta | undefined
   backendDisplayName: (backendId: string) => string
@@ -518,7 +520,7 @@ export function LiveTurnMessageItem({
       data-slot="live-turn"
       data-turn-id={liveTurn.turn_id}
       data-attempt-epoch={liveTurn.attempt_epoch}
-      className="hx-enter-subtle group/msg mt-6 grid grid-cols-[32px_minmax(0,1fr)] gap-x-3"
+      className={`hx-enter-subtle group/msg grid w-full grid-cols-[32px_minmax(0,1fr)] gap-x-3 ${spacingClass}`}
     >
       <div className="flex flex-col items-center">
         <BotAvatarWithPresence
