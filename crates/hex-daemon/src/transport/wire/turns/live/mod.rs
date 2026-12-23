@@ -238,6 +238,11 @@ impl Workers {
         );
         let is_maint = lane.draft.is_some() || lane.utility.is_some();
         let token = Control::with_steer(steer::SteerMailbox::new(init_cap, is_maint));
+        if lane.draft.is_none()
+            && let Ok(mut pending) = token.1.lock()
+        {
+            pending.lane = Some(lane.clone());
+        }
         let unknown_side_effect = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = token.clone();
         let unknown_flag = unknown_side_effect.clone();
@@ -268,6 +273,14 @@ impl Workers {
             drop(host.images.take());
             services.approvals.cancel_turn(&done_id);
             host.control.steer().drain_preempted();
+            let orphan = {
+                let mut pending = host.control.1.lock().unwrap_or_else(|e| e.into_inner());
+                pending.lane = None;
+                pending.request.take()
+            };
+            if let Some((_, reply, _)) = orphan {
+                reply.send(Err(Error::Stale));
+            }
             if let Err(error) = run_result {
                 worker.fail(host.lane, worker_error_code(&error))
             } else if let Some(next) = host.lane.next.take() {
@@ -1621,12 +1634,18 @@ impl Host {
     }
     fn execute(&mut self) -> Result<()> {
         let mut runtime = agent::TurnRuntime::new(self.lane.state.clone());
+        #[cfg(test)]
+        manual::test_barrier_hit(manual::BARRIER_START, &self.lane.active.session_id);
         runtime
             .control(self, Input::Start)
             .map_err(|_| Error::Denied)?;
         let mut prompt = self.prompt(None)?;
         loop {
-            let stop = self.request(&mut runtime, prompt.clone());
+            let stop = if self.control.manual_pending() {
+                Err(Error::Stale)
+            } else {
+                self.request(&mut runtime, prompt.clone())
+            };
             let manual = self.manual(&mut runtime)?;
             if manual.is_none() && stop? == agent::Stop::Completed {
                 // A transport return cannot authorize completion. Require the
@@ -1895,6 +1914,9 @@ impl Host {
         runtime: &agent::TurnRuntime,
         prompt: core::HandoffCapsule,
     ) -> Result<Prepared> {
+        #[cfg(test)]
+        manual::test_barrier_hit(manual::BARRIER_PREPARE, &self.lane.active.session_id);
+        require(!self.token.is_cancelled())?;
         let state = runtime.state();
         let route = self
             .rt
@@ -2010,6 +2032,7 @@ impl Host {
             })?;
         }
         let native = native_agent.is_some();
+        require(!self.token.is_cancelled())?;
         if let Some(agent) = native_agent {
             self.cwd = Some(NativeDirectory::prepare(
                 agent,
@@ -2094,6 +2117,7 @@ impl Host {
             billing: core::BillingMode::UnknownPricing,
         };
         self.meter = Generation::new(self.now().as_u64());
+        require(!self.token.is_cancelled())?;
         Ok(Prepared {
             spec,
             driver,
