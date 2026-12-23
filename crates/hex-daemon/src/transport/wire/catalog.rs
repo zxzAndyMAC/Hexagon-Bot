@@ -35,9 +35,18 @@ pub(super) fn seed(db: &Connection) -> Result<()> {
             ("Offline demo".into(), "accent".into()),
             "Offline local text analysis".into(),
             chain_id,
-            ToolPermissionProfile::ReadOnly,
+            ToolPermissionProfile::StandardWorkspace,
             Default::default(),
         )?;
+    }
+    for mut bot in Bot::all(db)? {
+        if bot.display_name == "Offline demo"
+            && bot.soul.markdown == "Offline local text analysis"
+            && bot.tool_permissions == ToolPermissionProfile::ReadOnly
+        {
+            bot.tool_permissions = ToolPermissionProfile::StandardWorkspace;
+            bot.save(db)?;
+        }
     }
     Ok(())
 }

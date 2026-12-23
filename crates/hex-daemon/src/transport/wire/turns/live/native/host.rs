@@ -470,6 +470,8 @@ impl NativeHost for NativeRun {
             .db
             .write(move |db| ledger::cancel_turn(db, &active));
         let reaped = exit.is_some_and(|g| g.leader_reaped && g.group == Cleanup::Confirmed);
+        self.group_confirmed
+            .store(cleared.is_ok() && reaped, Ordering::Release);
         self.clean
             .store(cleared.is_ok() && !unresolved && reaped, Ordering::Release);
     }

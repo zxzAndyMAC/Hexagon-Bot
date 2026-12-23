@@ -911,7 +911,7 @@ async fn read_only_blocks_shell_external_and_write_before_broker_and_limits_outp
         unchanged(&host)?;
     }
     let body =
-        script(ClaudeStream, MODES[0], false).replace("sourceOK fixture-", &"x".repeat(65537));
+        script(ClaudeStream, MODES[0], false).replace("sourceOK fixture-", &"x".repeat(262_145));
     let (installation, host) = fixture(ClaudeStream, MODES[0], Response::Deny, &body)?;
     assert_eq!(
         exchange(installation, &host, None, 1).await.err(),

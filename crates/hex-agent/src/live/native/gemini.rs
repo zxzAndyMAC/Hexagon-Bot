@@ -269,9 +269,20 @@ impl<H: NativeHost> Run<'_, H> {
             && let Some(option) = options.iter().find(|o| o["kind"] == "allow_once")
             && let Ok(selected) = identifier(&option["optionId"])
             && options.iter().filter(|o| o["optionId"] == selected).count() == 1
-            && self.permit(id, p, floor).await?
         {
-            outcome = json!({"outcome":"selected","optionId":selected});
+            if self.permit(id, p, floor).await? {
+                outcome = json!({"outcome":"selected","optionId":selected});
+            } else if self.check().is_ok()
+                && let Some(reject) = options.iter().find(|o| o["kind"] == "reject_once")
+                && let Ok(reject_id) = identifier(&reject["optionId"])
+                && options
+                    .iter()
+                    .filter(|o| o["optionId"] == reject_id)
+                    .count()
+                    == 1
+            {
+                outcome = json!({"outcome":"selected","optionId":reject_id});
+            }
         }
         self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
             .await

@@ -2,7 +2,7 @@
 //! Incremental ANSI/control stripper and safe-boundary secret redactor for live native deltas.
 use super::*;
 
-const MAX_TEXT: usize = 65_536;
+const MAX_TEXT: usize = 262_144;
 const HOLDBACK_MAX: usize = 512;
 const HOLDBACK_TAIL: usize = 64;
 const CROSS_WINDOW: usize = 128;
@@ -72,12 +72,44 @@ fn strip_into(state: &mut AnsiState, part: &str, out: &mut String) {
     }
 }
 
+fn redact_workspace_chunk(chunk: &str, redactor: &SecretRedactor) -> String {
+    if redactor.inspect_workspace_source(chunk).is_ok() {
+        return chunk.to_owned();
+    }
+    let mut out = String::with_capacity(chunk.len());
+    let mut rest = chunk;
+    while !rest.is_empty() {
+        let ws = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+        if ws > 0 {
+            out.push_str(&rest[..ws]);
+            rest = &rest[ws..];
+            continue;
+        }
+        let tok_len = rest
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace())
+            .count();
+        let tok = &rest[..tok_len];
+        if redactor.inspect_workspace_source(tok).is_err() {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(tok);
+        }
+        rest = &rest[tok_len..];
+    }
+    if redactor.inspect_workspace_source(&out).is_ok() {
+        out
+    } else {
+        redactor.redact_for_diagnostic(chunk)
+    }
+}
+
 #[cfg(test)]
 pub(super) fn sanitize(raw: &str, redactor: &SecretRedactor) -> String {
     let mut state = AnsiState::Normal;
     let mut visible = Zeroizing::new(String::new());
     strip_into(&mut state, raw, &mut visible);
-    redactor.redact_for_diagnostic(&visible)
+    redact_workspace_chunk(&visible, redactor)
 }
 
 impl StreamSanitizer {
@@ -100,14 +132,18 @@ impl StreamSanitizer {
         if cut == 0 {
             return Ok(());
         }
-        let safe = redactor.redact_for_diagnostic(&self.pending[..cut]);
-        redactor.inspect(&safe).map_err(|_| Denied)?;
+        let safe = redact_workspace_chunk(&self.pending[..cut], redactor);
+        redactor
+            .inspect_workspace_source(&safe)
+            .map_err(|_| Denied)?;
         if self.emitted.len() + safe.len() > MAX_TEXT {
             return Err(AgentError::TooLarge);
         }
         let mut window = Zeroizing::new(String::from(char_tail(&self.emitted, CROSS_WINDOW)));
         window.push_str(&safe);
-        redactor.inspect(&window).map_err(|_| Denied)?;
+        redactor
+            .inspect_workspace_source(&window)
+            .map_err(|_| Denied)?;
         self.pending.drain(..cut);
         if !safe.is_empty() {
             host.on_delta(&safe)?;
@@ -124,7 +160,7 @@ impl StreamSanitizer {
         let tail = if self.pending.is_empty() {
             String::new()
         } else {
-            redactor.redact_for_diagnostic(&self.pending)
+            redact_workspace_chunk(&self.pending, redactor)
         };
         if self.emitted.len() + tail.len() > MAX_TEXT {
             return Err(AgentError::TooLarge);
@@ -132,7 +168,9 @@ impl StreamSanitizer {
         let mut full = Zeroizing::new(String::with_capacity(self.emitted.len() + tail.len()));
         full.push_str(&self.emitted);
         full.push_str(&tail);
-        redactor.inspect(&full).map_err(|_| Denied)?;
+        redactor
+            .inspect_workspace_source(&full)
+            .map_err(|_| Denied)?;
         if !tail.is_empty() {
             host.on_delta(&tail)?;
         }

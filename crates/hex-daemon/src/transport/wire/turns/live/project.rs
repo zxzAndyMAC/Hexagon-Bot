@@ -99,6 +99,16 @@ impl Host {
     pub(super) fn guard(&self, text: &str) -> Result<()> {
         require(text.len() <= 65536 && !text.contains(['\0', '\x1b']))?;
         self.redactor.inspect(text).map_err(|_| Error::Denied)?;
+        self.guard_secret_bytes(text)
+    }
+    fn guard_visible(&self, text: &str) -> Result<()> {
+        require(text.len() <= 262_144 && !text.contains(['\0', '\x1b']))?;
+        self.redactor
+            .inspect_workspace_source(text)
+            .map_err(|_| Error::Denied)?;
+        self.guard_secret_bytes(text)
+    }
+    fn guard_secret_bytes(&self, text: &str) -> Result<()> {
         if !self.secret.is_empty()
             && text
                 .as_bytes()
@@ -129,7 +139,7 @@ impl Host {
             match effect {
                 Effect::EmitVisibleText { text, .. } => {
                     self.output.push_str(text);
-                    self.guard(&self.output)?;
+                    self.guard_visible(&self.output)?;
                     delta = Some(text.clone())
                 }
                 Effect::RecordUsage { delta, late_fenced } => {

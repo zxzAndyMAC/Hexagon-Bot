@@ -3,7 +3,15 @@ use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
 use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
-    command.args(["app-server", "--listen", "stdio://"]);
+    command.args([
+        "app-server",
+        "--listen",
+        "stdio://",
+        "--disable",
+        "plugins",
+        "--disable",
+        "apps",
+    ]);
     if let [flag, model, options @ ..] = selection
         && flag == "--model"
     {
@@ -371,6 +379,19 @@ fn config_without_model_is_not_a_model_id() {
             &mut command,
             &selection.into_iter().map(str::to_owned).collect::<Vec<_>>(),
         );
-        assert_eq!(command.get_args().skip(3).collect::<Vec<_>>(), expected);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            &args[..7],
+            &[
+                "app-server",
+                "--listen",
+                "stdio://",
+                "--disable",
+                "plugins",
+                "--disable",
+                "apps"
+            ]
+        );
+        assert_eq!(&args[7..], expected.as_slice());
     }
 }
