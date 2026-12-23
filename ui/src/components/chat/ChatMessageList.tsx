@@ -106,10 +106,18 @@ export function ChatMessageList({
     setScrollParent(findScrollParent(node))
   }, [])
 
-  const hasLiveTurn = Boolean(liveTurn)
-  const liveTurnText = liveTurn?.text
-  const liveTurnReasoning = liveTurn?.reasoning
-  const liveTurnReceiptsLen = liveTurn?.tool_receipts.length ?? 0
+  const isLiveTurnPersisted = useMemo(
+    () =>
+      liveTurn != null &&
+      entries.some((e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === liveTurn.turn_id),
+    [entries, liveTurn],
+  )
+  const visibleLiveTurn = isLiveTurnPersisted ? undefined : liveTurn
+
+  const hasLiveTurn = Boolean(visibleLiveTurn)
+  const liveTurnText = visibleLiveTurn?.text
+  const liveTurnReasoning = visibleLiveTurn?.reasoning
+  const liveTurnReceiptsLen = visibleLiveTurn?.tool_receipts.length ?? 0
 
   useEffect(() => {
     if (!hasLiveTurn || !isAtBottom || !scrollParent) return
@@ -193,7 +201,7 @@ export function ChatMessageList({
           spacingClass={spacingClass}
           spacingKind={spacingKind}
           retryPrompt={retryPrompts[idx] ?? null}
-          liveTurnActive={Boolean(liveTurn)}
+          liveTurnActive={Boolean(visibleLiveTurn)}
           switched={switched}
           bots={bots}
           resolveBotAvatar={resolveBotAvatar}
@@ -217,7 +225,7 @@ export function ChatMessageList({
       retryPrompts,
       sessionId,
       isGroupChat,
-      liveTurn,
+      visibleLiveTurn,
       bots,
       resolveBotAvatar,
       backendDisplayName,
@@ -273,12 +281,12 @@ export function ChatMessageList({
         />
       )}
 
-      {liveTurn && (
+      {visibleLiveTurn && (
         <LiveTurnMessageItem
-          liveTurn={liveTurn}
+          liveTurn={visibleLiveTurn}
           sessionId={sessionId}
           isGroupChat={isGroupChat}
-          switched={liveTurn.attempt_epoch > 1 || switchoverTurnIds.has(liveTurn.turn_id)}
+          switched={visibleLiveTurn.attempt_epoch > 1 || switchoverTurnIds.has(visibleLiveTurn.turn_id)}
           bots={bots}
           resolveBotAvatar={resolveBotAvatar}
           backendDisplayName={backendDisplayName}

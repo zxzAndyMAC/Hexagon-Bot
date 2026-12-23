@@ -2270,7 +2270,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   cancelActiveTurn: async (sessionId) => {
     const live = get().liveTurns[sessionId]
-    if (!live) return true
+    if (!live || live.status !== 'streaming') return true
     try {
       await get().client.command({ op: 'cancel_turn', session_id: sessionId, turn_id: live.turn_id })
       return true
@@ -2468,20 +2468,61 @@ export const useAppStore = create<AppState>((set, get) => {
 
       case 'turn_completed': {
         const blockedByInFlightDispatch = get().isQueueDispatchInFlight(sessionId)
-        if (blockedByInFlightDispatch) {
+        const currentLive = get().liveTurns[sessionId]
+        const matchesActiveLive = !currentLive || currentLive.turn_id === delta.turn_id
+        if (blockedByInFlightDispatch && matchesActiveLive) {
           get().markTurnCompletedWhileSteering(sessionId, delta.turn_id)
         }
         set((s) => {
-          const nextLive = { ...s.liveTurns }
-          delete nextLive[sessionId]
+          const activeLive = s.liveTurns[sessionId]
+          if (activeLive && activeLive.turn_id !== delta.turn_id) return s
+          const sessions = s.sessions.map((x) =>
+            x.session_id === sessionId ? { ...x, is_running: false } : x,
+          )
+          if (blockedByInFlightDispatch) {
+            const nextLive = { ...s.liveTurns }
+            delete nextLive[sessionId]
+            return { liveTurns: nextLive, sessions }
+          }
           return {
-            liveTurns: nextLive,
-            sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
+            sessions,
+            ...(activeLive
+              ? {
+                  liveTurns: {
+                    ...s.liveTurns,
+                    [sessionId]: { ...activeLive, status: 'completed' },
+                  },
+                }
+              : {}),
           }
         })
+        const expectedClient = get().client
         void get()
           .refreshSessionSnapshot(sessionId)
+          .then((snap) => {
+            if (get().client !== expectedClient) return
+            const stillAwaitingTurn = get().liveTurns[sessionId]?.turn_id === delta.turn_id
+            const missingCommittedTurn =
+              snap != null &&
+              delta.committed_seq != null &&
+              snap.head_seq < delta.committed_seq &&
+              !snap.entries.some(
+                (e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === delta.turn_id,
+              )
+            if (stillAwaitingTurn && missingCommittedTurn) {
+              return get().refreshSessionSnapshot(sessionId)
+            }
+            return undefined
+          })
+          .catch(() => undefined)
           .finally(() => {
+            if (get().client !== expectedClient) return
+            set((s) => {
+              if (s.liveTurns[sessionId]?.turn_id !== delta.turn_id) return s
+              const nextLive = { ...s.liveTurns }
+              delete nextLive[sessionId]
+              return { liveTurns: nextLive }
+            })
             // D42-1 / B1: Auto-relay next queued message once active turn completes, guarded against concurrent steer/relay.
             if (
               !blockedByInFlightDispatch &&
