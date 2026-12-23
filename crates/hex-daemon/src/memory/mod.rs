@@ -167,6 +167,7 @@ impl WorkspaceScope {
 mod redact;
 use crate::store::Store;
 pub use redact::validate;
+pub(crate) use redact::validate_workspace_leaf;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
