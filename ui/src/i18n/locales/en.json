@@ -256,6 +256,7 @@
     "forkFromHere": "Fork from here",
     "retryLastTurn": "Retry last turn",
     "retryLastTurnHint": "The last turn did not finish. Retry from your last message?",
+    "unknownSideEffectNoCardHint": "No unverified write card found in this conversation. Review recent timeline notices or workspace files before retrying.",
     "jumpToBottom": "Jump to latest",
     "localPreviewNotFound": "File not found or already cleaned up.",
     "localPreviewBlocked": "This local file is blocked from preview by security policy.",
@@ -499,7 +500,8 @@
     "exportJson": "Export JSON",
     "exportDone": "Exported {{filename}} ({{count}} rows)",
     "exportDoneOne": "Exported {{filename}} ({{count}} row)",
-    "probeCompleteToast": "Engine check complete: {{ready}} ready, {{needsAuth}} need sign-in",
+    "probeCompleteToast": "Engine check complete: {{ready}}/{{total}} ready, {{actionNeeded}} need action",
+    "probeScanningToast": "Checking engines: {{ready}}/{{total}} ready, {{probing}} verifying, {{actionNeeded}} need action",
     "kpiThroughput": "Live Throughput",
     "kpiTotalTokens": "Total Tokens & Cost",
     "kpiPrimaryQuota": "Primary Engine Quota",
@@ -1260,7 +1262,9 @@
     "workspaceAuto": "Workspace Auto",
     "workspaceAutoDesc": "Auto-run edits & tests inside this workspace.",
     "fullAutonomy": "Full Autonomy",
-    "fullAutonomyDesc": "Execute with minimal pauses — use with caution."
+    "fullAutonomyDesc": "Execute with minimal pauses — use with caution.",
+    "readOnlyBotBadge": "Read-only Bot (L0)",
+    "readOnlyBotTooltip": "This Bot is configured with read-only tool permissions (L0) and cannot write files or run modifying commands even in a bound workspace."
   },
   "presence": {
     "idle": "Idle",

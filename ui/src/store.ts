@@ -73,7 +73,11 @@ import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './l
 import { formatBytes } from './lib/formatBytes'
 import { formatProtocolErrorMessage } from './lib/formatProtocolError'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
-import { isBackendDispatchReady } from './components/engines/enginesHelpers'
+import {
+  isBackendDispatchReady,
+  summarizeEngineReadiness,
+  type EngineReadinessSummary,
+} from './components/engines/enginesHelpers'
 import { isDemoBackend, normalizeBackendModels } from './components/ui/routeCascaderHelpers'
 import { composeOutgoingMessage, type PastedSnippet } from './lib/markdownComposer'
 import {
@@ -518,29 +522,88 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
 
   pushToast: (t: Omit<Toast, 'id'>) => number
   dismissToast: (id: number) => void
+  setToastHoverPaused: (id: number, paused: boolean) => void
   requestConfirm: (req: ConfirmReq) => void
   clearConfirm: (succeeded?: boolean) => void
 }
 
 let toastSeq = 1
 let sessionLoadToken = 0
+let transportSessionEpoch = 0
 const DEFAULT_TOAST_DURATION_MS = 3500
 const ERROR_TOAST_DURATION_MS = 4000
-const toastHardTimers = new Map<number, ReturnType<typeof setTimeout>>()
+const PROBE_SETTLEMENT_WINDOW_MS = 15_000
+let probeToastSettlementUntilMs = 0
 
-function clearToastHardTimer(id: number): void {
-  const timer = toastHardTimers.get(id)
-  if (timer !== undefined) {
-    clearTimeout(timer)
-    toastHardTimers.delete(id)
-  }
+interface ToastTimerEntry {
+  normalTimer: ReturnType<typeof setTimeout> | null
+  hardTimer: ReturnType<typeof setTimeout> | null
+  remainingNormalMs: number
+  normalStartedAt: number
+  paused: boolean
 }
 
-function clearAllToastHardTimers(): void {
-  for (const timer of toastHardTimers.values()) {
-    clearTimeout(timer)
+const toastTimers = new Map<number, ToastTimerEntry>()
+
+function clearToastTimers(id: number): void {
+  const entry = toastTimers.get(id)
+  if (!entry) return
+  if (entry.normalTimer !== null) clearTimeout(entry.normalTimer)
+  if (entry.hardTimer !== null) clearTimeout(entry.hardTimer)
+  toastTimers.delete(id)
+}
+
+function clearAllToastTimers(): void {
+  for (const entry of toastTimers.values()) {
+    if (entry.normalTimer !== null) clearTimeout(entry.normalTimer)
+    if (entry.hardTimer !== null) clearTimeout(entry.hardTimer)
   }
-  toastHardTimers.clear()
+  toastTimers.clear()
+}
+
+function scheduleNormalToastTimer(id: number, entry: ToastTimerEntry, delayMs: number): void {
+  if (entry.normalTimer !== null) {
+    clearTimeout(entry.normalTimer)
+    entry.normalTimer = null
+  }
+  const safeDelay = Math.max(0, delayMs)
+  entry.remainingNormalMs = safeDelay
+  entry.normalStartedAt = Date.now()
+  entry.normalTimer = setTimeout(() => {
+    const current = toastTimers.get(id)
+    if (current) current.normalTimer = null
+    // Dismiss immediately on normal timer fire (including when document.hidden === true).
+    useAppStore.getState().dismissToast(id)
+  }, safeDelay)
+}
+
+function formatEngineProbeToast(backends: readonly AgentBackendStatus[]): {
+  text: string
+  tone: ToastTone
+  summary: EngineReadinessSummary
+} {
+  const summary = summarizeEngineReadiness(backends)
+  if (summary.probing > 0) {
+    return {
+      tone: 'info',
+      text: i18n.t('engines.probeScanningToast', {
+        ready: summary.ready,
+        total: summary.total,
+        probing: summary.probing,
+        actionNeeded: summary.actionNeeded,
+      }),
+      summary,
+    }
+  }
+  return {
+    tone: 'ok',
+    text: i18n.t('engines.probeCompleteToast', {
+      ready: summary.ready,
+      total: summary.total,
+      actionNeeded: summary.actionNeeded,
+    }),
+    summary,
+  }
 }
 
 const ptyUtf8Encoder = new TextEncoder()
@@ -876,6 +939,9 @@ export const useAppStore = create<AppState>((set, get) => {
     confirmReq: null,
 
     setClient: async (client) => {
+      transportSessionEpoch += 1
+      clearAllToastTimers()
+      probeToastSettlementUntilMs = 0
       resetBrowserState()
       await cleanupSubscriptions()
       const prevClient = get().client
@@ -936,6 +1002,8 @@ export const useAppStore = create<AppState>((set, get) => {
         fallbackChains: [],
         memories: [],
         backends: [],
+        probingBackends: false,
+        toasts: [],
         usageReport: null,
         lastBackendModelUsageReport: null,
         usageMicroCard: null,
@@ -1015,6 +1083,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     bootstrap: async () => {
       const { client } = get()
+      const epoch = transportSessionEpoch
       bindClientHandlers(client)
       set({ bootstrapping: true, connectionError: null })
       try {
@@ -1044,14 +1113,32 @@ export const useAppStore = create<AppState>((set, get) => {
             { kind: 'backend_status' },
             {
               onEvent: (payload) => {
+                if (transportSessionEpoch !== epoch || get().client !== client) return
                 if (payload.channel === 'backend_updated') {
+                  let updatedBackends: AgentBackendStatus[] = []
                   set((s) => {
                     const idx = s.backends.findIndex((b) => b.backend_id === payload.backend.backend_id)
                     const next = [...s.backends]
                     if (idx >= 0) next[idx] = payload.backend
                     else next.push(payload.backend)
+                    updatedBackends = next
                     return { backends: next }
                   })
+                  if (probeToastSettlementUntilMs > 0) {
+                    if (Date.now() <= probeToastSettlementUntilMs) {
+                      const { text, tone, summary } = formatEngineProbeToast(updatedBackends)
+                      if (summary.probing === 0) {
+                        probeToastSettlementUntilMs = 0
+                      }
+                      get().pushToast({
+                        tone,
+                        text,
+                        replaceKey: 'engines:probe-complete',
+                      })
+                    } else {
+                      probeToastSettlementUntilMs = 0
+                    }
+                  }
                 }
               },
             },
@@ -1259,7 +1346,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     disposeTransport: async () => {
-      clearAllToastHardTimers()
+      transportSessionEpoch += 1
+      clearAllToastTimers()
+      probeToastSettlementUntilMs = 0
       resetBrowserState()
       await cleanupSubscriptions()
       const client = get().client
@@ -1286,7 +1375,13 @@ export const useAppStore = create<AppState>((set, get) => {
     void abortActiveDictationControl()
     set((s) => ({
       activeView,
-      toasts: s.toasts.filter((x) => x.tone !== 'err'),
+      toasts: s.toasts.filter((x) => {
+        if (x.tone === 'err') {
+          clearToastTimers(x.id)
+          return false
+        }
+        return true
+      }),
     }))
     // Frozen R5 contract: clear notification sessionId to null when leaving session view; restore when returning.
     void get().syncNotificationContext(activeView === 'chat' ? get().activeSessionId : null)
@@ -3344,20 +3439,24 @@ export const useAppStore = create<AppState>((set, get) => {
 
   probeAllBackends: async (options) => {
     const shouldNotify = options?.notify ?? true
+    const activeClient = get().client
+    const epoch = transportSessionEpoch
     set({ probingBackends: true })
     try {
-      const res = await get().client.command({
+      const res = await activeClient.command({
         op: 'probe_all_backends',
         include_login_shell_path: true,
       })
+      if (transportSessionEpoch !== epoch || get().client !== activeClient) return null
       if (res.op === 'backends_probed') {
         set({ backends: res.backends, probingBackends: false })
         if (shouldNotify) {
-          const ready = res.backends.filter((b) => b.ui_status.primary === 'ready').length
-          const needsAuth = res.backends.filter((b) => b.ui_status.primary === 'unauthenticated').length
+          const { text, tone, summary } = formatEngineProbeToast(res.backends)
+          probeToastSettlementUntilMs =
+            summary.probing > 0 ? Date.now() + PROBE_SETTLEMENT_WINDOW_MS : 0
           get().pushToast({
-            tone: 'ok',
-            text: i18n.t('engines.probeCompleteToast', { ready, needsAuth }),
+            tone,
+            text,
             replaceKey: 'engines:probe-complete',
           })
         }
@@ -3367,6 +3466,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return null
       }
     } catch (err) {
+      if (transportSessionEpoch !== epoch || get().client !== activeClient) return null
       const error = normalizeProtocolError(err)
       set({ probingBackends: false })
       pushErrorToast(error)
@@ -3669,7 +3769,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const remaining = t.replaceKey
         ? s.toasts.filter((x) => {
             if (x.replaceKey === t.replaceKey) {
-              clearToastHardTimer(x.id)
+              clearToastTimers(x.id)
               return false
             }
             return true
@@ -3677,7 +3777,7 @@ export const useAppStore = create<AppState>((set, get) => {
         : s.toasts
       if (remaining.length > 4) {
         for (const evicted of remaining.slice(0, remaining.length - 4)) {
-          clearToastHardTimer(evicted.id)
+          clearToastTimers(evicted.id)
         }
       }
       return { toasts: [...remaining.slice(-4), { ...t, durationMs, id }] }
@@ -3686,18 +3786,47 @@ export const useAppStore = create<AppState>((set, get) => {
     if (Number.isFinite(baseMs)) {
       const safeBaseMs = Math.max(0, baseMs)
       const hardTtlMs = safeBaseMs <= 5000 ? Math.min(safeBaseMs + 3000, 8000) : safeBaseMs + 2000
-      const timer = setTimeout(() => {
-        toastHardTimers.delete(id)
+      const entry: ToastTimerEntry = {
+        normalTimer: null,
+        hardTimer: null,
+        remainingNormalMs: safeBaseMs,
+        normalStartedAt: Date.now(),
+        paused: false,
+      }
+      toastTimers.set(id, entry)
+      scheduleNormalToastTimer(id, entry, safeBaseMs)
+      entry.hardTimer = setTimeout(() => {
+        const current = toastTimers.get(id)
+        if (current) current.hardTimer = null
         useAppStore.getState().dismissToast(id)
       }, hardTtlMs)
-      toastHardTimers.set(id, timer)
     }
     return id
   },
 
   dismissToast: (id) => {
-    clearToastHardTimer(id)
+    clearToastTimers(id)
     set((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }))
+  },
+
+  setToastHoverPaused: (id, paused) => {
+    const entry = toastTimers.get(id)
+    if (!entry) return
+    if (paused) {
+      // Hover pause only pauses the normal timer and ONLY when document is visible; hard TTL is never paused.
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (entry.paused) return
+      entry.paused = true
+      if (entry.normalTimer !== null) {
+        clearTimeout(entry.normalTimer)
+        entry.normalTimer = null
+        entry.remainingNormalMs = Math.max(0, entry.remainingNormalMs - (Date.now() - entry.normalStartedAt))
+      }
+      return
+    }
+    if (!entry.paused) return
+    entry.paused = false
+    scheduleNormalToastTimer(id, entry, entry.remainingNormalMs)
   },
 
   requestConfirm: (confirmReq) => set({ confirmReq }),

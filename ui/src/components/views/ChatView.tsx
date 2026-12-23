@@ -18,7 +18,11 @@ import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from '@/lib/ven
 import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
-import { parseStructuredChatError, type StructuredErrorActionKind } from '@/lib/formatProtocolError'
+import {
+  isStructuredSystemNoticeError,
+  parseStructuredChatError,
+  type StructuredErrorActionKind,
+} from '@/lib/formatProtocolError'
 import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { isMac } from '@/keymap'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
@@ -129,6 +133,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const openComposerPopoverRef = useRef<ComposerPopover>(null)
   const [forcedExpandedCalls, setForcedExpandedCalls] = useState<Record<string, boolean>>({})
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
+  const [highlightedNotice, setHighlightedNotice] = useState<{ sessionId: string; seq: number } | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const backendSelectSeqRef = useRef(0)
@@ -215,9 +220,11 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const canRetryLastTurn =
     Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser
   const highlightedSeq =
-    highlightedMessageSeq && highlightedMessageSeq.sessionId === activeSessionId
-      ? highlightedMessageSeq.seq
-      : null
+    highlightedNotice && highlightedNotice.sessionId === activeSessionId
+      ? highlightedNotice.seq
+      : highlightedMessageSeq && highlightedMessageSeq.sessionId === activeSessionId
+        ? highlightedMessageSeq.seq
+        : null
 
   const { scrollRef, showScrollButton, hasNewContent, onScroll, onWheel, scrollToBottom, pinToBottom, cancelPin } =
     useStickToBottom(
@@ -369,17 +376,19 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (normalized) await bindWorkspace(activeSessionId, makeDemoWorkspaceFromPath(normalized))
   }
 
-  const inspectUnknownSideEffect = (turnId: string) => {
+  const inspectUnknownSideEffect = (turnId?: string) => {
     setActiveView('chat')
     let matchedCallId: string | null = null
-    for (const entry of entries) {
-      if (entry.kind.kind === 'assistant_message' && entry.kind.turn_id === turnId) {
-        const hit = entry.kind.tool_receipts.find((r) => r.status === 'outcome_unknown')
-        if (hit) { matchedCallId = hit.call_id; break }
+    if (turnId) {
+      for (const entry of entries) {
+        if (entry.kind.kind === 'assistant_message' && entry.kind.turn_id === turnId) {
+          const hit = entry.kind.tool_receipts.find((r) => r.status === 'outcome_unknown')
+          if (hit) { matchedCallId = hit.call_id; break }
+        }
       }
-    }
-    if (!matchedCallId && liveTurn?.turn_id === turnId) {
-      matchedCallId = liveTurn.tool_receipts.find((r) => r.status === 'outcome_unknown')?.call_id ?? null
+      if (!matchedCallId && liveTurn?.turn_id === turnId) {
+        matchedCallId = liveTurn.tool_receipts.find((r) => r.status === 'outcome_unknown')?.call_id ?? null
+      }
     }
     if (!matchedCallId) {
       for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -390,16 +399,65 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         }
       }
     }
+    if (!matchedCallId && liveTurn) {
+      matchedCallId = liveTurn.tool_receipts.find((r) => r.status === 'outcome_unknown')?.call_id ?? null
+    }
+    const paneRoot: ParentNode = scrollRef.current ?? document
     if (matchedCallId) {
       const targetCallId = matchedCallId
+      setHighlightedNotice(null)
       setForcedExpandedCalls((prev) => ({ ...prev, [targetCallId]: true }))
       setHighlightedCallId(targetCallId)
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
       highlightTimerRef.current = setTimeout(() => setHighlightedCallId((cur) => (cur === targetCallId ? null : cur)), 2400)
-      document.querySelector<HTMLElement>(`[data-tool-call-id="${targetCallId}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-    } else {
-      document.querySelector<HTMLElement>('[data-tool-status="outcome_unknown"]')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      Array.from(paneRoot.querySelectorAll<HTMLElement>('[data-tool-call-id]'))
+        .find((el) => el.dataset.toolCallId === targetCallId)
+        ?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      return
     }
+    const existingUnknownCard = paneRoot.querySelector<HTMLElement>('[data-tool-status="outcome_unknown"]')
+    if (existingUnknownCard) {
+      existingUnknownCard.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      return
+    }
+    let matchedNoticeSeq: number | null = null
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const k = entries[i].kind
+      if (k.kind === 'system_notice' && k.code === 'unknown_side_effect_in_flight') {
+        matchedNoticeSeq = entries[i].seq
+        break
+      }
+    }
+    if (matchedNoticeSeq === null) {
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const k = entries[i].kind
+        if (
+          k.kind === 'system_notice' &&
+          (k.severity === 'alert' || isStructuredSystemNoticeError(k.code, k.message))
+        ) {
+          matchedNoticeSeq = entries[i].seq
+          break
+        }
+      }
+    }
+    if (matchedNoticeSeq !== null && activeSessionId) {
+      const targetNotice = { sessionId: activeSessionId, seq: matchedNoticeSeq }
+      setHighlightedCallId(null)
+      setHighlightedNotice(targetNotice)
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current)
+      highlightTimerRef.current = setTimeout(
+        () =>
+          setHighlightedNotice((cur) =>
+            cur?.sessionId === targetNotice.sessionId && cur.seq === targetNotice.seq ? null : cur,
+          ),
+        2400,
+      )
+      paneRoot
+        .querySelector<HTMLElement>(`[data-entry-seq="${matchedNoticeSeq}"]`)
+        ?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      return
+    }
+    toastInfo(t('chat.unknownSideEffectNoCardHint'))
   }
 
   const handleStructuredErrorAction = (kind: StructuredErrorActionKind, turnId?: string) => {
@@ -420,7 +478,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         setComposerPopover('backend')
         break
       case 'inspect_unknown_side_effect':
-        if (turnId) inspectUnknownSideEffect(turnId)
+        inspectUnknownSideEffect(turnId)
         break
       case 'retry_last_turn':
         if (activeSessionId && canRetryLastTurn) void retryLastTurn(activeSessionId)

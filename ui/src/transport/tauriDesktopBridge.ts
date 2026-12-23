@@ -40,6 +40,7 @@ import {
   type ShellPathStatus,
   type SpeechEnrollArgs,
   type SpeechEnrollResult,
+  type StagedArtifactPreview,
   type SystemPermissionKind,
   type SystemPermissionRow,
   type ThirdPartyNotices,
@@ -164,6 +165,19 @@ function isVoiceTranscriptionResult(v: unknown): v is VoiceTranscriptionResult {
 function isExportArtifactResult(v: unknown): v is ExportArtifactResult {
   if (!isRecord(v)) return false
   return typeof v.saved === 'boolean' && typeof v.byte_len === 'number'
+}
+
+const ARTIFACT_PREVIEW_URL_PREFIX = 'hex-artifact://localhost/'
+
+function isStagedArtifactPreview(v: unknown): v is StagedArtifactPreview {
+  if (!isRecord(v)) return false
+  return (
+    typeof v.token === 'string' &&
+    v.token.length > 0 &&
+    !/[\s/?#\\]/.test(v.token) &&
+    typeof v.url === 'string' &&
+    v.url === `${ARTIFACT_PREVIEW_URL_PREFIX}${v.token}`
+  )
 }
 
 function isLocalPreviewFileResult(v: unknown): v is LocalPreviewFileResult {
@@ -1018,6 +1032,33 @@ export class TauriDesktopBridge {
         })
       }
       return { saved: res.saved, byte_len: res.byte_len }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async stageArtifactPreview(html: string): Promise<StagedArtifactPreview> {
+    const bridge = await this.getBridge()
+    try {
+      const res = await bridge.invoke<unknown>('hex_stage_artifact_preview', { html })
+      if (!isStagedArtifactPreview(res)) {
+        throw new ProtocolErrorException({
+          code: 'invalid_frame',
+          message: 'Malformed result returned from hex_stage_artifact_preview',
+          retryable: false,
+          recovery_action: { kind: 'none' },
+        })
+      }
+      return { url: res.url, token: res.token }
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async revokeArtifactPreview(token: string): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('hex_revoke_artifact_preview', { token })
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
     }

@@ -147,7 +147,9 @@ export function ChatComposer(props: ChatComposerProps) {
   const dismissVoicePolish = useAppStore((s) => s.dismissVoicePolish)
   const directBotId = useAppStore((s) => {
     if (!sessionId) return null
-    const target = s.sessions.find((item) => item.session_id === sessionId)?.target
+    const target =
+      s.sessions.find((item) => item.session_id === sessionId)?.target ??
+      s.snapshots[sessionId]?.summary.target
     return target?.kind === 'direct_bot' ? target.bot_id : null
   })
 
@@ -197,6 +199,8 @@ export function ChatComposer(props: ChatComposerProps) {
 
   const workspaceScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
   const activeBotId: BotId | null = activeGroup ? null : directBotId
+  const activeBot = activeBotId ? bots.find((b) => b.bot_id === activeBotId) ?? null : null
+  const isReadOnlyBot = activeBot?.tool_permissions.kind === 'read_only'
   useEffect(() => {
     void refreshSlashCommands(workspaceScopeId, activeBotId)
   }, [workspaceScopeId, activeBotId, refreshSlashCommands])
@@ -764,6 +768,7 @@ export function ChatComposer(props: ChatComposerProps) {
             {sessionId && (
               <PermissionShieldControl
                 mode={permissionMode}
+                readOnlyBot={isReadOnlyBot}
                 onChange={(mode) => void setSessionPermissionMode(sessionId, mode)}
               />
             )}

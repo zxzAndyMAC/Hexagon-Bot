@@ -1053,13 +1053,3 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
     transition: none !important;
   }
 }
-
-/* macOS WKWebView occlusion suspends CSS transitions; never mount active top Sonner toasts
-   at opacity: 0 or translateY(-100%), while keeping dismiss/overflow/swipe and expanded stacking intact. */
-[data-sonner-toast][data-y-position='top']:not([data-removed='true']):not([data-visible='false']):not([data-swiping='true']) {
-  opacity: 1;
-  transition: none;
-}
-[data-sonner-toast][data-y-position='top'][data-mounted='false']:not([data-removed='true']):not([data-visible='false']):not([data-swiping='true']) {
-  transform: none;
-}

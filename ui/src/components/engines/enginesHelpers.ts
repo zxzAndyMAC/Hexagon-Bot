@@ -69,6 +69,24 @@ export function isBackendDispatchReady(b: AgentBackendStatus): boolean {
   return readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo'
 }
 
+export interface EngineReadinessSummary {
+  ready: number
+  total: number
+  actionNeeded: number
+  probing: number
+}
+
+/** Unified engine readiness summary shared by Engines KPI strip, probeAllBackends, and stream settlement. */
+export function summarizeEngineReadiness(backends: readonly AgentBackendStatus[]): EngineReadinessSummary {
+  const total = backends.length
+  const ready = backends.filter(isBackendDispatchReady).length
+  const actionNeeded = total - ready
+  const probing = backends.filter(
+    (b) => b.orthogonal.installation.kind === 'available' && b.orthogonal.auth === 'unknown',
+  ).length
+  return { ready, total, actionNeeded, probing }
+}
+
 /** D59 honest status dot + neutral micro-badge mapping (native CLI/ACP always local direct; DirectLlm API). */
 export function readinessBadgeMeta(
   b: AgentBackendStatus,

@@ -454,6 +454,12 @@ export interface LocalPreviewFileResult {
   byte_len: SafeU64
 }
 
+/** D70 / INV-D70-08 isolated `hex-artifact://localhost/<token>` sandbox preview handle. */
+export interface StagedArtifactPreview {
+  url: string
+  token: string
+}
+
 export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
 export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
 export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
@@ -510,6 +516,9 @@ export interface HexClient {
   enrollSpeechCredential?(args: SpeechEnrollArgs): Promise<SpeechEnrollResult>
   /** Wave 3.4B native 0600 atomic artifact export (`hex_export_artifact`). */
   exportArtifact?(args: ExportArtifactArgs): Promise<ExportArtifactResult>
+  /** D70 / INV-D70-08 memory-staged `hex-artifact://localhost/<token>` HTML sandbox preview. */
+  stageArtifactPreview?(html: string): Promise<StagedArtifactPreview>
+  revokeArtifactPreview?(token: string): Promise<void>
   pickAndBindWorkspace(): Promise<PickWorkspaceResult>
   subscribe(
     topic: StreamTopic,

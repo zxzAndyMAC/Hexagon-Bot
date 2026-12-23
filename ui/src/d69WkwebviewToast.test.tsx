@@ -1,11 +1,13 @@
-// D69-UI-WKWEBVIEW-TOAST-FIX Regression Suite
+// D69 + D70 Pure React + Zustand ToastHost & Unified Engine Count Regression Suite
 // Covers:
-// 1. Static CSS & ChatMessageItem markup invariants (zero opacity:0 in 6 entrance keyframes,
-//    zero blur() in stream-in, zero hx-enter-subtle on persisted user/assistant messages)
-// 2. probeAllBackends same-source replaceKey replacement (1 store toast + 1 DOM toast with latest text)
-// 3. Wall-clock hard TTL under occluded/hidden document (<= 8000ms auto-removal + zero leaked timers)
-// 4. Manual × dismiss button ([data-toast-close], localized aria-label, immediate store + DOM removal, F6 focus)
-// 5. Plan B1 top-right placement + dynamic CuaStatusCapsule avoidance (56px <-> >=108px <-> 56px)
+// 1. Static CSS, ToastHost/sonner zero-Sonner runtime, and ChatMessageItem markup invariants
+// 2. summarizeEngineReadiness KPI parity (5/8 ready, 3 need action) + probing > 0 -> trailing
+//    backend_updated in-place refresh to final probeCompleteToast (replaceKey: 'engines:probe-complete')
+// 3. Never-firing NO-OP requestAnimationFrame + document.hidden === true: wall-clock TTL & manual ×
+//    dismiss synchronously unmount [data-slot="toast"] from DOM with zero rAF dependency and zero timer leaks
+// 4. Hover pause pauses ONLY normal timer when !document.hidden (never blocks hard TTL), onAction cleanup, F6 focus
+// 5. top-center main-stage centering (sidebar expanded/collapsed/absent) + dynamic CuaStatusCapsule
+//    horizontal-intersection avoidance (overlapping, non-overlapping, jsdom fallback, sidecar toggle)
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
@@ -13,16 +15,21 @@ import type {
   AgentBackendStatus,
   CommandResponse,
   CuaRunSnapshot,
+  StreamPayload,
+  StreamTopic,
   TimelineEntry,
 } from '@hexagon/protocol-ts'
 import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
+import { summarizeEngineReadiness } from '@/components/engines/enginesHelpers'
+import { EnginesToolbarAndUpdates } from '@/components/views/EnginesToolbarAndUpdates'
 import { ToastHost } from '@/components/ToastHost'
 import {
   TOAST_CUA_TOP_OFFSET,
-  TOAST_RIGHT_OFFSET,
+  TOAST_DURATION_MS,
   TOAST_TOP_OFFSET,
 } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
+import { SIDEBAR_COLLAPSED_WIDTH } from '@/layout'
 import { DemoTransport } from '@/transport/demoTransport'
 import { useAppStore } from '@/store'
 import '@/i18n'
@@ -33,17 +40,8 @@ import i18n from '@/i18n'
 let root: Root | null = null
 let host: HTMLElement | null = null
 let hiddenSpy: ReturnType<typeof vi.spyOn> | null = null
-
-async function flushSonnerDismiss() {
-  // Sonner schedules 2 chained rAFs (Observer.dismiss -> Toaster subscriber)
-  // before committing delete=true, then a 200ms TIME_BEFORE_UNMOUNT timeout.
-  await act(async () => {
-    vi.advanceTimersByTime(50)
-  })
-  await act(async () => {
-    vi.advanceTimersByTime(250)
-  })
-}
+let rafSpy: ReturnType<typeof vi.spyOn> | null = null
+let cancelRafSpy: ReturnType<typeof vi.spyOn> | null = null
 
 async function mountNode(node: ReactNode) {
   if (root) {
@@ -88,15 +86,30 @@ function extractKeyframesBlock(css: string, name: string): string {
 function makeBackend(
   base: AgentBackendStatus,
   id: string,
-  primary: 'ready' | 'unauthenticated',
+  opts: {
+    dispatchReadiness: AgentBackendStatus['dispatch_readiness']
+    primary: AgentBackendStatus['ui_status']['primary']
+    installKind?: AgentBackendStatus['orthogonal']['installation']['kind']
+    auth?: AgentBackendStatus['orthogonal']['auth']
+  },
 ): AgentBackendStatus {
+  const installation: AgentBackendStatus['orthogonal']['installation'] =
+    opts.installKind === 'missing'
+      ? { kind: 'missing' }
+      : { kind: 'available', version: '1.0.0', resolved_path: `/usr/local/bin/${id}` }
   return {
     ...base,
     backend_id: id,
     display_name: id,
+    dispatch_readiness: opts.dispatchReadiness,
     ui_status: {
       ...base.ui_status,
-      primary,
+      primary: opts.primary,
+    },
+    orthogonal: {
+      ...base.orthogonal,
+      installation,
+      auth: opts.auth ?? (opts.primary === 'ready' ? 'authenticated' : 'signed_out'),
     },
   }
 }
@@ -122,6 +135,8 @@ beforeEach(async () => {
     cuaSnapshot: null,
     cuaError: null,
     lastCuaStopAck: null,
+    sidebarCollapsed: false,
+    sidebarWidth: 240,
   })
 })
 
@@ -138,6 +153,14 @@ afterEach(async () => {
     hiddenSpy.mockRestore()
     hiddenSpy = null
   }
+  if (rafSpy) {
+    rafSpy.mockRestore()
+    rafSpy = null
+  }
+  if (cancelRafSpy) {
+    cancelRafSpy.mockRestore()
+    cancelRafSpy = null
+  }
   await useAppStore.getState().disposeTransport()
   useAppStore.setState({
     toasts: [],
@@ -145,17 +168,29 @@ afterEach(async () => {
     cuaSnapshot: null,
     cuaError: null,
     lastCuaStopAck: null,
+    sidebarCollapsed: false,
+    sidebarWidth: 240,
   })
   vi.useRealTimers()
 })
 
-describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
-  it('1. removes opacity:0 from all 6 entrance @keyframes, removes blur() from stream-in, and drops hx-enter-subtle from persisted user/assistant messages', async () => {
+describe('D69/D70 Pure React + Zustand ToastHost & WKWebView occlusion regression suite', () => {
+  it('1. removes all sonner imports & [data-sonner-toast] hacks while preserving zero-opacity:0 entrance keyframes and clean ChatMessageItem markup', async () => {
     const modName = ['node', 'fs'].join(':')
     const fsMod = (await import(/* @vite-ignore */ modName)) as {
       readFileSync: (p: string, enc: string) => string
     }
     const css = fsMod.readFileSync('src/index.css', 'utf8')
+    const toastHostSrc = fsMod.readFileSync('src/components/ToastHost.tsx', 'utf8')
+    const sonnerWrapperSrc = fsMod.readFileSync('src/components/ui/sonner.tsx', 'utf8')
+
+    // Zero Sonner runtime imports in ToastHost.tsx and sonner.tsx
+    expect(toastHostSrc).not.toMatch(/from\s+['"]sonner['"]/)
+    const sonnerRuntimeImportRe = /^\s*(?:import|export)\s+(?!type\b)[^;\n]*\bfrom\s+['"]sonner['"]/gm
+    expect(sonnerWrapperSrc).not.toMatch(sonnerRuntimeImportRe)
+    // Zero obsolete [data-sonner-toast] workaround rules in index.css
+    expect(css).not.toContain('[data-sonner-toast]')
+
     const keyframeNames = [
       'hx-enter-subtle',
       'hx-jumpin',
@@ -171,14 +206,6 @@ describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
     }
     const streamInBlock = extractKeyframesBlock(css, 'stream-in')
     expect(streamInBlock).not.toContain('blur(')
-
-    // P1: Active top Sonner toast wrapper must override enter transition freeze under WKWebView occlusion.
-    const sonnerTopRuleMatch = css.match(
-      /\[data-sonner-toast\]\[data-y-position='top'\]:not\(\[data-removed='true'\]\):not\(\[data-visible='false'\]\):not\(\[data-swiping='true'\]\)\s*\{([^}]*)\}/,
-    )
-    expect(sonnerTopRuleMatch, 'Missing active top [data-sonner-toast] occlusion guard rule').not.toBeNull()
-    expect(sonnerTopRuleMatch![1]).toMatch(/opacity\s*:\s*1\b/)
-    expect(sonnerTopRuleMatch![1]).toMatch(/transition\s*:\s*none\b/)
 
     const userEntry: TimelineEntry = {
       session_id: 'sess-d69',
@@ -259,165 +286,197 @@ describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
     expect(assistantEl?.classList.contains('hx-enter-subtle')).toBe(false)
   })
 
-  it('2. probeAllBackends replaces previous probe toast in store and DOM with strictly 1 toast carrying only the latest text', async () => {
+  it('2. shares summarizeEngineReadiness across KPI strip (5/8, 3) and probeAllBackends -> trailing backend_updated in-place refresh', async () => {
     vi.useFakeTimers()
     const demo = new DemoTransport({ streamDelayMs: 0 })
+    let backendStatusHandler: ((payload: StreamPayload, seq: number) => void) | null = null
+    const origSubscribe = demo.subscribe.bind(demo)
+    demo.subscribe = async (topic: StreamTopic, handlers, options) => {
+      if (topic.kind === 'backend_status') {
+        backendStatusHandler = handlers.onEvent
+      }
+      return origSubscribe(topic, handlers, options)
+    }
+
     await useAppStore.getState().setClient(demo)
     await useAppStore.getState().bootstrap()
     const baseBackend = useAppStore.getState().backends[0]!
-    let probeCall = 0
+
+    // Construct 8 backends: 4 ready initially, 1 verifying (available + auth unknown), 3 action needed (2 unauth + 1 missing)
+    const initialBackends: AgentBackendStatus[] = [
+      makeBackend(baseBackend, 'eng-1', { dispatchReadiness: 'ready_direct', primary: 'ready' }),
+      makeBackend(baseBackend, 'eng-2', { dispatchReadiness: 'ready_direct', primary: 'ready' }),
+      makeBackend(baseBackend, 'eng-3', { dispatchReadiness: 'ready_relay', primary: 'ready' }),
+      makeBackend(baseBackend, 'eng-4', { dispatchReadiness: 'ready_demo', primary: 'ready' }),
+      makeBackend(baseBackend, 'eng-5', {
+        dispatchReadiness: 'needs_login',
+        primary: 'unauthenticated',
+        installKind: 'available',
+        auth: 'unknown',
+      }),
+      makeBackend(baseBackend, 'eng-6', { dispatchReadiness: 'needs_login', primary: 'unauthenticated' }),
+      makeBackend(baseBackend, 'eng-7', { dispatchReadiness: 'quota_exhausted', primary: 'quota_exhausted' }),
+      makeBackend(baseBackend, 'eng-8', {
+        dispatchReadiness: 'not_installed',
+        primary: 'not_installed',
+        installKind: 'missing',
+      }),
+    ]
+
+    const settledEng5 = makeBackend(baseBackend, 'eng-5', {
+      dispatchReadiness: 'ready_direct',
+      primary: 'ready',
+      installKind: 'available',
+      auth: 'authenticated',
+    })
+    const settledBackends = initialBackends.map((b) => (b.backend_id === 'eng-5' ? settledEng5 : b))
+
+    const summary = summarizeEngineReadiness(settledBackends)
+    expect(summary).toEqual({ ready: 5, total: 8, actionNeeded: 3, probing: 0 })
+
     const origCommand = demo.command.bind(demo)
     demo.command = async (cmd) => {
       if (cmd.op === 'probe_all_backends') {
-        probeCall += 1
-        const backends =
-          probeCall === 1
-            ? [
-                makeBackend(baseBackend, 'engine-a', 'ready'),
-                makeBackend(baseBackend, 'engine-b', 'unauthenticated'),
-              ]
-            : [
-                makeBackend(baseBackend, 'engine-a', 'ready'),
-                makeBackend(baseBackend, 'engine-b', 'ready'),
-                makeBackend(baseBackend, 'engine-c', 'ready'),
-              ]
-        return { op: 'backends_probed', backends } as CommandResponse
+        return { op: 'backends_probed', backends: initialBackends } as CommandResponse
       }
       return origCommand(cmd)
     }
 
-    await mountNode(<ToastHost />)
+    const container = await mountNode(
+      <>
+        <EnginesToolbarAndUpdates backends={settledBackends} searchQuery="" onSearchChange={() => {}} />
+        <ToastHost />
+      </>,
+    )
 
+    // KPI strip displays exact same 5/8 and 3 counts
+    expect(container.querySelector('[data-kpi-pill="ready-engines"]')?.textContent).toContain('5/8')
+    expect(container.querySelector('[data-kpi-pill="action-needed"]')?.textContent).toContain('3')
+
+    // 1. probeAllBackends with 1 verifying backend emits probeScanningToast
     await act(async () => {
       await useAppStore.getState().probeAllBackends({ notify: true })
     })
-    await act(async () => {
-      vi.advanceTimersByTime(20)
+    const scanningExpected = i18n.t('engines.probeScanningToast', {
+      ready: 4,
+      total: 8,
+      probing: 1,
+      actionNeeded: 4,
     })
-
-    const firstExpected = i18n.t('engines.probeCompleteToast', { ready: 1, needsAuth: 1 })
     expect(useAppStore.getState().toasts).toHaveLength(1)
     expect(useAppStore.getState().toasts[0]?.replaceKey).toBe('engines:probe-complete')
+    expect(useAppStore.getState().toasts[0]?.text).toBe(scanningExpected)
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1)
-    expect(document.querySelector('[data-slot="toast"]')?.textContent).toContain(firstExpected)
+    expect(document.querySelector('[data-slot="toast"]')?.textContent).toContain(scanningExpected)
 
+    // 2. Trailing backend_updated stream event refreshes the same replaceKey toast in place to final 5/8, 3
+    expect(backendStatusHandler).not.toBeNull()
     await act(async () => {
-      await useAppStore.getState().probeAllBackends({ notify: true })
+      backendStatusHandler!({ channel: 'backend_updated', backend: settledEng5 }, 999)
     })
-    await flushSonnerDismiss()
-
-    const secondExpected = i18n.t('engines.probeCompleteToast', { ready: 3, needsAuth: 0 })
+    const finalExpected = i18n.t('engines.probeCompleteToast', {
+      ready: 5,
+      total: 8,
+      actionNeeded: 3,
+    })
     expect(useAppStore.getState().toasts).toHaveLength(1)
-    expect(useAppStore.getState().toasts[0]?.text).toBe(secondExpected)
-    const renderedToasts = document.querySelectorAll('[data-slot="toast"]')
-    expect(renderedToasts).toHaveLength(1)
-    expect(renderedToasts[0]?.textContent).toContain(secondExpected)
-    expect(renderedToasts[0]?.textContent).not.toContain(firstExpected)
+    expect(useAppStore.getState().toasts[0]?.replaceKey).toBe('engines:probe-complete')
+    expect(useAppStore.getState().toasts[0]?.text).toBe(finalExpected)
+    expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1)
+    expect(document.querySelector('[data-slot="toast"]')?.textContent).toContain(finalExpected)
+    expect(document.querySelector('[data-slot="toast"]')?.textContent).not.toContain(scanningExpected)
   })
 
-  it('3. hard wall-clock TTL cleans up toasts under document.hidden === true (<= 8000ms) and clears timers on dismiss/replace/dispose', async () => {
+  it('3. with never-firing NO-OP requestAnimationFrame and document.hidden === true, BOTH wall-clock TTL and manual × dismiss unmount [data-slot="toast"] synchronously', async () => {
     vi.useFakeTimers()
     hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
-    document.dispatchEvent(new Event('visibilitychange'))
+    rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 1)
+    cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {})
 
     await mountNode(<ToastHost />)
 
+    // A. Wall-clock TTL under 0 FPS (never-firing rAF) + hidden document dismisses without waiting on rAF
     await act(async () => {
-      useAppStore.getState().pushToast({ tone: 'ok', text: 'Default occluded toast' })
-    })
-    await act(async () => {
-      vi.advanceTimersByTime(20)
+      useAppStore.getState().pushToast({ tone: 'ok', text: 'Occluded TTL toast' })
     })
     expect(useAppStore.getState().toasts).toHaveLength(1)
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1)
 
-    // Still visible after normal 3.5s duration because Sonner pauses while document.hidden === true.
     await act(async () => {
-      vi.advanceTimersByTime(4000)
-    })
-    expect(useAppStore.getState().toasts).toHaveLength(1)
-
-    // Hard wall-clock TTL (6500ms for default 3.5s toast) forces dismissal <= 8000ms.
-    await act(async () => {
-      vi.advanceTimersByTime(2500)
+      vi.advanceTimersByTime(TOAST_DURATION_MS)
     })
     expect(useAppStore.getState().toasts).toHaveLength(0)
-    await flushSonnerDismiss()
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(0)
 
-    // 5s undo toast also expires within <= 8000ms hard cap.
+    // B. Manual × click under 0 FPS (never-firing rAF) + hidden document unmounts DOM synchronously in 1 render cycle
     await act(async () => {
-      useAppStore.getState().pushToast({
-        tone: 'info',
-        icon: 'undo',
-        text: 'Undo occluded toast',
-        durationMs: 5000,
-      })
+      useAppStore.getState().pushToast({ tone: 'info', text: 'Occluded manual dismiss toast' })
     })
+    expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1)
+    const closeBtn = document.querySelector<HTMLButtonElement>('[data-toast-close]')
+    expect(closeBtn).not.toBeNull()
+    expect(closeBtn?.getAttribute('aria-label')).toBe(i18n.t('common.close'))
+
     await act(async () => {
-      vi.advanceTimersByTime(8000)
+      closeBtn!.click()
     })
+    // ZERO timers advanced, ZERO rAF fired -> immediately gone from store AND DOM
     expect(useAppStore.getState().toasts).toHaveLength(0)
-    await flushSonnerDismiss()
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
 
-    // Verify zero leaked timers after dismissToast, replaceKey replacement, and disposeTransport.
+    // C. Verify zero leaked timers after replaceKey replacement, burst eviction (>4), and disposeTransport
     await act(async () => {
-      const id1 = useAppStore.getState().pushToast({
-        tone: 'info',
-        text: 'Replace me 1',
-        replaceKey: 'k-clean',
-      })
-      useAppStore.getState().pushToast({
-        tone: 'info',
-        text: 'Replace me 2',
-        replaceKey: 'k-clean',
-      })
-      const idManual = useAppStore.getState().pushToast({ tone: 'ok', text: 'Manual clear' })
-      useAppStore.getState().dismissToast(idManual)
-      expect(id1).toBeGreaterThan(0)
+      useAppStore.getState().pushToast({ tone: 'info', text: 'Replace 1', replaceKey: 'k-clean' })
+      useAppStore.getState().pushToast({ tone: 'info', text: 'Replace 2', replaceKey: 'k-clean' })
+      for (let i = 0; i < 6; i += 1) {
+        useAppStore.getState().pushToast({ tone: 'ok', text: `Burst ${i}` })
+      }
     })
-    await flushSonnerDismiss()
-    expect(useAppStore.getState().toasts).toHaveLength(1)
+    // At most 2 rendered in ToastHost DOM even when store holds burst tail
+    expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(2)
 
     await act(async () => {
       await useAppStore.getState().disposeTransport()
       useAppStore.setState({ toasts: [] })
     })
-    await flushSonnerDismiss()
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('4. manual × button dismisses toast immediately from store and DOM, has localized aria-label, and is reachable via F6', async () => {
+  it('4. hover pause pauses ONLY normal timer when visible (never blocks hard TTL), supports F6 focus, and onAction dismisses synchronously', async () => {
     vi.useFakeTimers()
+    hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     await mountNode(<ToastHost />)
 
     await act(async () => {
-      useAppStore.getState().pushToast({ tone: 'info', text: 'Dismissible toast' })
+      useAppStore.getState().pushToast({ tone: 'ok', text: 'Hoverable toast' })
     })
+    const pill = document.querySelector<HTMLElement>('[data-slot="toast"]')!
+    expect(pill).not.toBeNull()
+
+    // Hover at t = 1000ms -> pauses normal timer (3500ms)
     await act(async () => {
-      vi.advanceTimersByTime(20)
+      vi.advanceTimersByTime(1000)
+      pill.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }))
+      useAppStore.getState().setToastHoverPaused(useAppStore.getState().toasts[0]!.id, true)
     })
 
-    const closeBtn = document.querySelector<HTMLButtonElement>('[data-toast-close]')
-    expect(closeBtn).not.toBeNull()
-    expect(closeBtn?.getAttribute('aria-label')).toBe(i18n.t('common.close'))
-
-    // F6 focuses the close button when no action button is present.
+    // At t = 4500ms (> 3500ms normal TTL), toast stays visible because normal timer is paused
     await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F6', bubbles: true }))
+      vi.advanceTimersByTime(3500)
     })
-    expect(document.activeElement).toBe(closeBtn)
+    expect(useAppStore.getState().toasts).toHaveLength(1)
+    expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(1)
 
+    // At t = 6500ms (hard TTL = Math.min(3500 + 3000, 8000)), hard wall-clock ceiling still dismisses it
     await act(async () => {
-      closeBtn!.click()
+      vi.advanceTimersByTime(2000)
     })
     expect(useAppStore.getState().toasts).toHaveLength(0)
-
-    await flushSonnerDismiss()
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
 
-    // P2: Clicking [data-toast-action] (e.g. Undo) also clears the toast from store and cancels its hard timer.
+    // F6 focuses action/close button and clicking action dismisses synchronously before running callback
     const actionRun = vi.fn()
     await act(async () => {
       useAppStore.getState().pushToast({
@@ -428,25 +487,28 @@ describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
         action: { label: 'Undo', run: actionRun },
       })
     })
-    await act(async () => {
-      vi.advanceTimersByTime(20)
-    })
-    const actionBtn = document.querySelector<HTMLButtonElement>('[data-toast-action]')
+    const actionBtn = document.querySelector<HTMLButtonElement>('[data-toast-action]')!
     expect(actionBtn).not.toBeNull()
+
     await act(async () => {
-      actionBtn!.click()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F6', bubbles: true }))
     })
-    expect(actionRun).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).toBe(actionBtn)
+
+    await act(async () => {
+      actionBtn.click()
+    })
     expect(useAppStore.getState().toasts).toHaveLength(0)
-    await flushSonnerDismiss()
     expect(document.querySelectorAll('[data-slot="toast"]')).toHaveLength(0)
+    expect(actionRun).toHaveBeenCalledTimes(1)
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('5. uses Plan B1 top-right placement (56px/16px) and dynamically shifts below CuaStatusCapsule (>= 108px) then restores on hide or sidecar open', async () => {
+  it('5. centers top-center on main stage (with/without sidebar) and dynamically avoids horizontally overlapping CuaStatusCapsule', async () => {
     vi.useFakeTimers()
     await mountNode(
       <>
+        <aside data-slot="sidebar" />
         <div data-slot="cua-capsule" />
         <ToastHost />
       </>,
@@ -454,36 +516,39 @@ describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
     await act(async () => {
       useAppStore.getState().pushToast({ tone: 'ok', text: 'Position probe toast' })
     })
+
+    const toastHost = document.querySelector<HTMLElement>('[data-slot="toast-host"]')
+    expect(toastHost).not.toBeNull()
+    expect(toastHost?.getAttribute('data-toast-position')).toBe('top-center')
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_TOP_OFFSET))
+    expect(toastHost?.style.top).toBe(`${TOAST_TOP_OFFSET}px`)
+    // With sidebar mounted in jsdom (rect.width === 0), falls back to store sidebarWidth (240px)
+    expect(toastHost?.style.left).toBe('240px')
+    expect(toastHost?.style.right).toBe('0px')
+
+    // Collapsing sidebar shifts mainLeft to SIDEBAR_COLLAPSED_WIDTH (56px)
     await act(async () => {
-      vi.advanceTimersByTime(20)
+      useAppStore.setState({ sidebarCollapsed: true })
     })
+    expect(toastHost?.style.left).toBe(`${SIDEBAR_COLLAPSED_WIDTH}px`)
 
-    const toaster = document.querySelector<HTMLOListElement>('ol[data-sonner-toaster]')
-    expect(toaster).not.toBeNull()
-    expect(toaster?.getAttribute('data-y-position')).toBe('top')
-    expect(toaster?.getAttribute('data-x-position')).toBe('right')
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe(`${TOAST_TOP_OFFSET}px`)
-    expect(toaster?.style.getPropertyValue('--offset-right')).toBe(`${TOAST_RIGHT_OFFSET}px`)
-    expect(toaster?.style.getPropertyValue('--mobile-offset-top')).toBe(`${TOAST_TOP_OFFSET}px`)
-    expect(toaster?.style.getPropertyValue('--mobile-offset-right')).toBe(`${TOAST_RIGHT_OFFSET}px`)
-
-    // Active CUA capsule with jsdom bottom=0 falls back safely to TOAST_CUA_TOP_OFFSET (108px).
+    // Active CUA capsule with jsdom bottom=0 falls back deterministically to TOAST_CUA_TOP_OFFSET (108px)
     await act(async () => {
       useAppStore.setState({ cuaSnapshot: makeActiveCuaSnapshot(), sidecarOpen: false })
     })
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe(`${TOAST_CUA_TOP_OFFSET}px`)
-    expect(toaster?.style.getPropertyValue('--mobile-offset-top')).toBe(`${TOAST_CUA_TOP_OFFSET}px`)
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_CUA_TOP_OFFSET))
+    expect(toastHost?.style.top).toBe(`${TOAST_CUA_TOP_OFFSET}px`)
 
-    // When capsule renders taller (bottom = 132px), offset shifts to Math.ceil(132 + 8) = 140px.
+    // Overlapping real-DOM capsule (bottom = 132px, left overlaps mainCenterX + 200) shifts to 140px
     const capsuleEl = document.querySelector<HTMLElement>('[data-slot="cua-capsule"]')!
     const rectSpy = vi.spyOn(capsuleEl, 'getBoundingClientRect').mockReturnValue({
       top: 48,
       bottom: 132,
-      left: 600,
-      right: 980,
+      left: 500,
+      right: 880,
       width: 380,
       height: 84,
-      x: 600,
+      x: 500,
       y: 48,
       toJSON: () => ({}),
     })
@@ -492,25 +557,153 @@ describe('D69-UI-WKWEBVIEW-TOAST-FIX regression suite', () => {
         cuaSnapshot: { ...makeActiveCuaSnapshot(), status_summary: 'Expanded status text' },
       })
     })
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe('140px')
-    expect(toaster?.style.getPropertyValue('--mobile-offset-top')).toBe('140px')
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe('140')
+    expect(toastHost?.style.top).toBe('140px')
+
+    // Non-overlapping real-DOM capsule (far right beyond mainCenterX + 200) keeps default 52px
+    rectSpy.mockReturnValue({
+      top: 48,
+      bottom: 132,
+      left: 2000,
+      right: 2380,
+      width: 380,
+      height: 84,
+      x: 2000,
+      y: 48,
+      toJSON: () => ({}),
+    })
+    await act(async () => {
+      useAppStore.setState({
+        cuaSnapshot: { ...makeActiveCuaSnapshot(), status_summary: 'Far-right status text' },
+      })
+    })
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_TOP_OFFSET))
     rectSpy.mockRestore()
 
-    // Opening sidecar hides floating CuaStatusCapsule -> returns to 56px.
+    // Opening sidecar hides floating CuaStatusCapsule -> stays 52px; closing restores 108px; clearing restores 52px
     await act(async () => {
       useAppStore.setState({ sidecarOpen: true })
     })
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe(`${TOAST_TOP_OFFSET}px`)
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_TOP_OFFSET))
 
-    // Closing sidecar restores CUA avoidance (>= 108px); clearing CUA restores 56px.
     await act(async () => {
       useAppStore.setState({ sidecarOpen: false })
     })
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe(`${TOAST_CUA_TOP_OFFSET}px`)
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_CUA_TOP_OFFSET))
 
     await act(async () => {
       useAppStore.setState({ cuaSnapshot: null })
     })
-    expect(toaster?.style.getPropertyValue('--offset-top')).toBe(`${TOAST_TOP_OFFSET}px`)
+    expect(toastHost?.getAttribute('data-toast-top-offset')).toBe(String(TOAST_TOP_OFFSET))
+
+    // Without sidebar mounted, mainLeft falls back to 0px
+    await mountNode(<ToastHost />)
+    const noSidebarHost = document.querySelector<HTMLElement>('[data-slot="toast-host"]')
+    expect(noSidebarHost?.style.left).toBe('0px')
+  })
+
+  it('6. B2 regression: in-flight probeAllBackends and post-probe settlement window are cleanly invalidated across disposeTransport and setClient with zero leaked timers', async () => {
+    vi.useFakeTimers()
+
+    // (a1) In-flight probeAllBackends -> disposeTransport() -> resolve stale promise -> 0 toasts, 0 timers
+    const demoA = new DemoTransport({ streamDelayMs: 0 })
+    const capturedA: { onEvent: ((payload: StreamPayload, seq: number) => void) | null } = { onEvent: null }
+    const origSubA = demoA.subscribe.bind(demoA)
+    demoA.subscribe = async (topic: StreamTopic, handlers, options) => {
+      if (topic.kind === 'backend_status') capturedA.onEvent = handlers.onEvent
+      return origSubA(topic, handlers, options)
+    }
+    await useAppStore.getState().setClient(demoA)
+    await useAppStore.getState().bootstrap()
+    const baseBackend = useAppStore.getState().backends[0]!
+    const probingBackend = makeBackend(baseBackend, 'eng-probe-a', {
+      dispatchReadiness: 'needs_login',
+      primary: 'unauthenticated',
+      installKind: 'available',
+      auth: 'unknown',
+    })
+    const settledBackend = makeBackend(baseBackend, 'eng-probe-a', {
+      dispatchReadiness: 'ready_direct',
+      primary: 'ready',
+      installKind: 'available',
+      auth: 'authenticated',
+    })
+
+    let resolveProbeA!: (res: CommandResponse) => void
+    const origCmdA = demoA.command.bind(demoA)
+    demoA.command = async (cmd) => {
+      if (cmd.op === 'probe_all_backends') {
+        return new Promise<CommandResponse>((resolve) => {
+          resolveProbeA = resolve
+        })
+      }
+      return origCmdA(cmd)
+    }
+
+    const pendingProbeA = useAppStore.getState().probeAllBackends({ notify: true })
+    await useAppStore.getState().disposeTransport()
+    resolveProbeA({ op: 'backends_probed', backends: [probingBackend] } as CommandResponse)
+    const resA = await pendingProbeA
+    expect(resA).toBeNull()
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+    // Stale stream event from disposed client must also be ignored
+    expect(capturedA.onEvent).not.toBeNull()
+    capturedA.onEvent!({ channel: 'backend_updated', backend: settledBackend }, 500)
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+
+    // (a2) In-flight probeAllBackends -> setClient(nextClient) -> reject stale promise -> 0 toasts, 0 timers
+    const demoB = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(demoB)
+    await useAppStore.getState().bootstrap()
+    let rejectProbeB!: (err: Error) => void
+    const origCmdB = demoB.command.bind(demoB)
+    demoB.command = async (cmd) => {
+      if (cmd.op === 'probe_all_backends') {
+        return new Promise<CommandResponse>((_resolve, reject) => {
+          rejectProbeB = reject
+        })
+      }
+      return origCmdB(cmd)
+    }
+    const pendingProbeB = useAppStore.getState().probeAllBackends({ notify: true })
+    const demoC = new DemoTransport({ streamDelayMs: 0 })
+    await useAppStore.getState().setClient(demoC)
+    rejectProbeB(new Error('stale probe failure'))
+    const resB = await pendingProbeB
+    expect(resB).toBeNull()
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+
+    // (b) Armed 15s post-probe settlement window -> setClient(demoD) -> backend_updated on new client emits NO stale toast & 0 timers
+    const origCmdC = demoC.command.bind(demoC)
+    demoC.command = async (cmd) => {
+      if (cmd.op === 'probe_all_backends') {
+        return { op: 'backends_probed', backends: [probingBackend] } as CommandResponse
+      }
+      return origCmdC(cmd)
+    }
+    await useAppStore.getState().bootstrap()
+    await useAppStore.getState().probeAllBackends({ notify: true })
+    expect(useAppStore.getState().toasts).toHaveLength(1)
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    const demoD = new DemoTransport({ streamDelayMs: 0 })
+    const capturedD: { onEvent: ((payload: StreamPayload, seq: number) => void) | null } = { onEvent: null }
+    const origSubD = demoD.subscribe.bind(demoD)
+    demoD.subscribe = async (topic: StreamTopic, handlers, options) => {
+      if (topic.kind === 'backend_status') capturedD.onEvent = handlers.onEvent
+      return origSubD(topic, handlers, options)
+    }
+    await useAppStore.getState().setClient(demoD)
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+
+    await useAppStore.getState().bootstrap()
+    expect(capturedD.onEvent).not.toBeNull()
+    capturedD.onEvent!({ channel: 'backend_updated', backend: settledBackend }, 777)
+    expect(useAppStore.getState().toasts).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })
