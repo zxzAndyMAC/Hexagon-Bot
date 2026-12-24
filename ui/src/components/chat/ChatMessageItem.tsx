@@ -12,8 +12,11 @@ import type {
 } from '@hexagon/protocol-ts'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
+  extractBotPrefixFromNotice,
+  isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   parseStructuredChatError,
+  shouldSuppressSystemNoticeEntry,
   type StructuredErrorActionKind,
 } from '@/lib/formatProtocolError'
 import { iconKeyForBackendStatus } from '@/providerIcons'
@@ -273,6 +276,10 @@ export function ChatMessageItem({
     if (isStructuredSystemNoticeError(k.code, k.message)) {
       const activeSessionError = sessionId ? sessionErrors[sessionId] : undefined
       const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
+      if (shouldSuppressSystemNoticeEntry({ entry, snapshotEntries, activeSessionError, botDisplayName: botName })) {
+        return null
+      }
+      const { botLabel, cleanMessage } = extractBotPrefixFromNotice(k.message)
       let lastUserIdx = -1
       if (snapshotEntries && snapshotEntries.length > 0) {
         for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
@@ -280,17 +287,10 @@ export function ChatMessageItem({
         }
       }
       const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
-      if (k.code === 'unknown_side_effect_in_flight' && activeSessionError?.error.code === 'unknown_side_effect_in_flight') {
-        const hasCompletedUnrelatedAnswer = trailing.some(
-          (e) => e.kind.kind === 'assistant_message' && e.kind.turn_id !== activeSessionError.turn_id && !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
-        )
-        const latestUnknownNotice = [...trailing].reverse().find((e) => e.kind.kind === 'system_notice' && e.kind.code === 'unknown_side_effect_in_flight')
-        if (!snapshotEntries || snapshotEntries.length === 0 || (lastUserIdx >= 0 && !hasCompletedUnrelatedAnswer && latestUnknownNotice?.seq === entry.seq)) return null
-      }
       const model = parseStructuredChatError({
         code: k.code,
-        message: k.message,
-        details: k.message,
+        message: cleanMessage,
+        details: cleanMessage,
         recovery_action: k.code === 'unknown_side_effect_in_flight' && sessionId ? { kind: 'inspect_unknown_side_effect', session_id: sessionId, turn_id: '' } : undefined,
         backends,
       })
@@ -298,7 +298,7 @@ export function ChatMessageItem({
       const isRetryableCategory =
         model.category === 'backend_blocked' || model.category === 'cli_unauthenticated' ||
         model.category === 'workspace_required' || model.category === 'backend_transient'
-      const isForbiddenCode = k.code === 'unknown_side_effect_in_flight' || k.code === 'conflict' || k.code === 'secret_redaction_blocked'
+      const isForbiddenCode = isNonRetryableErrorCode(k.code)
       let isLatestUnansweredNotice = true
       if (snapshotEntries && snapshotEntries.length > 0) {
         const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
@@ -323,6 +323,7 @@ export function ChatMessageItem({
         >
           <StructuredErrorCard
             model={model}
+            botLabel={botLabel}
             canRetryTurn={canRetryNoticeTurn}
             onAction={handleNoticeAction}
             onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}

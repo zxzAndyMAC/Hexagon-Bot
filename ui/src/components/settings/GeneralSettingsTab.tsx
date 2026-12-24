@@ -6,7 +6,7 @@
 // - Keyboard Shortcut Cheat Sheet, D37 neutral CLI & Notifications status pills.
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Bell, Download, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
+import { Bell, Download, Keyboard, Lock, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
 import type { AutonomyTier, SendShortcutMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { ACTIONS, bindingFor, formatBinding } from '@/keymap'
@@ -187,6 +187,39 @@ export function GeneralSettingsTab() {
               compact
             />
           ))}
+        </div>
+      </section>
+
+      {/* D77 v1.1 Honest Read-Only D59 Execution Security Mode Status Card */}
+      <section
+        data-slot="native-execution-mode-section"
+        data-execution-mode-readonly="true"
+        data-active-mode="tier2_local_login_direct"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.nativeExecModeTitle')}</h3>
+            <p className="mt-0.5 text-[11.5px] text-ink-2">{t('settings.nativeExecModeSubtitle')}</p>
+          </div>
+          <Badge variant="neutral" data-execution-mode-lock-badge>
+            <Lock className="size-3 text-ink-2" aria-hidden />
+            {t('settings.nativeExecModeLockedBadge')}
+          </Badge>
+        </div>
+        <div className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset px-3 py-2.5 shadow-[inset_0_0_0_1px_var(--line-soft)]">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant="ok" data-execution-mode-active-badge>
+              <Dot tone="on" />
+              {t('settings.nativeExecModeDirectTitle')}
+            </Badge>
+          </div>
+          <p className="text-[11.5px] leading-relaxed text-ink-2">
+            {t('settings.nativeExecModeDirectDesc')}
+          </p>
+          <p className="text-[11.5px] leading-relaxed text-ink-2">
+            {t('settings.nativeExecModeApiGuide')}
+          </p>
         </div>
       </section>
 

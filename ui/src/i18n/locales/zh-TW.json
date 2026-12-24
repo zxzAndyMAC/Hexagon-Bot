@@ -282,8 +282,10 @@
       "actionPickWorkspace": "選擇本機目錄",
       "transientTitle": "{{model}} 暫時無回應，請稍後重試或切換其他引擎",
       "transientDesc": "可能是暫時性網路波動或服務忙碌，您可以立即重試或切換至其他就緒引擎。",
-      "actionSwitchEngine": "切換引擎"
-    }
+      "actionSwitchEngine": "切換引擎",
+      "actionOpenProviders": "模型服務商"
+    },
+    "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "快速鍵一覽",
     "tabPermissions": "系統權限與隱私",
     "unlimitedPlaceholder": "不限制",
-    "tabStorage": "儲存與記憶"
+    "tabStorage": "儲存與記憶",
+    "nativeExecModeTitle": "執行安全模式",
+    "nativeExecModeSubtitle": "本機 CLI 引擎的系統級預設安全連線策略。",
+    "nativeExecModeLockedBadge": "系統鎖定 · 唯讀",
+    "nativeExecModeDirectTitle": "本機登入直連（Tier 2）",
+    "nativeExecModeDirectDesc": "本機 CLI 引擎僅透過官方本機登入直連運作，已在系統層鎖定以保障帳號安全。",
+    "nativeExecModeApiGuide": "如需純 API 呼叫路徑，請前往「模型服務商」設定並選用直連 API 模型。"
   },
   "debugLogs": {
     "title": "除錯日誌（Debug Mode）",
@@ -961,7 +969,9 @@
     "errorRollback": "新版本啟動異常，已安全回復至 v{{version}}，資料完好。",
     "downloadAgain": "重新下載",
     "exportDiagnostics": "匯出診斷包",
-    "technicalDetails": "技術詳情"
+    "technicalDetails": "技術詳情",
+    "allUpToDateToast": "所有引擎皆已是最新版本。",
+    "checkedAtShort": "已檢查 · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "此主要工作目錄受保護，無法直接回收；請改選受管工作樹分支。",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "桌面應用程式與本機服務版本不符，請重新啟動 Hexagon。",
     "invalidFrame": "收到來自本機服務的無效訊息，請再試一次。",
     "unsupported": "目前模式不支援此操作。",
-    "internal": "完成此要求時發生問題，請稍後再試。"
+    "internal": "完成此要求時發生問題，請稍後再試。",
+    "validationFailedHint": "請確認單則內嵌文字不超過 16 KiB、單回合純文字附件累計不超過 128 KiB，檢查後再試。",
+    "noReadyHiringEngineTitle": "目前沒有可用於招募的就緒引擎",
+    "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1006,7 +1019,9 @@
     "directPickTooltip": "加入附件（文件 ≤10 MiB，圖片 ≤20 MiB；Shift+點擊選取資料夾）",
     "rejectedSingle": "已略過附件（{{code}}）",
     "sessionRequired": "請先選取或建立工作階段後再加入附件",
-    "stagingInProgress": "正在暫存附件…"
+    "stagingInProgress": "正在暫存附件…",
+    "textFileTooLargeNotice": "已略過 {{name}}（{{size}}）：單一純文字與程式碼附件上限為 {{max}}。",
+    "textFilesCumulativeTooLargeNotice": "已略過 {{name}}：單回合純文字與程式碼附件累計大小（{{size}}）超出 {{max}} 上限。"
   },
   "autonomy": {
     "title": "自治等級",
@@ -1185,7 +1200,10 @@
       "high": "高",
       "medium": "中",
       "low": "低"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} 位成員 · 各用設定",
+    "memberRoutesTitle": "成員引擎設定",
+    "manageGroupRoutes": "前往設定"
   },
   "ide": {
     "conflictNotice": "檔案在磁碟上已被外部修改。您的本機草稿已完整保留 — 可重新載入或再次儲存覆寫。",
@@ -1252,7 +1270,10 @@
       "info": "提示",
       "medium": "關注",
       "high": "高優"
-    }
+    },
+    "toolPermissionTitle": "工具權限審批",
+    "recoveryReviewTitle": "中斷復原核查",
+    "externalWriteReconciliationSummary": "外部寫入操作結果待人工核對與解鎖"
   },
   "permission": {
     "title": "工作階段權限模式",

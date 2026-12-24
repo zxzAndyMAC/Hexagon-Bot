@@ -19,6 +19,7 @@ export {
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024 // 20 MiB
 export const MAX_IMAGES_PER_MESSAGE = 10
 export const MAX_FILE_BYTES = 10 * 1024 * 1024 // 10 MiB (unified contract document cap)
+export const MAX_TEXT_DOCUMENT_BYTES = 128 * 1024 // 128 KiB (D77 v1.1 non-PDF text/code attachment per-file & cumulative per-turn cap)
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024 // 2 MiB
 export const MAX_TEXT_PREVIEW_BYTES = 200 * 1024 // 200 KiB
 export const MAX_FOLDER_FILES = 500
@@ -122,6 +123,11 @@ export function isImageFile(file: Pick<File, 'name' | 'type'>): boolean {
   const mime = (file.type || '').toLowerCase()
   if (mime.startsWith('image/')) return true
   return IMAGE_EXTENSIONS.has(getFileExtension(file.name))
+}
+
+export function isPdfFile(file: Pick<File, 'name' | 'type'>): boolean {
+  const mime = (file.type || '').toLowerCase()
+  return mime === 'application/pdf' || getFileExtension(file.name) === 'pdf'
 }
 
 export function isTextOrCodeFile(file: Pick<File, 'name' | 'type'>): boolean {
@@ -399,6 +405,7 @@ export type SkipReason =
   | 'empty_file'
   | 'image_too_large'
   | 'file_too_large'
+  | 'text_file_too_large'
   | 'max_images'
   | 'max_total'
   | 'duplicate'
@@ -407,6 +414,8 @@ export interface SkippedAttachment {
   name: string
   reason: SkipReason
   sizeBytes?: number
+  maxBytes?: number
+  cumulative?: boolean
 }
 
 export interface ProcessedAttachmentsResult {
@@ -441,6 +450,12 @@ export async function processIncomingAttachments(
 
   let totalCount = existingAttachments.length
   let imageCount = existingAttachments.filter((a) => a.kind === 'image').length
+  let textDocBytes = existingAttachments.reduce((sum, a) => {
+    if (a.kind !== 'file') return sum
+    const fileMeta = { name: a.fileName ?? a.label, type: a.mimeType ?? '' }
+    if (isPdfFile(fileMeta) || !isTextOrCodeFile(fileMeta)) return sum
+    return sum + (a.sizeBytes ?? 0)
+  }, 0)
 
   const existingFileKeys = new Set<string>()
   const existingFolderKeys = new Set<string>()
@@ -542,8 +557,32 @@ export async function processIncomingAttachments(
       continue
     }
 
+    const isNonPdfTextDoc = !isPdfFile(file) && isTextOrCodeFile(file)
+    if (isNonPdfTextDoc) {
+      if (file.size > MAX_TEXT_DOCUMENT_BYTES) {
+        skipped.push({
+          name: file.name,
+          reason: 'text_file_too_large',
+          sizeBytes: file.size,
+          maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+          cumulative: false,
+        })
+        continue
+      }
+      if (textDocBytes + file.size > MAX_TEXT_DOCUMENT_BYTES) {
+        skipped.push({
+          name: file.name,
+          reason: 'text_file_too_large',
+          sizeBytes: textDocBytes + file.size,
+          maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+          cumulative: true,
+        })
+        continue
+      }
+    }
+
     if (file.size > MAX_FILE_BYTES) {
-      skipped.push({ name: file.name, reason: 'file_too_large', sizeBytes: file.size })
+      skipped.push({ name: file.name, reason: 'file_too_large', sizeBytes: file.size, maxBytes: MAX_FILE_BYTES })
       continue
     }
     if (totalCount >= MAX_TOTAL_ATTACHMENTS) {
@@ -581,6 +620,7 @@ export async function processIncomingAttachments(
       virtualPath: `attached/${file.name}`,
     })
     existingFileKeys.add(fileKey)
+    if (isNonPdfTextDoc) textDocBytes += file.size
     totalCount += 1
   }
 

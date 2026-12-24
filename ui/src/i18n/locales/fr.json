@@ -282,8 +282,10 @@
       "actionPickWorkspace": "Choisir un dossier local",
       "transientTitle": "{{model}} est temporairement indisponible",
       "transientDesc": "Réessayez dans un instant ou basculez vers un autre moteur prêt.",
-      "actionSwitchEngine": "Changer de moteur"
-    }
+      "actionSwitchEngine": "Changer de moteur",
+      "actionOpenProviders": "Fournisseurs de modèles"
+    },
+    "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de texte intégré de {{max}}. Raccourcissez le texte ou envoyez-le en pièce jointe."
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "Raccourcis clavier",
     "tabPermissions": "Permissions et confidentialité",
     "unlimitedPlaceholder": "Illimité",
-    "tabStorage": "Stockage & Mémoire"
+    "tabStorage": "Stockage & Mémoire",
+    "nativeExecModeTitle": "Mode de sécurité d’exécution",
+    "nativeExecModeSubtitle": "Politique de connexion imposée par le système pour les moteurs CLI locaux.",
+    "nativeExecModeLockedBadge": "Verrouillé par le système · Lecture seule",
+    "nativeExecModeDirectTitle": "Connexion locale directe (Tier 2)",
+    "nativeExecModeDirectDesc": "Les moteurs CLI locaux se connectent directement via votre connexion officielle locale. Ce mode est verrouillé au niveau du système pour protéger la sécurité du compte.",
+    "nativeExecModeApiGuide": "Si vous avez besoin d’un routage exclusivement API, configurez et sélectionnez un modèle API direct dans Fournisseurs de modèles."
   },
   "debugLogs": {
     "title": "Journaux de débogage",
@@ -961,7 +969,9 @@
     "errorRollback": "Échec au démarrage ; retour sûr vers v{{version}}.",
     "downloadAgain": "Retélécharger",
     "exportDiagnostics": "Exporter diagnostic",
-    "technicalDetails": "Détails techniques"
+    "technicalDetails": "Détails techniques",
+    "allUpToDateToast": "Tous les moteurs sont à jour.",
+    "checkedAtShort": "Vérifié · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "Cette copie de travail principale est protégée et ne peut pas être récupérée. Choisissez plutôt un arbre géré.",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "Les versions de l’application et du service local ne correspondent pas. Redémarrez Hexagon.",
     "invalidFrame": "Message invalide reçu du service local. Veuillez réessayer.",
     "unsupported": "Cette opération n’est pas prise en charge dans le mode actuel.",
-    "internal": "Une erreur s’est produite lors du traitement de cette requête. Veuillez réessayer."
+    "internal": "Une erreur s’est produite lors du traitement de cette requête. Veuillez réessayer.",
+    "validationFailedHint": "Vérifiez que le texte intégré du message ne dépasse pas 16 KiB et que le total des pièces jointes texte ne dépasse pas 128 KiB, puis réessayez.",
+    "noReadyHiringEngineTitle": "Aucun moteur prêt disponible pour le recrutement",
+    "noReadyHiringEngineDesc": "Connectez-vous à un moteur CLI local dans Moteurs et usage ou configurez un fournisseur de modèles HTTP dans les Paramètres."
   },
   "attachments": {
     "clickPreviewIde": "Cliquer pour prévisualiser dans l’IDE",
@@ -1006,7 +1019,9 @@
     "directPickTooltip": "Joindre des fichiers (≤10 Mio docs, ≤20 Mio images ; Maj+clic pour dossier)",
     "rejectedSingle": "Pièce jointe ignorée ({{code}})",
     "sessionRequired": "Sélectionnez ou créez une session avant de joindre des fichiers",
-    "stagingInProgress": "Préparation des pièces jointes…"
+    "stagingInProgress": "Préparation des pièces jointes…",
+    "textFileTooLargeNotice": "{{name}} ignoré ({{size}}) : chaque pièce jointe texte ou code ne doit pas dépasser {{max}}.",
+    "textFilesCumulativeTooLargeNotice": "{{name}} ignoré : le total des pièces jointes texte et code ({{size}}) dépasse la limite cumulée de {{max}} par tour."
   },
   "autonomy": {
     "title": "Niveau d’autonomie",
@@ -1185,7 +1200,10 @@
       "high": "Haute",
       "medium": "Moyenne",
       "low": "Basse"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} membres · routes dédiées",
+    "memberRoutesTitle": "Routes moteur des membres",
+    "manageGroupRoutes": "Configurer"
   },
   "ide": {
     "conflictNotice": "Le fichier a changé sur le disque. Vos modifications locales sont conservées — rechargez ou réenregistrez.",
@@ -1252,7 +1270,10 @@
       "info": "Info",
       "medium": "Attention",
       "high": "Urgent"
-    }
+    },
+    "toolPermissionTitle": "Autorisation d’outil",
+    "recoveryReviewTitle": "Vérification de reprise",
+    "externalWriteReconciliationSummary": "Une écriture externe nécessite une vérification manuelle"
   },
   "permission": {
     "title": "Mode d’autorisation",

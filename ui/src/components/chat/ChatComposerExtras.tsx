@@ -5,9 +5,23 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
-import { Check, ChevronDown, Reply, Shield, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
-import type { Bot, ReplyReference } from '@hexagon/protocol-ts'
-import type { GroupReplyTarget, PermissionMode } from '@/store'
+import { Check, ChevronDown, Cpu, ExternalLink, Reply, Shield, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
+import type {
+  AgentBackendStatus,
+  Bot,
+  FallbackChain,
+  Group,
+  GroupRoutingMode,
+  ReplyReference,
+} from '@hexagon/protocol-ts'
+import { useAppStore, type GroupReplyTarget, type PermissionMode } from '@/store'
+import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
+import {
+  formatEffortCapsuleLabel,
+  resolveAuthoritativeDefaultEffort,
+  resolveVendorReasoning,
+  toDaemonWireEffort,
+} from '@/lib/vendorReasoning'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 
 const PERMISSION_MODES: { id: PermissionMode; labelKey: string; descKey: string }[] = [
@@ -176,10 +190,12 @@ export function PermissionShieldControl({
 export function GroupReplyTargetControl({
   members,
   target,
+  routingMode = null,
   onChange,
 }: {
   members: Bot[]
   target: GroupReplyTarget
+  routingMode?: GroupRoutingMode | null
   onChange: (target: GroupReplyTarget) => void
 }) {
   const { t } = useTranslation()
@@ -214,9 +230,18 @@ export function GroupReplyTargetControl({
     }
   }, [open])
 
+  const defaultModeLabel = (() => {
+    if (routingMode?.kind === 'mention_only') return t('bots.groupRoutingMention')
+    if (routingMode?.kind === 'lead_bot') {
+      const leadName = members.find((m) => m.bot_id === routingMode.lead_bot_id)?.display_name
+      return leadName ? `${t('bots.groupRoutingLead')} · ${leadName}` : t('bots.groupRoutingLead')
+    }
+    return t('bots.groupRoutingSmart')
+  })()
+
   const label =
     target.mode === 'smart'
-      ? t('group.targetSmart')
+      ? defaultModeLabel
       : target.mode === 'all'
         ? t('group.targetAll')
         : `@${members.find((m) => m.bot_id === target.botId)?.display_name ?? target.botId}`
@@ -227,6 +252,8 @@ export function GroupReplyTargetControl({
         ref={triggerRef}
         type="button"
         data-group-reply-target-btn
+        data-group-routing-mode={routingMode?.kind ?? 'smart_route'}
+        title={label}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
@@ -238,7 +265,7 @@ export function GroupReplyTargetControl({
         ].join(' ')}
       >
         <Users className="size-3 shrink-0" />
-        <span className="max-w-[116px] truncate">{label}</span>
+        <span className="max-w-[136px] truncate">{label}</span>
         <ChevronDown className="size-3 shrink-0 text-ink-3" />
       </button>
 
@@ -263,12 +290,12 @@ export function GroupReplyTargetControl({
                 setOpen(false)
               }}
               className={[
-                'flex w-full cursor-pointer items-center justify-between rounded-[7px] px-2 py-1.5 text-[12px]',
+                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-[12px]',
                 target.mode === 'smart' ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
               ].join(' ')}
             >
-              <span>{t('group.targetSmart')}</span>
-              {target.mode === 'smart' && <Check className="size-3.5 text-ink" />}
+              <span className="truncate">{defaultModeLabel}</span>
+              {target.mode === 'smart' && <Check className="size-3.5 shrink-0 text-ink" />}
             </button>
             <button
               type="button"
@@ -311,6 +338,179 @@ export function GroupReplyTargetControl({
                 </button>
               )
             })}
+          </div>,
+          document.body,
+        )}
+    </div>
+  )
+}
+
+export function GroupMemberRoutesCapsule({
+  group,
+  members,
+  backends,
+  fallbackChains,
+  strictAppliedEffort,
+}: {
+  group: Group
+  members: Bot[]
+  backends: AgentBackendStatus[]
+  fallbackChains: FallbackChain[]
+  strictAppliedEffort: boolean
+}) {
+  const { t } = useTranslation()
+  const selectBot = useAppStore((s) => s.selectBot)
+  const selectGroup = useAppStore((s) => s.selectGroup)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState<CSSProperties | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const popRef = useRef<HTMLDivElement | null>(null)
+
+  useLayoutEffect(() => {
+    if (!open) return
+    const update = () => setPos(computeUpwardPopoverStyle(triggerRef.current, 320))
+    update()
+    window.addEventListener('resize', update)
+    return () => window.removeEventListener('resize', update)
+  }, [open])
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: MouseEvent) => {
+      const node = e.target as Node
+      if (triggerRef.current?.contains(node) || popRef.current?.contains(node)) return
+      setOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [open])
+
+  const summaryLabel = t('group.perBotRoutesCapsule', { count: members.length })
+
+  return (
+    <div className="relative">
+      <button
+        ref={triggerRef}
+        type="button"
+        data-group-routes-capsule
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={summaryLabel}
+        onClick={() => setOpen((v) => !v)}
+        className={[
+          'hx-focus inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11.5px] transition-colors',
+          open
+            ? 'bg-hover-2 font-medium text-ink ring-1 ring-line-strong'
+            : 'bg-canvas/75 text-ink-2 hover:bg-hover-2 hover:text-ink',
+        ].join(' ')}
+      >
+        <Cpu className="size-3 shrink-0 text-ink-3" />
+        <span className="max-w-[180px] truncate">{summaryLabel}</span>
+        <ChevronDown className="size-3 shrink-0 text-ink-3" />
+      </button>
+
+      {open &&
+        pos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popRef}
+            style={pos}
+            role="dialog"
+            aria-label={t('group.memberRoutesTitle')}
+            data-slot="group-routes-popover"
+            className="hx-reveal z-[80] max-h-[calc(100vh-24px)] overflow-y-auto rounded-[var(--r-card)] bg-surface p-2 shadow-[var(--shadow-overlay)] ring-1 ring-line"
+          >
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-semibold text-ink-2">
+                {t('group.memberRoutesTitle')}
+              </span>
+              <button
+                type="button"
+                data-group-routes-open-group
+                onClick={() => {
+                  selectGroup(group.group_id)
+                  setActiveView('bots')
+                  setOpen(false)
+                }}
+                className="hx-focus inline-flex cursor-pointer items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11px] font-medium text-accent-ink hover:bg-hover"
+              >
+                <span>{t('group.manageGroupRoutes')}</span>
+                <ExternalLink className="size-3" />
+              </button>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              {members.map((member) => {
+                const chain = fallbackChains.find((c) => c.chain_id === member.fallback_chain_id)
+                const slot0 = chain?.slots[0]
+                let backendId = slot0?.backend_id ?? ''
+                let modelId = slot0?.model_id ?? ''
+                let effortLabel: string | null = null
+
+                if (strictAppliedEffort) {
+                  if (!backendId) backendId = backends[0]?.backend_id ?? ''
+                  const backend = backends.find((b) => b.backend_id === backendId)
+                  if (!modelId) modelId = backend?.available_models[0] ?? 'default'
+                  const desc = backend?.model_descriptors?.find((m) => m.id === modelId) ?? { id: modelId }
+                  const spec = resolveVendorReasoning(desc, backendId, backend?.brand_key, {
+                    strictAuthoritative: true,
+                  })
+                  const resolvedEffort =
+                    slot0?.effort != null
+                      ? toDaemonWireEffort(desc, slot0.effort)
+                      : resolveAuthoritativeDefaultEffort(desc)
+                  effortLabel = formatEffortCapsuleLabel(spec, resolvedEffort, false)
+                } else {
+                  const eff = resolveEffectiveBotRoute(member, fallbackChains, backends)
+                  backendId = eff.backendId
+                  modelId = eff.modelId
+                  const backend = backends.find((b) => b.backend_id === backendId)
+                  const desc = backend?.model_descriptors?.find((m) => m.id === modelId) ?? { id: modelId }
+                  const spec = resolveVendorReasoning(desc, backendId, backend?.brand_key)
+                  effortLabel = formatEffortCapsuleLabel(spec, eff.effort, false)
+                }
+
+                const backend = backends.find((b) => b.backend_id === backendId)
+                const backendLabel = backend?.display_name ?? backendId
+                const modelDesc = backend?.model_descriptors?.find((m) => m.id === modelId)
+                const modelLabel = modelDesc?.display_name || modelId
+                const routeParts = [backendLabel, modelLabel, effortLabel].filter(Boolean).join(' · ')
+
+                return (
+                  <button
+                    key={member.bot_id}
+                    type="button"
+                    data-group-route-member={member.bot_id}
+                    onClick={() => {
+                      selectBot(member.bot_id)
+                      setActiveView('bots')
+                      setOpen(false)
+                    }}
+                    className="hx-focus flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] bg-inset/70 px-2 py-1.5 text-left transition-colors hover:bg-hover"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12px] font-medium text-ink">{member.display_name}</div>
+                      <div
+                        data-group-route-summary={member.bot_id}
+                        className="truncate font-mono text-[11px] text-ink-3"
+                      >
+                        {routeParts}
+                      </div>
+                    </div>
+                    <ExternalLink className="size-3 shrink-0 text-ink-3" />
+                  </button>
+                )
+              })}
+            </div>
           </div>,
           document.body,
         )}

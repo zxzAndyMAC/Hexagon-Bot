@@ -7,6 +7,7 @@ import type {
   ErrorCode,
   ErrorRecoveryAction,
   ProtocolError,
+  TimelineEntry,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 
@@ -44,6 +45,109 @@ export interface StructuredErrorModel {
 
 const BARE_ENUM_RE =
   /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|unsupported|invalid_frame|max_bot_hops_reached)$/i
+
+const BOT_PREFIX_RE = /^\[([^[\]\r\n]{1,64})\]\s+(.+)$/s
+
+const NO_READY_HIRING_ENGINE_RE = /no\s+ready\s+llm\s+engine\s+route\s+available/i
+
+export const NON_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
+  'unknown_side_effect_in_flight',
+  'conflict',
+  'secret_redaction_blocked',
+  'policy_hard_refusal',
+  'validation_failed',
+])
+
+export function isNonRetryableErrorCode(code?: string | null): boolean {
+  return Boolean(code && NON_RETRYABLE_ERROR_CODES.has(code))
+}
+
+export function extractBotPrefixFromNotice(message: string): {
+  botLabel: string | null
+  cleanMessage: string
+} {
+  const trimmed = message.trimStart()
+  const match = BOT_PREFIX_RE.exec(trimmed)
+  if (!match) return { botLabel: null, cleanMessage: message }
+  const label = match[1].trim()
+  if (!label || label.toUpperCase() === 'FYI') {
+    return { botLabel: null, cleanMessage: message }
+  }
+  return { botLabel: label, cleanMessage: match[2] }
+}
+
+export function shouldSuppressSystemNoticeEntry(params: {
+  entry: TimelineEntry
+  snapshotEntries: readonly TimelineEntry[] | undefined
+  activeSessionError:
+    | { turn_id?: string; bot_id?: string; error: { code?: string | null } }
+    | null
+    | undefined
+  botDisplayName?: (botId: string) => string
+}): boolean {
+  const { entry, snapshotEntries, activeSessionError, botDisplayName } = params
+  if (entry.kind.kind !== 'system_notice') return false
+  const code = entry.kind.code ?? null
+  const parsed = extractBotPrefixFromNotice(entry.kind.message)
+
+  let lastUserIdx = -1
+  if (snapshotEntries && snapshotEntries.length > 0) {
+    for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
+      if (snapshotEntries[i].kind.kind === 'user_message') {
+        lastUserIdx = i
+        break
+      }
+    }
+  }
+  const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
+  const isInTrailing = lastUserIdx >= 0 && trailing.some((e) => e.seq === entry.seq)
+
+  if (isInTrailing) {
+    const sameKey = trailing.filter((e) => {
+      if (e.kind.kind !== 'system_notice') return false
+      if ((e.kind.code ?? null) !== code) return false
+      const p = extractBotPrefixFromNotice(e.kind.message)
+      return p.botLabel === parsed.botLabel && p.cleanMessage.trim() === parsed.cleanMessage.trim()
+    })
+    if (sameKey.length > 1 && sameKey[sameKey.length - 1].seq !== entry.seq) {
+      return true
+    }
+  }
+
+  if (code && activeSessionError?.error.code === code) {
+    const hasCompletedUnrelatedAnswer = trailing.some(
+      (e) =>
+        e.kind.kind === 'assistant_message' &&
+        e.kind.turn_id !== activeSessionError.turn_id &&
+        (code !== 'unknown_side_effect_in_flight' ||
+          !activeSessionError.bot_id ||
+          e.kind.bot_id === activeSessionError.bot_id) &&
+        !e.kind.tool_receipts.some((r) => r.status === 'outcome_unknown'),
+    )
+    const activeBotLabel = activeSessionError.bot_id
+      ? (botDisplayName?.(activeSessionError.bot_id) ?? activeSessionError.bot_id)
+      : null
+    if (parsed.botLabel && activeBotLabel && parsed.botLabel !== activeBotLabel) {
+      return false
+    }
+    const matchingTrailing = trailing.filter((e) => {
+      if (e.kind.kind !== 'system_notice' || e.kind.code !== code) return false
+      if (!activeBotLabel) return true
+      const p = extractBotPrefixFromNotice(e.kind.message)
+      return !p.botLabel || p.botLabel === activeBotLabel
+    })
+    const latestMatching = matchingTrailing[matchingTrailing.length - 1]
+    if (
+      !snapshotEntries ||
+      snapshotEntries.length === 0 ||
+      (isInTrailing && !hasCompletedUnrelatedAnswer && latestMatching?.seq === entry.seq)
+    ) {
+      return true
+    }
+  }
+
+  return false
+}
 
 function lookupEngineLabel(
   rawId: string | null | undefined,
@@ -166,6 +270,24 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (NO_READY_HIRING_ENGINE_RE.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.noReadyHiringEngineTitle'),
+      reason: i18n.t('errors.noReadyHiringEngineDesc'),
+      primaryAction: {
+        kind: 'open_engines_usage',
+        label: i18n.t('chat.structuredErrors.actionCheckEngines'),
+      },
+      secondaryAction: {
+        kind: 'open_providers_settings',
+        label: i18n.t('chat.structuredErrors.actionOpenProviders'),
+      },
+      rawCode: code ?? 'backend_unavailable',
+      rawDetails,
+    }
+  }
+
   const transientMatch = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(combined)
   if (
     action?.kind === 'switch_backend' ||
@@ -187,6 +309,20 @@ export function parseStructuredChatError(input: {
         label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
       },
       rawCode: code ?? 'backend_unavailable',
+      rawDetails,
+    }
+  }
+
+  if (code === 'validation_failed') {
+    const localizedTitle = i18n.t('errors.validationFailed')
+    const hasHumanDetail = Boolean(message && !BARE_ENUM_RE.test(message) && message !== localizedTitle)
+    return {
+      category: 'generic',
+      title: localizedTitle,
+      reason: hasHumanDetail ? message : i18n.t('errors.validationFailedHint'),
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code,
       rawDetails,
     }
   }
@@ -218,6 +354,14 @@ export function parseStructuredChatError(input: {
     primaryAction = {
       kind: 'open_permissions_settings',
       label: i18n.t('chat.errorRequestPermission'),
+    }
+  }
+
+  if (!primaryAction && code === 'unknown_side_effect_in_flight') {
+    primaryAction = {
+      kind: 'inspect_unknown_side_effect',
+      label: i18n.t('chat.errorInspectUnknown'),
+      turnId: undefined,
     }
   }
 
@@ -261,6 +405,10 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('chat.structuredErrors.transientTitle', {
       model: lookupModelLabel(m?.[2], m?.[1]),
     })
+  }
+
+  if (NO_READY_HIRING_ENGINE_RE.test(raw)) {
+    return i18n.t('errors.noReadyHiringEngineTitle')
   }
 
   // Specific actionable patterns (checked before generic code fallbacks, while NEVER

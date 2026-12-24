@@ -282,8 +282,10 @@
       "actionPickWorkspace": "Escolher pasta local",
       "transientTitle": "{{model}} está temporariamente indisponível",
       "transientDesc": "Tente novamente em instantes ou troque para outro motor pronto.",
-      "actionSwitchEngine": "Trocar motor"
-    }
+      "actionSwitchEngine": "Trocar motor",
+      "actionOpenProviders": "Provedores de modelos"
+    },
+    "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de texto inline de {{max}}. Encurte o texto ou envie como anexo de arquivo."
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "Atalhos de teclado",
     "tabPermissions": "Permissões e privacidade",
     "unlimitedPlaceholder": "Ilimitado",
-    "tabStorage": "Armazenamento"
+    "tabStorage": "Armazenamento",
+    "nativeExecModeTitle": "Modo de segurança de execução",
+    "nativeExecModeSubtitle": "Política de conexão imposta pelo sistema para motores CLI locais.",
+    "nativeExecModeLockedBadge": "Bloqueado pelo sistema · Somente leitura",
+    "nativeExecModeDirectTitle": "Login local direto (Tier 2)",
+    "nativeExecModeDirectDesc": "Os motores CLI locais conectam-se diretamente usando seu login oficial local. Este modo é bloqueado no nível do sistema para proteger a segurança da conta.",
+    "nativeExecModeApiGuide": "Se precisar de roteamento puramente por API, configure e selecione um modelo de API direta em Provedores de modelos."
   },
   "debugLogs": {
     "title": "Logs de depuração",
@@ -961,7 +969,9 @@
     "errorRollback": "Falha ao iniciar; revertido com segurança para v{{version}}.",
     "downloadAgain": "Baixar novamente",
     "exportDiagnostics": "Exportar diagnóstico",
-    "technicalDetails": "Detalhes técnicos"
+    "technicalDetails": "Detalhes técnicos",
+    "allUpToDateToast": "Todos os motores estão atualizados.",
+    "checkedAtShort": "Verificado · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "Este checkout principal está protegido e não pode ser recuperado. Selecione uma ramificação de worktree gerenciada.",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "As versões do aplicativo e do serviço local não coincidem. Reinicie o Hexagon.",
     "invalidFrame": "Mensagem inválida recebida do serviço local. Tente novamente.",
     "unsupported": "Esta operação não é suportada no modo atual.",
-    "internal": "Ocorreu um erro ao concluir esta solicitação. Tente novamente."
+    "internal": "Ocorreu um erro ao concluir esta solicitação. Tente novamente.",
+    "validationFailedHint": "Verifique se o texto inline da mensagem tem até 16 KiB e os anexos de texto acumulados têm até 128 KiB e tente novamente.",
+    "noReadyHiringEngineTitle": "Nenhum motor pronto disponível para contratação",
+    "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1006,7 +1019,9 @@
     "directPickTooltip": "Anexar arquivos (≤10 MiB docs, ≤20 MiB imagens; Shift+clique para pasta)",
     "rejectedSingle": "Anexo ignorado ({{code}})",
     "sessionRequired": "Selecione ou crie uma sessão antes de anexar arquivos",
-    "stagingInProgress": "Preparando anexos…"
+    "stagingInProgress": "Preparando anexos…",
+    "textFileTooLargeNotice": "{{name}} ignorado ({{size}}): cada anexo de texto ou código deve ter no máximo {{max}}.",
+    "textFilesCumulativeTooLargeNotice": "{{name}} ignorado: o total de anexos de texto e código ({{size}}) excede o limite acumulado de {{max}} por turno."
   },
   "autonomy": {
     "title": "Nível de autonomia",
@@ -1185,7 +1200,10 @@
       "high": "Alta",
       "medium": "Média",
       "low": "Baixa"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} membros · rotas próprias",
+    "memberRoutesTitle": "Rotas de motor dos membros",
+    "manageGroupRoutes": "Configurar"
   },
   "ide": {
     "conflictNotice": "O arquivo mudou no disco. Suas edições locais foram preservadas — recarregue ou salve novamente.",
@@ -1252,7 +1270,10 @@
       "info": "Info",
       "medium": "Atenção",
       "high": "Urgente"
-    }
+    },
+    "toolPermissionTitle": "Permissão de ferramenta",
+    "recoveryReviewTitle": "Revisão de recuperação",
+    "externalWriteReconciliationSummary": "Uma escrita externa requer reconciliação manual"
   },
   "permission": {
     "title": "Modo de permissão",

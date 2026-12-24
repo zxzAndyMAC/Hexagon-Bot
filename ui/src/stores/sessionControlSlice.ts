@@ -18,6 +18,7 @@ import {
   type HexClient,
 } from '@/transport'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
+import type { WorkbenchIdeExtensions } from './workbenchSlice'
 
 /** Binds frozen R5 desktop push events (`hex://navigate`, `hex://attachments`, `hex://media-batch-started`). */
 export function bindDesktopClientEventHandlers<T extends W3Slice & W3SliceHost>(
@@ -460,7 +461,12 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
     },
 
     detachWorkspace: async (sessionId: SessionId) => {
-      const { client } = get()
+      const state = get()
+      const { client } = state
+      const prevWs =
+        state.snapshots[sessionId]?.summary.workspace ??
+        state.sessions.find((s) => s.session_id === sessionId)?.workspace
+      const prevScopeId = prevWs && prevWs.kind !== 'unbound' ? prevWs.scope_id : null
       try {
         const res = await client.command({ op: 'detach_workspace', session_id: sessionId })
         if (res.op === 'workspace_updated') {
@@ -470,6 +476,9 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
               snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
             }) as Partial<T>)
+          }
+          if (prevScopeId) {
+            ;(get() as T & Partial<WorkbenchIdeExtensions>).clearWorkspaceWorkbenchState?.(prevScopeId, [sessionId])
           }
           get().invalidateWorkspacePolicy(sessionId)
         }

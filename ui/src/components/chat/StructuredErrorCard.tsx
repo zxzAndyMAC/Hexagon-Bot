@@ -10,6 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 export interface StructuredErrorCardProps {
   model: StructuredErrorModel
   slotName?: string
+  botLabel?: string | null
   canRetryTurn?: boolean
   canResendDraft?: boolean
   retrying?: boolean
@@ -20,7 +21,7 @@ export interface StructuredErrorCardProps {
 }
 
 export function StructuredErrorCard({
-  model, slotName = 'structured-error-card', canRetryTurn = false, canResendDraft = false,
+  model, slotName = 'structured-error-card', botLabel = null, canRetryTurn = false, canResendDraft = false,
   retrying = false, onAction, onRetryTurn, onResendDraft, className,
 }: StructuredErrorCardProps) {
   const { t } = useTranslation()
@@ -66,7 +67,14 @@ export function StructuredErrorCard({
       <div className="flex items-start gap-2">
         <AlertCircle className="mt-0.5 size-4 shrink-0 text-red" aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold leading-snug text-ink" data-structured-error-title>{model.title}</div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="text-[13px] font-semibold leading-snug text-ink" data-structured-error-title>{model.title}</div>
+            {botLabel && (
+              <span data-structured-error-bot className="hx-role-pill shrink-0">
+                {botLabel}
+              </span>
+            )}
+          </div>
           {model.reason && (
             <p className="mt-1 mb-0 text-[12px] leading-relaxed text-ink-2" data-structured-error-reason>{model.reason}</p>
           )}

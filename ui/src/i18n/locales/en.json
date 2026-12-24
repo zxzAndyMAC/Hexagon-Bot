@@ -282,8 +282,10 @@
       "actionPickWorkspace": "Choose local directory",
       "transientTitle": "{{model}} is temporarily unavailable",
       "transientDesc": "Retry this turn in a moment or switch to another ready engine.",
-      "actionSwitchEngine": "Switch engine"
-    }
+      "actionSwitchEngine": "Switch engine",
+      "actionOpenProviders": "Model Providers"
+    },
+    "messageTooLargeNotice": "Message is {{size}}, exceeding the {{max}} inline text limit. Shorten the text or send it as a file attachment instead."
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "Keyboard Shortcuts",
     "tabPermissions": "Permissions & Privacy",
     "unlimitedPlaceholder": "Unlimited",
-    "tabStorage": "Storage & Memory"
+    "tabStorage": "Storage & Memory",
+    "nativeExecModeTitle": "Execution Security Mode",
+    "nativeExecModeSubtitle": "System-enforced connection policy for local CLI engines.",
+    "nativeExecModeLockedBadge": "System-locked · Read-only",
+    "nativeExecModeDirectTitle": "Local Login Direct (Tier 2)",
+    "nativeExecModeDirectDesc": "Local CLI engines connect directly using your official local sign-in. This mode is locked at the system level to protect account safety.",
+    "nativeExecModeApiGuide": "If you need pure API routing, configure and select a direct API model in Model Providers."
   },
   "debugLogs": {
     "title": "Debug Logging",
@@ -961,7 +969,9 @@
     "errorRollback": "Startup failed; rolled back safely to v{{version}}.",
     "downloadAgain": "Download again",
     "exportDiagnostics": "Export Diagnostics",
-    "technicalDetails": "Technical details"
+    "technicalDetails": "Technical details",
+    "allUpToDateToast": "All engines are up to date.",
+    "checkedAtShort": "Checked · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "This primary working checkout is protected and cannot be reclaimed. Select a managed worktree branch instead.",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "Desktop app and local service versions do not match. Please restart Hexagon.",
     "invalidFrame": "Received an invalid message from the local service. Please try again.",
     "unsupported": "This operation is not supported in the current mode.",
-    "internal": "Something went wrong while completing this request. Please try again."
+    "internal": "Something went wrong while completing this request. Please try again.",
+    "validationFailedHint": "Check that inline message text is within 16 KiB and cumulative text attachments are within 128 KiB, then try again.",
+    "noReadyHiringEngineTitle": "No ready engine available for hiring",
+    "noReadyHiringEngineDesc": "Sign in to a local CLI engine in Engines & Usage or configure an HTTP model provider in Settings."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1006,7 +1019,9 @@
     "directPickTooltip": "Attach files (≤10 MiB docs, ≤20 MiB images; Shift+click for folder)",
     "rejectedSingle": "Attachment skipped ({{code}})",
     "sessionRequired": "Select or create a session before attaching files",
-    "stagingInProgress": "Staging attachments…"
+    "stagingInProgress": "Staging attachments…",
+    "textFileTooLargeNotice": "Skipped {{name}} ({{size}}): each text or code attachment must be {{max}} or smaller.",
+    "textFilesCumulativeTooLargeNotice": "Skipped {{name}}: total text and code attachments ({{size}}) exceed the {{max}} cumulative per-turn limit."
   },
   "autonomy": {
     "title": "Autonomy Level",
@@ -1185,7 +1200,10 @@
       "high": "High",
       "medium": "Medium",
       "low": "Low"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} members · per-bot routes",
+    "memberRoutesTitle": "Member engine routes",
+    "manageGroupRoutes": "Configure"
   },
   "ide": {
     "conflictNotice": "File changed on disk since you opened it. Your local edits are preserved — reload or save again to overwrite.",
@@ -1252,7 +1270,10 @@
       "info": "Info",
       "medium": "Attention",
       "high": "Urgent"
-    }
+    },
+    "toolPermissionTitle": "Tool permission",
+    "recoveryReviewTitle": "Recovery review",
+    "externalWriteReconciliationSummary": "External write requires reconciliation"
   },
   "permission": {
     "title": "Session Permission Mode",

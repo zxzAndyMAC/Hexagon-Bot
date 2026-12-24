@@ -7,6 +7,7 @@ import { useAppStore } from '@/store'
 import { isComposingEvent } from '@/keymap'
 import { collectFromFileList, extractClipboardImages, type IncomingAttachmentCandidate } from '@/lib/attachments'
 import {
+  composeOutgoingMessage,
   expandSnippetIntoDraft,
   getPasteMetrics,
   isLikelyCodeSnippet,
@@ -17,6 +18,7 @@ import {
   type TextEditResult,
 } from '@/lib/markdownComposer'
 import { formatBytes } from '@/lib/formatBytes'
+import { toastError } from '@/toast'
 import { AttachmentCard } from './ChatMessageParts'
 import { ComposerAttachmentTray } from './ComposerAttachmentTray'
 import { ComposerQueueBar } from './ComposerQueueBar'
@@ -25,11 +27,72 @@ import { ComposerMentionPopover, ComposerPasteCapsules, ComposerPathPopover, typ
 import { ComposerSlashPopover } from './ComposerSlashPopover'
 import { ContextRingTrigger } from './ContextWindowPopover'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
-import { GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar } from './ChatComposerExtras'
+import { GroupMemberRoutesCapsule, GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar } from './ChatComposerExtras'
 import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule } from './ComposerVoiceBar'
 
 const COMPOSER_MIN_HEIGHT = 44
 const COMPOSER_MAX_HEIGHT = 220
+export const MAX_SEND_MESSAGE_TEXT_BYTES = 16 * 1024
+
+const utf8Encoder = new TextEncoder()
+const MENTION_LEFT_WORD_RE = /[A-Za-z0-9._-]/
+const MENTION_RIGHT_WORD_RE = /[A-Za-z0-9_-]/
+
+function hasMentionToken(text: string, displayName: string): boolean {
+  const trimmed = displayName.trim()
+  if (!text || trimmed.length === 0) return false
+  const token = `@${trimmed}`
+  let searchFrom = 0
+  while (searchFrom < text.length) {
+    const idx = text.indexOf(token, searchFrom)
+    if (idx < 0) return false
+    const end = idx + token.length
+    const prevChar = idx > 0 ? text[idx - 1] : ''
+    const nextChar = end < text.length ? text[end] : ''
+    const leftOk = idx === 0 || !MENTION_LEFT_WORD_RE.test(prevChar)
+    const rightOk = end === text.length || !MENTION_RIGHT_WORD_RE.test(nextChar)
+    if (leftOk && rightOk) return true
+    searchFrom = end
+  }
+  return false
+}
+
+function extractMentionedBotIds(text: string, pool: readonly Bot[]): BotId[] {
+  if (!text || pool.length === 0) return []
+  const sorted = [...pool]
+    .filter((b) => b.display_name.trim().length > 0)
+    .sort((a, b) => b.display_name.length - a.display_name.length)
+  const found: Array<{ index: number; botId: BotId }> = []
+  const claimed: Array<[number, number]> = []
+  const isClaimed = (start: number, end: number) =>
+    claimed.some(([s, e]) => start < e && end > s)
+
+  for (const bot of sorted) {
+    const token = `@${bot.display_name}`
+    let searchFrom = 0
+    while (searchFrom < text.length) {
+      const idx = text.indexOf(token, searchFrom)
+      if (idx < 0) break
+      const end = idx + token.length
+      const prevChar = idx > 0 ? text[idx - 1] : ''
+      const nextChar = end < text.length ? text[end] : ''
+      const leftOk = idx === 0 || !MENTION_LEFT_WORD_RE.test(prevChar)
+      const rightOk = end === text.length || !MENTION_RIGHT_WORD_RE.test(nextChar)
+      if (leftOk && rightOk && !isClaimed(idx, end)) {
+        found.push({ index: idx, botId: bot.bot_id })
+        claimed.push([idx, end])
+      }
+      searchFrom = end
+    }
+  }
+
+  found.sort((a, b) => a.index - b.index)
+  const ordered: BotId[] = []
+  for (const item of found) {
+    if (!ordered.includes(item.botId)) ordered.push(item.botId)
+  }
+  return ordered
+}
 
 export interface ChatComposerProps {
   sessionId: SessionId | null
@@ -40,6 +103,7 @@ export interface ChatComposerProps {
   observedWorkspacePaths: string[]
   activeGroup: Group | null
   activeGroupMembers: Bot[]
+  focusedGroupBot?: Bot | null
   activeBackend: AgentBackendStatus | null
   activeModel: string
   contextUsage?: ContextUsage | null
@@ -69,6 +133,7 @@ export function ChatComposer(props: ChatComposerProps) {
     observedWorkspacePaths,
     activeGroup,
     activeGroupMembers,
+    focusedGroupBot = null,
     activeBackend,
     activeModel,
     contextUsage,
@@ -86,6 +151,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const { t } = useTranslation()
   const bots = useAppStore((s) => s.bots)
   const backends = useAppStore((s) => s.backends)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
   const draft = useAppStore((s) => (sessionId ? s.draftsBySession[sessionId] ?? '' : ''))
   const pastedSnippets = useAppStore((s) => (sessionId ? s.pastedSnippetsBySession[sessionId] : undefined)) ?? []
   const attachments = useAppStore((s) => (sessionId ? s.attachmentsBySession[sessionId] : undefined)) ?? []
@@ -201,6 +267,18 @@ export function ChatComposer(props: ChatComposerProps) {
   const activeBotId: BotId | null = activeGroup ? null : directBotId
   const activeBot = activeBotId ? bots.find((b) => b.bot_id === activeBotId) ?? null : null
   const isReadOnlyBot = activeBot?.tool_permissions.kind === 'read_only'
+  const memberIdsKey = activeGroupMembers.map((m) => m.bot_id).join(',')
+  const composerContextKey = `${sessionId ?? ''}\0${activeGroup?.group_id ?? ''}\0${memberIdsKey}`
+  const [prevComposerContextKey, setPrevComposerContextKey] = useState(composerContextKey)
+  if (prevComposerContextKey !== composerContextKey) {
+    setPrevComposerContextKey(composerContextKey)
+    setSelectedMentions([])
+    setMentionQuery(null)
+    setPathQuery(null)
+    setSlashQuery(null)
+    setPopoverIndexState({ key: '', index: 0 })
+  }
+
   useEffect(() => {
     void refreshSlashCommands(workspaceScopeId, activeBotId)
   }, [workspaceScopeId, activeBotId, refreshSlashCommands])
@@ -230,8 +308,13 @@ export function ChatComposer(props: ChatComposerProps) {
     el.style.overflowY = measured > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden'
   }, [draft, sessionId, textareaRef])
 
+  const mentionPool = useMemo(
+    () => (activeGroup ? activeGroupMembers : activeBot ? [activeBot] : bots),
+    [activeGroup, activeGroupMembers, activeBot, bots],
+  )
+
   const filteredMentions = useMemo(() => {
-    const matched = bots.filter((b) => (mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery)))
+    const matched = mentionPool.filter((b) => (mentionQuery == null ? true : b.display_name.toLowerCase().includes(mentionQuery)))
     const recency = new Map(recentMentionIds.map((id, idx) => [id, idx]))
     return [...matched].sort((a, b) => {
       const ra = recency.get(a.bot_id)
@@ -241,7 +324,7 @@ export function ChatComposer(props: ChatComposerProps) {
       if (rb !== undefined) return 1
       return 0
     })
-  }, [bots, mentionQuery, recentMentionIds])
+  }, [mentionPool, mentionQuery, recentMentionIds])
 
   const recentMentionSplitIndex = useMemo(() => {
     if (recentMentionIds.length === 0) return -1
@@ -392,8 +475,29 @@ export function ChatComposer(props: ChatComposerProps) {
   }
 
   const submitSend = async () => {
+    const composedText =
+      pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
+    const byteLen = utf8Encoder.encode(composedText).byteLength
+    if (byteLen > MAX_SEND_MESSAGE_TEXT_BYTES) {
+      toastError(
+        t('chat.messageTooLargeNotice', {
+          size: formatBytes(byteLen),
+          max: '16 KiB',
+        }),
+      )
+      return
+    }
     dismissVoicePolish()
-    const mentions = [...selectedMentions]
+    const validBotById = new Map(mentionPool.map((b) => [b.bot_id, b]))
+    const parsedMentions = extractMentionedBotIds(composedText, mentionPool)
+    const retainedSelected = selectedMentions.filter((m) => {
+      const bot = validBotById.get(m)
+      return Boolean(bot && hasMentionToken(composedText, bot.display_name))
+    })
+    const mentions: BotId[] = []
+    for (const id of [...retainedSelected, ...parsedMentions]) {
+      if (!mentions.includes(id)) mentions.push(id)
+    }
     setSelectedMentions([])
     setMentionQuery(null)
     setPathQuery(null)
@@ -745,22 +849,34 @@ export function ChatComposer(props: ChatComposerProps) {
               <Plus className="size-3.5" />
             </button>
 
-            <UnifiedModelPickerPopover
-              sessionId={sessionId}
-              backends={backends}
-              activeBackend={activeBackend}
-              activeModel={activeModel}
-              liveTurnActive={liveTurnActive}
-              open={backendPopoverOpen}
-              onOpenChange={onBackendPopoverOpenChange}
-              onCloseAutoFocus={onPopoverCloseAutoFocus}
-              onSelect={onBackendSelect}
-            />
+            {activeGroup && !focusedGroupBot ? (
+              <GroupMemberRoutesCapsule
+                group={activeGroup}
+                members={activeGroupMembers}
+                backends={backends}
+                fallbackChains={fallbackChains}
+                strictAppliedEffort={isTauriMode}
+              />
+            ) : (
+              <UnifiedModelPickerPopover
+                sessionId={sessionId}
+                contextBotId={focusedGroupBot?.bot_id ?? null}
+                backends={backends}
+                activeBackend={activeBackend}
+                activeModel={activeModel}
+                liveTurnActive={liveTurnActive}
+                open={backendPopoverOpen}
+                onOpenChange={onBackendPopoverOpenChange}
+                onCloseAutoFocus={onPopoverCloseAutoFocus}
+                onSelect={onBackendSelect}
+              />
+            )}
 
             {activeGroup && sessionId && (
               <GroupReplyTargetControl
                 members={activeGroupMembers}
                 target={groupReplyTarget}
+                routingMode={activeGroup.policy.routing_mode}
                 onChange={(next) => setGroupReplyTarget(sessionId, next)}
               />
             )}
