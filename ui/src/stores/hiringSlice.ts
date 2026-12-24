@@ -2,7 +2,12 @@
 // Enforces: captured `client`, monotonic generation guards, single-flight locks,
 // StrictMode-safe `StreamTopic::Hiring` + `hex://voice-tts-state` cleanup, CAS persona updates,
 // stable `command_id` offer idempotency, and zero-residue teardown.
-import type { HiringId } from '@hexagon/protocol-ts'
+import type {
+  HiringId,
+  SpeechConfigView,
+  SpeechCredentialProvider,
+  SpeechProviderKeyEntry,
+} from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { makeStableOfferCommandId, normalizePersonaOverlay } from '@/lib/hiringHelpers'
 import { normalizeProtocolError, type StreamSubscriptionHandle } from '@/transport'
@@ -14,16 +19,68 @@ import {
   reduceHiringStreamEvent,
   reduceTurnAcceptedTtsState,
   reduceVoiceTtsStateEvent,
-  type HiringSlice,
+  type HiringSlice as BaseHiringSlice,
 } from './hiringSliceTypes'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
 export type {
   HiringEntryContext,
-  HiringSlice,
   HiringTtsPhase,
   HiringTtsUiState,
 } from './hiringSliceTypes'
+
+export type HiringSlice = BaseHiringSlice & {
+  speechDeletingProvider: SpeechCredentialProvider | null
+  deleteSpeechCredential: (provider: SpeechCredentialProvider) => Promise<boolean>
+}
+
+type SpeechConfigWithOptionalProviderKeys = SpeechConfigView & {
+  provider_key_states?: SpeechProviderKeyEntry[]
+}
+
+function mergeDeletedProviderKeyEntries(
+  existing: SpeechProviderKeyEntry[] | undefined,
+  incoming: SpeechProviderKeyEntry[] | undefined,
+  provider: SpeechCredentialProvider,
+): SpeechProviderKeyEntry[] | undefined {
+  const nextEntry: SpeechProviderKeyEntry =
+    incoming?.find((e) => e.provider === provider) ?? {
+      provider,
+      key_state: { kind: 'missing' },
+    }
+  if (!existing && !incoming) return undefined
+  const base = [...(existing ?? [])]
+  const idx = base.findIndex((e) => e.provider === provider)
+  if (idx >= 0) base[idx] = nextEntry
+  else base.push(nextEntry)
+  return base
+}
+
+function mergeDeletedSpeechCredentialConfig(
+  current: SpeechConfigView | null,
+  deletedConfig: SpeechConfigView,
+  provider: SpeechCredentialProvider,
+): SpeechConfigView {
+  if (!current) return deletedConfig
+  const curExt = current as SpeechConfigWithOptionalProviderKeys
+  const delExt = deletedConfig as SpeechConfigWithOptionalProviderKeys
+  const merged: SpeechConfigWithOptionalProviderKeys = {
+    ...current,
+    stt_provider_key_states: mergeDeletedProviderKeyEntries(
+      curExt.stt_provider_key_states,
+      delExt.stt_provider_key_states,
+      provider,
+    ),
+  }
+  if (curExt.provider_key_states !== undefined || delExt.provider_key_states !== undefined) {
+    merged.provider_key_states = mergeDeletedProviderKeyEntries(
+      curExt.provider_key_states,
+      delExt.provider_key_states,
+      provider,
+    )
+  }
+  return merged
+}
 
 export function createHiringSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
@@ -35,6 +92,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
   let speechSaveGen = 0
   let speechTestGen = 0
   let inFlightOp: string | null = null
+  const deletingSpeechProviders = new Set<SpeechCredentialProvider>()
   let hiringSub: StreamSubscriptionHandle | null = null
   let hiringSubId: HiringId | null = null
   let hiringSubClient: unknown = null
@@ -125,6 +183,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
 
   return {
     ...makeInitialHiringSliceData(),
+    speechDeletingProvider: null,
 
     refreshActiveHiringSession: async () => {
       const client = get().client
@@ -169,6 +228,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
         hiringSession: get().hiringSession,
         speechConfig: get().speechConfig,
         speechRouteTestResult: get().speechRouteTestResult,
+        speechDeletingProvider: get().speechDeletingProvider,
         dismissedHiringSuggestionsBySession: get().dismissedHiringSuggestionsBySession,
         hiringSubmitting: true,
       } as Partial<T>)
@@ -352,6 +412,17 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
             hiringPeerReviewOpen: false,
             hiringTtsState: { ...INITIAL_HIRING_TTS_STATE },
           } as Partial<T>)
+          if (get().client === client && epoch === hiringEpoch) {
+            const chainsRes = await client.query({ op: 'list_fallback_chains' }).catch(() => null)
+            if (
+              get().client === client &&
+              epoch === hiringEpoch &&
+              chainsRes &&
+              chainsRes.op === 'fallback_chain_list'
+            ) {
+              set({ fallbackChains: chainsRes.chains } as Partial<T>)
+            }
+          }
           return res.bot
         }
         set({ hiringSubmitting: false } as Partial<T>)
@@ -385,6 +456,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           ...makeInitialHiringSliceData(),
           speechConfig: get().speechConfig,
           speechRouteTestResult: get().speechRouteTestResult,
+          speechDeletingProvider: get().speechDeletingProvider,
           dismissedHiringSuggestionsBySession: get().dismissedHiringSuggestionsBySession,
         } as Partial<T>)
         return true
@@ -472,7 +544,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
     },
 
     enrollSpeechCredential: async (provider) => {
-      if (get().speechEnrollingProvider) return null
+      if (get().speechEnrollingProvider || deletingSpeechProviders.has(provider)) return null
       const client = get().client
       const epoch = hiringEpoch
       if (!client.enrollSpeechCredential) {
@@ -510,6 +582,47 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           if (pe.code !== 'user_cancelled') pushErr(pe)
         }
         return null
+      }
+    },
+
+    deleteSpeechCredential: async (provider) => {
+      if (deletingSpeechProviders.has(provider) || get().speechEnrollingProvider === provider) return false
+      const client = get().client
+      const epoch = hiringEpoch
+      const delGen = ++speechSaveGen
+      speechRefreshGen += 1
+      deletingSpeechProviders.add(provider)
+      set({ speechDeletingProvider: provider } as Partial<T>)
+      try {
+        const res = await client.command({ op: 'delete_speech_credential', provider })
+        if (get().client !== client || epoch !== hiringEpoch) return false
+        if (res.op === 'speech_credential_deleted') {
+          speechRefreshGen += 1
+          const concurrentSave = delGen !== speechSaveGen
+          const nextConfig = concurrentSave
+            ? mergeDeletedSpeechCredentialConfig(get().speechConfig, res.config, provider)
+            : res.config
+          set({
+            speechConfig: nextConfig,
+            speechRouteTestResult: null,
+          } as Partial<T>)
+          get().pushToast({ tone: 'ok', text: i18n.t('voice.credentialRemovedToast') })
+          if (concurrentSave) {
+            void get().refreshSpeechConfig()
+          }
+          await get().refreshSttModels().catch(() => [])
+          return true
+        }
+        return false
+      } catch (err) {
+        if (get().client === client && epoch === hiringEpoch) pushErr(err)
+        return false
+      } finally {
+        deletingSpeechProviders.delete(provider)
+        if (get().client === client && epoch === hiringEpoch) {
+          const next = deletingSpeechProviders.values().next().value ?? null
+          set({ speechDeletingProvider: next } as Partial<T>)
+        }
       }
     },
 
@@ -575,10 +688,14 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
       speechSaveGen += 1
       speechTestGen += 1
       inFlightOp = null
+      deletingSpeechProviders.clear()
       detachTtsListener()
       await detachHiringSub()
       await abortActiveDictationControl()
-      set(makeInitialHiringSliceData() as Partial<T>)
+      set({
+        ...makeInitialHiringSliceData(),
+        speechDeletingProvider: null,
+      } as Partial<T>)
     },
   }
 }

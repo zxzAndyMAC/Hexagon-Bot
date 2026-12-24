@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "Serviços configurados ({{count}})",
     "emptyConfigured": "Nenhum serviço configurado. Escolha um preset abaixo.",
-    "statusReady": "Pronto · {{ms}}ms · {{count}} modelos",
+    "statusReady": "Catálogo acessível · {{ms}}ms · {{count}} modelos",
     "statusFailed": "Falha na conexão",
     "statusLocalPending": "Local · Ativa no primeiro envio",
     "statusConfiguredUnverified": "Configurado · Não verificado",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "Rota de imagem ativa",
     "imageRouteUpdated": "Rota de geração de imagens atualizada",
     "setImageRouteBtn": "Definir para imagens",
-    "statusVerified": "Verificado · {{ms}}ms (até {{until}})",
-    "verifyMinimalBtn": "Verificar inferência (1-token)"
+    "statusVerified": "Inferência verificada · {{ms}}ms",
+    "verifyMinimalBtn": "Verificar inferência (1-token)",
+    "deleteInUseError": "Não é possível excluir este serviço enquanto ele ainda estiver referenciado por uma cadeia de fallback, rota em segundo plano ou rota de geração de imagens. Remova essas referências primeiro."
   },
   "quota": {
     "noAuthoritativeSamples": "Nenhuma janela de cota relatada ainda.",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "Usar original",
     "restorePolished": "Usar ajustado",
     "bridgeUnavailable": "Ponte nativa de voz indisponível.",
-    "enrollSpeechKeyHere": "Registrar credencial de voz"
+    "enrollSpeechKeyHere": "Registrar credencial de voz",
+    "removeCredential": "Remover chave",
+    "credentialRemovedToast": "Credencial de voz removida das Chaves"
   },
   "workbench": {
     "toggleRight": "Alternar painel direito",

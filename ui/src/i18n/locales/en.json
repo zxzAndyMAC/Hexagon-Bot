@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "Configured Services ({{count}})",
     "emptyConfigured": "No direct model services configured yet. Pick a preset below to add one.",
-    "statusReady": "Ready · {{ms}}ms · {{count}} models",
+    "statusReady": "Catalog reachable · {{ms}}ms · {{count}} models",
     "statusFailed": "Connection failed",
     "statusLocalPending": "Local · Activates on first send",
     "statusConfiguredUnverified": "Configured · Unverified",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "Image Gen Active",
     "imageRouteUpdated": "Image generation route updated",
     "setImageRouteBtn": "Set as Image Route",
-    "statusVerified": "Verified · {{ms}}ms (until {{until}})",
-    "verifyMinimalBtn": "Verify inference (1-token)"
+    "statusVerified": "Inference verified · {{ms}}ms",
+    "verifyMinimalBtn": "Verify inference (1-token)",
+    "deleteInUseError": "Cannot delete this service while it is still referenced by a fallback chain, background route, or image generation route. Remove those references first."
   },
   "quota": {
     "noAuthoritativeSamples": "No live quota windows reported yet.",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "Use raw",
     "restorePolished": "Use polished",
     "bridgeUnavailable": "Native voice capture bridge is unavailable.",
-    "enrollSpeechKeyHere": "Enroll speech credential"
+    "enrollSpeechKeyHere": "Enroll speech credential",
+    "removeCredential": "Remove key",
+    "credentialRemovedToast": "Speech credential removed from Keychain"
   },
   "workbench": {
     "toggleRight": "Toggle right workbench",

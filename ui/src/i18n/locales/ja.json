@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "設定済みサービス（{{count}}）",
     "emptyConfigured": "ダイレクトモデルサービスは未設定です。下のプリセットから追加できます。",
-    "statusReady": "利用可能 · {{ms}}ms · {{count}} モデル",
+    "statusReady": "カタログ到達可能 · {{ms}}ms · {{count}} モデル",
     "statusFailed": "接続失敗",
     "statusLocalPending": "ローカル · 初回送信時に起動",
     "statusConfiguredUnverified": "設定済み・未検証",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "画像生成ルート有効",
     "imageRouteUpdated": "画像生成ルートを更新しました",
     "setImageRouteBtn": "画像ルートに設定",
-    "statusVerified": "推論検証済み · {{ms}}ms（{{until}} まで）",
-    "verifyMinimalBtn": "推論を検証（1-token）"
+    "statusVerified": "推論検証済み · {{ms}}ms",
+    "verifyMinimalBtn": "推論を検証（1-token）",
+    "deleteInUseError": "このサービスはフォールバックチェーン、バックグラウンドルート、または画像生成ルートから参照されているため削除できません。先に参照を解除してください。"
   },
   "quota": {
     "noAuthoritativeSamples": "クォータ窓のサンプルはまだありません。",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "原文を使う",
     "restorePolished": "補正版に戻す",
     "bridgeUnavailable": "ネイティブ音声ブリッジを利用できません。",
-    "enrollSpeechKeyHere": "音声認証情報を登録"
+    "enrollSpeechKeyHere": "音声認証情報を登録",
+    "removeCredential": "キーを削除",
+    "credentialRemovedToast": "音声認証情報をキーチェーンから削除しました"
   },
   "workbench": {
     "toggleRight": "右ワークベンチを切替",

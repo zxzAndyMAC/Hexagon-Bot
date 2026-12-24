@@ -10,21 +10,28 @@ export function ConnectionStatusBanner() {
   const connectionError = useAppStore((s) => s.connectionError)
   const bootstrapping = useAppStore((s) => s.bootstrapping)
   const bootstrap = useAppStore((s) => s.bootstrap)
-  const upgradeStatus = useAppStore((s) => s.upgradeStatus)
   const sessionsCount = useAppStore((s) => s.sessions.length)
-  const [dismissedRestore, setDismissedRestore] = useState(false)
+  const [sawDisconnect, setSawDisconnect] = useState(Boolean(connectionError))
+  const [showReconnected, setShowReconnected] = useState(false)
 
-  const isRestoredPhase = upgradeStatus?.phase.kind === 'committed' && !dismissedRestore
+  const hasError = Boolean(connectionError)
+  if (hasError) {
+    if (!sawDisconnect) setSawDisconnect(true)
+    if (showReconnected) setShowReconnected(false)
+  } else if (!bootstrapping && sawDisconnect) {
+    setSawDisconnect(false)
+    setShowReconnected(true)
+  }
 
   useEffect(() => {
-    if (!isRestoredPhase) return
+    if (!showReconnected) return
     const timer = setTimeout(() => {
-      setDismissedRestore(true)
+      setShowReconnected(false)
     }, 5000)
     return () => clearTimeout(timer)
-  }, [isRestoredPhase])
+  }, [showReconnected])
 
-  if (connectionError) {
+  if (connectionError || (sawDisconnect && bootstrapping)) {
     return (
       <div
         role="status"
@@ -53,7 +60,7 @@ export function ConnectionStatusBanner() {
     )
   }
 
-  if (isRestoredPhase) {
+  if (showReconnected) {
     return (
       <div
         role="status"
@@ -70,7 +77,7 @@ export function ConnectionStatusBanner() {
           type="button"
           aria-label={t('common.close')}
           data-d21-restored-dismiss
-          onClick={() => setDismissedRestore(true)}
+          onClick={() => setShowReconnected(false)}
           className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink"
         >
           <X className="size-3" />

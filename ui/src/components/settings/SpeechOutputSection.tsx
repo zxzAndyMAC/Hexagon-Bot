@@ -4,7 +4,7 @@
 // zero plaintext API keys (Keychain redacted fingerprint only).
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { AlertTriangle, CheckCircle2, KeyRound, Play, Volume2 } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, KeyRound, Play, Trash2, Volume2 } from 'lucide-react'
 import type {
   DoubaoTtsResourceId,
   SpeechCredentialProvider,
@@ -54,10 +54,12 @@ export function SpeechOutputSection() {
   const speechConfig = useAppStore((s) => s.speechConfig)
   const speechConfigSaving = useAppStore((s) => s.speechConfigSaving)
   const speechEnrollingProvider = useAppStore((s) => s.speechEnrollingProvider)
+  const speechDeletingProvider = useAppStore((s) => s.speechDeletingProvider)
   const speechRouteTestLoading = useAppStore((s) => s.speechRouteTestLoading)
   const speechRouteTestResult = useAppStore((s) => s.speechRouteTestResult)
   const refreshSpeechConfig = useAppStore((s) => s.refreshSpeechConfig)
   const enrollSpeechCredential = useAppStore((s) => s.enrollSpeechCredential)
+  const deleteSpeechCredential = useAppStore((s) => s.deleteSpeechCredential)
   const saveSpeechConfig = useAppStore((s) => s.saveSpeechConfig)
   const testSpeechRoute = useAppStore((s) => s.testSpeechRoute)
 
@@ -200,15 +202,34 @@ export function SpeechOutputSection() {
               </span>
             )}
           </div>
-          <Button
-            size="xs"
-            variant="default"
-            loading={speechEnrollingProvider === activeCredProvider}
-            data-speech-enroll-btn={activeCredProvider}
-            onClick={() => void enrollSpeechCredential(activeCredProvider)}
-          >
-            {activeKeyState.kind === 'stored' ? t('speech.reEnrollKeyBtn') : t('speech.enrollKeyBtn')}
-          </Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {activeKeyState.kind === 'stored' && (
+              <Button
+                size="xs"
+                variant="ghost"
+                loading={speechDeletingProvider === activeCredProvider}
+                disabled={
+                  speechDeletingProvider === activeCredProvider ||
+                  speechEnrollingProvider === activeCredProvider
+                }
+                data-speech-remove-btn={activeCredProvider}
+                onClick={() => void deleteSpeechCredential(activeCredProvider)}
+              >
+                <Trash2 className="size-3" />
+                <span>{t('voice.removeCredential')}</span>
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="default"
+              loading={speechEnrollingProvider === activeCredProvider}
+              disabled={speechDeletingProvider === activeCredProvider}
+              data-speech-enroll-btn={activeCredProvider}
+              onClick={() => void enrollSpeechCredential(activeCredProvider)}
+            >
+              {activeKeyState.kind === 'stored' ? t('speech.reEnrollKeyBtn') : t('speech.enrollKeyBtn')}
+            </Button>
+          </div>
         </div>
       )}
 

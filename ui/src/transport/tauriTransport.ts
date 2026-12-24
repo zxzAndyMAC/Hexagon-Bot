@@ -159,6 +159,7 @@ const CLIENT_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
   'save_speech_config',
   'test_speech_route',
   'cancel_voice_synthesis',
+  'delete_speech_credential',
 ])
 
 function isEscalatingPlanApproval(req: CommandRequest): boolean {

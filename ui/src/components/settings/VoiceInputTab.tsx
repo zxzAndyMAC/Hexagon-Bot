@@ -113,7 +113,9 @@ export function VoiceInputTab() {
   const services = useAppStore((s) => s.services)
   const speechConfig = useAppStore((s) => s.speechConfig)
   const speechEnrollingProvider = useAppStore((s) => s.speechEnrollingProvider)
+  const speechDeletingProvider = useAppStore((s) => s.speechDeletingProvider)
   const enrollSpeechCredential = useAppStore((s) => s.enrollSpeechCredential)
+  const deleteSpeechCredential = useAppStore((s) => s.deleteSpeechCredential)
   const refreshSttModels = useAppStore((s) => s.refreshSttModels)
   const startSttModelDownload = useAppStore((s) => s.startSttModelDownload)
   const cancelSttModelDownload = useAppStore((s) => s.cancelSttModelDownload)
@@ -375,10 +377,28 @@ export function VoiceInputTab() {
 
                 <div className="flex items-center justify-between gap-2 border-t border-line-soft/70 pt-2 text-[11.5px]">
                   {keyReady ? (
-                    <span className="inline-flex items-center gap-1.5 text-ink-2" data-voice-cloud-ready={eng.engineId}>
-                      <span className="size-1.5 rounded-full bg-green" aria-hidden="true" />
-                      <span>{speechCredProvider ? t('speech.keyStoredLabel') : t('voice.providerKeyConfigured')}</span>
-                    </span>
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-ink-2" data-voice-cloud-ready={eng.engineId}>
+                        <span className="size-1.5 rounded-full bg-green" aria-hidden="true" />
+                        <span>{speechCredProvider ? t('speech.keyStoredLabel') : t('voice.providerKeyConfigured')}</span>
+                      </span>
+                      {speechCredProvider && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          loading={speechDeletingProvider === speechCredProvider}
+                          disabled={
+                            speechDeletingProvider === speechCredProvider ||
+                            speechEnrollingProvider === speechCredProvider
+                          }
+                          data-voice-remove-speech-key={eng.engineId}
+                          onClick={() => void deleteSpeechCredential(speechCredProvider)}
+                        >
+                          <Trash2 className="size-3" />
+                          <span>{t('voice.removeCredential')}</span>
+                        </Button>
+                      )}
+                    </>
                   ) : speechCredProvider ? (
                     <>
                       <span className="inline-flex items-center gap-1.5 text-ink-3" data-voice-cloud-missing={eng.engineId}>
