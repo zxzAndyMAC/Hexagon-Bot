@@ -127,7 +127,8 @@ pub(in crate::transport::wire) fn instruction(
         AutonomyTier::L0 => "Only read-only inspection and planning are allowed.",
         AutonomyTier::L1 => {
             "Read-only workspace inspection (reading files, searching, listing directories, git status/diff) is permitted within the bound workspace. \
-             Request approval before writing files, running mutating commands, or triggering external effects."
+             Request approval before writing files, running mutating commands, or triggering external effects. \
+             For workspace file edits or mutating commands, invoke the edit or shell tool directly so the host's native approval gate intercepts and requests human approval — do not ask for permission via an async question tool first."
         }
         AutonomyTier::L2 => {
             "Host-authorized workspace writes are permitted. \

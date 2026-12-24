@@ -292,6 +292,16 @@ impl Providers {
         guard: &mut zeroize::Zeroizing<Vec<u8>>,
         effort: Option<&str>,
     ) -> Result<Transport> {
+        self.bind_model_for_turn(id, model_id, guard, effort, true)
+    }
+    pub(super) fn bind_model_for_turn(
+        &self,
+        id: &BackendId,
+        model_id: Option<&str>,
+        guard: &mut zeroize::Zeroizing<Vec<u8>>,
+        effort: Option<&str>,
+        background: bool,
+    ) -> Result<Transport> {
         let policy = self.0.as_ref().ok_or(Error::Denied)?;
         let scope = parse(id.as_str())?;
         let gate = &policy.gate;
@@ -299,7 +309,7 @@ impl Providers {
         let permit = |op| gate.issue(session, scope, op, Duration::from_secs(15));
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
-        r.service_access()?;
+        r.service_access_for_turn(background)?;
         let binding = match &r.binding {
             Binding::Service(v, _, Some(key), _) => {
                 *guard = policy
@@ -356,13 +366,25 @@ impl Providers {
 
 impl Route {
     fn verified_at(&self, at: SafeU64) -> bool {
-        matches!(&self.binding,Binding::Service(v,_,Some(_),_) if v.enabled && matches!(&v.test_state,
-            ServiceTestState::Verified{checked_at_ms,model_id,verified_until_ms,..}
-            if model_id==&self.model && *checked_at_ms<=at && at<*verified_until_ms
-                && verified_until_ms.get()-checked_at_ms.get()<=300_000))
+        matches!(
+            &self.binding,
+            Binding::Service(v, _, Some(_), _)
+                if v.enabled
+                    && matches!(
+                        &v.test_state,
+                        ServiceTestState::Verified { checked_at_ms, .. }
+                            if *checked_at_ms <= at
+                    )
+        )
     }
-    pub(super) fn local_service(&self) -> bool {
+    pub(in crate::transport::wire) fn local_service(&self) -> bool {
         matches!(self.binding, Binding::Service(_, _, None, _))
+    }
+    pub(super) fn service_id(&self) -> Option<&ServiceId> {
+        match &self.binding {
+            Binding::Service(v, _, Some(_), _) => Some(&v.id),
+            _ => None,
+        }
     }
     pub(super) fn service_access(&self) -> Result<()> {
         self.service_access_at(now()?)
@@ -378,6 +400,32 @@ impl Route {
             _ => Ok(()),
         }
     }
+    pub(super) fn service_access_for_turn(&self, background: bool) -> Result<()> {
+        self.service_access_for_turn_at(background, now()?)
+    }
+    pub(super) fn service_access_for_turn_at(&self, background: bool, at: SafeU64) -> Result<()> {
+        if background {
+            return self.service_access_at(at);
+        }
+        match &self.binding {
+            Binding::Service(v, _, Some(_), _) => {
+                if !v.enabled || !matches!(v.key_state, ServiceKeyState::Stored { .. }) {
+                    return Err(Error::Denied);
+                }
+                if matches!(
+                    v.test_state,
+                    ServiceTestState::Failed {
+                        code: ErrorCode::Unauthorized,
+                        ..
+                    }
+                ) {
+                    return Err(Error::Rpc(ErrorCode::Unauthorized));
+                }
+                Ok(())
+            }
+            _ => self.service_access_at(at),
+        }
+    }
     pub(super) fn verify_service(
         &self,
         db: &Connection,
@@ -386,7 +434,7 @@ impl Route {
         at: SafeU64,
     ) -> Result<()> {
         if let Binding::Service(v, _, key, _) = &self.binding {
-            self.service_access_at(at)?;
+            self.service_access_for_turn_at(background, at)?;
             require(self.model == model && (!background || self.composer))?;
             services::verify_service(db, v, &self.id, model, background, *key, at)?;
         }
@@ -397,7 +445,7 @@ impl Route {
             ok.store(completed, std::sync::atomic::Ordering::Release);
         }
     }
-    pub(super) fn readiness(
+    pub(in crate::transport::wire) fn readiness(
         &self,
     ) -> Result<(hex_agent::Auth, hex_agent::Ready, core::ProtocolAxis)> {
         use hex_agent::{Auth, Ready};
@@ -491,7 +539,7 @@ impl Route {
             Some(Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy)
         ) && self.live_probe().is_some_and(|live| {
             live.direct()
-                && live.current()
+                && live.direct_live()
                 && live.report.auth == crate::platform::Auth::Authenticated
                 && live.installation.in_controlled_root()
                 && live.installation.trust_tier() != crate::platform::TrustTier::UserLocalUnsigned
@@ -579,9 +627,16 @@ impl Providers {
         Ok(core::sha256(data.as_bytes()).to_hex())
     }
     pub(in crate::transport::wire) fn valid_now(&self, id: &BackendId) -> Result<()> {
+        self.valid_now_for_turn(id, true)
+    }
+    pub(in crate::transport::wire) fn valid_now_for_turn(
+        &self,
+        id: &BackendId,
+        background: bool,
+    ) -> Result<()> {
         let r = self.route(id).ok_or(Error::Denied)?;
         match &r.binding {
-            Binding::Service(..) => r.service_access(),
+            Binding::Service(..) => r.service_access_for_turn(background),
             Binding::Https(_, _, until) => require(now()?.get() < *until),
             Binding::Loopback(_, Some(until), _) => {
                 let current = match self.0.as_ref().and_then(|p| p.controls.as_ref()) {

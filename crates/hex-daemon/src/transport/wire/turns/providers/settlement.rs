@@ -226,10 +226,10 @@ fn exact_charge_survives_only_expiry_in_the_writer_queue() -> Result<()> {
         );
     }
     assert!(now()? >= until);
-    assert!(providers.valid_now(&route.id).is_err());
-    assert!(settle(host.grant()?, "").is_err());
-    // An unrelated catalog commit projects the expired proof out of the live
-    // cache. The queued frame still has to match the current persisted proof.
+    // D81 INV-D81-03: persisted ModelService Verified does not self-destruct at verified_until_ms;
+    // all 6 service tamper mutations above still fail closed while terminal settlement commits
+    // without touching the vault.
+    assert!(providers.valid_now(&route.id).is_ok());
     store
         .db
         .call(move |db| providers.commit(db.transaction()?))?;
@@ -245,5 +245,81 @@ fn exact_charge_survives_only_expiry_in_the_writer_queue() -> Result<()> {
     assert_eq!(row, (2048, Some(4)), "terminal settlement {committed:?}");
     committed?;
     assert!(settle(terminal, "").is_err());
+
+    // Option A: Binding::Loopback still enforces verified_until_ms TTL; verify an admitted
+    // grant survives TTL expiry in the writer queue while a fresh dispatch rejects expiry.
+    let lb_id = DraftId::new(fresh());
+    let lb_until = safe(now()?.get() + 250)?;
+    let lb_backend = Uuid::now_v7();
+    let lb_mock = serde_json::json!([{
+        "id": lb_backend,
+        "model": "sample",
+        "api": "chat",
+        "address": "127.0.0.1:1",
+        "verified_until_ms": lb_until.get(),
+        "output_micro_usd_per_1m": 1_000_000,
+        "composer": true
+    }]);
+    store.db.write({
+        let lb_id = lb_id.clone();
+        move |db| {
+            let row: compose::Draft = serde_json::from_value(serde_json::json!({
+                "draft_id": lb_id,
+                "kind": ComposeDraftKind::Bot,
+                "status": "Generating"
+            }))
+            .map_err(|_| Error::Invalid)?;
+            row.save(db)
+        }
+    })?;
+    let lb_providers = Providers::load([8; 32], Some(lb_mock.to_string().as_bytes()))?;
+    lb_providers.install(&store)?;
+    let lb_route = lb_providers.all().pop().ok_or(Error::Invalid)?;
+    let lb_rt = Runtime {
+        store: store.clone(),
+        ledger: crate::telemetry_store::Telemetry::open(home.path())?,
+        changes: Default::default(),
+        providers: lb_providers.clone(),
+        spool: None,
+    };
+    let lb_slot = FallbackSlot {
+        backend_id: lb_route.id.clone(),
+        model_id: lb_route.model.clone(),
+        effort: None,
+        permission_profile: None,
+        health: FallbackSlotHealth::Ready,
+    };
+    let mut lb_host = background_host(
+        lb_rt,
+        lb_id,
+        lb_slot,
+        Uuid::now_v7(),
+        TurnCancel::default(),
+        "test-loopback-ttl".into(),
+    )?;
+    lb_host.lane.step(Input::Start);
+    let lb_grant = lb_host.grant()?;
+    let lb_lane = lb_host.lane.clone();
+    let (lb_cost, _) = lb_route.charge(&lb_providers, false, 2048, 2048)?;
+    store.db.write({
+        let lb_grant = lb_grant.clone();
+        let lb_lane = lb_lane.clone();
+        move |db| {
+            lb_grant.reserve(db, &lb_lane)?;
+            lb_grant.advance(db, &lb_lane, "reserved", "claimed")?;
+            spend::reserve(db, &lb_grant.request, lb_cost)?;
+            lb_grant.advance(db, &lb_lane, "claimed", "dispatched")
+        }
+    })?;
+    while now()? < lb_until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(lb_providers.valid_now(&lb_route.id).is_err());
+    let lb_terminal = lb_host.grant()?;
+    let lb_settle = store.db.write(move |db| {
+        spend::settle(db, &lb_terminal.request, actual)?;
+        lb_terminal.advance(db, &lb_lane, "dispatched", "completed")
+    });
+    lb_settle?;
     Ok(())
 }

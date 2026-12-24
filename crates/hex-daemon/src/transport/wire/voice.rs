@@ -36,6 +36,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     match c {
         C::PrepareSpeechCredential { provider } => prepare_credential(k, s, provider),
         C::SaveSpeechConfig { receipt_id, patch } => save_config(k, s, receipt_id, patch),
+        C::DeleteSpeechCredential { provider } => delete_credential(k, s, provider),
         C::TestSpeechRoute {
             kind,
             tts_resource_id,
@@ -169,6 +170,20 @@ fn save_config(
             Err(err)
         }
     }
+}
+
+fn delete_credential(k: &Kernel, s: &Session, provider: SpeechCredentialProvider) -> Result<A> {
+    let (config, old_key) = k.store.db.write(move |db| {
+        let old_key = speech_auth::delete_credential(db, provider)?;
+        let app = settings::load(db)?;
+        let config = speech_auth::build_speech_config_view(db, &app)?;
+        Ok((config, old_key))
+    })?;
+    if let Some(old) = old_key {
+        k.retire_key(s, old);
+    }
+    k.changes.notify();
+    Ok(A::SpeechCredentialDeleted { config })
 }
 
 pub(super) fn load_provider_auth(

@@ -87,6 +87,7 @@ impl Host {
             affected_target: Some(safe_target),
             payload: None,
         };
+        tools::record_emitted_receipt(&self.emitted_tool_receipts, receipt.clone());
         let active = self.lane.active.clone();
         let _ = self
             .rt
@@ -504,7 +505,14 @@ impl AgentHostPort for Host {
                 || (self.lease.as_ref().is_none_or(admission::Lease::admit)
                     && self.rt.providers.observe(LoopbackStage::Admitted).is_ok()
                     && !self.token.is_cancelled()
-                    && self.rt.providers.valid_now(backend).is_ok()
+                    && self
+                        .rt
+                        .providers
+                        .valid_now_for_turn(
+                            backend,
+                            self.lane.draft.is_some() || self.lane.utility.is_some(),
+                        )
+                        .is_ok()
                     && self
                         .lane
                         .resources
@@ -732,11 +740,12 @@ impl Host {
         let transport = self
             .rt
             .providers
-            .bind_model(
+            .bind_model_for_turn(
                 &self.lane.active.summary.backend_id,
                 Some(self.lane.active.summary.model_id.as_str()),
                 &mut self.secret,
                 self.lane.effort(fence.slot),
+                self.lane.draft.is_some() || self.lane.utility.is_some(),
             )
             .map_err(|err| self.map_dispatch_error(err))?;
         if let Some(plan) = self
@@ -1026,6 +1035,7 @@ impl LiveHost for Host {
             cancel: &self.token,
             shadow: &self.shadow,
             diagnostics: &self.services.diagnostics,
+            emitted_receipts: &self.emitted_tool_receipts,
         };
         tools::dispatch_coding_tool(ctx, &self.services.approvals, call).map_err(|e| match e {
             Error::Stale => agent::AgentError::Stale,

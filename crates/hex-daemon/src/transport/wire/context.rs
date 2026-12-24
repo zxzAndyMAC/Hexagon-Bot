@@ -190,13 +190,22 @@ fn limits(db: &Connection, backend: &BackendId, model: &str) -> Result<Limits> {
     if let Some(d) = &descriptor {
         valid(d.id == model && d.context_window != Some(0) && d.max_output_tokens != Some(0))?;
     }
+    let capacity = descriptor
+        .as_ref()
+        .and_then(|d| d.context_window)
+        .unwrap_or(HOST_BUDGET);
+    let reserve = match descriptor.as_ref() {
+        None => 2048,
+        Some(d) => d
+            .max_output_tokens
+            .unwrap_or(8_192)
+            .min(16_384)
+            .min((capacity / 2).max(1)),
+    };
     Ok(Limits {
         tools,
         model: descriptor.as_ref().and_then(|d| d.context_window),
-        reserve: descriptor
-            .and_then(|d| d.max_output_tokens)
-            .unwrap_or(2048)
-            .min(2048),
+        reserve,
     })
 }
 pub(super) fn window(db: &Connection, backend: &BackendId, model: &str) -> Result<u32> {
@@ -780,4 +789,51 @@ pub(super) fn completed(db: &Connection, s: &SessionSummary, t: &TurnSummary) ->
         let _ = speculative::maybe_enqueue(db, s, id, used_pct, threshold_pct, now()?.get())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod d81_limits_tests {
+    use super::*;
+
+    #[test]
+    fn d81_output_reserve_formula_and_loopback_zero_regression() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        store.db.write(|db| {
+            let sid = ServiceId::new(fresh());
+            let insert_model =
+                |model: &str, window: Option<u32>, max_out: Option<u32>| -> Result<BackendId> {
+                    let bid = BackendId::new(fresh());
+                    let mut desc = turns::selection::descriptor(model.into());
+                    desc.context_window = window;
+                    desc.max_output_tokens = max_out;
+                    db.execute(
+                        "INSERT INTO service_models(service,model,body) VALUES(?,?,?)",
+                        params![sid.as_str(), model, json(&desc)?],
+                    )?;
+                    db.execute(
+                        "INSERT INTO route_bindings(service,model,backend) VALUES(?,?,?)",
+                        params![sid.as_str(), model, bid.as_str()],
+                    )?;
+                    Ok(bid)
+                };
+
+            // 1. deepseek-flash (1_048_576 / 393_216) -> 16_384
+            let b_ds = insert_model("deepseek-flash", Some(1_048_576), Some(393_216))?;
+            assert_eq!(limits(db, &b_ds, "deepseek-flash")?.reserve, 16_384);
+
+            // 2. External service with descriptor but max_output_tokens == None -> 8_192
+            let b_default = insert_model("gpt-external", Some(128_000), None)?;
+            assert_eq!(limits(db, &b_default, "gpt-external")?.reserve, 8_192);
+
+            // 3. Small window (4096 / None) -> clamped by capacity / 2 == 2_048
+            let b_small = insert_model("small-4k", Some(4_096), None)?;
+            assert_eq!(limits(db, &b_small, "small-4k")?.reserve, 2_048);
+
+            // 4. Static loopback fixture (descriptor == None) -> 2_048 zero regression!
+            let b_loopback = BackendId::new(fresh());
+            assert_eq!(limits(db, &b_loopback, "loopback-chat")?.reserve, 2_048);
+            Ok(())
+        })
+    }
 }

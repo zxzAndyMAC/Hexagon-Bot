@@ -28,15 +28,9 @@ pub(super) fn project(db: &Connection, v: ServiceView) -> Result<ServiceView> {
 }
 
 pub(super) fn project_at(db: &Connection, mut v: ServiceView, ts: SafeU64) -> Result<ServiceView> {
-    if let ServiceTestState::Verified {
-        checked_at_ms,
-        verified_until_ms,
-        ..
-    } = &v.test_state
+    if let ServiceTestState::Verified { checked_at_ms, .. } = &v.test_state
         && (!v.enabled
             || ts < *checked_at_ms
-            || ts >= *verified_until_ms
-            || verified_until_ms.get() > checked_at_ms.get() + 300_000
             || Verification::find(db, &v.id)?.map(|p| p.binding) != Some(stamp(db, &v)?))
     {
         v.test_state = ServiceTestState::Untested;

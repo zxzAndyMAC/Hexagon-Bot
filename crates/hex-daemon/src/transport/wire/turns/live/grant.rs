@@ -165,7 +165,10 @@ impl Grant {
         );
         let fingerprint = self.fingerprint(db, lane, completing)?;
         if to == "dispatched" {
-            self.providers.valid_now(&lane.active.summary.backend_id)?;
+            self.providers.valid_now_for_turn(
+                &lane.active.summary.backend_id,
+                lane.draft.is_some() || lane.utility.is_some(),
+            )?;
         }
         require(
             db.execute(
@@ -193,109 +196,26 @@ mod settlement;
 #[cfg(test)]
 mod d74_grant_tests {
     use super::*;
-    use crate::platform::{LocalStore, SecretStore, Vault};
-    use crate::transport::HostServices;
-    use std::sync::Arc;
 
-    struct DeniedStore;
-    impl SecretStore for DeniedStore {
-        fn read(&self, _: Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-            Err(Error::Denied)
-        }
-        fn put(&self, _: Uuid, _: &[u8]) -> Result<()> {
-            Err(Error::Denied)
-        }
-        fn remove(&self, _: Uuid) -> Result<()> {
-            Err(Error::Denied)
-        }
-    }
-
-    fn setup_expiring_service(
-        store: &Store,
-        id: DraftId,
-        checked: SafeU64,
-        until: SafeU64,
-    ) -> Result<Providers> {
-        let backend = BackendId::new(fresh());
-        let key = Uuid::now_v7();
-        let v = ServiceView {
-            id: fresh().into(),
-            rev: 1.into(),
-            preset_id: None,
-            brand_key: None,
-            name: "D74Lab".into(),
-            protocol: ModelServiceProtocol::OpenAiChat,
-            endpoint_display: "https://example.invalid/v1/chat/completions".into(),
-            enabled: true,
-            key_state: ServiceKeyState::Stored {
-                fingerprint_redacted: "fixture".into(),
-            },
-            test_state: ServiceTestState::Verified {
-                checked_at_ms: checked,
-                latency_ms: 1.into(),
-                model_id: "sample".into(),
-                verified_until_ms: until,
-            },
-            model_count: 1,
-            is_background_utility: false,
-            is_image_generation: false,
-        };
-        let price = hex_telemetry::ModelPriceEntry {
-            provider_id: "d74lab".into(),
-            model_id: "sample".into(),
-            currency: hex_telemetry::CurrencyCode::usd(),
-            effective_from: core::TimestampMs::new(0),
-            input_micro_usd_per_1m: 0,
-            output_micro_usd_per_1m: 1_000_000,
-            cache_read_micro_usd_per_1m: 0,
-            cache_write_micro_usd_per_1m: 0,
-        };
-        let evidence = HostServices::default()
-            .with_service_price(&v, Some(key), price, until.get() + 60_000, None)?
-            .evidence;
+    fn setup_expiring_loopback(store: &Store, id: DraftId, until: SafeU64) -> Result<Providers> {
+        let backend = Uuid::now_v7();
+        let mock = serde_json::json!([{
+            "id": backend,
+            "model": "sample",
+            "api": "chat",
+            "address": "127.0.0.1:1",
+            "verified_until_ms": until.get(),
+            "output_micro_usd_per_1m": 1_000_000,
+            "composer": true
+        }]);
         store.db.write(move |db| {
-            db.execute(
-                "INSERT INTO services(id,body,key_ref) VALUES(?,?,?)",
-                params![v.id.as_str(), json(&v)?, key.to_string()],
-            )?;
-            let mut m = selection::descriptor("sample".into());
-            m.context_window = Some(4096);
-            m.max_output_tokens = Some(2048);
-            db.execute(
-                "INSERT INTO service_models(service,model,body) VALUES(?,?,?)",
-                params![v.id.as_str(), "sample", json(&m)?],
-            )?;
-            db.execute(
-                "INSERT INTO route_bindings(service,model,backend) VALUES(?,?,?)",
-                params![v.id.as_str(), "sample", backend.as_str()],
-            )?;
-            let binding = receipts::digest(&(
-                &v.id,
-                v.rev,
-                &v.endpoint_display,
-                v.protocol,
-                &v.key_state,
-                Some(key),
-                &v.test_state,
-            ))?;
-            let proof = serde_json::json!({"service":v.id,"binding":binding});
-            db.execute(
-                "INSERT INTO wire_records VALUES('Verification',?,?)",
-                params![v.id.as_str(), json(&proof)?],
-            )?;
             let row: compose::Draft = serde_json::from_value(
                 serde_json::json!({"draft_id":id,"kind":ComposeDraftKind::Bot,"status":"Generating"}),
             )
             .map_err(|_| Error::Invalid)?;
-            row.save(db)?;
-            db.execute(
-                "INSERT INTO background_utility_route VALUES(1,?)",
-                [backend.as_str()],
-            )?;
-            Ok(())
+            row.save(db)
         })?;
-        let vault: LocalStore = Box::new(DeniedStore);
-        let providers = Providers::stored([74; 32], store, Arc::new(Vault::new(vault)), evidence)?;
+        let providers = Providers::load([74; 32], Some(mock.to_string().as_bytes()))?;
         providers.install(store)?;
         Ok(providers)
     }
@@ -308,7 +228,7 @@ mod d74_grant_tests {
         let id = DraftId::new(fresh());
         let checked = now()?;
         let until = safe(checked.get() + 400)?;
-        let providers = setup_expiring_service(&store, id.clone(), checked, until)?;
+        let providers = setup_expiring_loopback(&store, id.clone(), until)?;
         let route = providers.all().pop().ok_or(Error::Invalid)?;
         let rt = Runtime {
             store: store.clone(),
@@ -376,14 +296,10 @@ mod d74_grant_tests {
             move |db| grant_fresh.reserve(db, &lane_fresh)
         })?;
 
-        // Wait past verification TTL and project expired proof away from live cache.
+        // Wait past verification TTL.
         while now()? < until {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        store.db.call({
-            let providers = providers.clone();
-            move |db| providers.commit(db.transaction()?)
-        })?;
         assert!(providers.valid_now(&route.id).is_err());
 
         // Negative control: ("reserved", "dispatched") MUST STILL reject expired TTL.

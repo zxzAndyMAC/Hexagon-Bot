@@ -188,7 +188,7 @@ impl Lane {
             && let Some(route) = providers.route(id)
             && route.matches_model(mid)
         {
-            providers.valid_now(id)?;
+            providers.valid_now_for_turn(id, false)?;
             explicit_route = Some(ExplicitRoute {
                 chain: chain.chain_id.clone(),
                 rev: chain.updated_at_ms,
