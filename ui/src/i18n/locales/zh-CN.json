@@ -285,7 +285,7 @@
       "actionSwitchEngine": "切换引擎",
       "actionOpenProviders": "模型服务商"
     },
-    "messageTooLargeNotice": "消息大小为 {{size}}，超出单条 {{max}} 上限。请精简内容或拆分发送。"
+    "messageTooLargeNotice": "消息大小为 {{size}}，超出单条内联文本 {{max}} 上限。请精简文本，或改用文件附件发送。"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -703,12 +703,12 @@
     "tabPermissions": "系统权限与隐私",
     "unlimitedPlaceholder": "不限制",
     "tabStorage": "存储与记忆",
-    "nativeExecModeTitle": "本机引擎执行模式",
-    "nativeExecModeSubtitle": "控制已登录的本机 CLI 引擎是否允许直连执行，或严格限制为仅使用已显式配置的 HTTP 模型服务商。",
-    "nativeExecModeDirectTitle": "本机登录直连（推荐）",
-    "nativeExecModeDirectDesc": "允许已登录的本机 CLI 引擎直接执行。",
-    "nativeExecModeSandboxTitle": "零网隔离沙箱（严格模式）",
-    "nativeExecModeSandboxDesc": "禁用本机 CLI 直连，仅使用已显式配置的 HTTP 模型服务商。"
+    "nativeExecModeTitle": "执行安全模式",
+    "nativeExecModeSubtitle": "本机 CLI 引擎的系统级默认安全连接策略。",
+    "nativeExecModeLockedBadge": "系统锁定 · 只读",
+    "nativeExecModeDirectTitle": "本机登录直连（Tier 2）",
+    "nativeExecModeDirectDesc": "本机 CLI 引擎仅通过官方本机登录直连运行，已在系统层锁定以保障账号安全。",
+    "nativeExecModeApiGuide": "如需纯 API 调用路径，请前往「模型服务商」配置并选用直连 API 模型。"
   },
   "debugLogs": {
     "title": "调试日志（Debug Mode）",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "收到来自本地服务的无效消息，请重试。",
     "unsupported": "当前模式不支持此操作。",
     "internal": "完成此请求时遇到异常，请稍后重试。",
-    "validationFailedHint": "请确认单条文本不超过 64 KiB、纯文本附件不超过 256 KiB，检查输入后重试。",
+    "validationFailedHint": "请确认单条内联文本不超过 16 KiB、单回合纯文本附件累计不超过 128 KiB，检查后重试。",
     "noReadyHiringEngineTitle": "暂无可用的就绪引擎用于招聘",
     "noReadyHiringEngineDesc": "请前往「引擎与用量」登录已安装的本机 CLI 引擎，或在设置中配置 HTTP 模型服务商。"
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "已跳过附件（{{code}}）",
     "sessionRequired": "请先选择或创建会话后再添加附件",
     "stagingInProgress": "正在暂存附件…",
-    "textFileTooLargeNotice": "已跳过 {{name}}（{{size}}）：纯文本与代码附件上限为 {{max}}。"
+    "textFileTooLargeNotice": "已跳过 {{name}}（{{size}}）：单个纯文本与代码附件上限为 {{max}}。",
+    "textFilesCumulativeTooLargeNotice": "已跳过 {{name}}：单回合纯文本与代码附件累计大小（{{size}}）超出 {{max}} 上限。"
   },
   "autonomy": {
     "title": "自治等级",

@@ -285,7 +285,7 @@
       "actionSwitchEngine": "エンジンを切替",
       "actionOpenProviders": "モデルプロバイダー"
     },
-    "messageTooLargeNotice": "メッセージサイズは {{size}} で、上限の {{max}} を超えています。内容を短くするか分割して送信してください。"
+    "messageTooLargeNotice": "メッセージ本文は {{size}} で、インライン送信の上限（{{max}}）を超えています。本文を短くするか、ファイル添付として送信してください。"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -703,12 +703,12 @@
     "tabPermissions": "権限とプライバシー",
     "unlimitedPlaceholder": "無制限",
     "tabStorage": "ストレージとメモリ",
-    "nativeExecModeTitle": "ローカルエンジン実行モード",
-    "nativeExecModeSubtitle": "サインイン済みのローカル CLI エンジンの直接実行を許可するか、明示設定された HTTP モデルプロバイダーのみに制限するかを選択します。",
-    "nativeExecModeDirectTitle": "ローカルログイン直結（推奨）",
-    "nativeExecModeDirectDesc": "サインイン済みのローカル CLI エンジンの直接実行を許可します。",
-    "nativeExecModeSandboxTitle": "ゼロネット隔離サンドボックス（厳格）",
-    "nativeExecModeSandboxDesc": "ローカル CLI の直接実行を無効化し、明示設定された HTTP モデルプロバイダーのみを使用します。"
+    "nativeExecModeTitle": "実行セキュリティモード",
+    "nativeExecModeSubtitle": "ローカル CLI エンジン向けのシステム固定セキュリティ接続ポリシー。",
+    "nativeExecModeLockedBadge": "システム固定・読み取り専用",
+    "nativeExecModeDirectTitle": "ローカルログイン直結（Tier 2）",
+    "nativeExecModeDirectDesc": "ローカル CLI エンジンは公式のローカルサインインで直接接続します。アカウント保護のためシステムレベルで固定されています。",
+    "nativeExecModeApiGuide": "純粋な API 経路が必要な場合は、「モデルプロバイダー」で直接 API モデルを設定・選択してください。"
   },
   "debugLogs": {
     "title": "デバッグログ（Debug Mode）",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "ローカルサービスから無効なメッセージを受信しました。もう一度お試しください。",
     "unsupported": "現在のモードではこの操作はサポートされていません。",
     "internal": "リクエストの処理中に問題が発生しました。もう一度お試しください。",
-    "validationFailedHint": "メッセージ本文は 64 KiB 以内、テキスト添付は 256 KiB 以内であることを確認して再試行してください。",
+    "validationFailedHint": "メッセージ本文は 16 KiB 以内、テキスト添付の合計は 128 KiB 以内であることを確認して再試行してください。",
     "noReadyHiringEngineTitle": "採用に利用できる準備完了エンジンがありません",
     "noReadyHiringEngineDesc": "「エンジンと使用量」でローカル CLI エンジンにサインインするか、設定で HTTP モデルプロバイダーを構成してください。"
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "添付ファイルをスキップしました（{{code}}）",
     "sessionRequired": "ファイルを添付する前にセッションを選択または作成してください",
     "stagingInProgress": "添付ファイルをステージング中…",
-    "textFileTooLargeNotice": "{{name}}（{{size}}）をスキップしました：テキスト・コード添付の上限は {{max}} です。"
+    "textFileTooLargeNotice": "{{name}}（{{size}}）をスキップしました：テキスト・コード添付は 1 ファイルあたり {{max}} 以内にしてください。",
+    "textFilesCumulativeTooLargeNotice": "{{name}} をスキップしました：1 ターン内のテキスト・コード添付の合計（{{size}}）が上限（{{max}}）を超えています。"
   },
   "autonomy": {
     "title": "自律レベル",

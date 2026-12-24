@@ -285,7 +285,7 @@
       "actionSwitchEngine": "Changer de moteur",
       "actionOpenProviders": "Fournisseurs de modèles"
     },
-    "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de {{max}}. Raccourcissez le texte ou envoyez-le en plusieurs parties."
+    "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de texte intégré de {{max}}. Raccourcissez le texte ou envoyez-le en pièce jointe."
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -703,12 +703,12 @@
     "tabPermissions": "Permissions et confidentialité",
     "unlimitedPlaceholder": "Illimité",
     "tabStorage": "Stockage & Mémoire",
-    "nativeExecModeTitle": "Mode d’exécution des moteurs locaux",
-    "nativeExecModeSubtitle": "Choisissez d’autoriser l’exécution directe des moteurs CLI locaux connectés ou de limiter strictement aux fournisseurs de modèles HTTP configurés.",
-    "nativeExecModeDirectTitle": "Connexion locale directe (Recommandé)",
-    "nativeExecModeDirectDesc": "Autorise les moteurs CLI locaux connectés à s’exécuter directement.",
-    "nativeExecModeSandboxTitle": "Bac à sable hors réseau (Strict)",
-    "nativeExecModeSandboxDesc": "Désactive l’exécution directe des CLI locaux et utilise uniquement les fournisseurs de modèles HTTP configurés explicitement."
+    "nativeExecModeTitle": "Mode de sécurité d’exécution",
+    "nativeExecModeSubtitle": "Politique de connexion imposée par le système pour les moteurs CLI locaux.",
+    "nativeExecModeLockedBadge": "Verrouillé par le système · Lecture seule",
+    "nativeExecModeDirectTitle": "Connexion locale directe (Tier 2)",
+    "nativeExecModeDirectDesc": "Les moteurs CLI locaux se connectent directement via votre connexion officielle locale. Ce mode est verrouillé au niveau du système pour protéger la sécurité du compte.",
+    "nativeExecModeApiGuide": "Si vous avez besoin d’un routage exclusivement API, configurez et sélectionnez un modèle API direct dans Fournisseurs de modèles."
   },
   "debugLogs": {
     "title": "Journaux de débogage",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "Message invalide reçu du service local. Veuillez réessayer.",
     "unsupported": "Cette opération n’est pas prise en charge dans le mode actuel.",
     "internal": "Une erreur s’est produite lors du traitement de cette requête. Veuillez réessayer.",
-    "validationFailedHint": "Vérifiez que le texte du message ne dépasse pas 64 KiB et que les pièces jointes texte ne dépassent pas 256 KiB, puis réessayez.",
+    "validationFailedHint": "Vérifiez que le texte intégré du message ne dépasse pas 16 KiB et que le total des pièces jointes texte ne dépasse pas 128 KiB, puis réessayez.",
     "noReadyHiringEngineTitle": "Aucun moteur prêt disponible pour le recrutement",
     "noReadyHiringEngineDesc": "Connectez-vous à un moteur CLI local dans Moteurs et usage ou configurez un fournisseur de modèles HTTP dans les Paramètres."
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "Pièce jointe ignorée ({{code}})",
     "sessionRequired": "Sélectionnez ou créez une session avant de joindre des fichiers",
     "stagingInProgress": "Préparation des pièces jointes…",
-    "textFileTooLargeNotice": "{{name}} ignoré ({{size}}) : les pièces jointes texte et code ne doivent pas dépasser {{max}}."
+    "textFileTooLargeNotice": "{{name}} ignoré ({{size}}) : chaque pièce jointe texte ou code ne doit pas dépasser {{max}}.",
+    "textFilesCumulativeTooLargeNotice": "{{name}} ignoré : le total des pièces jointes texte et code ({{size}}) dépasse la limite cumulée de {{max}} par tour."
   },
   "autonomy": {
     "title": "Niveau d’autonomie",

@@ -285,7 +285,7 @@
       "actionSwitchEngine": "Cambiar motor",
       "actionOpenProviders": "Proveedores de modelos"
     },
-    "messageTooLargeNotice": "El mensaje ocupa {{size}} y supera el límite de {{max}}. Acorta el texto o divídelo en mensajes más pequeños."
+    "messageTooLargeNotice": "El mensaje ocupa {{size}} y supera el límite de texto en línea de {{max}}. Acorta el texto o envíalo como archivo adjunto."
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -703,12 +703,12 @@
     "tabPermissions": "Permisos y privacidad",
     "unlimitedPlaceholder": "Sin límite",
     "tabStorage": "Almacenamiento",
-    "nativeExecModeTitle": "Modo de ejecución de motores locales",
-    "nativeExecModeSubtitle": "Elige si los motores CLI locales con sesión iniciada pueden ejecutarse directamente o restringirse solo a proveedores de modelos HTTP configurados.",
-    "nativeExecModeDirectTitle": "Inicio local directo (Recomendado)",
-    "nativeExecModeDirectDesc": "Permite que los motores CLI locales con sesión iniciada se ejecuten directamente.",
-    "nativeExecModeSandboxTitle": "Entorno aislado sin red (Estricto)",
-    "nativeExecModeSandboxDesc": "Desactiva la ejecución directa de CLI locales y usa únicamente proveedores de modelos HTTP configurados explícitamente."
+    "nativeExecModeTitle": "Modo de seguridad de ejecución",
+    "nativeExecModeSubtitle": "Política de conexión aplicada por el sistema para motores CLI locales.",
+    "nativeExecModeLockedBadge": "Bloqueado por el sistema · Solo lectura",
+    "nativeExecModeDirectTitle": "Inicio local directo (Tier 2)",
+    "nativeExecModeDirectDesc": "Los motores CLI locales se conectan directamente mediante tu inicio de sesión oficial local. Este modo está bloqueado a nivel del sistema para proteger la seguridad de tu cuenta.",
+    "nativeExecModeApiGuide": "Si necesitas enrutamiento exclusivamente por API, configura y selecciona un modelo de API directa en Proveedores de modelos."
   },
   "debugLogs": {
     "title": "Registros de depuración",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "Se recibió un mensaje no válido del servicio local. Inténtalo de nuevo.",
     "unsupported": "Esta operación no es compatible en el modo actual.",
     "internal": "Ocurrió un problema al completar esta solicitud. Inténtalo de nuevo.",
-    "validationFailedHint": "Comprueba que el texto del mensaje no supere 64 KiB y que los adjuntos de texto no superen 256 KiB, y vuelve a intentarlo.",
+    "validationFailedHint": "Comprueba que el texto en línea del mensaje no supere 16 KiB y que los adjuntos de texto acumulados no superen 128 KiB, y vuelve a intentarlo.",
     "noReadyHiringEngineTitle": "No hay un motor listo disponible para contratación",
     "noReadyHiringEngineDesc": "Inicia sesión en un motor CLI local en Motores y uso o configura un proveedor de modelos HTTP en Ajustes."
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "Adjunto omitido ({{code}})",
     "sessionRequired": "Selecciona o crea una sesión antes de adjuntar archivos",
     "stagingInProgress": "Preparando adjuntos…",
-    "textFileTooLargeNotice": "Se omitió {{name}} ({{size}}): los adjuntos de texto y código deben medir {{max}} o menos."
+    "textFileTooLargeNotice": "Se omitió {{name}} ({{size}}): cada adjunto de texto o código debe medir {{max}} o menos.",
+    "textFilesCumulativeTooLargeNotice": "Se omitió {{name}}: el total de adjuntos de texto y código ({{size}}) supera el límite acumulado de {{max}} por turno."
   },
   "autonomy": {
     "title": "Nivel de autonomía",

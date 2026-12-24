@@ -831,15 +831,15 @@ describe('D77-5 Group 4: Error dedup, retry suppression, inspect_unknown_side_ef
   })
 })
 
-describe('D77-4 Group 5: 64 KiB text cap, 256 KiB non-PDF text attachment cap & friendly errors', () => {
-  it('blocks >64 KiB message send preserving draft, enforces 256 KiB text attachment limit (keeping PDFs at 10 MiB), and formats hiring/validation errors cleanly', async () => {
+describe('D77-4 Group 5 (v1.1): 16 KiB inline text cap, 128 KiB non-PDF text attachment cap & friendly errors', () => {
+  it('enforces exact 16 KiB UTF-8 inline text boundary (ASCII & multi-byte CJK), 128 KiB single & cumulative text attachment limit (keeping PDFs at 10 MiB), and formats hiring/validation errors cleanly', async () => {
     await setupDemoStore('en')
-    expect(MAX_SEND_MESSAGE_TEXT_BYTES).toBe(65_536)
-    expect(MAX_TEXT_DOCUMENT_BYTES).toBe(256 * 1024)
+    expect(MAX_SEND_MESSAGE_TEXT_BYTES).toBe(16 * 1024)
+    expect(MAX_TEXT_DOCUMENT_BYTES).toBe(128 * 1024)
 
-    // 1. 256 KiB non-PDF text cap vs 10 MiB PDF cap
-    const okText = new File(['a'.repeat(MAX_TEXT_DOCUMENT_BYTES)], 'exact-256k.ts', { type: 'text/plain' })
-    const overText = new File(['a'.repeat(MAX_TEXT_DOCUMENT_BYTES + 1)], 'oversized.html', { type: 'text/html' })
+    // 1. 128 KiB single non-PDF text cap (131_072 B passes, 131_073 B blocked) vs 10 MiB PDF cap
+    const okText = new File(['a'.repeat(131_072)], 'exact-128k.ts', { type: 'text/plain' })
+    const overText = new File(['a'.repeat(131_073)], 'oversized.html', { type: 'text/html' })
     const okPdf = new File([new Uint8Array(512 * 1024)], 'spec.pdf', { type: 'application/pdf' })
 
     const res = await processIncomingAttachments(
@@ -852,22 +852,28 @@ describe('D77-4 Group 5: 64 KiB text cap, 256 KiB non-PDF text attachment cap & 
       'files',
       'truncated',
     )
-    expect(res.accepted.map((a) => a.fileName)).toEqual(['exact-256k.ts', 'spec.pdf'])
+    expect(res.accepted.map((a) => a.fileName)).toEqual(['exact-128k.ts', 'spec.pdf'])
     expect(res.skipped).toHaveLength(1)
     expect(res.skipped[0]).toMatchObject({
       name: 'oversized.html',
       reason: 'text_file_too_large',
-      sizeBytes: MAX_TEXT_DOCUMENT_BYTES + 1,
-      maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+      sizeBytes: 131_073,
+      maxBytes: 131_072,
+      cumulative: false,
     })
 
-    // 2. ChatComposer blocks >64 KiB UTF-8 text without clearing draft or calling onSend
+    // 2. ChatComposer UTF-8 inline text boundary:
+    //    - 16_384 B exact ASCII passes
+    //    - 16_385 B ASCII is blocked pre-submit with 16 KiB + file-attachment guidance
+    //    - Multi-byte UTF-8 CJK (> 16_384 B with .length < 16_384) is blocked pre-submit with file-attachment guidance
     const sid = useAppStore.getState().activeSessionId!
-    const hugeText = 'x'.repeat(MAX_SEND_MESSAGE_TEXT_BYTES + 100)
+    const exactAscii = 'x'.repeat(16_384)
+    const overAscii = 'x'.repeat(16_385)
+    const overUtf8Cjk = '汉'.repeat(5_462) // 5_462 chars (JS .length < 16_384) = 16_386 UTF-8 bytes (> 16_384 B)
+    expect(overUtf8Cjk.length).toBeLessThan(16_384)
+    expect(new TextEncoder().encode(overUtf8Cjk).byteLength).toBe(16_386)
+
     const onSend = vi.fn(async () => {})
-    await act(async () => {
-      useAppStore.setState({ toasts: [], draftsBySession: { [sid]: hugeText } })
-    })
     const composerEl = await mountNode(
       <ChatComposer
         sessionId={sid}
@@ -890,13 +896,44 @@ describe('D77-4 Group 5: 64 KiB text cap, 256 KiB non-PDF text attachment cap & 
         onIngestCandidates={async () => {}}
       />,
     )
+
+    // 2a. Exact 16_384 B passes
+    await act(async () => {
+      useAppStore.setState({ toasts: [], draftsBySession: { [sid]: exactAscii } })
+    })
+    await act(async () => {
+      composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
+    })
+    expect(onSend).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().toasts.some((t) => t.tone === 'err')).toBe(false)
+
+    // 2b. 16_385 B ASCII blocked pre-submit, preserving draft & guiding file attachment
+    onSend.mockClear()
+    await act(async () => {
+      useAppStore.setState({ toasts: [], draftsBySession: { [sid]: overAscii } })
+    })
     await act(async () => {
       composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
     })
     expect(onSend).not.toHaveBeenCalled()
-    expect(useAppStore.getState().draftsBySession[sid]).toBe(hugeText)
-    const sizeToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
-    expect(sizeToast?.text).toContain('64 KiB')
+    expect(useAppStore.getState().draftsBySession[sid]).toBe(overAscii)
+    const asciiToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
+    expect(asciiToast?.text).toContain('16 KiB')
+    expect(asciiToast?.text.toLowerCase()).toContain('file attachment')
+
+    // 2c. Multi-byte UTF-8 CJK (5_462 chars = 16_386 B > 16_384 B) blocked pre-submit with file-attachment guidance
+    onSend.mockClear()
+    await act(async () => {
+      useAppStore.setState({ toasts: [], draftsBySession: { [sid]: overUtf8Cjk } })
+    })
+    await act(async () => {
+      composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
+    })
+    expect(onSend).not.toHaveBeenCalled()
+    expect(useAppStore.getState().draftsBySession[sid]).toBe(overUtf8Cjk)
+    const cjkToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
+    expect(cjkToast?.text).toContain('16 KiB')
+    expect(cjkToast?.text.toLowerCase()).toContain('file attachment')
 
     // 3. Friendly hiring & validation_failed formatting
     const hiringCard = parseStructuredChatError({
@@ -920,10 +957,10 @@ describe('D77-4 Group 5: 64 KiB text cap, 256 KiB non-PDF text attachment cap & 
       message: 'validation_failed',
     })
     expect(valCard.title).not.toBe('validation_failed')
-    expect(valCard.reason).toContain('64 KiB')
-    expect(valCard.reason).toContain('256 KiB')
+    expect(valCard.reason).toContain('16 KiB')
+    expect(valCard.reason).toContain('128 KiB')
 
-    // 4. ChatView file input ingest surfaces localized 256 KiB toast for oversized text file
+    // 4. ChatView file input ingest surfaces localized 128 KiB toast for single & cumulative oversized text files
     await act(async () => {
       useAppStore.setState({ toasts: [] })
     })
@@ -937,8 +974,24 @@ describe('D77-4 Group 5: 64 KiB text cap, 256 KiB non-PDF text attachment cap & 
       fileInput.dispatchEvent(new Event('change', { bubbles: true }))
     })
     expect(
-      useAppStore.getState().toasts.some((t) => t.tone === 'err' && t.text.includes('256 KiB')),
+      useAppStore.getState().toasts.some((t) => t.tone === 'err' && t.text.includes('128 KiB')),
     ).toBe(true)
+
+    await act(async () => {
+      useAppStore.setState({ toasts: [], richAttachmentsBySession: { [sid]: [] } })
+    })
+    const partA = new File(['a'.repeat(70 * 1024)], 'part-a.ts', { type: 'text/plain' })
+    const partB = new File(['b'.repeat(70 * 1024)], 'part-b.ts', { type: 'text/plain' })
+    Object.defineProperty(fileInput, 'files', {
+      value: [partA, partB],
+      configurable: true,
+    })
+    await act(async () => {
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    const cumToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
+    expect(cumToast?.text).toContain('128 KiB')
+    expect(cumToast?.text.toLowerCase()).toContain('cumulative')
   })
 })
 
@@ -1129,7 +1182,7 @@ describe('D77-6 Group 6: NeedsYouView auto-refresh/localization/overflow/workspa
   })
 })
 
-describe('D77-6 Group 7: EnginesToolbarAndUpdates check-updates receipt, GeneralSettingsTab Tier 2/1 toggle & D59 copy hygiene', () => {
+describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, GeneralSettingsTab read-only D59 security card & copy hygiene', () => {
   it('emits toastOk + HH:mm timestamp on Check Updates (0 updates & >0 updates) and skips on error', async () => {
     await setupDemoStore('en')
     const backends = useAppStore.getState().backends
@@ -1212,44 +1265,51 @@ describe('D77-6 Group 7: EnginesToolbarAndUpdates check-updates receipt, General
     }
   })
 
-  it('renders Tier 2 / Tier 1 execution mode toggle in GeneralSettingsTab calling updateAppSettings and contains zero D59 forbidden terms across all 7 locales', async () => {
+  it('renders honest read-only D59 Execution Security Mode card in GeneralSettingsTab with zero interactive toggles, zero updateAppSettings calls, and zero D59 forbidden terms across all 7 locales', async () => {
     await setupDemoStore('zh-CN')
     const cmdSpy = vi.spyOn(demo, 'command')
     try {
-      const el = await mountNode(<GeneralSettingsTab />)
-      const section = el.querySelector<HTMLElement>('[data-slot="native-execution-mode-section"]')!
-      expect(section).not.toBeNull()
+      const zhEl = await mountNode(<GeneralSettingsTab />)
+      const zhSection = zhEl.querySelector<HTMLElement>('[data-slot="native-execution-mode-section"]')!
+      expect(zhSection).not.toBeNull()
+      expect(zhSection.getAttribute('data-execution-mode-readonly')).toBe('true')
+      expect(zhSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
+      expect(zhSection.textContent).toContain('本机登录直连（Tier 2）')
+      expect(zhSection.textContent).toContain('模型服务商')
+      expect(
+        zhSection.querySelectorAll('button, input, [role="radio"], [role="radiogroup"], [role="switch"]'),
+      ).toHaveLength(0)
 
-      const tier2Btn = section.querySelector<HTMLButtonElement>('[data-native-exec-mode="tier2_local_login_direct"]')!
-      const tier1Btn = section.querySelector<HTMLButtonElement>('[data-native-exec-mode="tier1_zero_net_relay"]')!
-      expect(tier2Btn).not.toBeNull()
-      expect(tier1Btn).not.toBeNull()
-
+      // Clicking anywhere in the status card must trigger ZERO update_app_settings commands
       await act(async () => {
-        tier1Btn.click()
+        zhSection.click()
+        zhSection.querySelector<HTMLElement>('[data-execution-mode-active-badge]')?.click()
+        zhSection.querySelector<HTMLElement>('[data-execution-mode-lock-badge]')?.click()
       })
       expect(
-        cmdSpy.mock.calls.some(
-          ([req]) =>
-            req.op === 'update_app_settings' &&
-            req.patch.native_execution_mode === 'tier1_zero_net_relay',
-        ),
-      ).toBe(true)
+        cmdSpy.mock.calls.some(([req]) => req.op === 'update_app_settings'),
+      ).toBe(false)
 
-      cmdSpy.mockClear()
+      // English rendering check
       await act(async () => {
-        tier2Btn.click()
+        await i18n.changeLanguage('en')
       })
+      const enEl = await mountNode(<GeneralSettingsTab />)
+      const enSection = enEl.querySelector<HTMLElement>('[data-slot="native-execution-mode-section"]')!
+      expect(enSection.getAttribute('data-execution-mode-readonly')).toBe('true')
+      expect(enSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
+      expect(enSection.textContent).toContain('Local Login Direct (Tier 2)')
+      expect(enSection.textContent).toContain('Model Providers')
       expect(
-        cmdSpy.mock.calls.some(
-          ([req]) =>
-            req.op === 'update_app_settings' &&
-            req.patch.native_execution_mode === 'tier2_local_login_direct',
-        ),
-      ).toBe(true)
+        enSection.querySelectorAll('button, input, [role="radio"], [role="radiogroup"], [role="switch"]'),
+      ).toHaveLength(0)
 
-      // Strict D59 copy hygiene across ALL 7 locales for all new D77 keys
-      const FORBIDDEN_RE = /中继|\brelay\b|\bACP\b|token extraction|代理|\bproxy\b/i
+      // Strict D59 forbidden-word guard across ALL 7 locales (including negations)
+      const FORBIDDEN_RE =
+        /relay|中继|中转|中轉|リレー|relais|retransm|proxy|代理|\bACP\b|token[\s_-]*extract|提取.*token|令牌提取/i
+      expect(FORBIDDEN_RE.test(zhSection.textContent ?? '')).toBe(false)
+      expect(FORBIDDEN_RE.test(enSection.textContent ?? '')).toBe(false)
+
       const locales = {
         en: enLocale,
         'zh-CN': zhCnLocale,
@@ -1259,12 +1319,13 @@ describe('D77-6 Group 7: EnginesToolbarAndUpdates check-updates receipt, General
         fr: frLocale,
         pt: ptLocale,
       }
-      const newKeys: Array<[string, string]> = [
+      const d77Keys: Array<[string, string]> = [
         ['group', 'perBotRoutesCapsule'],
         ['group', 'memberRoutesTitle'],
         ['group', 'manageGroupRoutes'],
         ['chat', 'messageTooLargeNotice'],
         ['attachments', 'textFileTooLargeNotice'],
+        ['attachments', 'textFilesCumulativeTooLargeNotice'],
         ['errors', 'validationFailedHint'],
         ['errors', 'noReadyHiringEngineTitle'],
         ['errors', 'noReadyHiringEngineDesc'],
@@ -1275,17 +1336,25 @@ describe('D77-6 Group 7: EnginesToolbarAndUpdates check-updates receipt, General
         ['updates', 'checkedAtShort'],
         ['settings', 'nativeExecModeTitle'],
         ['settings', 'nativeExecModeSubtitle'],
+        ['settings', 'nativeExecModeLockedBadge'],
         ['settings', 'nativeExecModeDirectTitle'],
         ['settings', 'nativeExecModeDirectDesc'],
-        ['settings', 'nativeExecModeSandboxTitle'],
-        ['settings', 'nativeExecModeSandboxDesc'],
+        ['settings', 'nativeExecModeApiGuide'],
       ]
+      const nonCjkLocales = new Set(['en', 'es', 'fr', 'pt'])
+      const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/
       for (const [locName, loc] of Object.entries(locales)) {
         const dict = loc as unknown as Record<string, Record<string, string>>
-        for (const [sec, key] of newKeys) {
+        // Obsolete Tier-1 sandbox keys must be cleanly removed
+        expect(dict.settings.nativeExecModeSandboxTitle).toBeUndefined()
+        expect(dict.settings.nativeExecModeSandboxDesc).toBeUndefined()
+        for (const [sec, key] of d77Keys) {
           const val = dict[sec][key]
           expect(val, `${locName}:${sec}.${key} exists`).toBeTruthy()
           expect(FORBIDDEN_RE.test(val), `${locName}:${sec}.${key} forbidden D59 term: "${val}"`).toBe(false)
+          if (nonCjkLocales.has(locName)) {
+            expect(CJK_RE.test(val), `${locName}:${sec}.${key} CJK leak: "${val}"`).toBe(false)
+          }
         }
       }
     } finally {
@@ -1669,9 +1738,25 @@ describe('D77 R1 BLOCK & Non-Blocking Regressions (B1–B3, N1–N2)', () => {
     expect(onSend).toHaveBeenLastCalledWith(undefined, ['bot-rev-qa'])
   })
 
-  it('N1: enforces cumulative 256 KiB cap across multiple non-PDF text/code attachments (in-batch and against existing)', async () => {
-    const f1 = new File(['a'.repeat(200 * 1024)], 'part1.ts', { type: 'text/plain' })
-    const f2 = new File(['b'.repeat(200 * 1024)], 'part2.ts', { type: 'text/plain' })
+  it('N1 (v1.1): enforces exact 128 KiB cumulative cap across multiple non-PDF text/code attachments (<= 128 KiB passes; 70 KiB + 70 KiB blocked in-batch and against existing)', async () => {
+    // Cumulative == 128 KiB (64 KiB + 64 KiB = 131_072 B) passes cleanly
+    const halfA = new File(['a'.repeat(64 * 1024)], 'half-a.ts', { type: 'text/plain' })
+    const halfB = new File(['b'.repeat(64 * 1024)], 'half-b.ts', { type: 'text/plain' })
+    const exactRes = await processIncomingAttachments(
+      [
+        { kind: 'file', file: halfA },
+        { kind: 'file', file: halfB },
+      ],
+      [],
+      'files',
+      'truncated',
+    )
+    expect(exactRes.accepted.map((a) => a.fileName)).toEqual(['half-a.ts', 'half-b.ts'])
+    expect(exactRes.skipped).toHaveLength(0)
+
+    // Cumulative > 128 KiB (70 KiB + 70 KiB = 140 KiB) blocks second file in-batch
+    const f1 = new File(['a'.repeat(70 * 1024)], 'part1.ts', { type: 'text/plain' })
+    const f2 = new File(['b'.repeat(70 * 1024)], 'part2.ts', { type: 'text/plain' })
 
     const batchRes = await processIncomingAttachments(
       [
@@ -1687,12 +1772,13 @@ describe('D77 R1 BLOCK & Non-Blocking Regressions (B1–B3, N1–N2)', () => {
     expect(batchRes.skipped[0]).toMatchObject({
       name: 'part2.ts',
       reason: 'text_file_too_large',
-      sizeBytes: 400 * 1024,
+      sizeBytes: 140 * 1024,
       maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+      cumulative: true,
     })
 
-    // Adding a second 200 KiB text file against existing 200 KiB text attachment is also skipped
-    const f3 = new File(['c'.repeat(200 * 1024)], 'part3.md', { type: 'text/markdown' })
+    // Adding a second 70 KiB text file against existing 70 KiB text attachment is also skipped
+    const f3 = new File(['c'.repeat(70 * 1024)], 'part3.md', { type: 'text/markdown' })
     const existingRes = await processIncomingAttachments(
       [{ kind: 'file', file: f3 }],
       batchRes.accepted,
@@ -1703,8 +1789,9 @@ describe('D77 R1 BLOCK & Non-Blocking Regressions (B1–B3, N1–N2)', () => {
     expect(existingRes.skipped[0]).toMatchObject({
       name: 'part3.md',
       reason: 'text_file_too_large',
-      sizeBytes: 400 * 1024,
+      sizeBytes: 140 * 1024,
       maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+      cumulative: true,
     })
   })
 

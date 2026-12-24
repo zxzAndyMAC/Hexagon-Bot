@@ -285,7 +285,7 @@
       "actionSwitchEngine": "Trocar motor",
       "actionOpenProviders": "Provedores de modelos"
     },
-    "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de {{max}}. Encurte o texto ou divida em mensagens menores."
+    "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de texto inline de {{max}}. Encurte o texto ou envie como anexo de arquivo."
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -703,12 +703,12 @@
     "tabPermissions": "Permissões e privacidade",
     "unlimitedPlaceholder": "Ilimitado",
     "tabStorage": "Armazenamento",
-    "nativeExecModeTitle": "Modo de execução de motores locais",
-    "nativeExecModeSubtitle": "Escolha se motores CLI locais autenticados podem executar diretamente ou ficar restritos apenas aos provedores de modelos HTTP configurados.",
-    "nativeExecModeDirectTitle": "Login local direto (Recomendado)",
-    "nativeExecModeDirectDesc": "Permite que motores CLI locais autenticados executem diretamente.",
-    "nativeExecModeSandboxTitle": "Sandbox sem rede (Estrito)",
-    "nativeExecModeSandboxDesc": "Desativa a execução direta de CLI locais e usa apenas provedores de modelos HTTP configurados explicitamente."
+    "nativeExecModeTitle": "Modo de segurança de execução",
+    "nativeExecModeSubtitle": "Política de conexão imposta pelo sistema para motores CLI locais.",
+    "nativeExecModeLockedBadge": "Bloqueado pelo sistema · Somente leitura",
+    "nativeExecModeDirectTitle": "Login local direto (Tier 2)",
+    "nativeExecModeDirectDesc": "Os motores CLI locais conectam-se diretamente usando seu login oficial local. Este modo é bloqueado no nível do sistema para proteger a segurança da conta.",
+    "nativeExecModeApiGuide": "Se precisar de roteamento puramente por API, configure e selecione um modelo de API direta em Provedores de modelos."
   },
   "debugLogs": {
     "title": "Logs de depuração",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "Mensagem inválida recebida do serviço local. Tente novamente.",
     "unsupported": "Esta operação não é suportada no modo atual.",
     "internal": "Ocorreu um erro ao concluir esta solicitação. Tente novamente.",
-    "validationFailedHint": "Verifique se o texto da mensagem tem até 64 KiB e os anexos de texto até 256 KiB e tente novamente.",
+    "validationFailedHint": "Verifique se o texto inline da mensagem tem até 16 KiB e os anexos de texto acumulados têm até 128 KiB e tente novamente.",
     "noReadyHiringEngineTitle": "Nenhum motor pronto disponível para contratação",
     "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações."
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "Anexo ignorado ({{code}})",
     "sessionRequired": "Selecione ou crie uma sessão antes de anexar arquivos",
     "stagingInProgress": "Preparando anexos…",
-    "textFileTooLargeNotice": "{{name}} ignorado ({{size}}): anexos de texto e código devem ter no máximo {{max}}."
+    "textFileTooLargeNotice": "{{name}} ignorado ({{size}}): cada anexo de texto ou código deve ter no máximo {{max}}.",
+    "textFilesCumulativeTooLargeNotice": "{{name}} ignorado: o total de anexos de texto e código ({{size}}) excede o limite acumulado de {{max}} por turno."
   },
   "autonomy": {
     "title": "Nível de autonomia",

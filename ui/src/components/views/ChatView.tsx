@@ -401,11 +401,16 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         if (textTooLarge.length > 0) {
           const first = textTooLarge[0]
           toastError(
-            t('attachments.textFileTooLargeNotice', {
-              name: first.name,
-              size: formatBytes(first.sizeBytes ?? 0),
-              max: '256 KiB',
-            }),
+            t(
+              first.cumulative
+                ? 'attachments.textFilesCumulativeTooLargeNotice'
+                : 'attachments.textFileTooLargeNotice',
+              {
+                name: first.name,
+                size: formatBytes(first.sizeBytes ?? 0),
+                max: '128 KiB',
+              },
+            ),
           )
         }
         const otherSkippedCount = res.skipped.length - textTooLarge.length

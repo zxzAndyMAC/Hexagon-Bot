@@ -19,7 +19,7 @@ export {
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024 // 20 MiB
 export const MAX_IMAGES_PER_MESSAGE = 10
 export const MAX_FILE_BYTES = 10 * 1024 * 1024 // 10 MiB (unified contract document cap)
-export const MAX_TEXT_DOCUMENT_BYTES = 256 * 1024 // 256 KiB (D77-4 non-PDF text/code attachment cap)
+export const MAX_TEXT_DOCUMENT_BYTES = 128 * 1024 // 128 KiB (D77 v1.1 non-PDF text/code attachment per-file & cumulative per-turn cap)
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024 // 2 MiB
 export const MAX_TEXT_PREVIEW_BYTES = 200 * 1024 // 200 KiB
 export const MAX_FOLDER_FILES = 500
@@ -415,6 +415,7 @@ export interface SkippedAttachment {
   reason: SkipReason
   sizeBytes?: number
   maxBytes?: number
+  cumulative?: boolean
 }
 
 export interface ProcessedAttachmentsResult {
@@ -557,17 +558,27 @@ export async function processIncomingAttachments(
     }
 
     const isNonPdfTextDoc = !isPdfFile(file) && isTextOrCodeFile(file)
-    if (
-      isNonPdfTextDoc &&
-      (file.size > MAX_TEXT_DOCUMENT_BYTES || textDocBytes + file.size > MAX_TEXT_DOCUMENT_BYTES)
-    ) {
-      skipped.push({
-        name: file.name,
-        reason: 'text_file_too_large',
-        sizeBytes: file.size > MAX_TEXT_DOCUMENT_BYTES ? file.size : textDocBytes + file.size,
-        maxBytes: MAX_TEXT_DOCUMENT_BYTES,
-      })
-      continue
+    if (isNonPdfTextDoc) {
+      if (file.size > MAX_TEXT_DOCUMENT_BYTES) {
+        skipped.push({
+          name: file.name,
+          reason: 'text_file_too_large',
+          sizeBytes: file.size,
+          maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+          cumulative: false,
+        })
+        continue
+      }
+      if (textDocBytes + file.size > MAX_TEXT_DOCUMENT_BYTES) {
+        skipped.push({
+          name: file.name,
+          reason: 'text_file_too_large',
+          sizeBytes: textDocBytes + file.size,
+          maxBytes: MAX_TEXT_DOCUMENT_BYTES,
+          cumulative: true,
+        })
+        continue
+      }
     }
 
     if (file.size > MAX_FILE_BYTES) {

@@ -285,7 +285,7 @@
       "actionSwitchEngine": "切換引擎",
       "actionOpenProviders": "模型服務商"
     },
-    "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則 {{max}} 上限。請精簡內容或拆分傳送。"
+    "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -703,12 +703,12 @@
     "tabPermissions": "系統權限與隱私",
     "unlimitedPlaceholder": "不限制",
     "tabStorage": "儲存與記憶",
-    "nativeExecModeTitle": "本機引擎執行模式",
-    "nativeExecModeSubtitle": "控制已登入的本機 CLI 引擎是否允許直連執行，或嚴格限制為僅使用已明確設定的 HTTP 模型服務商。",
-    "nativeExecModeDirectTitle": "本機登入直連（推薦）",
-    "nativeExecModeDirectDesc": "允許已登入的本機 CLI 引擎直接執行。",
-    "nativeExecModeSandboxTitle": "零網隔離沙箱（嚴格模式）",
-    "nativeExecModeSandboxDesc": "停用本機 CLI 直連，僅使用已明確設定的 HTTP 模型服務商。"
+    "nativeExecModeTitle": "執行安全模式",
+    "nativeExecModeSubtitle": "本機 CLI 引擎的系統級預設安全連線策略。",
+    "nativeExecModeLockedBadge": "系統鎖定 · 唯讀",
+    "nativeExecModeDirectTitle": "本機登入直連（Tier 2）",
+    "nativeExecModeDirectDesc": "本機 CLI 引擎僅透過官方本機登入直連運作，已在系統層鎖定以保障帳號安全。",
+    "nativeExecModeApiGuide": "如需純 API 呼叫路徑，請前往「模型服務商」設定並選用直連 API 模型。"
   },
   "debugLogs": {
     "title": "除錯日誌（Debug Mode）",
@@ -1005,7 +1005,7 @@
     "invalidFrame": "收到來自本機服務的無效訊息，請再試一次。",
     "unsupported": "目前模式不支援此操作。",
     "internal": "完成此要求時發生問題，請稍後再試。",
-    "validationFailedHint": "請確認單則文字不超過 64 KiB、純文字附件不超過 256 KiB，檢查後再試。",
+    "validationFailedHint": "請確認單則內嵌文字不超過 16 KiB、單回合純文字附件累計不超過 128 KiB，檢查後再試。",
     "noReadyHiringEngineTitle": "目前沒有可用於招募的就緒引擎",
     "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。"
   },
@@ -1020,7 +1020,8 @@
     "rejectedSingle": "已略過附件（{{code}}）",
     "sessionRequired": "請先選取或建立工作階段後再加入附件",
     "stagingInProgress": "正在暫存附件…",
-    "textFileTooLargeNotice": "已略過 {{name}}（{{size}}）：純文字與程式碼附件上限為 {{max}}。"
+    "textFileTooLargeNotice": "已略過 {{name}}（{{size}}）：單一純文字與程式碼附件上限為 {{max}}。",
+    "textFilesCumulativeTooLargeNotice": "已略過 {{name}}：單回合純文字與程式碼附件累計大小（{{size}}）超出 {{max}} 上限。"
   },
   "autonomy": {
     "title": "自治等級",

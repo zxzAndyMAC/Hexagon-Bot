@@ -32,7 +32,7 @@ import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule }
 
 const COMPOSER_MIN_HEIGHT = 44
 const COMPOSER_MAX_HEIGHT = 220
-export const MAX_SEND_MESSAGE_TEXT_BYTES = 65_536
+export const MAX_SEND_MESSAGE_TEXT_BYTES = 16 * 1024
 
 const utf8Encoder = new TextEncoder()
 const MENTION_LEFT_WORD_RE = /[A-Za-z0-9._-]/
@@ -482,7 +482,7 @@ export function ChatComposer(props: ChatComposerProps) {
       toastError(
         t('chat.messageTooLargeNotice', {
           size: formatBytes(byteLen),
-          max: '64 KiB',
+          max: '16 KiB',
         }),
       )
       return
