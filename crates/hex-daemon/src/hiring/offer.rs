@@ -341,18 +341,27 @@ fn resolve_or_create_chain(
             return Ok(chain_id);
         }
     }
-    // Reuse any existing shared FallbackChain when no custom chain was supplied.
+    // Reuse any existing shared FallbackChain when no custom chain was supplied,
+    // preferring real (non-Offline-demo) shared chains over demo fallbacks.
     let mut stmt =
         db.prepare("SELECT body FROM wire_records WHERE kind='FallbackChain' ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut demo_fallback = None;
     for raw in rows {
         if let Ok(chain) = serde_json::from_str::<FallbackChain>(&raw?)
             && chain.shared
         {
-            return Ok(chain.chain_id);
+            let is_demo = chain.name.starts_with("Offline demo")
+                || chain.slots.iter().all(|s| s.model_id.starts_with("demo-"));
+            if !is_demo {
+                return Ok(chain.chain_id);
+            }
+            if demo_fallback.is_none() {
+                demo_fallback = Some(chain.chain_id);
+            }
         }
     }
-    Err(Error::Exhausted)
+    demo_fallback.ok_or(Error::Exhausted)
 }
 
 fn save_wire_record<T: Serialize>(db: &Connection, kind: &str, id: &str, value: &T) -> Result<()> {

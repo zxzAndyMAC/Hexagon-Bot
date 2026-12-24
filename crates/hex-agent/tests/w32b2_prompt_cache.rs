@@ -1059,6 +1059,7 @@ fn d60_projectors_codex_claude_acp_digest_and_markdown_capsule() -> Check {
     let bare = NativePromptPayload {
         system_instructions: None,
         user_message: "go".into(),
+        user_prompt_prefix_len: 2,
         additional_context: Vec::new(),
         collaboration_mode_active: false,
         audit: Default::default(),
@@ -1075,6 +1076,7 @@ fn d60_projectors_codex_claude_acp_digest_and_markdown_capsule() -> Check {
     let overflow = NativePromptPayload {
         system_instructions: Some("z".repeat(260 * 1024)),
         user_message: "hi".into(),
+        user_prompt_prefix_len: 2,
         additional_context: Vec::new(),
         collaboration_mode_active: false,
         audit: Default::default(),

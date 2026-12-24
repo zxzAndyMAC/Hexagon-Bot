@@ -208,6 +208,7 @@ pub struct Live {
     pub(crate) installation: AgentRef,
     pub(crate) report: probe::ProbeReport,
     pub(crate) inference: Option<InferenceSource>,
+    pub(super) direct_revoked: hex_agent::live::TurnCancel,
     epoch: u64,
     retired: AtomicBool,
     observed: std::sync::Mutex<Instant>,
@@ -232,6 +233,7 @@ impl Live {
             report,
             epoch,
             retired: AtomicBool::new(false),
+            direct_revoked: Default::default(),
             negotiated: Default::default(),
             inference: None,
             execution: None,
@@ -240,6 +242,11 @@ impl Live {
 
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn revoke_direct(&self) {
+        self.direct_revoked.cancel();
+        self.retire();
     }
 
     pub(crate) fn current(&self) -> bool {
@@ -343,13 +350,22 @@ pub(crate) struct Checkpoint {
     pub through: i64,
 }
 
+pub(crate) fn has_blocking_pending_native_turn(
+    db: &Connection,
+    session: &str,
+    subject: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM native_turns n LEFT JOIN live_grants g ON g.request=n.request
+         WHERE n.session=?1 AND n.pending=1 AND (n.subject=?2 OR g.request IS NULL OR g.phase!='dispatched'))",
+        params![session, subject],
+        |r| r.get(0),
+    )?)
+}
+
 impl Checkpoint {
     pub fn resume(&self, db: &Connection) -> Result<Option<String>> {
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM native_turns WHERE session=? AND pending=1)",
-            [&self.session],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if has_blocking_pending_native_turn(db, &self.session, &self.subject)? {
             return Err(Error::OutcomeUnknown);
         }
         Ok(db

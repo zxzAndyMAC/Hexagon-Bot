@@ -96,47 +96,33 @@ pub struct NativeReceipt {
     pub authority: NativeAuthority,
 }
 
-/// All methods except review must be bounded. No default grant. The host
-/// authenticates the human principal and enforces per-call effects at the OS
-/// boundary even for native tools which never request protocol approval.
+/// Bounded host callbacks (except review). Host enforces per-call OS boundaries.
 pub trait NativeHost: Sync {
-    /// Recheck CheckedRoot, all ancestor ceilings, capabilities and generation.
     fn binding(&self) -> Result<NativeBinding>;
     fn direct_revocation(&self) -> Option<&TurnCancel> {
         None
     }
     fn redactor(&self) -> &SecretRedactor;
-    /// Exclusive registration before launch. Reject quarantined generations.
     fn register(&self, binding: &NativeBinding, cancel: &TurnCancel) -> Result<()>;
-    /// Atomically confirm the registered binding at exec. Supply a confined,
-    /// non-detachable process group, private HOME, pinned program/config and
-    /// no ambient sockets or inherited auth. Refuse if mediation is unavailable.
     fn launch(&self, binding: &NativeBinding, command: Command) -> Result<Child>;
-    /// Use AcpBackend::open with a verified OpenSpec and dequeue its initialize frame.
     fn open_acp(&self, _backend: AcpBackend) -> Result<(Session, Outbound)> {
         Err(Denied)
     }
-    /// Verify native ID, transcript watermark, engine and original grant.
     fn resume(&self, binding: &NativeBinding, native_id: &str) -> Result<()>;
-    /// Claim the next authorized host turn and open its effect fence only after Pre.
     fn begin_turn(&self, binding: &NativeBinding, turn: u64, prompt: ContentDigest) -> Result<()>;
     fn on_delta(&self, _delta: &str) -> Result<()> {
         Ok(())
     }
-    /// Revoke write access and confirm quiescence before exposing success.
     fn quiesce(&self, binding: &NativeBinding, turn: u64) -> Result<()>;
-    /// Deterministic tool/path checks may raise risk or deny, never lower it.
     fn classify(&self, request: &Value) -> Result<(Risk, bool)>;
     fn review(
         &self,
         call: &NativeCall,
         request: &Value,
     ) -> impl Future<Output = Result<Option<NativeReceipt>>> + Send;
-    /// Single-use CAS against current generation, approval and effect ledger.
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
-    /// Revoke first, cancel pending approvals and quarantine unless confirmed.
-    /// An unresolved operation requires reconciliation before any replay.
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
+    fn set_unresolved_direct_effects(&self, _unresolved: bool) {}
 }
 
 pub use super::process::{
@@ -163,7 +149,8 @@ impl<H: NativeHost> Drop for Lease<'_, H> {
 pub(super) struct Run<'a, H: NativeHost> {
     pub pipe: Channel,
     lease: Lease<'a, H>,
-    seen: HashSet<String>,
+    pub(super) seen: HashSet<String>,
+    pub(super) in_flight_direct_effects: HashSet<String>,
     pub(super) approved_until: Option<Instant>,
     pub(super) turn: u64,
     pub(super) prompt_payload: Option<Box<crate::prompt_projector::NativePromptPayload>>,
@@ -190,22 +177,30 @@ impl<'a, H: NativeHost> Run<'a, H> {
     pub fn host(&self) -> &'a H {
         self.lease.host
     }
-
     pub fn binding(&self) -> &NativeBinding {
         &self.lease.binding
     }
-
+    pub(super) fn binding_ok(&self) -> Result<()> {
+        self.binding().current(self.lease.host, &self.lease.cancel)
+    }
     pub fn check(&self) -> Result<()> {
-        self.binding()
-            .current(self.lease.host, &self.lease.cancel)?;
+        self.binding_ok()?;
         alive(self.pipe.leader()).then_some(()).ok_or(Stale)
     }
-
     pub fn guard(&self) -> &SecretRedactor {
         self.lease.host.redactor()
     }
 
     pub async fn permit(&mut self, id: &Value, request: &Value, floor: Risk) -> Result<bool> {
+        Ok(self.permit_with_risk(id, request, floor).await?.is_some())
+    }
+
+    pub(super) async fn permit_with_risk(
+        &mut self,
+        id: &Value,
+        request: &Value,
+        floor: Risk,
+    ) -> Result<Option<Risk>> {
         self.check()?;
         if self.seen.len() >= 2048
             || !(id.is_u64() || identifier(id).is_ok())
@@ -215,15 +210,15 @@ impl<'a, H: NativeHost> Run<'a, H> {
         }
         let mode = self.binding().mode();
         if mode == Mode::ReadOnlyPlan && floor != Risk::ReadOnlyProbe {
-            return Ok(false);
+            return Ok(None);
         }
         let host = self.lease.host;
         let Ok((classified, hook)) = host.classify(request) else {
-            return Ok(false);
+            return Ok(None);
         };
         let risk = floor.max(classified);
         if mode == Mode::ReadOnlyPlan && (hook || risk != Risk::ReadOnlyProbe) {
-            return Ok(false);
+            return Ok(None);
         }
         let mut verdict = mode.evaluate_tool_risk(risk, hook);
         if mode == Mode::ControlledApproval && risk != Risk::ReadOnlyProbe {
@@ -237,7 +232,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
             verdict,
         };
         let Some(receipt) = host.review(&call, request).await? else {
-            return Ok(false);
+            return Ok(None);
         };
         self.check()?;
         if receipt.call != call
@@ -249,12 +244,16 @@ impl<'a, H: NativeHost> Run<'a, H> {
             || verdict == Verdict::RequireScopedApproval
                 && receipt.authority == NativeAuthority::Policy
         {
-            return Ok(false);
+            return Ok(None);
         }
         self.approved_until = Some(receipt.expires);
         host.consume(receipt)?;
         self.check()?;
-        Ok(true)
+        if self.binding().protocol == NativeProtocol::ClaudeStream && risk != Risk::ReadOnlyProbe {
+            self.in_flight_direct_effects
+                .insert(format!("claude:{}:{id}", self.turn));
+        }
+        Ok(Some(risk))
     }
 
     async fn drive(
@@ -273,10 +272,11 @@ impl<'a, H: NativeHost> Run<'a, H> {
         }
         while let Some(mut turn) = turns.recv().await {
             self.check()?;
-            if turn.done.is_closed()
-                || turn.prompt.len() > 65536
-                || !clean_conversation_text(&turn.prompt, self.guard())
-            {
+            let prompt_ok = self.prompt_payload.as_ref().map_or_else(
+                || clean_conversation_text(&turn.prompt, self.guard()),
+                |p| p.validate_turn_prompt(&turn.prompt, self.guard()),
+            );
+            if turn.done.is_closed() || turn.prompt.len() > FRAME || !prompt_ok {
                 return Err(Denied);
             }
             self.turn = self.turn.checked_add(1).ok_or(Stale)?;
@@ -311,6 +311,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
                 })
                 .map_err(|_| Stale)?;
             self.lease.unresolved = false;
+            self.in_flight_direct_effects.clear();
             if protocol == LegacyCodex {
                 break;
             }
@@ -320,8 +321,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
 }
 
 impl Installation {
-    /// One task per session. Close the sender to drain, cancel to abort. Any
-    /// error after dispatch closes the process, never retries the request.
+    /// One task per session; any error after dispatch closes the process without retry.
     pub async fn serve(
         self,
         host: &impl NativeHost,
@@ -358,9 +358,9 @@ impl Installation {
         if let Some(id) = resume {
             identifier(&Value::from(id))?;
             host.redactor().inspect(id).map_err(|_| Denied)?;
-            if binding.protocol == LegacyCodex {
-                return Err(Denied);
-            }
+            (binding.protocol != LegacyCodex)
+                .then_some(())
+                .ok_or(Denied)?;
             host.resume(&binding, id)?;
         }
         let root = File::options()
@@ -405,6 +405,7 @@ impl Installation {
             pipe,
             lease,
             seen: HashSet::new(),
+            in_flight_direct_effects: HashSet::new(),
             turn: 0,
             prompt_payload: self.prompt_payload,
             approved_until: None,
@@ -414,17 +415,12 @@ impl Installation {
             stream: super::stream::StreamSanitizer::default(),
             steering: Vec::new(),
         };
-        let direct_revocation = async {
-            match host.direct_revocation() {
-                Some(token) => token.cancelled().await,
-                None => std::future::pending().await,
-            }
-        };
         let result = tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Stale),
-            () = direct_revocation => Err(Stale),
+            () = async { if let Some(t) = host.direct_revocation() { t.cancelled().await } else { std::future::pending().await } } => Err(Stale),
             () = tokio::time::sleep(Duration::from_secs(1800)) => Err(AgentError::Timeout),
+            result = run.drive(self.acp_model.as_deref(), resume, turns) => result,
             err = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -433,9 +429,9 @@ impl Installation {
                     }
                 }
             } => Err(err),
-            result = run.drive(self.acp_model.as_deref(), resume, turns) => result,
         };
         let unresolved = run.lease.unresolved;
+        host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());
         drop(run);
         if unresolved
             || !cancel

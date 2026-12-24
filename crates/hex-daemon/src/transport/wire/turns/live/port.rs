@@ -538,7 +538,10 @@ impl AgentHostPort for Host {
                 )?;
                 Ok(lease)
             })
-            .map_err(|_| Denied)?;
+            .map_err(|err| match err {
+                Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+                _ => Denied,
+            })?;
         self.bound = Some(s.fence.clone());
         Ok(())
     }
@@ -616,11 +619,13 @@ impl Host {
                     )?;
                     plan.check(db, &lane)?;
                 }
-                require(!db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM native_turns WHERE session=? AND pending=1)",
-                    [lane.active.session_id.as_str()],
-                    |r| r.get::<_, bool>(0),
-                )?)?;
+                if crate::platform::probe_cache::has_blocking_pending_native_turn(
+                    db,
+                    lane.active.session_id.as_str(),
+                    lane.active.summary.bot_id.as_str(),
+                )? {
+                    return Err(Error::OutcomeUnknown);
+                }
                 // Recompute expiry after any wait for the main writer.
                 // This reads only memory and never calls the telemetry actor.
                 let quota = ledger.fresh_subscription(pool)?;
@@ -659,7 +664,10 @@ impl Host {
                 require(!cancel.is_cancelled())?;
                 Ok(Ok(price))
             })
-            .map_err(|_| Denied)?;
+            .map_err(|err| match err {
+                Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+                _ => Denied,
+            })?;
         self.rt.changes.notify();
         let price = outcome.map_err(|()| {
             self.lane.halted = true;
@@ -960,7 +968,10 @@ impl LiveHost for Host {
                 let ok = lane.step_allowed(db)?;
                 Ok((ok, lane))
             })
-            .map_err(|_| Denied)?;
+            .map_err(|err| match err {
+                Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+                _ => Denied,
+            })?;
         self.lane = allowed.1;
         if !allowed.0 {
             self.token.cancel();

@@ -338,8 +338,10 @@ impl Kernel {
                 receipt.consume(r.resource(db)?, receipts::digest(&(decision, &new))?)?;
             }
             let event = if r.observation {
+                let orphan_shadow =
+                    turns::live::has_interrupted_shadow_for_turn(db, &r.f.turn.to_string())?;
                 require(
-                    r.live
+                    (r.live || orphan_shadow)
                         && r.operation == "external"
                         && r.unverified
                         && r.state == "review"

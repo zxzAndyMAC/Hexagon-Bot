@@ -152,7 +152,7 @@ pub(in crate::transport::wire) fn prepare(k: &Kernel, cmd: &C) -> Result<Option<
     if !mentions.is_empty() {
         return Ok(None);
     }
-    valid(!text.trim().is_empty() && text.len() <= 16384)?;
+    valid(!text.trim().is_empty() && text.len() <= 16_384)?;
     w3_work::inspect(text)?;
     let id = session_id.clone();
     let reply = reply_to.clone();
@@ -184,6 +184,13 @@ pub(in crate::transport::wire) fn prepare(k: &Kernel, cmd: &C) -> Result<Option<
         "schema":{"selected_bot_ids":["bot_id"],"rationale":"brief reason","handoff_order":[]},
         "max_active_bots":domain(&group)?.1,"candidates":candidates,"message":text
     }))?;
+    // SmartRoute stays strictly HttpOnly to protect its latency budget and deterministic fallback.
+    if k.providers
+        .pick_internal_route(None, turns::providers::InternalRoutePolicy::HttpOnly)
+        .is_none()
+    {
+        return Ok(None);
+    }
     let Ok(Some(raw)) = utility::infer(k, &session, Some(group.clone()), prompt) else {
         return Ok(None);
     };
@@ -195,6 +202,114 @@ pub(in crate::transport::wire) fn prepare(k: &Kernel, cmd: &C) -> Result<Option<
         group,
         proposal,
     }))
+}
+
+fn is_mention_boundary_before(ch: char) -> bool {
+    !(ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn is_mention_boundary_after(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | '.'
+                | ':'
+                | ';'
+                | '!'
+                | '?'
+                | ')'
+                | ']'
+                | '}'
+                | '"'
+                | '\''
+                | '/'
+                | '\\'
+                | '，'
+                | '。'
+                | '：'
+                | '；'
+                | '！'
+                | '？'
+                | '、'
+                | '）'
+                | '】'
+                | '」'
+                | '》'
+        )
+}
+
+/// Defense-in-depth MentionOnly text fallback: when `mentions` is empty in a `MentionOnly`
+/// group, scans `text` for `@<display_name>` ordered by member `display_name` byte length
+/// descending (supporting CJK & hyphens, strictly matching actual members of that group).
+pub(in crate::transport::wire) fn resolve_mention_only_text(
+    db: &Connection,
+    target: &SessionTarget,
+    text: &str,
+    mentions: &[BotId],
+) -> Result<Vec<BotId>> {
+    if !mentions.is_empty() {
+        return Ok(mentions.to_vec());
+    }
+    let SessionTarget::GroupChat { group_id } = target else {
+        return Ok(Vec::new());
+    };
+    let group = Group::get(db, group_id)?;
+    if group.policy.routing_mode != GroupRoutingMode::MentionOnly {
+        return Ok(Vec::new());
+    }
+    let mut members: Vec<(BotId, String)> = Vec::with_capacity(group.member_bot_ids.len());
+    for bot_id in &group.member_bot_ids {
+        if let Ok(bot) = Bot::get(db, bot_id) {
+            let name = bot.display_name.trim().to_owned();
+            if !name.is_empty() {
+                members.push((bot_id.clone(), name));
+            }
+        }
+    }
+    // Longest display_name first so `@前端设计师-QA` matches before `@前端设计师`.
+    members.sort_by(|a, b| {
+        b.1.len()
+            .cmp(&a.1.len())
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
+    let mut matched: Vec<(usize, BotId)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut occupied: Vec<(usize, usize)> = Vec::new();
+    for (bot_id, name) in &members {
+        let needle = format!("@{name}");
+        let mut search_from = 0usize;
+        while let Some(rel) = text[search_from..].find(&needle) {
+            let start = search_from + rel;
+            let end = start + needle.len();
+            search_from = start + 1;
+            if occupied.iter().any(|&(s, e)| start < e && end > s) {
+                continue;
+            }
+            let before_ok = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(is_mention_boundary_before);
+            let after_ok = text[end..]
+                .chars()
+                .next()
+                .is_none_or(is_mention_boundary_after);
+            if before_ok && after_ok {
+                occupied.push((start, end));
+                if seen.insert(bot_id.clone()) {
+                    matched.push((start, bot_id.clone()));
+                }
+            }
+        }
+    }
+    matched.sort_by_key(|(pos, _)| *pos);
+    let bots: Vec<BotId> = matched.into_iter().map(|(_, id)| id).collect();
+    if bots.is_empty() {
+        return Err(Error::Protocol(Box::new(ProtocolError::new(
+            ErrorCode::ValidationFailed,
+            "This group uses Mention-Only routing. Mention at least one group member with @name.",
+        ))));
+    }
+    Ok(bots)
 }
 
 type WaveSnapshot = (Group, core::UuidV7);
@@ -251,6 +366,12 @@ fn decide(
         ..
     } = wave.route_with_reply_target(&g, target, &explicit, advice.map(|a| &a.proposal), max)
     else {
+        if g.policy.routing_mode == core::RoutingMode::MentionOnly && explicit.is_empty() {
+            return Err(Error::Protocol(Box::new(ProtocolError::new(
+                ErrorCode::ValidationFailed,
+                "This group uses Mention-Only routing. Mention at least one group member with @name.",
+            ))));
+        }
         return Err(Error::Invalid);
     };
     let bots = recipients
@@ -361,5 +482,84 @@ pub(in crate::transport::wire) fn next(
             Ok(Some(from.clone()))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod d77_routing_tests {
+    use super::*;
+
+    #[test]
+    fn mention_only_fallback_resolves_cjk_hyphen_members_and_rejects_non_members() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.db.write(|db| {
+            let chain = FallbackChain::all(db)?
+                .into_iter()
+                .next()
+                .ok_or(Error::Invalid)?;
+            let b1 = catalog::save_bot(
+                db,
+                None,
+                ("前端设计师-QA".into(), "accent".into()),
+                "frontend".into(),
+                chain.chain_id.clone(),
+                ToolPermissionProfile::ReadOnly,
+                Default::default(),
+            )?;
+            let b2 = catalog::save_bot(
+                db,
+                None,
+                ("全栈审查师-QA".into(), "accent".into()),
+                "reviewer".into(),
+                chain.chain_id.clone(),
+                ToolPermissionProfile::ReadOnly,
+                Default::default(),
+            )?;
+            let outsider = catalog::save_bot(
+                db,
+                None,
+                ("Offline demo".into(), "accent".into()),
+                "outsider".into(),
+                chain.chain_id,
+                ToolPermissionProfile::ReadOnly,
+                Default::default(),
+            )?;
+            let group = catalog::save_group(
+                db,
+                None,
+                "双引擎协作工坊-QA".into(),
+                "accent".into(),
+                vec![b1.bot_id.clone(), b2.bot_id.clone()],
+                GroupPolicy {
+                    routing_mode: GroupRoutingMode::MentionOnly,
+                    max_bot_hops: 3,
+                },
+            )?;
+            let target = SessionTarget::GroupChat {
+                group_id: group.group_id,
+            };
+
+            let resolved = resolve_mention_only_text(
+                db,
+                &target,
+                "@全栈审查师-QA @前端设计师-QA 请介绍职责。",
+                &[],
+            )?;
+            assert_eq!(resolved, vec![b2.bot_id.clone(), b1.bot_id.clone()]);
+
+            // Non-member mention MUST NOT match and returns clear ValidationFailed error.
+            let err = resolve_mention_only_text(
+                db,
+                &target,
+                &format!("@{} hello", outsider.display_name),
+                &[],
+            );
+            assert!(matches!(
+                err,
+                Err(Error::Protocol(ref p)) if p.code == ErrorCode::ValidationFailed && p.message.contains("Mention-Only")
+            ));
+            Ok(())
+        })
     }
 }

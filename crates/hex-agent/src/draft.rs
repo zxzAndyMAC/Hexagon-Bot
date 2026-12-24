@@ -30,6 +30,25 @@ pub fn clean_conversation_text(text: &str, redactor: &SecretRedactor) -> bool {
     redactor.inspect(text).is_ok()
 }
 
+/// Workspace source-code hygiene check for untrusted file/folder attachments and context.
+///
+/// Enforces the same non-empty and control-character checks as `clean_conversation_text`,
+/// delegating secret detection to `SecretRedactor::inspect_workspace_source` so benign
+/// source literals (e.g. `const token = 'abc12345';`) pass while canaries, PEM keys, known
+/// prefixes, JWTs, Bearer/Basic headers, URL credentials, and high-entropy secrets fail closed.
+pub fn clean_workspace_source_text(text: &str, redactor: &SecretRedactor) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return false;
+    }
+    redactor.inspect_workspace_source(text).is_ok()
+}
+
 /// Tier-2 structured metadata field hygiene check (W32B2 §3.1).
 ///
 /// Used strictly for structured metadata slots (`HandoffCapsule.reply_slot`,

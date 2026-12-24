@@ -24,8 +24,9 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
     }
 }
 
-fn approval(mode: Mode) -> Value {
-    match mode {
+fn approval(binding: &NativeBinding) -> Value {
+    match binding.mode() {
+        Mode::ReadOnlyPlan if !binding.workspace_bound => json!("never"),
         Mode::ReadOnlyPlan | Mode::ControlledApproval => json!("untrusted"),
         Mode::WorkspaceAuto => json!("on-request"),
         Mode::FullAutonomy => json!({"granular":{
@@ -132,8 +133,9 @@ impl<H: NativeHost> Run<'_, H> {
             .await?;
         let binding = self.binding();
         let mode = binding.mode();
+        let expected_approval = approval(binding);
         let mut params = json!({
-            "cwd":binding.root, "approvalPolicy":approval(mode),
+            "cwd":binding.root, "approvalPolicy":expected_approval,
             "sandbox":if mode == Mode::ReadOnlyPlan {"read-only"} else {"workspace-write"}
         });
         if let Some((path, _)) = &binding.ade {
@@ -162,7 +164,7 @@ impl<H: NativeHost> Run<'_, H> {
                 .is_some_and(|v| v.as_str() != self.binding().root.to_str())
             || result
                 .get("approvalPolicy")
-                .is_some_and(|v| *v != approval(mode))
+                .is_some_and(|v| *v != approval(self.binding()))
             || !policy.is_null()
                 && (policy["type"] != sandbox(self.binding())["type"]
                     || policy["networkAccess"] == true
@@ -181,7 +183,7 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) async fn codex_turn(&mut self, turn: &mut NativeTurn) -> Result<()> {
         let mut params = json!({
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
-            "approvalPolicy":approval(self.binding().mode()),"sandboxPolicy":sandbox(self.binding())
+            "approvalPolicy":approval(self.binding()),"sandboxPolicy":sandbox(self.binding())
         });
         if let Some(extra) = self
             .prompt_payload
@@ -218,8 +220,34 @@ impl<H: NativeHost> Run<'_, H> {
                     pending = Some((id, s.steer_id));
                     continue;
                 }
-                frame = self.read() => frame?,
+                frame = self.pipe.read() => frame?,
             };
+            if v["method"] == "item/completed"
+                && v["params"]["threadId"] == self.id
+                && v["params"]["turnId"] == active
+                && let Some(key) = v["params"]["item"]["id"].as_str()
+            {
+                self.in_flight_direct_effects.remove(key);
+            }
+            if let Err(err) = self.check() {
+                if self.binding_ok().is_ok() {
+                    for _ in 0..64 {
+                        let Ok(Ok(rem)) =
+                            tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
+                        else {
+                            break;
+                        };
+                        if rem["method"] == "item/completed"
+                            && rem["params"]["threadId"] == self.id
+                            && rem["params"]["turnId"] == active
+                            && let Some(key) = rem["params"]["item"]["id"].as_str()
+                        {
+                            self.in_flight_direct_effects.remove(key);
+                        }
+                    }
+                }
+                return Err(err);
+            }
             let p = &v["params"];
             let Some(method) = v["method"].as_str() else {
                 let (id, name) = pending.take().ok_or(Stale)?;
@@ -242,7 +270,7 @@ impl<H: NativeHost> Run<'_, H> {
                 // Approval frames can contain only an item ID. Keep item until
                 // item/completed so multi-subcommand callbacks on one itemId succeed.
                 let item = p["itemId"].as_str().and_then(|key| items.get(key).cloned());
-                let allow = if let Some(item) = item {
+                let approved_risk = if let Some(item) = item {
                     let no_escalation = p["grantRoot"].is_null()
                         && !has_additional_permissions(&p["additionalPermissions"])
                         && p["networkApprovalContext"].is_null();
@@ -259,17 +287,30 @@ impl<H: NativeHost> Run<'_, H> {
                     } else {
                         Risk::CommandExec
                     };
-                    p["threadId"] == self.id
-                        && p["turnId"] == active
-                        && no_escalation
-                        && type_ok
-                        && self
-                            .permit(id, &json!({"item":item,"request":v}), floor)
+                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok
+                    {
+                        self.permit_with_risk(id, &json!({"item":item,"request":v}), floor)
                             .await?
+                    } else {
+                        None
+                    }
                 } else {
-                    false
+                    None
                 };
-                let decision = if allow { "accept" } else { "decline" };
+                if let Some(risk) = approved_risk
+                    && risk != Risk::ReadOnlyProbe
+                {
+                    let key = p["itemId"].as_str().filter(|s| !s.is_empty()).map_or_else(
+                        || format!("__untracked_codex_{}_{}", self.turn, self.seen.len()),
+                        str::to_owned,
+                    );
+                    self.in_flight_direct_effects.insert(key);
+                }
+                let decision = if approved_risk.is_some() {
+                    "accept"
+                } else {
+                    "decline"
+                };
                 self.send(json!({"id":id,"result":{"decision":decision}}))
                     .await?;
             } else if method == "item/started" {
@@ -302,6 +343,7 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     if let Some(key) = p["item"]["id"].as_str() {
                         let _ = items.remove(key);
+                        self.in_flight_direct_effects.remove(key);
                     }
                 }
             } else if method == "item/agentMessage/delta" {

@@ -270,6 +270,56 @@ impl Active {
         self.publish(db, receipt, text, None)
     }
 
+    pub(in crate::transport::wire::turns) fn publish_tools_batch(
+        &self,
+        db: &Connection,
+        receipts: Vec<ToolReceiptSummary>,
+        text: Option<String>,
+    ) -> Result<Option<SafeU64>> {
+        let mut deduped = Vec::with_capacity(receipts.len());
+        let mut seen = std::collections::HashSet::new();
+        for receipt in receipts {
+            if seen.insert(receipt.call_id.clone()) {
+                deduped.push(receipt);
+            }
+        }
+        if deduped.is_empty() && text.is_none() {
+            return Ok(None);
+        }
+        let t = &self.summary;
+        let committed = text
+            .map(|text| {
+                let mut s = SessionSummary::get(db, &self.session_id)?;
+                sessions::append(
+                    db,
+                    &mut s,
+                    TimelineEntryKind::AssistantMessage {
+                        bot_id: t.bot_id.clone(),
+                        turn_id: t.turn_id.clone(),
+                        attempt_epoch: t.attempt_epoch,
+                        backend_id: t.backend_id.clone(),
+                        model_id: t.model_id.clone(),
+                        text,
+                        reasoning_summary: None,
+                        tool_receipts: deduped.clone(),
+                        routing_rationale: None,
+                    },
+                )
+            })
+            .transpose()?;
+        for receipt in deduped {
+            self.emit(db, |seq| StreamDeltaEvent::ToolEvent {
+                session_id: self.session_id.clone(),
+                turn_id: t.turn_id.clone(),
+                bot_id: t.bot_id.clone(),
+                attempt_epoch: t.attempt_epoch,
+                seq,
+                receipt,
+            })?;
+        }
+        Ok(committed)
+    }
+
     fn publish(
         &self,
         db: &Connection,

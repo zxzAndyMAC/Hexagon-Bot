@@ -9,16 +9,30 @@ pub(in crate::transport::wire) fn generate(
     goal: String,
     kind: ComposeDraftKind,
 ) -> Result<Box<GeneratedDraft>> {
+    let draft_kind = if kind == ComposeDraftKind::Bot {
+        DraftKind::Bot
+    } else {
+        DraftKind::Group
+    };
+    if let Some(route) = rt.providers.route(&slot.backend_id)
+        && route.native().is_some()
+    {
+        return utility::generate_native_draft(
+            &rt.providers,
+            &route,
+            &id,
+            draft_kind,
+            &goal,
+            Duration::from_secs(45),
+            &token,
+        );
+    }
     let mut host = background_host(rt, id, slot, attempt, token, goal)?;
     let mut runtime = agent::TurnRuntime::new(host.lane.state.clone());
     runtime
         .control(&mut host, Input::Start)
         .map_err(|_| Error::Denied)?;
-    let kind = if kind == ComposeDraftKind::Bot {
-        DraftKind::Bot
-    } else {
-        DraftKind::Group
-    };
+    let kind = draft_kind;
     let prompt = host.prompt(Some(kind))?;
     let Prepared { spec, attr, .. } = host.prepare(&runtime, prompt)?;
     let r = host

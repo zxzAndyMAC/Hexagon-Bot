@@ -386,10 +386,21 @@ pub(super) fn merge_hiring_voice_input(
 }
 
 fn run_optional_polish(k: &Kernel, enabled: bool, raw_text: &str) -> PolishAttempt {
+    run_optional_polish_with_providers(&k.providers, enabled, raw_text)
+}
+
+fn run_optional_polish_with_providers(
+    providers: &turns::providers::Providers,
+    enabled: bool,
+    raw_text: &str,
+) -> PolishAttempt {
     if !enabled || raw_text.trim().is_empty() {
         return PolishAttempt::Skipped;
     }
-    let Some(route) = k.providers.pick_candidate_route(None) else {
+    let Some(route) = providers.pick_internal_route(
+        None,
+        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+    ) else {
         return PolishAttempt::RouteUnavailable;
     };
     let started = Instant::now();
@@ -397,19 +408,133 @@ fn run_optional_polish(k: &Kernel, enabled: bool, raw_text: &str) -> PolishAttem
         "Lightly punctuate and clarify this voice transcript without altering facts or adding \
          information. Return ONLY the polished text:\n\n{raw_text}"
     );
-    let timeout = Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS);
+    let is_native = route.native().is_some();
+    let timeout = if is_native {
+        Duration::from_secs(20).max(Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS))
+    } else {
+        Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS)
+    };
     match turns::live::utility::infer_bounded(
-        k.providers.clone(),
+        providers.clone(),
         route.id.clone(),
         prompt,
         timeout,
         None,
     ) {
-        Ok(Some(text)) => PolishAttempt::Succeeded {
-            text,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-        },
+        Ok(Some(text)) => {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            PolishAttempt::Succeeded {
+                text,
+                elapsed_ms: if is_native {
+                    elapsed_ms.min(hex_core::VOICE_POLISH_TIMEOUT_MS)
+                } else {
+                    elapsed_ms
+                },
+            }
+        }
         Ok(None) => PolishAttempt::TimedOut,
         Err(_) => PolishAttempt::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{
+        Agent, Auth as PlatformAuth, Protocol as PlatformProtocol,
+        probe::{ProbeReport, cache_epoch},
+        probe_cache::Live,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    #[test]
+    fn tier2_native_voice_polish_succeeds_via_one_shot_host() -> Result<()> {
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d77-voice-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin_dir = home.join(".local/bin");
+        for dir in [&home, &home.join(".local"), &bin_dir] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let codex_bin = bin_dir.join("codex");
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{"userAgent":"codex-voice"}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{"id":%s,"result":{"thread":{"id":"th-voice"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
+      printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-voice","turnId":"turn-1","delta":"Hello, world!"}}\n'
+      printf '{"method":"turn/completed","params":{"threadId":"th-voice","turn":{"id":"turn-1","status":"completed"}}}\n'
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&codex_bin, script)?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+        let id = uuid::Uuid::now_v7();
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let report = ProbeReport {
+            legacy_codex: false,
+            version: Some("0.177.4".into()),
+            auth: PlatformAuth::Authenticated,
+            protocol: PlatformProtocol::Cli,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            observed: Instant::now(),
+        };
+        let mut live = Live::new(inst.clone(), report, cache_epoch());
+        live.execution = Some(crate::platform::direct_launch::Execution { home: home.clone() });
+        let live = Arc::new(live);
+        let ev = live.clone();
+        let pin = inst.pin();
+        let profile = turns::providers::NativeProfile {
+            approved_version: "0.177.4".into(),
+            probe: Arc::new(move || {
+                require(ev.current())?;
+                Ok(turns::providers::NativeEvidence {
+                    pin,
+                    version: "0.177.4".into(),
+                    observed: ev.observed()?,
+                    auth: hex_agent::Auth::Authenticated,
+                    session_ready: hex_agent::Ready::Ready,
+                    protocol: hex_core::ProtocolAxis::Cli,
+                })
+            }),
+            id,
+            agent: Agent::Codex,
+            pin,
+        };
+        let dyn_spec = turns::providers::DynamicNative {
+            live,
+            canonical_path: inst.path().to_path_buf(),
+            binary_sha256: inst.binary_sha256(),
+            verified_node: None,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            home: Some(home),
+        };
+        let route = Arc::new(turns::providers::Route::native_dynamic(profile, dyn_spec)?);
+        let providers = turns::providers::Providers::with_test_routes([9u8; 32], vec![route])?;
+        let attempt = run_optional_polish_with_providers(&providers, true, "hello world");
+        let (_, polished, used, reason) =
+            stt_service::apply_reversible_polish("hello world", true, attempt);
+        assert!(used, "Tier 2 voice polish must succeed, reason={reason:?}");
+        assert_eq!(polished.as_deref(), Some("Hello, world!"));
+        Ok(())
     }
 }

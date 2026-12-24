@@ -270,8 +270,18 @@ impl<H: NativeHost> Run<'_, H> {
             && let Ok(selected) = identifier(&option["optionId"])
             && options.iter().filter(|o| o["optionId"] == selected).count() == 1
         {
-            if self.permit(id, p, floor).await? {
+            if let Some(effective_risk) = self.permit_with_risk(id, p, floor).await? {
                 *rejected_tool = false;
+                if effective_risk != ToolRiskClass::ReadOnlyProbe {
+                    let key = call["toolCallId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(
+                            || format!("__untracked_acp_{}_{}", self.turn, self.seen.len()),
+                            str::to_owned,
+                        );
+                    self.in_flight_direct_effects.insert(key);
+                }
                 outcome = json!({"outcome":"selected","optionId":selected});
             } else if self.check().is_ok()
                 && let Some(reject) = options.iter().find(|o| o["kind"] == "reject_once")
@@ -361,10 +371,46 @@ impl<H: NativeHost> Run<'_, H> {
                     deadline = Some(tokio::time::Instant::now() + Duration::from_millis(ACP_STEER_GRACE_MS));
                     continue;
                 }
-                incoming = self.read() => incoming?,
+                incoming = self.pipe.read() => incoming?,
             };
             if v["jsonrpc"] != "2.0" {
                 return Err(AgentError::Incompatible);
+            }
+            if v["method"] == "session/update" {
+                let upd = &v["params"]["update"];
+                if upd["sessionUpdate"].as_str() == Some("tool_call_update")
+                    && matches!(
+                        upd["status"].as_str(),
+                        Some("completed" | "failed" | "cancelled")
+                    )
+                    && let Some(cid) = upd["toolCallId"].as_str()
+                {
+                    self.in_flight_direct_effects.remove(cid);
+                }
+            }
+            if let Err(err) = self.check() {
+                if self.binding_ok().is_ok() {
+                    for _ in 0..64 {
+                        let Ok(Ok(rem)) =
+                            tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
+                        else {
+                            break;
+                        };
+                        if rem["jsonrpc"] == "2.0" && rem["method"] == "session/update" {
+                            let upd = &rem["params"]["update"];
+                            if upd["sessionUpdate"].as_str() == Some("tool_call_update")
+                                && matches!(
+                                    upd["status"].as_str(),
+                                    Some("completed" | "failed" | "cancelled")
+                                )
+                                && let Some(cid) = upd["toolCallId"].as_str()
+                            {
+                                self.in_flight_direct_effects.remove(cid);
+                            }
+                        }
+                    }
+                }
+                return Err(err);
             }
             if v["method"] == "session/request_permission" && v.get("id").is_some() {
                 if !self.text.is_empty() {
@@ -373,11 +419,11 @@ impl<H: NativeHost> Run<'_, H> {
                 self.acp_permission(&v, &mut rejected_tool).await?;
                 continue;
             }
-            if v["method"] == "session/update"
-                && v["params"]["update"]["sessionUpdate"].as_str() != Some("agent_message_chunk")
-                && !self.text.is_empty()
-            {
-                separate = true;
+            if v["method"] == "session/update" {
+                let update_kind = v["params"]["update"]["sessionUpdate"].as_str();
+                if update_kind != Some("agent_message_chunk") && !self.text.is_empty() {
+                    separate = true;
+                }
             }
             if v.get("method").is_none() {
                 if v["id"] == id {

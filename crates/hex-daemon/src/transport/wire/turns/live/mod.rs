@@ -35,6 +35,7 @@ mod tool;
 pub(in crate::transport::wire) mod tools;
 use native::NativeDirectory;
 #[path = "../../context/utility.rs"]
+mod http_utility;
 pub(in crate::transport::wire) mod utility;
 
 #[derive(Clone)]
@@ -282,7 +283,8 @@ impl Workers {
                 reply.send(Err(Error::Stale));
             }
             if let Err(error) = run_result {
-                worker.fail(host.lane, worker_error_code(&error))
+                let custom = worker_error_message(&error);
+                worker.fail_with_message(host.lane, worker_error_code(&error), custom)
             } else if let Some(next) = host.lane.next.take() {
                 if next.check_relay(&worker.store).is_ok()
                     && let Some(sender) = relay.upgrade()
@@ -320,7 +322,10 @@ impl Workers {
     }
 }
 impl Runtime {
-    fn fail(&self, mut lane: Lane, code: ErrorCode) {
+    fn fail(&self, lane: Lane, code: ErrorCode) {
+        self.fail_with_message(lane, code, None);
+    }
+    fn fail_with_message(&self, mut lane: Lane, code: ErrorCode, custom_message: Option<String>) {
         let _ = self.store.db.write(move |db| {
             let saved = Active::get(db, &lane.active.turn_id)?;
             require(saved.summary.state != TurnState::PausedUnknownSideEffect)?;
@@ -334,13 +339,14 @@ impl Runtime {
             if lane.active.preserve_terminal(db)? {
                 return Ok(());
             }
-            lane.failed(
+            lane.failed_with_message(
                 db,
                 if lane.halted {
                     ErrorCode::QuotaExhausted
                 } else {
                     code
                 },
+                custom_message,
             )
         });
         self.changes.notify();
@@ -452,6 +458,7 @@ const KIND_TURN_SHADOW_RECONCILE_CONFLICT: &str = "TurnShadowReconcileConflict";
 enum ShadowTurnState {
     Pending,
     Interrupted,
+    Reconciled,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -475,6 +482,8 @@ struct InterruptedShadowRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReconciledShadowRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state: Option<ShadowTurnState>,
     session_id: SessionId,
     turn_id: TurnId,
     workspace_scope_id: Option<WorkspaceScopeId>,
@@ -484,6 +493,8 @@ struct ReconciledShadowRecord {
     pre_tree_sha: String,
     reverted_files: Vec<String>,
     reconciled_at_ms: SafeU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1395,6 +1406,7 @@ fn reconcile_interrupted_shadow_checkpoints_with_hooks(
         };
 
         let audit = ReconciledShadowRecord {
+            state: Some(ShadowTurnState::Reconciled),
             session_id: rec.session_id.clone(),
             turn_id: rec.turn_id.clone(),
             workspace_scope_id: rec.workspace_scope_id.clone(),
@@ -1404,6 +1416,7 @@ fn reconcile_interrupted_shadow_checkpoints_with_hooks(
             pre_tree_sha: rec.pre_tree_sha.clone(),
             reverted_files,
             reconciled_at_ms: now()?,
+            decision: Some("auto_verified_reopen".into()),
         };
         let audit_body = json(&audit)?;
         let sid = rec.session_id.clone();
@@ -1421,7 +1434,145 @@ fn reconcile_interrupted_shadow_checkpoints_with_hooks(
             Ok(())
         })?;
     }
+    backfill_review_checkpoints_for_interrupted_shadows(store)?;
     Ok(())
+}
+
+pub(super) fn settled_receipts_for_turn(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<Vec<ToolReceiptSummary>> {
+    tools::approval_broker::settled_receipts_for_turn(db, session_id, turn_id)
+}
+
+pub(in crate::transport::wire) fn has_interrupted_shadow_for_turn(
+    db: &Connection,
+    turn_id: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind=?1 AND id=?2)",
+        rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, turn_id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn reconcile_shadow_by_human_decision(
+    db: &Connection,
+    turn_id: &TurnId,
+    confirm: bool,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let key = turn_id.as_str();
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT body FROM wire_records WHERE kind=?1 AND id=?2",
+            rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = existing else {
+        return Ok(());
+    };
+    let rec: InterruptedShadowRecord = decode(raw)?;
+    let audit = ReconciledShadowRecord {
+        state: Some(ShadowTurnState::Reconciled),
+        session_id: rec.session_id,
+        turn_id: rec.turn_id,
+        workspace_scope_id: rec.workspace_scope_id,
+        root_identity: rec.root_identity,
+        generation: rec.generation,
+        pre_checkpoint_ref: rec.pre_checkpoint_ref,
+        pre_tree_sha: rec.pre_tree_sha,
+        reverted_files: Vec::new(),
+        reconciled_at_ms: now()?,
+        decision: Some(if confirm { "confirm_resume" } else { "abandon" }.into()),
+    };
+    let audit_body = json(&audit)?;
+    db.execute(
+        "DELETE FROM wire_records WHERE kind=?1 AND id=?2",
+        rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
+        rusqlite::params![KIND_TURN_SHADOW_RECONCILED, key, audit_body],
+    )?;
+    Ok(())
+}
+
+/// Startup self-healing for legacy/zombie `TurnShadowInterrupted` records lacking an active
+/// `resume_checkpoints(state='review')` entry so they appear in `ListNeedsYou` and can be
+/// unlocked through explicit human Confirm without manual DB surgery.
+fn backfill_review_checkpoints_for_interrupted_shadows(store: &Store) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    store.db.write(|db| {
+        let mut stmt = db.prepare("SELECT body FROM wire_records WHERE kind=?1")?;
+        let rows = stmt
+            .query_map([KIND_TURN_SHADOW_INTERRUPTED], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for raw in rows {
+            let Ok(rec) = serde_json::from_str::<InterruptedShadowRecord>(&raw) else {
+                continue;
+            };
+            let Ok(Some(session)) = SessionSummary::find(db, &rec.session_id) else {
+                continue;
+            };
+            let Ok(turn_uuid) = parse::<Uuid>(rec.turn_id.as_str()) else {
+                continue;
+            };
+            let existing_turn: Option<(Uuid, i64)> = db
+                .query_row(
+                    "SELECT bot_id, attempt_epoch FROM turns WHERE id=?1",
+                    [turn_uuid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let (bot_id, epoch) = if let Some((bot_uuid, ep)) = existing_turn {
+                (
+                    BotId::new(bot_uuid.to_string()),
+                    safe(ep.max(1) as u64)?,
+                )
+            } else {
+                let bot_id = match &session.target {
+                    SessionTarget::DirectBot { bot_id } => bot_id.clone(),
+                    SessionTarget::GroupChat { group_id } => Group::get(db, group_id)
+                        .ok()
+                        .and_then(|g| g.member_bot_ids.into_iter().next())
+                        .or_else(|| {
+                            Bot::all(db)
+                                .ok()
+                                .and_then(|v| v.into_iter().next().map(|b| b.bot_id))
+                        })
+                        .unwrap_or_else(|| BotId::new(fresh())),
+                };
+                (bot_id, SafeU64::from_u32(1))
+            };
+            let backend_id = db
+                .query_row(
+                    "SELECT backend_id FROM attempts WHERE turn_id=?1 ORDER BY attempt_epoch DESC, rowid DESC LIMIT 1",
+                    [turn_uuid],
+                    |r| r.get::<_, Uuid>(0),
+                )
+                .optional()?
+                .map(|id| BackendId::new(id.to_string()))
+                .or_else(|| {
+                    Bot::get(db, &bot_id)
+                        .ok()
+                        .and_then(|b| FallbackChain::get(db, &b.fallback_chain_id).ok())
+                        .and_then(|c| c.slots.into_iter().next().map(|s| s.backend_id))
+                })
+                .unwrap_or_else(|| BackendId::new(fresh()));
+            let _ = ensure_unknown_review_checkpoint(
+                db,
+                &session,
+                &rec.turn_id,
+                &bot_id,
+                &backend_id,
+                epoch,
+            );
+        }
+        Ok(())
+    })
 }
 
 fn root_has_unreconciled_shadow(
@@ -1497,7 +1648,18 @@ impl TurnShadowBoundary {
         })?;
         if isolated {
             drop(write_guard);
-            return Err(Error::Rpc(ErrorCode::Conflict));
+            let ws_name = spec
+                .canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && crate::memory::validate_workspace_leaf(s).is_ok())
+                .unwrap_or("workspace");
+            return Err(Error::Protocol(Box::new(ProtocolError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "Workspace \"{ws_name}\" is locked by an unverified interrupted turn. Please review and unlock it in Needs You (待你确认)."
+                ),
+            ))));
         }
 
         let shadow_store = crate::scm::ShadowCheckpointStore::open(spec.v2_root, spec.canonical)?;
@@ -2441,10 +2603,19 @@ impl Host {
 fn worker_error_code(error: &Error) -> ErrorCode {
     match error {
         Error::Rpc(code) | Error::Public(code, _) => *code,
+        Error::Protocol(err) => err.code,
         Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
         Error::Denied => ErrorCode::PolicyHardRefusal,
         Error::Stale => ErrorCode::StaleAttemptEpoch,
         _ => ErrorCode::BackendUnavailable,
+    }
+}
+
+fn worker_error_message(error: &Error) -> Option<String> {
+    match error {
+        Error::Protocol(err) if !err.message.trim().is_empty() => Some(err.message.clone()),
+        Error::Public(_, msg) if !msg.trim().is_empty() => Some((*msg).to_owned()),
+        _ => None,
     }
 }
 
