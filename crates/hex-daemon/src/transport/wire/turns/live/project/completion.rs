@@ -103,10 +103,11 @@ pub(super) fn finish(
         }
         _ => {
             let final_text = if blank { String::new() } else { text };
+            let emitted = super::emitted_tool_receipts_for_turn(db, &a.session_id, &t.turn_id)?;
             let settled =
                 tools::approval_broker::settled_receipts_for_turn(db, &a.session_id, &t.turn_id)?;
             let lane_call_id = lane.receipt.as_ref().map(|r| r.call_id.clone());
-            let merged = merge_tool_receipts(settled, lane.receipt.clone());
+            let merged = super::merge_emitted_and_settled(emitted, settled, lane.receipt.clone());
             let tool_receipts = if merged.is_empty() {
                 merged
             } else {
@@ -193,44 +194,17 @@ pub(super) fn finish(
 }
 
 const ENTRY_LIMIT: usize = 32 * 1024;
+#[cfg(test)]
 const MAX_PERSISTED_RECEIPTS: usize = 16;
 const MIN_RECEIPT_BUDGET_BYTES: usize = 4 * 1024;
 const ENTRY_SAFETY_MARGIN_BYTES: usize = 1024;
 
+#[cfg(test)]
 fn merge_tool_receipts(
     settled: Vec<ToolReceiptSummary>,
     lane_receipt: Option<ToolReceiptSummary>,
 ) -> Vec<ToolReceiptSummary> {
-    let mut merged: Vec<ToolReceiptSummary> = Vec::with_capacity(settled.len() + 1);
-    for receipt in settled {
-        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            *slot = receipt;
-        } else {
-            merged.push(receipt);
-        }
-    }
-    if let Some(lr) = lane_receipt {
-        let lane_call_id = lr.call_id.clone();
-        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == lane_call_id) {
-            *slot = lr;
-        } else {
-            merged.push(lr);
-        }
-        if merged.len() > MAX_PERSISTED_RECEIPTS {
-            if let Some(pos) = merged.iter().position(|r| r.call_id == lane_call_id)
-                && pos >= MAX_PERSISTED_RECEIPTS
-            {
-                let preserved = merged.remove(pos);
-                merged.truncate(MAX_PERSISTED_RECEIPTS - 1);
-                merged.push(preserved);
-            } else {
-                merged.truncate(MAX_PERSISTED_RECEIPTS);
-            }
-        }
-    } else if merged.len() > MAX_PERSISTED_RECEIPTS {
-        merged.truncate(MAX_PERSISTED_RECEIPTS);
-    }
-    merged
+    super::merge_emitted_and_settled(Vec::new(), settled, lane_receipt)
 }
 
 fn truncate_utf8_field(s: &mut String, max_bytes: usize) {

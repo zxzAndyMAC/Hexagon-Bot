@@ -265,7 +265,7 @@ impl Live {
         self.observed.lock().map(|v| *v).map_err(|_| Error::Stopped)
     }
     pub(crate) fn renew(&self, next: &Self) -> Result<bool> {
-        if !self.current()
+        if (!self.current() && !self.direct_live())
             || self.installation.pin() != next.installation.pin()
             || self.installation.path() != next.installation.path()
             || !self.installation.current_identity()
@@ -310,7 +310,7 @@ impl Live {
         false
     }
     pub(crate) fn handshake(&self) -> Result<Handshake> {
-        if !self.current() {
+        if !self.current() && !self.direct_live() {
             return Err(Error::Stale);
         }
         let state = self.negotiated.lock().map_err(|_| Error::Stopped)?;

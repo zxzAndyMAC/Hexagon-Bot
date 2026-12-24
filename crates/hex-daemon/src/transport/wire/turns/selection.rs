@@ -50,7 +50,10 @@ pub(in crate::transport::wire) fn options(
             let available = slot.health == FallbackSlotHealth::Ready
                 && providers.selectable(slot, online, &demo)
                 && backend.is_some()
-                && (!online || providers.valid_now(&slot.backend_id).is_ok());
+                && (!online
+                    || providers
+                        .valid_now_for_turn(&slot.backend_id, false)
+                        .is_ok());
             let model = backend
                 .and_then(|b| b.model_descriptors.iter().find(|m| m.id == slot.model_id))
                 .cloned()
@@ -112,7 +115,7 @@ pub(super) fn validate(db: &Connection, c: &C, providers: &Providers) -> Result<
         return Err(Error::Denied);
     }
     if online {
-        providers.valid_now(backend_id)?;
+        providers.valid_now_for_turn(backend_id, false)?;
     }
     if let Some(route) = providers.route(backend_id) {
         route.effort_for_model(model_id, effort.as_deref())?;

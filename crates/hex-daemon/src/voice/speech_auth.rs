@@ -97,6 +97,23 @@ pub(crate) fn save_credential(
     Ok(previous.filter(|old| *old != vault_key))
 }
 
+pub(crate) fn delete_credential(
+    db: &Connection,
+    provider: SpeechCredentialProvider,
+) -> Result<Option<Uuid>> {
+    let tag = provider_key(provider);
+    let previous = db
+        .query_row(
+            "SELECT vault_key FROM speech_credentials WHERE provider=?",
+            [tag],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|s| Uuid::parse_str(&s).ok());
+    db.execute("DELETE FROM speech_credentials WHERE provider=?", [tag])?;
+    Ok(previous)
+}
+
 pub(crate) fn lookup_vault_key(
     db: &Connection,
     provider: SpeechCredentialProvider,

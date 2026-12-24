@@ -759,17 +759,21 @@ impl Kernel {
             (cache.list.clone(), live, cache.sessions.clone())
         };
         for b in &mut list {
-            if let Some(observed) = live.get(&b.backend_id)
-                && (!observed.current() || !observed.installation.current_identity())
-            {
-                observed.revoke_direct();
-                *b = status(
-                    b.backend_id.clone(),
-                    &b.display_name,
-                    InstallationState::Missing,
-                    self.epoch,
-                    false,
-                );
+            if let Some(observed) = live.get(&b.backend_id) {
+                let identity_ok = observed.installation.current_identity();
+                let alive = observed.current() || observed.direct_live();
+                if !identity_ok || !alive {
+                    if !identity_ok || !observed.direct() {
+                        observed.revoke_direct();
+                    }
+                    *b = status(
+                        b.backend_id.clone(),
+                        &b.display_name,
+                        InstallationState::Missing,
+                        self.epoch,
+                        false,
+                    );
+                }
             }
         }
         for route in self.providers.all() {
@@ -777,7 +781,9 @@ impl Kernel {
             let engine = route.native();
             let b = if let Some(b) = list.iter_mut().find(|b| b.backend_id == *id) {
                 if !live.get(id).is_some_and(|v| {
-                    v.current() && route.live_probe().is_some_and(|r| Arc::ptr_eq(r, v))
+                    (v.current() || v.direct_live())
+                        && v.installation.current_identity()
+                        && route.live_probe().is_some_and(|r| Arc::ptr_eq(r, v))
                 }) {
                     continue;
                 }
@@ -817,6 +823,11 @@ impl Kernel {
                     .map_or((AuthState::Unknown, None), |e| {
                         (AuthState::Authenticated, Some(e.version.clone()))
                     })
+            } else if route.is_tier2_direct_native_ready() {
+                (
+                    AuthState::Authenticated,
+                    route.live_probe().and_then(|v| v.report.version.clone()),
+                )
             } else {
                 route.status()
             };
@@ -975,7 +986,7 @@ impl Kernel {
             if explicit.is_some() || !cache.candidates.contains_key(id) {
                 let keep_live = explicit.is_some()
                     && cache.live.get(id).is_some_and(|old| {
-                        old.current()
+                        (old.current() || old.direct_live())
                             && selected.as_ref().is_some_and(|a| {
                                 old.installation.pin() == a.pin()
                                     && old.installation.path() == a.path()
@@ -1875,6 +1886,107 @@ esac
             eph.direct_revocation()
                 .is_some_and(hex_agent::live::TurnCancel::is_cancelled)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn d81_tier2_live_survives_cache_ttl_and_revokes_on_binary_drift() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d81-ttl-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let id = uuid::Uuid::now_v7();
+        let backend_id = BackendId::new(id.to_string());
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let aged_observed = Instant::now()
+            .checked_sub(probe::CACHE_TTL + Duration::from_secs(5))
+            .ok_or(Error::Stale)?;
+        let mk_report = |observed: Instant| probe::ProbeReport {
+            legacy_codex: false,
+            version: Some("0.177.4".into()),
+            auth: platform::Auth::Authenticated,
+            protocol: platform::Protocol::Cli,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            observed,
+        };
+
+        // Tier 2 (>25s CACHE_TTL): !current(), direct_live(), renew() succeeds, is_tier2_direct_native_ready() true!
+        let mut tier2_aged =
+            Live::new(inst.clone(), mk_report(aged_observed), probe::cache_epoch());
+        tier2_aged.execution = Some(platform::direct_launch::Execution { home: home.clone() });
+        let tier2_aged = Arc::new(tier2_aged);
+        assert!(!tier2_aged.current());
+        assert!(tier2_aged.direct_live());
+        let route_t2 = build_dynamic_native_route(&backend_id, &tier2_aged, home.clone(), true)
+            .ok_or(Error::Invalid)?;
+        assert!(route_t2.is_tier2_direct_native_ready());
+
+        // Tier 1 (>25s CACHE_TTL): stays expired & renew() returns false!
+        let tier1_aged = Arc::new(Live::new(
+            inst.clone(),
+            mk_report(aged_observed),
+            probe::cache_epoch(),
+        ));
+        let fresh_next = Live::new(
+            inst.clone(),
+            mk_report(Instant::now()),
+            probe::cache_epoch(),
+        );
+        assert!(!tier1_aged.current());
+        assert!(!tier1_aged.direct_live());
+        assert!(!tier1_aged.renew(&fresh_next)?);
+        let route_t1 = build_dynamic_native_route(&backend_id, &tier1_aged, home.clone(), true)
+            .ok_or(Error::Invalid)?;
+        assert!(!route_t1.is_tier2_direct_native_ready());
+
+        // Tier 2 renew() past 25s succeeds without revoking active ephemeral lease.
+        let eph = tier2_aged.direct_ephemeral_lease(
+            &platform::probe_cache::InferenceTarget {
+                agent: Agent::Codex,
+                backend: backend_id.to_string(),
+                model: "gpt-5.4".into(),
+                session: "s-d81".into(),
+                subject: "b-d81".into(),
+                request: "r-d81".into(),
+                protocol: hex_agent::live::NativeProtocol::CodexAppServer,
+                mode: hex_core::SessionPermissionMode::ReadOnlyPlan,
+                binary: inst.binary_sha256(),
+                installation: inst.identity_stamp(),
+                root: (1, 1),
+            },
+            Duration::from_secs(60),
+        )?;
+        assert!(eph.current());
+        assert!(tier2_aged.renew(&fresh_next)?);
+        assert!(eph.current());
+
+        // Negative control: binary identity drift on disk immediately fails closed!
+        std::fs::write(&codex_bin, "#!/bin/sh\necho tampered-binary\n")?;
+        assert!(!tier2_aged.installation.current_identity());
+        assert!(!route_t2.is_tier2_direct_native_ready());
+        assert!(!tier2_aged.renew(&fresh_next)?);
+        tier2_aged.revoke_direct();
+        assert!(!eph.current());
         Ok(())
     }
 }

@@ -384,6 +384,8 @@ struct Host {
     cwd: Option<NativeDirectory>,
     work_root: Option<w3_work::files::Root>,
     mcp_lazy: bool,
+    emitted_tool_receipts: std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
+    failure_receipts_preserved: bool,
     shadow: tools::patch_tool::TurnShadowTracker,
     shadow_boundary: Option<TurnShadowBoundary>,
     round_index: u32,
@@ -1757,6 +1759,8 @@ impl Host {
             cwd: None,
             work_root: None,
             mcp_lazy: false,
+            emitted_tool_receipts: Default::default(),
+            failure_receipts_preserved: false,
             shadow: Default::default(),
             shadow_boundary: None,
             native_spawn_attempted: false,
@@ -1811,13 +1815,34 @@ impl Host {
                 self.request(&mut runtime, prompt.clone())
             };
             let manual = self.manual(&mut runtime)?;
-            if manual.is_none() && stop? == agent::Stop::Completed {
-                // A transport return cannot authorize completion. Require the
-                // reducer's committed outcome and, for native, the exit proof.
-                require(self.completed)?;
-                return self.complete();
+            if manual.is_none() {
+                match stop {
+                    Ok(agent::Stop::Completed) => {
+                        // A transport return cannot authorize completion. Require the
+                        // reducer's committed outcome and, for native, the exit proof.
+                        require(self.completed)?;
+                        return self.complete();
+                    }
+                    Ok(agent::Stop::Truncated) => {
+                        self.preserve_direct_failure_receipts();
+                        return Err(Error::Public(
+                            ErrorCode::ContextOverflow,
+                            "Model output reached max token limit before finishing. Try narrowing the request or continuing in a follow-up turn.",
+                        ));
+                    }
+                    Err(err) => {
+                        self.preserve_direct_failure_receipts();
+                        return Err(err);
+                    }
+                    Ok(_) => {}
+                }
             }
-            if !(self.output.is_empty() && !self.lane.has_tool()) {
+            let has_emitted_tools = self
+                .emitted_tool_receipts
+                .lock()
+                .is_ok_and(|list| !list.is_empty());
+            if !(self.output.is_empty() && !self.lane.has_tool() && !has_emitted_tools) {
+                self.preserve_direct_failure_receipts();
                 return Err(Error::Stopped);
             }
             self.token = self.control.renew()?;
@@ -1825,6 +1850,10 @@ impl Host {
             self.cwd = None;
             self.work_root = None;
             self.mcp_lazy = false;
+            if let Ok(mut list) = self.emitted_tool_receipts.lock() {
+                list.clear();
+            }
+            self.failure_receipts_preserved = false;
             self.finish_turn_shadow_checkpoint(false, "attempt_reset")?;
             self.round_index = 0;
             self.images = None;
@@ -2235,12 +2264,17 @@ impl Host {
         self.rt
             .ledger
             .refresh_subscription(route.pool.parse().map_err(|_| Error::Invalid)?)?;
-        let (auth, mut ready, protocol) =
+        let (mut auth, mut ready, protocol) =
             route.dispatch_readiness(route.live_probe().is_some_and(|l| l.direct()))?;
         if native && matches!(auth, agent::Auth::SignedOut | agent::Auth::Expired) {
             return Err(Error::Rpc(ErrorCode::AuthExpired));
         }
-        if route.local_service() {
+        if route.local_service()
+            || (regular
+                && route.service_id().is_some()
+                && route.service_access_for_turn(false).is_ok()
+                && ready != agent::Ready::Ready)
+        {
             // This stateless transport is authorized for this reservation only.
             let lane = self.lane.clone();
             let grant = self.grant()?;
@@ -2256,6 +2290,9 @@ impl Host {
             {
                 return Err(Error::Denied);
             }
+            if !route.local_service() {
+                auth = agent::Auth::Authenticated;
+            }
             ready = agent::Ready::Ready;
         }
         backend.installation = core::InstallationAxis::Available;
@@ -2263,12 +2300,13 @@ impl Host {
         backend.session_ready = ready;
         backend.protocol = protocol;
         self.through = safe(prompt.manifest.high_watermark.get())?;
+        let deadline_budget_ms = turn_deadline_budget_ms(regular);
         let spec = agent::OpenSpec {
             fence,
             backend,
             run: self.issuer.mint_run_ref(self.run, host),
             credential_ref: (!native).then(|| self.issuer.mint_secret_handle(&route.pool)),
-            deadline_ms: self.now().as_u64() + 60000,
+            deadline_ms: self.now().as_u64().saturating_add(deadline_budget_ms),
             prompt,
         };
         let attr = agent::Attribution {
@@ -2558,6 +2596,21 @@ impl Host {
         self.coalescer.close();
         self.lease.take();
         self.refund_unsent(native, &observed)?;
+        let auth_rejected = is_http_auth_rejection(native, observed.status, &result);
+        if auth_rejected && let Some(service_id) = route.service_id().cloned() {
+            let providers = self.rt.providers.clone();
+            let updated = self.rt.store.db.call(move |db| {
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let changed = services::mark_auth_failed(&tx, &service_id, now()?)?;
+                if changed {
+                    providers.commit(tx)?;
+                }
+                Ok(changed)
+            });
+            if matches!(updated, Ok(true)) {
+                self.rt.changes.notify();
+            }
+        }
         if route.local_service() && !matches!(&result, Ok(agent::Stop::Completed)) {
             route.observed(false);
             self.rt.changes.notify();
@@ -2637,6 +2690,378 @@ impl Host {
     fn classify_agent_error(&self, err: agent::AgentError, explicit_redaction: bool) -> Error {
         map_agent_error(err, self.last_guard_error.take(), explicit_redaction)
     }
+
+    /// Atomically preserves completed DirectLlm tool receipts (both `ReadChip` and
+    /// `WriteOrCommandCard`) plus any already-generated partial text into `wire_timeline`
+    /// BEFORE `fail_with_message` appends the error `SystemNotice` (`INV-D81-06`).
+    fn preserve_direct_failure_receipts(&mut self) {
+        if self.failure_receipts_preserved
+            || !self.dispatched
+            || self.cwd.is_some()
+            || self.lane.draft.is_some()
+            || self.lane.utility.is_some()
+        {
+            return;
+        }
+        self.failure_receipts_preserved = true;
+        let collected = self
+            .emitted_tool_receipts
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        let lane_receipt = self.lane.receipt.clone();
+        let preserved_output = self.output.clone();
+        let session_id = self.lane.active.session_id.clone();
+        let turn_id = self.lane.active.turn_id.clone();
+        let wrote = self.rt.store.db.write(move |db| {
+            let Ok(active) = Active::get(db, &turn_id) else {
+                return Ok(false);
+            };
+            // Idempotency guard: never duplicate if an AssistantMessage already exists for this turn.
+            let mut stmt =
+                db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq")?;
+            let rows = stmt
+                .query_map([session_id.as_str()], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for raw in rows {
+                if let Ok(entry) = decode::<TimelineEntry>(raw)
+                    && matches!(
+                        entry.kind,
+                        TimelineEntryKind::AssistantMessage { turn_id: tid, .. } if tid == turn_id
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+            let mut emitted = emitted_tool_receipts_for_turn(db, &session_id, &turn_id)?;
+            for receipt in collected {
+                if let Some(slot) = emitted.iter_mut().find(|r| r.call_id == receipt.call_id) {
+                    *slot = receipt;
+                } else {
+                    emitted.push(receipt);
+                }
+            }
+            let settled =
+                tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn_id)?;
+            let merged = merge_emitted_and_settled(emitted, settled, lane_receipt);
+            if merged.is_empty() && preserved_output.trim().is_empty() {
+                return Ok(false);
+            }
+            let (bounded, bounded_output) =
+                bound_failure_receipts(db, &active, merged, &preserved_output)?;
+            if bounded.is_empty() && bounded_output.trim().is_empty() {
+                return Ok(false);
+            }
+            active.publish_tools_batch(db, bounded, Some(bounded_output))?;
+            Ok(true)
+        });
+        if matches!(wrote, Ok(true)) {
+            self.rt.changes.notify();
+        }
+    }
+}
+
+pub(super) fn emitted_tool_receipts_for_turn(
+    db: &Connection,
+    session_id: &SessionId,
+    turn_id: &TurnId,
+) -> Result<Vec<ToolReceiptSummary>> {
+    let topic = json(&StreamTopic::SessionTimeline {
+        session_id: session_id.clone(),
+    })?;
+    let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq ASC")?;
+    let rows = stmt
+        .query_map([topic.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out: Vec<ToolReceiptSummary> = Vec::new();
+    for raw in rows {
+        let Ok(StreamPayload::SessionDelta {
+            delta:
+                StreamDeltaEvent::ToolEvent {
+                    turn_id: tid,
+                    receipt,
+                    ..
+                },
+        }) = decode::<StreamPayload>(raw)
+        else {
+            continue;
+        };
+        if tid != *turn_id {
+            continue;
+        }
+        if let Some(slot) = out.iter_mut().find(|r| r.call_id == receipt.call_id) {
+            *slot = receipt;
+        } else {
+            out.push(receipt);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn merge_emitted_and_settled(
+    emitted: Vec<ToolReceiptSummary>,
+    settled: Vec<ToolReceiptSummary>,
+    lane_receipt: Option<ToolReceiptSummary>,
+) -> Vec<ToolReceiptSummary> {
+    const MAX_RECEIPTS: usize = 16;
+    let settled_ids: std::collections::HashSet<String> =
+        settled.iter().map(|r| r.call_id.clone()).collect();
+    let lane_call_id = lane_receipt.as_ref().map(|r| r.call_id.clone());
+    let mut merged: Vec<ToolReceiptSummary> = Vec::with_capacity(emitted.len() + settled.len() + 1);
+    for receipt in emitted {
+        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
+            *slot = receipt;
+        } else {
+            merged.push(receipt);
+        }
+    }
+    for receipt in settled {
+        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
+            *slot = receipt;
+        } else {
+            merged.push(receipt);
+        }
+    }
+    if let Some(lr) = lane_receipt {
+        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == lr.call_id) {
+            *slot = lr;
+        } else {
+            merged.push(lr);
+        }
+    }
+    while merged.len() > MAX_RECEIPTS {
+        // Evict oldest non-settled ReadChip receipts first so WriteOrCommandCard / approval
+        // receipts and lane_receipt are never pushed out by exploration reads.
+        if let Some(idx) = merged.iter().position(|r| {
+            r.tier == ToolExecutionTier::ReadChip
+                && !settled_ids.contains(&r.call_id)
+                && lane_call_id.as_deref() != Some(r.call_id.as_str())
+        }) {
+            merged.remove(idx);
+        } else if let Some(idx) = merged
+            .iter()
+            .position(|r| lane_call_id.as_deref() != Some(r.call_id.as_str()))
+        {
+            merged.remove(idx);
+        } else {
+            merged.remove(0);
+        }
+    }
+    merged
+}
+
+fn truncate_utf8_receipt_field(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    const ELLIPSIS: &str = "…";
+    if max_bytes <= ELLIPSIS.len() {
+        s.truncate(s.floor_char_boundary(max_bytes));
+        return;
+    }
+    let cut = s.floor_char_boundary(max_bytes - ELLIPSIS.len());
+    s.truncate(cut);
+    s.push_str(ELLIPSIS);
+}
+
+fn truncate_opt_receipt_field(opt: &mut Option<String>, cap: usize, drop: bool) {
+    if drop {
+        *opt = None;
+    } else if let Some(v) = opt {
+        truncate_utf8_receipt_field(v, cap);
+    }
+}
+
+fn shrink_receipt_for_failure(r: &mut ToolReceiptSummary, cap: usize, drop_optional: bool) {
+    truncate_utf8_receipt_field(&mut r.summary, cap);
+    if let Some(t) = &mut r.affected_target {
+        truncate_utf8_receipt_field(t, cap);
+    }
+    let Some(payload) = &mut r.payload else {
+        return;
+    };
+    match payload {
+        ToolReceiptPayload::Explore {
+            op,
+            path,
+            pattern,
+            excerpt,
+            ..
+        } => {
+            truncate_utf8_receipt_field(op, cap);
+            truncate_opt_receipt_field(path, cap, false);
+            truncate_opt_receipt_field(pattern, cap, false);
+            truncate_opt_receipt_field(excerpt, cap, drop_optional);
+        }
+        ToolReceiptPayload::FileEdit {
+            path, diff_excerpt, ..
+        } => {
+            truncate_utf8_receipt_field(path, cap);
+            truncate_opt_receipt_field(diff_excerpt, cap, drop_optional);
+        }
+        ToolReceiptPayload::Bash {
+            command,
+            cwd,
+            stdout_tail,
+            stderr_tail,
+            ..
+        } => {
+            truncate_utf8_receipt_field(command, cap);
+            truncate_opt_receipt_field(cwd, cap, false);
+            truncate_opt_receipt_field(stdout_tail, cap, drop_optional);
+            truncate_opt_receipt_field(stderr_tail, cap, drop_optional);
+        }
+        ToolReceiptPayload::Mcp {
+            server,
+            tool,
+            input_summary,
+            output_summary,
+        } => {
+            truncate_utf8_receipt_field(server, cap);
+            truncate_utf8_receipt_field(tool, cap);
+            truncate_opt_receipt_field(input_summary, cap, drop_optional);
+            truncate_opt_receipt_field(output_summary, cap, drop_optional);
+        }
+        ToolReceiptPayload::Approval {
+            tool_name,
+            target,
+            guardian_risk_note,
+            ..
+        } => {
+            truncate_utf8_receipt_field(tool_name, cap);
+            truncate_utf8_receipt_field(target, cap);
+            truncate_opt_receipt_field(guardian_risk_note, cap, drop_optional);
+        }
+    }
+}
+
+fn bound_failure_receipts(
+    db: &Connection,
+    active: &Active,
+    mut receipts: Vec<ToolReceiptSummary>,
+    preserved_output: &str,
+) -> Result<(Vec<ToolReceiptSummary>, String)> {
+    const ENTRY_LIMIT: usize = 32 * 1024;
+    const MIN_RECEIPT_BUDGET_BYTES: usize = 4 * 1024;
+    const ENTRY_SAFETY_MARGIN_BYTES: usize = 1024;
+    const TRUNCATED: &str = "… [truncated]";
+    let s = SessionSummary::get(db, &active.session_id)?;
+    let next_seq = s.last_seq.checked_add(1).ok_or(Error::Invalid)?;
+    let t = &active.summary;
+    let measure = |body_text: &str, cur_receipts: &[ToolReceiptSummary]| -> Result<usize> {
+        Ok(json(&TimelineEntry {
+            seq: next_seq,
+            session_id: s.session_id.clone(),
+            timestamp_ms: s.updated_at_ms,
+            kind: TimelineEntryKind::AssistantMessage {
+                bot_id: t.bot_id.clone(),
+                turn_id: t.turn_id.clone(),
+                attempt_epoch: t.attempt_epoch,
+                backend_id: t.backend_id.clone(),
+                model_id: t.model_id.clone(),
+                text: body_text.to_owned(),
+                reasoning_summary: None,
+                tool_receipts: cur_receipts.to_vec(),
+                routing_rationale: None,
+            },
+        })?
+        .len())
+    };
+    if measure(preserved_output, &receipts)? <= ENTRY_LIMIT {
+        return Ok((receipts, preserved_output.to_owned()));
+    }
+    if !receipts.is_empty() {
+        let base_bytes = measure(preserved_output, &[])?;
+        let min_bytes = measure("x… [truncated]", &[])?;
+        let hard_ceiling = ENTRY_LIMIT.saturating_sub(min_bytes + ENTRY_SAFETY_MARGIN_BYTES);
+        let receipt_budget = ENTRY_LIMIT
+            .saturating_sub(base_bytes)
+            .max(MIN_RECEIPT_BUDGET_BYTES)
+            .min(hard_ceiling);
+        if json(&receipts)?.len() > receipt_budget {
+            for &(cap, drop_optional) in &[(512, false), (160, false), (64, true)] {
+                for r in &mut receipts {
+                    shrink_receipt_for_failure(r, cap, drop_optional);
+                }
+                if json(&receipts)?.len() <= receipt_budget {
+                    break;
+                }
+            }
+            while !receipts.is_empty() && json(&receipts)?.len() > receipt_budget {
+                if let Some(idx) = receipts
+                    .iter()
+                    .position(|r| r.tier == ToolExecutionTier::ReadChip)
+                {
+                    receipts.remove(idx);
+                } else {
+                    receipts.remove(0);
+                }
+            }
+        }
+    }
+    let mut text = preserved_output.to_owned();
+    if measure(&text, &receipts)? > ENTRY_LIMIT {
+        if !preserved_output.is_empty() && measure(TRUNCATED, &receipts)? <= ENTRY_LIMIT {
+            let mut lo = 0usize;
+            let mut hi = preserved_output.len();
+            while lo < hi {
+                let raw_mid = lo + (hi - lo).div_ceil(2);
+                let mut mid = preserved_output.floor_char_boundary(raw_mid);
+                if mid <= lo {
+                    mid = preserved_output
+                        .ceil_char_boundary(lo.saturating_add(1))
+                        .min(hi);
+                }
+                let candidate = format!("{}{TRUNCATED}", &preserved_output[..mid]);
+                if measure(&candidate, &receipts)? <= ENTRY_LIMIT {
+                    lo = mid;
+                } else {
+                    hi = mid.saturating_sub(1);
+                    if hi > lo {
+                        hi = preserved_output.floor_char_boundary(hi);
+                    }
+                }
+            }
+            text = format!("{}{TRUNCATED}", &preserved_output[..lo]);
+        } else {
+            text.clear();
+        }
+    }
+    while !receipts.is_empty() && measure(&text, &receipts)? > ENTRY_LIMIT {
+        if let Some(idx) = receipts
+            .iter()
+            .position(|r| r.tier == ToolExecutionTier::ReadChip)
+        {
+            receipts.remove(idx);
+        } else {
+            receipts.remove(0);
+        }
+    }
+    Ok((receipts, text))
+}
+
+fn turn_deadline_budget_ms(regular: bool) -> u64 {
+    if regular { 300_000 } else { 60_000 }
+}
+
+fn is_http_auth_rejection(
+    native: bool,
+    status: Option<u16>,
+    result: &agent::Result<agent::Stop>,
+) -> bool {
+    !native
+        && (matches!(status, Some(401 | 403))
+            || matches!(
+                result,
+                Ok(agent::Stop::Failed(f))
+                    if matches!(
+                        f.code,
+                        core::ProviderErrorCode::AuthUnknown401
+                            | core::ProviderErrorCode::PermissionDenied403
+                            | core::ProviderErrorCode::InvalidCredential
+                            | core::ProviderErrorCode::AuthTokenExpired
+                    )
+            ))
 }
 
 fn worker_error_code(error: &Error) -> ErrorCode {
@@ -3438,5 +3863,173 @@ mod shadow_publish_recheck_tests {
         assert_eq!(wire_code, Some(ErrorCode::StaleAttemptEpoch));
         assert_eq!(notice_code, Some(ErrorCode::StaleAttemptEpoch));
         Ok(())
+    }
+
+    #[test]
+    fn d81_hardening_deadline_auth_rejection_eviction_and_40kib_bounding() -> Result<()> {
+        // 1. Deadline helper: regular = 300s, background = 60s.
+        assert_eq!(turn_deadline_budget_ms(true), 300_000);
+        assert_eq!(turn_deadline_budget_ms(false), 60_000);
+
+        // 2. HTTP 401/403 auth rejection helper (positive & negative controls).
+        let mk_fault = |code: core::ProviderErrorCode| {
+            agent::Stop::Failed(core::FailureSignal {
+                adapter_version: 1,
+                origin: core::SignalOrigin::ControlChannel,
+                provider: core::ProviderFamily::OpenAi,
+                correlated_to_active_request: true,
+                code,
+                retry_after_ms: None,
+                server_forbids_retry: false,
+                has_conflicting_evidence: false,
+                has_unknown_write_in_flight: false,
+                display_locale_hint: None,
+            })
+        };
+        assert!(is_http_auth_rejection(
+            false,
+            Some(401),
+            &Err(agent::AgentError::Denied)
+        ));
+        assert!(is_http_auth_rejection(
+            false,
+            Some(403),
+            &Err(agent::AgentError::Unavailable)
+        ));
+        assert!(is_http_auth_rejection(
+            false,
+            None,
+            &Ok(mk_fault(core::ProviderErrorCode::AuthUnknown401))
+        ));
+        assert!(is_http_auth_rejection(
+            false,
+            None,
+            &Ok(mk_fault(core::ProviderErrorCode::PermissionDenied403))
+        ));
+        assert!(!is_http_auth_rejection(
+            false,
+            Some(429),
+            &Ok(mk_fault(core::ProviderErrorCode::RateLimit {
+                dimension: None
+            }))
+        ));
+        assert!(!is_http_auth_rejection(
+            false,
+            Some(500),
+            &Err(agent::AgentError::Unavailable)
+        ));
+        assert!(!is_http_auth_rejection(
+            true,
+            Some(401),
+            &Err(agent::AgentError::Denied)
+        ));
+
+        // 3. merge_emitted_and_settled: 16 ReadChip + 2 WriteOrCommandCard (settled) -> caps at 16,
+        // evicts oldest ReadChip first, retains BOTH WriteOrCommandCard receipts in order!
+        let emitted: Vec<ToolReceiptSummary> = (0..16)
+            .map(|i| ToolReceiptSummary {
+                call_id: format!("r-{i}"),
+                tool_name: "read_file".into(),
+                tier: ToolExecutionTier::ReadChip,
+                status: ToolExecutionStatus::Committed,
+                summary: format!("read f{i}.txt"),
+                digest: None,
+                affected_target: Some(format!("f{i}.txt")),
+                payload: None,
+            })
+            .collect();
+        let settled: Vec<ToolReceiptSummary> = (0..2)
+            .map(|i| ToolReceiptSummary {
+                call_id: format!("w-{i}"),
+                tool_name: "apply_patch".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status: ToolExecutionStatus::Committed,
+                summary: format!("patched file{i}.rs"),
+                digest: None,
+                affected_target: Some(format!("file{i}.rs")),
+                payload: None,
+            })
+            .collect();
+        let merged = merge_emitted_and_settled(emitted, settled, None);
+        assert_eq!(merged.len(), 16);
+        assert!(merged.iter().any(|r| r.call_id == "w-0"));
+        assert!(merged.iter().any(|r| r.call_id == "w-1"));
+        assert_eq!(merged[0].call_id, "r-2");
+        assert_eq!(merged[14].call_id, "w-0");
+        assert_eq!(merged[15].call_id, "w-1");
+
+        // 4. bound_failure_receipts: 40 KiB multibyte UTF-8 output with 0 receipts AND with 10 receipts
+        // MUST both fit strictly <= 32 KiB with valid UTF-8 "… [truncated]" suffix!
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let s = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                Some("d81-bound-test".into()),
+            )?;
+            let tid = TurnId::new(fresh());
+            let active = Active {
+                sent_effort: None,
+                online: true,
+                turn_id: tid.clone(),
+                session_id: s.session_id.clone(),
+                summary: TurnSummary {
+                    turn_id: tid,
+                    bot_id: bot.bot_id,
+                    attempt_epoch: SafeU64::from_u32(1),
+                    backend_id: BackendId::new(fresh()),
+                    model_id: "deepseek-flash".into(),
+                    state: TurnState::Streaming,
+                    started_at_ms: now()?,
+                    finished_at_ms: None,
+                },
+            };
+            let big = "你好世界-d81-40kib-".repeat(2_000);
+            assert!(big.len() > 40 * 1024);
+
+            let (r0, t0) = bound_failure_receipts(db, &active, Vec::new(), &big)?;
+            assert!(r0.is_empty());
+            assert!(t0.ends_with("… [truncated]"));
+            assert!(t0.len() < 32 * 1024);
+
+            let ten: Vec<ToolReceiptSummary> = (0..10)
+                .map(|i| ToolReceiptSummary {
+                    call_id: format!("c-{i}"),
+                    tool_name: "read_file".into(),
+                    tier: ToolExecutionTier::ReadChip,
+                    status: ToolExecutionStatus::Committed,
+                    summary: format!("read_file f{i}.txt"),
+                    digest: None,
+                    affected_target: Some(format!("f{i}.txt")),
+                    payload: None,
+                })
+                .collect();
+            let (r10, t10) = bound_failure_receipts(db, &active, ten, &big)?;
+            assert_eq!(r10.len(), 10);
+            assert!(t10.ends_with("… [truncated]"));
+            let entry = TimelineEntry {
+                seq: SafeU64::from_u32(1),
+                session_id: s.session_id,
+                timestamp_ms: s.updated_at_ms,
+                kind: TimelineEntryKind::AssistantMessage {
+                    bot_id: active.summary.bot_id,
+                    turn_id: active.summary.turn_id,
+                    attempt_epoch: active.summary.attempt_epoch,
+                    backend_id: active.summary.backend_id,
+                    model_id: active.summary.model_id,
+                    text: t10,
+                    reasoning_summary: None,
+                    tool_receipts: r10,
+                    routing_rationale: None,
+                },
+            };
+            assert!(json(&entry)?.len() <= 32 * 1024);
+            Ok(())
+        })
     }
 }

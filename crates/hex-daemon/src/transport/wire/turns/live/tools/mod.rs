@@ -116,6 +116,21 @@ pub(super) struct ToolExecCtx<'a> {
     pub cancel: &'a TurnCancel,
     pub shadow: &'a TurnShadowTracker,
     pub diagnostics: &'a DiagnosticsCoordinator,
+    pub emitted_receipts: &'a std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
+}
+
+pub(super) fn record_emitted_receipt(
+    collector: &std::sync::Mutex<Vec<ToolReceiptSummary>>,
+    receipt: ToolReceiptSummary,
+) {
+    let Ok(mut list) = collector.lock() else {
+        return;
+    };
+    if let Some(slot) = list.iter_mut().find(|r| r.call_id == receipt.call_id) {
+        *slot = receipt;
+    } else {
+        list.push(receipt);
+    }
 }
 
 fn evaluate_policy(
@@ -193,14 +208,7 @@ fn evaluate_policy(
     })
 }
 
-fn emit_read_receipt(
-    rt: &Runtime,
-    active: &Active,
-    call_id: &str,
-    op: &str,
-    target: &str,
-    ok: bool,
-) {
+fn emit_read_receipt(ctx: &ToolExecCtx<'_>, call_id: &str, op: &str, target: &str, ok: bool) {
     let safe_target = if ok { target } else { "[redacted]" };
     let receipt = ToolReceiptSummary {
         call_id: call_id.to_owned(),
@@ -222,12 +230,14 @@ fn emit_read_receipt(
             excerpt: None,
         }),
     };
-    let a = active.clone();
-    let _ = rt
+    record_emitted_receipt(ctx.emitted_receipts, receipt.clone());
+    let a = ctx.active.clone();
+    let _ = ctx
+        .rt
         .store
         .db
         .write(move |db| a.publish_tool(db, receipt, None));
-    rt.changes.notify();
+    ctx.rt.changes.notify();
 }
 
 fn execute_browser_tool(
@@ -271,6 +281,7 @@ fn execute_browser_tool(
         affected_target: None,
         payload: None,
     };
+    record_emitted_receipt(ctx.emitted_receipts, receipt.clone());
     let active = ctx.active.clone();
     let _ = ctx
         .rt
@@ -312,35 +323,20 @@ pub(super) fn dispatch_coding_tool(
         TOOL_READ_FILE => {
             let target = call.args["rel_path"].as_str().unwrap_or("").to_owned();
             let exec = execute_read_file(&ctx, &call.args);
-            emit_read_receipt(
-                ctx.rt,
-                ctx.active,
-                &call.call_id,
-                TOOL_READ_FILE,
-                &target,
-                !exec.is_error,
-            );
+            emit_read_receipt(&ctx, &call.call_id, TOOL_READ_FILE, &target, !exec.is_error);
             Ok(exec)
         }
         TOOL_LIST_DIR => {
             let target = call.args["rel_dir"].as_str().unwrap_or(".").to_owned();
             let exec = execute_list_dir(&ctx, &call.args);
-            emit_read_receipt(
-                ctx.rt,
-                ctx.active,
-                &call.call_id,
-                TOOL_LIST_DIR,
-                &target,
-                !exec.is_error,
-            );
+            emit_read_receipt(&ctx, &call.call_id, TOOL_LIST_DIR, &target, !exec.is_error);
             Ok(exec)
         }
         TOOL_FIND_FILES => {
             let target = call.args["glob"].as_str().unwrap_or("").to_owned();
             let exec = execute_find_files(&ctx, &call.args);
             emit_read_receipt(
-                ctx.rt,
-                ctx.active,
+                &ctx,
                 &call.call_id,
                 TOOL_FIND_FILES,
                 &target,
@@ -352,8 +348,7 @@ pub(super) fn dispatch_coding_tool(
             let target = call.args["query"].as_str().unwrap_or("").to_owned();
             let exec = execute_grep_files(&ctx, &call.args);
             emit_read_receipt(
-                ctx.rt,
-                ctx.active,
+                &ctx,
                 &call.call_id,
                 TOOL_GREP_FILES,
                 &target,
@@ -1742,6 +1737,7 @@ mod ade_p0_tools_tests {
         let cancel = TurnCancel::default();
         let shadow = TurnShadowTracker::default();
         let diagnostics = DiagnosticsCoordinator::default();
+        let emitted_receipts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let ctx = ToolExecCtx {
             rt: &rt,
             active: &active,
@@ -1750,6 +1746,7 @@ mod ade_p0_tools_tests {
             cancel: &cancel,
             shadow: &shadow,
             diagnostics: &diagnostics,
+            emitted_receipts: &emitted_receipts,
         };
 
         // Inject real SQLite read failure on `wire_records`.

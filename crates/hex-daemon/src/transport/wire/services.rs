@@ -275,9 +275,29 @@ pub(super) fn verify_service(
     if local {
         // Local, keyless inference never relies on a paid-generation proof.
         current.test_state = view.test_state.clone();
-    } else if !matches!(&current.test_state,ServiceTestState::Verified{model_id,..} if model_id==model)
-    {
-        return Err(Error::Denied);
+    } else if background {
+        if !matches!(&current.test_state, ServiceTestState::Verified { .. }) {
+            return Err(Error::Denied);
+        }
+    } else {
+        if !matches!(current.key_state, ServiceKeyState::Stored { .. }) {
+            return Err(Error::Denied);
+        }
+        if matches!(
+            current.test_state,
+            ServiceTestState::Failed {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ) {
+            return Err(Error::Rpc(ErrorCode::Unauthorized));
+        }
+        hex_agent::live::HttpBinding::https(
+            api(current.protocol)?,
+            &current.endpoint_display,
+            "check".into(),
+        )
+        .map_err(|_| Error::Denied)?;
     }
     require(
         view.enabled
@@ -293,6 +313,36 @@ pub(super) fn verify_service(
         |row| row.get(0),
     )?)
 }
+
+pub(super) fn mark_auth_failed(
+    db: &Connection,
+    service_id: &ServiceId,
+    at: SafeU64,
+) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let Some(raw) = db
+        .query_row(
+            "SELECT body FROM services WHERE id=?",
+            [service_id.as_str()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let mut v: ServiceView = decode(raw)?;
+    if !matches!(v.key_state, ServiceKeyState::Stored { .. }) {
+        return Ok(false);
+    }
+    v.test_state = ServiceTestState::Failed {
+        checked_at_ms: at,
+        code: ErrorCode::Unauthorized,
+        summary: "Authentication rejected (401/403)".into(),
+    };
+    v.rev = next(v.rev)?;
+    publish(db, &v, ServiceChangeKind::Tested)?;
+    Ok(true)
+}
 fn models(db: &Connection, id: &ServiceId) -> Result<Vec<ModelDescriptor>> {
     let mut q = db.prepare("SELECT body FROM service_models WHERE service=? ORDER BY rowid")?;
     q.query_map([id.as_str()], |r| r.get(0))?
@@ -304,7 +354,12 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
         let route = settings::load(db)?
             .image_generation_route
             .ok_or(Error::Denied)?;
-        require(route.service_id == v.id && list.iter().any(|m| m.id == route.model_id))?;
+        if !(route.service_id == v.id && list.iter().any(|m| m.id == route.model_id)) {
+            return Err(Error::Public(
+                ErrorCode::Conflict,
+                "Cannot delete or remove models from this service because it is assigned as the image generation route. Clear or reassign the image generation route first.",
+            ));
+        }
     }
     db.execute(
         "DELETE FROM service_models WHERE service=?",
@@ -342,16 +397,25 @@ fn save_models(db: &Connection, v: &ServiceView, list: &[ModelDescriptor]) -> Re
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let chains = FallbackChain::all(db)?;
     for backend in removed {
-        require(
-            !chains
-                .iter()
-                .any(|c| c.slots.iter().any(|s| s.backend_id.as_str() == backend)),
-        )?;
-        require(!db.query_row(
+        if chains
+            .iter()
+            .any(|c| c.slots.iter().any(|s| s.backend_id.as_str() == backend))
+        {
+            return Err(Error::Public(
+                ErrorCode::Conflict,
+                "Cannot delete or remove models from this service because it is still referenced by an agent fallback chain. Remove it from the agent fallback chain first.",
+            ));
+        }
+        if db.query_row(
             "SELECT EXISTS(SELECT 1 FROM background_utility_route WHERE backend=?)",
             [&backend],
             |r| r.get::<_, bool>(0),
-        )?)?;
+        )? {
+            return Err(Error::Public(
+                ErrorCode::Conflict,
+                "Cannot delete or remove models from this service because it is assigned as the background utility route. Clear or reassign the background utility route first.",
+            ));
+        }
         db.execute("DELETE FROM wire_drivers WHERE id=?", [&backend])?;
         db.execute("DELETE FROM route_bindings WHERE backend=?", [backend])?;
     }
@@ -831,15 +895,12 @@ pub(super) fn routes(
         .map(|p| (p.service, p.models))
         .collect::<std::collections::HashMap<_, _>>();
     while let Some(row) = rows.next()? {
-        let mut v = minimal::project(db, decode(row.get(1)?)?)?;
+        let v = minimal::project(db, decode(row.get(1)?)?)?;
         if !v.enabled {
             continue;
         }
         let id = BackendId::new(row.get::<_, String>(0)?);
         let mut m: ModelDescriptor = decode(row.get(2)?)?;
-        if matches!(&v.test_state,ServiceTestState::Verified{model_id,..} if *model_id!=m.id) {
-            v.test_state = ServiceTestState::Untested;
-        }
         let family = api(v.protocol)?;
         m.effort_spec = evidence
             .efforts
@@ -908,6 +969,132 @@ mod tests {
             .is_err()
         );
         assert_eq!(reads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn d81_verified_persists_past_300s_shares_sibling_models_and_mark_auth_failed_downgrades()
+    -> Result<()> {
+        use crate::platform::{LocalStore, SecretStore, Vault};
+        use std::sync::Arc;
+        struct NoopStore;
+        impl SecretStore for NoopStore {
+            fn read(&self, _: Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn put(&self, _: Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn remove(&self, _: Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        let key_id = Uuid::now_v7();
+        let checked = safe(now()?.get().saturating_sub(600_000))?;
+        let until = safe(checked.get() + 300_000)?;
+        let service_id = ServiceId::new(fresh());
+        let b_flash = BackendId::new(fresh());
+        let b_pro = BackendId::new(fresh());
+        let v = ServiceView {
+            id: service_id.clone(),
+            rev: safe(1)?,
+            preset_id: None,
+            brand_key: None,
+            name: "DeepSeek".into(),
+            protocol: Protocol::OpenAiChat,
+            endpoint_display: "https://api.deepseek.com/v1/chat/completions".into(),
+            enabled: true,
+            key_state: ServiceKeyState::Stored {
+                fingerprint_redacted: "ref-0123456789ab".into(),
+            },
+            test_state: ServiceTestState::Verified {
+                checked_at_ms: checked,
+                latency_ms: safe(12)?,
+                model_id: "deepseek-flash".into(),
+                verified_until_ms: until,
+            },
+            model_count: 2,
+            is_background_utility: false,
+            is_image_generation: false,
+        };
+        store.db.write({
+            let v = v.clone();
+            let b_flash = b_flash.clone();
+            let b_pro = b_pro.clone();
+            move |db| {
+                db.execute(
+                    "INSERT INTO services(id,body,key_ref) VALUES(?,?,?)",
+                    params![v.id.as_str(), json(&v)?, key_id.to_string()],
+                )?;
+                for (model, backend) in [("deepseek-flash", &b_flash), ("deepseek-pro", &b_pro)] {
+                    let m = turns::selection::descriptor(model.into());
+                    db.execute(
+                        "INSERT INTO service_models(service,model,body) VALUES(?,?,?)",
+                        params![v.id.as_str(), model, json(&m)?],
+                    )?;
+                    db.execute(
+                        "INSERT INTO route_bindings(service,model,backend) VALUES(?,?,?)",
+                        params![v.id.as_str(), model, backend.as_str()],
+                    )?;
+                }
+                let proof = minimal::Verification {
+                    service: v.id.clone(),
+                    binding: minimal::stamp(db, &v)?,
+                };
+                proof.save(db)?;
+                Ok(())
+            }
+        })?;
+        let vault: LocalStore = Box::new(NoopStore);
+        let providers = Providers::stored(
+            [81; 32],
+            &store,
+            Arc::new(Vault::new(vault)),
+            Evidence::default(),
+        )?;
+
+        // Past 300s, BOTH sibling models remain Verified and accessible.
+        let r_pro = providers.route(&b_pro).ok_or(Error::Invalid)?;
+        assert!(providers.valid_now(&b_flash).is_ok());
+        assert!(providers.valid_now(&b_pro).is_ok());
+        assert_eq!(r_pro.readiness()?.0, hex_agent::Auth::Authenticated);
+
+        // Real 401/403 triggers mark_auth_failed -> Failed(Unauthorized), deletes Verification stamp,
+        // and blocks both foreground and background dispatch!
+        let sid_clone = service_id.clone();
+        let providers_clone = providers.clone();
+        let changed = store.db.call(move |db| {
+            let tx = db.transaction()?;
+            let ok = mark_auth_failed(&tx, &sid_clone, now()?)?;
+            providers_clone.commit(tx)?;
+            Ok(ok)
+        })?;
+        assert!(changed);
+        let updated = store.db.call({
+            let service_id = service_id.clone();
+            move |db| {
+                let detail = get(db, &service_id)?;
+                let stamp_exists = minimal::Verification::find(db, &service_id)?.is_some();
+                Ok((detail, stamp_exists))
+            }
+        })?;
+        assert!(!updated.1, "Verification stamp must be deleted on 401/403");
+        assert!(matches!(
+            updated.0.test_state,
+            ServiceTestState::Failed {
+                code: ErrorCode::Unauthorized,
+                ..
+            }
+        ));
+        let r_flash_after = providers.route(&b_flash).ok_or(Error::Invalid)?;
+        assert!(matches!(
+            providers.valid_now_for_turn(&b_flash, false),
+            Err(Error::Rpc(ErrorCode::Unauthorized))
+        ));
+        assert!(providers.valid_now(&b_flash).is_err());
+        assert_eq!(r_flash_after.readiness()?.0, hex_agent::Auth::SignedOut);
         Ok(())
     }
 }

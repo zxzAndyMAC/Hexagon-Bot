@@ -95,25 +95,43 @@ impl Online {
         k: &Kernel,
         mut request: ComposeDraftRequest,
     ) -> Result<A> {
-        let route = k
-            .providers
-            .all()
-            .into_iter()
-            .find(|r| {
-                r.composer
-                    && r.native().is_none()
-                    && request
-                        .preferred_backend_id
-                        .as_ref()
-                        .is_none_or(|id| id == &r.id)
+        let all = k.providers.all();
+        let http_ready = |r: &Arc<turns::providers::Route>| {
+            r.composer
+                && r.native().is_none()
+                && k.providers.valid_now(&r.id).is_ok()
+                && (r.local_service()
+                    || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
+        };
+        let preferred = request.preferred_backend_id.as_ref();
+        let route = preferred
+            .and_then(|id| k.providers.route(id).filter(http_ready))
+            .or_else(|| all.iter().find(|r| http_ready(r)).cloned())
+            .or_else(|| {
+                preferred.and_then(|id| {
+                    k.providers
+                        .route(id)
+                        .filter(|r| r.is_tier2_direct_native_ready())
+                })
             })
             .or_else(|| {
-                k.providers
-                    .pick_internal_route(
-                        request.preferred_backend_id.as_ref(),
-                        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-                    )
-                    .filter(|r| r.composer || r.is_tier2_direct_native_ready())
+                let priority = |agent: Option<crate::platform::Agent>| match agent {
+                    Some(crate::platform::Agent::Codex) => 0u8,
+                    Some(crate::platform::Agent::Claude) => 1,
+                    Some(crate::platform::Agent::Gemini) => 2,
+                    Some(crate::platform::Agent::Agy) => 3,
+                    _ => 255,
+                };
+                let mut natives: Vec<Arc<turns::providers::Route>> = all
+                    .into_iter()
+                    .filter(|r| r.is_tier2_direct_native_ready())
+                    .collect();
+                natives.sort_by(|a, b| {
+                    priority(a.native())
+                        .cmp(&priority(b.native()))
+                        .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+                });
+                natives.into_iter().next()
             });
         let Some(route) = route else {
             request.preferred_backend_id = None;
