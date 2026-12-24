@@ -1100,6 +1100,7 @@ describe('D74-4: Single red card deduplication + reloaded historical SystemNotic
       useAppStore.setState({
         toasts: [],
         sessionErrors: {},
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           [sid]: {

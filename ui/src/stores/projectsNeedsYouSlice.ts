@@ -310,7 +310,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           color_token: bot.color_token,
           soul_markdown: patch.soul_markdown ?? bot.soul.markdown,
           fallback_chain_id: bot.fallback_chain_id,
-          tool_permissions: bot.tool_permissions,
+          tool_permissions: patch.tool_permissions ?? bot.tool_permissions,
           ...(patch.default_workspace_id_changed ? { default_workspace_id: patch.default_workspace_id ?? null } : {}),
           ...(patch.capability_overrides !== undefined ? { capability_overrides: patch.capability_overrides } : {}),
           ...(patch.look_around !== undefined ? { look_around: patch.look_around } : {}),

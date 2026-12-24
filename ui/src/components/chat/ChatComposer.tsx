@@ -15,6 +15,7 @@ import {
   toggleCodeFormatting,
   toggleWrapSelection,
   tryAutoCompleteCodeFenceOnEnter,
+  type PastedSnippet,
   type TextEditResult,
 } from '@/lib/markdownComposer'
 import { formatBytes } from '@/lib/formatBytes'
@@ -33,6 +34,7 @@ import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule }
 const COMPOSER_MIN_HEIGHT = 44
 const COMPOSER_MAX_HEIGHT = 220
 export const MAX_SEND_MESSAGE_TEXT_BYTES = 16 * 1024
+const EMPTY_PASTED_SNIPPETS: PastedSnippet[] = []
 
 const utf8Encoder = new TextEncoder()
 const MENTION_LEFT_WORD_RE = /[A-Za-z0-9._-]/
@@ -153,7 +155,8 @@ export function ChatComposer(props: ChatComposerProps) {
   const backends = useAppStore((s) => s.backends)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const draft = useAppStore((s) => (sessionId ? s.draftsBySession[sessionId] ?? '' : ''))
-  const pastedSnippets = useAppStore((s) => (sessionId ? s.pastedSnippetsBySession[sessionId] : undefined)) ?? []
+  const rawPastedSnippets = useAppStore((s) => (sessionId ? s.pastedSnippetsBySession[sessionId] : undefined))
+  const pastedSnippets = rawPastedSnippets ?? EMPTY_PASTED_SNIPPETS
   const attachments = useAppStore((s) => (sessionId ? s.attachmentsBySession[sessionId] : undefined)) ?? []
   const richAttachments = useAppStore((s) => (sessionId ? s.richAttachmentsBySession[sessionId] : undefined)) ?? []
   const activeReplyTo = useAppStore((s) => (sessionId ? s.replyToBySession[sessionId] ?? null : null))
@@ -241,12 +244,17 @@ export function ChatComposer(props: ChatComposerProps) {
   const savedSelRef = useRef<{ start: number; end: number } | null>(null)
   const pendingSelRef = useRef<{ start: number; end: number } | null>(null)
   const restoreFocusRef = useRef(false)
+  const convertingPasteIdsRef = useRef<Set<string>>(new Set())
 
   const expandedPasteIds = expandedPasteState.sessionId === sessionId ? expandedPasteState.ids : {}
   const setExpandedPasteIds = (updater: (prev: Record<string, boolean>) => Record<string, boolean>) =>
     setExpandedPasteState((cur) => ({ sessionId, ids: updater(cur.sessionId === sessionId ? cur.ids : {}) }))
 
   const hasSendableRichAttachments = richAttachments.some((a) => !a.missingOnDisk)
+  const composedPasteBytes = useMemo(() => {
+    if (pastedSnippets.length === 0) return 0
+    return utf8Encoder.encode(composeOutgoingMessage(draft, pastedSnippets)).byteLength
+  }, [draft, pastedSnippets])
   const canSend =
     Boolean(sessionId) &&
     (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRichAttachments)
@@ -674,6 +682,9 @@ export function ChatComposer(props: ChatComposerProps) {
 
         <ComposerPasteCapsules
           snippets={pastedSnippets}
+          totalComposedBytes={composedPasteBytes}
+          maxTextBytes={MAX_SEND_MESSAGE_TEXT_BYTES}
+          isTauriMode={isTauriMode}
           expandedIds={expandedPasteIds}
           onTogglePreview={(id) => setExpandedPasteIds((prev) => ({ ...prev, [id]: !prev[id] }))}
           onExpandIntoDraft={(snippet) => {
@@ -688,6 +699,40 @@ export function ChatComposer(props: ChatComposerProps) {
             })
             applyEdit(expandSnippetIntoDraft(draft, snippet.text, cursor?.start, cursor?.end), true)
           }}
+          onConvertToAttachment={(snippet) => {
+            if (!sessionId) return
+            const targetSessionId = sessionId
+            const inflightKey = `${targetSessionId}:${snippet.id}`
+            if (convertingPasteIdsRef.current.has(inflightKey)) return
+            convertingPasteIdsRef.current.add(inflightKey)
+            const beforeIds = new Set(
+              (useAppStore.getState().richAttachmentsBySession[targetSessionId] ?? []).map((a) => a.id),
+            )
+            const ext = snippet.isCode ? 'txt' : 'md'
+            const fileName = `pasted-${snippet.id.slice(-6)}.${ext}`
+            const file = new File([snippet.text], fileName, { type: 'text/plain' })
+            void Promise.resolve()
+              .then(() => onIngestCandidates([{ kind: 'file', file }]))
+              .then(() => {
+                const accepted = (useAppStore.getState().richAttachmentsBySession[targetSessionId] ?? []).some(
+                  (a) => !beforeIds.has(a.id),
+                )
+                if (!accepted) return
+                removePastedSnippet(targetSessionId, snippet.id)
+                setExpandedPasteIds((prev) => {
+                  const next = { ...prev }
+                  delete next[snippet.id]
+                  return next
+                })
+              })
+              .catch(() => {
+                // Preserve pasted snippet intact on ingestion failure.
+              })
+              .finally(() => {
+                convertingPasteIdsRef.current.delete(inflightKey)
+              })
+          }}
+          onImportViaPicker={() => onOpenFilePicker(false)}
           onRemove={(id) => {
             if (!sessionId) return
             removePastedSnippet(sessionId, id)

@@ -564,6 +564,22 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           s.ideActivePath && isVirtualPath(s.ideActivePath)
             ? s.ideActivePath
             : (nextTabs[nextTabs.length - 1] ?? null)
+        const hasVirtualPreview = nextTabs.length > 0
+        const nextWorkbenchTabs = s.workbenchTabs.flatMap((tb) => {
+          if (tb.kind === 'diff' || tb.kind === 'worktree') return []
+          if (tb.kind === 'ide') {
+            if (!hasVirtualPreview) return []
+            const virtualTitle = nextActivePath ? (nextActivePath.split('/').pop() ?? nextActivePath) : undefined
+            return [{ ...tb, title: virtualTitle }]
+          }
+          return [tb]
+        })
+        const nextActiveWorkbenchTabId =
+          s.activeWorkbenchTabId && nextWorkbenchTabs.some((tb) => tb.id === s.activeWorkbenchTabId)
+            ? s.activeWorkbenchTabId
+            : (nextWorkbenchTabs[nextWorkbenchTabs.length - 1]?.id ?? null)
+        writeW3Storage('workbenchTabs', nextWorkbenchTabs)
+        writeW3Storage('activeWorkbenchTabId', nextActiveWorkbenchTabId)
 
         return {
           workspaceFilesByKey: nextFiles,
@@ -571,6 +587,8 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
           workspaceTreeVersionByScope: nextTreeVer,
           turnDiffBySession: nextTurnDiff,
           pendingDiffAnnotationsBySession: nextAnnotations,
+          workbenchTabs: nextWorkbenchTabs,
+          activeWorkbenchTabId: nextActiveWorkbenchTabId,
           ideOpenTabs: nextTabs,
           ideActivePath: nextActivePath,
           ideLoadingPath: s.ideLoadingPath && isVirtualPath(s.ideLoadingPath) ? s.ideLoadingPath : null,

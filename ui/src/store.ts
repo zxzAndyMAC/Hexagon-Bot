@@ -2653,7 +2653,7 @@ export const useAppStore = create<AppState>((set, get) => {
           if (
             delta.receipt.tier === 'write_or_command_card' &&
             (delta.receipt.status === 'committed' || delta.receipt.status === 'outcome_unknown') &&
-            prevStatus !== delta.receipt.status
+            (prevStatus !== delta.receipt.status || prevReceipt?.digest !== delta.receipt.digest)
           ) {
             shouldBumpTree = true
           }

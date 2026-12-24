@@ -236,6 +236,7 @@ describe('W34A Pillar 1: 7-State Hot Upgrade & Post-Restart Recovery Banner', ()
     await act(async () => {
       useAppStore.setState({
         activeView: 'chat',
+        recoveryQueue: null,
         resumeBanner: {
           version: '0.3.5',
           restoredSessionCount: 2,

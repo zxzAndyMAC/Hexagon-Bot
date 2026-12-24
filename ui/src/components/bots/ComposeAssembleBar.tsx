@@ -40,13 +40,20 @@ export function ComposeAssembleBar() {
   const [composeGroupSize, setComposeGroupSize] = useState<2 | 3>(2)
   const [selectedDraftBotIdx, setSelectedDraftBotIdx] = useState(0)
   const [syncedDraftId, setSyncedDraftId] = useState<string | undefined>(composeDraft?.draft_id)
+  const [memberPermOverrides, setMemberPermOverrides] = useState<
+    Record<string, 'standard_workspace' | 'read_only'>
+  >({})
   const composeInputRef = useRef<HTMLInputElement>(null)
   const draftSoulRef = useRef<HTMLTextAreaElement>(null)
 
   if (composeDraft?.draft_id !== syncedDraftId) {
     setSyncedDraftId(composeDraft?.draft_id)
     setSelectedDraftBotIdx(0)
+    setMemberPermOverrides({})
   }
+
+  const effectiveMemberPerm = (tempId: string): 'standard_workspace' | 'read_only' =>
+    memberPermOverrides[tempId] ?? 'standard_workspace'
 
   const backendDisplayName = (backendId: string) =>
     backends.find((b) => b.backend_id === backendId)?.display_name ?? backendId
@@ -123,6 +130,14 @@ export function ComposeAssembleBar() {
       }
     }
     updateComposeDraft({ ...composeDraft, bots: nextBots, group: nextGroup })
+    if (removed) {
+      setMemberPermOverrides((prev) => {
+        if (!(removed.temp_id in prev)) return prev
+        const next = { ...prev }
+        delete next[removed.temp_id]
+        return next
+      })
+    }
     setSelectedDraftBotIdx((cur) => Math.min(cur, nextBots.length - 1))
   }
 
@@ -412,52 +427,99 @@ export function ComposeAssembleBar() {
           )}
 
           {activeDraftBot && (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <Field label={t('bots.displayName')}>
-                <Input
-                  data-compose-draft-name
-                  value={activeDraftBot.display_name}
-                  onChange={(e) => {
-                    const nextBots = [...composeDraft.bots]
-                    nextBots[activeDraftBotIdx] = {
-                      ...nextBots[activeDraftBotIdx],
-                      display_name: e.target.value,
-                    }
-                    updateComposeDraft({ ...composeDraft, bots: nextBots })
-                  }}
-                />
-              </Field>
-              <Field label={t('bots.soulLabel')}>
-                <div className="relative">
-                  <Textarea
-                    ref={draftSoulRef}
-                    rows={3}
-                    data-compose-draft-soul
-                    value={activeDraftBot.soul_markdown}
-                    placeholder={t('bots.createGroupBotSoulPlaceholder')}
-                    className="pb-8"
+            <div className="flex flex-col gap-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <Field label={t('bots.displayName')}>
+                  <Input
+                    data-compose-draft-name
+                    value={activeDraftBot.display_name}
                     onChange={(e) => {
                       const nextBots = [...composeDraft.bots]
                       nextBots[activeDraftBotIdx] = {
                         ...nextBots[activeDraftBotIdx],
-                        soul_markdown: e.target.value,
+                        display_name: e.target.value,
                       }
                       updateComposeDraft({ ...composeDraft, bots: nextBots })
                     }}
                   />
-                  <VoiceDictationControl
-                    id="compose-draft-soul"
-                    variant="compact-inline"
-                    value={activeDraftBot.soul_markdown}
-                    onChange={(next) => {
-                      const nextBots = [...composeDraft.bots]
-                      nextBots[activeDraftBotIdx] = { ...nextBots[activeDraftBotIdx], soul_markdown: next }
-                      updateComposeDraft({ ...composeDraft, bots: nextBots })
-                    }}
-                    inputRef={draftSoulRef}
-                  />
+                </Field>
+                <Field label={t('bots.soulLabel')}>
+                  <div className="relative">
+                    <Textarea
+                      ref={draftSoulRef}
+                      rows={3}
+                      data-compose-draft-soul
+                      value={activeDraftBot.soul_markdown}
+                      placeholder={t('bots.createGroupBotSoulPlaceholder')}
+                      className="pb-8"
+                      onChange={(e) => {
+                        const nextBots = [...composeDraft.bots]
+                        nextBots[activeDraftBotIdx] = {
+                          ...nextBots[activeDraftBotIdx],
+                          soul_markdown: e.target.value,
+                        }
+                        updateComposeDraft({ ...composeDraft, bots: nextBots })
+                      }}
+                    />
+                    <VoiceDictationControl
+                      id="compose-draft-soul"
+                      variant="compact-inline"
+                      value={activeDraftBot.soul_markdown}
+                      onChange={(next) => {
+                        const nextBots = [...composeDraft.bots]
+                        nextBots[activeDraftBotIdx] = { ...nextBots[activeDraftBotIdx], soul_markdown: next }
+                        updateComposeDraft({ ...composeDraft, bots: nextBots })
+                      }}
+                      inputRef={draftSoulRef}
+                    />
+                  </div>
+                </Field>
+              </div>
+
+              <div
+                data-slot="compose-member-permissions"
+                data-compose-perm-picker={activeDraftBot.temp_id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 shadow-[inset_0_0_0_1px_var(--line-soft)]"
+              >
+                <div className="min-w-0">
+                  <div className="text-[12px] font-medium text-ink">{t('bots.toolPermissionsLabel')}</div>
+                  <p className="text-[11px] text-ink-3">{t('bots.toolPermissionsDesc')}</p>
                 </div>
-              </Field>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { kind: 'standard_workspace' as const, label: t('bots.permStandardWorkspace') },
+                      { kind: 'read_only' as const, label: t('bots.permReadOnly') },
+                    ] as const
+                  ).map((opt) => {
+                    const selected = effectiveMemberPerm(activeDraftBot.temp_id) === opt.kind
+                    return (
+                      <Button
+                        key={opt.kind}
+                        type="button"
+                        size="xs"
+                        variant={selected ? 'primary' : 'default'}
+                        data-compose-perm-option={opt.kind}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setMemberPermOverrides((prev) => ({
+                            ...prev,
+                            [activeDraftBot.temp_id]: opt.kind,
+                          }))
+                          const nextBots = [...composeDraft.bots]
+                          nextBots[activeDraftBotIdx] = {
+                            ...nextBots[activeDraftBotIdx],
+                            tool_permissions: { kind: opt.kind },
+                          }
+                          updateComposeDraft({ ...composeDraft, bots: nextBots })
+                        }}
+                      >
+                        {opt.label}
+                      </Button>
+                    )
+                  })}
+                </div>
+              </div>
             </div>
           )}
 
@@ -523,7 +585,9 @@ export function ComposeAssembleBar() {
                   let changed = false
                   const sanitizedBots = composeDraft.bots.map((b) => {
                     const clean = sanitizeSlotsForWire(mode, backends, b.recommended_slots)
-                    if (
+                    const chosenPerm = effectiveMemberPerm(b.temp_id)
+                    const permChanged = b.tool_permissions.kind !== chosenPerm
+                    const slotsChanged =
                       clean.length !== b.recommended_slots.length ||
                       clean.some(
                         (s, i) =>
@@ -531,9 +595,13 @@ export function ComposeAssembleBar() {
                           s.model_id !== b.recommended_slots[i]?.model_id ||
                           (s.effort ?? null) !== (b.recommended_slots[i]?.effort ?? null),
                       )
-                    ) {
+                    if (slotsChanged || permChanged) {
                       changed = true
-                      return { ...b, recommended_slots: clean }
+                      return {
+                        ...b,
+                        recommended_slots: clean,
+                        tool_permissions: { kind: chosenPerm },
+                      }
                     }
                     return b
                   })

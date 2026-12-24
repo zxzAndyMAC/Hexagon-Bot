@@ -42,7 +42,7 @@ type ButtonProps = React.ComponentProps<"button"> &
     loading?: boolean
   }
 
-const SOLID = new Set(["primary", "ink", "danger"])
+const SOLID = new Set(["primary", "danger"])
 
 function Button({
   className,
@@ -72,7 +72,9 @@ function Button({
     >
       {asChild ? children : (
         <>
-          {loading && <Spinner tone={SOLID.has(variant ?? "") ? "solid" : "default"} />}
+          {loading && (
+            <Spinner tone={variant === "ink" ? "ink" : SOLID.has(variant ?? "") ? "solid" : "default"} />
+          )}
           {children}
         </>
       )}
@@ -114,5 +116,5 @@ function SplitButton({
   )
 }
 
-export { Button, SplitButton, buttonVariants }
+export { Button, SplitButton }
 export type { ButtonProps }

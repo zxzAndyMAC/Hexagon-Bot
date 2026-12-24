@@ -162,26 +162,53 @@ export function ComposerPathPopover({
   )
 }
 
+const pasteUtf8Encoder = new TextEncoder()
+const PASTE_KIB = 1024
+const DEFAULT_MAX_TEXT_BYTES = 16 * 1024
+
+function formatKiB(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < PASTE_KIB) return `${Math.round(bytes)} B`
+  const val = bytes / PASTE_KIB
+  return `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)} KiB`
+}
+
 export function ComposerPasteCapsules({
   snippets,
+  totalComposedBytes,
+  maxTextBytes = DEFAULT_MAX_TEXT_BYTES,
+  isTauriMode = false,
   expandedIds,
   onTogglePreview,
   onExpandIntoDraft,
+  onConvertToAttachment,
+  onImportViaPicker,
   onRemove,
 }: {
   snippets: PastedSnippet[]
+  totalComposedBytes?: number
+  maxTextBytes?: number
+  isTauriMode?: boolean
   expandedIds: Record<string, boolean>
   onTogglePreview: (id: string) => void
   onExpandIntoDraft: (snippet: PastedSnippet) => void
+  onConvertToAttachment?: (snippet: PastedSnippet) => void
+  onImportViaPicker?: () => void
   onRemove: (id: string) => void
 }) {
   const { t } = useTranslation()
   if (snippets.length === 0) return null
 
+  const maxLabel = formatKiB(maxTextBytes)
+
   return (
     <div className="flex flex-col gap-1.5" data-slot="composer-paste-capsules">
       {snippets.map((snippet) => {
         const previewOpen = Boolean(expandedIds[snippet.id])
+        const snippetBytes = pasteUtf8Encoder.encode(snippet.text).byteLength
+        const effectiveTotalBytes = totalComposedBytes ?? snippetBytes
+        const isOverBudget = snippetBytes > maxTextBytes || effectiveTotalBytes > maxTextBytes
+        const budgetLabel = `${formatKiB(snippetBytes)} / ${maxLabel}`
         const lineLabel =
           snippet.lineCount === 1
             ? t('chat.pasteLineOne', { count: snippet.lineCount })
@@ -195,13 +222,28 @@ export function ComposerPasteCapsules({
           <div
             key={snippet.id}
             data-paste-capsule={snippet.id}
-            className="rounded-[var(--r-card)] bg-inset shadow-[inset_0_0_0_1px_var(--line)]"
+            data-paste-over-budget={isOverBudget ? 'true' : undefined}
+            className={[
+              'rounded-[var(--r-card)] bg-inset',
+              isOverBudget
+                ? 'border-l-2 border-l-[var(--orange)] shadow-[inset_0_0_0_1px_var(--orange)]'
+                : 'shadow-[inset_0_0_0_1px_var(--line)]',
+            ].join(' ')}
           >
             <div className="flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 text-[12px]">
               <Icon name={snippet.isCode ? 'file-code' : 'file-text'} size={14} className="shrink-0 text-ink-2" />
               <span className="font-medium text-ink">{kindLabel}</span>
               <span className="font-mono text-[11px] text-ink-2 tabular-nums">
                 · {lineLabel} · {charLabel}
+              </span>
+              <span
+                data-paste-byte-budget={snippet.id}
+                className={[
+                  'font-mono text-[11px] tabular-nums',
+                  isOverBudget ? 'font-medium text-orange-ink' : 'text-ink-2',
+                ].join(' ')}
+              >
+                · {budgetLabel}
               </span>
               <div className="ml-auto flex items-center gap-1">
                 <Button
@@ -235,6 +277,44 @@ export function ComposerPasteCapsules({
                 </IconButton>
               </div>
             </div>
+            {isOverBudget && (
+              <div
+                role="status"
+                data-slot="paste-over-budget-banner"
+                className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft px-2.5 py-1.5 text-[11.5px] text-orange-ink"
+              >
+                <span className="min-w-0 flex-1">
+                  {t('chat.pasteOverBudgetNotice', {
+                    size: formatKiB(effectiveTotalBytes),
+                    max: maxLabel,
+                  })}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onConvertToAttachment && !isTauriMode && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="default"
+                      data-paste-convert-attachment={snippet.id}
+                      onClick={() => onConvertToAttachment(snippet)}
+                    >
+                      {t('chat.pasteConvertToAttachment')}
+                    </Button>
+                  )}
+                  {onImportViaPicker && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={isTauriMode ? 'default' : 'ghost'}
+                      data-paste-import-file={snippet.id}
+                      onClick={onImportViaPicker}
+                    >
+                      {t('chat.pasteImportViaPlus')}
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
             {previewOpen && (
               <div data-paste-preview-body={snippet.id} className="max-h-48 overflow-auto border-t border-line-soft bg-page px-3 py-2">
                 <pre className="mono m-0 whitespace-pre-wrap break-words text-[11.5px] leading-[1.5] text-ink">

@@ -457,10 +457,10 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         }
         if (queue) set({ recoveryQueue: queue } as Partial<T>)
 
-        if (committedVersion || failClosedCount > 0) {
+        if (committedVersion != null) {
           set({
             resumeBanner: {
-              version: committedVersion ?? upgStatus?.current_version ?? '0.2.0',
+              version: committedVersion,
               restoredSessionCount: Math.max(restoredCount, validSessionIds.size > 0 ? 1 : 0),
               failClosedCount,
               firstNeedsYouId: firstNeedsYou,

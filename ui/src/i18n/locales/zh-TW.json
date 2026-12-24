@@ -285,7 +285,11 @@
       "actionSwitchEngine": "切換引擎",
       "actionOpenProviders": "模型服務商"
     },
-    "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。"
+    "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。",
+    "unknownSideEffectResolvedBadge": "已核查解鎖",
+    "pasteOverBudgetNotice": "目前本文總計 {{size}}，已超出 {{max}} 文字傳送上限，建議轉為檔案附件或透過 + 匯入檔案。",
+    "pasteConvertToAttachment": "轉為檔案附件",
+    "pasteImportViaPlus": "使用 + 匯入檔案"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -419,7 +423,13 @@
     "createGroupBotTitle": "新增 Bot 並加入群組",
     "createGroupBotDesc": "設定新 Bot 的引擎、模型與推理強度，並立即加入「{{group}}」。",
     "createGroupBotSoulPlaceholder": "描述此 Bot 的職責與協作規範…",
-    "createGroupBotConfirm": "建立並加入"
+    "createGroupBotConfirm": "建立並加入",
+    "toolPermissionsLabel": "工具權限檔位",
+    "toolPermissionsDesc": "決定此 Bot 在工作區內是否可執行受會話核准約束的工具操作，或僅保留唯讀規劃權限。",
+    "permStandardWorkspace": "標準工作區（受會話核准約束）",
+    "permReadOnly": "僅唯讀規劃",
+    "permStandardBadge": "標準工作區",
+    "permReadOnlyBadge": "唯讀"
   },
   "engines": {
     "sectionBackends": "統一引擎探活與引導",
@@ -552,7 +562,11 @@
     "searchPlaceholder": "篩選引擎…",
     "filterActionNeeded": "待設定",
     "modeDirect": "直連",
-    "modeDemo": "離線示範"
+    "modeDemo": "離線示範",
+    "stateDriverUnsupported": "暫未接入驅動",
+    "actionViewDetails": "檢視說明",
+    "guideDescDriverUnsupported": "已偵測到本機 CLI 或此引擎目前版本暫未接入執行驅動，暫無法直接派發任務。",
+    "guideDriverUnsupportedDetail": "無需重複安裝。目前版本尚未為此引擎啟用執行驅動，請先選用其他已就緒引擎執行對話與任務。"
   },
   "browser": {
     "title": "內建瀏覽器與 CUA",
@@ -912,7 +926,7 @@
     "bannerPendingApproval": "重啟前有等待您核准的操作已暫停，請選擇是否繼續。",
     "bannerHalted": "此復原任務已達自動重試上限，需人工決定下一步。",
     "bannerCount": "{{count}} 項待確認",
-    "confirmResume": "確認續跑",
+    "confirmResume": "確認已核查並解鎖",
     "safelyAbandon": "安全放棄",
     "resumedToast": "已確認續跑，任務將繼續安全執行",
     "abandonedToast": "已安全放棄此中斷任務",
@@ -1519,7 +1533,8 @@
     "polishRawLabel": "目前顯示原始轉寫",
     "useRawTranscript": "改用原始轉寫",
     "restorePolished": "恢復糾錯版",
-    "bridgeUnavailable": "原生語音擷取橋接不可用。"
+    "bridgeUnavailable": "原生語音擷取橋接不可用。",
+    "enrollSpeechKeyHere": "立即登錄語音憑證"
   },
   "workbench": {
     "toggleRight": "切換右側工作台",
@@ -1544,7 +1559,10 @@
     "expandFullWidth": "展開全寬",
     "restoreSplit": "恢復並排",
     "expandRight": "展開右側區域",
-    "collapseRight": "收起右側區域"
+    "collapseRight": "收起右側區域",
+    "openTerminalBtn": "展開底部終端",
+    "terminalActiveWorkspace": "目前綁定工作區：{{name}}",
+    "terminalUnboundHint": "目前尚未綁定工作區，請先綁定專案目錄以啟動受控終端。"
   },
   "composerQueue": {
     "editItem": "編輯排隊訊息",
@@ -2048,7 +2066,10 @@
     "suggestFrontendTitle": "前端與互動體驗專家",
     "suggestFrontendSummary": "負責設計 Token 一致性、響應式版面打磨與無障礙回歸檢查。",
     "suggestQaTitle": "測試與回歸品質專家",
-    "suggestQaSummary": "設計定向測試矩陣、重現邊界情境並守住發佈門禁。"
+    "suggestQaSummary": "設計定向測試矩陣、重現邊界情境並守住發佈門禁。",
+    "findingCandidateBtn": "正在物色候選人…",
+    "submittingBannerTitle": "正在產生候選人畫像與面試間…",
+    "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。"
   },
   "speech": {
     "diag": {
@@ -2106,6 +2127,7 @@
     "speakerErrorEmpty": "音色 ID（Speaker ID）不可為空。",
     "speakerErrorTooLong": "音色 ID 超出 128 位元組 UTF-8 上限。",
     "speakerErrorControlChar": "音色 ID 不可包含非法控制字元。",
-    "speakerErrorSecret": "音色 ID 嚴禁包含 API 金鑰或憑證。"
+    "speakerErrorSecret": "音色 ID 嚴禁包含 API 金鑰或憑證。",
+    "enrollNowBtn": "立即登錄金鑰"
   }
 }

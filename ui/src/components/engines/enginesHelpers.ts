@@ -64,7 +64,18 @@ export function effectiveDispatchReadiness(b: AgentBackendStatus): BackendDispat
   }
 }
 
+/** Detects installed/detected CLIs whose driver is not yet enabled (e.g. protocol_incompatible or dispatch_readiness mismatch). */
+export function isDriverUnsupported(b: AgentBackendStatus): boolean {
+  return (
+    (b.orthogonal.installation.kind === 'available' &&
+      (b.orthogonal.protocol.kind === 'incompatible' ||
+        b.ui_status.sub_badges.includes('protocol_incompatible'))) ||
+    (b.dispatch_readiness === 'not_installed' && b.ui_status.primary === 'ready')
+  )
+}
+
 export function isBackendDispatchReady(b: AgentBackendStatus): boolean {
+  if (isDriverUnsupported(b)) return false
   const readiness = effectiveDispatchReadiness(b)
   return readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo'
 }
@@ -92,6 +103,9 @@ export function readinessBadgeMeta(
   b: AgentBackendStatus,
   t: (k: string) => string,
 ): { dot: 'on' | 'warn' | 'err' | 'off'; label: string; microBadge?: string } {
+  if (isDriverUnsupported(b)) {
+    return { dot: 'off', label: t('engines.stateDriverUnsupported') }
+  }
   const readiness = effectiveDispatchReadiness(b)
   switch (readiness) {
     case 'ready_direct':
@@ -199,6 +213,9 @@ export function protocolStateLabel(state: ProtocolState, t: (k: string) => strin
 }
 
 export function guideSummaryCopy(backend: AgentBackendStatus, t: (k: string) => string): string {
+  if (isDriverUnsupported(backend)) {
+    return t('engines.guideDescDriverUnsupported')
+  }
   if (backend.ui_status.primary === 'not_installed') {
     if (backend.orthogonal.installation.kind === 'ambiguous') {
       return t('engines.guideDescAmbiguous')

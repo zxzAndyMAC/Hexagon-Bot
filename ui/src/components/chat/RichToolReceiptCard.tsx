@@ -19,6 +19,15 @@ function extractFirstDiffLine(diffExcerpt?: string | null): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined
 }
 
+/** Extracts a clean relative file path / command summary from `affected_target` for collapsed native tool cards. */
+function cleanAffectedTargetSummary(raw: string): string {
+  return raw
+    .trim()
+    .replace(/(?:\s*\[[^\]]*\])+\s*$/, '')
+    .replace(/^(?:edit|write)\s+/i, '')
+    .trim()
+}
+
 export interface RichToolReceiptCardProps {
   receipt: ToolReceiptSummary
   turnId: string
@@ -68,10 +77,16 @@ export function RichToolReceiptCard({
             ? t('chat.toolStatusUnknown')
             : t('chat.toolStatusRunning')
 
+  const cleanedNativeTarget =
+    (receipt.tool_name === 'native_write' || receipt.tool_name === 'native_command') &&
+    receipt.affected_target
+      ? cleanAffectedTargetSummary(receipt.affected_target)
+      : ''
+
   const displaySummary =
     isUserRejected && receipt.summary.trim() === 'User denied tool execution'
       ? t('toolCard.rejectedByUser')
-      : receipt.summary
+      : cleanedNativeTarget || receipt.summary
 
   const headerIcon =
     payload?.kind === 'explore'

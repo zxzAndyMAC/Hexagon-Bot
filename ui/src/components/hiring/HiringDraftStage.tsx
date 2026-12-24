@@ -8,6 +8,7 @@ import type { Group } from '@hexagon/protocol-ts'
 import { isComposingEvent } from '@/keymap'
 import { Button } from '@/components/ui/button'
 import { StyledSelect } from '@/components/ui/native-select'
+import { PixelGrid } from '@/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
 
@@ -92,17 +93,19 @@ export function HiringDraftStage({
             ref={intentRef}
             rows={3}
             data-hiring-role-intent-input
+            disabled={submitting}
+            aria-busy={submitting || undefined}
             value={roleIntent}
             onChange={(e) => onRoleIntentChange(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !isComposingEvent(e)) {
                 e.preventDefault()
-                onStart()
+                if (!submitting) onStart()
               }
             }}
             placeholder={t('hiring.draftPlaceholder')}
             aria-label={t('hiring.draftPlaceholder')}
-            className="w-full resize-none border-0 bg-transparent text-[14px] leading-relaxed text-ink outline-none placeholder:text-ink-3"
+            className="w-full resize-none border-0 bg-transparent text-[14px] leading-relaxed text-ink outline-none placeholder:text-ink-3 disabled:cursor-default disabled:opacity-60"
           />
           <VoiceDictationControl
             id="hiring-draft-intent"
@@ -111,6 +114,7 @@ export function HiringDraftStage({
             value={roleIntent}
             onChange={onRoleIntentChange}
             inputRef={intentRef}
+            disabled={submitting}
           />
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -118,9 +122,12 @@ export function HiringDraftStage({
               <button
                 key={key}
                 type="button"
+                disabled={submitting}
                 data-hiring-starter-chip={key}
-                onClick={() => onRoleIntentChange(t(key))}
-                className="hx-focus inline-flex h-6 cursor-pointer items-center gap-1 rounded-full bg-inset px-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft hover:bg-hover hover:text-ink"
+                onClick={() => {
+                  if (!submitting) onRoleIntentChange(t(key))
+                }}
+                className="hx-focus inline-flex h-6 cursor-pointer items-center gap-1 rounded-full bg-inset px-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft hover:bg-hover hover:text-ink disabled:cursor-default disabled:opacity-45 disabled:hover:bg-inset disabled:hover:text-ink-2"
               >
                 <Sparkles className="size-3 text-ink-3" />
                 <span className="truncate">{t(key)}</span>
@@ -134,6 +141,7 @@ export function HiringDraftStage({
                 <div className="w-[190px]">
                   <StyledSelect
                     size="xs"
+                    disabled={submitting}
                     aria-label={t('hiring.projectSelectLabel')}
                     data-hiring-project-select
                     value={selectedWorkspaceId}
@@ -150,7 +158,7 @@ export function HiringDraftStage({
                     <FolderGit2 className="size-3 text-ink-3" />
                     <span>{t('hiring.zeroProjectsPill')}</span>
                   </span>
-                  <Button size="xs" variant="ghost" data-hiring-add-project-btn onClick={onAddProject}>
+                  <Button size="xs" variant="ghost" disabled={submitting} data-hiring-add-project-btn onClick={onAddProject}>
                     <Plus className="size-3" />
                     <span>{t('hiring.addProjectBtn')}</span>
                   </Button>
@@ -160,6 +168,7 @@ export function HiringDraftStage({
               <div className="w-[165px]">
                 <StyledSelect
                   size="xs"
+                  disabled={submitting}
                   aria-label={t('hiring.groupSelectLabel')}
                   data-hiring-group-select
                   value={selectedGroupId}
@@ -180,6 +189,7 @@ export function HiringDraftStage({
                 value={roleIntent}
                 onChange={onRoleIntentChange}
                 inputRef={intentRef}
+                disabled={submitting}
               />
               <Tooltip>
                 <TooltipTrigger asChild>
@@ -188,17 +198,32 @@ export function HiringDraftStage({
                     variant="ink"
                     loading={submitting}
                     data-hiring-start-btn
-                    aria-disabled={!hasReadyEngine || !roleIntent.trim() ? 'true' : undefined}
+                    aria-disabled={submitting || !hasReadyEngine || !roleIntent.trim() ? 'true' : undefined}
                     className={!hasReadyEngine ? 'opacity-50' : ''}
                     onClick={onStart}
                   >
-                    {t('hiring.findCandidateBtn')}
+                    {submitting ? t('hiring.findingCandidateBtn') : t('hiring.findCandidateBtn')}
                   </Button>
                 </TooltipTrigger>
                 {!hasReadyEngine && <TooltipContent>{t('hiring.noEngineTitle')}</TooltipContent>}
               </Tooltip>
             </div>
           </div>
+
+          {submitting && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-slot="hiring-submitting-banner"
+              className="flex items-center gap-2.5 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+            >
+              <PixelGrid />
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-ink">{t('hiring.submittingBannerTitle')}</div>
+                <p className="text-[11.5px] text-ink-3">{t('hiring.submittingBannerDesc')}</p>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -21,11 +21,13 @@ import {
   X,
 } from 'lucide-react'
 import { useAppStore, type WorkbenchTabKind } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { computeDownwardPopoverStyle } from '@/components/shell/popoverPosition'
 import { ArtifactPreviewPane } from '@/components/artifacts/ArtifactPreviewPane'
 import { BrowserCuaSidecar } from '@/components/views/BrowserCuaSidecar'
 import { DiffWorkbenchPane } from '@/components/views/DiffWorkbenchPane'
 import { WorktreeGitHubPanel } from '@/components/views/WorktreeGitHubPanel'
+import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Spinner } from '@/components/ui/spinner'
 
@@ -53,6 +55,7 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
   const toggleBrowserSidecar = useAppStore((s) => s.toggleBrowserSidecar)
   const setPtyDrawerOpen = useAppStore((s) => s.setPtyDrawerOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessions = useAppStore((s) => s.sessions)
   const snapshots = useAppStore((s) => s.snapshots)
 
   const tabsRef = useRef<HTMLDivElement | null>(null)
@@ -67,8 +70,10 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
 
   const activeTab = workbenchTabs.find((tb) => tb.id === activeWorkbenchTabId) ?? workbenchTabs[0] ?? null
   const workspace = activeSessionId
-    ? snapshots[activeSessionId]?.summary.workspace ?? { kind: 'unbound' as const }
-    : { kind: 'unbound' as const }
+    ? (snapshots[activeSessionId]?.summary.workspace ??
+        sessions.find((s) => s.session_id === activeSessionId)?.workspace ??
+        ({ kind: 'unbound' as const }))
+    : ({ kind: 'unbound' as const })
 
   const updateOverflow = useCallback(() => {
     const el = tabsRef.current
@@ -416,8 +421,32 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
             )}
           </div>
         ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-[12px] text-ink-3">
-            <span>{t('workbench.terminalDockHint')}</span>
+          <div
+            data-slot="workbench-terminal-empty"
+            className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-[12px] text-ink-3"
+          >
+            <span className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-inset text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft">
+              <Terminal className="size-4" aria-hidden="true" />
+            </span>
+            <div className="flex max-w-[320px] flex-col gap-1">
+              <span className="text-[12.5px] font-medium text-ink">{t('workbench.terminalDockHint')}</span>
+              <span data-workbench-terminal-workspace className="text-[11.5px] text-ink-2">
+                {workspace.kind !== 'unbound'
+                  ? t('workbench.terminalActiveWorkspace', {
+                      name: readableWorkspaceName(workspace, t('chat.workspaceBoundLabel')),
+                    })
+                  : t('workbench.terminalUnboundHint')}
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="primary"
+              data-workbench-open-terminal
+              onClick={() => setPtyDrawerOpen(true)}
+            >
+              <Terminal className="size-3.5" aria-hidden="true" />
+              <span>{t('workbench.openTerminalBtn')}</span>
+            </Button>
           </div>
         )}
       </div>

@@ -5,8 +5,10 @@
 import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen, UserPlus } from 'lucide-react'
+import type { WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore, type MainView } from '@/store'
 import { isHiringDraftUnfinished } from '@/lib/hiringHelpers'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { bindingFor, formatBinding } from '@/keymap'
 import { isMacDesktopTauri } from '@/transport'
 import { countUnifiedProjects } from '@/lib/projectsModel'
@@ -68,7 +70,10 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const focusMode = useAppStore((s) => s.focusMode)
   const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const createNewSession = useAppStore((s) => s.createNewSession)
-  const needsYouCount = useAppStore((s) => s.needsYouEntries.length)
+  const needsYouEntries = useAppStore((s) => s.needsYouEntries)
+  const needsYouCount = needsYouEntries.length
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
   const hiringSession = useAppStore((s) => s.hiringSession)
   const hasUnfinishedHiringDraft = isHiringDraftUnfinished(hiringSession?.state)
   const projects = useAppStore((s) => s.projects)
@@ -84,6 +89,29 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const unresolvedCheckpoints = (recoveryQueue?.entries ?? []).filter(
     (entry) => entry.status !== 'completed' && entry.status !== 'cancelled' && entry.disposition.kind !== 'terminal',
   )
+  const resolveCheckpointWorkspaceName = (sessionId: string): string | null => {
+    const resolveScope = (scopeId: string, fallbackWs?: WorkspaceScope | null): string | null => {
+      const proj = projects.find((p) => p.workspace.kind !== 'unbound' && p.workspace.scope_id === scopeId)
+      if (proj && proj.workspace.kind !== 'unbound') {
+        return proj.display_name || readableWorkspaceName(proj.workspace, scopeId)
+      }
+      const bw = boundWorkspaces.find((w) => w.scope_id === scopeId)
+      if (bw) return readableWorkspaceName(bw, scopeId)
+      if (fallbackWs && fallbackWs.kind !== 'unbound') {
+        return readableWorkspaceName(fallbackWs, scopeId)
+      }
+      return null
+    }
+    const snapWs = snapshots[sessionId]?.summary.workspace
+    if (snapWs && snapWs.kind !== 'unbound') return resolveScope(snapWs.scope_id, snapWs)
+    const sessWs = sessions.find((s) => s.session_id === sessionId)?.workspace
+    if (sessWs && sessWs.kind !== 'unbound') return resolveScope(sessWs.scope_id, sessWs)
+    const nyEntry = needsYouEntries.find(
+      (ny) => ny.detail.kind === 'recovery_checkpoint' && ny.detail.entry.session_id === sessionId,
+    )
+    if (nyEntry?.workspace_scope_id) return resolveScope(nyEntry.workspace_scope_id)
+    return null
+  }
   const effectiveSidebarW = sidebarCollapsed ? SIDEBAR_COLLAPSED_WIDTH : sidebarWidth
   const sidecarMax =
     typeof window !== 'undefined' ? Math.max(SIDECAR_MIN_WIDTH + 80, Math.round(window.innerWidth * 0.62)) : 780
@@ -360,7 +388,7 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
           <ConnectionStatusBanner />
           <NativePromptBanner />
 
-          {unresolvedCheckpoints.length > 0 && (
+          {unresolvedCheckpoints.length > 0 && activeView !== 'needs-you' && (
             <div
               role="region"
               aria-label={t('recovery.bannerTitle')}
@@ -379,6 +407,11 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                   {unresolvedCheckpoints.map((entry) => {
                     const key = `${entry.command_id}:${entry.action_id}`
                     const busy = resolvingCheckpointKey === key
+                    const localizedSummary =
+                      entry.summary === 'External write requires reconciliation'
+                        ? t('needsYou.externalWriteReconciliationSummary')
+                        : entry.summary
+                    const workspaceLabel = resolveCheckpointWorkspaceName(entry.session_id)
                     const reasonText =
                       entry.disposition.kind === 'pending_human_approval_review' || entry.has_pending_human_approval
                         ? t('recovery.bannerPendingApproval')
@@ -388,7 +421,18 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
                     return (
                       <div key={key} data-recovery-checkpoint={entry.command_id} className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-surface px-3 py-2 shadow-[var(--shadow-card)]">
                         <div className="min-w-0 flex-1">
-                          <div className="font-medium text-ink">{entry.summary}</div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-ink">{localizedSummary}</span>
+                            {workspaceLabel && (
+                              <span
+                                data-recovery-workspace={entry.command_id}
+                                className="inline-flex max-w-[200px] items-center gap-1 rounded-full bg-inset px-2 py-0.5 text-[11px] text-ink-2 ring-1 ring-line-soft"
+                              >
+                                <Icon name="folder" size={11} className="shrink-0 text-ink-3" />
+                                <span className="truncate">{workspaceLabel}</span>
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[11.5px] text-ink-2">{reasonText}</div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">

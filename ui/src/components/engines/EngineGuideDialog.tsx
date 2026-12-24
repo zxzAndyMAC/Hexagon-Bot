@@ -22,7 +22,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { guideSummaryCopy, primaryBadgeMeta } from './enginesHelpers'
+import { guideSummaryCopy, isDriverUnsupported, primaryBadgeMeta } from './enginesHelpers'
 import { BackendLoginTerminal } from './BackendLoginTerminal'
 
 export function EngineGuideDialog({
@@ -37,8 +37,12 @@ export function EngineGuideDialog({
   const bindBackendCredential = useAppStore((s) => s.bindBackendCredential)
 
   const targetId = target?.backend_id ?? null
+  const targetDriverUnsupported = Boolean(target && isDriverUnsupported(target))
   const shouldAutoRequestInstallPlan = Boolean(
-    target && target.ui_status.primary === 'not_installed' && target.orthogonal.installation.kind === 'missing',
+    target &&
+      !targetDriverUnsupported &&
+      target.ui_status.primary === 'not_installed' &&
+      target.orthogonal.installation.kind === 'missing',
   )
 
   const [prevTargetId, setPrevTargetId] = useState<string | null>(targetId)
@@ -265,9 +269,12 @@ export function EngineGuideDialog({
     <Dialog open={target !== null} onOpenChange={(o) => { if (!o) handleDialogClose() }}>
       <DialogContent className="w-[min(520px,calc(100vw-32px))]" data-slot="engine-guide-dialog">
         {target && (() => {
-          const isNotInstalled = target.ui_status.primary === 'not_installed'
+          const driverUnsupported = isDriverUnsupported(target)
+          const isNotInstalled = !driverUnsupported && target.ui_status.primary === 'not_installed'
           const isApiEngine = target.kind === 'direct_llm'
-          const statusMeta = primaryBadgeMeta(target.ui_status.primary, t)
+          const statusMeta = driverUnsupported
+            ? { dot: 'off' as const, label: t('engines.stateDriverUnsupported') }
+            : primaryBadgeMeta(target.ui_status.primary, t)
 
           return (
             <>
@@ -306,7 +313,14 @@ export function EngineGuideDialog({
                 </div>
               )}
 
-              {isNotInstalled ? (
+              {driverUnsupported ? (
+                <div
+                  className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3 text-[12px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+                  data-guide-primary-flow="driver_unsupported"
+                >
+                  <p className="m-0">{t('engines.guideDriverUnsupportedDetail')}</p>
+                </div>
+              ) : isNotInstalled ? (
                 <div className="flex flex-col gap-3" data-guide-primary-flow="install">
                   {target.orthogonal.installation.kind === 'ambiguous' && (
                     <div className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3">
@@ -417,50 +431,52 @@ export function EngineGuideDialog({
                 </div>
               )}
 
-              <Collapsible
-                open={guideAdvancedOpen}
-                onOpenChange={setGuideAdvancedOpen}
-                className="border-t border-line-soft pt-2.5"
-              >
-                <CollapsibleTrigger asChild>
-                  <button
-                    type="button"
-                    data-guide-advanced-toggle
-                    aria-expanded={guideAdvancedOpen}
-                    className="hx-focus inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-xs)] text-[12px] text-ink-3 hover:text-ink"
-                  >
-                    <span>{t('engines.guideAdvancedOptions')}</span>
-                    <Icon name={guideAdvancedOpen ? 'chevron-up' : 'chevron-down'} size={12} />
-                  </button>
-                </CollapsibleTrigger>
-                <CollapsibleContent className="mt-2.5 flex flex-col gap-3" data-slot="engine-guide-advanced">
-                  <div className="flex flex-wrap gap-2">
-                    {!isNotInstalled && (
-                      <Button
-                        size="xs"
-                        loading={guideBusy}
-                        data-guide-request-install
-                        onClick={() => void handleRequestInstallPlan()}
-                      >
-                        <Icon name="install" size={12} />
-                        {t('engines.actionInstall')}
-                      </Button>
-                    )}
-                    {!isApiEngine && (
-                      <Button
-                        size="xs"
-                        loading={guideBusy}
-                        data-guide-keychain-btn
-                        onClick={() => void handleOpenKeychainPrompt()}
-                      >
-                        <Icon name="key" size={12} />
-                        {t('engines.guideKeychainEnroll')}
-                      </Button>
-                    )}
-                  </div>
-                  {(!isApiEngine || !keychainEnrollment) && renderCredentialForm()}
-                </CollapsibleContent>
-              </Collapsible>
+              {!driverUnsupported && (
+                <Collapsible
+                  open={guideAdvancedOpen}
+                  onOpenChange={setGuideAdvancedOpen}
+                  className="border-t border-line-soft pt-2.5"
+                >
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      data-guide-advanced-toggle
+                      aria-expanded={guideAdvancedOpen}
+                      className="hx-focus inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--r-xs)] text-[12px] text-ink-3 hover:text-ink"
+                    >
+                      <span>{t('engines.guideAdvancedOptions')}</span>
+                      <Icon name={guideAdvancedOpen ? 'chevron-up' : 'chevron-down'} size={12} />
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="mt-2.5 flex flex-col gap-3" data-slot="engine-guide-advanced">
+                    <div className="flex flex-wrap gap-2">
+                      {!isNotInstalled && (
+                        <Button
+                          size="xs"
+                          loading={guideBusy}
+                          data-guide-request-install
+                          onClick={() => void handleRequestInstallPlan()}
+                        >
+                          <Icon name="install" size={12} />
+                          {t('engines.actionInstall')}
+                        </Button>
+                      )}
+                      {!isApiEngine && (
+                        <Button
+                          size="xs"
+                          loading={guideBusy}
+                          data-guide-keychain-btn
+                          onClick={() => void handleOpenKeychainPrompt()}
+                        >
+                          <Icon name="key" size={12} />
+                          {t('engines.guideKeychainEnroll')}
+                        </Button>
+                      )}
+                    </div>
+                    {(!isApiEngine || !keychainEnrollment) && renderCredentialForm()}
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
 
               <DialogFooter>
                 <Button size="sm" variant="ghost" onClick={handleDialogClose}>

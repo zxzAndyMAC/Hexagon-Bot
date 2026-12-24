@@ -439,6 +439,7 @@ export function NeedsYouView() {
                           variant="primary"
                           loading={activeAction === 'confirm_resume'}
                           disabled={busy}
+                          data-needs-you-recovery-confirm={entry.item_id}
                           onClick={() =>
                             void handleResolve(
                               entry,
