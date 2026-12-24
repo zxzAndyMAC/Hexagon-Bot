@@ -864,6 +864,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         .then_some(())
         .ok_or_else(invalid),
         C::PrepareSpeechCredential { .. } => Ok(()),
+        C::DeleteSpeechCredential { .. } => Ok(()),
         C::SaveSpeechConfig { receipt_id, patch } => (receipt_id
             .as_ref()
             .is_none_or(|r| crate::approval::v7(r.as_str()))

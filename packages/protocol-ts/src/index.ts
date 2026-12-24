@@ -233,6 +233,22 @@ export function isBackendDispatchReadiness(value: unknown): value is BackendDisp
   return typeof value === "string" && BACKEND_DISPATCH_READINESS_SET.has(value);
 }
 
+/** Valid wire values for `SpeechCredentialProvider`. */
+export const SPEECH_CREDENTIAL_PROVIDERS = [
+  "doubao_speech",
+  "groq_stt",
+  "bailian_asr",
+  "open_ai_speech",
+  "eleven_labs",
+] as const satisfies readonly SpeechCredentialProvider[];
+
+const SPEECH_CREDENTIAL_PROVIDER_SET: ReadonlySet<string> = new Set(SPEECH_CREDENTIAL_PROVIDERS);
+
+/** Runtime type guard for `SpeechCredentialProvider` wire values. */
+export function isSpeechCredentialProvider(value: unknown): value is SpeechCredentialProvider {
+  return typeof value === "string" && SPEECH_CREDENTIAL_PROVIDER_SET.has(value);
+}
+
 export const VOICE_LANGUAGE_HINTS = [
   "auto",
   "zh",
@@ -2121,6 +2137,12 @@ export function encodeClientFrame(frame: ClientFrame): string {
     } else if (frame.command.op === "cancel_voice_synthesis") {
       assertValidSessionIdField(frame.command.session_id, "cancel_voice_synthesis.session_id");
       assertSafeU64(frame.command.utterance_seq, "cancel_voice_synthesis.utterance_seq");
+    } else if (frame.command.op === "delete_speech_credential") {
+      if (!isSpeechCredentialProvider(frame.command.provider)) {
+        throw new RangeError(
+          `Invalid delete_speech_credential.provider: ${String(frame.command.provider)}`,
+        );
+      }
     }
   }
   const encoded = JSON.stringify(frame);
@@ -2504,5 +2526,19 @@ export function createCancelVoiceSynthesisFrame(
     op: "cancel_voice_synthesis",
     session_id: sessionId,
     utterance_seq: assertSafeU64(utteranceSeq, "utterance_seq"),
+  });
+}
+
+/** Builds a `delete_speech_credential` command frame (`10s` Keychain control bucket). */
+export function createDeleteSpeechCredentialFrame(
+  requestId: RequestId,
+  provider: SpeechCredentialProvider,
+): Extract<ClientFrame, { type: "command" }> {
+  if (!isSpeechCredentialProvider(provider)) {
+    throw new RangeError(`Invalid delete_speech_credential.provider: ${String(provider)}`);
+  }
+  return createCommandFrame(requestId, {
+    op: "delete_speech_credential",
+    provider,
   });
 }

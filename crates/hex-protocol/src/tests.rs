@@ -8745,3 +8745,76 @@ fn d58_native_execution_mode_readiness_and_recovery_actions_roundtrip() -> TestR
 
     Ok(())
 }
+
+#[test]
+fn d81_delete_speech_credential_wire_format_and_roundtrip() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+
+    let providers = [
+        (SpeechCredentialProvider::DoubaoSpeech, "doubao_speech"),
+        (SpeechCredentialProvider::GroqStt, "groq_stt"),
+        (SpeechCredentialProvider::BailianAsr, "bailian_asr"),
+        (SpeechCredentialProvider::OpenAiSpeech, "open_ai_speech"),
+        (SpeechCredentialProvider::ElevenLabs, "eleven_labs"),
+    ];
+
+    for (provider, wire_provider) in providers {
+        let cmd = CommandRequest::DeleteSpeechCredential { provider };
+        let cmd_wire = roundtrip(&cmd)?;
+        assert_eq!(
+            cmd_wire,
+            format!(r#"{{"op":"delete_speech_credential","provider":"{wire_provider}"}}"#)
+        );
+
+        let frame_wire = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("req-d81-del-speech"),
+            command: cmd,
+        })?;
+        assert!(frame_wire.contains(r#""op":"delete_speech_credential""#));
+        assert!(frame_wire.len() < 65_536);
+    }
+
+    let config = SpeechConfigView {
+        stt_provider_key_states: vec![SpeechProviderKeyEntry {
+            provider: SpeechCredentialProvider::DoubaoSpeech,
+            key_state: ServiceKeyState::Missing,
+        }],
+        tts_engine: None,
+        doubao_config: DoubaoSpeechConfig::default(),
+        allow_local_tts_fallback: true,
+    };
+    let resp = CommandResponse::SpeechCredentialDeleted {
+        config: config.clone(),
+    };
+    let resp_wire = roundtrip(&resp)?;
+    assert!(resp_wire.contains(r#""op":"speech_credential_deleted""#));
+    assert!(resp_wire.contains(r#""config":{"#));
+
+    let ack_wire = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("req-d81-del-speech"),
+        result: resp,
+    })?;
+    assert!(ack_wire.contains(r#""op":"speech_credential_deleted""#));
+    assert!(ack_wire.len() < 65_536);
+
+    // Negative control: unknown provider value is rejected fail-closed.
+    assert!(
+        from_str::<CommandRequest>(
+            r#"{"op":"delete_speech_credential","provider":"unknown_provider"}"#
+        )
+        .is_err()
+    );
+
+    let ts_bindings = export_typescript()?;
+    for symbol in [
+        r#"op: "delete_speech_credential""#,
+        r#"op: "speech_credential_deleted""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing D81 symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}

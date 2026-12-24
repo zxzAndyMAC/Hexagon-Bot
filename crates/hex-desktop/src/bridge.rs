@@ -110,9 +110,9 @@ pub fn execution(frame: &ClientFrame) -> bool {
 // D78-P0-2: StartHiringSession and SwapHiringCandidate wait for native candidate
 // generation + process-group teardown (up to 30s daemon ceiling), so stratify
 // their reply budget to 55s to eliminate 31.7s `Command outcome unconfirmed`.
-// D80 (INV-D80-05): SaveSpeechConfig, CreateService, UpdateService, and
-// DeleteService perform OS Keychain reads/retires on the daemon (10s permit),
-// so align their reply_budget to 10s without entering execution().
+// D80 (INV-D80-05) / D81 (INV-D81-08): SaveSpeechConfig, DeleteSpeechCredential,
+// CreateService, UpdateService, and DeleteService perform OS Keychain reads/retires
+// on the daemon (10s permit), so align their reply_budget to 10s without entering execution().
 pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
     match frame {
         ClientFrame::Command {
@@ -128,6 +128,7 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
             command:
                 CommandRequest::NavigateBrowser { .. }
                 | CommandRequest::SaveSpeechConfig { .. }
+                | CommandRequest::DeleteSpeechCredential { .. }
                 | CommandRequest::CreateService { .. }
                 | CommandRequest::UpdateService { .. }
                 | CommandRequest::DeleteService { .. },
@@ -225,6 +226,7 @@ pub(crate) fn w35_pair_command(c: &CommandRequest, a: &CommandResponse) -> bool 
                 && crate::approval::v7(challenge.credential_receipt_id.as_str())
         }
         (C::SaveSpeechConfig { .. }, A::SpeechConfigSaved { .. }) => true,
+        (C::DeleteSpeechCredential { .. }, A::SpeechCredentialDeleted { .. }) => true,
         (C::TestSpeechRoute { kind, .. }, A::SpeechRouteTested { result }) => {
             kind == &result.kind
                 && result
