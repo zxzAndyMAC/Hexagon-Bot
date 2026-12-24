@@ -61,6 +61,25 @@ pub(super) struct NativePlan {
     pub(super) admitted: AtomicBool,
 }
 
+#[cfg(test)]
+impl NativePlan {
+    pub(super) fn for_tier1_test(
+        route: Arc<providers::Route>,
+        channel: InferenceLease,
+        db: &Connection,
+        lane: &Lane,
+    ) -> Result<Self> {
+        Ok(Self {
+            route,
+            request: fresh(),
+            rights: policy(db, lane)?,
+            protocol: NativeProtocol::CodexAppServer,
+            channel: Some(channel),
+            admitted: AtomicBool::new(false),
+        })
+    }
+}
+
 struct NativeRun {
     channel: InferenceLease,
     rt: Runtime,
@@ -90,6 +109,7 @@ struct NativeRun {
     clean: AtomicBool,
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
+    in_flight_receipts: Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>,
     steer: steer::SteerMailbox,
     wake: Mutex<Option<std::task::Waker>>,
     delta_tx: std::sync::mpsc::Sender<String>,
@@ -236,7 +256,11 @@ impl Host {
             .map_err(|_| Error::Denied)?;
         let Transport::Native(install) = self.bind_dispatch(&fence).map_err(|err| match err {
             agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
-            _ => Error::Denied,
+            agent::AgentError::Unavailable => Error::Rpc(ErrorCode::BackendUnavailable),
+            _ => self
+                .last_guard_error
+                .take()
+                .map_or(Error::Denied, Error::Rpc),
         })?
         else {
             return Err(Error::Denied);
@@ -251,7 +275,11 @@ impl Host {
             .take(&run, &fence)
             .map_err(|err| match err {
                 agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
-                _ => Error::Denied,
+                agent::AgentError::Unavailable => Error::Rpc(ErrorCode::BackendUnavailable),
+                _ => self
+                    .last_guard_error
+                    .take()
+                    .map_or(Error::Denied, Error::Rpc),
             })?
             .ok_or(Error::Denied)?;
         let prompt_digest = payload.turn_digest();
@@ -286,6 +314,7 @@ impl Host {
             clean: AtomicBool::new(false),
             prompt: prompt_digest,
             pending: Mutex::new(None),
+            in_flight_receipts: Mutex::new(VecDeque::new()),
             steer: self.control.steer(),
             wake: Mutex::new(None),
             delta_tx,
@@ -307,6 +336,9 @@ impl Host {
             }
             Ok(())
         });
+        if bridge.registered.load(Ordering::Acquire) {
+            self.native_spawn_attempted = true;
+        }
         let result = bridge.private.finish(result).and_then(|reply| {
             bridge.anchor.verify(&self.rt.store.root)?;
             Ok(reply)
@@ -327,6 +359,7 @@ impl Host {
                 let checkpoint = bridge.checkpoint.clone();
                 let turn = self.lane.active.turn_id.clone();
                 let session_id = self.lane.active.session_id.clone();
+                let preserved_output = self.output.clone();
                 let _ = self.rt.store.db.write(move |db| {
                     let _ = checkpoint.settle(db, None);
                     let settled =
@@ -334,7 +367,7 @@ impl Host {
                     if !settled.is_empty()
                         && let Ok(active) = Active::get(db, &turn)
                     {
-                        active.publish_tools_batch(db, settled, Some(String::new()))?;
+                        active.publish_tools_batch(db, settled, Some(preserved_output))?;
                     }
                     Ok(())
                 });
@@ -374,6 +407,7 @@ impl Host {
                 let registered = bridge.registered.load(Ordering::Acquire);
                 let turn = self.lane.active.turn_id.clone();
                 let session_id = self.lane.active.session_id.clone();
+                let preserved_output = self.output.clone();
                 self.rt.store.db.write(move |db| {
                     if registered {
                         checkpoint.settle(db, None)?;
@@ -383,7 +417,7 @@ impl Host {
                     if !settled.is_empty()
                         && let Ok(active) = Active::get(db, &turn)
                     {
-                        active.publish_tools_batch(db, settled, Some(String::new()))?;
+                        active.publish_tools_batch(db, settled, Some(preserved_output))?;
                     }
                     Ok(())
                 })?;

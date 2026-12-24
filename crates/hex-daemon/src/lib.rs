@@ -44,6 +44,8 @@ pub enum Error {
     Exhausted,
     #[error("authorization denied")]
     Denied,
+    #[error("keychain unavailable")]
+    KeychainUnavailable,
     #[error("unresolved write")]
     OutcomeUnknown,
     #[error("cross-volume rename blocked")]

@@ -1,5 +1,17 @@
 use super::*;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, atomic::Ordering};
+
+fn check_plan_route_match(plan: &native::NativePlan, route: &Arc<providers::Route>) -> bool {
+    if plan
+        .channel
+        .as_ref()
+        .is_some_and(|c| c.direct_home().is_some())
+    {
+        std::sync::Arc::ptr_eq(&plan.route, route) || plan.route.same_pinned_direct_route(route)
+    } else {
+        std::sync::Arc::ptr_eq(&plan.route, route)
+    }
+}
 
 pub(super) struct StagedImages {
     dir: tempfile::TempDir,
@@ -614,8 +626,7 @@ impl Host {
                 require(!cancel.is_cancelled())?;
                 if let Some(plan) = plan {
                     require(
-                        std::sync::Arc::ptr_eq(&plan.route, &route)
-                            && plan.request == grant.request,
+                        check_plan_route_match(&plan, &route) && plan.request == grant.request,
                     )?;
                     plan.check(db, &lane)?;
                 }
@@ -679,6 +690,18 @@ impl Host {
         Ok(())
     }
 
+    fn map_dispatch_error(&self, err: Error) -> agent::AgentError {
+        match err {
+            Error::Rpc(code @ ErrorCode::AuthExpired) => {
+                self.record_guard_error(code);
+                Denied
+            }
+            Error::Rpc(ErrorCode::BackendUnavailable) => agent::AgentError::Unavailable,
+            Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+            _ => Denied,
+        }
+    }
+
     pub(super) fn bind_dispatch(
         &mut self,
         fence: &agent::TurnDispatch,
@@ -715,10 +738,7 @@ impl Host {
                 &mut self.secret,
                 self.lane.effort(fence.slot),
             )
-            .map_err(|err| match err {
-                Error::Rpc(ErrorCode::BackendUnavailable) => agent::AgentError::Unavailable,
-                _ => Denied,
-            })?;
+            .map_err(|err| self.map_dispatch_error(err))?;
         if let Some(plan) = self
             .cwd
             .as_ref()
@@ -728,15 +748,21 @@ impl Host {
             .flatten()
             .filter(|p| p.channel.is_some())
         {
+            let direct = plan
+                .channel
+                .as_ref()
+                .is_some_and(|c| c.direct_home().is_some());
+            route
+                .dispatch_readiness(direct)
+                .map_err(|err| self.map_dispatch_error(err))?;
             if self.dispatched
                 || self.queue.len() != 1
                 || !matches!(transport, Transport::Native(_))
-                || !std::sync::Arc::ptr_eq(&plan.route, &route)
+                || !check_plan_route_match(&plan, &route)
                 || !self.current(fence)
             {
                 return Err(Denied);
             }
-            route.readiness().map_err(|_| Denied)?;
             let start = Instant::now();
             self.commit_submission(route, Some(plan.clone()))?;
             crate::platform::probe::record_admission(start.elapsed());
@@ -772,6 +798,19 @@ impl LiveHost for Host {
                 .providers
                 .route(&self.lane.active.summary.backend_id)
                 .ok_or(Denied)?;
+            // Reject drift before charging and on each ACP follow-up. The agent
+            // checks workspace once more immediately before spawning.
+            let plan = self
+                .cwd
+                .as_ref()
+                .map(NativeDirectory::recheck)
+                .transpose()
+                .map_err(|_| Denied)?
+                .flatten();
+            let direct = plan
+                .as_ref()
+                .and_then(|p| p.channel.as_ref())
+                .is_some_and(|c| c.direct_home().is_some());
             if route.explicit_native() {
                 let (sampled, at) = self
                     .cwd
@@ -784,24 +823,17 @@ impl LiveHost for Host {
                     return Err(Denied);
                 }
             } else {
-                route.readiness().map_err(|_| Denied)?;
+                route
+                    .dispatch_readiness(direct)
+                    .map_err(|err| self.map_dispatch_error(err))?;
             }
-            // Reject drift before charging and on each ACP follow-up. The agent
-            // checks workspace once more immediately before spawning.
-            let plan = self
-                .cwd
-                .as_ref()
-                .map(NativeDirectory::recheck)
-                .transpose()
-                .map_err(|_| Denied)?
-                .flatten();
             if let Some(plan) = plan.as_ref().filter(|p| p.channel.is_some()) {
                 // This permit belongs only to the just-bound A3 request.
                 // Recheck the live fence, lease, workspace and installation.
                 if !plan.admitted.swap(false, Ordering::AcqRel)
                     || !self.dispatched
                     || plan.request != self.request_id.to_string()
-                    || !std::sync::Arc::ptr_eq(&plan.route, &route)
+                    || !check_plan_route_match(plan, &route)
                     || !plan.channel.as_ref().is_some_and(|v| v.current())
                     || !route
                         .live_probe()
@@ -1100,5 +1132,502 @@ impl agent::RuntimeHost for Host {
                 .map_err(|_| Denied)?;
         }
         self.project(state, effects, event).map_err(|_| Denied)
+    }
+}
+
+#[cfg(test)]
+mod d78_port_tests {
+    use super::*;
+    use crate::platform::{
+        Agent, Auth, Protocol,
+        probe::{ProbeReport, cache_epoch},
+        probe_cache::{InferenceLease, InferenceTarget, Live},
+    };
+    use std::{
+        fs::{OpenOptions, Permissions},
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+
+    fn make_test_route(
+        id: Uuid,
+        inst: crate::platform::AgentRef,
+        direct: bool,
+        auth: Auth,
+        observed: Instant,
+        home: &std::path::Path,
+    ) -> Result<(Arc<Live>, Arc<providers::Route>)> {
+        let report = ProbeReport {
+            legacy_codex: false,
+            version: Some("0.177.4".into()),
+            auth,
+            protocol: Protocol::Cli,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            observed,
+        };
+        let mut live = Live::new(inst.clone(), report, cache_epoch());
+        if direct {
+            live.execution = Some(crate::platform::direct_launch::Execution {
+                home: home.to_path_buf(),
+            });
+        }
+        let live = Arc::new(live);
+        let ev = live.clone();
+        let pin = inst.pin();
+        let profile = providers::NativeProfile {
+            approved_version: "0.177.4".into(),
+            probe: Arc::new(move || {
+                require(ev.current())?;
+                Ok(providers::NativeEvidence {
+                    pin,
+                    version: "0.177.4".into(),
+                    observed: ev.observed()?,
+                    auth: agent::Auth::Authenticated,
+                    session_ready: agent::Ready::Ready,
+                    protocol: core::ProtocolAxis::Cli,
+                })
+            }),
+            id,
+            agent: Agent::Codex,
+            pin,
+        };
+        let dynamic = providers::DynamicNative {
+            live: live.clone(),
+            canonical_path: inst.path().to_path_buf(),
+            binary_sha256: inst.binary_sha256(),
+            verified_node: None,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            home: Some(home.to_path_buf()),
+        };
+        Ok((
+            live,
+            Arc::new(providers::Route::native_dynamic(profile, dynamic)?),
+        ))
+    }
+
+    #[test]
+    fn d78_tier2_take_survives_stale_ttl_and_same_pin_swap_while_tier1_fails_closed() -> Result<()>
+    {
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d78-port-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin_dir = home.join(".local/bin");
+        let run = home.join(".hexagon/v2/run");
+        for dir in [
+            &home,
+            &home.join(".local"),
+            &bin_dir,
+            &home.join(".hexagon"),
+            &home.join(".hexagon/v2"),
+            &run,
+        ] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+        }
+        let codex_bin = bin_dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, Permissions::from_mode(0o700))?;
+
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(run.join("daemon.lock"))?;
+        lock.try_lock().map_err(|_| Error::Denied)?;
+        let boot = crate::upgrade::locked(&run, lock, &crate::upgrade::System)?;
+        struct NoopStore;
+        impl crate::platform::SecretStore for NoopStore {
+            fn put(&self, _: Uuid, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn read(&self, _: Uuid) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Error::Denied)
+            }
+            fn remove(&self, _: Uuid) -> Result<()> {
+                Ok(())
+            }
+        }
+        let vault = Arc::new(crate::platform::Vault::new(
+            Box::new(NoopStore) as crate::platform::LocalStore
+        ));
+        let providers =
+            providers::Providers::stored([78u8; 32], &boot.store, vault, Default::default())?;
+
+        let backend_uuid = Uuid::now_v7();
+        let backend_id = BackendId::new(backend_uuid.to_string());
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            backend_uuid.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(45))
+            .ok_or(Error::Stale)?;
+        let (live_stale, route_stale) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            true,
+            Auth::Authenticated,
+            stale,
+            &home,
+        )?;
+        assert!(!live_stale.current() && live_stale.direct_live());
+        providers.sync_native(vec![route_stale.clone()])?;
+
+        let chain_id = FallbackChainId::new(fresh());
+        let bot_id = BotId::new(fresh());
+        let session_id = SessionId::new(fresh());
+        let turn_id = TurnId::new(fresh());
+        let attempt_id = fresh();
+        let chain = FallbackChain {
+            chain_id: chain_id.clone(),
+            name: "port-chain".into(),
+            shared: false,
+            slots: vec![FallbackSlot {
+                backend_id: backend_id.clone(),
+                model_id: "gpt-5.4".into(),
+                effort: None,
+                permission_profile: None,
+                health: FallbackSlotHealth::Ready,
+            }],
+            updated_at_ms: safe(1)?,
+        };
+        let bot = Bot {
+            bot_id: bot_id.clone(),
+            display_name: "PortBot".into(),
+            color_token: "accent".into(),
+            soul: Soul {
+                markdown: "Test".into(),
+                soul_rev: safe(core::SoulRev::initial().get())?,
+                estimated_tokens: 1,
+                updated_at_ms: safe(1)?,
+            },
+            fallback_chain_id: chain_id.clone(),
+            tool_permissions: ToolPermissionProfile::StandardWorkspace,
+            created_at_ms: safe(1)?,
+            updated_at_ms: safe(1)?,
+            default_workspace_id: None,
+            capability_overrides: vec![],
+            estimated_mcp_context_tokens: 0,
+            look_around: LookAroundConfig::default(),
+            avatar: None,
+            persona: None,
+        };
+        let session = SessionSummary {
+            session_id: session_id.clone(),
+            host_id: ExecutionHostId::local(),
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            title: "Port test".into(),
+            workspace: WorkspaceScope::Unbound,
+            permission_mode: SessionPermissionMode::ControlledApproval,
+            last_seq: SafeU64::ZERO,
+            is_running: true,
+            active_cua_state: None,
+            has_needs_you: false,
+            pinned: false,
+            archived: false,
+            parent_session_id: None,
+            forked_from_seq: None,
+            avatar_hash: None,
+            is_instant: false,
+            created_at_ms: safe(1)?,
+            updated_at_ms: safe(1)?,
+        };
+        let active = Active {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            online: true,
+            sent_effort: None,
+            summary: TurnSummary {
+                turn_id: turn_id.clone(),
+                bot_id: bot_id.clone(),
+                state: TurnState::Streaming,
+                attempt_epoch: safe(core::ExecutionEpoch::initial().get())?,
+                backend_id: backend_id.clone(),
+                model_id: "gpt-5.4".into(),
+                started_at_ms: safe(1)?,
+                finished_at_ms: None,
+            },
+        };
+        let c_chain = chain.clone();
+        let c_bot = bot.clone();
+        let c_sess = session.clone();
+        let c_act = active.clone();
+        let c_att = attempt_id.clone();
+        let c_tid = turn_id.clone();
+        boot.store.db.write(move |db| {
+            c_chain.save(db)?;
+            c_bot.save(db)?;
+            c_sess.save(db)?;
+            c_act.save(db)?;
+            let turn_u: Uuid = parse(c_tid.as_str())?;
+            let sess_u: Uuid = parse(c_sess.session_id.as_str())?;
+            let bot_u: Uuid = parse(c_bot.bot_id.as_str())?;
+            let att_u: Uuid = parse(&c_att)?;
+            let back_u: Uuid = parse(c_act.summary.backend_id.as_str())?;
+            let chain_u: Uuid = parse(c_chain.chain_id.as_str())?;
+            db.execute("INSERT OR IGNORE INTO fallback_chains VALUES(?)", [chain_u])?;
+            db.execute(
+                "INSERT OR IGNORE INTO bots VALUES(?,?)",
+                rusqlite::params![bot_u, chain_u],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO sessions VALUES(?,'bot',?,NULL)",
+                rusqlite::params![sess_u, bot_u],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO turns VALUES(?,?,?,1,'live')",
+                rusqlite::params![turn_u, sess_u, bot_u],
+            )?;
+            db.execute(
+                "INSERT OR IGNORE INTO attempts VALUES(?,?,1,?,'live',0)",
+                rusqlite::params![att_u, turn_u, back_u],
+            )?;
+            Ok(())
+        })?;
+
+        let core_sid: core::SessionId = parse(session_id.as_str())?;
+        let core_bid: core::BotId = parse(bot_id.as_str())?;
+        let core_tid: core::TurnId = parse(turn_id.as_str())?;
+        let core_back: core::BackendId = parse(backend_id.as_str())?;
+        let core_chain = core::FallbackChain::new(
+            core::FallbackChainId::from_uuid(parse(chain_id.as_str())?),
+            core::Revision::initial(),
+            vec![core::FallbackSlot {
+                backend_id: core_back,
+                model_id: "gpt-5.4".into(),
+                pool_id: core::PoolId::new(backend_id.as_str()),
+                effort: None,
+                permission_profile: None,
+                context_window_tokens: 32_768,
+                allowed_data_egress: core::DataEgressScope::Unrestricted,
+                capabilities: core::CapabilityMask::STREAMING,
+            }],
+            Default::default(),
+        );
+        let state = core::SwitchoverState::running_on(
+            core_sid,
+            core_bid,
+            core_tid,
+            core::ExecutionEpoch::initial(),
+            core_chain,
+            core::ExecutionMode::Opaque,
+            0,
+        );
+        let lane = Lane {
+            explicit_route: None,
+            group: core::GroupLoopGuard::new(3, 3).map_err(|_| Error::Invalid)?,
+            next: None,
+            steps: core::ToolStepGuard::new(32).map_err(|_| Error::Invalid)?,
+            halted: false,
+            resources: Default::default(),
+            rationale: None,
+            power: None,
+            manual_effort: None,
+            reasoning: None,
+            utility: None,
+            draft: None,
+            online: true,
+            sent: None,
+            attempt: attempt_id,
+            state,
+            active: active.clone(),
+            text: String::new(),
+            due: Instant::now(),
+            start: Instant::now(),
+            meter: core::SpeedMeter::new(LogicalTime::new(0)),
+            receipt: None,
+            tool_progress: ToolProgress::default(),
+            identity: core::CapsuleIdentityHeader {
+                bot_id: core_bid,
+                soul_rev: core::SoulRev::initial(),
+                soul_markdown: "Test".into(),
+                memory_snippets: vec![],
+            },
+            fault: false,
+            pending: None,
+        };
+        let rt = Runtime {
+            store: boot.store.clone(),
+            changes: Changes::default(),
+            ledger: boot.telemetry.clone(),
+            providers: providers.clone(),
+            spool: None,
+        };
+
+        let make_host =
+            |route: &Arc<providers::Route>| -> Result<(Host, agent::RunRef, agent::TurnDispatch)> {
+                let mut host = Host::new(
+                    rt.clone(),
+                    lane.clone(),
+                    Control::default(),
+                    Default::default(),
+                );
+                host.cwd = Some(NativeDirectory::prepare(
+                    Agent::Codex,
+                    true,
+                    None,
+                    &rt.store,
+                    &session_id,
+                )?);
+                let _plan = host.native_plan(route)?.ok_or(Error::Denied)?;
+                let fence = agent::TurnDispatch {
+                    token: core::FencingToken::new(
+                        core_sid,
+                        core_bid,
+                        core_tid,
+                        core::ExecutionEpoch::initial(),
+                    ),
+                    backend_id: core_back,
+                    slot: 0,
+                    request: host.request_id,
+                    attempt: parse(&host.lane.attempt)?,
+                    membership_revision: core::MemberVersion::initial(),
+                };
+                let grant = host.grant()?;
+                let l_clone = host.lane.clone();
+                rt.store.db.write(move |db| {
+                    grant.reserve(db, &l_clone)?;
+                    grant.advance(db, &l_clone, "reserved", "claimed")
+                })?;
+                host.bound = Some(fence.clone());
+                host.queue.push_back(agent::Outbound::Rpc(b"{}".to_vec()));
+                let run = host
+                    .issuer
+                    .mint_run_ref(host.run, core::ExecutionHostId::local_host());
+                Ok((host, run, fence))
+            };
+
+        // Positive 1: Tier 2 direct past 25s CACHE_TTL passes bind_dispatch + LiveHost::take!
+        let (mut host1, run1, fence1) = make_host(&route_stale)?;
+        assert!(host1.bind_dispatch(&fence1).is_ok());
+        assert!(host1.take(&run1, &fence1).is_ok());
+
+        // Positive 2: Background probe refreshes to NEW Arc<Route> with identical (pin, path)
+        // between native_plan -> bind_dispatch AND again between bind_dispatch -> LiveHost::take!
+        let (mut host2, run2, fence2) = make_host(&route_stale)?;
+        let (_l_swap1, route_swap1) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            true,
+            Auth::Authenticated,
+            Instant::now(),
+            &home,
+        )?;
+        assert!(!Arc::ptr_eq(&route_stale, &route_swap1));
+        providers.sync_native(vec![route_swap1.clone()])?;
+        assert!(host2.bind_dispatch(&fence2).is_ok());
+
+        let (_l_swap2, route_swap2) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            true,
+            Auth::Authenticated,
+            stale,
+            &home,
+        )?;
+        assert!(!Arc::ptr_eq(&route_swap1, &route_swap2));
+        providers.sync_native(vec![route_swap2])?;
+        assert!(host2.take(&run2, &fence2).is_ok());
+
+        // Negative 1: Tier 2 auth flips to SignedOut -> take fails honestly with AuthExpired!
+        let (mut host3, run3, fence3) = make_host(&route_stale)?;
+        providers.sync_native(vec![route_stale.clone()])?;
+        assert!(host3.bind_dispatch(&fence3).is_ok());
+        let (_l_out, route_out) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            true,
+            Auth::SignedOut,
+            stale,
+            &home,
+        )?;
+        providers.sync_native(vec![route_out])?;
+        assert!(host3.take(&run3, &fence3).is_err());
+        assert_eq!(host3.last_guard_error.take(), Some(ErrorCode::AuthExpired));
+
+        // Negative 2: Tier 2 auth flips to Unknown -> take fails honestly with Unavailable!
+        let (mut host4, run4, fence4) = make_host(&route_stale)?;
+        providers.sync_native(vec![route_stale.clone()])?;
+        assert!(host4.bind_dispatch(&fence4).is_ok());
+        let (_l_unk, route_unk) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            true,
+            Auth::Unknown,
+            stale,
+            &home,
+        )?;
+        providers.sync_native(vec![route_unk])?;
+        assert!(matches!(
+            host4.take(&run4, &fence4),
+            Err(agent::AgentError::Unavailable)
+        ));
+
+        // Negative 3 (INV-D78-04): Tier 1 (!direct) past 25s CACHE_TTL or Arc<Route> swap
+        // STRICTLY fails closed!
+        let (_l_t1_a, route_t1_stale) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            false,
+            Auth::Authenticated,
+            stale,
+            &home,
+        )?;
+        let (_l_t1_b, route_t1_fresh) = make_test_route(
+            backend_uuid,
+            inst.clone(),
+            false,
+            Auth::Authenticated,
+            Instant::now(),
+            &home,
+        )?;
+        assert!(route_t1_stale.dispatch_readiness(false).is_err());
+        let t1_target = InferenceTarget {
+            agent: Agent::Codex,
+            backend: backend_id.to_string(),
+            model: "gpt-5.4".into(),
+            session: session_id.to_string(),
+            subject: bot_id.to_string(),
+            request: fresh(),
+            protocol: agent::live::NativeProtocol::CodexAppServer,
+            mode: core::SessionPermissionMode::ReadOnlyPlan,
+            binary: inst.binary_sha256(),
+            installation: inst.identity_stamp(),
+            root: (1, 1),
+        };
+        let l_t1 = lane.clone();
+        let r_t1 = route_t1_fresh.clone();
+        let t1_plan = rt.store.db.call(move |db| {
+            native::NativePlan::for_tier1_test(
+                r_t1,
+                InferenceLease::new(
+                    &t1_target,
+                    Instant::now() + Duration::from_secs(60),
+                    TurnCancel::default(),
+                ),
+                db,
+                &l_t1,
+            )
+        })?;
+        assert!(check_plan_route_match(&t1_plan, &route_t1_fresh));
+        assert!(
+            !check_plan_route_match(&t1_plan, &route_t1_stale),
+            "INV-D78-04: Tier 1 MUST strictly require Arc::ptr_eq"
+        );
+        Ok(())
     }
 }

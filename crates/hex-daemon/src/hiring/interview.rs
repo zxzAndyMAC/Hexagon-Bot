@@ -72,7 +72,9 @@ pub(crate) fn build_candidate_prompt(
     note: Option<&str>,
 ) -> String {
     let mut out = String::from(
-        "Design ONE virtual employee candidate as JSON with keys: display_name, work_soul_summary, \
+        "No tools or file access. Return ONLY a single compact JSON object (no prose), keeping \
+         markdown fields concise.\n\
+         Design ONE virtual employee candidate as JSON with keys: display_name, work_soul_summary, \
          work_soul_markdown, persona_style_markdown, recommended_skills (array), \
          recommended_mcp_servers (array).\n",
     );
@@ -406,4 +408,18 @@ pub(crate) fn commit_swap_tx(
     save_candidate(db, &cand)?;
     save_session(db, &live)?;
     super::to_session_view(db, &live)
+}
+
+#[cfg(test)]
+mod d78_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn build_candidate_prompt_starts_with_compact_no_tools_json_directive() {
+        let prompt = build_candidate_prompt("Rust systems reviewer", None, 1, &[], None);
+        assert!(prompt.starts_with(
+            "No tools or file access. Return ONLY a single compact JSON object (no prose), \
+             keeping markdown fields concise.\n"
+        ));
+    }
 }

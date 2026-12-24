@@ -361,6 +361,22 @@ impl NativeRun {
     }
 }
 
+fn pop_settled_receipt(
+    queue: &mut VecDeque<(Option<String>, ToolReceiptSummary)>,
+    effect_key: &str,
+) -> Option<ToolReceiptSummary> {
+    if let Some(pos) = queue
+        .iter()
+        .position(|(key, _)| key.as_deref() == Some(effect_key))
+    {
+        queue.remove(pos).map(|(_, receipt)| receipt)
+    } else if let Some(pos) = queue.iter().position(|(key, _)| key.is_none()) {
+        queue.remove(pos).map(|(_, receipt)| receipt)
+    } else {
+        None
+    }
+}
+
 impl NativeHost for NativeRun {
     fn binding(&self) -> agent::Result<NativeBinding> {
         self.current().map_err(|_| agent::AgentError::Stale)?;
@@ -517,6 +533,27 @@ impl NativeHost for NativeRun {
     fn set_unresolved_direct_effects(&self, unresolved: bool) {
         self.unresolved_direct_effect
             .store(unresolved, Ordering::Release);
+    }
+
+    fn on_direct_effect_settled(&self, effect_key: &str) {
+        let popped = self
+            .in_flight_receipts
+            .lock()
+            .ok()
+            .and_then(|mut queue| pop_settled_receipt(&mut queue, effect_key));
+        let Some(mut receipt) = popped else {
+            return;
+        };
+        receipt.status = ToolExecutionStatus::Committed;
+        receipt.digest = Some("settled".into());
+        let turn = self.lane.active.turn_id.clone();
+        let _ = self.rt.store.db.write(move |db| {
+            if let Ok(active) = Active::get(db, &turn) {
+                active.publish_tool(db, receipt, None)?;
+            }
+            Ok(())
+        });
+        self.rt.changes.notify();
     }
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {
@@ -902,5 +939,43 @@ mod tests {
             .live_probe()
             .ok_or(Error::Stale)?
             .direct_lease(target, 2)
+    }
+
+    #[test]
+    fn d78_pop_settled_receipt_never_steals_mismatched_keyed_receipt() {
+        let mk = |call_id: &str| ToolReceiptSummary {
+            call_id: call_id.into(),
+            tool_name: "native_write".into(),
+            tier: ToolExecutionTier::WriteOrCommandCard,
+            status: ToolExecutionStatus::Committed,
+            summary: "native_write approved".into(),
+            digest: None,
+            affected_target: Some(format!("{call_id}.txt")),
+            payload: None,
+        };
+        let mut queue = VecDeque::from([
+            (Some("tc-fail".to_owned()), mk("call-fail")),
+            (Some("tc-ok".to_owned()), mk("call-ok")),
+        ]);
+        // Unknown key MUST NOT pop a keyed (e.g. failed) receipt.
+        assert!(pop_settled_receipt(&mut queue, "tc-unknown").is_none());
+        assert_eq!(queue.len(), 2);
+
+        // Matching key pops ONLY its exact entry, leaving tc-fail untouched.
+        let ok = pop_settled_receipt(&mut queue, "tc-ok");
+        assert_eq!(ok.as_ref().map(|r| r.call_id.as_str()), Some("call-ok"));
+        assert_eq!(queue.len(), 1);
+        assert!(pop_settled_receipt(&mut queue, "tc-other").is_none());
+        assert_eq!(queue.len(), 1);
+
+        // Keyless (None) entries still participate in FIFO fallback without touching keyed entries.
+        queue.push_back((None, mk("call-keyless")));
+        let legacy = pop_settled_receipt(&mut queue, "tc-unmapped");
+        assert_eq!(
+            legacy.as_ref().map(|r| r.call_id.as_str()),
+            Some("call-keyless")
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0.as_deref(), Some("tc-fail"));
     }
 }

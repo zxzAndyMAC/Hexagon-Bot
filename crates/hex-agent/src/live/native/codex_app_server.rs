@@ -226,8 +226,13 @@ impl<H: NativeHost> Run<'_, H> {
                 && v["params"]["threadId"] == self.id
                 && v["params"]["turnId"] == active
                 && let Some(key) = v["params"]["item"]["id"].as_str()
+                && self.in_flight_direct_effects.remove(key)
+                && !matches!(
+                    v["params"]["item"]["status"].as_str(),
+                    Some("failed" | "cancelled" | "declined")
+                )
             {
-                self.in_flight_direct_effects.remove(key);
+                self.host().on_direct_effect_settled(key);
             }
             if let Err(err) = self.check() {
                 if self.binding_ok().is_ok() {
@@ -241,8 +246,13 @@ impl<H: NativeHost> Run<'_, H> {
                             && rem["params"]["threadId"] == self.id
                             && rem["params"]["turnId"] == active
                             && let Some(key) = rem["params"]["item"]["id"].as_str()
+                            && self.in_flight_direct_effects.remove(key)
+                            && !matches!(
+                                rem["params"]["item"]["status"].as_str(),
+                                Some("failed" | "cancelled" | "declined")
+                            )
                         {
-                            self.in_flight_direct_effects.remove(key);
+                            self.host().on_direct_effect_settled(key);
                         }
                     }
                 }

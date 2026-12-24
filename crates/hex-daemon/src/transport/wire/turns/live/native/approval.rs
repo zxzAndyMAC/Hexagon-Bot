@@ -142,11 +142,21 @@ fn inspect_write(
     red.inspect(text).map_err(|_| Error::Denied)
 }
 
+fn extract_direct_effect_key(request: &Value) -> Option<String> {
+    request["toolCall"]["toolCallId"]
+        .as_str()
+        .or_else(|| request["request"]["params"]["itemId"].as_str())
+        .or_else(|| request["item"]["id"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub(super) struct Approved {
     call: NativeCall,
     authority: NativeAuthority,
     expires: Instant,
     operation: Operation,
+    settled_receipt: Option<(Option<String>, ToolReceiptSummary)>,
 }
 
 impl NativeRun {
@@ -214,6 +224,11 @@ impl NativeRun {
                 ))
             }
         };
+        let is_direct_async = matches!(
+            &op,
+            Operation::DirectWrite(..) | Operation::DirectCommand(..)
+        );
+        let mut settled_receipt = None;
         if let Some((tool_name, target, human, high_severity, note)) = spec {
             let input = guardian::GuardianInput {
                 session_id: &self.lane.active.session_id,
@@ -233,6 +248,7 @@ impl NativeRun {
                 GuardianVerdictKind::AllowLowRisk
             };
             let ann = guardian::record_deterministic(&self.rt.store, &input, dec, note);
+            let mut approval_payload = None;
             if human {
                 let req = tools::approval_broker::ApprovalRequestSpec {
                     active: &self.lane.active,
@@ -244,7 +260,7 @@ impl NativeRun {
                     tier: self.policy.tier,
                     requires_host_approval_receipt: true,
                     high_severity,
-                    guardian: Some(ann),
+                    guardian: Some(ann.clone()),
                     mcp_min_autonomy: None,
                 };
                 let (id, rx) = self.approvals.register(&self.rt, req)?;
@@ -270,10 +286,36 @@ impl NativeRun {
                 })
                 .await;
                 self.approvals.remove(&id);
-                if !matches!(res, Some(Res::ApprovedOnce | Res::ApprovedSession)) {
+                let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
                     return Ok(None);
-                }
+                };
+                approval_payload = Some(ToolReceiptPayload::Approval {
+                    approval_id: id,
+                    tool_name: tool_name.to_owned(),
+                    target: target.clone(),
+                    tier: self.policy.tier,
+                    requires_host_approval_receipt: true,
+                    resolution: Some(resolution),
+                    guardian_verdict: Some(ann.verdict),
+                    guardian_source: Some(ann.source),
+                    guardian_risk_note: Some(ann.risk_note),
+                });
                 authority = NativeAuthority::Human;
+            }
+            if is_direct_async {
+                settled_receipt = Some((
+                    extract_direct_effect_key(request),
+                    ToolReceiptSummary {
+                        call_id,
+                        tool_name: tool_name.to_owned(),
+                        tier: ToolExecutionTier::WriteOrCommandCard,
+                        status: ToolExecutionStatus::Committed,
+                        summary: format!("{tool_name} approved"),
+                        digest: None,
+                        affected_target: Some(target),
+                        payload: approval_payload,
+                    },
+                ));
             }
         }
         self.current()?;
@@ -284,6 +326,7 @@ impl NativeRun {
             authority,
             expires,
             operation: op,
+            settled_receipt,
         });
         Ok(Some(NativeReceipt {
             call: call.clone(),
@@ -370,6 +413,11 @@ impl NativeRun {
             })?;
             if is_direct_async {
                 self.effect_dispatched.store(true, Ordering::Release);
+                if let Some(entry) = app.settled_receipt
+                    && let Ok(mut queue) = self.in_flight_receipts.lock()
+                {
+                    queue.push_back(entry);
+                }
             }
         }
         self.negotiated(true).map_err(|_| Error::Stale)

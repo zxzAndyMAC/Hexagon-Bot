@@ -243,12 +243,10 @@ impl Live {
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
-
     pub(crate) fn revoke_direct(&self) {
         self.direct_revoked.cancel();
         self.retire();
     }
-
     pub(crate) fn current(&self) -> bool {
         !self.retired.load(Ordering::Acquire)
             && self.epoch == probe::cache_epoch()
@@ -257,11 +255,15 @@ impl Live {
                 .lock()
                 .is_ok_and(|t| t.elapsed() < probe::CACHE_TTL)
     }
-
+    pub(crate) fn direct_live(&self) -> bool {
+        self.direct()
+            && !self.retired.load(Ordering::Acquire)
+            && self.epoch == probe::cache_epoch()
+            && !self.direct_revoked.is_cancelled()
+    }
     pub(crate) fn observed(&self) -> Result<Instant> {
         self.observed.lock().map(|v| *v).map_err(|_| Error::Stopped)
     }
-
     pub(crate) fn renew(&self, next: &Self) -> Result<bool> {
         if !self.current()
             || self.installation.pin() != next.installation.pin()
@@ -283,7 +285,6 @@ impl Live {
         *old = next.report.observed;
         Ok(true)
     }
-
     pub(crate) fn authorize(
         &self,
         target: &InferenceTarget,
@@ -293,7 +294,6 @@ impl Live {
         let lease = self.inference.as_ref().and_then(|issue| issue(target));
         Ok(lease.filter(|v| v.target.as_ref() == target && v.current()))
     }
-
     pub(crate) fn expire_channel(&self) -> bool {
         let Ok(mut state) = self.negotiated.lock() else {
             return false;
@@ -309,7 +309,6 @@ impl Live {
         }
         false
     }
-
     pub(crate) fn handshake(&self) -> Result<Handshake> {
         if !self.current() {
             return Err(Error::Stale);
@@ -325,9 +324,8 @@ impl Live {
         }
         Ok(state.1.clone())
     }
-
     pub(crate) fn record(&self, generation: u128, proof: Handshake) -> Result<()> {
-        if !self.current() {
+        if !self.current() && !self.direct_live() {
             return Err(Error::Stale);
         }
         let mut state = self.negotiated.lock().map_err(|_| Error::Stopped)?;

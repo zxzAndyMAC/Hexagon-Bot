@@ -100,10 +100,7 @@ impl Live {
     }
     fn check_direct_eligibility(&self, target: &InferenceTarget) -> Result<&Execution> {
         let execution = self.execution.as_ref().ok_or(Error::Denied)?;
-        if !self.direct()
-            || !self.current()
-            || self.direct_revoked.is_cancelled()
-            || self.report.auth != Auth::Authenticated
+        if !self.direct_live()
             || self.installation.agent() != target.agent
             || !matches!(
                 target.agent,
@@ -116,7 +113,14 @@ impl Live {
             return Err(Error::Denied);
         }
         self.installation.verify_content()?;
-        Ok(execution)
+        match self.report.auth {
+            Auth::Authenticated => Ok(execution),
+            Auth::SignedOut | Auth::Expired => {
+                Err(Error::Rpc(hex_protocol::ErrorCode::AuthExpired))
+            }
+            Auth::Unknown => Err(Error::Rpc(hex_protocol::ErrorCode::BackendUnavailable)),
+            _ => Err(Error::Denied),
+        }
     }
     pub(crate) fn direct_lease(
         &self,
@@ -488,6 +492,114 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
             live.direct_ephemeral_lease(&ro_target, Duration::from_secs(30))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn d78_tier2_direct_eligibility_tolerates_stale_ttl_and_maps_auth_honestly() -> Result<()> {
+        use hex_protocol::ErrorCode;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d78-dl-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let id = uuid::Uuid::now_v7();
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let stale_observed = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .ok_or(Error::Stale)?;
+        let mk_live = |auth: Auth| {
+            let report = crate::platform::probe::ProbeReport {
+                legacy_codex: false,
+                version: Some("0.177.4".into()),
+                auth,
+                protocol: crate::platform::Protocol::Cli,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                observed: stale_observed,
+            };
+            let mut live = Live::new(inst.clone(), report, crate::platform::probe::cache_epoch());
+            live.execution = Some(Execution { home: home.clone() });
+            live
+        };
+        let target = InferenceTarget {
+            agent: Agent::Codex,
+            backend: id.to_string(),
+            model: "gpt-5.4".into(),
+            session: "s1".into(),
+            subject: "b1".into(),
+            request: "r1".into(),
+            protocol: NativeProtocol::CodexAppServer,
+            mode: hex_core::SessionPermissionMode::ReadOnlyPlan,
+            binary: inst.binary_sha256(),
+            installation: inst.identity_stamp(),
+            root: (1, 1),
+        };
+
+        // Past 25s CACHE_TTL, Tier 2 direct_lease & direct_ephemeral_lease still succeed!
+        let live_ok = mk_live(Auth::Authenticated);
+        assert!(!live_ok.current(), "probe must be past 25s CACHE_TTL");
+        assert!(live_ok.direct_live());
+        let lease = live_ok.direct_lease(&target, 1)?;
+        assert!(lease.current());
+        assert!(
+            live_ok
+                .direct_ephemeral_lease(&target, Duration::from_secs(30))
+                .is_ok()
+        );
+
+        // SignedOut & Expired map honestly to AuthExpired (not PolicyHardRefusal/Denied).
+        for auth in [Auth::SignedOut, Auth::Expired] {
+            let live_auth = mk_live(auth);
+            assert!(matches!(
+                live_auth.direct_lease(&target, 2),
+                Err(Error::Rpc(ErrorCode::AuthExpired))
+            ));
+        }
+
+        // Unknown maps honestly to BackendUnavailable.
+        let live_unk = mk_live(Auth::Unknown);
+        assert!(matches!(
+            live_unk.direct_lease(&target, 3),
+            Err(Error::Rpc(ErrorCode::BackendUnavailable))
+        ));
+
+        // Retired or revoked immediately fails closed.
+        let live_ret = mk_live(Auth::Authenticated);
+        live_ret.retire();
+        assert!(matches!(
+            live_ret.direct_lease(&target, 4),
+            Err(Error::Denied)
+        ));
+
+        let live_rev = mk_live(Auth::Authenticated);
+        live_rev.revoke_direct();
+        assert!(matches!(
+            live_rev.direct_lease(&target, 5),
+            Err(Error::Denied)
+        ));
+
+        // Binary tamper on disk fails closed immediately!
+        std::fs::write(&codex_bin, "#!/bin/sh\necho tampered\n")?;
+        assert!(live_ok.direct_lease(&target, 6).is_err());
         Ok(())
     }
 }
