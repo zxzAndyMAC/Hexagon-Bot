@@ -173,11 +173,25 @@ impl Peer {
         if !slot.available() {
             return Err(busy());
         }
-        let io = if let Some(take) = slot.idle.take() {
+        // D80 (INV-D80-05): A stale/closed parked link while this generation is
+        // still live must transparently re-establish a fresh UDS connection
+        // instead of surfacing a spurious Unavailable error.
+        let parked = if let Some(take) = slot.idle.take() {
             let (tx, rx) = oneshot::channel();
-            take.send(tx).map_err(|_| unavailable())?;
-            rx.await.map_err(|_| unavailable())?.0
+            if take.send(tx).is_ok() {
+                rx.await.ok().map(|(io, _)| io)
+            } else {
+                None
+            }
         } else {
+            None
+        };
+        let io = if let Some(io) = parked {
+            io
+        } else {
+            if !self.live() {
+                return Err(unavailable());
+            }
             self.transport(self.connect_bounded().await.map_err(|_| unavailable())?)?
         };
         let guard = Guard {
@@ -256,6 +270,24 @@ impl Drop for Guard<'_> {
     fn drop(&mut self) {
         if self.slot.idle.is_none() && !self.isolated {
             self.peer.end(End::Lost);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Links {
+    pub(crate) async fn park_stale_onboarding(&self, drop_before_send: bool) {
+        let mut slot = self.onboarding.lock().await;
+        let (tx, rx) = oneshot::channel();
+        slot.idle = Some(tx);
+        if drop_before_send {
+            drop(rx);
+        } else {
+            drop(tokio::spawn(async move {
+                if let Ok(destination) = rx.await {
+                    drop(destination);
+                }
+            }));
         }
     }
 }
