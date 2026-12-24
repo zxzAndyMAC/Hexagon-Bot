@@ -344,6 +344,36 @@ struct QueryArgs {
     frame: ClientFrame,
 }
 
+pub(crate) fn register_session_draft_tokens(state: &Desktop, page: u64, frame: &ServerFrame) {
+    let ServerFrame::QueryResult {
+        result: hex_protocol::QueryResponse::SessionDraft { draft: Some(draft) },
+        ..
+    } = frame
+    else {
+        return;
+    };
+    if page != state.page() {
+        return;
+    }
+    let Ok(peer) = state.host.current() else {
+        return;
+    };
+    for att in &draft.attachments {
+        if att.missing {
+            continue;
+        }
+        if let Some(token) = att.resend_token.as_ref() {
+            let _ = peer.tokens.register_draft_token(
+                page,
+                &draft.session_id,
+                att.asset_kind,
+                token,
+                media::DRAFT_RESEND_TOKEN_TTL,
+            );
+        }
+    }
+}
+
 async fn hex_query(
     app: &AppHandle,
     state: &Desktop,
@@ -382,6 +412,7 @@ async fn hex_query(
     let result = state
         .admitted_request(started, page, Lane::Query, frame)
         .await?;
+    register_session_draft_tokens(state, page, &result);
     if let ServerFrame::QueryResult {
         result: hex_protocol::QueryResponse::AppSettings { settings },
         ..

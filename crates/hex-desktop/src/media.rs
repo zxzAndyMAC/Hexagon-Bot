@@ -31,14 +31,21 @@ pub struct Source {
     data: Vec<u8>,
 }
 const IMAGE_BYTES: usize = 20 * 1024 * 1024;
-fn limit(purpose: Purpose, kind: Kind) -> u64 {
+pub(crate) const COMPOSER_TEXT_DOCUMENT_BYTES: u64 = 128 * 1024;
+const DOCUMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const DRAFT_RESEND_TOKEN_TTL: Duration = Duration::from_secs(1800);
+
+fn limit(purpose: Purpose, kind: Kind, mime: &str) -> u64 {
     match (purpose, kind) {
         (Purpose::AvatarUpload, Kind::Image) => MAX_AVATAR_TOTAL_BYTES,
         (Purpose::AvatarUpload, _) => 0,
         (Purpose::VoiceAudio, Kind::Document) => MAX_VOICE_AUDIO_BYTES,
         (Purpose::VoiceAudio, _) => 0,
         (_, Kind::Image) => IMAGE_BYTES as u64,
-        (_, Kind::Document) => 10 * 1024 * 1024,
+        (Purpose::ComposerAttachment, Kind::Document) if mime != "application/pdf" => {
+            COMPOSER_TEXT_DOCUMENT_BYTES
+        }
+        (_, Kind::Document) => DOCUMENT_BYTES,
         (_, Kind::Folder) => MAX_MEDIA_CHUNK_BYTES,
     }
 }
@@ -129,7 +136,7 @@ impl Source {
             };
             (Kind::Document, mime)
         };
-        if len > limit(purpose, kind) {
+        if len > limit(purpose, kind, mime) {
             return Err(TooLarge);
         }
         let mut data = Vec::with_capacity(len as usize);
@@ -232,24 +239,70 @@ struct Grant {
     until: Instant,
     used: bool,
 }
+fn valid_token_str(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+}
+
 #[derive(Default)]
 pub struct Tokens(Mutex<HashMap<AttachmentToken, Grant>>);
 impl Tokens {
     fn insert(&self, token: &AttachmentToken, grant: Grant) -> Result<()> {
         let mut book = self.0.lock().map_err(|_| denied())?;
         book.retain(|_, g| g.until > Instant::now());
-        if book.len() >= 256
-            || book.contains_key(token)
-            || token.as_str().is_empty()
-            || token.as_str().len() > 256
-            || !token
-                .as_str()
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-        {
+        if book.len() >= 256 || book.contains_key(token) || !valid_token_str(token.as_str()) {
             return Err(denied());
         }
         book.insert(token.clone(), grant);
+        Ok(())
+    }
+
+    pub(crate) fn register_draft_token(
+        &self,
+        page: u64,
+        session_id: &SessionId,
+        kind: Kind,
+        token: &AttachmentToken,
+        ttl: Duration,
+    ) -> Result<()> {
+        if !valid_token_str(token.as_str()) {
+            return Err(denied());
+        }
+        let now = Instant::now();
+        let until = now
+            .checked_add(ttl.min(DRAFT_RESEND_TOKEN_TTL))
+            .ok_or_else(denied)?;
+        let mut book = self.0.lock().map_err(|_| denied())?;
+        book.retain(|_, g| g.until > now);
+        if let Some(existing) = book.get_mut(token) {
+            if existing.used {
+                return Err(denied());
+            }
+            if existing.page == page
+                && existing.sid.as_ref() == Some(session_id)
+                && existing.kind == kind
+            {
+                existing.until = until;
+                return Ok(());
+            }
+            return Err(denied());
+        }
+        if book.len() >= 256 {
+            return Err(denied());
+        }
+        book.insert(
+            token.clone(),
+            Grant {
+                page,
+                sid: Some(session_id.clone()),
+                kind,
+                until,
+                used: false,
+            },
+        );
         Ok(())
     }
     pub fn claim(&self, page: u64, c: &CommandRequest) -> Result<Option<Instant>> {
@@ -313,7 +366,7 @@ pub async fn stage(
         data,
     } = source;
     let byte_len = SafeU64::new(data.len() as u64).map_err(|_| invalid())?;
-    if data.is_empty() || byte_len.get() > limit(purpose, kind) || !valid() {
+    if data.is_empty() || byte_len.get() > limit(purpose, kind, mime) || !valid() {
         return Err(denied());
     }
     let hash = Sha256Hex::new(crate::approval::hex(&Sha256::digest(&data)));
@@ -538,15 +591,29 @@ mod tests {
     #[test]
     fn exact_document_limit_and_canonical_padding() -> std::io::Result<()> {
         let t = tempfile::tempdir()?;
-        let path = t.path().canonicalize()?.join("file.txt");
-        std::fs::write(&path, vec![b'x'; 10 * 1024 * 1024])?;
+        let root = t.path().canonicalize()?;
+        let path = root.join("file.txt");
+        std::fs::write(&path, vec![b'x'; COMPOSER_TEXT_DOCUMENT_BYTES as usize])?;
         assert!(Source::file(&path, Purpose::ComposerAttachment).is_ok());
         std::fs::File::options()
             .write(true)
             .open(&path)?
-            .set_len(10 * 1024 * 1024 + 1)?;
+            .set_len(COMPOSER_TEXT_DOCUMENT_BYTES + 1)?;
         assert!(matches!(
             Source::file(&path, Purpose::ComposerAttachment),
+            Err(Reason::TooLarge)
+        ));
+        let pdf = root.join("doc.pdf");
+        let mut pdf_bytes = vec![b'x'; DOCUMENT_BYTES as usize];
+        pdf_bytes[..5].copy_from_slice(b"%PDF-");
+        std::fs::write(&pdf, pdf_bytes)?;
+        assert!(Source::file(&pdf, Purpose::ComposerAttachment).is_ok());
+        std::fs::File::options()
+            .write(true)
+            .open(&pdf)?
+            .set_len(DOCUMENT_BYTES + 1)?;
+        assert!(matches!(
+            Source::file(&pdf, Purpose::ComposerAttachment),
             Err(Reason::TooLarge)
         ));
         assert_eq!(base64(b"Man"), "TWFu");
