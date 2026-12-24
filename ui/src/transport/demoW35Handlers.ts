@@ -144,6 +144,7 @@ export class DemoW35Controller {
       case 'save_speech_config': return this.handleSaveSpeechConfig(req)
       case 'test_speech_route': return this.handleTestSpeechRoute(req)
       case 'cancel_voice_synthesis': return this.handleCancelSynthesis(req)
+      case 'delete_speech_credential': return this.handleDeleteSpeechCredential(req)
       default: return null
     }
   }
@@ -440,6 +441,22 @@ export class DemoW35Controller {
       this.emitHiring(req.session_id, { kind: 'tts_state_changed', hiring_id: req.session_id, seq: this.nextSeq(), state: { kind: 'interrupted', utterance_seq: req.utterance_seq } })
     }
     return { op: 'voice_synthesis_cancelled', session_id: req.session_id, utterance_seq: req.utterance_seq }
+  }
+
+  private handleDeleteSpeechCredential(req: Extract<CommandRequest, { op: 'delete_speech_credential' }>): CommandResponse {
+    const entries = [...(this.speechConfig.stt_provider_key_states ?? [])]
+    const idx = entries.findIndex((e) => e.provider === req.provider)
+    const clearedEntry = { provider: req.provider, key_state: { kind: 'missing' as const } }
+    if (idx >= 0) entries[idx] = clearedEntry
+    else entries.push(clearedEntry)
+    this.speechConfig.stt_provider_key_states = entries
+    for (const [challengeId, ch] of this.pendingChallenges) {
+      if (ch.provider === req.provider) this.pendingChallenges.delete(challengeId)
+    }
+    for (const [receiptId, rec] of this.enrolledReceipts) {
+      if (rec.provider === req.provider) this.enrolledReceipts.delete(receiptId)
+    }
+    return { op: 'speech_credential_deleted', config: structuredClone(this.speechConfig) }
   }
 
   async startInterviewVoiceCapture(): Promise<VoiceCaptureStarted> { return this.host.startVoiceCapture() }

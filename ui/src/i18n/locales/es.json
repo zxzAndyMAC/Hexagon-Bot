@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "Servicios configurados ({{count}})",
     "emptyConfigured": "Aún no hay servicios configurados. Elige un ajuste preestablecido abajo.",
-    "statusReady": "Listo · {{ms}}ms · {{count}} modelos",
+    "statusReady": "Catálogo accesible · {{ms}}ms · {{count}} modelos",
     "statusFailed": "Error de conexión",
     "statusLocalPending": "Local · Se activa al enviar",
     "statusConfiguredUnverified": "Configurado · Sin verificar",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "Ruta de imagen activa",
     "imageRouteUpdated": "Ruta de generación de imágenes actualizada",
     "setImageRouteBtn": "Usar para imágenes",
-    "statusVerified": "Verificado · {{ms}}ms (hasta {{until}})",
-    "verifyMinimalBtn": "Verificar inferencia (1-token)"
+    "statusVerified": "Inferencia verificada · {{ms}}ms",
+    "verifyMinimalBtn": "Verificar inferencia (1-token)",
+    "deleteInUseError": "No se puede eliminar este servicio mientras siga referenciado por una cadena de respaldo, ruta en segundo plano o ruta de generación de imágenes. Retira esas referencias primero."
   },
   "quota": {
     "noAuthoritativeSamples": "Sin ventanas de cuota reportadas aún.",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "Usar original",
     "restorePolished": "Usar corregido",
     "bridgeUnavailable": "El puente nativo de voz no está disponible.",
-    "enrollSpeechKeyHere": "Registrar credencial de voz"
+    "enrollSpeechKeyHere": "Registrar credencial de voz",
+    "removeCredential": "Eliminar clave",
+    "credentialRemovedToast": "Credencial de voz eliminada del Llavero"
   },
   "workbench": {
     "toggleRight": "Alternar panel derecho",

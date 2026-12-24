@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "Services configurés ({{count}})",
     "emptyConfigured": "Aucun service configuré. Choisissez un préréglage ci-dessous.",
-    "statusReady": "Prêt · {{ms}}ms · {{count}} modèles",
+    "statusReady": "Catalogue accessible · {{ms}}ms · {{count}} modèles",
     "statusFailed": "Échec de connexion",
     "statusLocalPending": "Local · Actif au premier envoi",
     "statusConfiguredUnverified": "Configuré · Non vérifié",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "Route image active",
     "imageRouteUpdated": "Route de génération d'images mise à jour",
     "setImageRouteBtn": "Définir pour images",
-    "statusVerified": "Vérifié · {{ms}}ms (jusqu'à {{until}})",
-    "verifyMinimalBtn": "Vérifier l'inférence (1-token)"
+    "statusVerified": "Inférence vérifiée · {{ms}}ms",
+    "verifyMinimalBtn": "Vérifier l'inférence (1-token)",
+    "deleteInUseError": "Impossible de supprimer ce service tant qu'il est référencé par une chaîne de secours, une route d'arrière-plan ou une route de génération d'images. Retirez d'abord ces références."
   },
   "quota": {
     "noAuthoritativeSamples": "Aucune fenêtre de quota reçue.",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "Texte brut",
     "restorePolished": "Version corrigée",
     "bridgeUnavailable": "Pont vocal natif indisponible.",
-    "enrollSpeechKeyHere": "Enregistrer les identifiants vocaux"
+    "enrollSpeechKeyHere": "Enregistrer les identifiants vocaux",
+    "removeCredential": "Supprimer la clé",
+    "credentialRemovedToast": "Identifiant vocal supprimé du Trousseau"
   },
   "workbench": {
     "toggleRight": "Afficher/masquer le panneau droit",

@@ -65,6 +65,7 @@ import type {
   SkillManifestSummary,
   SkillScope,
   SlashCommandSummary,
+  SpeechCredentialProvider,
   SteerDisposition,
   StreamDeltaEvent,
   ToolApprovalId,
@@ -565,5 +566,7 @@ export type W3Slice = ServicesSlice &
   ActiveRunsSlice &
   ArtifactsSlice &
   HiringSlice & {
+    speechDeletingProvider: SpeechCredentialProvider | null
+    deleteSpeechCredential: (provider: SpeechCredentialProvider) => Promise<boolean>
     refreshW3Core: () => Promise<void>
   }

@@ -5,6 +5,19 @@ import { normalizeProtocolError, requireNativeCommand, shouldRouteTestServiceNat
 import { nextW3CommandId } from './storage'
 import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
 
+function formatDeleteServiceConflictMessage(rawMessage: string): string {
+  const trimmed = rawMessage.trim()
+  if (!trimmed) return i18n.t('providers.deleteInUseError')
+  const cleaned = trimmed
+    .replace(/^(?:(?:http\s*409|resource)\s+)?conflict(?:\s*[:：\-—]\s*|\.?$)/i, '')
+    .replace(/\s*\(conflict\)\s*$/i, '')
+    .trim()
+  if (!cleaned || /^(?:(?:http\s*409|resource)\s+)?conflict\.?$/i.test(cleaned)) {
+    return i18n.t('providers.deleteInUseError')
+  }
+  return cleaned
+}
+
 export function createServicesSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
@@ -170,6 +183,15 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         }
         return false
       } catch (err) {
+        const pe = normalizeProtocolError(err)
+        if (pe.code === 'conflict') {
+          get().pushToast({
+            tone: 'err',
+            text: formatDeleteServiceConflictMessage(pe.message),
+            code: pe.code,
+          })
+          return false
+        }
         notifyErr(err)
         return false
       }

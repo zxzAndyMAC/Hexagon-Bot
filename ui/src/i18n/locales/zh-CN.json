@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "已配置模型服务（{{count}}）",
     "emptyConfigured": "尚未配置直连模型服务，可从下方预设快速添加。",
-    "statusReady": "就绪 · {{ms}}ms · {{count}} 个模型",
+    "statusReady": "目录可达 · {{ms}}ms · {{count}} 个模型",
     "statusFailed": "连接失败",
     "statusLocalPending": "本地服务 · 首次发送时激活",
     "statusConfiguredUnverified": "已配置 · 待验证",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "已设为图像路由",
     "imageRouteUpdated": "图像生成路由已更新",
     "setImageRouteBtn": "设为图像路由",
-    "statusVerified": "已验证推理 · {{ms}}ms（有效至 {{until}}）",
-    "verifyMinimalBtn": "验证推理（1-token）"
+    "statusVerified": "已验证推理 · {{ms}}ms",
+    "verifyMinimalBtn": "验证推理（1-token）",
+    "deleteInUseError": "该模型服务仍被引擎链、后台路由或图像生成路由引用，无法删除。请先移除相关引用后再试。"
   },
   "quota": {
     "noAuthoritativeSamples": "暂无实时配额窗口上报。",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "改用原始转写",
     "restorePolished": "恢复纠错版",
     "bridgeUnavailable": "原生语音采集桥接不可用。",
-    "enrollSpeechKeyHere": "立即录入语音凭据"
+    "enrollSpeechKeyHere": "立即录入语音凭据",
+    "removeCredential": "移除密钥",
+    "credentialRemovedToast": "已从钥匙串移除语音密钥"
   },
   "workbench": {
     "toggleRight": "切换右侧工作台",

@@ -18,15 +18,10 @@ function honestServiceStatus(
   t: (k: string, opts?: Record<string, unknown>) => string,
 ): { code: string; label: string; dot: 'on' | 'err' | 'off' } {
   if (svc.test_state.kind === 'verified') {
-    const until = new Date(svc.test_state.verified_until_ms).toLocaleTimeString([], {
-      hour: '2-digit',
-      minute: '2-digit',
-    })
     return {
       code: 'verified',
       label: t('providers.statusVerified', {
         ms: svc.test_state.latency_ms,
-        until,
       }),
       dot: 'on',
     }

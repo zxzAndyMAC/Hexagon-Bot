@@ -1360,7 +1360,7 @@
   "providers": {
     "configuredTitle": "已設定模型服務（{{count}}）",
     "emptyConfigured": "尚未設定直連模型服務，可從下方預設快速新增。",
-    "statusReady": "就緒 · {{ms}}ms · {{count}} 個模型",
+    "statusReady": "目錄可達 · {{ms}}ms · {{count}} 個模型",
     "statusFailed": "連接失敗",
     "statusLocalPending": "本機服務 · 首次傳送時啟用",
     "statusConfiguredUnverified": "已設定 · 待驗證",
@@ -1384,8 +1384,9 @@
     "imageRouteActive": "已設為圖像路由",
     "imageRouteUpdated": "圖像產生路由已更新",
     "setImageRouteBtn": "設為圖像路由",
-    "statusVerified": "已驗證推論 · {{ms}}ms（有效至 {{until}}）",
-    "verifyMinimalBtn": "驗證推論（1-token）"
+    "statusVerified": "已驗證推論 · {{ms}}ms",
+    "verifyMinimalBtn": "驗證推論（1-token）",
+    "deleteInUseError": "該模型服務仍被引擎鏈、背景路由或圖像產生路由引用，無法刪除。請先移除相關引用後再試。"
   },
   "quota": {
     "noAuthoritativeSamples": "尚無即時配額視窗回報。",
@@ -1535,7 +1536,9 @@
     "useRawTranscript": "改用原始轉寫",
     "restorePolished": "恢復糾錯版",
     "bridgeUnavailable": "原生語音擷取橋接不可用。",
-    "enrollSpeechKeyHere": "立即登錄語音憑證"
+    "enrollSpeechKeyHere": "立即登錄語音憑證",
+    "removeCredential": "移除金鑰",
+    "credentialRemovedToast": "已從鑰匙圈移除語音金鑰"
   },
   "workbench": {
     "toggleRight": "切換右側工作台",
