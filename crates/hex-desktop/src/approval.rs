@@ -150,11 +150,12 @@ pub enum Request<'a> {
         decision_digest: [u8; 32],
     },
 }
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Reply {
     CredentialDeposited { fingerprint_redacted: String },
     ApprovalAttested(ApprovalReceiptId),
+    KeychainUnavailable,
     Rejected,
 }
 
@@ -192,19 +193,51 @@ fn normalize(decision: &mut NeedsYouDecision, note: &mut Option<String>) {
     }
 }
 
-fn review<'a>(
+pub(crate) fn format_recovery_scope<'a>(
+    lang: native::text::Language,
+    scope_id: Option<&'a WorkspaceScopeId>,
+    resolved_name: Option<&'a str>,
+) -> &'a str {
+    if let Some(name) = resolved_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name;
+    }
+    match scope_id
+        .map(|s| s.as_str().trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => id,
+        None => lang.unbound(),
+    }
+}
+
+async fn resolve_recovery_scope_name(peer: &Peer, item: &NeedsYouEntry) -> Option<String> {
+    let NeedsYouDetail::RecoveryCheckpoint { .. } = &item.detail else {
+        return None;
+    };
+    let scope_id = item.workspace_scope_id.as_ref()?;
+    review::optional_scope_name(peer, scope_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn review_with_scope<'a>(
     e: &'a NeedsYouEntry,
     decision: &NeedsYouDecision,
     note: &Option<String>,
+    scope_display_name: Option<&str>,
 ) -> Result<(Request<'a>, String)> {
     if !e.requires_host_approval_receipt {
         return Err(denied());
     }
     let lang = native::text::current();
-    let scope = e
-        .workspace_scope_id
-        .as_ref()
-        .map_or(lang.unbound(), |s| s.as_str());
+    let scope = if matches!(e.detail, NeedsYouDetail::RecoveryCheckpoint { .. }) {
+        format_recovery_scope(lang, e.workspace_scope_id.as_ref(), scope_display_name)
+    } else {
+        e.workspace_scope_id
+            .as_ref()
+            .map_or(lang.unbound(), |s| s.as_str())
+    };
     let (kind, action, choice) = match (&e.detail, decision) {
         (
             NeedsYouDetail::HookApproval { summary: s },
@@ -238,22 +271,31 @@ fn review<'a>(
                 decision: choice,
                 new_command_id: None,
             },
-        ) if r.status == RecoveryCheckpointStatus::Review => (
-            Kind::NeedsYouRecoveryConfirm,
-            lang.recovery((
-                &format_args!("{:?}", r.summary),
-                &r.session_id,
-                &r.turn_id,
-                &r.command_id,
-                &r.action_id,
-                &r.attempt_count,
-                &lang.flag(r.has_unknown_external_write),
-            ))?,
-            match choice {
-                RecoveryHumanDecision::ConfirmResume => lang.resume(),
-                RecoveryHumanDecision::Abandon => lang.abandon(),
-            },
-        ),
+        ) if r.status == RecoveryCheckpointStatus::Review => {
+            // D78-P1-2 (INV-D78-08): Only known daemon recovery summaries map to
+            // localized static copy; unknown summaries are escaped verbatim.
+            let summary_display = if lang.known_recovery_summary(&r.summary).is_some() {
+                lang.recovery_summary(&r.summary).to_owned()
+            } else {
+                format!("{:?}", r.summary)
+            };
+            (
+                Kind::NeedsYouRecoveryConfirm,
+                lang.recovery((
+                    &summary_display,
+                    &r.session_id,
+                    &r.turn_id,
+                    &r.command_id,
+                    &r.action_id,
+                    &r.attempt_count,
+                    &lang.flag(r.has_unknown_external_write),
+                ))?,
+                match choice {
+                    RecoveryHumanDecision::ConfirmResume => lang.resume(),
+                    RecoveryHumanDecision::Abandon => lang.abandon(),
+                },
+            )
+        }
         _ => return Err(denied()),
     };
     let note_text = note
@@ -813,7 +855,11 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             };
             normalize(&mut decision, &mut note);
             let item = entry(peer, &item_id).await?;
-            let (proof, body) = review(&item, &decision, &note)?;
+            // Validate item/decision preconditions before resolving workspace name so
+            // mismatched decisions fail closed without issuing extra IPC queries.
+            let _ = review_with_scope(&item, &decision, &note, None)?;
+            let scope_name = resolve_recovery_scope_name(peer, &item).await;
+            let (proof, body) = review_with_scope(&item, &decision, &note, scope_name.as_deref())?;
             if let NeedsYouDetail::HookApproval { summary } = &item.detail {
                 expiry = summary.expires_at_ms;
             }
@@ -824,7 +870,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             if !live() || entry(peer, &item_id).await? != item {
                 return Err(denied());
             }
-            review(&item, &decision, &note)?;
+            review_with_scope(&item, &decision, &note, scope_name.as_deref())?;
             issued = Instant::now();
             let receipt = attest(peer, &proof, &|| live() && expiry.is_none_or(future)).await?;
             ClientFrame::Command {

@@ -491,37 +491,51 @@ fn w35_timeout_buckets_validation_and_pairing() -> Test {
     assert!(!bridge::execution(&probe));
     assert_eq!(bridge::reply_budget(&probe), Duration::from_secs(15));
 
-    // 30s execution() bucket: hiring LLM/prestudy/peer-review ops.
+    // execution() bucket: hiring LLM/prestudy/peer-review ops.
+    // D78-P0-2: StartHiringSession & SwapHiringCandidate use 55s reply_budget;
+    // SendInterviewTurn & RequestHiringPeerReview remain at 30s.
     let exec_frames = vec![
-        cf(CommandRequest::StartHiringSession {
-            role_intent: "Rust audio reviewer".into(),
-            workspace_scope_id: None,
-            target_group_id: None,
-            preferred_backend_id: None,
-        }),
-        cf(CommandRequest::SendInterviewTurn {
-            hiring_id: hid.clone(),
-            text: "Explain AEC.".into(),
-            voice_audio_token: None,
-            speak_reply: true,
-        }),
-        cf(CommandRequest::SwapHiringCandidate {
-            hiring_id: hid.clone(),
-            negative_tags: vec![CandidateRejectTag::TooVerbose],
-            note: None,
-        }),
-        cf(CommandRequest::RequestHiringPeerReview {
-            hiring_id: hid.clone(),
-            reviewer_bot_ids: vec![bid.clone()],
-            focus_question: None,
-        }),
+        (
+            cf(CommandRequest::StartHiringSession {
+                role_intent: "Rust audio reviewer".into(),
+                workspace_scope_id: None,
+                target_group_id: None,
+                preferred_backend_id: None,
+            }),
+            Duration::from_secs(55),
+        ),
+        (
+            cf(CommandRequest::SendInterviewTurn {
+                hiring_id: hid.clone(),
+                text: "Explain AEC.".into(),
+                voice_audio_token: None,
+                speak_reply: true,
+            }),
+            Duration::from_secs(30),
+        ),
+        (
+            cf(CommandRequest::SwapHiringCandidate {
+                hiring_id: hid.clone(),
+                negative_tags: vec![CandidateRejectTag::TooVerbose],
+                note: None,
+            }),
+            Duration::from_secs(55),
+        ),
+        (
+            cf(CommandRequest::RequestHiringPeerReview {
+                hiring_id: hid.clone(),
+                reviewer_bot_ids: vec![bid.clone()],
+                focus_question: None,
+            }),
+            Duration::from_secs(30),
+        ),
     ];
-    for frame in &exec_frames {
+    for (frame, expected_budget) in &exec_frames {
         assert!(
             bridge::execution(frame),
-            "expected 30s execution bucket for {frame:?}"
+            "expected execution bucket for {frame:?}"
         );
-        assert_eq!(bridge::reply_budget(frame), Duration::from_secs(30));
+        assert_eq!(bridge::reply_budget(frame), *expected_budget);
         assert!(Lane::Command.validate(frame).is_ok());
     }
 

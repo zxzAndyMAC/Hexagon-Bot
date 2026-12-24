@@ -792,13 +792,19 @@ pub(crate) struct SpeechEnrollArgs {
 async fn speech_enroll_credential(
     view: tauri::WebviewWindow,
     page: u64,
+    epoch: u64,
     args: SpeechEnrollArgs,
 ) -> Result<enrollment::SpeechEnrollResult> {
     if !v3::id(args.challenge_id.as_str()) || args.challenge_id.as_str().len() > 128 {
         return Err(invalid());
     }
     let state = view.state::<Desktop>();
-    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+    // D78-P0-1 (INV-D78-07): Enforce native focus epoch before and during deposit
+    // so focus drift rejects speech credential enrollment fail-closed.
+    if state.page() != page
+        || native::epoch() != epoch
+        || !workspace::valid_document(&view, &state, page)
+    {
         return Err(denied());
     }
     let peer = state.host.current()?;
@@ -808,7 +814,12 @@ async fn speech_enroll_credential(
         page,
         args.provider,
         args.challenge_id,
-        || state.page() == page && peer.live() && workspace::valid_document(&view, &state, page),
+        || {
+            state.page() == page
+                && native::epoch() == epoch
+                && peer.live()
+                && workspace::valid_document(&view, &state, page)
+        },
         |body| native::panel(&view, page, body, true),
     )
     .await
@@ -998,7 +1009,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                     }
                 };
                 respond(invoke.resolver, interactive.enter(), |_| async move {
-                    speech_enroll_credential(window, page, args).await
+                    speech_enroll_credential(window, page, epoch, args).await
                 })
             }
             "hex_export_artifact" => {

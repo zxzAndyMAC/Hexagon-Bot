@@ -179,7 +179,13 @@ pub async fn pick(
             if workspace::valid_document(&window, &window.state::<Desktop>(), page)
                 && native::epoch() == epoch
             {
-                let _ = tx.send(super::picker::read(avatar));
+                // D78-P0-5 (INV-D78-07): Hold modal_depth > 0 across blocking
+                // [NSOpenPanel runModal] to pause 3s stream receipt timeouts (D75-2).
+                let result = {
+                    let _modal = native::enter_modal();
+                    super::picker::read(avatar)
+                };
+                let _ = tx.send(result);
             }
         })
         .map_err(|_| unavailable())?;

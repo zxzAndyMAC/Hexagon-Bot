@@ -81,13 +81,23 @@ fn supplied(_source: events::Hold) -> Result<Vec<PathBuf>> {
     data[..n as usize].iter().map(|p| path(p)).collect()
 }
 
-#[cfg(target_os = "macos")]
-pub fn read(avatar: bool) -> Result<Vec<Input>> {
-    match Picker::pick(avatar.into()) {
+// D78-P0-5 (INV-D78-06): Map NSOpenPanel pick count so focus loss (-2) reports
+// UserCancelled instead of misreporting an untrusted daemon endpoint or proof (-1).
+pub(crate) fn map_picker_count(count: isize) -> Result<usize> {
+    match count {
+        -2 => Err(native::focus_lost_cancelled()),
         0 => Err(native::cancelled()),
-        n if n > 0 => Ok(paths(n)?.into_iter().map(Input::Path).collect()),
+        n if n > 0 => usize::try_from(n).map_err(|_| denied()),
         _ => Err(denied()),
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn read(avatar: bool) -> Result<Vec<Input>> {
+    let raw = isize::try_from(Picker::pick(avatar.into())).map_err(|_| denied())?;
+    let count = map_picker_count(raw)?;
+    let n = i32::try_from(count).map_err(|_| denied())?;
+    Ok(paths(n)?.into_iter().map(Input::Path).collect())
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -316,6 +316,23 @@ async fn approval_binds_normalized_decision_and_note_through_consumption() -> Te
             let (actual, server) = tokio::join!(call, async {
                 let mut q = m.accept(true).await?;
                 list(&mut q, &item).await?;
+                if recovery.is_some() {
+                    let ClientFrame::Query {
+                        request_id,
+                        query: Q::ListBoundWorkspaces,
+                    } = read(&mut q).await?
+                    else {
+                        return Err("expected ListBoundWorkspaces".into());
+                    };
+                    send(
+                        &mut q,
+                        &ServerFrame::QueryResult {
+                            request_id,
+                            result: S::BoundWorkspaces { workspaces: vec![] },
+                        },
+                    )
+                    .await?;
+                }
                 list(&mut q, &item).await?;
                 let mut private = m.accept(true).await?;
                 let bytes = wire::read(&mut private).await.map_err(|_| "proof")?;

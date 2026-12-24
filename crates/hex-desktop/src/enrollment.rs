@@ -379,7 +379,7 @@ pub(crate) fn fingerprint(value: &str) -> bool {
     })
 }
 
-async fn deposit(
+pub(crate) async fn deposit(
     peer: &Peer,
     id: &str,
     digest: [u8; 32],
@@ -396,10 +396,16 @@ async fn deposit(
         receipt_id: id,
         binding_digest: digest,
     };
+    // D78-P0-1 (INV-D78-02): Split OS Keychain availability failure from
+    // cryptographic/proof rejection without leaking secrets or UUIDs.
     match approval::control(peer, &proof, Some(&binary), valid).await? {
         Reply::CredentialDeposited {
             fingerprint_redacted,
         } if valid() && fingerprint(&fingerprint_redacted) => Ok(fingerprint_redacted),
+        Reply::KeychainUnavailable if valid() => Err(ProtocolError::new(
+            ErrorCode::BackendUnavailable,
+            "Keychain storage unavailable",
+        )),
         _ => Err(denied()),
     }
 }
