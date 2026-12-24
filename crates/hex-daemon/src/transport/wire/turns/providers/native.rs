@@ -174,7 +174,12 @@ impl NativeProfile {
 
     pub(super) fn verify_with(&self, dynamic: Option<&DynamicNative>) -> Result<Installation> {
         if let Some(spec) = dynamic {
-            require(spec.live.current() && spec.live.installation.pin() == self.pin)?;
+            let live_ok = if spec.live.direct() {
+                spec.live.direct_live()
+            } else {
+                spec.live.current()
+            };
+            require(live_ok && spec.live.installation.pin() == self.pin)?;
             spec.live.installation.verify_content()?;
             if !matches!(
                 self.agent,
@@ -292,13 +297,80 @@ impl Route {
         &self,
     ) -> Result<crate::platform::AgentRef> {
         if let Some(live) = self.live_probe() {
-            require(live.current())?;
+            let live_ok = if live.direct() {
+                live.direct_live()
+            } else {
+                live.current()
+            };
+            require(live_ok)?;
             return Ok(live.installation.clone());
         }
         let Binding::Native(p, _) = &self.binding else {
             return Err(Error::Denied);
         };
         p.inspected()
+    }
+
+    /// Tier-2-aware pre-dispatch readiness check (`INV-D78-04`):
+    /// - When `direct` is true and this route is a Tier 2 `direct()` native route,
+    ///   bypasses the 25s `CACHE_TTL` while still enforcing `!retired`, `epoch`,
+    ///   `!direct_revoked`, `pin`, controlled root, trust tier, `current_identity`,
+    ///   `verify_content`, and honest `AuthExpired`/`BackendUnavailable` mapping.
+    /// - Tier 1 non-direct routes and HTTP routes strictly delegate to `self.readiness()`
+    ///   (preserving `< 25s CACHE_TTL`).
+    pub(in crate::transport::wire::turns) fn dispatch_readiness(
+        &self,
+        direct: bool,
+    ) -> Result<(hex_agent::Auth, hex_agent::Ready, core::ProtocolAxis)> {
+        if direct
+            && let Binding::Native(profile, _) = &self.binding
+            && let Some(live) = self.live_probe()
+            && live.direct()
+        {
+            let expected = match profile.agent {
+                Agent::Agy => core::ProtocolAxis::Acp,
+                Agent::Codex | Agent::Claude | Agent::Gemini => core::ProtocolAxis::Cli,
+                _ => return Err(Error::Denied),
+            };
+            require(
+                live.direct_live()
+                    && live.installation.pin() == profile.pin
+                    && live.installation.in_controlled_root()
+                    && live.installation.trust_tier()
+                        != crate::platform::TrustTier::UserLocalUnsigned
+                    && live.installation.current_identity(),
+            )?;
+            live.installation.verify_content()?;
+            return match live.report.auth {
+                crate::platform::Auth::Authenticated => Ok((
+                    hex_agent::Auth::Authenticated,
+                    hex_agent::Ready::Ready,
+                    expected,
+                )),
+                crate::platform::Auth::SignedOut | crate::platform::Auth::Expired => {
+                    Err(Error::Rpc(ErrorCode::AuthExpired))
+                }
+                crate::platform::Auth::Unknown => Err(Error::Rpc(ErrorCode::BackendUnavailable)),
+                _ => Err(Error::Denied),
+            };
+        }
+        self.readiness()
+    }
+
+    pub(in crate::transport::wire::turns) fn same_pinned_direct_route(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (self.live_probe(), other.live_probe()) else {
+            return false;
+        };
+        self.id == other.id
+            && a.direct()
+            && b.direct()
+            && b.direct_live()
+            && a.installation.pin() == b.installation.pin()
+            && a.installation.path() == b.installation.path()
+            && b.installation.in_controlled_root()
+            && b.installation.trust_tier() != crate::platform::TrustTier::UserLocalUnsigned
+            && b.installation.current_identity()
+            && b.report.auth == crate::platform::Auth::Authenticated
     }
 
     pub(in crate::transport::wire) fn live_probe(&self) -> Option<&Arc<Live>> {
@@ -713,6 +785,122 @@ mod tests {
                 .bind_model(&agy_id, Some("evil-unlisted-model"), &mut guard, None)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn d78_dispatch_readiness_and_same_pinned_direct_route_honor_tier1_vs_tier2() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d78-prov-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let id = Uuid::now_v7();
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let stale = Instant::now()
+            .checked_sub(Duration::from_secs(40))
+            .ok_or(Error::Stale)?;
+        let mk_route = |direct: bool,
+                        auth: crate::platform::Auth,
+                        observed: Instant|
+         -> Result<(Arc<Live>, Arc<Route>)> {
+            let report = crate::platform::probe::ProbeReport {
+                legacy_codex: false,
+                version: Some("0.177.4".into()),
+                auth,
+                protocol: crate::platform::Protocol::Cli,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                observed,
+            };
+            let mut live = Live::new(inst.clone(), report, crate::platform::probe::cache_epoch());
+            if direct {
+                live.execution =
+                    Some(crate::platform::direct_launch::Execution { home: home.clone() });
+            }
+            let live = Arc::new(live);
+            let ev = live.clone();
+            let pin = inst.pin();
+            let profile = NativeProfile {
+                approved_version: "0.177.4".into(),
+                probe: Arc::new(move || {
+                    require(ev.current())?;
+                    Ok(NativeEvidence {
+                        pin,
+                        version: "0.177.4".into(),
+                        observed: ev.observed()?,
+                        auth: hex_agent::Auth::Authenticated,
+                        session_ready: hex_agent::Ready::Ready,
+                        protocol: core::ProtocolAxis::Cli,
+                    })
+                }),
+                id,
+                agent: Agent::Codex,
+                pin,
+            };
+            let dynamic = DynamicNative {
+                live: live.clone(),
+                canonical_path: inst.path().to_path_buf(),
+                binary_sha256: inst.binary_sha256(),
+                verified_node: None,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                home: Some(home.clone()),
+            };
+            Ok((live, Arc::new(Route::native_dynamic(profile, dynamic)?)))
+        };
+
+        // Tier 2 stale route (> 25s) passes dispatch_readiness(true) & verify_with & native_installation.
+        let (live_t2, route_t2) = mk_route(true, crate::platform::Auth::Authenticated, stale)?;
+        assert!(!live_t2.current());
+        assert!(route_t2.dispatch_readiness(true).is_ok());
+        assert!(route_t2.native_installation().is_ok());
+        // Same-pin refreshed Arc<Route> matches via same_pinned_direct_route.
+        let (_live_t2_b, route_t2_b) =
+            mk_route(true, crate::platform::Auth::Authenticated, Instant::now())?;
+        assert!(!Arc::ptr_eq(&route_t2, &route_t2_b));
+        assert!(route_t2.same_pinned_direct_route(&route_t2_b));
+
+        // Tier 1 non-direct stale route (> 25s) STRICTLY fails closed!
+        let (_live_t1, route_t1) = mk_route(false, crate::platform::Auth::Authenticated, stale)?;
+        assert!(route_t1.dispatch_readiness(false).is_err());
+        assert!(route_t1.dispatch_readiness(true).is_err());
+        assert!(route_t1.native_installation().is_err());
+        assert!(!route_t2.same_pinned_direct_route(&route_t1));
+
+        // Honest error mapping for Tier 2 auth states.
+        let (_, route_out) = mk_route(true, crate::platform::Auth::SignedOut, stale)?;
+        assert!(matches!(
+            route_out.dispatch_readiness(true),
+            Err(Error::Rpc(ErrorCode::AuthExpired))
+        ));
+        let (_, route_unk) = mk_route(true, crate::platform::Auth::Unknown, stale)?;
+        assert!(matches!(
+            route_unk.dispatch_readiness(true),
+            Err(Error::Rpc(ErrorCode::BackendUnavailable))
+        ));
+
+        // Revoked / tampered Tier 2 route fails closed immediately.
+        live_t2.revoke_direct();
+        assert!(route_t2.dispatch_readiness(true).is_err());
         Ok(())
     }
 }

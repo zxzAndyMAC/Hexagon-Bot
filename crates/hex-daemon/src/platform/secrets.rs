@@ -34,24 +34,101 @@ pub trait SecretStore {
     fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>>;
     fn remove(&self, id: Uuid) -> Result<()>;
 }
+pub(crate) const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+
+trait KeychainBackend {
+    fn put(&self, id: Uuid, bytes: &[u8], login: bool) -> std::result::Result<(), i32>;
+    fn read(&self, id: Uuid, login: bool) -> std::result::Result<Vec<u8>, i32>;
+    fn remove(&self, id: Uuid, login: bool) -> std::result::Result<(), i32>;
+}
+
 pub(crate) struct Protected;
-fn options(id: Uuid) -> PasswordOptions {
+
+fn protected_options(id: Uuid) -> PasswordOptions {
     let mut options = PasswordOptions::new_generic_password("dev.hexagon.daemon", &id.to_string());
     options.use_protected_keychain();
     options.set_access_synchronized(Some(false));
     options
 }
-impl SecretStore for Protected {
+
+fn login_options(id: Uuid) -> PasswordOptions {
+    PasswordOptions::new_generic_password("dev.hexagon.daemon", &id.to_string())
+}
+
+struct MacOsKeychain;
+
+impl KeychainBackend for MacOsKeychain {
+    fn put(&self, id: Uuid, bytes: &[u8], login: bool) -> std::result::Result<(), i32> {
+        let opts = if login {
+            login_options(id)
+        } else {
+            protected_options(id)
+        };
+        set_generic_password_options(bytes, opts).map_err(|e| e.code())
+    }
+    fn read(&self, id: Uuid, login: bool) -> std::result::Result<Vec<u8>, i32> {
+        let opts = if login {
+            login_options(id)
+        } else {
+            protected_options(id)
+        };
+        generic_password(opts).map_err(|e| e.code())
+    }
+    fn remove(&self, id: Uuid, login: bool) -> std::result::Result<(), i32> {
+        let opts = if login {
+            login_options(id)
+        } else {
+            protected_options(id)
+        };
+        delete_generic_password_options(opts).map_err(|e| e.code())
+    }
+}
+
+struct FallbackKeychain<K>(K);
+
+impl<K: KeychainBackend> SecretStore for FallbackKeychain<K> {
     fn put(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
-        set_generic_password_options(bytes, options(id)).map_err(|_| Error::Denied)
+        match self.0.put(id, bytes, false) {
+            Ok(()) => Ok(()),
+            Err(ERR_SEC_MISSING_ENTITLEMENT) => self
+                .0
+                .put(id, bytes, true)
+                .map_err(|_| Error::KeychainUnavailable),
+            Err(_) => Err(Error::KeychainUnavailable),
+        }
     }
     fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
-        generic_password(options(id))
-            .map(Zeroizing::new)
-            .map_err(|_| Error::Denied)
+        let raw = match self.0.read(id, false) {
+            Ok(v) => Ok(v),
+            Err(ERR_SEC_MISSING_ENTITLEMENT) => self
+                .0
+                .read(id, true)
+                .map_err(|_| Error::KeychainUnavailable),
+            Err(_) => Err(Error::KeychainUnavailable),
+        }?;
+        Ok(Zeroizing::new(raw))
     }
     fn remove(&self, id: Uuid) -> Result<()> {
-        delete_generic_password_options(options(id)).map_err(|_| Error::Denied)
+        match self.0.remove(id, false) {
+            Ok(()) => Ok(()),
+            Err(ERR_SEC_MISSING_ENTITLEMENT) => self
+                .0
+                .remove(id, true)
+                .map_err(|_| Error::KeychainUnavailable),
+            Err(_) => Err(Error::KeychainUnavailable),
+        }
+    }
+}
+
+impl SecretStore for Protected {
+    fn put(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
+        FallbackKeychain(MacOsKeychain).put(id, bytes)
+    }
+    fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+        FallbackKeychain(MacOsKeychain).read(id)
+    }
+    fn remove(&self, id: Uuid) -> Result<()> {
+        FallbackKeychain(MacOsKeychain).remove(id)
     }
 }
 pub fn keychain() -> Vault<impl SecretStore> {
@@ -214,5 +291,161 @@ impl SecretStore for LocalStore {
     }
     fn remove(&self, id: Uuid) -> Result<()> {
         (**self).remove(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockKeychain {
+        protected_err: Option<i32>,
+        login_err: Option<i32>,
+        protected_calls: AtomicUsize,
+        login_calls: AtomicUsize,
+        login_data: Mutex<HashMap<Uuid, Vec<u8>>>,
+    }
+
+    impl MockKeychain {
+        fn new(protected_err: Option<i32>, login_err: Option<i32>) -> Self {
+            Self {
+                protected_err,
+                login_err,
+                protected_calls: AtomicUsize::new(0),
+                login_calls: AtomicUsize::new(0),
+                login_data: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl KeychainBackend for &MockKeychain {
+        fn put(&self, id: Uuid, bytes: &[u8], login: bool) -> std::result::Result<(), i32> {
+            if !login {
+                self.protected_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(code) = self.protected_err {
+                    return Err(code);
+                }
+                return Ok(());
+            }
+            self.login_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(code) = self.login_err {
+                return Err(code);
+            }
+            self.login_data
+                .lock()
+                .map_err(|_| -1)?
+                .insert(id, bytes.to_vec());
+            Ok(())
+        }
+        fn read(&self, id: Uuid, login: bool) -> std::result::Result<Vec<u8>, i32> {
+            if !login {
+                self.protected_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(code) = self.protected_err {
+                    return Err(code);
+                }
+                return Ok(b"protected-secret".to_vec());
+            }
+            self.login_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(code) = self.login_err {
+                return Err(code);
+            }
+            self.login_data
+                .lock()
+                .map_err(|_| -1)?
+                .get(&id)
+                .cloned()
+                .ok_or(-25300)
+        }
+        fn remove(&self, id: Uuid, login: bool) -> std::result::Result<(), i32> {
+            if !login {
+                self.protected_calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(code) = self.protected_err {
+                    return Err(code);
+                }
+                return Ok(());
+            }
+            self.login_calls.fetch_add(1, Ordering::AcqRel);
+            if let Some(code) = self.login_err {
+                return Err(code);
+            }
+            self.login_data
+                .lock()
+                .map_err(|_| -1)?
+                .remove(&id)
+                .map(|_| ())
+                .ok_or(-25300)
+        }
+    }
+
+    #[test]
+    fn missing_entitlement_34018_falls_back_to_login_keychain_for_put_read_remove() -> Result<()> {
+        let mock = MockKeychain::new(Some(ERR_SEC_MISSING_ENTITLEMENT), None);
+        let store = FallbackKeychain(&mock);
+        let id = Uuid::now_v7();
+        let secret = b"sk-test-d78-fallback-secret-0123456789";
+
+        store.put(id, secret)?;
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 1);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 1);
+
+        let loaded = store.read(id)?;
+        assert_eq!(&*loaded, secret);
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 2);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 2);
+
+        store.remove(id)?;
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 3);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_entitlement_with_login_failure_returns_keychain_unavailable_without_leaks()
+    -> Result<()> {
+        let mock = MockKeychain::new(Some(ERR_SEC_MISSING_ENTITLEMENT), Some(-25308));
+        let store = FallbackKeychain(&mock);
+        let id = Uuid::now_v7();
+        let secret = "sk-super-secret-token-never-log-987654";
+
+        let Err(err) = store.put(id, secret.as_bytes()) else {
+            return Err(Error::Invalid);
+        };
+        assert!(matches!(err, Error::KeychainUnavailable));
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 1);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 1);
+
+        let display = format!("{err}");
+        let debug = format!("{err:?}");
+        assert!(!display.contains(secret) && !debug.contains(secret));
+        assert!(!display.contains(&id.to_string()) && !debug.contains(&id.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn non_34018_errors_never_touch_login_keychain_and_fail_closed() {
+        for status in [-25293, -25308, -25243, -25300] {
+            let mock = MockKeychain::new(Some(status), None);
+            let store = FallbackKeychain(&mock);
+            let id = Uuid::now_v7();
+
+            assert!(matches!(
+                store.put(id, b"secret"),
+                Err(Error::KeychainUnavailable)
+            ));
+            assert!(matches!(store.read(id), Err(Error::KeychainUnavailable)));
+            assert!(matches!(store.remove(id), Err(Error::KeychainUnavailable)));
+            assert_eq!(
+                mock.protected_calls.load(Ordering::Acquire),
+                3,
+                "status {status} should try protected keychain once per op"
+            );
+            assert_eq!(
+                mock.login_calls.load(Ordering::Acquire),
+                0,
+                "INV-D78-01: status {status} MUST NEVER fall back to login keychain"
+            );
+        }
     }
 }

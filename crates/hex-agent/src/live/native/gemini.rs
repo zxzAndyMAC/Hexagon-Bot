@@ -379,13 +379,13 @@ impl<H: NativeHost> Run<'_, H> {
             if v["method"] == "session/update" {
                 let upd = &v["params"]["update"];
                 if upd["sessionUpdate"].as_str() == Some("tool_call_update")
-                    && matches!(
-                        upd["status"].as_str(),
-                        Some("completed" | "failed" | "cancelled")
-                    )
+                    && let Some(status) = upd["status"].as_str()
+                    && matches!(status, "completed" | "failed" | "cancelled")
                     && let Some(cid) = upd["toolCallId"].as_str()
+                    && self.in_flight_direct_effects.remove(cid)
+                    && status == "completed"
                 {
-                    self.in_flight_direct_effects.remove(cid);
+                    self.host().on_direct_effect_settled(cid);
                 }
             }
             if let Err(err) = self.check() {
@@ -399,13 +399,13 @@ impl<H: NativeHost> Run<'_, H> {
                         if rem["jsonrpc"] == "2.0" && rem["method"] == "session/update" {
                             let upd = &rem["params"]["update"];
                             if upd["sessionUpdate"].as_str() == Some("tool_call_update")
-                                && matches!(
-                                    upd["status"].as_str(),
-                                    Some("completed" | "failed" | "cancelled")
-                                )
+                                && let Some(status) = upd["status"].as_str()
+                                && matches!(status, "completed" | "failed" | "cancelled")
                                 && let Some(cid) = upd["toolCallId"].as_str()
+                                && self.in_flight_direct_effects.remove(cid)
+                                && status == "completed"
                             {
-                                self.in_flight_direct_effects.remove(cid);
+                                self.host().on_direct_effect_settled(cid);
                             }
                         }
                     }
@@ -454,6 +454,11 @@ impl<H: NativeHost> Run<'_, H> {
                         if self.text.trim().is_empty() && rejected_tool && self.check().is_ok() {
                             return self.settle_rejected_acp(wire, &mut separate);
                         }
+                        self.steering.extend(wire.steer.drain_settled());
+                        return Ok(());
+                    }
+                    Payload::Terminal(Stop::Truncated) if !self.text.is_empty() => {
+                        wire.steer.expire_pending_into_settled();
                         self.steering.extend(wire.steer.drain_settled());
                         return Ok(());
                     }

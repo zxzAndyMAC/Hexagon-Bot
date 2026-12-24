@@ -221,6 +221,7 @@ pub enum Reply {
     Binding(crate::store::Resume),
     Ok,
     Rejected,
+    KeychainUnavailable,
     Started(Fence),
     Suspended(Fence),
     CleanupPending(Fence),
@@ -489,12 +490,12 @@ impl Kernel {
                     binding_digest,
                 }) => {
                     let sealed = zeroize::Zeroizing::new(io.receive()?);
-                    send(
-                        io,
-                        &self
-                            .deposit(s, receipt_id, binding_digest, sealed)
-                            .unwrap_or(Reply::Rejected),
-                    )?;
+                    let reply = match self.deposit(s, receipt_id, binding_digest, sealed) {
+                        Ok(reply) => reply,
+                        Err(Error::KeychainUnavailable) => Reply::KeychainUnavailable,
+                        Err(_) => Reply::Rejected,
+                    };
+                    send(io, &reply)?;
                 }
                 Ok(Request::SubscribeVoiceSynth) => {
                     return self.serve_voice_synth_downlink(io, s);
@@ -1669,4 +1670,19 @@ pub fn serve_native_host(
         Default::default(),
         Some(LiveSource::Live(providers, Some(Box::new(host)))),
     )
+}
+
+#[cfg(test)]
+mod d78_reply_tests {
+    use super::*;
+
+    #[test]
+    fn reply_keychain_unavailable_serializes_to_exact_json_literal() -> Result<()> {
+        let encoded =
+            serde_json::to_string(&Reply::KeychainUnavailable).map_err(|_| Error::Invalid)?;
+        assert_eq!(encoded, "\"KeychainUnavailable\"");
+        let decoded: Reply = serde_json::from_str(&encoded).map_err(|_| Error::Invalid)?;
+        assert!(matches!(decoded, Reply::KeychainUnavailable));
+        Ok(())
+    }
 }

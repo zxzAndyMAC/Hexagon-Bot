@@ -368,6 +368,7 @@ struct Host {
     run: core::UuidV7,
     request_id: core::RequestId,
     dispatched: bool,
+    native_spawn_attempted: bool,
     lease: Option<admission::Lease>,
     through: SafeU64,
     verifier: core::PlatformHandleVerifier,
@@ -1758,6 +1759,7 @@ impl Host {
             mcp_lazy: false,
             shadow: Default::default(),
             shadow_boundary: None,
+            native_spawn_attempted: false,
             round_index: 0,
             images: None,
             rt,
@@ -1869,11 +1871,12 @@ impl Host {
                     },
                 )
                 .map_err(|_| Error::Stale)?;
-            self.rt
+            let next_route = self
+                .rt
                 .providers
                 .route(&self.lane.active.summary.backend_id)
-                .ok_or(Error::Denied)?
-                .readiness()?;
+                .ok_or(Error::Denied)?;
+            next_route.dispatch_readiness(next_route.live_probe().is_some_and(|l| l.direct()))?;
             // Activate commits the import, watermark and next Start together.
             runtime
                 .control(self, Input::Activate)
@@ -2232,7 +2235,8 @@ impl Host {
         self.rt
             .ledger
             .refresh_subscription(route.pool.parse().map_err(|_| Error::Invalid)?)?;
-        let (auth, mut ready, protocol) = route.readiness()?;
+        let (auth, mut ready, protocol) =
+            route.dispatch_readiness(route.live_probe().is_some_and(|l| l.direct()))?;
         if native && matches!(auth, agent::Auth::SignedOut | agent::Auth::Expired) {
             return Err(Error::Rpc(ErrorCode::AuthExpired));
         }
@@ -2361,10 +2365,15 @@ impl Host {
         let key = self.lane.active.turn_id.as_str().to_owned();
         let reason_owned = reason.to_owned();
         let interrupted_at_ms = now()?;
+        let session_id = self.lane.active.session_id.clone();
+        let turn_id = self.lane.active.turn_id.clone();
+        let bot_id = self.lane.active.summary.bot_id.clone();
+        let backend_id = self.lane.active.summary.backend_id.clone();
+        let attempt_epoch = self.lane.active.summary.attempt_epoch;
         let fallback = InterruptedShadowRecord {
             state: ShadowTurnState::Interrupted,
-            session_id: self.lane.active.session_id.clone(),
-            turn_id: self.lane.active.turn_id.clone(),
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
             workspace_scope_id: boundary.workspace_scope_id.clone(),
             root_identity: boundary.root_identity.clone(),
             workspace_dir: boundary.workspace_dir.clone(),
@@ -2397,9 +2406,20 @@ impl Host {
                 "INSERT OR REPLACE INTO wire_records(kind, id, body) VALUES(?1, ?2, ?3)",
                 rusqlite::params![KIND_TURN_SHADOW_INTERRUPTED, key, body],
             )?;
+            if let Ok(Some(session)) = SessionSummary::find(db, &session_id) {
+                ensure_unknown_review_checkpoint(
+                    db,
+                    &session,
+                    &turn_id,
+                    &bot_id,
+                    &backend_id,
+                    attempt_epoch,
+                )?;
+            }
             Ok(())
         })?;
         SHADOW_INTERRUPTED_RECORDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.rt.changes.notify();
         Ok(())
     }
 
@@ -2456,14 +2476,21 @@ impl Host {
         } = self.prepare(runtime, prompt)?;
         // Unified turn-boundary Pre checkpoint strictly BEFORE any tool/shell/native CLI writes (`INV-ADE-21`).
         // Pre failure aborts fail-closed with 0 writes.
+        self.native_spawn_attempted = false;
         self.begin_turn_shadow_checkpoint(native)?;
         let outcome = self.run_request_within_shadow(runtime, spec, driver, attr, native);
         if self.shadow_boundary.is_some() {
             let unknown = self
                 .unknown_side_effect
                 .load(std::sync::atomic::Ordering::Acquire);
-            let direct_quiesced = !native && !unknown;
-            self.finish_turn_shadow_checkpoint(direct_quiesced, "early_abort")
+            let pre_launch_abort = native && !self.native_spawn_attempted;
+            let direct_quiesced = (!native || pre_launch_abort) && !unknown;
+            let reason = if pre_launch_abort {
+                "native_pre_launch_aborted"
+            } else {
+                "early_abort"
+            };
+            self.finish_turn_shadow_checkpoint(direct_quiesced, reason)
                 .map_err(|_| Error::OutcomeUnknown)?;
         }
         outcome
@@ -2501,8 +2528,17 @@ impl Host {
                     Ok(stop)
                 }
                 Err(err) => {
+                    let pre_launch_abort = !self.native_spawn_attempted
+                        && !self
+                            .unknown_side_effect
+                            .load(std::sync::atomic::Ordering::Acquire);
+                    let reason = if pre_launch_abort {
+                        "native_pre_launch_aborted"
+                    } else {
+                        "native_unconfirmed_or_failed"
+                    };
                     if self
-                        .finish_turn_shadow_checkpoint(false, "native_unconfirmed_or_failed")
+                        .finish_turn_shadow_checkpoint(pre_launch_abort, reason)
                         .is_err()
                     {
                         return Err(Error::OutcomeUnknown);
@@ -2516,6 +2552,9 @@ impl Host {
             .open_live(self, driver.as_ref(), spec, attr, token)
             .map_err(|_| Error::Denied)?
             .run_blocking(&mut observed);
+        if native {
+            self.native_spawn_attempted = true;
+        }
         self.coalescer.close();
         self.lease.take();
         self.refund_unsent(native, &observed)?;

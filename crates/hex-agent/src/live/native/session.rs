@@ -123,6 +123,7 @@ pub trait NativeHost: Sync {
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
     fn set_unresolved_direct_effects(&self, _unresolved: bool) {}
+    fn on_direct_effect_settled(&self, _effect_key: &str) {}
 }
 
 pub use super::process::{

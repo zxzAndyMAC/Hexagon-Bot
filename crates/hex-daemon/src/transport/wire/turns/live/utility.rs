@@ -620,10 +620,24 @@ fn run_one_shot_native(
     let ro_dir = ReadOnlyEmptyDir::new()?;
     let target_session = core::SessionId::from_uuid(uid());
     let target_bot = core::BotId::from_uuid(uid());
+    let selected_model = if route.model == "default" {
+        live.report
+            .available_models
+            .first()
+            .filter(|m| route.effort_for_model(m, Some("low")).is_ok())
+            .map(String::as_str)
+            .unwrap_or(route.model.as_str())
+    } else {
+        route.model.as_str()
+    };
+    let effort = route
+        .effort_for_model(selected_model, Some("low"))
+        .ok()
+        .map(|_| "low");
     let target = InferenceTarget {
         agent,
         backend: route.id.to_string(),
-        model: route.model.clone(),
+        model: selected_model.to_owned(),
         session: target_session.to_string(),
         subject: target_bot.to_string(),
         request: fresh(),
@@ -660,7 +674,7 @@ fn run_one_shot_native(
     };
     let mut secret_guard = zeroize::Zeroizing::new(Vec::new());
     let Transport::Native(install) =
-        providers.bind_model(&route.id, Some(&route.model), &mut secret_guard, None)?
+        providers.bind_model(&route.id, Some(selected_model), &mut secret_guard, effort)?
     else {
         return Err(Error::Denied);
     };
