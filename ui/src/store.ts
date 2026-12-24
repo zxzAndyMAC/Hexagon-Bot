@@ -18,6 +18,7 @@ import {
   type DebugLogStatus,
   type DraftId,
   type ElementAnnotation,
+  type ErrorCode,
   type FallbackChain,
   type FallbackChainId,
   type FallbackSlot,
@@ -178,6 +179,7 @@ export interface LiveTurnState {
 export interface SessionInlineError {
   session_id: SessionId
   turn_id?: TurnId
+  bot_id?: BotId
   error: ProtocolError
 }
 
@@ -471,6 +473,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
     actionId: ProtocolActionId,
     decision: RecoveryHumanDecision,
   ) => Promise<boolean>
+  clearSessionInlineError: (sessionId: SessionId, onlyIfCode?: ErrorCode) => void
 
   setSessionSearch: (q: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
@@ -1839,6 +1842,14 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
+  clearSessionInlineError: (sessionId, onlyIfCode) =>
+    set((s) => {
+      const cur = s.sessionErrors[sessionId]
+      if (!cur) return s
+      if (onlyIfCode && cur.error.code !== onlyIfCode) return s
+      return { sessionErrors: clearSessionError(s.sessionErrors, sessionId) }
+    }),
+
   resolveRecoveryCheckpoint: async (commandId, actionId, decision) => {
     const key = `${commandId}:${actionId}`
     set({ resolvingCheckpointKey: key })
@@ -1865,6 +1876,12 @@ export const useAppStore = create<AppState>((set, get) => {
         )
         set({ resolvingCheckpointKey: null })
         if (status === 'resolved') {
+          const resolvedSessionId =
+            entry.detail.kind === 'recovery_checkpoint' ? entry.detail.entry.session_id : null
+          if (resolvedSessionId) {
+            get().clearSessionInlineError(resolvedSessionId, 'unknown_side_effect_in_flight')
+            void get().refreshSessionSnapshot(resolvedSessionId)
+          }
           await get().refreshRecoveryCheckpoints(false)
           return true
         }
@@ -1878,6 +1895,16 @@ export const useAppStore = create<AppState>((set, get) => {
         new_command_id: decision === 'confirm_resume' ? `resume-${Date.now()}` : null,
       })
       if (res.op === 'recovery_checkpoint_resolved') {
+        const resolvedSessionId =
+          res.entry.session_id ??
+          state.recoveryQueue?.entries.find(
+            (e) => e.command_id === commandId && e.action_id === actionId,
+          )?.session_id ??
+          null
+        if (resolvedSessionId) {
+          get().clearSessionInlineError(resolvedSessionId, 'unknown_side_effect_in_flight')
+          void get().refreshSessionSnapshot(resolvedSessionId)
+        }
         await get().refreshRecoveryCheckpoints(false)
         set({ resolvingCheckpointKey: null })
         get().pushToast({
@@ -2179,7 +2206,15 @@ export const useAppStore = create<AppState>((set, get) => {
             snap.summary.workspace.scope_id === workspaceScopeId,
         )
         .map((snap) => snap.summary.session_id)
-      const reloadIds = new Set<SessionId>(affectedSnapshotIds)
+      const affectedSummaryIds = get()
+        .sessions.filter(
+          (sess) =>
+            sess.workspace.kind !== 'unbound' &&
+            sess.workspace.scope_id === workspaceScopeId,
+        )
+        .map((sess) => sess.session_id)
+      const affectedSessionIds = [...new Set<SessionId>([...affectedSnapshotIds, ...affectedSummaryIds])]
+      const reloadIds = new Set<SessionId>(affectedSessionIds)
       if (activeSessionId) reloadIds.add(activeSessionId)
 
       const [boundWsRes, sessRes, debugRes, ...reloadedSnaps] = await Promise.all([
@@ -2238,6 +2273,7 @@ export const useAppStore = create<AppState>((set, get) => {
           debugLogStatus: debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : s.debugLogStatus,
         }
       })
+      get().clearWorkspaceWorkbenchState(workspaceScopeId, affectedSessionIds)
       return true
     } catch (err) {
       // Honest failure: keep boundWorkspaces, sessions, snapshots & debugLogStatus untouched.
@@ -2281,17 +2317,24 @@ export const useAppStore = create<AppState>((set, get) => {
     if (!text.trim() && allAttachments.length === 0 && attachmentTokens.length === 0) return false
 
     const snap = state.snapshots[sessionId]
-    const isGroupSession = snap?.summary.target.kind === 'group_chat'
+    const sessionTarget = snap?.summary.target ?? state.sessions.find((x) => x.session_id === sessionId)?.target
+    const isGroupSession = sessionTarget?.kind === 'group_chat'
+    const activeGroup =
+      sessionTarget?.kind === 'group_chat'
+        ? state.groups.find((g) => g.group_id === sessionTarget.group_id)
+        : undefined
     const uiReplyTarget = state.groupReplyTargetBySession[sessionId]
     const wireReplyTarget: ReplyTarget | null = isGroupSession
       ? uiReplyTarget?.mode === 'all'
         ? { kind: 'all' }
         : uiReplyTarget?.mode === 'bot'
           ? { kind: 'single_bot', bot_id: uiReplyTarget.botId }
-          : { kind: 'smart' }
+          : activeGroup?.policy.routing_mode.kind === 'mention_only'
+            ? null
+            : { kind: 'smart' }
       : null
 
-    const override = state.overrideBackendBySession[sessionId]
+    const override = isGroupSession ? null : state.overrideBackendBySession[sessionId]
     if (!isolateComposer) {
       // Clear draft, pasted snippets, reply reference & attachments optimistically for user-driven sends.
       get().onSessionDraftSendOptimisticClear(sessionId)
@@ -2304,10 +2347,18 @@ export const useAppStore = create<AppState>((set, get) => {
         richAttachmentsBySession: { ...s.richAttachmentsBySession, [sessionId]: [] },
         replyToBySession: { ...s.replyToBySession, [sessionId]: null },
         pendingDiffAnnotationsBySession: { ...s.pendingDiffAnnotationsBySession, [sessionId]: [] },
-        sessionErrors: { ...s.sessionErrors, [sessionId]: null },
+        sessionErrors:
+          s.sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
+            ? s.sessionErrors
+            : { ...s.sessionErrors, [sessionId]: null },
       }))
     } else {
-      set((s) => ({ sessionErrors: { ...s.sessionErrors, [sessionId]: null } }))
+      set((s) => ({
+        sessionErrors:
+          s.sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
+            ? s.sessionErrors
+            : { ...s.sessionErrors, [sessionId]: null },
+      }))
     }
 
     try {
@@ -2325,6 +2376,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...(pendingDiffAnnotations.length > 0 ? { diff_annotations: pendingDiffAnnotations.map((a) => a.ref) } : {}),
       })
       if (res.op === 'message_accepted') {
+        set((s) => ({ sessionErrors: clearSessionError(s.sessionErrors, sessionId) }))
         if (text.trim()) {
           get().recordSentPrompt(sessionId, text)
         }
@@ -2392,6 +2444,8 @@ export const useAppStore = create<AppState>((set, get) => {
       return false
     } catch (err) {
       const error = normalizeProtocolError(err)
+      const preserveUnknownError =
+        get().sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
       if (!isolateComposer) {
         // Restore draft & pasted snippets on send failure (and re-persist via Live/Demo path) so user never loses text.
         const restoredDraft = useComposerState ? rawDraft : text
@@ -2412,13 +2466,22 @@ export const useAppStore = create<AppState>((set, get) => {
               ),
             ].slice(0, MAX_DIFF_ANNOTATIONS_PER_MESSAGE),
           },
-          sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
+          sessionErrors:
+            s.sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
+              ? s.sessionErrors
+              : { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
         get().onSessionDraftSendFailed(sessionId, restoredDraft)
       } else {
         set((s) => ({
-          sessionErrors: { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
+          sessionErrors:
+            s.sessionErrors[sessionId]?.error.code === 'unknown_side_effect_in_flight'
+              ? s.sessionErrors
+              : { ...s.sessionErrors, [sessionId]: { session_id: sessionId, error } },
         }))
+      }
+      if (preserveUnknownError) {
+        pushErrorToast(error)
       }
       return false
     }
@@ -2579,18 +2642,32 @@ export const useAppStore = create<AppState>((set, get) => {
 
       case 'tool_event': {
         let shouldBumpTree = false
+        let transitionedToPendingApproval = false
         set((s) => {
           const cur = s.liveTurns[sessionId]
           if (!cur || cur.turn_id !== delta.turn_id) return s
           if (delta.attempt_epoch < cur.attempt_epoch) return s
           const idx = cur.tool_receipts.findIndex((r) => r.call_id === delta.receipt.call_id)
-          const prevStatus = idx >= 0 ? cur.tool_receipts[idx].status : null
+          const prevReceipt = idx >= 0 ? cur.tool_receipts[idx] : null
+          const prevStatus = prevReceipt?.status ?? null
           if (
             delta.receipt.tier === 'write_or_command_card' &&
             (delta.receipt.status === 'committed' || delta.receipt.status === 'outcome_unknown') &&
             prevStatus !== delta.receipt.status
           ) {
             shouldBumpTree = true
+          }
+          const wasPendingApproval = Boolean(
+            prevReceipt?.payload?.kind === 'approval' && prevReceipt.payload.resolution == null,
+          )
+          const isPendingApproval = Boolean(
+            delta.receipt.payload?.kind === 'approval' && delta.receipt.payload.resolution == null,
+          )
+          if (
+            (!wasPendingApproval && isPendingApproval) ||
+            (delta.receipt.status === 'outcome_unknown' && prevStatus !== 'outcome_unknown')
+          ) {
+            transitionedToPendingApproval = true
           }
           const receipts = [...cur.tool_receipts]
           if (idx >= 0) receipts[idx] = delta.receipt
@@ -2611,6 +2688,9 @@ export const useAppStore = create<AppState>((set, get) => {
           const st = get()
           const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace
           if (ws && ws.kind !== 'unbound') st.bumpWorkspaceTreeVersion(ws.scope_id)
+        }
+        if (transitionedToPendingApproval) {
+          void get().refreshNeedsYou(null)
         }
         break
       }
@@ -2729,11 +2809,20 @@ export const useAppStore = create<AppState>((set, get) => {
             liveTurns: nextLive,
             sessionErrors: {
               ...s.sessionErrors,
-              [sessionId]: { session_id: sessionId, turn_id: delta.turn_id, error: delta.error },
+              [sessionId]: {
+                session_id: sessionId,
+                turn_id: delta.turn_id,
+                bot_id: delta.bot_id,
+                error: delta.error,
+              },
             },
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),
           }
         })
+        if (delta.error.code === 'unknown_side_effect_in_flight') {
+          void get().refreshNeedsYou(null)
+          void get().refreshRecoveryCheckpoints(false)
+        }
         const expectedClient = get().client
         const expectedEpoch = transportSessionEpoch
         void Promise.resolve()

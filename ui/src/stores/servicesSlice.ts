@@ -1,4 +1,5 @@
 // Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
+import type { BackendId, BackendUpdateInfo } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { normalizeProtocolError, requireNativeCommand, shouldRouteTestServiceNative } from '@/transport'
 import { nextW3CommandId } from './storage'
@@ -360,14 +361,19 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
       }
     },
 
-    refreshBackendUpdates: async (backendId = null) => {
+    refreshBackendUpdates: (async (backendId: BackendId | null = null): Promise<BackendUpdateInfo[] | null> => {
       try {
         const res = await get().client.query({ op: 'check_backend_update', backend_id: backendId })
-        if (res.op === 'backend_update_list') set({ backendUpdates: res.updates } as Partial<T>)
+        if (res.op === 'backend_update_list') {
+          set({ backendUpdates: res.updates } as Partial<T>)
+          return res.updates
+        }
+        return null
       } catch (err) {
         notifyErr(err)
+        return null
       }
-    },
+    }) as unknown as ServicesSlice['refreshBackendUpdates'],
 
     prepareBackendUpdate: async (backendId) => {
       try {

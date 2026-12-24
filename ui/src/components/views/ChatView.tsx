@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus, BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
-import { toastInfo } from '@/toast'
+import { toastError, toastInfo } from '@/toast'
+import { formatBytes } from '@/lib/formatBytes'
 import {
   collectFromDataTransferSnapshot,
   collectFromFileList,
@@ -19,6 +20,7 @@ import { getBotReasoningPref, resolveEffectiveBotRoute } from '@/lib/botReasonin
 import { rollbackBotChainMutation, saveBotFallbackSlots } from '@/lib/botRoutePersistence'
 import { dedupeFallbackSlots } from '@/lib/fallbackSlotHelpers'
 import {
+  isNonRetryableErrorCode,
   isStructuredSystemNoticeError,
   parseStructuredChatError,
   type StructuredErrorActionKind,
@@ -72,6 +74,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
   const overrideBackendBySession = useAppStore((s) => s.overrideBackendBySession)
   const activeModelSelectionBySession = useAppStore((s) => s.activeModelSelectionBySession)
+  const groupReplyTargetBySession = useAppStore((s) => s.groupReplyTargetBySession)
   const bots = useAppStore((s) => s.bots)
   const fallbackChains = useAppStore((s) => s.fallbackChains)
   const groups = useAppStore((s) => s.groups)
@@ -201,6 +204,23 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         : [],
     [activeGroup, bots],
   )
+  const groupReplyTarget = useMemo(
+    () => (activeSessionId ? groupReplyTargetBySession[activeSessionId] : undefined) ?? { mode: 'smart' as const },
+    [activeSessionId, groupReplyTargetBySession],
+  )
+  const focusedGroupBot = useMemo(() => {
+    if (!activeGroup) return null
+    if (liveTurn) {
+      return bots.find((b) => b.bot_id === liveTurn.bot_id) ?? null
+    }
+    if (groupReplyTarget.mode === 'bot') {
+      return activeGroupMembers.find((b) => b.bot_id === groupReplyTarget.botId) ?? null
+    }
+    if (activeGroupMembers.length === 1) {
+      return activeGroupMembers[0]
+    }
+    return null
+  }, [activeGroup, liveTurn, bots, groupReplyTarget, activeGroupMembers])
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
   const activeSummary = activeSessionId
@@ -225,7 +245,35 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     rawInlineError.error.code !== 'unknown_side_effect_in_flight'
       ? null
       : rawInlineError
-  const isTurnFailureError = Boolean(inlineError && (Boolean(inlineError.turn_id) || hasUnansweredLastUser))
+  const inlineErrorModel = useMemo(
+    () =>
+      inlineError
+        ? parseStructuredChatError({
+            code: inlineError.error.code,
+            message: inlineError.error.message,
+            details: inlineError.error.details,
+            recovery_action: inlineError.error.recovery_action,
+            backends,
+          })
+        : null,
+    [inlineError, backends],
+  )
+  const isPreSendRejection = Boolean(
+    inlineError && !inlineError.turn_id && isNonRetryableErrorCode(inlineError.error.code),
+  )
+  const isTurnFailureError = Boolean(
+    inlineError && !isPreSendRejection && (Boolean(inlineError.turn_id) || hasUnansweredLastUser),
+  )
+  const canRetryInlineTurn = Boolean(
+    inlineError &&
+      inlineErrorModel &&
+      isTurnFailureError &&
+      activeSessionId &&
+      !liveTurn &&
+      !isSessionArchived &&
+      !isNonRetryableErrorCode(inlineError.error.code) &&
+      (inlineErrorModel.category !== 'generic' || inlineError.error.retryable),
+  )
   const canRetryLastTurn =
     Boolean(activeSessionId) && !liveTurn && !isSessionArchived && hasUnansweredLastUser
   const highlightedSeq =
@@ -268,17 +316,25 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     return groups.find((g) => g.group_id === target.group_id)?.display_name ?? target.group_id
   }, [target, bots, groups])
 
-  const sessionSelection = activeSessionId ? activeModelSelectionBySession[activeSessionId] ?? null : null
+  const rawSessionSelection = activeSessionId ? activeModelSelectionBySession[activeSessionId] ?? null : null
+  const effectiveTargetBot = activeGroup ? focusedGroupBot : activeBot
+  const sessionSelection =
+    rawSessionSelection && (!effectiveTargetBot || rawSessionSelection.bot_id === effectiveTargetBot.bot_id)
+      ? rawSessionSelection
+      : null
   const activeBotChain = useMemo(
-    () => (activeBot ? fallbackChains.find((c) => c.chain_id === activeBot.fallback_chain_id) ?? null : null),
-    [activeBot, fallbackChains],
+    () =>
+      effectiveTargetBot
+        ? fallbackChains.find((c) => c.chain_id === effectiveTargetBot.fallback_chain_id) ?? null
+        : null,
+    [effectiveTargetBot, fallbackChains],
   )
   const effectiveBotRoute = useMemo(
     () =>
-      activeBot && activeBotChain && activeBotChain.slots.length > 0
-        ? resolveEffectiveBotRoute(activeBot, fallbackChains, backends)
+      effectiveTargetBot && activeBotChain && activeBotChain.slots.length > 0
+        ? resolveEffectiveBotRoute(effectiveTargetBot, fallbackChains, backends)
         : null,
-    [activeBot, activeBotChain, fallbackChains, backends],
+    [effectiveTargetBot, activeBotChain, fallbackChains, backends],
   )
 
   const { activeBackend, activeModel } = useMemo(() => {
@@ -305,13 +361,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     return (
       resolvePair(liveTurn?.backend_id, liveTurn?.model_id) ??
       resolvePair(sessionSelection?.next_turn_backend_id, sessionSelection?.next_turn_model_id) ??
-      resolvePair(backendOverride?.backend_id, backendOverride?.model_id) ??
+      (!activeGroup ? resolvePair(backendOverride?.backend_id, backendOverride?.model_id) : null) ??
       resolvePair(effectiveBotRoute?.backendId, effectiveBotRoute?.modelId) ?? {
         activeBackend: firstReadyReal,
         activeModel: firstReadyReal?.available_models[0] ?? 'default',
       }
     )
-  }, [liveTurn, sessionSelection, backendOverride, effectiveBotRoute, backends])
+  }, [liveTurn, sessionSelection, activeGroup, backendOverride, effectiveBotRoute, backends])
   const backendDisplayName = (id: string) => backends.find((b) => b.backend_id === id)?.display_name ?? id
 
   const observedWorkspacePaths = useMemo(() => {
@@ -340,7 +396,23 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       if (!activeSessionId || candidates.length === 0) return
       const res = await processIncomingAttachments(candidates, richAttachments, t('attachments.filesUnit'), t('attachments.truncatedLabel'))
       if (res.accepted.length > 0) addRichAttachments(activeSessionId, res.accepted)
-      if (res.skipped.length > 0) toastInfo(t('attachments.skippedNotice', { count: res.skipped.length }))
+      if (res.skipped.length > 0) {
+        const textTooLarge = res.skipped.filter((item) => item.reason === 'text_file_too_large')
+        if (textTooLarge.length > 0) {
+          const first = textTooLarge[0]
+          toastError(
+            t('attachments.textFileTooLargeNotice', {
+              name: first.name,
+              size: formatBytes(first.sizeBytes ?? 0),
+              max: '256 KiB',
+            }),
+          )
+        }
+        const otherSkippedCount = res.skipped.length - textTooLarge.length
+        if (otherSkippedCount > 0) {
+          toastInfo(t('attachments.skippedNotice', { count: otherSkippedCount }))
+        }
+      }
     },
     [activeSessionId, richAttachments, addRichAttachments, t],
   )
@@ -537,13 +609,22 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     const prevEffort = stateNow.reasoningEffortBySession[targetSessionId] ?? ''
     const prevOverride = stateNow.overrideBackendBySession[targetSessionId] ?? null
     const prevSelection = stateNow.activeModelSelectionBySession[targetSessionId] ?? null
-    const targetBotId =
-      liveTurn?.bot_id ??
-      (targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
-      activeBot?.bot_id ??
-      activeGroupMembers[0]?.bot_id ??
-      bots[0]?.bot_id ??
-      'bot-architect'
+    const isGroupTarget = targetSummary?.target.kind === 'group_chat' || Boolean(activeGroup)
+    const explicitGroupBotId = isGroupTarget
+      ? (liveTurn?.bot_id ??
+          (groupReplyTarget.mode === 'bot'
+            ? (activeGroupMembers.find((m) => m.bot_id === groupReplyTarget.botId)?.bot_id ?? null)
+            : activeGroupMembers.length === 1
+              ? activeGroupMembers[0].bot_id
+              : null))
+      : null
+    if (isGroupTarget && !explicitGroupBotId) return
+    const targetBotId = isGroupTarget
+      ? explicitGroupBotId!
+      : ((targetSummary?.target.kind === 'direct_bot' ? targetSummary.target.bot_id : null) ??
+          activeBot?.bot_id ??
+          bots[0]?.bot_id ??
+          'bot-architect')
     const targetBot = stateNow.bots.find((b) => b.bot_id === targetBotId)
     const prevBotPref = targetBot ? getBotReasoningPref(targetBot.bot_id) : null
     const botChain = targetBot
@@ -656,11 +737,15 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       if (!isCurrentReq()) return
       setReasoningEffort(targetSessionId, res !== null ? (res.next_turn_effort ?? '') : prevEffort)
     } else {
-      setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
+      if (!isGroupTarget) {
+        setSessionBackendOverride(targetSessionId, { backend_id: backendId, model_id: modelId })
+      }
       const res = await selectTurnModel(targetSessionId, targetBotId, backendId, modelId, wireEffort, policy)
       if (!isCurrentReq()) return
       if (res === null) {
-        setSessionBackendOverride(targetSessionId, prevOverride)
+        if (!isGroupTarget) {
+          setSessionBackendOverride(targetSessionId, prevOverride)
+        }
         setReasoningEffort(targetSessionId, prevEffort)
       } else {
         setReasoningEffort(targetSessionId, res.next_turn_effort ?? '')
@@ -816,27 +901,22 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   )
                 })()}
 
-              {inlineError && (
+              {inlineError && inlineErrorModel && (
                 <div className="relative z-10 mt-4 w-full">
                   <StructuredErrorCard
                     slotName="session-inline-error"
-                    model={parseStructuredChatError({
-                      code: inlineError.error.code,
-                      message: inlineError.error.message,
-                      details: inlineError.error.details,
-                      recovery_action: inlineError.error.recovery_action,
-                      backends,
-                    })}
-                    canRetryTurn={Boolean(
-                      isTurnFailureError &&
-                        activeSessionId &&
-                        !liveTurn &&
-                        !isSessionArchived &&
-                        inlineError.error.code !== 'unknown_side_effect_in_flight',
-                    )}
+                    model={inlineErrorModel}
+                    botLabel={
+                      inlineError.bot_id
+                        ? (bots.find((b) => b.bot_id === inlineError.bot_id)?.display_name ??
+                            inlineError.bot_id)
+                        : null
+                    }
+                    canRetryTurn={canRetryInlineTurn}
                     canResendDraft={Boolean(
                       !isTurnFailureError &&
                         inlineError.error.retryable &&
+                        !isNonRetryableErrorCode(inlineError.error.code) &&
                         !liveTurn &&
                         !isSessionArchived,
                     )}
@@ -882,6 +962,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               observedWorkspacePaths={observedWorkspacePaths}
               activeGroup={activeGroup}
               activeGroupMembers={activeGroupMembers}
+              focusedGroupBot={focusedGroupBot}
               activeBackend={activeBackend}
               activeModel={activeModel}
               contextUsage={snapshot?.context_usage}

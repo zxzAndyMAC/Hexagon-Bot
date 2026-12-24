@@ -5,7 +5,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpCircle, Copy, LayoutGrid, List, RefreshCw, Search, ShieldAlert, Terminal } from 'lucide-react'
-import type { AgentBackendStatus, BackendId } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, BackendId, BackendUpdateInfo } from '@hexagon/protocol-ts'
 import { useAppStore, type EnginesFilterKey, type EnginesSubTab, type EnginesViewMode } from '@/store'
 import { toastOk } from '@/toast'
 import { ProviderIcon } from '@/components/ProviderIcon'
@@ -21,6 +21,12 @@ import {
   localSpendStageLabelKey,
   partitionQuotaWindows,
 } from '@/lib/quotaWindows'
+
+function formatCheckedHHMM(date: Date): string {
+  const h = String(date.getHours()).padStart(2, '0')
+  const m = String(date.getMinutes()).padStart(2, '0')
+  return `${h}:${m}`
+}
 
 export function EnginesToolbarAndUpdates({
   backends,
@@ -48,6 +54,7 @@ export function EnginesToolbarAndUpdates({
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
 
   const [checkingUpdates, setCheckingUpdates] = useState(false)
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null)
   const [preparingId, setPreparingId] = useState<BackendId | null>(null)
 
   const { ready: readyCount, total: totalEngines, actionNeeded: actionNeededCount } =
@@ -64,7 +71,16 @@ export function EnginesToolbarAndUpdates({
   const handleCheckUpdates = async () => {
     setCheckingUpdates(true)
     try {
-      await refreshBackendUpdates()
+      const updates = (await refreshBackendUpdates()) as unknown as BackendUpdateInfo[] | null
+      if (Array.isArray(updates)) {
+        const count = updates.filter((u) => u.status === 'update_available').length
+        setLastCheckedAt(formatCheckedHHMM(new Date()))
+        if (count === 0) {
+          toastOk(t('updates.allUpToDateToast'))
+        } else {
+          toastOk(t('updates.cliUpdatesAvailable', { count }))
+        }
+      }
     } finally {
       setCheckingUpdates(false)
     }
@@ -284,6 +300,14 @@ export function EnginesToolbarAndUpdates({
               <RefreshCw className="size-3" />
               {t('updates.checkNow')}
             </Button>
+            {lastCheckedAt && (
+              <span
+                data-backend-updates-last-checked
+                className="font-mono text-[11px] text-ink-3 tabular-nums"
+              >
+                {t('updates.checkedAtShort', { time: lastCheckedAt })}
+              </span>
+            )}
           </div>
         )}
       </div>

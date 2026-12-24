@@ -3,7 +3,7 @@
 // `data-switch-next`, `data-switch-now`, `data-midturn-switch-actions`) with 26px compact capsule
 // and enforces B3 honest effort display in `tauri` mode.
 import { useMemo } from 'react'
-import type { AgentBackendStatus, MidTurnSwitchPolicy } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, BotId, MidTurnSwitchPolicy } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from '@/lib/vendorReasoning'
@@ -11,6 +11,7 @@ import { RouteTargetCascader } from '@/components/ui/RouteTargetCascader'
 
 export function UnifiedModelPickerPopover({
   sessionId,
+  contextBotId = null,
   backends,
   activeBackend,
   activeModel,
@@ -22,6 +23,7 @@ export function UnifiedModelPickerPopover({
   onSelect,
 }: {
   sessionId: string | null
+  contextBotId?: BotId | null
   backends: AgentBackendStatus[]
   activeBackend: AgentBackendStatus | null
   activeModel: string
@@ -65,9 +67,14 @@ export function UnifiedModelPickerPopover({
     return bots.find((b) => b.bot_id === target.bot_id) ?? null
   }, [sessionSummary, bots])
 
+  const effectiveBot = useMemo(() => {
+    if (contextBotId) return bots.find((b) => b.bot_id === contextBotId) ?? null
+    return directBot
+  }, [contextBotId, bots, directBot])
+
   const defaultBotRoute = useMemo(
-    () => resolveEffectiveBotRoute(directBot, fallbackChains, backends),
-    [directBot, fallbackChains, backends],
+    () => resolveEffectiveBotRoute(effectiveBot, fallbackChains, backends),
+    [effectiveBot, fallbackChains, backends],
   )
 
   const activeBackendId = activeBackend?.backend_id ?? defaultBotRoute.backendId
@@ -76,38 +83,67 @@ export function UnifiedModelPickerPopover({
     return backend?.model_descriptors?.find((m) => m.id === activeModel) ?? null
   }, [activeBackend, backends, activeBackendId, activeModel])
 
-  const sessionSelection = sessionId ? activeModelSelectionBySession[sessionId] : null
+  const rawSessionSelection = sessionId ? activeModelSelectionBySession[sessionId] : null
+  const sessionSelection =
+    rawSessionSelection && (!effectiveBot || rawSessionSelection.bot_id === effectiveBot.bot_id)
+      ? rawSessionSelection
+      : null
   const sessionEffortRaw = sessionId ? reasoningBySession[sessionId] : undefined
+
+  const effectiveBotSlotEffort: string | null = useMemo(() => {
+    if (!effectiveBot) return null
+    const chain = fallbackChains.find((c) => c.chain_id === effectiveBot.fallback_chain_id)
+    const slot = chain?.slots.find(
+      (s) => s.backend_id === activeBackendId && s.model_id === activeModel,
+    )
+    if (slot && slot.effort != null) {
+      return clientMode === 'tauri'
+        ? toDaemonWireEffort(activeModelDesc, slot.effort)
+        : slot.effort
+    }
+    return null
+  }, [effectiveBot, fallbackChains, activeBackendId, activeModel, clientMode, activeModelDesc])
 
   const currentEffort: string | null = useMemo(() => {
     if (clientMode === 'tauri') {
-      // B3 / D59 honest contract: reflect daemon-acknowledged effort, then authoritative directBot slot0,
-      // then unscoped sessionEffortRaw, then daemon `effort_spec.default_value` ONLY for `levels`.
+      // B3 / D59 / D77 honest contract: reflect matching bot's daemon-acknowledged effort,
+      // then effectiveBot's authoritative chain slot effort BEFORE falling back to model default.
       if (
         sessionSelection &&
         sessionSelection.next_turn_backend_id === activeBackendId &&
         sessionSelection.next_turn_model_id === activeModel
       ) {
-        return sessionSelection.next_turn_effort ?? resolveAuthoritativeDefaultEffort(activeModelDesc)
+        return (
+          sessionSelection.next_turn_effort ??
+          effectiveBotSlotEffort ??
+          resolveAuthoritativeDefaultEffort(activeModelDesc)
+        )
       }
-      if (directBot) {
-        const chain = fallbackChains.find((c) => c.chain_id === directBot.fallback_chain_id)
-        const slot0 = chain?.slots[0]
-        if (
-          slot0 &&
-          slot0.backend_id === activeBackendId &&
-          slot0.model_id === activeModel &&
-          slot0.effort != null
-        ) {
-          const wire = toDaemonWireEffort(activeModelDesc, slot0.effort)
-          if (wire) return wire
-        }
+      if (effectiveBotSlotEffort != null) {
+        return effectiveBotSlotEffort
       }
-      if (sessionEffortRaw) {
+      if (!contextBotId && sessionEffortRaw) {
         const wire = toDaemonWireEffort(activeModelDesc, sessionEffortRaw)
         if (wire) return wire
       }
       return resolveAuthoritativeDefaultEffort(activeModelDesc)
+    }
+
+    if (contextBotId) {
+      if (
+        sessionSelection &&
+        sessionSelection.next_turn_backend_id === activeBackendId &&
+        sessionSelection.next_turn_model_id === activeModel &&
+        sessionSelection.next_turn_effort != null
+      ) {
+        return sessionSelection.next_turn_effort
+      }
+      if (effectiveBotSlotEffort != null) {
+        return effectiveBotSlotEffort
+      }
+      return defaultBotRoute.backendId === activeBackendId && defaultBotRoute.modelId === activeModel
+        ? defaultBotRoute.effort
+        : null
     }
 
     if (sessionEffortRaw !== undefined) return sessionEffortRaw || null
@@ -123,13 +159,13 @@ export function UnifiedModelPickerPopover({
       : null
   }, [
     clientMode,
+    contextBotId,
     sessionSelection,
     activeBackendId,
     activeModel,
     sessionEffortRaw,
     activeModelDesc,
-    directBot,
-    fallbackChains,
+    effectiveBotSlotEffort,
     defaultBotRoute,
   ])
 

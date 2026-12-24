@@ -34,6 +34,7 @@ export interface WorkbenchIdeExtensions {
   restoreIdeCandidate: (relPath: string) => void
   dismissIdeCandidateBackup: (relPath: string) => void
   forceReapplyIdeCandidate: (sessionId: SessionId, scopeId: WorkspaceScopeId, relPath: string) => Promise<'saved' | 'conflict' | 'failed'>
+  clearWorkspaceWorkbenchState: (scopeId: WorkspaceScopeId, affectedSessionIds?: readonly SessionId[]) => void
 }
 
 export const normalizeDiffCommentText = (text: string): string => text.replace(/\r\n?/g, '\n').trim()
@@ -494,6 +495,96 @@ export function createWorkbenchSlice<T extends W3Slice & W3SliceHost>(
         workspaceFilesErrorByKey: {}, workspaceTreeVersionByScope: {}, unknownSideEffectInspectReq: null,
         revertingHunkBySession: {}, pendingDiffAnnotationsBySession: {},
         turnDiffBySession: {}, ideByteLengthByPath: {}, ideCandidateBackupByPath: {}, ideFileErrorByPath: {},
+      })
+    },
+
+    clearWorkspaceWorkbenchState: (scopeId, affectedSessionIds = []) => {
+      const prefix = `${scopeId}:`
+      const affectedSet = new Set(affectedSessionIds)
+      const state = getExt()
+      const activeSid = state.activeSessionId
+      const activeSnap = activeSid ? state.snapshots[activeSid] : undefined
+      const activeSess = activeSid ? state.sessions.find((x) => x.session_id === activeSid) : undefined
+      const activeWs = activeSnap?.summary.workspace ?? activeSess?.workspace
+      const activeMatchesScope = Boolean(
+        (activeSid && affectedSet.has(activeSid)) ||
+          (activeWs && activeWs.kind !== 'unbound' && activeWs.scope_id === scopeId) ||
+          !activeWs ||
+          activeWs.kind === 'unbound',
+      )
+
+      if (activeMatchesScope) {
+        workbenchEpoch += 1
+        openFileSeq += 1
+      }
+      for (const k of [...loadFilesSeqByKey.keys()]) {
+        if (k.startsWith(prefix)) loadFilesSeqByKey.delete(k)
+      }
+
+      setExt((s) => {
+        const nextFiles: typeof s.workspaceFilesByKey = {}
+        for (const [k, v] of Object.entries(s.workspaceFilesByKey)) {
+          if (!k.startsWith(prefix)) nextFiles[k] = v
+        }
+        const nextFileErrors: typeof s.workspaceFilesErrorByKey = {}
+        for (const [k, v] of Object.entries(s.workspaceFilesErrorByKey)) {
+          if (!k.startsWith(prefix)) nextFileErrors[k] = v
+        }
+        const nextTreeVer = { ...s.workspaceTreeVersionByScope }
+        delete nextTreeVer[scopeId]
+
+        const nextTurnDiff = { ...s.turnDiffBySession }
+        const nextAnnotations = { ...s.pendingDiffAnnotationsBySession }
+        for (const sid of affectedSet) {
+          delete nextTurnDiff[sid]
+          delete nextAnnotations[sid]
+        }
+
+        if (!activeMatchesScope) {
+          return {
+            workspaceFilesByKey: nextFiles,
+            workspaceFilesErrorByKey: nextFileErrors,
+            workspaceTreeVersionByScope: nextTreeVer,
+            turnDiffBySession: nextTurnDiff,
+            pendingDiffAnnotationsBySession: nextAnnotations,
+          }
+        }
+
+        const isVirtualPath = (p: string) => p.startsWith('attached/')
+        const keepVirtualRecord = <V,>(rec: Record<string, V>): Record<string, V> => {
+          const out: Record<string, V> = {}
+          for (const [k, v] of Object.entries(rec)) {
+            if (isVirtualPath(k)) out[k] = v
+          }
+          return out
+        }
+
+        const nextTabs = s.ideOpenTabs.filter(isVirtualPath)
+        const nextActivePath =
+          s.ideActivePath && isVirtualPath(s.ideActivePath)
+            ? s.ideActivePath
+            : (nextTabs[nextTabs.length - 1] ?? null)
+
+        return {
+          workspaceFilesByKey: nextFiles,
+          workspaceFilesErrorByKey: nextFileErrors,
+          workspaceTreeVersionByScope: nextTreeVer,
+          turnDiffBySession: nextTurnDiff,
+          pendingDiffAnnotationsBySession: nextAnnotations,
+          ideOpenTabs: nextTabs,
+          ideActivePath: nextActivePath,
+          ideLoadingPath: s.ideLoadingPath && isVirtualPath(s.ideLoadingPath) ? s.ideLoadingPath : null,
+          ideSavingPath: s.ideSavingPath && isVirtualPath(s.ideSavingPath) ? s.ideSavingPath : null,
+          ideJumpTarget: s.ideJumpTarget && isVirtualPath(s.ideJumpTarget.path) ? s.ideJumpTarget : null,
+          ideContentByPath: keepVirtualRecord(s.ideContentByPath),
+          ideDraftsByPath: keepVirtualRecord(s.ideDraftsByPath),
+          ideShaByPath: keepVirtualRecord(s.ideShaByPath),
+          ideByteLengthByPath: keepVirtualRecord(s.ideByteLengthByPath),
+          ideConflictByPath: keepVirtualRecord(s.ideConflictByPath),
+          ideCandidateBackupByPath: keepVirtualRecord(s.ideCandidateBackupByPath),
+          ideFileErrorByPath: keepVirtualRecord(s.ideFileErrorByPath),
+          ideTruncatedByPath: keepVirtualRecord(s.ideTruncatedByPath),
+        }
       })
     },
 

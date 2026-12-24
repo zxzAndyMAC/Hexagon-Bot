@@ -2,10 +2,11 @@
 // Strictly renders daemon-issued NeedsYouEntry records; NEVER fabricates entries client-side.
 // Routes `requires_host_approval_receipt === true` through `hex_native_command({ frame })`
 // with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -58,12 +59,68 @@ export function NeedsYouView() {
   const resolveNeedsYou = useAppStore((s) => s.resolveNeedsYou)
   const resolveToolApproval = useAppStore((s) => s.resolveToolApproval)
   const refreshNeedsYou = useAppStore((s) => s.refreshNeedsYou)
+  const refreshRecoveryCheckpoints = useAppStore((s) => s.refreshRecoveryCheckpoints)
+  const refreshSessionSnapshot = useAppStore((s) => s.refreshSessionSnapshot)
+  const clearSessionInlineError = useAppStore((s) => s.clearSessionInlineError)
   const bots = useAppStore((s) => s.bots)
+  const projects = useAppStore((s) => s.projects)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const sessions = useAppStore((s) => s.sessions)
+  const snapshots = useAppStore((s) => s.snapshots)
   const highlightedNeedsYouId = useAppStore((s) => s.highlightedNeedsYouId)
 
   const [notesById, setNotesById] = useState<Record<string, string>>({})
   const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
   const [activeActionById, setActiveActionById] = useState<Record<string, string>>({})
+
+  useEffect(() => {
+    void refreshNeedsYou(null)
+  }, [refreshNeedsYou])
+
+  const localizeEntryTitle = (raw: string): string => {
+    if (raw === 'Tool permission') return t('needsYou.toolPermissionTitle')
+    if (raw === 'Recovery review') return t('needsYou.recoveryReviewTitle')
+    return raw
+  }
+
+  const localizeEntrySummary = (raw: string): string => {
+    if (raw === 'External write requires reconciliation') {
+      return t('needsYou.externalWriteReconciliationSummary')
+    }
+    return raw
+  }
+
+  const resolveWorkspaceBadge = (
+    scopeId: string | null | undefined,
+    entrySessionId?: string | null,
+  ): string | null => {
+    if (!scopeId) return null
+    const proj = projects.find(
+      (p) => p.workspace.kind !== 'unbound' && p.workspace.scope_id === scopeId,
+    )
+    if (proj && proj.workspace.kind !== 'unbound') {
+      return proj.display_name || readableWorkspaceName(proj.workspace, scopeId)
+    }
+    const bw = boundWorkspaces.find((w) => w.scope_id === scopeId)
+    if (bw) return readableWorkspaceName(bw, scopeId)
+    const sess = sessions.find(
+      (s) => s.workspace.kind !== 'unbound' && s.workspace.scope_id === scopeId,
+    )
+    if (sess && sess.workspace.kind !== 'unbound') {
+      return readableWorkspaceName(sess.workspace, scopeId)
+    }
+    const directSnapWs = entrySessionId ? snapshots[entrySessionId]?.summary.workspace : undefined
+    if (directSnapWs && directSnapWs.kind !== 'unbound' && directSnapWs.scope_id === scopeId) {
+      return readableWorkspaceName(directSnapWs, scopeId)
+    }
+    for (const snap of Object.values(snapshots)) {
+      const ws = snap.summary.workspace
+      if (ws.kind !== 'unbound' && ws.scope_id === scopeId) {
+        return readableWorkspaceName(ws, scopeId)
+      }
+    }
+    return null
+  }
 
   const toggleOption = (itemId: string, optionId: string, allowMultiple: boolean) => {
     setSelectedOptionsById((prev) => {
@@ -88,6 +145,11 @@ export function NeedsYouView() {
           delete next[entry.item_id]
           return next
         })
+        if (entry.detail.kind === 'recovery_checkpoint') {
+          clearSessionInlineError(entry.detail.entry.session_id, 'unknown_side_effect_in_flight')
+          void refreshRecoveryCheckpoints(false)
+          void refreshSessionSnapshot(entry.detail.entry.session_id)
+        }
       }
       // On 'cancelled' (`user_cancelled`), draft note and selection remain intact with zero red error banner.
     } finally {
@@ -167,6 +229,15 @@ export function NeedsYouView() {
               const botName = entry.bot_id
                 ? bots.find((b) => b.bot_id === entry.bot_id)?.display_name
                 : undefined
+              const entrySessionId =
+                entry.detail.kind === 'tool_approval'
+                  ? entry.detail.session_id
+                  : entry.detail.kind === 'recovery_checkpoint'
+                    ? entry.detail.entry.session_id
+                    : null
+              const workspaceBadge = resolveWorkspaceBadge(entry.workspace_scope_id, entrySessionId)
+              const displayTitle = localizeEntryTitle(entry.title)
+              const displaySummary = localizeEntrySummary(entry.summary)
               const noteVal = notesById[entry.item_id] ?? ''
               const selectedOpts = selectedOptionsById[entry.item_id] ?? []
 
@@ -178,7 +249,7 @@ export function NeedsYouView() {
                   data-needs-you-card={entry.item_id}
                   data-needs-you-highlighted={isHighlighted ? 'true' : undefined}
                   className={[
-                    'flex flex-col gap-3 p-4',
+                    'flex min-w-0 flex-col gap-3 overflow-hidden p-4',
                     isHighlighted ? 'ring-2 ring-[var(--orange)]' : '',
                     entry.severity === 'high'
                       ? 'border-l-2 border-l-[var(--red)]'
@@ -190,7 +261,7 @@ export function NeedsYouView() {
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h2 className="text-[14px] font-semibold text-ink">{entry.title}</h2>
+                        <h2 className="min-w-0 break-words text-[14px] font-semibold text-ink">{displayTitle}</h2>
                         <Badge variant="neutral">
                           <Dot
                             tone={
@@ -205,29 +276,37 @@ export function NeedsYouView() {
                             {t('needsYou.nativeAttestedBadge')}
                           </Badge>
                         )}
+                        {workspaceBadge && (
+                          <Badge variant="line" data-needs-you-workspace className="max-w-[240px]">
+                            <Icon name="folder" size={11} className="shrink-0" />
+                            <span className="truncate">{workspaceBadge}</span>
+                          </Badge>
+                        )}
                         {botName && <span className="hx-role-pill">{botName}</span>}
                       </div>
-                      <p className="mt-1 text-[12.5px] leading-relaxed text-ink-2">{entry.summary}</p>
+                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-[12.5px] leading-relaxed text-ink-2">
+                        {displaySummary}
+                      </p>
                     </div>
                   </div>
 
                   {/* Typed Detail Surface */}
                   {entry.detail.kind === 'hook_approval' && (
-                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] ring-1 ring-line-soft">
+                    <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] ring-1 ring-line-soft">
                       <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-ink-2">
-                        <span>
+                        <span className="min-w-0 break-all">
                           {entry.detail.summary.action.kind === 'push'
                             ? `git push ${entry.detail.summary.action.remote}`
                             : entry.detail.summary.action.setup_label}
                         </span>
-                        <span className="text-ink-3" title={entry.detail.summary.combined_digest}>
+                        <span className="min-w-0 break-all text-ink-3" title={entry.detail.summary.combined_digest}>
                           SHA-256: {entry.detail.summary.combined_digest.slice(0, 16)}…
                         </span>
                       </div>
                       {entry.detail.summary.hooks.length > 0 && (
                         <ul className="mt-2 space-y-1 text-[11.5px] text-ink-2">
                           {entry.detail.summary.hooks.map((h) => (
-                            <li key={h.identity.sha256} className="font-mono">
+                            <li key={h.identity.sha256} className="min-w-0 break-all font-mono">
                               • {h.relative_label} ({h.identity.sha256.slice(0, 12)}…)
                             </li>
                           ))}
@@ -237,21 +316,23 @@ export function NeedsYouView() {
                   )}
 
                   {entry.detail.kind === 'recovery_checkpoint' && (
-                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
-                      <div>{entry.detail.entry.summary}</div>
+                    <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
+                      <div className="min-w-0 break-words [overflow-wrap:anywhere]">
+                        {localizeEntrySummary(entry.detail.entry.summary)}
+                      </div>
                       {entry.detail.entry.has_unknown_external_write && (
                         <div className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-orange-ink">
-                          <Icon name="warn" size={12} />
-                          {t('needsYou.unknownExternalWriteWarn')}
+                          <Icon name="warn" size={12} className="shrink-0" />
+                          <span className="min-w-0 break-words">{t('needsYou.unknownExternalWriteWarn')}</span>
                         </div>
                       )}
                     </div>
                   )}
 
                   {entry.detail.kind === 'look_around_suggestion' && (
-                    <div className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
-                      <div className="font-medium text-ink">{entry.detail.suggestion.title}</div>
-                      <p className="mt-1 text-ink-2">{entry.detail.suggestion.evidence_summary}</p>
+                    <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
+                      <div className="min-w-0 break-words font-medium text-ink">{entry.detail.suggestion.title}</div>
+                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-ink-2">{entry.detail.suggestion.evidence_summary}</p>
                     </div>
                   )}
 
@@ -283,13 +364,13 @@ export function NeedsYouView() {
                   {entry.detail.kind === 'tool_approval' && (
                     <div
                       data-needs-you-tool-approval={entry.detail.approval_id}
-                      className="rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                      className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11.5px]">
-                        <span className="font-semibold text-ink">{entry.detail.tool_name}</span>
+                        <span className="min-w-0 break-all font-semibold text-ink">{entry.detail.tool_name}</span>
                         <Badge variant="line">{entry.detail.tier.toUpperCase()}</Badge>
                       </div>
-                      <div className="mt-1 truncate font-mono text-[11px] text-ink-3" title={entry.detail.target}>
+                      <div className="mt-1 min-w-0 break-all font-mono text-[11px] text-ink-3" title={entry.detail.target}>
                         {entry.detail.target}
                       </div>
                     </div>

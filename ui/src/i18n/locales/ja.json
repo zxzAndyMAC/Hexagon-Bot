@@ -282,8 +282,10 @@
       "actionPickWorkspace": "ローカルフォルダを選択",
       "transientTitle": "{{model}} が一時的に応答していません",
       "transientDesc": "しばらく待ってから再試行するか、別の利用可能なエンジンに切り替えてください。",
-      "actionSwitchEngine": "エンジンを切替"
-    }
+      "actionSwitchEngine": "エンジンを切替",
+      "actionOpenProviders": "モデルプロバイダー"
+    },
+    "messageTooLargeNotice": "メッセージサイズは {{size}} で、上限の {{max}} を超えています。内容を短くするか分割して送信してください。"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "キーボードショートカット",
     "tabPermissions": "権限とプライバシー",
     "unlimitedPlaceholder": "無制限",
-    "tabStorage": "ストレージとメモリ"
+    "tabStorage": "ストレージとメモリ",
+    "nativeExecModeTitle": "ローカルエンジン実行モード",
+    "nativeExecModeSubtitle": "サインイン済みのローカル CLI エンジンの直接実行を許可するか、明示設定された HTTP モデルプロバイダーのみに制限するかを選択します。",
+    "nativeExecModeDirectTitle": "ローカルログイン直結（推奨）",
+    "nativeExecModeDirectDesc": "サインイン済みのローカル CLI エンジンの直接実行を許可します。",
+    "nativeExecModeSandboxTitle": "ゼロネット隔離サンドボックス（厳格）",
+    "nativeExecModeSandboxDesc": "ローカル CLI の直接実行を無効化し、明示設定された HTTP モデルプロバイダーのみを使用します。"
   },
   "debugLogs": {
     "title": "デバッグログ（Debug Mode）",
@@ -961,7 +969,9 @@
     "errorRollback": "起動に失敗し v{{version}} へ安全にロールバックしました。",
     "downloadAgain": "再ダウンロード",
     "exportDiagnostics": "診断を書き出す",
-    "technicalDetails": "技術詳細"
+    "technicalDetails": "技術詳細",
+    "allUpToDateToast": "すべてのエンジンは最新です。",
+    "checkedAtShort": "確認済み · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "メインの作業チェックアウトは保護されているため回収できません。管理されたワークツリーブランチを選択してください。",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "デスクトップアプリとローカルサービスのバージョンが一致しません。Hexagon を再起動してください。",
     "invalidFrame": "ローカルサービスから無効なメッセージを受信しました。もう一度お試しください。",
     "unsupported": "現在のモードではこの操作はサポートされていません。",
-    "internal": "リクエストの処理中に問題が発生しました。もう一度お試しください。"
+    "internal": "リクエストの処理中に問題が発生しました。もう一度お試しください。",
+    "validationFailedHint": "メッセージ本文は 64 KiB 以内、テキスト添付は 256 KiB 以内であることを確認して再試行してください。",
+    "noReadyHiringEngineTitle": "採用に利用できる準備完了エンジンがありません",
+    "noReadyHiringEngineDesc": "「エンジンと使用量」でローカル CLI エンジンにサインインするか、設定で HTTP モデルプロバイダーを構成してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1006,7 +1019,8 @@
     "directPickTooltip": "ファイルを添付（文書 ≤10 MiB、画像 ≤20 MiB；Shift+クリックでフォルダ）",
     "rejectedSingle": "添付ファイルをスキップしました（{{code}}）",
     "sessionRequired": "ファイルを添付する前にセッションを選択または作成してください",
-    "stagingInProgress": "添付ファイルをステージング中…"
+    "stagingInProgress": "添付ファイルをステージング中…",
+    "textFileTooLargeNotice": "{{name}}（{{size}}）をスキップしました：テキスト・コード添付の上限は {{max}} です。"
   },
   "autonomy": {
     "title": "自律レベル",
@@ -1185,7 +1199,10 @@
       "high": "高",
       "medium": "中",
       "low": "低"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} メンバー · 個別設定",
+    "memberRoutesTitle": "メンバーのエンジン設定",
+    "manageGroupRoutes": "設定する"
   },
   "ide": {
     "conflictNotice": "ファイルがディスク上で変更されました。編集内容は保持されています。再読み込みするか再保存してください。",
@@ -1252,7 +1269,10 @@
       "info": "情報",
       "medium": "注意",
       "high": "重要"
-    }
+    },
+    "toolPermissionTitle": "ツール権限の承認",
+    "recoveryReviewTitle": "中断リカバリの確認",
+    "externalWriteReconciliationSummary": "外部書き込みの結果について手動確認とロック解除が必要です"
   },
   "permission": {
     "title": "セッション権限モード",

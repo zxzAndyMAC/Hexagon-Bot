@@ -1114,6 +1114,11 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
 
   it('P0-3: supports ↑/↓/Enter/Tab/Esc in @ and # popovers without submitting, guides unbound # to bind directory (zero DEMO_PATHS), and removes fake context % and duplicate bottom icons', async () => {
     const el = await mountApp()
+    // D77-5: @ mentions are scoped strictly to active group members in group chat (or the active bot in direct chat);
+    // open an unbound group session so multi-member ArrowDown/Enter @ navigation and unbound # path guide are both exercised.
+    await act(async () => {
+      await useAppStore.getState().createNewSession({ kind: 'group_chat', group_id: 'group-core' }, { kind: 'unbound' })
+    })
     const cmdSpy = vi.spyOn(demo, 'command')
     const textarea = el.querySelector<HTMLTextAreaElement>('[data-composer-input]')!
 
@@ -1138,6 +1143,11 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     expect(el.querySelector('[data-slot="mention-popover"]')).toBeNull()
     expect(textarea.value).toContain('@Builder ')
     expect(cmdSpy.mock.calls.some(([arg]) => arg.op === 'send_message')).toBe(false)
+
+    // Switch back to the default unbound direct session for # unbound workspace checks
+    await act(async () => {
+      await useAppStore.getState().selectSession('sess-welcome')
+    })
 
     // 2. Type "#" on unbound workspace -> zero hardcoded DEMO_PATHS, shows bind-directory guide; Esc closes ONLY popover without clearing draft
     await act(async () => {

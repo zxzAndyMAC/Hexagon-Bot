@@ -7,7 +7,7 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Bell, Download, Keyboard, Monitor, Moon, Shield, Sun, Terminal } from 'lucide-react'
-import type { AutonomyTier, SendShortcutMode } from '@hexagon/protocol-ts'
+import type { AutonomyTier, NativeExecutionMode, SendShortcutMode } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { ACTIONS, bindingFor, formatBinding } from '@/keymap'
 import { LOCALE_LABELS, SUPPORTED, setLang, type Locale } from '@/i18n'
@@ -94,6 +94,8 @@ export function GeneralSettingsTab() {
 
   const normalizedTheme = themePref === 'night' ? 'dark' : themePref
   const autonomyLevel: AutonomyTier = appSettings.default_autonomy_tier ?? 'l1'
+  const nativeExecMode: NativeExecutionMode =
+    appSettings.native_execution_mode ?? 'tier2_local_login_direct'
   const sendMode: SendShortcutMode = appSettings.send_shortcut_mode ?? 'enter'
 
   const handleSaveGuardrails = async () => {
@@ -187,6 +189,35 @@ export function GeneralSettingsTab() {
               compact
             />
           ))}
+        </div>
+      </section>
+
+      {/* D77-6 Explicit Tier 2 / Tier 1 Local Engine Execution Mode Toggle */}
+      <section
+        data-slot="native-execution-mode-section"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
+      >
+        <div>
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('settings.nativeExecModeTitle')}</h3>
+          <p className="mt-0.5 text-[11.5px] text-ink-2">{t('settings.nativeExecModeSubtitle')}</p>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <SelectableOptionCard
+            compact
+            selected={nativeExecMode === 'tier2_local_login_direct'}
+            onClick={() => void updateAppSettings({ native_execution_mode: 'tier2_local_login_direct' })}
+            title={t('settings.nativeExecModeDirectTitle')}
+            description={t('settings.nativeExecModeDirectDesc')}
+            data-native-exec-mode="tier2_local_login_direct"
+          />
+          <SelectableOptionCard
+            compact
+            selected={nativeExecMode === 'tier1_zero_net_relay'}
+            onClick={() => void updateAppSettings({ native_execution_mode: 'tier1_zero_net_relay' })}
+            title={t('settings.nativeExecModeSandboxTitle')}
+            description={t('settings.nativeExecModeSandboxDesc')}
+            data-native-exec-mode="tier1_zero_net_relay"
+          />
         </div>
       </section>
 

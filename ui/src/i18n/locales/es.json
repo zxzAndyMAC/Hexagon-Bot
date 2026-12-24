@@ -282,8 +282,10 @@
       "actionPickWorkspace": "Elegir carpeta local",
       "transientTitle": "{{model}} no responde temporalmente",
       "transientDesc": "Vuelve a intentarlo en unos segundos o cambia a otro motor disponible.",
-      "actionSwitchEngine": "Cambiar motor"
-    }
+      "actionSwitchEngine": "Cambiar motor",
+      "actionOpenProviders": "Proveedores de modelos"
+    },
+    "messageTooLargeNotice": "El mensaje ocupa {{size}} y supera el límite de {{max}}. Acorta el texto o divídelo en mensajes más pequeños."
   },
   "bots": {
     "composePlaceholder": "Describe en una frase el Bot o grupo que deseas crear…",
@@ -700,7 +702,13 @@
     "shortcutsTitle": "Atajos de teclado",
     "tabPermissions": "Permisos y privacidad",
     "unlimitedPlaceholder": "Sin límite",
-    "tabStorage": "Almacenamiento"
+    "tabStorage": "Almacenamiento",
+    "nativeExecModeTitle": "Modo de ejecución de motores locales",
+    "nativeExecModeSubtitle": "Elige si los motores CLI locales con sesión iniciada pueden ejecutarse directamente o restringirse solo a proveedores de modelos HTTP configurados.",
+    "nativeExecModeDirectTitle": "Inicio local directo (Recomendado)",
+    "nativeExecModeDirectDesc": "Permite que los motores CLI locales con sesión iniciada se ejecuten directamente.",
+    "nativeExecModeSandboxTitle": "Entorno aislado sin red (Estricto)",
+    "nativeExecModeSandboxDesc": "Desactiva la ejecución directa de CLI locales y usa únicamente proveedores de modelos HTTP configurados explícitamente."
   },
   "debugLogs": {
     "title": "Registros de depuración",
@@ -961,7 +969,9 @@
     "errorRollback": "Error al iniciar; revertido de forma segura a v{{version}}.",
     "downloadAgain": "Descargar de nuevo",
     "exportDiagnostics": "Exportar diagnóstico",
-    "technicalDetails": "Detalles técnicos"
+    "technicalDetails": "Detalles técnicos",
+    "allUpToDateToast": "Todos los motores están actualizados.",
+    "checkedAtShort": "Comprobado · {{time}}"
   },
   "errors": {
     "sharedCheckoutProtected": "Esta copia de trabajo principal está protegida y no puede reclamarse. Selecciona una rama de árbol gestionado.",
@@ -994,7 +1004,10 @@
     "protocolVersionMismatch": "Las versiones de la aplicación y del servicio local no coinciden. Reinicia Hexagon.",
     "invalidFrame": "Se recibió un mensaje no válido del servicio local. Inténtalo de nuevo.",
     "unsupported": "Esta operación no es compatible en el modo actual.",
-    "internal": "Ocurrió un problema al completar esta solicitud. Inténtalo de nuevo."
+    "internal": "Ocurrió un problema al completar esta solicitud. Inténtalo de nuevo.",
+    "validationFailedHint": "Comprueba que el texto del mensaje no supere 64 KiB y que los adjuntos de texto no superen 256 KiB, y vuelve a intentarlo.",
+    "noReadyHiringEngineTitle": "No hay un motor listo disponible para contratación",
+    "noReadyHiringEngineDesc": "Inicia sesión en un motor CLI local en Motores y uso o configura un proveedor de modelos HTTP en Ajustes."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",
@@ -1006,7 +1019,8 @@
     "directPickTooltip": "Adjuntar archivos (≤10 MiB docs, ≤20 MiB imágenes; Shift+clic para carpeta)",
     "rejectedSingle": "Adjunto omitido ({{code}})",
     "sessionRequired": "Selecciona o crea una sesión antes de adjuntar archivos",
-    "stagingInProgress": "Preparando adjuntos…"
+    "stagingInProgress": "Preparando adjuntos…",
+    "textFileTooLargeNotice": "Se omitió {{name}} ({{size}}): los adjuntos de texto y código deben medir {{max}} o menos."
   },
   "autonomy": {
     "title": "Nivel de autonomía",
@@ -1185,7 +1199,10 @@
       "high": "Alta",
       "medium": "Media",
       "low": "Baja"
-    }
+    },
+    "perBotRoutesCapsule": "{{count}} miembros · rutas propias",
+    "memberRoutesTitle": "Rutas de motor por miembro",
+    "manageGroupRoutes": "Configurar"
   },
   "ide": {
     "conflictNotice": "El archivo cambió en disco. Tus ediciones locales se conservaron — recarga o guarda de nuevo.",
@@ -1252,7 +1269,10 @@
       "info": "Info",
       "medium": "Atención",
       "high": "Urgente"
-    }
+    },
+    "toolPermissionTitle": "Permiso de herramienta",
+    "recoveryReviewTitle": "Revisión de recuperación",
+    "externalWriteReconciliationSummary": "Una escritura externa requiere verificación manual"
   },
   "permission": {
     "title": "Modo de permisos",
