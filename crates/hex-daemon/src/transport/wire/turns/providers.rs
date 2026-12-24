@@ -100,6 +100,12 @@ struct Policy {
     routes: std::sync::RwLock<Vec<Arc<Route>>>,
     vault: Option<Arc<crate::platform::Vault<crate::platform::LocalStore>>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InternalRoutePolicy {
+    HttpOnly,
+    PreferHttpAllowTier2Native,
+}
+
 #[derive(Clone, Default)]
 pub(in crate::transport) struct Providers(Option<Arc<Policy>>);
 impl Providers {
@@ -165,6 +171,24 @@ impl Providers {
             evidence: Default::default(),
         }))))
     }
+    #[cfg(test)]
+    pub(in crate::transport::wire) fn with_test_routes(
+        key: [u8; 32],
+        next: Vec<Arc<Route>>,
+    ) -> Result<Self> {
+        let p = Self::load(key, Some(b"[]"))?;
+        {
+            let mut routes =
+                p.0.as_ref()
+                    .ok_or(Error::Denied)?
+                    .routes
+                    .write()
+                    .map_err(|_| Error::Denied)?;
+            *routes = next;
+        }
+        Ok(p)
+    }
+
     pub(in crate::transport) fn all(&self) -> Vec<Arc<Route>> {
         self.0
             .as_ref()
@@ -181,25 +205,51 @@ impl Providers {
             .find(|r| r.id == *id)
             .cloned()
     }
-    /// Returns true iff at least one direct HTTP LLM route is ready for hiring/voice utility turns.
-    pub(in crate::transport::wire) fn has_ready_candidate_route(&self) -> bool {
-        self.pick_candidate_route(None).is_some()
-    }
-    /// Selects a ready direct HTTP LLM route (honoring `preferred` when specified and ready).
-    pub(in crate::transport::wire) fn pick_candidate_route(
+    /// Unified internal AI route selector.
+    /// - `HttpOnly`: strictly selects a ready DirectLlm HTTP route (never native, never offline demo).
+    /// - `PreferHttpAllowTier2Native`: prefers a ready HTTP route; when none exists, deterministically
+    ///   falls back to an authenticated Tier 2 Direct Native route (`Codex`/`Claude`/`Gemini`/`Agy`).
+    pub(crate) fn pick_internal_route(
         &self,
         preferred: Option<&BackendId>,
+        policy: InternalRoutePolicy,
     ) -> Option<Arc<Route>> {
-        let ready = |r: &Arc<Route>| {
+        let http_ready = |r: &Arc<Route>| {
             r.native().is_none()
                 && self.valid_now(&r.id).is_ok()
                 && (r.local_service()
                     || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
         };
+        let tier2_native_ready = |r: &Arc<Route>| r.is_tier2_direct_native_ready();
         if let Some(pref) = preferred {
-            return self.route(pref).filter(ready);
+            return self.route(pref).filter(|r| match policy {
+                InternalRoutePolicy::HttpOnly => http_ready(r),
+                InternalRoutePolicy::PreferHttpAllowTier2Native => {
+                    http_ready(r) || tier2_native_ready(r)
+                }
+            });
         }
-        self.all().into_iter().find(ready)
+        let all = self.all();
+        if let Some(http) = all.iter().find(|r| http_ready(r)).cloned() {
+            return Some(http);
+        }
+        if policy != InternalRoutePolicy::PreferHttpAllowTier2Native {
+            return None;
+        }
+        let priority = |agent: Option<Agent>| match agent {
+            Some(Agent::Codex) => 0u8,
+            Some(Agent::Claude) => 1,
+            Some(Agent::Gemini) => 2,
+            Some(Agent::Agy) => 3,
+            _ => 255,
+        };
+        let mut natives: Vec<Arc<Route>> = all.into_iter().filter(tier2_native_ready).collect();
+        natives.sort_by(|a, b| {
+            priority(a.native())
+                .cmp(&priority(b.native()))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        natives.into_iter().next()
     }
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
@@ -423,13 +473,30 @@ impl Route {
     }
     pub(super) fn draft_source(&self) -> Result<hex_agent::live::DraftSource> {
         use hex_agent::live::DraftSource;
-        match self.binding {
+        match &self.binding {
             Binding::Service(_, _, None, _) | Binding::Loopback(..) => Ok(DraftSource::Fixture),
             Binding::Service(_, _, Some(_), _) | Binding::Https(..) => {
                 Ok(DraftSource::Https(self.api))
             }
+            Binding::Native(p, _) if self.is_tier2_direct_native_ready() => Ok(match p.agent {
+                Agent::Agy => DraftSource::Agy,
+                _ => DraftSource::Codex,
+            }),
             Binding::Native(..) => Err(Error::Denied),
         }
+    }
+    pub(in crate::transport::wire) fn is_tier2_direct_native_ready(&self) -> bool {
+        matches!(
+            self.native(),
+            Some(Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy)
+        ) && self.live_probe().is_some_and(|live| {
+            live.direct()
+                && live.current()
+                && live.report.auth == crate::platform::Auth::Authenticated
+                && live.installation.in_controlled_root()
+                && live.installation.trust_tier() != crate::platform::TrustTier::UserLocalUnsigned
+                && live.installation.current_identity()
+        })
     }
     pub(in crate::transport) fn native(&self) -> Option<Agent> {
         if let Binding::Native(p, _) = &self.binding {
@@ -777,6 +844,145 @@ mod tests {
         assert_eq!(r.status().0, AuthState::Unknown);
         assert!(r.service_access().is_err());
         assert_eq!(r.readiness()?.1, hex_agent::Ready::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn pick_internal_route_honors_http_only_and_tier1_isolation() -> Result<()> {
+        use crate::platform::{
+            Auth as PlatformAuth, Protocol as PlatformProtocol,
+            probe::{ProbeReport, cache_epoch},
+            probe_cache::Live,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d77-prov-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin_dir = home.join(".local/bin");
+        for dir in [&home, &home.join(".local"), &bin_dir] {
+            std::fs::create_dir_all(dir)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let codex_bin = bin_dir.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+        let id = Uuid::now_v7();
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let make_native = |tier2: bool| -> Result<Arc<Route>> {
+            let report = ProbeReport {
+                legacy_codex: false,
+                version: Some("0.177.4".into()),
+                auth: PlatformAuth::Authenticated,
+                protocol: PlatformProtocol::Cli,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                observed: Instant::now(),
+            };
+            let mut live = Live::new(inst.clone(), report, cache_epoch());
+            if tier2 {
+                live.execution =
+                    Some(crate::platform::direct_launch::Execution { home: home.clone() });
+            }
+            let live = Arc::new(live);
+            let ev = live.clone();
+            let pin = inst.pin();
+            let profile = NativeProfile {
+                approved_version: "0.177.4".into(),
+                probe: Arc::new(move || {
+                    require(ev.current())?;
+                    Ok(NativeEvidence {
+                        pin,
+                        version: "0.177.4".into(),
+                        observed: ev.observed()?,
+                        auth: hex_agent::Auth::Authenticated,
+                        session_ready: hex_agent::Ready::Ready,
+                        protocol: core::ProtocolAxis::Cli,
+                    })
+                }),
+                id,
+                agent: Agent::Codex,
+                pin,
+            };
+            let dyn_spec = DynamicNative {
+                live,
+                canonical_path: inst.path().to_path_buf(),
+                binary_sha256: inst.binary_sha256(),
+                verified_node: None,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                home: Some(home.clone()),
+            };
+            Ok(Arc::new(Route::native_dynamic(profile, dyn_spec)?))
+        };
+
+        // Tier 1 (!live.direct()): NEVER selected by either policy (INV-TIER1)!
+        let providers = Providers::load([7u8; 32], Some(b"[]"))?;
+        let tier1_route = make_native(false)?;
+        {
+            let mut routes = providers
+                .0
+                .as_ref()
+                .ok_or(Error::Denied)?
+                .routes
+                .write()
+                .map_err(|_| Error::Denied)?;
+            routes.clear();
+            routes.push(tier1_route.clone());
+        }
+        assert!(
+            providers
+                .pick_internal_route(None, InternalRoutePolicy::HttpOnly)
+                .is_none()
+        );
+        assert!(
+            providers
+                .pick_internal_route(None, InternalRoutePolicy::PreferHttpAllowTier2Native)
+                .is_none(),
+            "INV-TIER1: Tier 1 native route MUST NOT be selected for internal AI"
+        );
+        assert!(
+            providers
+                .pick_internal_route(
+                    Some(&tier1_route.id),
+                    InternalRoutePolicy::PreferHttpAllowTier2Native
+                )
+                .is_none()
+        );
+
+        // Tier 2 (live.direct() && Auth::Authenticated): HttpOnly still rejects, PreferHttpAllowTier2Native selects!
+        let tier2_route = make_native(true)?;
+        {
+            let mut routes = providers
+                .0
+                .as_ref()
+                .ok_or(Error::Denied)?
+                .routes
+                .write()
+                .map_err(|_| Error::Denied)?;
+            routes.clear();
+            routes.push(tier2_route.clone());
+        }
+        assert!(
+            providers
+                .pick_internal_route(None, InternalRoutePolicy::HttpOnly)
+                .is_none(),
+            "HttpOnly (Guardian/SmartRoute) MUST reject Tier 2 native"
+        );
+        let picked = providers
+            .pick_internal_route(None, InternalRoutePolicy::PreferHttpAllowTier2Native)
+            .ok_or(Error::Denied)?;
+        assert_eq!(picked.id, tier2_route.id);
         Ok(())
     }
 }

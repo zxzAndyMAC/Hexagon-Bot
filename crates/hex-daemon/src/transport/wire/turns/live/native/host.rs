@@ -384,7 +384,10 @@ impl NativeHost for NativeRun {
             .store
             .db
             .write(move |db| checkpoint.register(db, resume.as_deref()))
-            .map_err(|_| Denied)?;
+            .map_err(|err| match err {
+                Error::OutcomeUnknown => agent::AgentError::UnknownWrite,
+                _ => Denied,
+            })?;
         self.registered.store(true, Ordering::Release);
         Ok(())
     }
@@ -509,6 +512,11 @@ impl NativeHost for NativeRun {
 
     fn consume(&self, receipt: NativeReceipt) -> agent::Result<()> {
         self.commit_operation(receipt).map_err(|_| Denied)
+    }
+
+    fn set_unresolved_direct_effects(&self, unresolved: bool) {
+        self.unresolved_direct_effect
+            .store(unresolved, Ordering::Release);
     }
 
     fn finish(&self, _: &NativeBinding, exit: Option<GroupExit>, unresolved: bool) {

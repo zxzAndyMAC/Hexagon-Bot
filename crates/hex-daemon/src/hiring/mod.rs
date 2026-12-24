@@ -97,7 +97,7 @@ pub(crate) fn backend_unavailable_error() -> Error {
     Error::Protocol(Box::new(
         ProtocolError::new(
             ErrorCode::BackendUnavailable,
-            "No ready LLM engine route available for hiring",
+            "No ready AI engine is available. Sign in to a local CLI engine in Engine Center or configure a Model Provider to continue.",
         )
         .with_recovery_action(ErrorRecoveryAction::OpenEngineCenter { backend_id: None }),
     ))

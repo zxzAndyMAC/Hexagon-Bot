@@ -85,6 +85,7 @@ struct NativeRun {
     active: Arc<AtomicBool>,
     tools_confirmed: AtomicBool,
     effect_dispatched: AtomicBool,
+    unresolved_direct_effect: AtomicBool,
     group_confirmed: AtomicBool,
     clean: AtomicBool,
     prompt: core::ContentDigest,
@@ -112,7 +113,7 @@ impl Host {
         let route = &plan.route;
         let rights = plan.rights.clone();
         require(
-            self.lane.resources.items.is_empty()
+            self.lane.resources.image_count() == 0
                 && self.lane.utility.is_none()
                 && self.lane.draft.is_none(),
         )?;
@@ -233,7 +234,10 @@ impl Host {
         let session = runtime
             .open(self, driver, spec, attr)
             .map_err(|_| Error::Denied)?;
-        let Transport::Native(install) = self.bind_dispatch(&fence).map_err(|_| Error::Denied)?
+        let Transport::Native(install) = self.bind_dispatch(&fence).map_err(|err| match err {
+            agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
+            _ => Error::Denied,
+        })?
         else {
             return Err(Error::Denied);
         };
@@ -245,7 +249,10 @@ impl Host {
             .mint_run_ref(self.run, core::ExecutionHostId::local_host());
         let first = self
             .take(&run, &fence)
-            .map_err(|_| Error::Denied)?
+            .map_err(|err| match err {
+                agent::AgentError::UnknownWrite => Error::OutcomeUnknown,
+                _ => Error::Denied,
+            })?
             .ok_or(Error::Denied)?;
         let prompt_digest = payload.turn_digest();
         let prompt_text = payload.user_message;
@@ -272,6 +279,7 @@ impl Host {
             generation: u128::from_be_bytes(*self.run.as_bytes()),
             tools_confirmed: AtomicBool::new(false),
             effect_dispatched: AtomicBool::new(false),
+            unresolved_direct_effect: AtomicBool::new(false),
             group_confirmed: AtomicBool::new(false),
             registered: AtomicBool::new(false),
             active: Arc::default(),
@@ -313,16 +321,29 @@ impl Host {
         }
         if bridge.registered.load(Ordering::Acquire) && !bridge.clean.load(Ordering::Acquire) {
             self.coalescer.close();
-            if !bridge.effect_dispatched.load(Ordering::Acquire)
+            if !bridge.unresolved_direct_effect.load(Ordering::Acquire)
                 && bridge.group_confirmed.load(Ordering::Acquire)
             {
                 let checkpoint = bridge.checkpoint.clone();
-                let _ = self
-                    .rt
-                    .store
-                    .db
-                    .write(move |db| checkpoint.settle(db, None));
-                self.finish_turn_shadow_checkpoint(true, "native_zero_effect_quiesced")?;
+                let turn = self.lane.active.turn_id.clone();
+                let session_id = self.lane.active.session_id.clone();
+                let _ = self.rt.store.db.write(move |db| {
+                    let _ = checkpoint.settle(db, None);
+                    let settled =
+                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
+                    if !settled.is_empty()
+                        && let Ok(active) = Active::get(db, &turn)
+                    {
+                        active.publish_tools_batch(db, settled, Some(String::new()))?;
+                    }
+                    Ok(())
+                });
+                let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
+                    "native_effects_settled_quiesced"
+                } else {
+                    "native_zero_effect_quiesced"
+                };
+                self.finish_turn_shadow_checkpoint(true, shadow_reason)?;
                 return Err(result
                     .err()
                     .unwrap_or(Error::Rpc(ErrorCode::BackendUnavailable)));
@@ -330,29 +351,18 @@ impl Host {
             self.unknown_side_effect.store(true, Ordering::Release);
             if !self.token.is_cancelled() {
                 let turn = self.lane.active.turn_id.clone();
-                let reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
+                let reason = if bridge.unresolved_direct_effect.load(Ordering::Acquire)
+                    || bridge.effect_dispatched.load(Ordering::Acquire)
+                {
                     "Unverified native write/command outcome — read-only reconciliation required"
                 } else {
                     "Native process group cleanup unconfirmed — read-only reconciliation required"
                 };
-                let _ = self.rt.store.db.write(move |db| {
-                    let mut active = Active::get(db, &turn)?;
-                    if !active.preserve_terminal(db)? {
-                        let card = ToolReceiptSummary {
-                            call_id: format!("native-unknown-{}", turn.as_str()),
-                            tool_name: "native".into(),
-                            tier: ToolExecutionTier::WriteOrCommandCard,
-                            status: ToolExecutionStatus::OutcomeUnknown,
-                            summary: reason.into(),
-                            digest: None,
-                            affected_target: None,
-                            payload: None,
-                        };
-                        active.publish_tool(db, card, Some(String::new()))?;
-                        active.pause_unknown(db)?;
-                    }
-                    Ok(())
-                });
+                let _ = self
+                    .rt
+                    .store
+                    .db
+                    .write(move |db| persist_unknown_side_effect_review(db, &turn, reason));
                 self.rt.changes.notify();
             }
             self.token.cancel();
@@ -361,10 +371,28 @@ impl Host {
         let reply = match result {
             Err(err) if bridge.clean.load(Ordering::Acquire) => {
                 let checkpoint = bridge.checkpoint.clone();
-                self.rt
-                    .store
-                    .db
-                    .write(move |db| checkpoint.settle(db, None))?;
+                let registered = bridge.registered.load(Ordering::Acquire);
+                let turn = self.lane.active.turn_id.clone();
+                let session_id = self.lane.active.session_id.clone();
+                self.rt.store.db.write(move |db| {
+                    if registered {
+                        checkpoint.settle(db, None)?;
+                    }
+                    let settled =
+                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
+                    if !settled.is_empty()
+                        && let Ok(active) = Active::get(db, &turn)
+                    {
+                        active.publish_tools_batch(db, settled, Some(String::new()))?;
+                    }
+                    Ok(())
+                })?;
+                let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
+                    "native_effects_settled_quiesced"
+                } else {
+                    "native_zero_effect_quiesced"
+                };
+                self.finish_turn_shadow_checkpoint(true, shadow_reason)?;
                 return Err(err);
             }
             other => other?,
@@ -476,6 +504,40 @@ impl Host {
                 content: diff.to_owned(),
             });
         }
+        for (idx, item) in self.lane.resources.items.iter().enumerate() {
+            let raw_name = self.lane.resources.item_name(idx).unwrap_or("attachment");
+            let safe_name = sanitize_attachment_name(raw_name);
+            match item {
+                agent::Attachment::Text(doc) => {
+                    self.redactor
+                        .inspect_workspace_source(doc)
+                        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+                    input.untrusted_fragments.push(core::UntrustedFragment {
+                        label: format!("attached_file:{safe_name}"),
+                        content: format!(
+                            "<attached_file name=\"{safe_name}\">\n{doc}\n</attached_file>"
+                        ),
+                    });
+                }
+                agent::Attachment::Folder { entries, truncated } => {
+                    for entry in entries {
+                        self.redactor
+                            .inspect(entry)
+                            .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+                    }
+                    input.untrusted_fragments.push(core::UntrustedFragment {
+                        label: format!("attached_folder:{safe_name}"),
+                        content: format!(
+                            "<attached_folder name=\"{safe_name}\" truncated=\"{truncated}\">\n{}\n</attached_folder>",
+                            entries.join("\n")
+                        ),
+                    });
+                }
+                agent::Attachment::Image { .. } | agent::Attachment::StagedImage { .. } => {
+                    return Err(Error::Rpc(ErrorCode::Unsupported));
+                }
+            }
+        }
         let sid = self.lane.active.session_id.clone();
         let bid = self.lane.active.summary.bot_id.clone();
         let through = self.through.get();
@@ -509,6 +571,20 @@ impl Host {
             _ => Error::Denied,
         })?;
         Ok(payload)
+    }
+}
+
+fn sanitize_attachment_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | '<' | '>' | '&'))
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "attachment".into()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -628,7 +704,7 @@ impl NativeRun {
             agent::AgentError::InvalidFrame => Error::Rpc(ErrorCode::InvalidFrame),
             agent::AgentError::Stale => Error::Stale,
             agent::AgentError::UnknownWrite => {
-                if !self.effect_dispatched.load(Ordering::Acquire)
+                if !self.unresolved_direct_effect.load(Ordering::Acquire)
                     && self.group_confirmed.load(Ordering::Acquire)
                 {
                     if self.parent.is_cancelled() {

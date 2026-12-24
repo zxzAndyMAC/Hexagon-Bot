@@ -242,7 +242,7 @@ impl Drop for DiscoveryCache {
     fn drop(&mut self) {
         self.interrupt.store(true, Ordering::Release);
         for proof in self.live.values() {
-            proof.retire();
+            proof.revoke_direct();
         }
     }
 }
@@ -311,6 +311,42 @@ fn project_descriptors(report: &probe::ProbeReport) -> (Vec<String>, Vec<ModelDe
     (ids, descriptors)
 }
 
+const OPENCODE_DRIVER_PLANNED_DETAIL: &str = "Native execution driver not yet enabled (planned)";
+
+fn apply_driver_support_projection(b: &mut AgentBackendStatus) {
+    if b.display_name == Agent::OpenCode.binary() {
+        b.orthogonal.protocol = ProtocolState::Incompatible {
+            detail: OPENCODE_DRIVER_PLANNED_DETAIL.into(),
+        };
+        b.capabilities.streaming = false;
+        b.capabilities.cancel_inflight = false;
+        b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+    }
+}
+
+fn should_retain_tier2_route_on_transient_unknown(
+    existing_route: Option<&Arc<turns::providers::Route>>,
+    new_live: Option<&Live>,
+) -> bool {
+    let Some(next) = new_live else {
+        return false;
+    };
+    if next.report.auth != platform::Auth::Unknown
+        || !next.direct()
+        || !next.installation.current_identity()
+    {
+        return false;
+    }
+    let Some(old) = existing_route.and_then(|r| r.live_probe()) else {
+        return false;
+    };
+    old.direct()
+        && old.report.auth == platform::Auth::Authenticated
+        && old.installation.pin() == next.installation.pin()
+        && old.installation.path() == next.installation.path()
+        && old.installation.current_identity()
+}
+
 fn project(b: &mut AgentBackendStatus, report: &probe::ProbeReport) {
     if let InstallationState::Available { version, .. } = &mut b.orthogonal.installation {
         *version = report.version.clone();
@@ -319,6 +355,7 @@ fn project(b: &mut AgentBackendStatus, report: &probe::ProbeReport) {
     b.orthogonal.protocol = map_protocol(&report.protocol);
     (b.available_models, b.model_descriptors) = project_descriptors(report);
     b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+    apply_driver_support_projection(b);
 }
 
 fn build_dynamic_native_route(
@@ -650,7 +687,7 @@ impl Kernel {
                                     for live in &installed {
                                         expired |= live.expire_channel();
                                         if !live.installation.current_identity() {
-                                            live.retire();
+                                            live.revoke_direct();
                                             refresh = true;
                                         }
                                     }
@@ -699,7 +736,7 @@ impl Kernel {
                         .or_else(|| cache.snapshots.get(&id))
                         .is_some_and(|r| Arc::ptr_eq(r, &v))
                     {
-                        v.retire();
+                        v.revoke_direct();
                         cache.candidates.remove(&id);
                         cache.interrupt.store(true, Ordering::Release);
                     }
@@ -725,7 +762,7 @@ impl Kernel {
             if let Some(observed) = live.get(&b.backend_id)
                 && (!observed.current() || !observed.installation.current_identity())
             {
-                observed.retire();
+                observed.revoke_direct();
                 *b = status(
                     b.backend_id.clone(),
                     &b.display_name,
@@ -824,22 +861,27 @@ impl Kernel {
             }
         }
         for b in &mut list {
+            apply_driver_support_projection(b);
             use BackendDispatchReadiness as D;
             use BackendUiPrimaryState as U;
-            b.dispatch_readiness = Some(match b.ui_status.primary {
-                _ if b.display_name.starts_with("Offline demo · ") => D::ReadyDemo,
-                _ if b
-                    .quota
-                    .as_ref()
-                    .is_some_and(|q| matches!(q.status, QuotaStatus::Exhausted { .. })) =>
-                {
-                    D::QuotaExhausted
+            b.dispatch_readiness = Some(if b.display_name == Agent::OpenCode.binary() {
+                D::NotInstalled
+            } else {
+                match b.ui_status.primary {
+                    _ if b.display_name.starts_with("Offline demo · ") => D::ReadyDemo,
+                    _ if b
+                        .quota
+                        .as_ref()
+                        .is_some_and(|q| matches!(q.status, QuotaStatus::Exhausted { .. })) =>
+                    {
+                        D::QuotaExhausted
+                    }
+                    U::NotInstalled => D::NotInstalled,
+                    U::Unauthenticated => D::NeedsLogin,
+                    U::QuotaExhausted => D::QuotaExhausted,
+                    U::Ready if b.kind == BackendKind::DirectLlm => D::ReadyRelay,
+                    U::Ready => D::ReadyDirect,
                 }
-                U::NotInstalled => D::NotInstalled,
-                U::Unauthenticated => D::NeedsLogin,
-                U::QuotaExhausted => D::QuotaExhausted,
-                U::Ready if b.kind == BackendKind::DirectLlm => D::ReadyRelay,
-                U::Ready => D::ReadyDirect,
             });
         }
         Ok(list)
@@ -942,7 +984,7 @@ impl Kernel {
                     });
                 if !keep_live {
                     if let Some(old) = cache.live.remove(id) {
-                        old.retire();
+                        old.revoke_direct();
                     }
                     cache.snapshots.remove(id);
                     if let Some(agent) = &selected {
@@ -971,7 +1013,7 @@ impl Kernel {
                 if let Ok(mut cache) = self.backends.lock()
                     && let Some(old) = cache.live.remove(id)
                 {
-                    old.retire();
+                    old.revoke_direct();
                 }
             };
             let key = match probe_cache::Key::verified(&agent) {
@@ -1073,9 +1115,34 @@ impl Kernel {
         }
         let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
         require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
+        let existing_route = self.providers.route(id);
+        let retain_on_transient_unknown = should_retain_tier2_route_on_transient_unknown(
+            existing_route.as_ref(),
+            live.as_deref(),
+        );
         cache.snapshots.remove(id);
+        if retain_on_transient_unknown {
+            if let Some(row) = cache.list.iter_mut().find(|row| row.backend_id == *id) {
+                row.orthogonal.inspected_at_ms = ts;
+            }
+            cache.candidates.insert(id.clone(), rows);
+            drop(cache);
+            self.changes.notify();
+            return Ok(());
+        }
         if let Some(old) = cache.live.remove(id) {
-            old.retire();
+            let same_pin_direct = live.as_deref().is_some_and(|next| {
+                next.direct()
+                    && old.direct()
+                    && old.installation.pin() == next.installation.pin()
+                    && old.installation.path() == next.installation.path()
+                    && next.report.auth == platform::Auth::Authenticated
+            });
+            if same_pin_direct {
+                old.retire();
+            } else {
+                old.revoke_direct();
+            }
         }
         if let Some(proof) = live {
             cache.live.insert(id.clone(), proof);
@@ -1702,6 +1769,111 @@ esac
         assert!(
             kernel.providers.route(&agy_id).is_none(),
             "route must be unmounted on sign-out"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn d77_transient_unknown_retains_tier2_route_while_auth_loss_and_tier1_fail_closed()
+    -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d77-unk-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let id = uuid::Uuid::now_v7();
+        let backend_id = BackendId::new(id.to_string());
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let mk_live = |auth: platform::Auth, direct: bool| -> Arc<Live> {
+            let report = probe::ProbeReport {
+                legacy_codex: false,
+                version: Some("0.177.4".into()),
+                auth,
+                protocol: platform::Protocol::Cli,
+                available_models: vec!["gpt-5.4".into()],
+                model_catalog: vec![],
+                observed: Instant::now(),
+            };
+            let mut l = Live::new(inst.clone(), report, probe::cache_epoch());
+            if direct {
+                l.execution = Some(platform::direct_launch::Execution { home: home.clone() });
+            }
+            Arc::new(l)
+        };
+        let live_ok = mk_live(platform::Auth::Authenticated, true);
+        let existing_route = build_dynamic_native_route(&backend_id, &live_ok, home.clone(), true)
+            .ok_or(Error::Invalid)?;
+
+        // Positive: transient Auth::Unknown with same pin/path & direct retains live Tier 2 Route.
+        let live_unknown = mk_live(platform::Auth::Unknown, true);
+        assert!(should_retain_tier2_route_on_transient_unknown(
+            Some(&existing_route),
+            Some(&live_unknown)
+        ));
+
+        // Negatives: SignedOut, Expired, missing live, or Tier 1 downgrade MUST fail closed!
+        assert!(!should_retain_tier2_route_on_transient_unknown(
+            Some(&existing_route),
+            Some(&mk_live(platform::Auth::SignedOut, true))
+        ));
+        assert!(!should_retain_tier2_route_on_transient_unknown(
+            Some(&existing_route),
+            Some(&mk_live(platform::Auth::Expired, true))
+        ));
+        assert!(!should_retain_tier2_route_on_transient_unknown(
+            Some(&existing_route),
+            Some(&mk_live(platform::Auth::Unknown, false))
+        ));
+        assert!(!should_retain_tier2_route_on_transient_unknown(
+            Some(&existing_route),
+            None
+        ));
+
+        // Revocation check: non-same-pin removal / Tier 2 -> Tier 1 calls `revoke_direct()`,
+        // immediately cancelling both active direct leases and ephemeral one-shot leases.
+        let eph = live_ok.direct_ephemeral_lease(
+            &platform::probe_cache::InferenceTarget {
+                agent: Agent::Codex,
+                backend: backend_id.to_string(),
+                model: "gpt-5.4".into(),
+                session: "s-eph".into(),
+                subject: "b-eph".into(),
+                request: "r-eph".into(),
+                protocol: hex_agent::live::NativeProtocol::CodexAppServer,
+                mode: hex_core::SessionPermissionMode::ReadOnlyPlan,
+                binary: inst.binary_sha256(),
+                installation: inst.identity_stamp(),
+                root: (1, 1),
+            },
+            Duration::from_secs(30),
+        )?;
+        assert!(eph.current());
+        live_ok.revoke_direct();
+        assert!(
+            !eph.current(),
+            "revoke_direct must cancel active ephemeral lease"
+        );
+        assert!(
+            eph.direct_revocation()
+                .is_some_and(hex_agent::live::TurnCancel::is_cancelled)
         );
         Ok(())
     }

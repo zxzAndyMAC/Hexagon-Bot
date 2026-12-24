@@ -377,7 +377,7 @@ impl Engine {
                                             saved.session_id == lane.active.session_id
                                                 && saved.summary == lane.active.summary,
                                         )?;
-                                        lane.failed(db, code(error))
+                                        lane.failed_with_message(db, code(error), None)
                                     });
                                     if failed.is_ok() {
                                         changes.notify();
@@ -573,33 +573,99 @@ pub(super) fn active_all(db: &Connection) -> Result<Vec<(SessionId, TurnSummary)
         .map(|a| (a.session_id, a.summary))
         .collect())
 }
-// Only a paused native observation may close a live turn this way.
-// No general running fence or provider execution right is granted.
+// Only a paused native observation or an orphaned unreconciled TurnShadowInterrupted
+// may close/unlock a live turn this way. No general running fence or provider execution
+// right is granted. `effects.status = 'OutcomeUnknown'` is strictly preserved.
 pub(super) fn resolve_live(db: &Connection, f: crate::store::Fence, confirm: bool) -> Result<()> {
-    let a = Active::get(db, &f.turn.to_string().into())?;
-    require(
-        a.online
-            && a.summary.state == TurnState::PausedUnknownSideEffect
-            && a.turn_id == a.summary.turn_id
-            && a.session_id.as_str() == f.session.to_string()
-            && a.summary.bot_id.as_str() == f.bot.to_string()
-            && a.summary.backend_id.as_str() == f.backend.to_string()
-            && a.summary.attempt_epoch.get() as i64 == f.epoch,
-    )?;
-    let mut session = a.finish(db)?;
-    require(
+    let turn_id = TurnId::new(f.turn.to_string());
+    let session_id = SessionId::new(f.session.to_string());
+    let mut session = if let Some(a) = Active::find(db, &turn_id)? {
+        require(
+            a.online
+                && a.summary.state == TurnState::PausedUnknownSideEffect
+                && a.turn_id == a.summary.turn_id
+                && a.session_id.as_str() == f.session.to_string()
+                && a.summary.bot_id.as_str() == f.bot.to_string()
+                && a.summary.backend_id.as_str() == f.backend.to_string()
+                && a.summary.attempt_epoch.get() as i64 == f.epoch,
+        )?;
+        let session = a.finish(db)?;
+        require(
+            db.execute(
+                "UPDATE turns SET status=?,attempt_epoch=attempt_epoch+1
+            WHERE id=? AND status IN ('closed','live') AND attempt_epoch=? AND session_id=? AND bot_id=?",
+                rusqlite::params![
+                    if confirm { "closed" } else { "cancelled" },
+                    f.turn,
+                    f.epoch,
+                    f.session,
+                    f.bot
+                ],
+            )? == 1,
+        )?;
         db.execute(
-            "UPDATE turns SET status=?,attempt_epoch=attempt_epoch+1
-        WHERE id=? AND status='closed' AND attempt_epoch=? AND session_id=? AND bot_id=?",
+            "UPDATE attempts SET fenced=1,status='closed' WHERE turn_id=? AND fenced=0",
+            [f.turn],
+        )?;
+        db.execute(
+            "UPDATE live_grants SET phase='closed' WHERE turn=? AND phase IN ('reserved','claimed','dispatched','draining','review')",
+            [turn_id.as_str()],
+        )?;
+        session
+    } else {
+        // Orphan unlock: Active is absent (e.g. legacy zombie TurnShadowInterrupted after restart).
+        require(live::has_interrupted_shadow_for_turn(db, turn_id.as_str())?)?;
+        let mut s = SessionSummary::get(db, &session_id)?;
+        s.is_running = !active(db, &session_id)?.is_empty();
+        s.save(db)?;
+        db.execute(
+            "UPDATE turns SET status=? WHERE id=? AND session_id=? AND bot_id=?",
             rusqlite::params![
                 if confirm { "closed" } else { "cancelled" },
                 f.turn,
-                f.epoch,
                 f.session,
                 f.bot
             ],
-        )? == 1,
+        )?;
+        db.execute(
+            "UPDATE attempts SET fenced=1,status='closed' WHERE turn_id=? AND fenced=0",
+            [f.turn],
+        )?;
+        db.execute(
+            "UPDATE live_grants SET phase='closed' WHERE turn=? AND phase IN ('reserved','claimed','dispatched','draining','review')",
+            [turn_id.as_str()],
+        )?;
+        s
+    };
+
+    // Clear dirty native turn row and force native_id=NULL (never resume a dirty native session).
+    db.execute(
+        "UPDATE native_turns SET pending=0, native_id=NULL
+         WHERE session=?1 AND subject=?2 AND backend=?3 AND pending=1",
+        rusqlite::params![
+            f.session.to_string(),
+            f.bot.to_string(),
+            f.backend.to_string()
+        ],
     )?;
+
+    // Migrate TurnShadowInterrupted -> TurnShadowReconciled so same-workspace lock lifts immediately.
+    live::reconcile_shadow_by_human_decision(db, &turn_id, confirm)?;
+
+    // Recompute session.has_needs_you (preserving true if any other review checkpoint remains).
+    w3_bots::refresh_pending(db, &session.session_id)?;
+    let has_other_review: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resume_checkpoints c JOIN turns t ON c.turn=t.id
+         WHERE t.session_id=?1 AND c.state='review')",
+        [f.session],
+        |r| r.get(0),
+    )?;
+    session = SessionSummary::get(db, &session.session_id)?;
+    if has_other_review && !session.has_needs_you {
+        session.has_needs_you = true;
+        session.save(db)?;
+    }
+
     sessions::append(
         db,
         &mut session,
@@ -614,6 +680,208 @@ pub(super) fn resolve_live(db: &Connection, f: crate::store::Fence, confirm: boo
             severity: NoticeSeverity::Warning,
         },
     )?;
+    Ok(())
+}
+
+/// Idempotently persists `effects(OutcomeUnknown, NULL)`, `resume_checkpoints('external', 'review')`,
+/// and `session.has_needs_you = true` inside the caller's SQLite transaction so `ListNeedsYou`
+/// and human Confirm reconciliation immediately surface this unresolved native turn.
+pub(super) fn ensure_unknown_review_checkpoint(
+    db: &Connection,
+    session: &SessionSummary,
+    turn_id: &TurnId,
+    bot_id: &BotId,
+    backend_id: &BackendId,
+    attempt_epoch: SafeU64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    use uuid::Uuid;
+    let Ok(turn_uuid) = parse::<Uuid>(turn_id.as_str()) else {
+        return Ok(());
+    };
+    let Ok(session_uuid) = parse::<Uuid>(session.session_id.as_str()) else {
+        return Ok(());
+    };
+    let Ok(bot_uuid) = parse::<Uuid>(bot_id.as_str()) else {
+        return Ok(());
+    };
+    let Ok(backend_uuid) = parse::<Uuid>(backend_id.as_str()) else {
+        return Ok(());
+    };
+
+    // Ensure parent rows exist for turns/attempts joins required by recovery::ROWS.
+    let (target_kind, owner_uuid) = match &session.target {
+        SessionTarget::DirectBot { bot_id } => ("bot", parse::<Uuid>(bot_id.as_str())?),
+        SessionTarget::GroupChat { group_id } => ("group", parse::<Uuid>(group_id.as_str())?),
+    };
+    let chain_uuid = Bot::get(db, bot_id)
+        .ok()
+        .and_then(|b| parse::<Uuid>(b.fallback_chain_id.as_str()).ok())
+        .unwrap_or_else(Uuid::now_v7);
+    db.execute(
+        "INSERT OR IGNORE INTO fallback_chains VALUES(?)",
+        [chain_uuid],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO bots VALUES(?,?)",
+        rusqlite::params![bot_uuid, chain_uuid],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO sessions VALUES(?,?,?,?)",
+        rusqlite::params![
+            session_uuid,
+            target_kind,
+            owner_uuid,
+            session.workspace.scope_id().map(|v| v.as_str())
+        ],
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO turns VALUES(?,?,?,?,'live')",
+        rusqlite::params![
+            turn_uuid,
+            session_uuid,
+            bot_uuid,
+            attempt_epoch.get() as i64
+        ],
+    )?;
+    let existing_attempt: Option<Uuid> = db
+        .query_row(
+            "SELECT id FROM attempts WHERE turn_id=? ORDER BY attempt_epoch DESC, rowid DESC LIMIT 1",
+            [turn_uuid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let attempt_uuid = match existing_attempt {
+        Some(id) => id,
+        None => {
+            let id = Uuid::now_v7();
+            db.execute(
+                "INSERT INTO attempts VALUES(?,?,?,?,'live',0)",
+                rusqlite::params![id, turn_uuid, attempt_epoch.get() as i64, backend_uuid],
+            )?;
+            id
+        }
+    };
+
+    // Ensure a live_start outbox marker exists so recovery::ROWS marks r.observation = true.
+    let has_live_start: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resume_checkpoints start JOIN outbox_effects o ON o.command=start.command
+         WHERE start.turn=?1 AND o.kind='live_start')",
+        [turn_uuid],
+        |r| r.get(0),
+    )?;
+    if !has_live_start {
+        let start_cmd = Uuid::now_v7();
+        let seq: i64 = db.query_row(
+            "INSERT INTO canonical_events SELECT ?1,?2,coalesce(max(seq),0)+1,?3,'live_start',''
+             FROM canonical_events WHERE session_id=?2 RETURNING seq",
+            rusqlite::params![Uuid::now_v7(), session_uuid, attempt_uuid],
+            |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state)
+             VALUES(?1,?1,?2,?3,'external','','completed')",
+            rusqlite::params![start_cmd, turn_uuid, attempt_uuid],
+        )?;
+        db.execute(
+            "INSERT INTO command_receipts VALUES(?1,?2,?3)",
+            rusqlite::params![start_cmd, session_uuid, seq],
+        )?;
+        db.execute(
+            "INSERT INTO outbox_effects VALUES(?1,'live_start')",
+            [start_cmd],
+        )?;
+    }
+
+    // Idempotent: avoid inserting duplicate review checkpoints for the same turn.
+    let has_review: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM resume_checkpoints WHERE turn=?1 AND operation='external' AND state='review')",
+        [turn_uuid],
+        |r| r.get(0),
+    )?;
+    if !has_review {
+        let fp = receipts::digest(&("native-unknown-review", turn_uuid, attempt_uuid))?;
+        let key = Uuid::from_bytes(fp[..16].try_into().map_err(|_| Error::Invalid)?);
+        let action = Uuid::now_v7();
+        let inserted = db.execute(
+            "INSERT OR IGNORE INTO effects(id, turn_id, attempt_id, action_key, status, digest)
+             VALUES(?1,?2,?3,?4,'OutcomeUnknown',NULL)",
+            rusqlite::params![action, turn_uuid, attempt_uuid, key],
+        )?;
+        let effect_id: Uuid = if inserted == 1 {
+            action
+        } else {
+            db.query_row(
+                "SELECT id FROM effects WHERE turn_id=?1 AND action_key=?2",
+                rusqlite::params![turn_uuid, key],
+                |r| r.get(0),
+            )?
+        };
+        let scope = session.workspace.scope_id();
+        let generation = scope.map(|id| workspace::generation(db, id)).transpose()?;
+        db.execute(
+            "INSERT OR IGNORE INTO resume_checkpoints(command,action,turn,attempt,operation,payload,state,scope,generation)
+             VALUES(?1,?2,?3,?4,'external','','review',?5,?6)",
+            rusqlite::params![
+                effect_id,
+                key,
+                turn_uuid,
+                attempt_uuid,
+                scope.map(|s| s.as_str()),
+                generation
+            ],
+        )?;
+    }
+
+    let mut updated_session = SessionSummary::get(db, &session.session_id)?;
+    if !updated_session.has_needs_you {
+        updated_session.has_needs_you = true;
+        updated_session.save(db)?;
+    }
+    Ok(())
+}
+
+/// Atomically preserves settled approval cards + appends trailing `OutcomeUnknown` card,
+/// persists `effects(OutcomeUnknown, NULL)` + `resume_checkpoints(review)`, pauses the
+/// active turn in `PausedUnknownSideEffect`, and sets `session.has_needs_you = true`.
+pub(super) fn persist_unknown_side_effect_review(
+    db: &Connection,
+    turn_id: &TurnId,
+    reason: &str,
+) -> Result<()> {
+    let mut active = Active::get(db, turn_id)?;
+    if !active.preserve_terminal(db)? {
+        if !active.has_unknown_outcome_receipt(db)? {
+            let mut receipts =
+                live::settled_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
+            receipts.push(ToolReceiptSummary {
+                call_id: format!("native-unknown-{}", turn_id.as_str()),
+                tool_name: "native".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status: ToolExecutionStatus::OutcomeUnknown,
+                summary: reason.into(),
+                digest: None,
+                affected_target: None,
+                payload: None,
+            });
+            active.publish_tools_batch(db, receipts, Some(String::new()))?;
+        }
+        let session = SessionSummary::get(db, &active.session_id)?;
+        ensure_unknown_review_checkpoint(
+            db,
+            &session,
+            &active.turn_id,
+            &active.summary.bot_id,
+            &active.summary.backend_id,
+            active.summary.attempt_epoch,
+        )?;
+        active.pause_unknown(db)?;
+        let mut s = SessionSummary::get(db, &active.session_id)?;
+        if !s.has_needs_you {
+            s.has_needs_you = true;
+            s.save(db)?;
+        }
+    }
     Ok(())
 }
 impl Active {
@@ -680,7 +948,9 @@ impl Active {
             usage::stop(db, &self.turn_id)?;
             admission::release(db, &admission::owner_key(&self.turn_id, false))?;
             if !self.has_unknown_outcome_receipt(db)? {
-                let card = ToolReceiptSummary {
+                let mut receipts =
+                    live::settled_receipts_for_turn(db, &self.session_id, &self.turn_id)?;
+                receipts.push(ToolReceiptSummary {
                     call_id: format!("native-unknown-{}", self.turn_id.as_str()),
                     tool_name: "native".into(),
                     tier: ToolExecutionTier::WriteOrCommandCard,
@@ -691,10 +961,24 @@ impl Active {
                     digest: None,
                     affected_target: None,
                     payload: None,
-                };
-                self.publish_tool(db, card, Some(String::new()))?;
+                });
+                self.publish_tools_batch(db, receipts, Some(String::new()))?;
             }
+            let session = SessionSummary::get(db, &self.session_id)?;
+            ensure_unknown_review_checkpoint(
+                db,
+                &session,
+                &self.turn_id,
+                &self.summary.bot_id,
+                &self.summary.backend_id,
+                self.summary.attempt_epoch,
+            )?;
             self.pause_unknown(db)?;
+            let mut s = SessionSummary::get(db, &self.session_id)?;
+            if !s.has_needs_you {
+                s.has_needs_you = true;
+                s.save(db)?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -776,6 +1060,95 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         a.cancelled(db)?;
     }
     Ok(())
+}
+
+impl Lane {
+    pub(super) fn failed_with_message(
+        &mut self,
+        db: &Connection,
+        code: ErrorCode,
+        custom_message: Option<String>,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let t = &self.active.summary;
+        let engine = db
+            .query_row(
+                "SELECT name FROM wire_drivers WHERE id=?",
+                [t.backend_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|s| matches!(s.as_str(), "agy" | "codex" | "claude" | "gemini"))
+            .unwrap_or_else(|| "api".into());
+        let handoff::TurnFailureDiagnostic {
+            code,
+            message,
+            recovery_action,
+            details,
+        } = handoff::TurnFailureDiagnostic::new(
+            code,
+            &engine,
+            &t.backend_id,
+            &t.model_id,
+            &self.active.session_id,
+        );
+        let redactor = core::SecretRedactor::new();
+        let resolved_msg = custom_message
+            .filter(|m| !m.trim().is_empty())
+            .map(|m| redactor.redact_for_diagnostic(&m))
+            .unwrap_or_else(|| message.to_owned());
+        let mut error = ProtocolError::new(code, resolved_msg.clone());
+        error.recovery_action = recovery_action;
+        error.details = details.clone();
+        let mut s = self.active.finish(db)?;
+        let notice_msg = if matches!(s.target, SessionTarget::GroupChat { .. }) {
+            let raw_name = Bot::get(db, &t.bot_id)
+                .map(|b| b.display_name)
+                .unwrap_or_else(|_| t.bot_id.to_string());
+            let clean_name: String = redactor
+                .redact_for_diagnostic(&raw_name)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect();
+            let prefix = clean_name.trim();
+            if prefix.is_empty() {
+                resolved_msg.clone()
+            } else {
+                format!("[{prefix}] {resolved_msg}")
+            }
+        } else {
+            resolved_msg.clone()
+        };
+        sessions::append(
+            db,
+            &mut s,
+            TimelineEntryKind::SystemNotice {
+                code: Some(code),
+                message: notice_msg,
+                severity: NoticeSeverity::Warning,
+            },
+        )?;
+        self.active.emit(db, |seq| StreamDeltaEvent::TurnFailed {
+            session_id: s.session_id.clone(),
+            turn_id: t.turn_id.clone(),
+            bot_id: t.bot_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            seq,
+            failure: SwitchoverFailureKind::ChainExhausted,
+            error,
+            per_slot_reasons: vec![SlotFailureReason {
+                backend_id: t.backend_id.clone(),
+                model_id: t.model_id.clone(),
+                code,
+                detail: details.unwrap_or_else(|| resolved_msg.clone()),
+            }],
+        })?;
+        if !self.online {
+            self.step(Input::Cancel);
+        }
+        Ok(())
+    }
 }
 pub(in crate::transport::wire) fn parse<T: std::str::FromStr>(id: &str) -> Result<T> {
     id.parse().map_err(|_| Error::Invalid)

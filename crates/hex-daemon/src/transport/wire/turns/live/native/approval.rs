@@ -43,8 +43,15 @@ impl NativePlan {
             && lane.pending.is_none();
         require(ro)?;
         let a = &lane.active;
+        require(
+            !crate::platform::probe_cache::has_blocking_pending_native_turn(
+                db,
+                a.session_id.as_str(),
+                a.summary.bot_id.as_str(),
+            )?,
+        )?;
         let q = "SELECT NOT EXISTS(SELECT 1 FROM native_turns WHERE session=?
-             AND (pending=1 OR (subject=? AND backend=? AND native_id IS NOT NULL)))
+             AND subject=? AND backend=? AND native_id IS NOT NULL)
          AND NOT EXISTS(SELECT 1 FROM live_grants WHERE turn=? AND request<>?)
          AND NOT EXISTS(SELECT 1 FROM resume_checkpoints c WHERE c.turn=?
              AND NOT EXISTS(SELECT 1 FROM live_starts s JOIN live_grants g ON g.run=s.run
@@ -325,6 +332,10 @@ impl NativeRun {
             let channel = self.channel.clone();
             let providers = self.rt.providers.clone();
             let route = self.route.clone();
+            let is_direct_async = matches!(
+                app.operation,
+                Operation::DirectWrite(..) | Operation::DirectCommand(..)
+            );
             let op = app.operation;
             self.rt.store.db.write(move |db| {
                 claim.check(db)?;
@@ -357,7 +368,9 @@ impl NativeRun {
                     }
                 }
             })?;
-            self.effect_dispatched.store(true, Ordering::Release);
+            if is_direct_async {
+                self.effect_dispatched.store(true, Ordering::Release);
+            }
         }
         self.negotiated(true).map_err(|_| Error::Stale)
     }

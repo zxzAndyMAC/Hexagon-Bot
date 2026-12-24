@@ -19,15 +19,48 @@ pub(super) struct InputData {
     pub(super) digest: Option<String>,
 }
 
+pub(super) const MAX_MESSAGE_TEXT_BYTES: usize = 16 * 1024;
+pub(super) const MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES: usize = 128 * 1024;
+
+fn validate_message_text(text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(Error::Protocol(Box::new(ProtocolError::new(
+            ErrorCode::ValidationFailed,
+            "Message text cannot be empty.",
+        ))));
+    }
+    if text.len() > MAX_MESSAGE_TEXT_BYTES {
+        return Err(Error::Protocol(Box::new(ProtocolError::new(
+            ErrorCode::ValidationFailed,
+            format!(
+                "Message text exceeds the maximum limit of {MAX_MESSAGE_TEXT_BYTES} bytes (got {} bytes). For content over 16 KiB, upload it as a file attachment (up to 128 KiB per turn).",
+                text.len()
+            ),
+        ))));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(super) struct Resources {
     pub host: Option<Arc<context::TurnHost>>,
     pub root: Option<Root>,
     pub items: Vec<Attachment>,
+    item_names: Vec<String>,
     pub workspace_instructions: Option<String>,
     pub diff_annotations_l3: Option<String>,
     pub(super) piggybacked_fyi: Option<w3_bots::coalesce::FlushedFyiBatch>,
     images: usize,
+}
+
+impl Resources {
+    pub(super) fn image_count(&self) -> usize {
+        self.images
+    }
+
+    pub(super) fn item_name(&self, idx: usize) -> Option<&str> {
+        self.item_names.get(idx).map(String::as_str)
+    }
 }
 
 #[derive(Clone)]
@@ -113,7 +146,7 @@ impl CheckedRoot {
     }
 }
 
-pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
+pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, mut c: C) -> Result<A> {
     k.gate.application(s)?;
     let C::SendMessage {
         session_id,
@@ -124,7 +157,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         reply_target,
         diff_annotations,
         ..
-    } = &c
+    } = &mut c
     else {
         let _ = k.turns.on_urgent_fyi(
             w3_bots::coalesce::GroupNoticeKind::ToolApproval,
@@ -135,15 +168,30 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         }
         return super::approval::resolve(k, s, c);
     };
+    validate_message_text(text)?;
     valid(
-        !text.trim().is_empty()
-            && text.len() <= 16384
-            && !attachments
-                .iter()
-                .any(|a| matches!(a, MessageAttachment::StagedAsset { .. })),
+        !attachments
+            .iter()
+            .any(|a| matches!(a, MessageAttachment::StagedAsset { .. })),
     )?;
     let _ = validate_and_format_diff_annotations(diff_annotations)?;
     k.principal(s)?;
+    if mentions.is_empty() && matches!(reply_target, None | Some(ReplyTarget::Smart)) {
+        let id = session_id.clone();
+        let text_for_fallback = text.clone();
+        let resolved = k.store.db.call(move |db| {
+            let session = SessionSummary::get(db, &id)?;
+            context::routing::resolve_mention_only_text(
+                db,
+                &session.target,
+                &text_for_fallback,
+                &[],
+            )
+        })?;
+        if !resolved.is_empty() {
+            *mentions = resolved;
+        }
+    }
     let admission = if start::demo_command(text) {
         None
     } else {
@@ -277,8 +325,17 @@ impl Resources {
                 return Err(Error::Denied);
             }
             *text += bytes.len();
-            valid(*text <= 32768)?;
+            if *text > MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES {
+                return Err(Error::Protocol(Box::new(ProtocolError::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "Cumulative text attachments exceed the maximum limit of {MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES} bytes (got {} bytes).",
+                        *text
+                    ),
+                ))));
+            }
         }
+        self.item_names.push(display_name.clone());
         self.items.push(match asset_kind {
             AttachmentKind::Image => {
                 self.images += 1;
@@ -301,8 +358,8 @@ impl Resources {
                             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
                 )?;
                 core::SecretRedactor::new()
-                    .inspect(&doc)
-                    .map_err(|_| Error::Denied)?;
+                    .inspect_workspace_source(&doc)
+                    .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
                 Attachment::Text(doc)
             }
             AttachmentKind::Folder => {
@@ -374,8 +431,8 @@ impl Resources {
         if self.items.is_empty() {
             return Ok(());
         }
-        if route.native() == Some(Agent::Agy)
-            || (self.images > 0 && !providers.vision_at(route, at)?)
+        if self.images > 0
+            && (route.native() == Some(Agent::Agy) || !providers.vision_at(route, at)?)
         {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
@@ -406,7 +463,7 @@ pub(super) fn dispatch(
         session_id,
         text,
         attachments,
-        mentions,
+        mut mentions,
         override_backend_id,
         override_model_id,
         reply_to,
@@ -417,7 +474,7 @@ pub(super) fn dispatch(
     else {
         return Err(Error::Invalid);
     };
-    valid(!text.trim().is_empty() && text.len() <= 16384)?;
+    validate_message_text(&text)?;
     let mut s = SessionSummary::get(db, &session_id)?;
     workspace::check(db, &s)?;
     if let Some(scope) = s.workspace.scope_id() {
@@ -431,6 +488,12 @@ pub(super) fn dispatch(
     }
     require(!s.is_running && lanes.len() < 64)?;
 
+    if mentions.is_empty() && matches!(reply_target, None | Some(ReplyTarget::Smart)) {
+        let resolved = context::routing::resolve_mention_only_text(db, &s.target, &text, &[])?;
+        if !resolved.is_empty() {
+            mentions = resolved;
+        }
+    }
     let context::routing::Route { bots, rationale } = context::routing::route(
         db,
         &s,
@@ -555,4 +618,91 @@ pub(crate) fn validate_and_format_diff_annotations(
     }
     out.push_str("\n</diff_review_annotations>");
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod d77_input_tests {
+    use super::*;
+
+    #[test]
+    fn text_and_attachment_limits_report_exact_byte_counts() -> Result<()> {
+        let ok_text = "a".repeat(MAX_MESSAGE_TEXT_BYTES);
+        assert!(validate_message_text(&ok_text).is_ok());
+        let too_big = "a".repeat(MAX_MESSAGE_TEXT_BYTES + 1);
+        match validate_message_text(&too_big) {
+            Err(Error::Protocol(err)) => {
+                assert_eq!(err.code, ErrorCode::ValidationFailed);
+                assert!(err.message.contains("16384"));
+                assert!(err.message.contains("16385"));
+                assert!(err.message.contains("file attachment"));
+                assert!(err.message.contains("128 KiB"));
+            }
+            _ => return Err(Error::Invalid),
+        }
+
+        let shield = hex_core::PrivacyShield::absent();
+        let asset = MessageAttachment::StagedAsset {
+            attachment_id: fresh(),
+            asset_kind: AttachmentKind::Document,
+            display_name: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            byte_len: safe(MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES as u64)?,
+            width: None,
+            height: None,
+            preview_hash: None,
+            folder_file_count: None,
+            folder_truncated: false,
+        };
+        let mut res = Resources::default();
+        let (mut total, mut text_bytes) = (0u64, 0usize);
+        res.push_staged_asset(
+            &asset,
+            vec![b'x'; MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES],
+            &shield,
+            (&mut total, &mut text_bytes),
+        )?;
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.image_count(), 0);
+
+        let mut res_over = Resources::default();
+        let (mut total2, mut text_bytes2) = (0u64, 0usize);
+        match res_over.push_staged_asset(
+            &asset,
+            vec![b'x'; MAX_CUMULATIVE_TEXT_ATTACHMENTS_BYTES + 1],
+            &shield,
+            (&mut total2, &mut text_bytes2),
+        ) {
+            Err(Error::Protocol(err)) => {
+                assert_eq!(err.code, ErrorCode::ValidationFailed);
+                assert!(err.message.contains("131072"));
+                assert!(err.message.contains("131073"));
+            }
+            _ => return Err(Error::Invalid),
+        }
+
+        // D70 R5: benign workspace source literals pass `push_staged_asset`, while real
+        // Bearer / provider secrets remain hard-blocked with `SecretRedactionBlocked`.
+        let mut res_code = Resources::default();
+        let (mut total3, mut text_bytes3) = (0u64, 0usize);
+        res_code.push_staged_asset(
+            &asset,
+            b"<script>const token = 'abc12345'; const session = 'local-demo';</script>".to_vec(),
+            &shield,
+            (&mut total3, &mut text_bytes3),
+        )?;
+        assert_eq!(res_code.items.len(), 1);
+
+        let mut res_secret = Resources::default();
+        let (mut total4, mut text_bytes4) = (0u64, 0usize);
+        assert!(matches!(
+            res_secret.push_staged_asset(
+                &asset,
+                b"Authorization: Bearer secret_live_token_1234567890abcdef".to_vec(),
+                &shield,
+                (&mut total4, &mut text_bytes4),
+            ),
+            Err(Error::Rpc(ErrorCode::SecretRedactionBlocked))
+        ));
+        Ok(())
+    }
 }

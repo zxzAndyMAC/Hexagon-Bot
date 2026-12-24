@@ -41,7 +41,12 @@ impl Online {
         ledger: crate::telemetry_store::Telemetry,
         providers: Providers,
     ) -> Result<Option<Self>> {
-        if !providers.dynamic() && !providers.all().iter().any(|p| p.composer) {
+        if !providers.dynamic()
+            && !providers
+                .all()
+                .iter()
+                .any(|p| p.composer || p.is_tier2_direct_native_ready())
+        {
             return Ok(None);
         }
         let (input, rx) = mpsc::sync_channel::<Work>(4);
@@ -90,13 +95,27 @@ impl Online {
         k: &Kernel,
         mut request: ComposeDraftRequest,
     ) -> Result<A> {
-        let Some(route) = k.providers.all().into_iter().find(|r| {
-            r.composer
-                && request
-                    .preferred_backend_id
-                    .as_ref()
-                    .is_none_or(|id| id == &r.id)
-        }) else {
+        let route = k
+            .providers
+            .all()
+            .into_iter()
+            .find(|r| {
+                r.composer
+                    && r.native().is_none()
+                    && request
+                        .preferred_backend_id
+                        .as_ref()
+                        .is_none_or(|id| id == &r.id)
+            })
+            .or_else(|| {
+                k.providers
+                    .pick_internal_route(
+                        request.preferred_backend_id.as_ref(),
+                        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+                    )
+                    .filter(|r| r.composer || r.is_tier2_direct_native_ready())
+            });
+        let Some(route) = route else {
             request.preferred_backend_id = None;
             return k.store.db.write(move |db| start(db, request, &Offline));
         };

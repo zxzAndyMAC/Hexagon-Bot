@@ -54,16 +54,23 @@ pub(in crate::transport::wire) fn resolve_online_backend(
     if !providers.dynamic() {
         return Ok(None);
     }
-    let Ok(bot) = Bot::get(db, b) else {
-        return Ok(None);
-    };
-    let Ok(slot) = selected(db, s, &bot) else {
-        return Ok(None);
-    };
+    if let Ok(bot) = Bot::get(db, b)
+        && let Ok(slot) = selected(db, s, &bot)
+        && providers
+            .pick_internal_route(
+                Some(&slot.backend_id),
+                turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+            )
+            .is_some()
+    {
+        return Ok(Some(slot.backend_id));
+    }
     Ok(providers
-        .route(&slot.backend_id)
-        .filter(|route| route.native().is_none())
-        .map(|_| slot.backend_id))
+        .pick_internal_route(
+            None,
+            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+        )
+        .map(|route| route.id.clone()))
 }
 
 pub(in crate::transport::wire) fn compact_deadline() -> Duration {

@@ -6,7 +6,7 @@ use super::{
     probe_cache::{Handshake, InferenceLease, InferenceTarget, Live, NativeLaunchMode},
 };
 use crate::{Error, Result};
-use hex_agent::live::{NativeBinding, NativeProtocol, TurnCancel};
+use hex_agent::live::{NativeBinding, NativeProtocol};
 use nix::unistd::{User, geteuid};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -98,14 +98,11 @@ impl Live {
     pub(crate) fn direct(&self) -> bool {
         self.execution.is_some() && self.inference.is_none()
     }
-    pub(crate) fn direct_lease(
-        &self,
-        target: &InferenceTarget,
-        generation: u128,
-    ) -> Result<InferenceLease> {
+    fn check_direct_eligibility(&self, target: &InferenceTarget) -> Result<&Execution> {
         let execution = self.execution.as_ref().ok_or(Error::Denied)?;
         if !self.direct()
             || !self.current()
+            || self.direct_revoked.is_cancelled()
             || self.report.auth != Auth::Authenticated
             || self.installation.agent() != target.agent
             || !matches!(
@@ -114,15 +111,46 @@ impl Live {
             )
             || !self.installation.in_controlled_root()
             || self.installation.trust_tier() == super::TrustTier::UserLocalUnsigned
+            || !self.installation.current_identity()
         {
             return Err(Error::Denied);
         }
+        self.installation.verify_content()?;
+        Ok(execution)
+    }
+    pub(crate) fn direct_lease(
+        &self,
+        target: &InferenceTarget,
+        generation: u128,
+    ) -> Result<InferenceLease> {
+        let execution = self.check_direct_eligibility(target)?;
         self.record(generation, Handshake::default())?;
         let mut lease = InferenceLease::new(
             target,
             Instant::now() + Duration::from_secs(900),
-            TurnCancel::default(),
+            self.direct_revoked.clone(),
         );
+        lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
+        lease.host_home = Some(DirectHome(execution.home.clone()));
+        Ok(lease)
+    }
+    /// Short-lived, read-only Tier 2 direct lease for internal AI utility turns
+    /// (hiring, compose, semantic compaction, voice polish).
+    /// NEVER calls `self.record(...)` or mutates `Live::negotiated`.
+    pub(crate) fn direct_ephemeral_lease(
+        &self,
+        target: &InferenceTarget,
+        ttl: Duration,
+    ) -> Result<InferenceLease> {
+        if ttl.is_zero()
+            || ttl > Duration::from_secs(120)
+            || target.mode != hex_core::SessionPermissionMode::ReadOnlyPlan
+        {
+            return Err(Error::Denied);
+        }
+        let execution = self.check_direct_eligibility(target)?;
+        let mut lease =
+            InferenceLease::new(target, Instant::now() + ttl, self.direct_revoked.clone());
         lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
         lease.host_home = Some(DirectHome(execution.home.clone()));
         Ok(lease)
@@ -339,5 +367,127 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
             append_codex_mcp_disables(&mut cmd3, dir.path());
             assert_eq!(cmd3.get_args().count(), 0);
         }
+    }
+
+    #[test]
+    fn direct_ephemeral_lease_bounds_isolation_and_revocation() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::Builder::new()
+            .prefix("hx-d77-eph-")
+            .tempdir_in("/private/tmp")?;
+        let base = tmp.path().canonicalize()?;
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let codex_bin = bin.join("codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
+        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
+        let opencode_bin = bin.join("opencode");
+        std::fs::write(&opencode_bin, "#!/bin/sh\necho 1.0.0\n")?;
+        std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o700))?;
+
+        let id = uuid::Uuid::now_v7();
+        let inst = crate::platform::inspect(
+            Agent::Codex,
+            &home,
+            std::ffi::OsStr::new(""),
+            id.try_into()?,
+            1,
+            None,
+        )?
+        .selected()?;
+        let report = crate::platform::probe::ProbeReport {
+            legacy_codex: false,
+            version: Some("0.177.4".into()),
+            auth: Auth::Authenticated,
+            protocol: crate::platform::Protocol::Cli,
+            available_models: vec!["gpt-5.4".into()],
+            model_catalog: vec![],
+            observed: Instant::now(),
+        };
+        let mut live = Live::new(
+            inst.clone(),
+            report.clone(),
+            crate::platform::probe::cache_epoch(),
+        );
+        live.execution = Some(Execution { home: home.clone() });
+
+        let mk_target = |agent: Agent, mode: hex_core::SessionPermissionMode| InferenceTarget {
+            agent,
+            backend: id.to_string(),
+            model: "gpt-5.4".into(),
+            session: "s1".into(),
+            subject: "b1".into(),
+            request: "r1".into(),
+            protocol: NativeProtocol::CodexAppServer,
+            mode,
+            binary: inst.binary_sha256(),
+            installation: inst.identity_stamp(),
+            root: (1, 1),
+        };
+        let ro_target = mk_target(Agent::Codex, hex_core::SessionPermissionMode::ReadOnlyPlan);
+
+        // Pre-seed Live::negotiated via a chat direct_lease + handshake record.
+        let chat_lease = live.direct_lease(&ro_target, 10)?;
+        live.record(
+            10,
+            Handshake {
+                channel: Some(chat_lease.clone()),
+                tools: true,
+                resume: true,
+                mcp: false,
+                steer: true,
+                acp: false,
+            },
+        )?;
+
+        // Reject zero TTL, > 120s TTL, non-ReadOnlyPlan mode, and OpenCode.
+        assert!(
+            live.direct_ephemeral_lease(&ro_target, Duration::ZERO)
+                .is_err()
+        );
+        assert!(
+            live.direct_ephemeral_lease(&ro_target, Duration::from_secs(121))
+                .is_err()
+        );
+        let write_target = mk_target(Agent::Codex, hex_core::SessionPermissionMode::WorkspaceAuto);
+        assert!(
+            live.direct_ephemeral_lease(&write_target, Duration::from_secs(30))
+                .is_err()
+        );
+        let oc_target = mk_target(
+            Agent::OpenCode,
+            hex_core::SessionPermissionMode::ReadOnlyPlan,
+        );
+        assert!(
+            live.direct_ephemeral_lease(&oc_target, Duration::from_secs(30))
+                .is_err()
+        );
+
+        // Valid ephemeral lease succeeds and NEVER mutates Live::negotiated.
+        let eph = live.direct_ephemeral_lease(&ro_target, Duration::from_secs(120))?;
+        assert!(eph.current());
+        assert!(eph.direct_home().is_some());
+        let hs = live.handshake()?;
+        assert!(
+            hs.tools && hs.resume && hs.steer,
+            "Live::negotiated must stay untouched"
+        );
+
+        // Tier 2 -> Tier 1 downgrade immediately revokes in-flight ephemeral leases.
+        live.revoke_direct();
+        assert!(!eph.current(), "revoke_direct must cancel ephemeral lease");
+        assert!(
+            !chat_lease.current(),
+            "revoke_direct must cancel direct lease"
+        );
+        assert!(
+            live.direct_ephemeral_lease(&ro_target, Duration::from_secs(30))
+                .is_err()
+        );
+        Ok(())
     }
 }

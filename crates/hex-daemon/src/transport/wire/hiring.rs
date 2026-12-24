@@ -127,10 +127,15 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 user_text: txt,
                 cancel,
             };
+            let interview_timeout = if route.native().is_some() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(20)
+            };
             interview::spawn_interview_worker(
                 k.store.clone(),
                 run,
-                move |prompt| infer_opt((p, bid), prompt, Duration::from_secs(20), c_i),
+                move |prompt| infer_opt((p, bid), prompt, interview_timeout, c_i),
                 emit_interview_pair,
                 move |res| match res {
                     None => emit_bg(&st, &ch, &h_cb, |h, s| Ev::SessionError {
@@ -270,7 +275,10 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             cancel_active(k, &h_c);
             let fallback_route = k
                 .providers
-                .pick_candidate_route(None)
+                .pick_internal_route(
+                    None,
+                    turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+                )
                 .map(|r| (r.id.clone(), r.model.clone()));
             let input = offer::ExtendOfferInput {
                 command_id,
@@ -351,11 +359,11 @@ fn now_or_zero() -> SafeU64 {
 }
 
 fn pick_route(k: &Kernel, pref: Option<&BackendId>) -> Result<Arc<turns::providers::Route>> {
-    if !k.providers.has_ready_candidate_route() {
-        return Err(hiring::backend_unavailable_error());
-    }
     k.providers
-        .pick_candidate_route(pref)
+        .pick_internal_route(
+            pref,
+            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+        )
         .ok_or_else(hiring::backend_unavailable_error)
 }
 
@@ -366,14 +374,21 @@ fn gen_candidate(
 ) -> Result<HiringCandidateProfile> {
     let (c, bid) = (TurnCancel::default(), r.id.clone());
     k.hiring.register_cancel(hid, c.clone());
-    let raw = infer_opt(
-        (k.providers.clone(), bid.clone()),
-        prompt,
-        Duration::from_secs(12),
-        c,
+    let timeout = if r.native().is_some() {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(12)
+    };
+    let raw = infer_opt((k.providers.clone(), bid.clone()), prompt, timeout, c)
+        .ok_or_else(hiring::backend_unavailable_error)?;
+    let stripped = turns::live::utility::strip_single_json_fence(&raw);
+    interview::parse_candidate_profile(
+        stripped,
+        ord,
+        role,
+        (Some(bid), Some(r.model.clone())),
+        tags,
     )
-    .ok_or_else(hiring::backend_unavailable_error)?;
-    interview::parse_candidate_profile(&raw, ord, role, (Some(bid), Some(r.model.clone())), tags)
 }
 
 fn emit_interview_pair(db: &Connection, hid: &HiringId, tid: TurnId, reply: String) -> Result<()> {
