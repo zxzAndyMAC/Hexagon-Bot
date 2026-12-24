@@ -1293,7 +1293,7 @@ export const useAppStore = create<AppState>((set, get) => {
           client.query({ op: 'list_groups' }),
           client.query({ op: 'list_fallback_chains' }),
           client.query({ op: 'list_backends', kind_filter: null }),
-          client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }),
+          client.query({ op: 'query_memories', scope: null, search: null, include_tombstoned: false }).catch(() => null),
           client.query({
             op: 'get_usage_report',
             window: get().usageWindow,
@@ -1315,7 +1315,7 @@ export const useAppStore = create<AppState>((set, get) => {
         const groups = groupsRes.op === 'group_list' ? groupsRes.groups : []
         const fallbackChains = chainsRes.op === 'fallback_chain_list' ? chainsRes.chains : []
         const backends = backendsRes.op === 'backend_list' ? backendsRes.backends : []
-        const memories = memRes.op === 'memory_list' ? memRes.entries : []
+        const memories = memRes && memRes.op === 'memory_list' ? memRes.entries : []
         const usageReport = usageRes.op === 'usage_report' ? usageRes.report : null
         const debugLogStatus = debugRes && debugRes.op === 'debug_log_status' ? debugRes.status : null
         const mcpServers = mcpRes && mcpRes.op === 'mcp_server_list' ? mcpRes.servers : []
@@ -2797,6 +2797,20 @@ export const useAppStore = create<AppState>((set, get) => {
         const currentState = get()
         const isLiveMatchingTurn = currentState.liveTurns[sessionId]?.turn_id === delta.turn_id
         if (!isLiveMatchingTurn && hasAssistantAfterLastUser(currentState.snapshots[sessionId])) {
+          break
+        }
+        if (
+          delta.error.code === 'unknown_side_effect_in_flight' &&
+          !isLiveMatchingTurn &&
+          currentState.recoveryQueue !== null &&
+          !currentState.recoveryQueue.entries.some(
+            (c) =>
+              c.session_id === sessionId &&
+              c.status !== 'completed' &&
+              c.status !== 'cancelled' &&
+              c.disposition.kind !== 'terminal',
+          )
+        ) {
           break
         }
         const failedWs = currentState.snapshots[sessionId]?.summary.workspace ?? currentState.sessions.find((x) => x.session_id === sessionId)?.workspace

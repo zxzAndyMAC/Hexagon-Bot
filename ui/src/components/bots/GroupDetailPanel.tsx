@@ -91,13 +91,18 @@ export function GroupDetailPanel({
           <Button
             size="sm"
             variant="primary"
-            onClick={() =>
+            data-group-start-chat-btn
+            onClick={() => {
+              const targetWorkspace: WorkspaceScope =
+                activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
+                  ? activeWorkspaceScope
+                  : { kind: 'unbound' }
               void createNewSession(
                 { kind: 'group_chat', group_id: group.group_id },
-                activeWorkspaceScope ?? { kind: 'unbound' },
+                targetWorkspace,
                 group.display_name,
               )
-            }
+            }}
           >
             <Icon name="message" size={13} />
             {t('bots.groupStartChat')}

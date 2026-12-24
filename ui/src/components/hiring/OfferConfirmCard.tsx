@@ -6,6 +6,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Camera, Check } from 'lucide-react'
 import type {
+  AgentBackendStatus,
   CapabilityOverride,
   FallbackChain,
   FallbackChainId,
@@ -14,6 +15,8 @@ import type {
   HiringCandidateProfile,
   PersonaOverlay,
 } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { isBackendReady, isDemoBackend } from '@/components/ui/routeCascaderHelpers'
 import { normalizePersonaOverlay, validatePersonaStyleMarkdown } from '@/lib/hiringHelpers'
 import { AvatarSetupDialog } from '@/components/ui/AvatarSetupDialog'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
@@ -26,6 +29,44 @@ import { PersonaToggleControl } from './PersonaToggleControl'
 
 const NO_GROUP = '__standalone__'
 const DEFAULT_CHAIN = '__default_chain__'
+
+function isConcreteModelId(id: string | null | undefined): id is string {
+  if (!id) return false
+  const trimmed = id.trim()
+  if (!trimmed) return false
+  const lower = trimmed.toLowerCase()
+  return lower !== 'default' && !lower.startsWith('demo-')
+}
+
+function resolveDefaultOfferRoute(
+  candidate: HiringCandidateProfile,
+  backends: readonly AgentBackendStatus[],
+): { engine: string; model: string } | null {
+  const readyBackends = backends.filter((b) => !isDemoBackend(b) && isBackendReady(b))
+  if (readyBackends.length === 0) return null
+
+  const pickModel = (b: AgentBackendStatus, preferredModel?: string | null): string | null => {
+    if (isConcreteModelId(preferredModel)) return preferredModel.trim()
+    const fromAvailable = b.available_models.find(isConcreteModelId)
+    if (fromAvailable) return fromAvailable.trim()
+    const fromDescriptors = b.model_descriptors?.find((d) => isConcreteModelId(d.id))?.id
+    return fromDescriptors ? fromDescriptors.trim() : null
+  }
+
+  const recId = candidate.recommended_backend_id?.trim()
+  const preferred = recId ? readyBackends.find((b) => b.backend_id === recId) : undefined
+  if (preferred) {
+    const model = pickModel(preferred, candidate.recommended_model_id)
+    if (model) return { engine: preferred.display_name, model }
+  }
+
+  for (const backend of readyBackends) {
+    const model = pickModel(backend)
+    if (model) return { engine: backend.display_name, model }
+  }
+
+  return null
+}
 
 export interface OfferConfirmPayload {
   displayName: string
@@ -62,11 +103,12 @@ export function OfferConfirmCard({
   onConfirm,
 }: OfferConfirmCardProps) {
   const { t } = useTranslation()
+  const backends = useAppStore((s) => s.backends)
   const [displayName, setDisplayName] = useState(candidate.display_name)
   const [workSoulOverride, setWorkSoulOverride] = useState(candidate.work_soul_markdown)
   const [persona, setPersona] = useState<PersonaOverlay>(() => normalizePersonaOverlay(initialPersona ?? candidate.persona))
   const [targetGroupId, setTargetGroupId] = useState<string>(defaultGroupId ?? NO_GROUP)
-  const [fallbackChainId, setFallbackChainId] = useState<string>(fallbackChains[0]?.chain_id ?? DEFAULT_CHAIN)
+  const [fallbackChainId, setFallbackChainId] = useState<string>(DEFAULT_CHAIN)
   const [importSummary, setImportSummary] = useState(true)
   const [customAvatar, setCustomAvatar] = useState<CustomAvatarMeta | null>(null)
   const [avatarDialogOpen, setAvatarDialogOpen] = useState(false)
@@ -80,12 +122,17 @@ export function OfferConfirmCard({
     setWorkSoulOverride(candidate.work_soul_markdown)
     setPersona(normalizePersonaOverlay(initialPersona ?? candidate.persona))
     setTargetGroupId(defaultGroupId ?? NO_GROUP)
-    setFallbackChainId(fallbackChains[0]?.chain_id ?? DEFAULT_CHAIN)
+    setFallbackChainId(DEFAULT_CHAIN)
     setImportSummary(true)
     setCustomAvatar(null)
   } else if (open !== prevOpen) {
     setPrevOpen(open)
   }
+
+  const defaultRoute = resolveDefaultOfferRoute(candidate, backends)
+  const defaultChainLabel = defaultRoute
+    ? t('hiring.defaultChainWithRoute', { engine: defaultRoute.engine, model: defaultRoute.model })
+    : t('hiring.defaultChainOption')
 
   const personaValidation = validatePersonaStyleMarkdown(persona.style_markdown ?? '')
   const canConfirm = !submitting && displayName.trim().length > 0 && (!persona.enabled || personaValidation.ok)
@@ -174,7 +221,7 @@ export function OfferConfirmCard({
                   value={fallbackChainId}
                   onValueChange={setFallbackChainId}
                   options={[
-                    { value: DEFAULT_CHAIN, label: t('hiring.defaultChainOption') },
+                    { value: DEFAULT_CHAIN, label: defaultChainLabel },
                     ...fallbackChains.map((c) => ({ value: c.chain_id, label: c.name })),
                   ]}
                 />

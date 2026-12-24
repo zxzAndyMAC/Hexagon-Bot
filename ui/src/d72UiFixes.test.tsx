@@ -227,6 +227,32 @@ describe('D72-1b: turn_failed(unknown_side_effect_in_flight) auto-refreshes snap
       if (req.op === 'load_session' && req.session_id === sid) {
         return Promise.resolve({ op: 'session_loaded', snapshot: hydratedSnap })
       }
+      if (req.op === 'list_recovery_checkpoints') {
+        return Promise.resolve({
+          op: 'recovery_checkpoint_list',
+          queue: {
+            auto_resume_safe_count: 0,
+            human_review_required_count: 1,
+            halted_count: 0,
+            entries: [
+              {
+                command_id: 'cmd-d72-unknown-1',
+                action_id: 'act-d72-unknown-1',
+                session_id: sid,
+                turn_id: turnId,
+                attempt_count: 1,
+                max_recovery_attempts: 3,
+                status: 'review',
+                disposition: { kind: 'outcome_unknown_review', reasons: ['unknown_external_write'] },
+                has_unknown_external_write: true,
+                has_pending_human_approval: false,
+                idempotent_safe: false,
+                summary: 'External write requires reconciliation',
+              },
+            ],
+          },
+        })
+      }
       return origQuery(req)
     })
 
@@ -609,6 +635,7 @@ describe('D72-3: Multi-turn wire_log replay & stale inlineError suppression', ()
     // 5. ChatView defense-in-depth still renders unknown_side_effect_in_flight even when !hasUnansweredLastUser
     await act(async () => {
       useAppStore.setState((s) => ({
+        recoveryQueue: null,
         sessionErrors: {
           ...s.sessionErrors,
           [sidA]: {

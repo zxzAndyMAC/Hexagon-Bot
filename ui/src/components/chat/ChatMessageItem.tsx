@@ -275,7 +275,9 @@ export function ChatMessageItem({
 
   if (k.kind === 'system_notice') {
     if (isStructuredSystemNoticeError(k.code, k.message)) {
-      const activeSessionError = sessionId ? sessionErrors[sessionId] : undefined
+      const hasUnresolvedRecovery = recoveryQueue === null || recoveryQueue.entries.some((c) => (!sessionId || c.session_id === sessionId) && c.status !== 'completed' && c.status !== 'cancelled' && c.disposition.kind !== 'terminal')
+      const rawSessionError = sessionId ? sessionErrors[sessionId] : undefined
+      const activeSessionError = rawSessionError?.error.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery ? undefined : rawSessionError
       const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
       if (shouldSuppressSystemNoticeEntry({ entry, snapshotEntries, activeSessionError, botDisplayName: botName })) {
         return null
@@ -316,13 +318,7 @@ export function ChatMessageItem({
         else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
         else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
       }
-      const isResolvedUnknown =
-        k.code === 'unknown_side_effect_in_flight' &&
-        recoveryQueue !== null &&
-        activeSessionError?.error.code !== 'unknown_side_effect_in_flight' &&
-        !recoveryQueue.entries.some(
-          (c) => (!sessionId || c.session_id === sessionId) && c.status !== 'completed' && c.status !== 'cancelled' && c.disposition.kind !== 'terminal',
-        )
+      const isResolvedUnknown = k.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery && !liveTurnActive
       return (
         <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
           <StructuredErrorCard model={model} botLabel={botLabel} resolved={isResolvedUnknown} canRetryTurn={canRetryNoticeTurn} onAction={handleNoticeAction} onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined} />

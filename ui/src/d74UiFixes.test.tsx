@@ -953,6 +953,7 @@ describe('D74-4: Single red card deduplication + reloaded historical SystemNotic
     await act(async () => {
       useAppStore.setState({
         toasts: [],
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           [sid]: {
@@ -1022,6 +1023,7 @@ describe('D74-4: Single red card deduplication + reloaded historical SystemNotic
     await act(async () => {
       useAppStore.setState({
         toasts: [],
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           [sid]: {

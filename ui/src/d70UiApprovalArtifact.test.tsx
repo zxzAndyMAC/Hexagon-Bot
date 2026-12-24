@@ -602,6 +602,7 @@ describe('D70-UI: Read-only Bot L0 Badge & inspectUnknownSideEffect Fallback', (
     await act(async () => {
       useAppStore.setState({
         toasts: [],
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           'sess-demo-repo': {
@@ -650,6 +651,7 @@ describe('D70-UI: Read-only Bot L0 Badge & inspectUnknownSideEffect Fallback', (
     await act(async () => {
       useAppStore.setState({
         toasts: [],
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           'sess-demo-repo': {

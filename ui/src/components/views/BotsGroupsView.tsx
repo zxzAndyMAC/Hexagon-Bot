@@ -79,12 +79,11 @@ export function BotsGroupsView() {
   const selectedGroup = groups.find((g) => g.group_id === selectedGroupId) ?? null
 
   const activeWorkspaceScope = useMemo(() => {
-    const activeSnap = activeSessionId ? snapshots[activeSessionId] : undefined
-    if (activeSnap && activeSnap.summary.workspace.kind !== 'unbound') {
-      return activeSnap.summary.workspace
-    }
-    const anyBound = sessions.find((s) => s.workspace.kind !== 'unbound')
-    return anyBound ? anyBound.workspace : null
+    if (!activeSessionId) return null
+    const ws =
+      snapshots[activeSessionId]?.summary.workspace ??
+      sessions.find((s) => s.session_id === activeSessionId)?.workspace
+    return ws && ws.kind !== 'unbound' ? ws : null
   }, [activeSessionId, snapshots, sessions])
 
   const startRename = (
