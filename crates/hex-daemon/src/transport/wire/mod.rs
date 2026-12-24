@@ -123,6 +123,7 @@ impl Kernel {
                     | C::BindBackendCredential { .. }
                     | C::PrepareSpeechCredential { .. }
                     | C::SaveSpeechConfig { .. }
+                    | C::DeleteSpeechCredential { .. }
                     | C::GuideBackend {
                         action: GuideAction::OpenKeychainPrompt { .. },
                         ..
@@ -642,6 +643,7 @@ impl Kernel {
             | C::UpdateBotPersona { .. } => return hiring::command(self, s, c),
             C::PrepareSpeechCredential { .. }
             | C::SaveSpeechConfig { .. }
+            | C::DeleteSpeechCredential { .. }
             | C::TestSpeechRoute { .. }
             | C::CancelVoiceSynthesis { .. }
             | C::TranscribeVoice { .. }

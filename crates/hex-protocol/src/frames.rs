@@ -1685,6 +1685,10 @@ pub enum CommandRequest {
         session_id: String,
         utterance_seq: SafeU64,
     },
+    // Remove the stored OS Keychain credential for a speech provider (idempotent).
+    DeleteSpeechCredential {
+        provider: SpeechCredentialProvider,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -2208,6 +2212,10 @@ pub enum CommandResponse {
     VoiceSynthesisCancelled {
         session_id: String,
         utterance_seq: SafeU64,
+    },
+    // Speech credential removed; returns updated redacted speech configuration view.
+    SpeechCredentialDeleted {
+        config: SpeechConfigView,
     },
 }
 

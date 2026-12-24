@@ -104,7 +104,8 @@ static int readImage(NSPasteboard *board, uint64_t expected, PasteImage *output)
     [self discard];
 }
 + (int)pick:(int)avatar {
-    if (!NSThread.isMainThread || pending || !(epoch = [HexagonNative focus])) return -1;
+    if (!NSThread.isMainThread || pending) return -1;
+    if (!(epoch = [HexagonNative focus])) return -2;
     NSOpenPanel *panel = NSOpenPanel.openPanel;
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = !avatar;

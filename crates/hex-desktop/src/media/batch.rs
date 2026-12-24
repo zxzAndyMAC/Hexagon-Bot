@@ -121,11 +121,38 @@ pub async fn process(
     Ok(batch)
 }
 
+// D81-G08 (INV-D81-09): Mirror D80 invoke.rs:804-828 fail-closed ordering.
+// Check document/page/peer integrity first (Unauthorized), then separate
+// focus-epoch drift as UserCancelled with zero dialog, disk read, or upload.
+pub(crate) fn check_pick_integrity(doc_and_peer_valid: bool, focus_matches: bool) -> Result<()> {
+    if !doc_and_peer_valid {
+        return Err(denied());
+    }
+    if !focus_matches {
+        return Err(native::focus_lost_cancelled());
+    }
+    Ok(())
+}
+
+// D81-G08 (INV-D81-09): Reclassify a generic `denied()` produced mid-batch when
+// document/page/peer integrity remained valid and only focus drifted.
+pub(crate) fn classify_pick_failure(
+    err: ProtocolError,
+    doc_and_peer_valid: bool,
+    focus_matches: bool,
+) -> ProtocolError {
+    if err == denied() && doc_and_peer_valid && !focus_matches {
+        native::focus_lost_cancelled()
+    } else {
+        err
+    }
+}
+
 // A blocked provider retains the only permit after timeout or cancellation.
 // No worker can publish: the awaiting ticket alone owns the result.
-pub(crate) async fn paste_image(
+pub(crate) async fn paste_image_checked(
     ticket: &cancel::Ticket<'_>,
-    live: impl Fn() -> bool,
+    check: impl Fn() -> Result<()>,
     read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
 ) -> Result<Vec<u8>> {
     static READER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -144,12 +171,22 @@ pub(crate) async fn paste_image(
         _ = signal.wait_for(|v| *v) => Err(native::cancelled()),
         result = tokio::time::timeout_at(deadline.into(), job) => {
             let bytes = result.map_err(|_| unavailable())?.map_err(|_| unavailable())??;
-            if Instant::now() >= deadline || !ticket.active() || !live() {
+            if Instant::now() >= deadline || !ticket.active() {
                 return Err(denied());
             }
+            check()?;
             Ok(bytes)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn paste_image(
+    ticket: &cancel::Ticket<'_>,
+    live: impl Fn() -> bool,
+    read: impl FnOnce() -> Result<Vec<u8>> + Send + 'static,
+) -> Result<Vec<u8>> {
+    paste_image_checked(ticket, || live().then_some(()).ok_or_else(denied), read).await
 }
 
 pub async fn pick(
@@ -162,38 +199,41 @@ pub async fn pick(
 ) -> Result<serde_json::Value> {
     let state = view.state::<Desktop>();
     let _permit = state.selection.try_acquire().map_err(|_| busy())?;
-    let live = || {
-        workspace::valid_document(&view, &state, page) && native::epoch() == epoch && peer.live()
-    };
-    if !live() {
-        return Err(denied());
-    }
+    let doc_peer_valid =
+        || state.page() == page && peer.live() && workspace::valid_document(&view, &state, page);
+    let check_live = || check_pick_integrity(doc_peer_valid(), native::epoch() == epoch);
+    let live = || check_live().is_ok();
+    check_live()?;
     let avatar = session.is_none();
     let mut inputs = if paste {
         native::confirm(&view, page, native::text::current().paste().into()).await?;
         Vec::new()
     } else {
         let window = view.clone();
+        let connection = peer.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         view.run_on_main_thread(move || {
-            if workspace::valid_document(&window, &window.state::<Desktop>(), page)
-                && native::epoch() == epoch
-            {
-                // D78-P0-5 (INV-D78-07): Hold modal_depth > 0 across blocking
-                // [NSOpenPanel runModal] to pause 3s stream receipt timeouts (D75-2).
-                let result = {
+            let desktop = window.state::<Desktop>();
+            let result = match check_pick_integrity(
+                desktop.page() == page
+                    && connection.live()
+                    && workspace::valid_document(&window, &desktop, page),
+                native::epoch() == epoch,
+            ) {
+                Ok(()) => {
+                    // D78-P0-5 (INV-D78-07): Hold modal_depth > 0 across blocking
+                    // [NSOpenPanel runModal] to pause 3s stream receipt timeouts (D75-2).
                     let _modal = native::enter_modal();
                     super::picker::read(avatar)
-                };
-                let _ = tx.send(result);
-            }
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(result);
         })
         .map_err(|_| unavailable())?;
         rx.await.map_err(|_| denied())??
     };
-    if !live() {
-        return Err(denied());
-    }
+    check_live()?;
     let ticket = peer.batches.begin(page)?;
     ticket.announce(&state, &view, page, Some(state.batch_notice.enter()?))?;
     let valid = || ticket.active() && live();
@@ -201,14 +241,23 @@ pub async fn pick(
         if paste {
             let window = view.clone();
             let connection = peer.clone();
-            let data = paste_image(&ticket, live, move || {
+            let data = paste_image_checked(&ticket, &check_live, move || {
                 let state = window.state::<Desktop>();
-                if state.page() != page || !connection.live() || native::epoch() != epoch {
-                    return Err(denied());
+                check_pick_integrity(
+                    state.page() == page && connection.live(),
+                    native::epoch() == epoch,
+                )?;
+                let data = super::picker::clipboard(epoch);
+                if data.is_err() {
+                    check_pick_integrity(
+                        state.page() == page && connection.live(),
+                        native::epoch() == epoch,
+                    )?;
                 }
-                super::picker::clipboard(epoch)
+                data
             })
             .await?;
+            check_live()?;
             #[cfg(target_os = "macos")]
             {
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -216,9 +265,11 @@ pub async fn pick(
                     let _ = tx.send(native::Native::focus() == epoch);
                 })
                 .map_err(|_| unavailable())?;
-                if !rx.await.unwrap_or(false) || !valid() {
+                let focused = rx.await.map_err(|_| denied())?;
+                if !ticket.active() {
                     return Err(denied());
                 }
+                check_pick_integrity(doc_peer_valid(), focused && native::epoch() == epoch)?;
             }
             inputs.push(Input::Paste(data));
         }
@@ -233,6 +284,7 @@ pub async fn pick(
             serde_json::to_value(item).map_err(|_| invalid())
         }
     }
-    .await;
+    .await
+    .map_err(|err| classify_pick_failure(err, doc_peer_valid(), native::epoch() == epoch));
     ticket.finish(result)
 }
