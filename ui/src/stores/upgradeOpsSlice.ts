@@ -22,6 +22,26 @@ import {
 } from './upgradeOpsHelpers'
 import type { W3Slice, W3SliceHost } from './w3Types'
 
+const UPGRADE_ACK_COMMITTED_KEY = 'hex.upgrade.ackCommitted'
+
+function readAckCommittedWatermark(): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(UPGRADE_ACK_COMMITTED_KEY) : null
+  } catch {
+    return null
+  }
+}
+
+function writeAckCommittedWatermark(watermark: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(UPGRADE_ACK_COMMITTED_KEY, watermark)
+    }
+  } catch {
+    // Ignore storage access or quota failures
+  }
+}
+
 export type {
   AppUpdateChannel,
   AppUpdateUiError,
@@ -448,8 +468,19 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
           state.needsYouEntries.find((e) => e.detail.kind === 'recovery_checkpoint')?.item_id ??
           state.needsYouEntries[0]?.item_id ??
           null
-        const committedVersion =
-          opts?.restoredVersion ?? (upgStatus?.phase.kind === 'committed' ? upgStatus.phase.active_version : null)
+        const committedPhase = upgStatus?.phase.kind === 'committed' ? upgStatus.phase : null
+        const committedWatermark = committedPhase
+          ? `${committedPhase.active_version}:${committedPhase.committed_at_ms}`
+          : null
+        const lastAck = committedWatermark ? readAckCommittedWatermark() : null
+        let bannerVersion: string | null = null
+        if (opts?.restoredVersion != null) {
+          bannerVersion = opts.restoredVersion
+          if (committedWatermark) writeAckCommittedWatermark(committedWatermark)
+        } else if (committedPhase && committedWatermark && committedWatermark !== lastAck) {
+          bannerVersion = committedPhase.active_version
+          writeAckCommittedWatermark(committedWatermark)
+        }
 
         if (upgStatus) {
           set({ upgradeStatus: upgStatus } as Partial<T>)
@@ -457,16 +488,18 @@ export function createUpgradeOpsSlice<T extends W3Slice & W3SliceHost>(
         }
         if (queue) set({ recoveryQueue: queue } as Partial<T>)
 
-        if (committedVersion != null) {
+        if (bannerVersion != null) {
           set({
             resumeBanner: {
-              version: committedVersion,
+              version: bannerVersion,
               restoredSessionCount: Math.max(restoredCount, validSessionIds.size > 0 ? 1 : 0),
               failClosedCount,
               firstNeedsYouId: firstNeedsYou,
               dismissed: false,
             },
           } as Partial<T>)
+        } else {
+          set({ resumeBanner: null } as Partial<T>)
         }
       } catch {
         // Non-fatal startup hydration

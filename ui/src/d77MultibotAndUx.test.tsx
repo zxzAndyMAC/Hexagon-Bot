@@ -764,6 +764,7 @@ describe('D77-5 Group 4: Error dedup, retry suppression, inspect_unknown_side_ef
     await act(async () => {
       useAppStore.setState({
         toasts: [],
+        recoveryQueue: null,
         sessionErrors: {
           [sid]: {
             session_id: sid,
@@ -1846,6 +1847,7 @@ describe('D77 R1 BLOCK & Non-Blocking Regressions (B1–B3, N1–N2)', () => {
             ],
           },
         },
+        recoveryQueue: null,
         sessionErrors: {
           [sid]: {
             session_id: sid,

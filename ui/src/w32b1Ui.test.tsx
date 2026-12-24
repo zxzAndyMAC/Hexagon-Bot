@@ -486,6 +486,7 @@ describe('W32B1-UI: B1 InlineError Retry Routing & Inline Edit Draft Retention',
     // 2. unknown_side_effect_in_flight: renders 0 retry buttons
     await act(async () => {
       useAppStore.setState({
+        recoveryQueue: null,
         sessionErrors: {
           'sess-demo-repo': {
             session_id: 'sess-demo-repo',

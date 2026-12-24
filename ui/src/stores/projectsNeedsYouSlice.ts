@@ -152,9 +152,44 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         } finally {
           if (needsNative) get().endNativePrompt()
         }
+        if (get().client !== client) return 'failed'
         set({ resolvingNeedsYouId: null } as Partial<T>)
         if (res.op === 'needs_you_resolved') {
-          set((s) => ({ needsYouEntries: s.needsYouEntries.filter((e) => e.item_id !== entry.item_id) }) as Partial<T>)
+          const targetSid =
+            entry.detail.kind === 'recovery_checkpoint'
+              ? entry.detail.entry.session_id
+              : liveEntry.detail.kind === 'recovery_checkpoint'
+                ? liveEntry.detail.entry.session_id
+                : null
+          set((s) => {
+            const patch: Record<string, unknown> = {
+              needsYouEntries: s.needsYouEntries.filter((e) => e.item_id !== entry.item_id),
+            }
+            if (targetSid) {
+              const rawErrors = (
+                s as unknown as {
+                  sessionErrors?: Record<string, { error?: { code?: string | null } } | null | undefined>
+                }
+              ).sessionErrors
+              if (rawErrors && rawErrors[targetSid]?.error?.code === 'unknown_side_effect_in_flight') {
+                const nextErrors = { ...rawErrors }
+                delete nextErrors[targetSid]
+                patch.sessionErrors = nextErrors
+              }
+            }
+            return patch as Partial<T>
+          })
+          if (targetSid) {
+            const host = get() as unknown as {
+              refreshRecoveryCheckpoints?: (includeTerminal?: boolean) => Promise<unknown>
+            }
+            if (typeof host.refreshRecoveryCheckpoints === 'function') {
+              void host.refreshRecoveryCheckpoints(false)
+            }
+            if (get().snapshots[targetSid]) {
+              void get().refreshSessionSnapshot(targetSid)
+            }
+          }
           get().pushToast({ tone: 'ok', text: i18n.t('needsYou.resolvedToast') })
           return 'resolved'
         }

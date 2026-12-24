@@ -68,6 +68,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const snapshots = useAppStore((s) => s.snapshots)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
+  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const draftsBySession = useAppStore((s) => s.draftsBySession)
   const pastedSnippetsBySession = useAppStore((s) => s.pastedSnippetsBySession)
   const attachmentsBySession = useAppStore((s) => s.attachmentsBySession)
@@ -176,12 +177,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const entries: TimelineEntry[] = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
   const proposedPlans = useMemo(() => snapshot?.proposed_plans ?? [], [snapshot?.proposed_plans])
-  const workspace = snapshot?.summary.workspace ?? UNBOUND_WORKSPACE
+  const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
+  const activeSummary = snapshot?.summary ?? activeSessionSummary
+  const workspace = activeSummary?.workspace ?? UNBOUND_WORKSPACE
   const workspaceRootPath =
     workspace.kind !== 'unbound' && workspace.display_name.startsWith('/') ? workspace.display_name : null
-  const target = snapshot?.summary.target
-  const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
-  const sessionTitle = snapshot?.summary.title ?? activeSessionSummary?.title ?? t('sidebar.newChat')
+  const target = activeSummary?.target
+  const sessionTitle = activeSummary?.title ?? t('sidebar.newChat')
   const activeBot = useMemo(
     () =>
       target?.kind === 'direct_bot'
@@ -223,9 +225,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   }, [activeGroup, liveTurn, bots, groupReplyTarget, activeGroupMembers])
   const isTauriMode = clientMode === 'tauri'
   const isColdStart = entries.length === 0 && !liveTurn
-  const activeSummary = activeSessionId
-    ? (snapshots[activeSessionId]?.summary ?? sessions.find((s) => s.session_id === activeSessionId))
-    : undefined
   const isSessionArchived = Boolean(activeSummary?.archived)
   const hasUnansweredLastUser = useMemo(() => {
     let lastUserIdx = -1
@@ -238,11 +237,26 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (lastUserIdx < 0) return false
     return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
   }, [entries])
+  const hasUnresolvedRecoveryForSession = Boolean(
+    activeSessionId &&
+      recoveryQueue?.entries.some(
+        (c) =>
+          c.session_id === activeSessionId &&
+          c.status !== 'completed' &&
+          c.status !== 'cancelled' &&
+          c.disposition.kind !== 'terminal',
+      ),
+  )
+  const isResolvedUnknownInlineError =
+    rawInlineError?.error.code === 'unknown_side_effect_in_flight' &&
+    recoveryQueue !== null &&
+    !hasUnresolvedRecoveryForSession
   const inlineError =
-    rawInlineError &&
-    rawInlineError.turn_id &&
-    !hasUnansweredLastUser &&
-    rawInlineError.error.code !== 'unknown_side_effect_in_flight'
+    isResolvedUnknownInlineError ||
+    (rawInlineError &&
+      rawInlineError.turn_id &&
+      !hasUnansweredLastUser &&
+      rawInlineError.error.code !== 'unknown_side_effect_in_flight')
       ? null
       : rawInlineError
   const inlineErrorModel = useMemo(

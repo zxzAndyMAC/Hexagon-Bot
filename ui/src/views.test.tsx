@@ -208,6 +208,7 @@ describe('View 2: AI Compose, Fallback Alt+↑/↓ + aria-live & 5s Memory Toast
   it('streams AI compose draft, confirms 1-click into View 1, reorders fallback via Alt+↓ with aria-live, and undoes memory delete', async () => {
     const el = await mountApp()
     await act(async () => {
+      await useAppStore.getState().selectSession('sess-demo-repo')
       useAppStore.getState().setActiveView('bots')
     })
 
@@ -1319,6 +1320,7 @@ describe('W1-UX-POLISH (UX-AUDIT-DEMO 6 P0 + 5 P1 Behavioral Coverage)', () => {
     }
     await act(async () => {
       useAppStore.setState({
+        recoveryQueue: null,
         snapshots: {
           ...useAppStore.getState().snapshots,
           'sess-demo-repo': { ...snap, entries: [...snap.entries, unknownEntry] },

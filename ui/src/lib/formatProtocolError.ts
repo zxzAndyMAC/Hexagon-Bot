@@ -44,7 +44,7 @@ export interface StructuredErrorModel {
 }
 
 const BARE_ENUM_RE =
-  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|unsupported|invalid_frame|max_bot_hops_reached)$/i
+  /^(?:BackendUnavailable|PolicyHardRefusal|AuthExpired|QuotaExhausted|RateLimited|ValidationFailed|Unauthorized|NotFound|Conflict|BackendBlocked|BackendAmbiguous|ContextOverflow|UnknownSideEffectInFlight|UnboundWorkspaceMemoryDenied|SecretRedactionBlocked|UserCancelled|Unsupported|InvalidFrame|MaxBotHopsReached|Internal|backend_unavailable|policy_hard_refusal|auth_expired|quota_exhausted|rate_limited|validation_failed|unauthorized|secret_redaction_blocked|user_cancelled|unsupported|invalid_frame|max_bot_hops_reached)$/i
 
 const BOT_PREFIX_RE = /^\[([^[\]\r\n]{1,64})\]\s+(.+)$/s
 
@@ -288,6 +288,18 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (/keychain\s+storage\s+unavailable/i.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.keychainUnavailable'),
+      reason: '',
+      primaryAction: null,
+      secondaryAction: null,
+      rawCode: code ?? 'backend_unavailable',
+      rawDetails,
+    }
+  }
+
   const transientMatch = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(combined)
   if (
     action?.kind === 'switch_backend' ||
@@ -385,6 +397,10 @@ export function parseStructuredChatError(input: {
 export function formatProtocolErrorMessage(error: ProtocolError): string {
   const raw = `${error.message ?? ''} ${error.details ?? ''}`
 
+  if (/keychain\s+storage\s+unavailable/i.test(raw)) {
+    return i18n.t('errors.keychainUnavailable')
+  }
+
   if (/backend_blocked(?::[^\s:,;]+)?/i.test(raw) || error.recovery_action?.kind === 'open_permissions_settings') {
     const m = /backend_blocked(?::([^\s:,;]+))?/i.exec(raw)
     return i18n.t('chat.structuredErrors.backendBlockedTitle', {
@@ -465,8 +481,13 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
       return i18n.t('errors.policyHardRefusal')
     case 'permission_denied_by_user':
       return i18n.t('errors.permissionDenied')
-    case 'user_cancelled':
+    case 'user_cancelled': {
+      const trimmed = (error.message ?? '').trim()
+      if (trimmed && !BARE_ENUM_RE.test(trimmed) && !/^[A-Za-z0-9_.-]+$/.test(trimmed)) {
+        return trimmed
+      }
       return i18n.t('errors.userCancelled')
+    }
     case 'stale_attempt_epoch':
       return i18n.t('errors.staleAttempt')
     case 'unbound_workspace_memory_denied':
