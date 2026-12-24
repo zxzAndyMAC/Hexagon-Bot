@@ -115,9 +115,14 @@ static int readImage(NSPasteboard *board, uint64_t expected, PasteImage *output)
         if (@available(macOS 11.0,*)) panel.allowedContentTypes = @[UTTypePNG,UTTypeJPEG,UTTypeWebP,UTTypeGIF];
         else return -1;
     }
-    if ([HexagonNative choose:panel] != NSModalResponseOK) return 0;
-    if (!panel.URLs.count || panel.URLs.count > 128 || (avatar && panel.URLs.count != 1) ||
-        epoch != [HexagonNative focus]) return -1;
+    // D78-P0-5 (INV-D78-06): Check app activation + focusEpoch (not keyWindow)
+    // after NSOpenPanel dismissal so XPC NSRemoteSavePanel focus return never
+    // false-positives while app switch / clickjacking still fails closed (-2).
+    NSInteger response = [HexagonNative choose:panel];
+    if (response == NSModalResponseAbort) return -2;
+    if (response != NSModalResponseOK) return 0;
+    if (!NSApp.active || epoch != [HexagonNative epoch]) return -2;
+    if (!panel.URLs.count || panel.URLs.count > 128 || (avatar && panel.URLs.count != 1)) return -1;
     pending = panel.URLs;
     return (int)pending.count;
 }

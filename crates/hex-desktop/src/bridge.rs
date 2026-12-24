@@ -107,12 +107,20 @@ pub fn execution(frame: &ClientFrame) -> bool {
 
 // D75-2: ResolveToolApproval waits for post-confirmation daemon commit; give it
 // a 15s reply budget instead of 3s wire::LIMIT without entering execution().
+// D78-P0-2: StartHiringSession and SwapHiringCandidate wait for native candidate
+// generation + process-group teardown (up to 30s daemon ceiling), so stratify
+// their reply budget to 55s to eliminate 31.7s `Command outcome unconfirmed`.
 pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
     match frame {
         ClientFrame::Command {
             command: CommandRequest::GenerateAvatar { .. },
             ..
         } => Duration::from_secs(190),
+        ClientFrame::Command {
+            command:
+                CommandRequest::StartHiringSession { .. } | CommandRequest::SwapHiringCandidate { .. },
+            ..
+        } => Duration::from_secs(55),
         ClientFrame::Command {
             command: CommandRequest::NavigateBrowser { .. },
             ..

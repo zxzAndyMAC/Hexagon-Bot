@@ -131,6 +131,10 @@ pub fn cancelled() -> ProtocolError {
     ProtocolError::new(ErrorCode::UserCancelled, text::current().cancelled())
 }
 
+pub(crate) fn focus_lost_cancelled() -> ProtocolError {
+    focus_lost(text::current())
+}
+
 fn focus_lost(lang: text::Language) -> ProtocolError {
     ProtocolError::new(ErrorCode::UserCancelled, lang.focus_lost_cancelled())
 }

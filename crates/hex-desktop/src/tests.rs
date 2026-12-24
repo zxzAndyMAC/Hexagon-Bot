@@ -4,6 +4,7 @@ mod d65_select_model;
 mod d68_polish;
 mod d70_acl_artifact;
 mod d77_desktop_bridge;
+mod d78_desktop_cure;
 mod offline_sample;
 mod scope;
 mod w34a;

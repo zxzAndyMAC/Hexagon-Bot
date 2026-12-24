@@ -214,6 +214,12 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     reviewWindow = panel;
     NSInteger result = [panel runModal];
     reviewWindow = nil;
+    // D78-P0-5: Synchronously restore mainWindow key focus after XPC NSOpenPanel
+    // dismissal while the app remains active so keyWindow return does not race.
+    NSWindow *target = mainWindow;
+    if (result == NSModalResponseOK && NSApp.active && target) {
+        [target makeKeyAndOrderFront:nil];
+    }
     focusIfReady();
     return result;
 }

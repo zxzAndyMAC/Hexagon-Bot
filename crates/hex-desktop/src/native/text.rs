@@ -54,6 +54,35 @@ impl Language {
             other => other,
         }
     }
+
+    // D78-P1-2 (INV-D78-08): Map only fixed daemon-emitted recovery summaries
+    // into localized static copy; arbitrary text is NEVER treated as a key.
+    pub fn known_recovery_summary(self, raw: &str) -> Option<&'static str> {
+        match raw.trim() {
+            "External write requires reconciliation" => {
+                Some(self.recovery_summary_external_write())
+            }
+            "Separate approval required" => Some(self.recovery_summary_separate_approval()),
+            "Local projection" => Some(self.recovery_summary_local_projection()),
+            "Unverified native turn completion — read-only reconciliation required" => {
+                Some(self.recovery_summary_unverified_turn())
+            }
+            "Unverified native write/command outcome — read-only reconciliation required" => {
+                Some(self.recovery_summary_unverified_write())
+            }
+            "Native process group cleanup unconfirmed — read-only reconciliation required" => {
+                Some(self.recovery_summary_cleanup_unconfirmed())
+            }
+            "Read-only reconciliation required" => {
+                Some(self.recovery_summary_reconciliation_required())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn recovery_summary(self, raw: &str) -> &str {
+        self.known_recovery_summary(raw).unwrap_or(raw)
+    }
 }
 
 // Only the named interpolation subset of i18next is needed by native dialogs.
@@ -219,8 +248,79 @@ messages! {
     ];
     approve => ["批准", "核准", "Approve", "承認", "Aprobar", "Aprovar", "Approuver"];
     deny => ["拒绝", "拒絕", "Deny", "拒否", "Rechazar", "Recusar", "Refuser"];
-    resume => ["确认恢复", "確認恢復", "Confirm resume", "再開を確認", "Confirmar reanudación", "Confirmar retomada", "Confirmer la reprise"];
+    resume => [
+        "确认已核查并解锁",
+        "確認已核查並解鎖",
+        "Confirm reviewed & unlock",
+        "確認完了してロック解除",
+        "Confirmar revisión y desbloquear",
+        "Confirmar revisão e desbloquear",
+        "Confirmer la vérification et déverrouiller"
+    ];
     abandon => ["放弃恢复", "放棄恢復", "Abandon recovery", "復旧を中止", "Abandonar recuperación", "Abandonar recuperação", "Abandonner la reprise"];
+    recovery_summary_external_write => [
+        "存在未确认的外部写入，需核查工作区状态",
+        "存在未確認的外部寫入，需核查工作區狀態",
+        "External write requires workspace reconciliation",
+        "未確認の外部書き込みがあるため、ワークスペースの確認が必要です",
+        "Una escritura externa requiere verificar el estado del espacio de trabajo",
+        "Uma gravação externa requer verificar o estado do espaço de trabalho",
+        "Une écriture externe nécessite de vérifier l’état de l’espace de travail"
+    ];
+    recovery_summary_separate_approval => [
+        "需要单独的人工审批",
+        "需要單獨的人工審批",
+        "Separate human approval required",
+        "別途の人手による承認が必要です",
+        "Se requiere una aprobación manual separada",
+        "É necessária uma aprovação manual separada",
+        "Une approbation manuelle distincte est requise"
+    ];
+    recovery_summary_local_projection => [
+        "本地状态投影待核对",
+        "本機狀態投影待核對",
+        "Local state projection awaiting review",
+        "ローカル状態の投影を確認する必要があります",
+        "Proyección de estado local pendiente de revisión",
+        "Projeção de estado local aguardando revisão",
+        "Projection d’état local en attente de vérification"
+    ];
+    recovery_summary_unverified_turn => [
+        "原生执行轮次结束状态未确认，需只读核查工作区",
+        "原生執行回合結束狀態未確認，需唯讀核查工作區",
+        "Unverified native turn completion — read-only workspace check required",
+        "ネイティブ実行ターンの完了状態が未確認のため、読み取り専用の確認が必要です",
+        "Finalización de turno nativo sin verificar: se requiere revisión de solo lectura",
+        "Conclusão de turno nativo não verificada — requer verificação somente leitura",
+        "Fin de tour natif non vérifiée — vérification en lecture seule requise"
+    ];
+    recovery_summary_unverified_write => [
+        "原生写入或命令执行结果未确认，需只读核查工作区",
+        "原生寫入或命令執行結果未確認，需唯讀核查工作區",
+        "Unverified native write or command outcome — read-only workspace check required",
+        "ネイティブ書き込みまたはコマンド結果が未確認のため、読み取り専用の確認が必要です",
+        "Resultado de escritura o comando nativo sin verificar: se requiere revisión de solo lectura",
+        "Resultado de gravação ou comando nativo não verificado — requer verificação somente leitura",
+        "Résultat d’écriture ou de commande native non vérifié — vérification en lecture seule requise"
+    ];
+    recovery_summary_cleanup_unconfirmed => [
+        "原生进程组清理未确认，需只读核查工作区",
+        "原生程序組清理未確認，需唯讀核查工作區",
+        "Native process group cleanup unconfirmed — read-only workspace check required",
+        "ネイティブプロセスグループの終了確認が未完了のため、読み取り専用の確認が必要です",
+        "Limpieza del grupo de procesos nativos sin confirmar: se requiere revisión de solo lectura",
+        "Limpeza do grupo de processos nativos não confirmada — requer verificação somente leitura",
+        "Nettoyage du groupe de processus natifs non confirmé — vérification en lecture seule requise"
+    ];
+    recovery_summary_reconciliation_required => [
+        "需进行只读状态核查",
+        "需進行唯讀狀態核查",
+        "Read-only workspace reconciliation required",
+        "読み取り専用の整合性確認が必要です",
+        "Se requiere verificación de solo lectura",
+        "Requer verificação somente leitura",
+        "Vérification en lecture seule requise"
+    ];
     push(remote) => ["推送至 {{remote}}","推送至 {{remote}}","Push to {{remote}}","{{remote}} にプッシュ","Enviar a {{remote}}","Enviar para {{remote}}","Pousser vers {{remote}}"];
     setup(label) => ["设置工作树 {{label}}","設定工作樹 {{label}}","Set up worktree {{label}}","作業ツリー {{label}} を設定","Configurar árbol de trabajo {{label}}","Configurar árvore de trabalho {{label}}","Configurer l’arbre de travail {{label}}"];
     hook(action, tree, plan, hash, enabled) => [
@@ -242,13 +342,13 @@ messages! {
         "{{action}}\nEspace de travail {{scope}}\nÉlément {{item}} · révision {{rev}}\nDécision {{decision}}\nNote {{note}}"
     ];
     recovery(summary, session, turn, command, action, attempt, unknown) => [
-        "恢复 · {{summary}}\n会话 {{session}} · 轮次 {{turn}}\n命令 {{command}} · 操作 {{action}}\n尝试次数 {{attempt}} · 外部写入结果未知 {{unknown}}\n恢复会创建一次新尝试，放弃会关闭此检查点。",
-        "恢復 · {{summary}}\n工作階段 {{session}} · 回合 {{turn}}\n命令 {{command}} · 操作 {{action}}\n嘗試次數 {{attempt}} · 外部寫入結果未知 {{unknown}}\n恢復會建立一次新嘗試，放棄會關閉此檢查點。",
-        "Recovery · {{summary}}\nSession {{session}} · Turn {{turn}}\nCommand {{command}} · Action {{action}}\nAttempt {{attempt}} · Unknown external write {{unknown}}\nResume creates a new attempt. Abandon closes this checkpoint.",
-        "復旧 · {{summary}}\nセッション {{session}} · ターン {{turn}}\nコマンド {{command}} · 操作 {{action}}\n試行回数 {{attempt}} · 外部書き込みの結果が不明 {{unknown}}\n再開すると新たに試行し、中止するとこのチェックポイントを閉じます。",
-        "Recuperación · {{summary}}\nSesión {{session}} · Turno {{turn}}\nComando {{command}} · Acción {{action}}\nIntento {{attempt}} · Escritura externa sin confirmar {{unknown}}\nReanudar inicia otro intento. Abandonar cierra este punto de control.",
-        "Recuperação · {{summary}}\nSessão {{session}} · Turno {{turn}}\nComando {{command}} · Ação {{action}}\nTentativa {{attempt}} · Gravação externa sem confirmação {{unknown}}\nRetomar inicia outra tentativa. Abandonar fecha este ponto de verificação.",
-        "Reprise · {{summary}}\nSession {{session}} · Tour {{turn}}\nCommande {{command}} · Action {{action}}\nTentative {{attempt}} · Écriture externe non confirmée {{unknown}}\nLa reprise lance une nouvelle tentative. L’abandon ferme ce point de contrôle."
+        "恢复 · {{summary}}\n会话 {{session}} · 轮次 {{turn}}\n命令 {{command}} · 操作 {{action}}\n尝试次数 {{attempt}} · 外部写入结果未知 {{unknown}}\n确认后将标记核查完成并解除工作区隔离，不会自动重放历史写入；放弃会关闭此检查点。",
+        "恢復 · {{summary}}\n工作階段 {{session}} · 回合 {{turn}}\n命令 {{command}} · 操作 {{action}}\n嘗試次數 {{attempt}} · 外部寫入結果未知 {{unknown}}\n確認後將標記核查完成並解除工作區隔離，不會自動重放歷史寫入；放棄會關閉此檢查點。",
+        "Recovery · {{summary}}\nSession {{session}} · Turn {{turn}}\nCommand {{command}} · Action {{action}}\nAttempt {{attempt}} · Unknown external write {{unknown}}\nConfirming marks the review complete and unlocks workspace isolation without automatically replaying historical writes. Abandoning closes this checkpoint.",
+        "復旧 · {{summary}}\nセッション {{session}} · ターン {{turn}}\nコマンド {{command}} · 操作 {{action}}\n試行回数 {{attempt}} · 外部書き込みの結果が不明 {{unknown}}\n確認すると確認完了として記録し、過去の書き込みを自動再実行せずにワークスペースの隔離を解除します。中止するとこのチェックポイントを閉じます。",
+        "Recuperación · {{summary}}\nSesión {{session}} · Turno {{turn}}\nComando {{command}} · Acción {{action}}\nIntento {{attempt}} · Escritura externa sin confirmar {{unknown}}\nConfirmar marca la revisión como completada y desbloquea el aislamiento del espacio de trabajo sin volver a reproducir automáticamente escrituras anteriores. Abandonar cierra este punto de control.",
+        "Recuperação · {{summary}}\nSessão {{session}} · Turno {{turn}}\nComando {{command}} · Ação {{action}}\nTentativa {{attempt}} · Gravação externa sem confirmação {{unknown}}\nConfirmar marca a revisão como concluída e desbloqueia o isolamento do espaço de trabalho sem reproduzir automaticamente gravações anteriores. Abandonar fecha este ponto de verificação.",
+        "Reprise · {{summary}}\nSession {{session}} · Tour {{turn}}\nCommande {{command}} · Action {{action}}\nTentative {{attempt}} · Écriture externe non confirmée {{unknown}}\nConfirmer marque la vérification comme terminée et lève l’isolement de l’espace de travail sans rejouer automatiquement les écritures précédentes. L’abandon ferme ce point de contrôle."
     ];
     update(backend, versions, channel, kind, plan, hash, command, rollback) => [
         "更新后端 {{backend}}\n版本 {{versions}} · 渠道 {{channel}} · 安装类型 {{kind}}\n计划 {{plan}}\nSHA-256 {{hash}}\n命令（仅展示）{{command}}\n将更改已安装的可执行文件。回滚说明 {{rollback}}",
