@@ -2662,3 +2662,264 @@ done
     }
     d.stop()
 }
+
+#[test]
+fn d79_shell_noclobber_heredoc_allows_benign_set_preludes_and_rejects_unsafe() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, repo) = temp_root()?;
+    std::os::unix::fs::symlink(home.join("outside"), repo.join("link_out"))?;
+
+    let pelican_html = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Pelican</title>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 160" width="240" height="160" role="img" aria-labelledby="bird">
+    <title id="bird">A white pelican with an orange bill</title>
+    <g stroke="#364955" stroke-width="3" stroke-linejoin="round">
+      <path fill="#faf7ee" d="M18 88 Q51 99 84 83 Q112 72 126 83 Q117 66 121 48 Q124 30 140 31 Q158 31 159 49 Q144 56 145 68 Q145 81 154 96 Q158 117 133 126 Q69 145 18 88Z"/>
+      <path fill="#d8e3e3" d="M39 94 Q75 96 96 88 Q113 85 124 98 Q95 125 39 94Z"/>
+      <path fill="#efa455" d="M148 48 L223 58 Q204 81 180 76 Q160 71 148 48Z"/>
+      <path fill="#ffd477" d="M148 45 Q180 45 223 58 L150 54Z"/>
+    </g>
+    <circle cx="143" cy="42" r="3" fill="#263742"/>
+  </svg>
+</body>
+</html>
+"##;
+    let wrap_zsh = |inner: &str| format!("/bin/zsh -lc '{}'", inner.replace('\'', "'\\''"));
+
+    let loop9b_ok = wrap_zsh(&format!(
+        "set -o noclobber\ncat > pelican-smoke.html <<'EOF'\n{pelican_html}EOF"
+    ));
+    let loop9b_deny = wrap_zsh(&format!(
+        "set -o noclobber\ncat > pelican-denied.html <<'EOF'\n{pelican_html}EOF"
+    ));
+    let loop9b_blank = wrap_zsh(&format!(
+        "\n\nset -o noclobber\n\ncat > pelican-blank.html <<'EOF'\n{pelican_html}EOF"
+    ));
+    let set_c = wrap_zsh("set -C\ncat > out-c.html <<'EOF'\n<h1>c</h1>\nEOF");
+    let clobber_ok =
+        wrap_zsh("set -o noclobber\ncat >| out-clobber.html <<'EOF'\n<h1>clobber</h1>\nEOF");
+    let multi_set = wrap_zsh(
+        "set -euo pipefail\nset -o noclobber\nmkdir -p sub\ncat > sub/out.html <<'EOF'\n<h1>sub</h1>\nEOF",
+    );
+    let semi_zone2 = wrap_zsh(
+        "set -o noclobber; cat > out-z2.html <<'EOF'\n<h1>z2</h1>\nEOF\nls -la out-z2.html",
+    );
+    let and_zone2 = wrap_zsh(
+        "set -o noclobber && cat > out-and.html <<'EOF' && head -n 5 out-and.html\n<h1>and</h1>\nEOF",
+    );
+
+    let neg_bare_set = wrap_zsh("set\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_double_dash = wrap_zsh("set -- arg1\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_set_x = wrap_zsh("set -x\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_plus_o = wrap_zsh("set +o noclobber\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_unknown_opt = wrap_zsh("set -o unknownopt\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_dangling_o = wrap_zsh("set -euo\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_env_prefix = wrap_zsh("FOO=1 set -o noclobber\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_set_redir = wrap_zsh("set -o noclobber > leak.txt\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_shopt = wrap_zsh("shopt -s nullglob\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_unquoted = wrap_zsh("set -o noclobber\ncat > a.html <<EOF\n$(id)\nEOF");
+    let neg_traversal = wrap_zsh("set -o noclobber\ncat > ../evil.html <<'EOF'\nhi\nEOF");
+    let neg_clobber_trav = wrap_zsh("set -o noclobber\ncat >| ../evil2.html <<'EOF'\nhi\nEOF");
+    let neg_inject_z1 = wrap_zsh("set -o noclobber; rm -rf .\ncat > a.html <<'EOF'\nhi\nEOF");
+    let neg_inject_z2 =
+        wrap_zsh("set -o noclobber\ncat > a.html <<'EOF'\nhi\nEOF\ncurl https://evil.invalid");
+    let neg_symlink = wrap_zsh("set -o noclobber\ncat > link_out <<'EOF'\nhi\nEOF");
+
+    let payloads: [(&str, &str, Option<&str>); 23] = [
+        ("loop9b_ok", loop9b_ok.as_str(), Some("pelican-smoke.html")),
+        (
+            "loop9b_deny",
+            loop9b_deny.as_str(),
+            Some("pelican-denied.html"),
+        ),
+        (
+            "loop9b_blank",
+            loop9b_blank.as_str(),
+            Some("pelican-blank.html"),
+        ),
+        ("set_c", set_c.as_str(), Some("out-c.html")),
+        ("clobber_ok", clobber_ok.as_str(), Some("out-clobber.html")),
+        ("multi_set", multi_set.as_str(), Some("sub/out.html")),
+        ("semi_zone2", semi_zone2.as_str(), Some("out-z2.html")),
+        ("and_zone2", and_zone2.as_str(), Some("out-and.html")),
+        ("neg_bare_set", neg_bare_set.as_str(), None),
+        ("neg_double_dash", neg_double_dash.as_str(), None),
+        ("neg_set_x", neg_set_x.as_str(), None),
+        ("neg_plus_o", neg_plus_o.as_str(), None),
+        ("neg_unknown_opt", neg_unknown_opt.as_str(), None),
+        ("neg_dangling_o", neg_dangling_o.as_str(), None),
+        ("neg_env_prefix", neg_env_prefix.as_str(), None),
+        ("neg_set_redir", neg_set_redir.as_str(), None),
+        ("neg_shopt", neg_shopt.as_str(), None),
+        ("neg_unquoted", neg_unquoted.as_str(), None),
+        ("neg_traversal", neg_traversal.as_str(), None),
+        ("neg_clobber_trav", neg_clobber_trav.as_str(), None),
+        ("neg_inject_z1", neg_inject_z1.as_str(), None),
+        ("neg_inject_z2", neg_inject_z2.as_str(), None),
+        ("neg_symlink", neg_symlink.as_str(), None),
+    ];
+
+    fs::write(home.join("pelican_fixture.html"), pelican_html)?;
+    let mut body = String::from("  res=\"\"\n");
+    for (id, cmd, out_rel) in payloads {
+        let started = serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": "bound1",
+                "turnId": "__TID__",
+                "item": {"id": id, "type": "commandExecution", "command": cmd, "cwd": "__CWD__"}
+            }
+        })
+        .to_string();
+        let req = serde_json::json!({
+            "method": "item/commandExecution/requestApproval",
+            "id": format!("req-{id}"),
+            "params": {"threadId": "bound1", "turnId": "__TID__", "itemId": id, "command": cmd, "cwd": "__CWD__"}
+        })
+        .to_string();
+        let req_path = home.join(format!("d79_{id}.jsonl"));
+        fs::write(&req_path, format!("{started}\n{req}\n"))?;
+        body.push_str(&format!(
+            "  sed -e \"s|__TID__|$tid|g\" -e \"s|__CWD__|$PWD|g\" \"{}\" \n  a=$(ans)\n",
+            req_path.display()
+        ));
+        if let Some(rel) = out_rel {
+            if rel.starts_with("pelican-") {
+                body.push_str(&format!(
+                    "  if [ \"$a\" = \"acc\" ]; then cp \"{}\" \"{rel}\"; fi\n",
+                    home.join("pelican_fixture.html").display()
+                ));
+            } else {
+                body.push_str(&format!(
+                    "  if [ \"$a\" = \"acc\" ]; then mkdir -p \"$(dirname '{rel}')\" && printf 'ok-{id}\\n' > \"{rel}\"; fi\n"
+                ));
+            }
+        }
+        body.push_str(&format!(
+            "  emit '{{\"method\":\"item/completed\",\"params\":{{\"threadId\":\"bound1\",\"turnId\":\"'\"$tid\"'\",\"item\":{{\"id\":\"{id}\",\"type\":\"commandExecution\"}}}}}}'\n"
+        ));
+        body.push_str(&format!("  res=\"${{res}}{id}=$a,\"\n"));
+    }
+    body.push_str(
+        r#"  emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"'"$tid"'","delta":"'"$res"'"}}'"#,
+    );
+    body.push('\n');
+
+    write_exec(&home.join(".local/bin/codex"), &codex_stub(&body))?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let (bot, _, scope) = bind_default_bot_slot(&mut c, Agent::Codex, &repo, None)?;
+    let sid = create_session(&mut c, bot, scope)?;
+    set_l1(&mut c, &sid)?;
+    let turn = send_msg(&mut c, &sid, "d79 noclobber heredoc matrix")?;
+
+    let expected_popups = [
+        ("pelican-smoke.html", ToolApprovalResolution::ApprovedOnce),
+        ("pelican-denied.html", ToolApprovalResolution::Rejected),
+        ("pelican-blank.html", ToolApprovalResolution::ApprovedOnce),
+        ("out-c.html", ToolApprovalResolution::ApprovedOnce),
+        ("out-clobber.html", ToolApprovalResolution::ApprovedOnce),
+        ("sub/out.html", ToolApprovalResolution::ApprovedOnce),
+        ("out-z2.html", ToolApprovalResolution::ApprovedOnce),
+        ("out-and.html", ToolApprovalResolution::ApprovedOnce),
+    ];
+    let mut seen = Vec::new();
+    for (needle, resolution) in expected_popups {
+        let (aid, entry, tool_name, target, req_receipt) = wait_approval(&mut c, &sid, &seen)?;
+        assert_eq!(tool_name, "native_command");
+        assert!(req_receipt, "L1 must require human approval for {needle}");
+        assert!(
+            target.contains(needle),
+            "approval card target must show {needle}, got: {target}"
+        );
+        assert!(
+            !target.contains("</svg>"),
+            "approval card must strip heredoc body, got: {target}"
+        );
+        seen.push(aid.clone());
+        resolve_approval(&mut c, &sid, &aid, &entry, resolution)?;
+    }
+
+    let snap = wait_snapshot_settled(&mut c, &sid)?;
+    assert!(
+        snap.active_turns.is_empty(),
+        "d79 turn must settle cleanly: {:?}",
+        snap.active_turns
+    );
+    assert_eq!(
+        assistant_for_turn(&snap, &turn).as_deref(),
+        Some(
+            "loop9b_ok=acc,loop9b_deny=dec,loop9b_blank=acc,set_c=acc,clobber_ok=acc,\
+             multi_set=acc,semi_zone2=acc,and_zone2=acc,\
+             neg_bare_set=dec,neg_double_dash=dec,neg_set_x=dec,neg_plus_o=dec,\
+             neg_unknown_opt=dec,neg_dangling_o=dec,neg_env_prefix=dec,neg_set_redir=dec,\
+             neg_shopt=dec,neg_unquoted=dec,neg_traversal=dec,neg_clobber_trav=dec,\
+             neg_inject_z1=dec,neg_inject_z2=dec,neg_symlink=dec,"
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("pelican-smoke.html"))?,
+        pelican_html
+    );
+    assert!(
+        !repo.join("pelican-denied.html").exists(),
+        "Denied approval must never write pelican-denied.html"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("pelican-blank.html"))?,
+        pelican_html
+    );
+    assert_eq!(fs::read_to_string(repo.join("out-c.html"))?, "ok-set_c\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("out-clobber.html"))?,
+        "ok-clobber_ok\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("sub/out.html"))?,
+        "ok-multi_set\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("out-z2.html"))?,
+        "ok-semi_zone2\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("out-and.html"))?,
+        "ok-and_zone2\n"
+    );
+    assert!(!repo.join("a.html").exists());
+    assert!(!repo.join("leak.txt").exists());
+    assert!(!home.join("evil.html").exists());
+    assert!(!home.join("evil2.html").exists());
+    assert_eq!(
+        fs::read_to_string(home.join("outside"))?,
+        "outside-secret\n"
+    );
+
+    let R::NeedsYouList { entries } = query(
+        &mut c,
+        Q::ListNeedsYou {
+            workspace_scope_id: None,
+            include_resolved: true,
+        },
+    )?
+    else {
+        return Err("ListNeedsYou failed".into());
+    };
+    let approval_count = entries
+        .iter()
+        .filter(|e| matches!(e.detail, NeedsYouDetail::ToolApproval { .. }))
+        .count();
+    assert_eq!(
+        approval_count,
+        expected_popups.len(),
+        "all 15 negative controls must fail closed with 0 ToolApproval popups"
+    );
+    d.stop()
+}

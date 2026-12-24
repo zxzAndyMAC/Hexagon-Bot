@@ -1,4 +1,4 @@
-//! Fail-closed shell risk classifier and lexical analyzers (`<= 425L`).
+//! Fail-closed shell risk classifier and lexical analyzers (`<= 450L` prod).
 use super::shell_lex::{self, ShellTokenKind as Kind};
 use hex_core::ToolRiskClass;
 
@@ -213,6 +213,33 @@ pub(crate) fn is_safe_ro_sed_args(args: &[&str]) -> bool {
     let owned: Vec<String> = args.iter().map(|&s| s.to_owned()).collect();
     extract_tool("sed", &owned, &mut Vec::new()).is_some()
 }
+/// Validates strictly side-effect-free POSIX `set` safety options (`-e`/`-u`/`-C` and
+/// `-o errexit|nounset|noclobber|pipefail`, including combined trailing `o` like `-euo pipefail`).
+pub(crate) fn is_benign_set_args<S: AsRef<str>>(args: &[S]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    let mut it = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = it.next() {
+        let Some(flags) = arg.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            return false;
+        };
+        let (short, takes_opt) = flags
+            .strip_suffix('o')
+            .map_or((flags, false), |p| (p, true));
+        if !short.bytes().all(|b| matches!(b, b'e' | b'u' | b'C')) {
+            return false;
+        }
+        if takes_opt
+            && !it
+                .next()
+                .is_some_and(|o| matches!(o, "errexit" | "nounset" | "noclobber" | "pipefail"))
+        {
+            return false;
+        }
+    }
+    true
+}
 fn extract_git(args: &[String], paths: &mut Vec<String>) -> Option<()> {
     let mut it = args.iter();
     let sub = loop {
@@ -338,6 +365,7 @@ fn is_destructive(cmd: &str) -> bool {
                     .iter()
                     .any(|a| has_word("write delete", &a.to_ascii_lowercase())),
                 "mv" | "cp" | "tee" => outside_arg(args),
+                "set" => !is_benign_set_args(args),
                 _ => false,
             }
     })
@@ -416,4 +444,102 @@ fn outside_arg(args: &[String]) -> bool {
         }
         (dd || !a.starts_with('-')) && (a.starts_with(['/', '~']) || a.contains(".."))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benign_set_args_whitelist_and_risk_classification() {
+        for ok in [
+            &["-C"][..],
+            &["-e"],
+            &["-u"],
+            &["-eu"],
+            &["-eC"],
+            &["-uC"],
+            &["-euC"],
+            &["-o", "noclobber"],
+            &["-o", "errexit"],
+            &["-o", "nounset"],
+            &["-o", "pipefail"],
+            &["-euo", "pipefail"],
+            &["-euCo", "noclobber"],
+            &[
+                "-o",
+                "errexit",
+                "-o",
+                "nounset",
+                "-o",
+                "noclobber",
+                "-o",
+                "pipefail",
+            ],
+            &["-euo", "pipefail", "-o", "noclobber"],
+            &["-e", "-u", "-C"],
+        ] {
+            assert!(is_benign_set_args(ok), "must allow set args: {ok:?}");
+        }
+        for bad in [
+            &[][..],
+            &["-"],
+            &["--"],
+            &["--", "arg1"],
+            &["-C", "--", "arg1"],
+            &["-x"],
+            &["-v"],
+            &["-a"],
+            &["-f"],
+            &["-k"],
+            &["-c"],
+            &["+C"],
+            &["+e"],
+            &["+u"],
+            &["+o", "noclobber"],
+            &["-o"],
+            &["-euo"],
+            &["-oo", "noclobber"],
+            &["-oe", "noclobber"],
+            &["-o=noclobber"],
+            &["-o", "unknownopt"],
+            &["-o", "xtrace"],
+            &["-o", "NOCLOBBER"],
+            &["-o", "-e"],
+            &["-o", ""],
+            &["-o", "noclobber", "extra"],
+            &["arg1"],
+        ] {
+            assert!(!is_benign_set_args(bad), "must reject set args: {bad:?}");
+        }
+        assert_eq!(
+            classify_shell_risk("set -o noclobber\ncat > pelican-smoke.html <<'EOF'"),
+            ToolRiskClass::CommandExec
+        );
+        assert_eq!(
+            classify_shell_risk("set -o noclobber\ncat >| pelican-smoke.html <<'EOF'"),
+            ToolRiskClass::CommandExec
+        );
+        assert_eq!(
+            classify_shell_risk("set -euo pipefail\nprintf '%s\\n' ok > out.txt"),
+            ToolRiskClass::CommandExec
+        );
+        assert_eq!(
+            classify_shell_risk("set\ncat > a.html <<'EOF'"),
+            ToolRiskClass::DestructiveMutation
+        );
+        assert_eq!(
+            classify_shell_risk("set -x\ncat > a.html <<'EOF'"),
+            ToolRiskClass::DestructiveMutation
+        );
+        assert_eq!(
+            classify_shell_risk("set +o noclobber\ncat > a.html <<'EOF'"),
+            ToolRiskClass::DestructiveMutation
+        );
+        assert_eq!(
+            classify_shell_risk("set -o noclobber\ncat > ../evil.html <<'EOF'"),
+            ToolRiskClass::DestructiveMutation
+        );
+        assert_eq!(extract_readonly_inspection_paths("set -o noclobber"), None);
+    }
 }
