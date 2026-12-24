@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: Duration = Duration::from_millis(1500);
+pub(crate) const LIMIT: Duration = Duration::from_millis(4500);
+pub(crate) const PHASE1_LIMIT: Duration = Duration::from_millis(1000);
+pub(crate) const PHASE2_LIMIT: Duration = Duration::from_millis(3000);
+const PROBE_CMD: &str = r#"builtin printf '\0HEX_PATH\0%s\0' "$PATH""#;
 
 fn baseline(home: &Path) -> Result<Vec<PathBuf>> {
     if !home.is_absolute() {
@@ -79,7 +82,7 @@ pub(crate) fn search_path(home: &Path, deadline: Instant) -> Result<OsString> {
     std::env::join_paths(dirs).map_err(|_| denied())
 }
 
-fn trusted(dir: &Path, home: &Path) -> bool {
+pub(crate) fn trusted(dir: &Path, home: &Path) -> bool {
     dir.is_absolute()
         && (dir.starts_with(home)
             || dir.starts_with("/opt/homebrew")
@@ -94,7 +97,7 @@ fn trusted(dir: &Path, home: &Path) -> bool {
         })
 }
 
-fn merge(base: OsString, home: &Path, output: &[u8]) -> Option<OsString> {
+pub(crate) fn merge(base: OsString, home: &Path, output: &[u8]) -> Option<OsString> {
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&base).collect();
     let path = std::str::from_utf8(output)
         .ok()?
@@ -111,18 +114,42 @@ fn merge(base: OsString, home: &Path, output: &[u8]) -> Option<OsString> {
     std::env::join_paths(dirs).ok()
 }
 
-fn read(shell: &Path, home: &Path, limit: Duration) -> Option<Vec<u8>> {
-    run(
-        shell,
-        home,
-        limit,
-        ["-ilc", r#"builtin printf '\0HEX_PATH\0%s\0' "$PATH""#],
-    )
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PhaseOutcome {
+    Output(Vec<u8>),
+    Timeout,
+    Failed,
 }
+
+#[cfg(test)]
+fn read(shell: &Path, home: &Path, limit: Duration) -> Option<Vec<u8>> {
+    run(shell, home, limit, ["-ilc", PROBE_CMD])
+}
+
+#[cfg(test)]
 fn run(shell: &Path, home: &Path, limit: Duration, args: [&str; 2]) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + limit;
-    let (mut reader, writer) = UnixStream::pair().ok()?;
-    let child = Command::new(shell)
+    match run_phase(shell, home, limit, args) {
+        PhaseOutcome::Output(bytes) => Some(bytes),
+        PhaseOutcome::Timeout | PhaseOutcome::Failed => None,
+    }
+}
+
+pub(crate) fn run_phase(
+    shell: &Path,
+    home: &Path,
+    limit: Duration,
+    args: [&str; 2],
+) -> PhaseOutcome {
+    if limit.is_zero() {
+        return PhaseOutcome::Timeout;
+    }
+    let Some(deadline) = Instant::now().checked_add(limit) else {
+        return PhaseOutcome::Failed;
+    };
+    let Ok((mut reader, writer)) = UnixStream::pair() else {
+        return PhaseOutcome::Failed;
+    };
+    let Ok(child) = Command::new(shell)
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
@@ -133,40 +160,62 @@ fn run(shell: &Path, home: &Path, limit: Duration, args: [&str; 2]) -> Option<Ve
         .stderr(Stdio::null())
         .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
         .spawn()
-        .ok()?;
-    let child = Group {
+    else {
+        return PhaseOutcome::Failed;
+    };
+    let mut child = Group {
         child,
         finished: false,
     };
-    let mut bytes = Vec::new();
     let result = (|| {
+        let mut bytes = Vec::new();
         let mut buf = [0; 4096];
         loop {
-            reader
-                .set_read_timeout(Some(deadline.checked_duration_since(Instant::now())?))
-                .ok()?;
-            let n = reader.read(&mut buf).ok()?;
-            if n == 0 {
-                break;
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return PhaseOutcome::Timeout;
+            };
+            if reader.set_read_timeout(Some(rem)).is_err() {
+                return PhaseOutcome::Failed;
             }
-            bytes.extend_from_slice(&buf[..n]);
-            if bytes.len() > 16400 {
-                return None;
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if bytes.len() > 16400 {
+                        return PhaseOutcome::Failed;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return PhaseOutcome::Timeout;
+                }
+                Err(_) => return PhaseOutcome::Failed,
             }
         }
         while Instant::now() < deadline {
             #[cfg(target_os = "macos")]
             if crate::native::Native::shell_exited(child.child.id() as i32) == 1 {
-                return Some(bytes);
+                return PhaseOutcome::Output(bytes);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        None
+        PhaseOutcome::Timeout
     })();
     drop(reader);
-    let mut child = child;
     let success = child.finish();
-    result.filter(|_| success)
+    match result {
+        PhaseOutcome::Output(bytes) if success => PhaseOutcome::Output(bytes),
+        PhaseOutcome::Output(_) => PhaseOutcome::Failed,
+        other => other,
+    }
 }
 
 // The blocking job owns the child even after the caller's deadline expires.
@@ -217,27 +266,65 @@ pub struct Shell {
     slot: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>>,
 }
 
+pub(crate) fn probe_two_phase_with<F>(
+    base: OsString,
+    home: &Path,
+    deadline: Instant,
+    mut run_step: F,
+) -> (OsString, Status)
+where
+    F: FnMut([&str; 2], Duration) -> PhaseOutcome,
+{
+    let Some(left1) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return (base, Status::Timeout);
+    };
+    let (current, phase1_loaded, phase1_status) =
+        match run_step(["-lc", PROBE_CMD], left1.min(PHASE1_LIMIT)) {
+            PhaseOutcome::Output(data) => match merge(base.clone(), home, &data) {
+                Some(merged) => (merged, true, Status::Loaded),
+                None => (base, false, Status::InvalidOutput),
+            },
+            PhaseOutcome::Timeout => (base, false, Status::Timeout),
+            PhaseOutcome::Failed => (base, false, Status::ProbeFailed),
+        };
+
+    let Some(left2) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return if phase1_loaded {
+            (current, Status::Loaded)
+        } else {
+            (current, Status::Timeout)
+        };
+    };
+
+    match run_step(["-ilc", PROBE_CMD], left2.min(PHASE2_LIMIT)) {
+        PhaseOutcome::Output(data) => match merge(current.clone(), home, &data) {
+            Some(merged) => (merged, Status::Loaded),
+            None if phase1_loaded => (current, Status::Loaded),
+            None => (current, Status::InvalidOutput),
+        },
+        PhaseOutcome::Timeout if phase1_loaded => (current, Status::Loaded),
+        PhaseOutcome::Timeout => (current, Status::Timeout),
+        PhaseOutcome::Failed if phase1_loaded => (current, Status::Loaded),
+        PhaseOutcome::Failed => (current, phase1_status),
+    }
+}
+
 fn probe(home: &Path, deadline: Instant) -> Option<(OsString, Status)> {
     let base = search_path(home, deadline).ok()?;
     let user = User::from_uid(geteuid()).ok()??;
     if user.dir != home || !matches!(user.shell.to_str()?, "/bin/bash" | "/bin/zsh") {
         return Some((base, Status::UnsupportedShell));
     }
-    let left = deadline.checked_duration_since(Instant::now())?;
-    let Some(data) = read(&user.shell, home, left) else {
-        return Some((
-            base,
-            if Instant::now() >= deadline {
-                Status::Timeout
-            } else {
-                Status::ProbeFailed
-            },
-        ));
-    };
-    Some(match merge(base.clone(), home, &data) {
-        Some(path) => (path, Status::Loaded),
-        None => (base, Status::InvalidOutput),
-    })
+    let shell = user.shell;
+    Some(probe_two_phase_with(base, home, deadline, |args, limit| {
+        run_phase(&shell, home, limit, args)
+    }))
 }
 impl Shell {
     pub fn report(&self) -> Result<Report> {
