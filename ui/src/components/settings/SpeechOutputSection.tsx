@@ -8,6 +8,7 @@ import { AlertTriangle, CheckCircle2, KeyRound, Play, Volume2 } from 'lucide-rea
 import type {
   DoubaoTtsResourceId,
   SpeechCredentialProvider,
+  SpeechDiagnosticCode,
   TtsEngineId,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -27,6 +28,19 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+
+const KNOWN_HUMAN_DIAGNOSTIC_CODES: ReadonlySet<SpeechDiagnosticCode> = new Set([
+  'ok',
+  'missing_credential',
+  'auth_rejected',
+  'iam_key_misuse',
+  'resource_speaker_mismatch',
+  'rate_limited',
+  'network_timeout',
+  'local_fallback_active',
+  'audio_device_unavailable',
+  'unsupported_platform',
+])
 
 function credentialProviderForTts(engine: TtsEngineId): SpeechCredentialProvider | null {
   if (engine === 'doubao_tts3') return 'doubao_speech'
@@ -342,10 +356,26 @@ export function SpeechOutputSection() {
               ) : (
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-orange-ink" />
               )}
-              <span className="min-w-0 flex-1">
-                {t(diagnosticHintKey(speechRouteTestResult.diagnostic_code))}
-                {speechRouteTestResult.summary ? ` · ${speechRouteTestResult.summary}` : ''}
-              </span>
+              <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 flex-1">
+                  {t(diagnosticHintKey(speechRouteTestResult.diagnostic_code))}
+                  {!KNOWN_HUMAN_DIAGNOSTIC_CODES.has(speechRouteTestResult.diagnostic_code) &&
+                  speechRouteTestResult.summary
+                    ? ` · ${speechRouteTestResult.summary}`
+                    : ''}
+                </span>
+                {speechRouteTestResult.diagnostic_code === 'missing_credential' && activeCredProvider && (
+                  <Button
+                    size="xs"
+                    variant="primary"
+                    loading={speechEnrollingProvider === activeCredProvider}
+                    data-speech-diag-enroll-btn={activeCredProvider}
+                    onClick={() => void enrollSpeechCredential(activeCredProvider)}
+                  >
+                    {t('speech.enrollNowBtn')}
+                  </Button>
+                )}
+              </div>
             </div>
           )}
         </div>

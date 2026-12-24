@@ -11,6 +11,7 @@ import { toastOk, toastUndo } from '@/toast'
 import { customAvatarKey } from '@/lib/customAvatars'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { Icon } from '@/components/Icon'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
@@ -307,6 +308,15 @@ export function BotsGroupsView() {
                           cutoutBg="page"
                         />
                         <span className="min-w-0 flex-1 truncate">{b.display_name}</span>
+                        {b.tool_permissions.kind === 'read_only' && (
+                          <Badge
+                            variant="neutral"
+                            data-bot-readonly-badge={b.bot_id}
+                            className="shrink-0 group-hover/row:hidden group-focus-within/row:hidden"
+                          >
+                            {t('bots.permReadOnlyBadge')}
+                          </Badge>
+                        )}
                       </button>
                       <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/row:opacity-100 group-focus-within/row:opacity-100">
                         <IconButton
@@ -373,9 +383,16 @@ export function BotsGroupsView() {
                     }
                   />
                   <div className="min-w-0">
-                    <h2 className="truncate text-[16px] font-semibold tracking-[-.01em] text-ink">
-                      {selectedBot.display_name}
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="truncate text-[16px] font-semibold tracking-[-.01em] text-ink">
+                        {selectedBot.display_name}
+                      </h2>
+                      {selectedBot.tool_permissions.kind === 'read_only' && (
+                        <Badge variant="neutral" data-bot-readonly-badge={selectedBot.bot_id}>
+                          {t('bots.permReadOnlyBadge')}
+                        </Badge>
+                      )}
+                    </div>
                     <p className="font-mono text-[11.5px] text-ink-3">
                       {t('bots.soulRev', { rev: selectedBot.soul.soul_rev })}
                     </p>

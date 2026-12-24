@@ -69,6 +69,7 @@ import type {
   StreamDeltaEvent,
   ToolApprovalId,
   ToolApprovalResolution,
+  ToolPermissionProfile,
   TurnDiffSnapshot,
   TurnId,
   UpgradeStatusSnapshot,
@@ -283,6 +284,7 @@ export interface ProjectsNeedsYouSlice {
     patch: {
       display_name?: string
       soul_markdown?: string
+      tool_permissions?: ToolPermissionProfile
       default_workspace_id_changed?: boolean
       default_workspace_id?: WorkspaceScopeId | null
       capability_overrides?: CapabilityOverride[] | null

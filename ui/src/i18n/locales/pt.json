@@ -285,7 +285,11 @@
       "actionSwitchEngine": "Trocar motor",
       "actionOpenProviders": "Provedores de modelos"
     },
-    "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de texto inline de {{max}}. Encurte o texto ou envie como anexo de arquivo."
+    "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de texto inline de {{max}}. Encurte o texto ou envie como anexo de arquivo.",
+    "unknownSideEffectResolvedBadge": "Revisado e desbloqueado",
+    "pasteOverBudgetNotice": "O texto combinado ({{size}}) excede o limite de {{max}}. Converta em anexo de arquivo ou importe via +.",
+    "pasteConvertToAttachment": "Converter em anexo",
+    "pasteImportViaPlus": "Importar arquivo via +"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -419,7 +423,13 @@
     "createGroupBotTitle": "Criar Bot e adicionar ao grupo",
     "createGroupBotDesc": "Configure um novo Bot com motor, modelo e esforço de raciocínio e adicione a {{group}}.",
     "createGroupBotSoulPlaceholder": "Descreva o papel e as diretrizes deste Bot…",
-    "createGroupBotConfirm": "Criar e adicionar"
+    "createGroupBotConfirm": "Criar e adicionar",
+    "toolPermissionsLabel": "Permissões de ferramentas",
+    "toolPermissionsDesc": "Escolha se este Bot pode executar ferramentas do workspace sob aprovação de sessão ou permanecer apenas para leitura.",
+    "permStandardWorkspace": "Workspace padrão (com aprovação)",
+    "permReadOnly": "Planejamento somente leitura",
+    "permStandardBadge": "Workspace padrão",
+    "permReadOnlyBadge": "Somente leitura"
   },
   "engines": {
     "sectionBackends": "Detecção e integração de motores",
@@ -552,7 +562,11 @@
     "searchPlaceholder": "Filtrar motores…",
     "filterActionNeeded": "A configurar",
     "modeDirect": "Direto",
-    "modeDemo": "Offline demo"
+    "modeDemo": "Offline demo",
+    "stateDriverUnsupported": "Driver ainda não habilitado",
+    "actionViewDetails": "Ver detalhes",
+    "guideDescDriverUnsupported": "Esta CLI local foi detectada, mas o driver de execução ainda não está habilitado nesta versão.",
+    "guideDriverUnsupportedDetail": "Nenhuma instalação é necessária. Esta versão ainda não habilita um driver de execução para este motor; selecione outro motor pronto."
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -912,7 +926,7 @@
     "bannerPendingApproval": "Uma ação pausada aguardando sua aprovação antes do reinício aguarda sua decisão.",
     "bannerHalted": "A recuperação automática foi pausada após atingir o limite de tentativas.",
     "bannerCount": "{{count}} pendentes",
-    "confirmResume": "Confirmar e retomar",
+    "confirmResume": "Confirmar revisão e desbloquear",
     "safelyAbandon": "Abandonar com segurança",
     "resumedToast": "Tarefa de recuperação confirmada — continuando com segurança",
     "abandonedToast": "Tarefa interrompida abandonada com segurança",
@@ -1519,7 +1533,8 @@
     "polishRawLabel": "Transcrição original",
     "useRawTranscript": "Usar original",
     "restorePolished": "Usar ajustado",
-    "bridgeUnavailable": "Ponte nativa de voz indisponível."
+    "bridgeUnavailable": "Ponte nativa de voz indisponível.",
+    "enrollSpeechKeyHere": "Registrar credencial de voz"
   },
   "workbench": {
     "toggleRight": "Alternar painel direito",
@@ -1544,7 +1559,10 @@
     "expandFullWidth": "Expandir em largura total",
     "restoreSplit": "Restaurar visão dividida",
     "expandRight": "Expandir painel direito",
-    "collapseRight": "Recolher painel direito"
+    "collapseRight": "Recolher painel direito",
+    "openTerminalBtn": "Abrir terminal inferior",
+    "terminalActiveWorkspace": "Workspace vinculado: {{name}}",
+    "terminalUnboundHint": "Nenhum workspace vinculado ainda. Vincule primeiro um diretório de projeto para abrir o terminal."
   },
   "composerQueue": {
     "editItem": "Editar mensagem na fila",
@@ -2048,7 +2066,10 @@
     "suggestFrontendTitle": "Especialista em Frontend e UX",
     "suggestFrontendSummary": "Cuida de tokens de design, acabamento responsivo e regressões de acessibilidade.",
     "suggestQaTitle": "Especialista em QA e Regressão",
-    "suggestQaSummary": "Cria matrizes de teste direcionadas, reproduz casos extremos e protege os portões de entrega."
+    "suggestQaSummary": "Cria matrizes de teste direcionadas, reproduz casos extremos e protege os portões de entrega.",
+    "findingCandidateBtn": "Buscando candidato…",
+    "submittingBannerTitle": "Gerando perfil do candidato e sala de entrevista…",
+    "submittingBannerDesc": "Isso normalmente leva de 10 a 30 segundos. Os campos ficam bloqueados até o candidato ficar pronto."
   },
   "speech": {
     "diag": {
@@ -2106,6 +2127,7 @@
     "speakerErrorEmpty": "O ID de voz (Speaker ID) não pode ficar vazio.",
     "speakerErrorTooLong": "O ID de voz excede o limite de 128 bytes UTF-8.",
     "speakerErrorControlChar": "O ID de voz não pode conter caracteres de controle.",
-    "speakerErrorSecret": "O ID de voz não deve conter chaves de API nem credenciais."
+    "speakerErrorSecret": "O ID de voz não deve conter chaves de API nem credenciais.",
+    "enrollNowBtn": "Registrar chave agora"
   }
 }

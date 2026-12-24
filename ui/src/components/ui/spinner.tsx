@@ -3,14 +3,14 @@
 import * as React from "react"
 import { cn } from "@/lib/utils"
 
-/** 14px 环形：`--line-strong` 轨 + `--ink-2` 顶边，.8s 旋转。`tone="solid"` 用于 primary/ink/danger 按钮内（白顶边）。 */
+/** 14px 环形：`--line-strong` 轨 + `--ink-2` 顶边，.8s 旋转。`tone="solid"` 用于 primary/danger 按钮内（白顶边）；`tone="ink"` 继承按钮文字色（`--page`），深浅模式均高对比。 */
 function Spinner({
   className,
   tone = "default",
   size = 14,
   label,
   ...props
-}: React.ComponentProps<"span"> & { tone?: "default" | "solid"; size?: number; label?: string }) {
+}: React.ComponentProps<"span"> & { tone?: "default" | "solid" | "ink"; size?: number; label?: string }) {
   return (
     <span
       data-slot="spinner"
@@ -20,6 +20,7 @@ function Spinner({
       className={cn(
         "inline-block shrink-0 animate-hx-spin rounded-full border-[1.75px] border-line-strong border-t-ink-2",
         tone === "solid" && "border-white/30 border-t-white",
+        tone === "ink" && "border-current/30 border-t-current",
         className
       )}
       style={{ width: size, height: size }}

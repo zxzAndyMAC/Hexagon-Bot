@@ -17,6 +17,7 @@ import {
   effectiveDispatchReadiness,
   fmtTime,
   installStateLabel,
+  isDriverUnsupported,
   protocolStateLabel,
   quotaBarToneClass,
   readinessBadgeMeta,
@@ -79,12 +80,14 @@ export function EnginesCatalogTab({
       >
         {filteredBackends.map((b) => {
           const readiness = effectiveDispatchReadiness(b)
+          const driverUnsupported = isDriverUnsupported(b)
           const rMeta = readinessBadgeMeta(b, t)
           const quotaEst = b.quota?.source === 'estimated'
           const avgSpeed = speedByBackend.get(b.backend_id) ?? null
           const diagOpen = Boolean(expandedDiagnostics[b.backend_id])
-          const primaryActionLabel =
-            b.ui_status.primary === 'not_installed'
+          const primaryActionLabel = driverUnsupported
+            ? t('engines.actionViewDetails')
+            : b.ui_status.primary === 'not_installed'
               ? t('engines.actionInstall')
               : b.ui_status.primary === 'unauthenticated'
                 ? b.kind === 'direct_llm'
@@ -92,8 +95,8 @@ export function EnginesCatalogTab({
                   : t('engines.actionLogin')
                 : t('engines.actionGuide')
           const primaryActionVariant =
-            b.ui_status.primary === 'not_installed' ||
-            b.ui_status.primary === 'unauthenticated'
+            !driverUnsupported &&
+            (b.ui_status.primary === 'not_installed' || b.ui_status.primary === 'unauthenticated')
               ? 'primary'
               : 'default'
 
@@ -186,6 +189,7 @@ export function EnginesCatalogTab({
                         size="xs"
                         variant={primaryActionVariant}
                         data-open-guide-btn={b.backend_id}
+                        data-driver-unsupported={driverUnsupported ? 'true' : undefined}
                         onClick={() => onOpenGuide(b)}
                       >
                         {primaryActionLabel}

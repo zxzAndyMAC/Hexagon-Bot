@@ -107,6 +107,7 @@ export function ChatMessageItem({
   const sessions = useAppStore((s) => s.sessions)
   const snapshots = useAppStore((s) => s.snapshots)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
+  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
@@ -315,19 +316,16 @@ export function ChatMessageItem({
         else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
         else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
       }
+      const isResolvedUnknown =
+        k.code === 'unknown_side_effect_in_flight' &&
+        recoveryQueue !== null &&
+        activeSessionError?.error.code !== 'unknown_side_effect_in_flight' &&
+        !recoveryQueue.entries.some(
+          (c) => (!sessionId || c.session_id === sessionId) && c.status !== 'completed' && c.status !== 'cancelled' && c.disposition.kind !== 'terminal',
+        )
       return (
-        <div
-          data-entry-seq={entry.seq}
-          data-turn-spacing={spacingKind}
-          className={`w-full ${spacingClass} ${highlightRing}`}
-        >
-          <StructuredErrorCard
-            model={model}
-            botLabel={botLabel}
-            canRetryTurn={canRetryNoticeTurn}
-            onAction={handleNoticeAction}
-            onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
-          />
+        <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
+          <StructuredErrorCard model={model} botLabel={botLabel} resolved={isResolvedUnknown} canRetryTurn={canRetryNoticeTurn} onAction={handleNoticeAction} onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined} />
         </div>
       )
     }

@@ -487,7 +487,13 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
           if (get().client === client && epoch === hiringEpoch) set({ speechEnrollingProvider: null } as Partial<T>)
           return null
         }
-        const enrolled = await client.enrollSpeechCredential({ provider, challengeId: prep.challenge.challenge_id })
+        let enrolled: Awaited<ReturnType<NonNullable<typeof client.enrollSpeechCredential>>>
+        try {
+          get().beginNativePrompt()
+          enrolled = await client.enrollSpeechCredential({ provider, challengeId: prep.challenge.challenge_id })
+        } finally {
+          get().endNativePrompt()
+        }
         if (get().client !== client || epoch !== hiringEpoch) return null
         const saveGen = ++speechSaveGen
         const saved = await client.command({ op: 'save_speech_config', receipt_id: enrolled.credential_receipt_id, patch: {} })

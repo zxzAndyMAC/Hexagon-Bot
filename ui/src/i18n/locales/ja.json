@@ -285,7 +285,11 @@
       "actionSwitchEngine": "エンジンを切替",
       "actionOpenProviders": "モデルプロバイダー"
     },
-    "messageTooLargeNotice": "メッセージ本文は {{size}} で、インライン送信の上限（{{max}}）を超えています。本文を短くするか、ファイル添付として送信してください。"
+    "messageTooLargeNotice": "メッセージ本文は {{size}} で、インライン送信の上限（{{max}}）を超えています。本文を短くするか、ファイル添付として送信してください。",
+    "unknownSideEffectResolvedBadge": "確認済み・解除済み",
+    "pasteOverBudgetNotice": "本文の合計（{{size}}）がテキスト上限（{{max}}）を超えています。ファイル添付に変換するか、+ から読み込んでください。",
+    "pasteConvertToAttachment": "ファイル添付に変換",
+    "pasteImportViaPlus": "+ からファイルを追加"
   },
   "bots": {
     "composePlaceholder": "作りたい Bot やグループを一文で説明してください…",
@@ -419,7 +423,13 @@
     "createGroupBotTitle": "Bot を作成してグループに追加",
     "createGroupBotDesc": "新しい Bot のエンジン・モデル・推論強度を設定し、{{group}} に追加します。",
     "createGroupBotSoulPlaceholder": "この Bot の役割と協働ルールを入力…",
-    "createGroupBotConfirm": "作成して追加"
+    "createGroupBotConfirm": "作成して追加",
+    "toolPermissionsLabel": "ツール権限プロファイル",
+    "toolPermissionsDesc": "この Bot に承認付きワークスペース操作を許可するか、読み取り専用プランニングに制限するかを選択します。",
+    "permStandardWorkspace": "標準ワークスペース（承認保護）",
+    "permReadOnly": "読み取り専用プランニング",
+    "permStandardBadge": "標準ワークスペース",
+    "permReadOnlyBadge": "読み取り専用"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -552,7 +562,11 @@
     "searchPlaceholder": "エンジンを検索…",
     "filterActionNeeded": "要設定",
     "modeDirect": "直結",
-    "modeDemo": "Offline demo"
+    "modeDemo": "Offline demo",
+    "stateDriverUnsupported": "ドライバー未対応",
+    "actionViewDetails": "詳細を見る",
+    "guideDescDriverUnsupported": "ローカル CLI は検出されましたが、現在のバージョンではこのエンジンの実行ドライバーが未有効です。",
+    "guideDriverUnsupportedDetail": "再インストールは不要です。現在のリリースではこのエンジンの実行ドライバーが未対応のため、他の利用可能なエンジンを選択してください。"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -912,7 +926,7 @@
     "bannerPendingApproval": "再起動前に承認待ちだった操作が一時停止しています。",
     "bannerHalted": "自動再試行の上限に達したため一時停止しました。",
     "bannerCount": "{{count}} 件の確認待ち",
-    "confirmResume": "確認して再開",
+    "confirmResume": "確認済みとしてロック解除",
     "safelyAbandon": "安全に破棄",
     "resumedToast": "復旧タスクを確認し、安全に再開しました",
     "abandonedToast": "中断されたタスクを安全に破棄しました",
@@ -1519,7 +1533,8 @@
     "polishRawLabel": "元の文字起こしを表示中",
     "useRawTranscript": "原文を使う",
     "restorePolished": "補正版に戻す",
-    "bridgeUnavailable": "ネイティブ音声ブリッジを利用できません。"
+    "bridgeUnavailable": "ネイティブ音声ブリッジを利用できません。",
+    "enrollSpeechKeyHere": "音声認証情報を登録"
   },
   "workbench": {
     "toggleRight": "右ワークベンチを切替",
@@ -1544,7 +1559,10 @@
     "expandFullWidth": "全幅に展開",
     "restoreSplit": "分割表示に戻す",
     "expandRight": "右パネルを展開",
-    "collapseRight": "右パネルを折りたたむ"
+    "collapseRight": "右パネルを折りたたむ",
+    "openTerminalBtn": "下部ターミナルを開く",
+    "terminalActiveWorkspace": "紐付けワークスペース: {{name}}",
+    "terminalUnboundHint": "ワークスペースが未接続です。管理ターミナルを使うには先にプロジェクトフォルダを紐付けてください。"
   },
   "composerQueue": {
     "editItem": "キュー内のメッセージを編集",
@@ -2048,7 +2066,10 @@
     "suggestFrontendTitle": "フロントエンド・UX スペシャリスト",
     "suggestFrontendSummary": "デザイントークン、レスポンシブ調整、アクセシビリティ回帰を守ります。",
     "suggestQaTitle": "QA・回帰検証スペシャリスト",
-    "suggestQaSummary": "テストマトリクス設計、境界ケース再現、リリース品質ゲートを担います。"
+    "suggestQaSummary": "テストマトリクス設計、境界ケース再現、リリース品質ゲートを担います。",
+    "findingCandidateBtn": "候補者を探しています…",
+    "submittingBannerTitle": "候補者プロフィールと面接ルームを準備しています…",
+    "submittingBannerDesc": "通常 10〜30 秒かかります。準備が完了するまで入力はロックされます。"
   },
   "speech": {
     "diag": {
@@ -2106,6 +2127,7 @@
     "speakerErrorEmpty": "Speaker ID は空にできません。",
     "speakerErrorTooLong": "Speaker ID は UTF-8 で 128 バイト以内にしてください。",
     "speakerErrorControlChar": "Speaker ID に制御文字は使用できません。",
-    "speakerErrorSecret": "Speaker ID に API キーや認証情報を含めないでください。"
+    "speakerErrorSecret": "Speaker ID に API キーや認証情報を含めないでください。",
+    "enrollNowBtn": "今すぐキーを登録"
   }
 }

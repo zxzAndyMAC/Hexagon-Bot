@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { AlertCircle, Check, ChevronDown, ChevronUp, Copy } from 'lucide-react'
 import type { StructuredErrorActionKind, StructuredErrorModel } from '@/lib/formatProtocolError'
 import { toastOk } from '@/toast'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 
@@ -11,6 +12,7 @@ export interface StructuredErrorCardProps {
   model: StructuredErrorModel
   slotName?: string
   botLabel?: string | null
+  resolved?: boolean
   canRetryTurn?: boolean
   canResendDraft?: boolean
   retrying?: boolean
@@ -21,7 +23,7 @@ export interface StructuredErrorCardProps {
 }
 
 export function StructuredErrorCard({
-  model, slotName = 'structured-error-card', botLabel = null, canRetryTurn = false, canResendDraft = false,
+  model, slotName = 'structured-error-card', botLabel = null, resolved = false, canRetryTurn = false, canResendDraft = false,
   retrying = false, onAction, onRetryTurn, onResendDraft, className,
 }: StructuredErrorCardProps) {
   const { t } = useTranslation()
@@ -47,28 +49,46 @@ export function StructuredErrorCard({
     timerRef.current = setTimeout(() => setCopied(false), 1800)
   }
 
-  const primaryIsRetry = model.primaryAction?.kind === 'retry_last_turn'
-  const showPrimary = model.primaryAction != null && (!primaryIsRetry || canRetryTurn || canResendDraft)
+  const effectivePrimary =
+    resolved && model.primaryAction?.kind === 'inspect_unknown_side_effect' ? null : model.primaryAction
+  const primaryIsRetry = effectivePrimary?.kind === 'retry_last_turn'
+  const showPrimary = effectivePrimary != null && (!primaryIsRetry || canRetryTurn || canResendDraft)
   const showExtraTurnRetry = canRetryTurn && !primaryIsRetry && Boolean(onRetryTurn)
   const showExtraDraftRetry = !canRetryTurn && canResendDraft && !primaryIsRetry && Boolean(onResendDraft)
   const showActions = showPrimary || model.secondaryAction != null || showExtraTurnRetry || showExtraDraftRetry
 
   return (
     <div
-      role="alert"
+      role={resolved ? 'status' : 'alert'}
       data-slot={slotName}
       data-structured-error-card="true"
       data-error-category={model.category}
+      data-error-resolved={resolved ? 'true' : undefined}
       className={[
-        'rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]',
+        'rounded-[var(--r-sm)] border-l-2 bg-inset px-3.5 py-3 shadow-[inset_0_0_0_1px_var(--line-soft)]',
+        resolved ? 'border-l-[var(--line-strong)] opacity-85' : 'border-l-[var(--red)]',
         className ?? '',
       ].join(' ')}
     >
       <div className="flex items-start gap-2">
-        <AlertCircle className="mt-0.5 size-4 shrink-0 text-red" aria-hidden="true" />
+        {resolved ? (
+          <Check className="mt-0.5 size-4 shrink-0 text-ink-3" aria-hidden="true" />
+        ) : (
+          <AlertCircle className="mt-0.5 size-4 shrink-0 text-red" aria-hidden="true" />
+        )}
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <div className="text-[13px] font-semibold leading-snug text-ink" data-structured-error-title>{model.title}</div>
+            <div
+              className={['text-[13px] font-semibold leading-snug', resolved ? 'text-ink-2' : 'text-ink'].join(' ')}
+              data-structured-error-title
+            >
+              {model.title}
+            </div>
+            {resolved && (
+              <Badge variant="neutral" data-error-resolved-badge>
+                {t('chat.unknownSideEffectResolvedBadge')}
+              </Badge>
+            )}
             {botLabel && (
               <span data-structured-error-bot className="hx-role-pill shrink-0">
                 {botLabel}
@@ -83,24 +103,24 @@ export function StructuredErrorCard({
 
       {showActions && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5 pl-6">
-          {showPrimary && model.primaryAction && (
+          {showPrimary && effectivePrimary && (
             <Button
               size="xs"
               variant="primary"
               loading={primaryIsRetry ? retrying : false}
-              data-error-primary-action={model.primaryAction.kind}
+              data-error-primary-action={effectivePrimary.kind}
               data-retry-last-turn-btn={primaryIsRetry && canRetryTurn ? '' : undefined}
-              data-inspect-unknown-btn={model.primaryAction.kind === 'inspect_unknown_side_effect' ? '' : undefined}
+              data-inspect-unknown-btn={effectivePrimary.kind === 'inspect_unknown_side_effect' ? '' : undefined}
               onClick={() => {
                 if (primaryIsRetry) {
                   if (canRetryTurn && onRetryTurn) onRetryTurn()
                   else if (canResendDraft && onResendDraft) onResendDraft()
                 } else {
-                  onAction(model.primaryAction!.kind, model.primaryAction!.turnId)
+                  onAction(effectivePrimary.kind, effectivePrimary.turnId)
                 }
               }}
             >
-              {model.primaryAction.label}
+              {effectivePrimary.label}
             </Button>
           )}
           {model.secondaryAction && (

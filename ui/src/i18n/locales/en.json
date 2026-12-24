@@ -285,7 +285,11 @@
       "actionSwitchEngine": "Switch engine",
       "actionOpenProviders": "Model Providers"
     },
-    "messageTooLargeNotice": "Message is {{size}}, exceeding the {{max}} inline text limit. Shorten the text or send it as a file attachment instead."
+    "messageTooLargeNotice": "Message is {{size}}, exceeding the {{max}} inline text limit. Shorten the text or send it as a file attachment instead.",
+    "unknownSideEffectResolvedBadge": "Reviewed & unlocked",
+    "pasteOverBudgetNotice": "Combined text ({{size}}) exceeds the {{max}} inline message limit. Convert to a file attachment or import via +.",
+    "pasteConvertToAttachment": "Convert to file attachment",
+    "pasteImportViaPlus": "Import file via +"
   },
   "bots": {
     "composePlaceholder": "Describe the Bot or Group you want in one sentence…",
@@ -419,7 +423,13 @@
     "createGroupBotTitle": "Create Bot & Add to Group",
     "createGroupBotDesc": "Configure a new Bot with its engine, model, and reasoning effort, then add it to {{group}}.",
     "createGroupBotSoulPlaceholder": "Describe this Bot's role and collaboration guidelines…",
-    "createGroupBotConfirm": "Create & Add"
+    "createGroupBotConfirm": "Create & Add",
+    "toolPermissionsLabel": "Tool permissions",
+    "toolPermissionsDesc": "Choose whether this Bot can run workspace tools under session approval or stay read-only.",
+    "permStandardWorkspace": "Standard workspace (approval-guarded)",
+    "permReadOnly": "Read-only planning",
+    "permStandardBadge": "Standard workspace",
+    "permReadOnlyBadge": "Read-only"
   },
   "engines": {
     "sectionBackends": "Engine Probe & Onboarding",
@@ -552,7 +562,11 @@
     "searchPlaceholder": "Filter engines…",
     "filterActionNeeded": "Needs setup",
     "modeDirect": "Direct",
-    "modeDemo": "Offline demo"
+    "modeDemo": "Offline demo",
+    "stateDriverUnsupported": "Driver not yet enabled",
+    "actionViewDetails": "View details",
+    "guideDescDriverUnsupported": "This local CLI was detected, or its execution driver is not yet enabled in this version.",
+    "guideDriverUnsupportedDetail": "No installation is required. Hexagon does not yet enable a native execution driver for this engine in the current release; select another ready engine for active tasks."
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -912,7 +926,7 @@
     "bannerPendingApproval": "An action paused for your approval before restart is waiting for your decision.",
     "bannerHalted": "Automatic recovery paused after reaching the retry limit.",
     "bannerCount": "{{count}} pending",
-    "confirmResume": "Confirm & Resume",
+    "confirmResume": "Confirm reviewed & unlock",
     "safelyAbandon": "Safely Abandon",
     "resumedToast": "Confirmed recovery task — continuing safely",
     "abandonedToast": "Safely abandoned interrupted task",
@@ -1519,7 +1533,8 @@
     "polishRawLabel": "Showing raw transcript",
     "useRawTranscript": "Use raw",
     "restorePolished": "Use polished",
-    "bridgeUnavailable": "Native voice capture bridge is unavailable."
+    "bridgeUnavailable": "Native voice capture bridge is unavailable.",
+    "enrollSpeechKeyHere": "Enroll speech credential"
   },
   "workbench": {
     "toggleRight": "Toggle right workbench",
@@ -1544,7 +1559,10 @@
     "expandFullWidth": "Expand full width",
     "restoreSplit": "Restore split view",
     "expandRight": "Expand right panel",
-    "collapseRight": "Collapse right panel"
+    "collapseRight": "Collapse right panel",
+    "openTerminalBtn": "Open bottom terminal",
+    "terminalActiveWorkspace": "Bound workspace: {{name}}",
+    "terminalUnboundHint": "No workspace bound yet. Bind a project directory first to launch a scoped terminal."
   },
   "composerQueue": {
     "editItem": "Edit queued message",
@@ -2048,7 +2066,10 @@
     "suggestFrontendTitle": "Frontend & UX Specialist",
     "suggestFrontendSummary": "Owns design tokens, responsive layout polish, and accessibility regressions.",
     "suggestQaTitle": "QA & Regression Specialist",
-    "suggestQaSummary": "Designs targeted test matrices, reproduces edge cases, and guards release gates."
+    "suggestQaSummary": "Designs targeted test matrices, reproduces edge cases, and guards release gates.",
+    "findingCandidateBtn": "Finding candidate…",
+    "submittingBannerTitle": "Generating candidate profile and interview room…",
+    "submittingBannerDesc": "This usually takes 10–30 seconds. Inputs are locked until the candidate is ready."
   },
   "speech": {
     "diag": {
@@ -2106,6 +2127,7 @@
     "speakerErrorEmpty": "Speaker ID cannot be empty.",
     "speakerErrorTooLong": "Speaker ID exceeds the 128-byte UTF-8 limit.",
     "speakerErrorControlChar": "Speaker ID cannot contain control characters.",
-    "speakerErrorSecret": "Speaker ID must not contain API keys or credentials."
+    "speakerErrorSecret": "Speaker ID must not contain API keys or credentials.",
+    "enrollNowBtn": "Enroll key now"
   }
 }

@@ -71,6 +71,7 @@ export default function IdeEditorPane() {
   const mountedRef = useRef(true)
   const expandedDirsRef = useRef<Record<string, boolean>>({})
   const seenTreeVersionRef = useRef<{ key: string; version: number }>({ key: '', version: 0 })
+  const fallbackRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const previewTabRef = useRef<HTMLButtonElement | null>(null)
   const sourceTabRef = useRef<HTMLButtonElement | null>(null)
   const lastHandledJumpNonceRef = useRef<number | null>(null)
@@ -109,13 +110,31 @@ export default function IdeEditorPane() {
       return
     }
     if (workspaceTreeVersion === seenTreeVersionRef.current.version) return
-    const timer = setTimeout(() => {
-      seenTreeVersionRef.current = { key: treeScopeKey, version: workspaceTreeVersion }
+    if (fallbackRefreshTimerRef.current) {
+      clearTimeout(fallbackRefreshTimerRef.current)
+      fallbackRefreshTimerRef.current = null
+    }
+    const refreshTree = () => {
+      if (!mountedRef.current) return
       void loadWorkspaceFiles(activeSessionId, scopeId, null, { silent: true })
       const dirs = Object.entries(expandedDirsRef.current).filter(([, open]) => open).map(([dir]) => dir).slice(0, 8)
       for (const dir of dirs) void loadWorkspaceFiles(activeSessionId, scopeId, dir, { silent: true })
+    }
+    const timer = setTimeout(() => {
+      seenTreeVersionRef.current = { key: treeScopeKey, version: workspaceTreeVersion }
+      refreshTree()
+      fallbackRefreshTimerRef.current = setTimeout(() => {
+        fallbackRefreshTimerRef.current = null
+        refreshTree()
+      }, 600)
     }, 150)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      if (fallbackRefreshTimerRef.current) {
+        clearTimeout(fallbackRefreshTimerRef.current)
+        fallbackRefreshTimerRef.current = null
+      }
+    }
   }, [activeSessionId, scopeId, treeScopeKey, workspaceTreeVersion, isWorkspaceUnauthorized, loadWorkspaceFiles])
   const filteredRootEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase()

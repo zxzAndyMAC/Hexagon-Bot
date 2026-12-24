@@ -11,6 +11,7 @@ import { ArrowRight, Cloud, Cpu, Download, HardDrive, Trash2, X } from 'lucide-r
 import {
   MAX_VOICE_CUSTOM_HOTWORDS,
   type ServiceView,
+  type SpeechCredentialProvider,
   type SttEngineId,
   type SttModelStatus,
   type VoiceTrack,
@@ -62,6 +63,7 @@ interface CloudEngineMeta {
   titleKey: string
   descKey: string
   providerMatchTokens: string[]
+  speechCredentialProvider?: SpeechCredentialProvider
 }
 
 const CLOUD_ENGINES: CloudEngineMeta[] = [
@@ -92,6 +94,7 @@ const CLOUD_ENGINES: CloudEngineMeta[] = [
     titleKey: 'voice.modelDoubaoCloudTitle',
     descKey: 'voice.modelDoubaoCloudDesc',
     providerMatchTokens: ['volcengine', 'doubao'],
+    speechCredentialProvider: 'doubao_speech',
   },
 ]
 
@@ -108,6 +111,9 @@ export function VoiceInputTab() {
   const voiceSettings = useAppStore((s) => s.appSettings.voice)
   const sttModels = useAppStore((s) => s.sttModels)
   const services = useAppStore((s) => s.services)
+  const speechConfig = useAppStore((s) => s.speechConfig)
+  const speechEnrollingProvider = useAppStore((s) => s.speechEnrollingProvider)
+  const enrollSpeechCredential = useAppStore((s) => s.enrollSpeechCredential)
   const refreshSttModels = useAppStore((s) => s.refreshSttModels)
   const startSttModelDownload = useAppStore((s) => s.startSttModelDownload)
   const cancelSttModelDownload = useAppStore((s) => s.cancelSttModelDownload)
@@ -338,7 +344,14 @@ export function VoiceInputTab() {
         <section className="flex flex-col gap-2" data-slot="voice-cloud-track">
           {CLOUD_ENGINES.map((eng) => {
             const isSelected = activeEngine === eng.engineId
-            const keyReady = hasConfiguredCloudKey(services, eng.providerMatchTokens)
+            const speechCredProvider = eng.speechCredentialProvider
+            const keyReady = speechCredProvider
+              ? Boolean(
+                  speechConfig?.stt_provider_key_states?.some(
+                    (entry) => entry.provider === speechCredProvider && entry.key_state.kind === 'stored',
+                  ),
+                )
+              : hasConfiguredCloudKey(services, eng.providerMatchTokens)
             return (
               <SelectableCardShell key={eng.engineId} selected={isSelected} className="gap-2 p-3">
                 <button
@@ -364,8 +377,24 @@ export function VoiceInputTab() {
                   {keyReady ? (
                     <span className="inline-flex items-center gap-1.5 text-ink-2" data-voice-cloud-ready={eng.engineId}>
                       <span className="size-1.5 rounded-full bg-green" aria-hidden="true" />
-                      <span>{t('voice.providerKeyConfigured')}</span>
+                      <span>{speechCredProvider ? t('speech.keyStoredLabel') : t('voice.providerKeyConfigured')}</span>
                     </span>
+                  ) : speechCredProvider ? (
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-ink-3" data-voice-cloud-missing={eng.engineId}>
+                        <span className="size-1.5 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
+                        <span>{t('speech.keyMissingLabel')}</span>
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="default"
+                        loading={speechEnrollingProvider === speechCredProvider}
+                        data-voice-enroll-speech-key={eng.engineId}
+                        onClick={() => void enrollSpeechCredential(speechCredProvider)}
+                      >
+                        <span>{t('voice.enrollSpeechKeyHere')}</span>
+                      </Button>
+                    </>
                   ) : (
                     <>
                       <span className="inline-flex items-center gap-1.5 text-ink-3" data-voice-cloud-missing={eng.engineId}>

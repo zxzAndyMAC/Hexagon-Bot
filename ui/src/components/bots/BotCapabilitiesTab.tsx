@@ -2,8 +2,8 @@
 // + Mounted Connectors / MCP neutral summary).
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { FolderGit2, Plug, Puzzle } from 'lucide-react'
-import type { Bot, WorkspaceScope, WorkspaceScopeId } from '@hexagon/protocol-ts'
+import { FolderGit2, Plug, Puzzle, Shield } from 'lucide-react'
+import type { Bot, ToolPermissionProfile, WorkspaceScope, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Icon } from '@/components/Icon'
@@ -33,7 +33,19 @@ export function BotCapabilitiesTab({
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
 
   const [savingWs, setSavingWs] = useState(false)
+  const [savingPerm, setSavingPerm] = useState(false)
   const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
+
+  const handlePermissionChange = async (nextKind: 'standard_workspace' | 'read_only') => {
+    if (savingPerm || bot.tool_permissions.kind === nextKind) return
+    setSavingPerm(true)
+    try {
+      const nextProfile: ToolPermissionProfile = { kind: nextKind }
+      await updateBotSettings(bot, { tool_permissions: nextProfile })
+    } finally {
+      setSavingPerm(false)
+    }
+  }
 
   const handleDefaultWorkspaceChange = async (nextScopeId: string) => {
     setSavingWs(true)
@@ -49,6 +61,49 @@ export function BotCapabilitiesTab({
 
   return (
     <div className="flex flex-col gap-4" data-slot="bot-w3-capabilities-panel">
+      {/* Tool Permission Profile (Standard Workspace vs Read-Only) */}
+      <Card data-slot="bot-tool-permissions-card">
+        <CardHeader className="pb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle className="flex items-center gap-2 text-[13.5px]">
+              <Shield className="size-3.5 text-ink-2" />
+              <span>{t('bots.toolPermissionsLabel')}</span>
+            </CardTitle>
+            <Badge variant="neutral" data-bot-current-permission={bot.tool_permissions.kind}>
+              {bot.tool_permissions.kind === 'read_only'
+                ? t('bots.permReadOnlyBadge')
+                : t('bots.permStandardBadge')}
+            </Badge>
+          </div>
+          <p className="text-[11.5px] text-ink-3">{t('bots.toolPermissionsDesc')}</p>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center gap-2 pt-0">
+          {(
+            [
+              { kind: 'standard_workspace' as const, label: t('bots.permStandardWorkspace') },
+              { kind: 'read_only' as const, label: t('bots.permReadOnly') },
+            ] as const
+          ).map((opt) => {
+            const selected = bot.tool_permissions.kind === opt.kind
+            return (
+              <Button
+                key={opt.kind}
+                type="button"
+                size="xs"
+                variant={selected ? 'primary' : 'default'}
+                loading={savingPerm && !selected}
+                disabled={savingPerm}
+                aria-pressed={selected}
+                data-bot-permission-option={opt.kind}
+                onClick={() => void handlePermissionChange(opt.kind)}
+              >
+                {opt.label}
+              </Button>
+            )
+          })}
+        </CardContent>
+      </Card>
+
       {/* Skills Binding Strip */}
       <Card data-slot="bot-skills-strip">
         <CardHeader className="pb-2">

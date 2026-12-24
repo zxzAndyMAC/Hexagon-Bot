@@ -3,17 +3,29 @@ import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowRight, Check, X } from 'lucide-react'
 import { useAppStore } from '@/store'
+import { countFailClosedRecoveryEntries } from '@/stores/upgradeOpsHelpers'
 
 const SAFE_RESUME_AUTO_FADE_MS = 5_000
 
 export function UpdateResumeBanner() {
   const { t } = useTranslation()
   const banner = useAppStore((s) => s.resumeBanner)
+  const activeView = useAppStore((s) => s.activeView)
+  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
   const dismissResumeBanner = useAppStore((s) => s.dismissResumeBanner)
   const inspectFailClosedRecovery = useAppStore((s) => s.inspectFailClosedRecovery)
 
-  const visible = Boolean(banner && !banner.dismissed)
-  const isFailClosed = Boolean(banner && banner.failClosedCount > 0)
+  const liveFailClosedCount =
+    banner == null
+      ? 0
+      : recoveryQueue !== null
+        ? countFailClosedRecoveryEntries(recoveryQueue)
+        : banner.failClosedCount
+  const resolvedFailClosed = Boolean(
+    banner && banner.failClosedCount > 0 && recoveryQueue !== null && liveFailClosedCount === 0,
+  )
+  const visible = Boolean(banner && !banner.dismissed && !resolvedFailClosed)
+  const isFailClosed = Boolean(banner && liveFailClosedCount > 0)
 
   useEffect(() => {
     if (!visible || isFailClosed) return
@@ -23,7 +35,7 @@ export function UpdateResumeBanner() {
     return () => clearTimeout(timer)
   }, [visible, isFailClosed, dismissResumeBanner])
 
-  if (!banner || banner.dismissed) return null
+  if (!visible || !banner || (isFailClosed && activeView === 'needs-you')) return null
 
   return (
     <div
@@ -44,7 +56,7 @@ export function UpdateResumeBanner() {
         )}
         <span className="min-w-0 truncate text-ink-2">
           {isFailClosed
-            ? t('updates.resumeBannerFailClosed', { count: banner.failClosedCount })
+            ? t('updates.resumeBannerFailClosed', { count: liveFailClosedCount })
             : t('updates.resumeBannerSafe', {
                 version: banner.version,
                 count: banner.restoredSessionCount,
