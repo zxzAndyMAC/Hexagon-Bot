@@ -103,7 +103,9 @@ pub(in crate::transport::wire) fn context(
             MemoryScope::UserPreference => 3,
             _ => continue,
         };
-        clean(&m.content)?;
+        if clean(&m.content).is_err() {
+            continue;
+        }
         selected.push((rank, !m.pinned, m.content))
     }
     selected.sort_by_key(|m| (m.0, m.1));

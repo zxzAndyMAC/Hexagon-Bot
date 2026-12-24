@@ -371,7 +371,9 @@ pub(super) fn collect_memories(
             MemoryScope::UserPreference => CoreMemoryScope::UserPreference,
             _ => continue,
         };
-        clean(&m.content)?;
+        if clean(&m.content).is_err() {
+            continue;
+        }
         let core_id = CoreMemoryId::from_uuid(stable_uuid_v7(m.memory_id.as_str())?);
         let tokens = conservative_rendered_tokens(&m.content);
         matched_entries.push(MatchedMemory {

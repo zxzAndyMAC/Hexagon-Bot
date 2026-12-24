@@ -110,6 +110,10 @@ fn save_config(
             let host = k.principal(s)?;
             let raw = match k.vault.read_at(&Host::new(&k.gate, host), vault_key) {
                 Ok(raw) => raw,
+                Err(Error::KeychainUnavailable) => {
+                    k.retire_key(s, vault_key);
+                    return Err(Error::KeychainUnavailable);
+                }
                 Err(_) => {
                     k.retire_key(s, vault_key);
                     return Err(Error::Denied);

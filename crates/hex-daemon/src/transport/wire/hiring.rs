@@ -279,7 +279,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                     None,
                     turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
                 )
-                .map(|r| (r.id.clone(), r.model.clone()));
+                .map(|r| (r.id.clone(), resolve_offer_model(k, &r)));
             let input = offer::ExtendOfferInput {
                 command_id,
                 hiring_id,
@@ -367,6 +367,30 @@ fn pick_route(k: &Kernel, pref: Option<&BackendId>) -> Result<Arc<turns::provide
         .ok_or_else(hiring::backend_unavailable_error)
 }
 
+fn resolve_offer_model(k: &Kernel, r: &turns::providers::Route) -> String {
+    if r.model != "default" {
+        return r.model.clone();
+    }
+    let is_real_model = |m: &String| !m.is_empty() && m != "default" && !m.starts_with("demo-");
+    if let Ok(backends) = k.backends(false)
+        && let Some(model) = backends
+            .into_iter()
+            .find(|b| b.backend_id == r.id)
+            .and_then(|b| b.available_models.into_iter().find(is_real_model))
+    {
+        return model;
+    }
+    if let Some(model) = r.live_probe().and_then(|live| {
+        live.report
+            .available_models
+            .iter()
+            .find(|m| is_real_model(m))
+    }) {
+        return model.clone();
+    }
+    r.model.clone()
+}
+
 fn gen_candidate(
     k: &Kernel,
     (hid, r, ord, role): (&HiringId, &turns::providers::Route, u8, &str),
@@ -386,7 +410,7 @@ fn gen_candidate(
         stripped,
         ord,
         role,
-        (Some(bid), Some(r.model.clone())),
+        (Some(bid), Some(resolve_offer_model(k, r))),
         tags,
     )
 }

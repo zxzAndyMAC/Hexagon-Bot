@@ -670,14 +670,18 @@ pub(super) fn resolve_live(db: &Connection, f: crate::store::Fence, confirm: boo
         db,
         &mut session,
         TimelineEntryKind::SystemNotice {
-            code: Some(ErrorCode::UnknownSideEffectInFlight),
+            code: None,
             message: if confirm {
                 "Human review sealed the unknown write. Continue with fresh input."
             } else {
                 "Human review cancelled the turn. The write outcome remains unknown."
             }
             .into(),
-            severity: NoticeSeverity::Warning,
+            severity: if confirm {
+                NoticeSeverity::Info
+            } else {
+                NoticeSeverity::Warning
+            },
         },
     )?;
     Ok(())

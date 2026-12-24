@@ -1,13 +1,23 @@
 use crate::{Error, Result};
 use std::collections::HashMap;
 
-fn validate_common(text: &str) -> Result<()> {
-    if text.trim().is_empty()
-        || text.len() > 8192
-        || text
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{feff}'))
-    {
+fn validate_common_with_multiline(text: &str, allow_multiline: bool) -> Result<()> {
+    let has_forbidden_char = text.chars().any(|c| {
+        let disallowed_control = if allow_multiline {
+            c.is_control() && !matches!(c, '\n' | '\r' | '\t')
+        } else {
+            c.is_control()
+        };
+        disallowed_control
+            || matches!(
+                c,
+                '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    });
+    if text.trim().is_empty() || text.len() > 8192 || has_forbidden_char {
         return Err(Error::Denied);
     }
     hex_core::SecretRedactor::new()
@@ -81,12 +91,64 @@ fn shannon_entropy(s: &str) -> f64 {
         .sum()
 }
 
+fn is_benign_code_identifier(word: &str) -> bool {
+    let mut candidate = word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '`' | '\''
+                | '"'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | ':'
+                | '.'
+                | '!'
+                | '?'
+        )
+    });
+    if let Some(stripped) = candidate.strip_suffix("()") {
+        candidate = stripped;
+    }
+    if candidate.is_empty()
+        || candidate.len() >= 32
+        || word.len().saturating_sub(candidate.len()) > 6
+        || candidate.bytes().all(|b| b.is_ascii_hexdigit())
+        || candidate
+            .bytes()
+            .filter(|&b| b != b'_' && b != b'.')
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    let mut seg_count = 0usize;
+    for seg in candidate.split(['_', '.']) {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        let upper_count = seg.bytes().filter(|b| b.is_ascii_uppercase()).count();
+        let has_lower = seg.bytes().any(|b| b.is_ascii_lowercase());
+        if upper_count >= 4 && has_lower && shannon_entropy(seg) >= 3.8 {
+            return false;
+        }
+        seg_count += 1;
+    }
+    seg_count > 0
+}
+
 /// Reject the entire write. Masking a known prefix can leave the useful
 /// part of an unfamiliar credential in FTS, markdown or the WAL.
 pub fn validate(text: &str) -> Result<()> {
-    validate_common(text)?;
+    validate_common_with_multiline(text, true)?;
     for word in text.split(|c: char| !c.is_ascii_graphic()) {
         if word.len() < 16 {
+            continue;
+        }
+        if is_benign_code_identifier(word) {
             continue;
         }
         let mut counts = [0usize; 128];
@@ -113,7 +175,7 @@ pub fn validate(text: &str) -> Result<()> {
 /// project names are inspected per segment and across segment boundaries so
 /// ordinary directory names pass while opaque tokens and UUIDs fail closed.
 pub(crate) fn validate_workspace_leaf(name: &str) -> Result<()> {
-    validate_common(name)?;
+    validate_common_with_multiline(name, false)?;
     if name
         .chars()
         .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -223,5 +285,63 @@ mod tests {
         assert!(validate("keep A9!k7$g2@Zt5%Q1h").is_err());
         assert!(validate("hex-v374-pelican-project").is_err());
         assert!(validate("prefer local builds").is_ok());
+    }
+
+    #[test]
+    fn free_text_allows_multiline_and_benign_code_identifiers_while_workspace_leaf_stays_single_line()
+     {
+        let multiline = "user: How should we render smooth frames?\n\tassistant: Use `requestAnimationFrame()` and `window.requestAnimationFrame`, plus max_recovery_attempts and Last-Event-ID.\r\nKeep commits focused.";
+        assert!(
+            validate(multiline).is_ok(),
+            "multiline free-text memory with benign code identifiers must pass"
+        );
+        for leaf in ["line1\nline2", "line1\rline2", "col1\tcol2"] {
+            assert!(
+                validate_workspace_leaf(leaf).is_err(),
+                "workspace leaf must still reject multiline/tab control chars: {leaf:?}"
+            );
+        }
+        for benign in [
+            "requestAnimationFrame",
+            "`requestAnimationFrame()`",
+            "window.requestAnimationFrame",
+            "`window.requestAnimationFrame`,",
+            "max_recovery_attempts",
+            "Last-Event-ID",
+        ] {
+            assert!(
+                validate(benign).is_ok(),
+                "expected benign identifier to pass validate: {benign}"
+            );
+        }
+    }
+
+    #[test]
+    fn free_text_validate_rejects_secrets_hex_random_mixed_case_and_forbidden_controls() {
+        for bad in [
+            "hex-v374-pelican-project",
+            "AbCdEfGhIjKlMnOpQrSt",
+            "A9!k7$g2@Zt5%Q1h",
+            "deadbeefcafebabe1234",
+            "deadbeefcafebabe",
+            "sk-live-0123456789abcdef0123456789",
+            "AKIAIOSFODNN7EXAMPLE",
+            "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+            "line1\x07bell\nline2",
+            "line1\u{200b}zero-width\nline2",
+            "line1\u{202e}bidi-override\nline2",
+            "line1\u{feff}bom\nline2",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6",
+        ] {
+            assert!(
+                validate(bad).is_err(),
+                "expected sensitive/malformed text to fail closed: {bad:?}"
+            );
+        }
+        assert!(!is_benign_code_identifier(".."));
+        assert!(!is_benign_code_identifier("__"));
+        assert!(!is_benign_code_identifier("foo..bar"));
+        assert!(!is_benign_code_identifier("deadbeefcafebabe"));
     }
 }

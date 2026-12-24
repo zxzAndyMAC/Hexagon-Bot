@@ -440,6 +440,14 @@ fn answer<T>(
             subscription_id: None,
             error: *error,
         },
+        Err(Error::KeychainUnavailable) => ServerFrame::Error {
+            request_id: Some(id),
+            subscription_id: None,
+            error: ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "Keychain storage unavailable",
+            ),
+        },
         Err(e) => failure(Some(id), None, code(e)),
     }
 }
@@ -451,7 +459,7 @@ fn code(e: Error) -> ErrorCode {
         Error::Stale => ErrorCode::Conflict,
         Error::Denied => ErrorCode::Unauthorized,
         Error::OutcomeUnknown => ErrorCode::UnknownSideEffectInFlight,
-        Error::Exhausted => ErrorCode::BackendUnavailable,
+        Error::KeychainUnavailable | Error::Exhausted => ErrorCode::BackendUnavailable,
         _ => ErrorCode::Internal,
     }
 }
