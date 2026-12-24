@@ -346,6 +346,43 @@ pub fn v7(id: &str) -> bool {
     })
 }
 
+// D80 (INV-D80-05): macOS Keychain deposit calls can stall past the 3s default
+// wire::LIMIT; grant a 10s read budget on the private control lane without
+// retiring a healthy Peer on local timeout.
+pub(crate) const KEYCHAIN_CONTROL_LIMIT: Duration = Duration::from_secs(10);
+
+// D80 (INV-D80-06): Distinguish anti-clickjacking focus drift (UserCancelled)
+// from page/document/peer/expiry failures (Unauthorized) while keeping legacy
+// Fn() -> bool callers source-compatible.
+pub trait LiveCheck {
+    fn check(self) -> Result<()>;
+}
+
+impl LiveCheck for bool {
+    fn check(self) -> Result<()> {
+        self.then_some(()).ok_or_else(denied)
+    }
+}
+
+impl LiveCheck for Result<()> {
+    fn check(self) -> Result<()> {
+        self
+    }
+}
+
+pub(crate) fn map_focus_drift<T>(
+    result: Result<T>,
+    live: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<T> {
+    match result {
+        Err(err) if err == denied() => match live() {
+            Err(focus_err) if focus_err.code == ErrorCode::UserCancelled => Err(focus_err),
+            _ => Err(err),
+        },
+        other => other,
+    }
+}
+
 pub async fn control(
     peer: &Peer,
     proof: &Request<'_>,
@@ -361,11 +398,21 @@ pub async fn control(
         peer.send_tracked(&link.io, bytes, &mut started, valid)
             .await?;
     }
-    let answer = peer.transport(
-        tokio::time::timeout(wire::LIMIT, wire::read_rpc(&mut link.io))
-            .await
-            .map_err(|_| unavailable())?,
-    )?;
+    let read_limit = if matches!(proof, Request::DepositCredential { .. }) {
+        KEYCHAIN_CONTROL_LIMIT
+    } else {
+        wire::LIMIT
+    };
+    let answer = match tokio::time::timeout(read_limit, wire::read_rpc(&mut link.io)).await {
+        Ok(read_result) => peer.transport(read_result)?,
+        Err(_) => {
+            // D80 (INV-D80-05): A local control read timeout (10s for
+            // DepositCredential, wire::LIMIT otherwise) isolates only this
+            // private link without retiring the healthy Peer generation.
+            link.isolate();
+            return Err(unavailable());
+        }
+    };
     let reply: Reply = serde_json::from_slice(&answer).map_err(|_| invalid())?;
     link.park();
     Ok(reply)
@@ -394,23 +441,33 @@ pub async fn run(
     started: Instant,
 ) -> Result<ServerFrame> {
     let state = view.state::<Desktop>();
-    let live = || state.page() == page && native::epoch() == epoch && peer.live();
-    if !live() || !workspace::valid_document(&view, &state, page) {
-        return Err(denied());
-    }
+    // D80 (INV-D80-06): Check page/peer/document integrity fail-closed first
+    // (Unauthorized), then separate focus epoch drift as UserCancelled.
+    let live_check = || -> Result<()> {
+        if state.page() != page || !peer.live() || !workspace::valid_document(&view, &state, page) {
+            return Err(denied());
+        }
+        if native::epoch() != epoch {
+            return Err(native::focus_lost_cancelled());
+        }
+        Ok(())
+    };
+    live_check()?;
+    let live_bool = || live_check().is_ok();
     let prompt = |body| native::panel(&view, page, body, true);
     if let Intent::Command(f) = &intent
         && let ClientFrame::Command { command, .. } = f.as_ref()
     {
         match command {
             C::TestService { .. } => {
-                return probe::run(&state, &peer, started, f, live, |body| {
+                let res = probe::run(&state, &peer, started, f, live_bool, |body| {
                     native::confirm(&view, page, body)
                 })
                 .await;
+                return map_focus_drift(res, &live_check);
             }
             C::BeginCredentialEnrollment { .. } => {
-                return crate::enrollment::begin(&state, &peer, page, f, live, prompt).await;
+                return crate::enrollment::begin(&state, &peer, page, f, live_check, prompt).await;
             }
             C::CompleteConnectorAuth { .. } => {
                 return crate::enrollment::complete(
@@ -418,7 +475,7 @@ pub async fn run(
                     &peer,
                     page,
                     *f.clone(),
-                    live,
+                    live_check,
                     Some(prompt),
                 )
                 .await;
@@ -426,10 +483,11 @@ pub async fn run(
             _ => {}
         }
     }
-    dispatch(&state, &peer, intent, live, |body| {
+    let res = dispatch(&state, &peer, intent, live_bool, |body| {
         native::confirm(&view, page, body)
     })
-    .await
+    .await;
+    map_focus_drift(res, &live_check)
 }
 
 fn is_w34a_gated(c: &C) -> bool {

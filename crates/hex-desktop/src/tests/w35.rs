@@ -465,10 +465,6 @@ fn w35_timeout_buckets_validation_and_pairing() -> Test {
         cf(CommandRequest::PrepareSpeechCredential {
             provider: SpeechCredentialProvider::DoubaoSpeech,
         }),
-        cf(CommandRequest::SaveSpeechConfig {
-            receipt_id: None,
-            patch: SpeechConfigPatch::default(),
-        }),
         cf(CommandRequest::CancelVoiceSynthesis {
             session_id: hid.as_str().to_owned(),
             utterance_seq: SafeU64::from_u32(2),
@@ -481,6 +477,14 @@ fn w35_timeout_buckets_validation_and_pairing() -> Test {
         );
         assert_eq!(bridge::reply_budget(frame), wire::LIMIT);
     }
+
+    // D80 (INV-D80-05): SaveSpeechConfig stays outside execution() with a 10s Keychain reply_budget.
+    let save_speech = cf(CommandRequest::SaveSpeechConfig {
+        receipt_id: None,
+        patch: SpeechConfigPatch::default(),
+    });
+    assert!(!bridge::execution(&save_speech));
+    assert_eq!(bridge::reply_budget(&save_speech), Duration::from_secs(10));
 
     // 15s probe bucket: TestSpeechRoute.
     let probe = cf(CommandRequest::TestSpeechRoute {

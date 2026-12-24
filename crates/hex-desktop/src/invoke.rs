@@ -799,13 +799,14 @@ async fn speech_enroll_credential(
         return Err(invalid());
     }
     let state = view.state::<Desktop>();
-    // D78-P0-1 (INV-D78-07): Enforce native focus epoch before and during deposit
-    // so focus drift rejects speech credential enrollment fail-closed.
-    if state.page() != page
-        || native::epoch() != epoch
-        || !workspace::valid_document(&view, &state, page)
-    {
+    // D78-P0-1 (INV-D78-07) / D80 (INV-D80-06): Enforce document/page/peer
+    // integrity fail-closed (Unauthorized) first, then separate focus epoch
+    // drift as UserCancelled without ever sending bytes to the daemon.
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
+    }
+    if native::epoch() != epoch {
+        return Err(native::focus_lost_cancelled());
     }
     let peer = state.host.current()?;
     enrollment::enroll_speech(
@@ -815,10 +816,16 @@ async fn speech_enroll_credential(
         args.provider,
         args.challenge_id,
         || {
-            state.page() == page
-                && native::epoch() == epoch
-                && peer.live()
-                && workspace::valid_document(&view, &state, page)
+            if state.page() != page
+                || !peer.live()
+                || !workspace::valid_document(&view, &state, page)
+            {
+                return Err(denied());
+            }
+            if native::epoch() != epoch {
+                return Err(native::focus_lost_cancelled());
+            }
+            Ok(())
         },
         |body| native::panel(&view, page, body, true),
     )

@@ -110,6 +110,9 @@ pub fn execution(frame: &ClientFrame) -> bool {
 // D78-P0-2: StartHiringSession and SwapHiringCandidate wait for native candidate
 // generation + process-group teardown (up to 30s daemon ceiling), so stratify
 // their reply budget to 55s to eliminate 31.7s `Command outcome unconfirmed`.
+// D80 (INV-D80-05): SaveSpeechConfig, CreateService, UpdateService, and
+// DeleteService perform OS Keychain reads/retires on the daemon (10s permit),
+// so align their reply_budget to 10s without entering execution().
 pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
     match frame {
         ClientFrame::Command {
@@ -122,7 +125,12 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
             ..
         } => Duration::from_secs(55),
         ClientFrame::Command {
-            command: CommandRequest::NavigateBrowser { .. },
+            command:
+                CommandRequest::NavigateBrowser { .. }
+                | CommandRequest::SaveSpeechConfig { .. }
+                | CommandRequest::CreateService { .. }
+                | CommandRequest::UpdateService { .. }
+                | CommandRequest::DeleteService { .. },
             ..
         } => Duration::from_secs(10),
         ClientFrame::Command {

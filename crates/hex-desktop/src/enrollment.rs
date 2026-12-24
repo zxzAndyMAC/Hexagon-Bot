@@ -264,22 +264,31 @@ pub(crate) fn verify_speech(
 
 /// Deposits a speech provider API key strictly via native prompt + private authenticated UDS
 /// AEAD control lane into OS Keychain, returning ONLY `CredentialReceiptId` + redacted fingerprint.
-pub async fn enroll_speech<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+pub async fn enroll_speech<L, F>(
     state: &Desktop,
     peer: &Peer,
     page: u64,
     provider: SpeechCredentialProvider,
     challenge_id: SpeechChallengeId,
-    live: impl Fn() -> bool + Sync,
+    live: impl Fn() -> L + Sync,
     prompt: impl FnOnce(String) -> F,
-) -> Result<SpeechEnrollResult> {
+) -> Result<SpeechEnrollResult>
+where
+    L: approval::LiveCheck,
+    F: Future<Output = Result<Zeroizing<Vec<u8>>>>,
+{
     let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
     let c = peer.grants.take_speech(page, challenge_id.as_str())?;
     verify_speech(provider, &challenge_id, &c)?;
-    let valid = || live() && state.page() == page && future(c.expires_at_ms);
-    if !valid() {
-        return Err(denied());
-    }
+    // D80 (INV-D80-06): Enforce page/peer/expiry integrity fail-closed first
+    // (Unauthorized), then preserve focus-drift UserCancelled from `live`.
+    let valid = || -> Result<()> {
+        if state.page() != page || !peer.live() || !future(c.expires_at_ms) {
+            return Err(denied());
+        }
+        live().check()
+    };
+    valid()?;
     let provider_tag = serde_json::to_string(&c.provider).map_err(|_| denied())?;
     let body = format!(
         "Enroll speech provider credential ({provider_tag})\nReceipt: {}",
@@ -301,14 +310,18 @@ pub async fn enroll_speech<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     })
 }
 
-pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+pub async fn begin<L, F>(
     state: &Desktop,
     peer: &Peer,
     page: u64,
     frame: &ClientFrame,
-    live: impl Fn() -> bool + Sync,
+    live: impl Fn() -> L + Sync,
     prompt: impl FnOnce(String) -> F,
-) -> Result<ServerFrame> {
+) -> Result<ServerFrame>
+where
+    L: approval::LiveCheck,
+    F: Future<Output = Result<Zeroizing<Vec<u8>>>>,
+{
     let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
     let ClientFrame::Command {
         command: CommandRequest::BeginCredentialEnrollment { draft_id },
@@ -330,10 +343,20 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     if !prepared.requires_credential_enrollment {
         return Err(denied());
     }
-    let valid = || live() && grant.valid(state.page());
+    let valid_grant = || -> Result<()> {
+        if !peer.live() || !grant.valid(state.page()) {
+            return Err(denied());
+        }
+        live().check()
+    };
+    valid_grant()?;
     let ack = {
         let _permit = state.permit(frame)?;
-        Lane::Command.authorized(peer, frame, None, &valid).await?
+        let valid_bool = || valid_grant().is_ok();
+        let res = Lane::Command
+            .authorized(peer, frame, None, &valid_bool)
+            .await;
+        approval::map_focus_drift(res, &valid_grant)?
     };
     let ServerFrame::CommandAck {
         result: CommandResponse::CredentialEnrollmentStarted { challenge: c },
@@ -351,10 +374,13 @@ pub async fn begin<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         &c.rev_binding,
         &c.draft_id,
     ))?;
-    let valid = || valid() && future(c.expires_at_ms);
-    if !valid() {
-        return Err(denied());
-    }
+    let valid = || -> Result<()> {
+        if !peer.live() || !grant.valid(state.page()) || !future(c.expires_at_ms) {
+            return Err(denied());
+        }
+        live().check()
+    };
+    valid()?;
     let secret = prompt(body).await?;
     let fingerprint = deposit(
         peer,
@@ -379,16 +405,17 @@ pub(crate) fn fingerprint(value: &str) -> bool {
     })
 }
 
-pub(crate) async fn deposit(
+pub(crate) async fn deposit<L: approval::LiveCheck>(
     peer: &Peer,
     id: &str,
     digest: [u8; 32],
     secret: Zeroizing<Vec<u8>>,
-    valid: &(dyn Fn() -> bool + Sync),
+    valid: impl Fn() -> L + Sync,
 ) -> Result<String> {
-    if !valid() || !approval::v7(id) {
+    if !approval::v7(id) || !peer.live() {
         return Err(denied());
     }
+    valid().check()?;
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| denied())?;
     let binary = seal(peer, id, digest, secret, nonce)?;
@@ -396,16 +423,38 @@ pub(crate) async fn deposit(
         receipt_id: id,
         binding_digest: digest,
     };
+    let valid_result = || -> Result<()> {
+        if !peer.live() {
+            return Err(denied());
+        }
+        valid().check()
+    };
+    let valid_bool = || valid_result().is_ok();
     // D78-P0-1 (INV-D78-02): Split OS Keychain availability failure from
     // cryptographic/proof rejection without leaking secrets or UUIDs.
-    match approval::control(peer, &proof, Some(&binary), valid).await? {
+    // D80 (INV-D80-06): Preserve UserCancelled focus drift over Unauthorized
+    // if send_tracked aborted or focus drifted during deposit.
+    let reply = approval::map_focus_drift(
+        approval::control(peer, &proof, Some(&binary), &valid_bool).await,
+        &valid_result,
+    )?;
+    match reply {
         Reply::CredentialDeposited {
             fingerprint_redacted,
-        } if valid() && fingerprint(&fingerprint_redacted) => Ok(fingerprint_redacted),
-        Reply::KeychainUnavailable if valid() => Err(ProtocolError::new(
-            ErrorCode::BackendUnavailable,
-            "Keychain storage unavailable",
-        )),
+        } => {
+            if !fingerprint(&fingerprint_redacted) {
+                return Err(denied());
+            }
+            valid_result()?;
+            Ok(fingerprint_redacted)
+        }
+        Reply::KeychainUnavailable => {
+            valid_result()?;
+            Err(ProtocolError::new(
+                ErrorCode::BackendUnavailable,
+                "Keychain storage unavailable",
+            ))
+        }
         _ => Err(denied()),
     }
 }
@@ -472,14 +521,18 @@ pub async fn local(
     complete(state, peer, page, frame, || peer.live(), None::<NoPanel>).await
 }
 
-pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
+pub async fn complete<L, F>(
     state: &Desktop,
     peer: &Peer,
     page: u64,
     mut frame: ClientFrame,
-    live: impl Fn() -> bool + Sync,
+    live: impl Fn() -> L + Sync,
     prompt: Option<impl FnOnce(String) -> F>,
-) -> Result<ServerFrame> {
+) -> Result<ServerFrame>
+where
+    L: approval::LiveCheck,
+    F: Future<Output = Result<Zeroizing<Vec<u8>>>>,
+{
     let ClientFrame::Command {
         command:
             CommandRequest::CompleteConnectorAuth {
@@ -493,9 +546,10 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     else {
         return Err(denied());
     };
-    if credential_receipt_id.is_some() || !live() {
+    if credential_receipt_id.is_some() || !peer.live() {
         return Err(denied());
     }
+    live().check()?;
     let grant = peer.grants.take(page, challenge_id)?;
     let Binding::Connector(plan) = &grant.binding else {
         return Err(denied());
@@ -503,12 +557,18 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
     if &plan.connector_id != connector_id || plan.uses_local_delegate != prompt.is_none() {
         return Err(denied());
     }
-    let valid = || live() && grant.valid(state.page());
-    if let Some(prompt) = prompt {
-        let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
-        if !valid() || !approval::v7(challenge_id) {
+    let valid = || -> Result<()> {
+        if !peer.live() || !grant.valid(state.page()) {
             return Err(denied());
         }
+        live().check()
+    };
+    if let Some(prompt) = prompt {
+        let _prompt = state.selection.try_acquire().map_err(|_| busy())?;
+        if !approval::v7(challenge_id) {
+            return Err(denied());
+        }
+        valid()?;
         let body = native::text::current().connector((
             &serde_json::to_string(&plan.kind).map_err(|_| denied())?,
             &plan.connector_id,
@@ -519,7 +579,13 @@ pub async fn complete<F: Future<Output = Result<Zeroizing<Vec<u8>>>>>(
         *credential_receipt_id = Some(challenge_id.clone().into());
     }
     let _permit = state.permit(&frame)?;
-    let reply = Lane::Command.authorized(peer, &frame, None, &valid).await?;
+    let valid_bool = || valid().is_ok();
+    let reply = approval::map_focus_drift(
+        Lane::Command
+            .authorized(peer, &frame, None, &valid_bool)
+            .await,
+        &valid,
+    )?;
     if !matches!(&reply, ServerFrame::CommandAck { result: CommandResponse::ConnectorAuthCompleted { connector }, .. } if connector.kind == plan.kind)
     {
         return Err(crate::bridge::unconfirmed());
