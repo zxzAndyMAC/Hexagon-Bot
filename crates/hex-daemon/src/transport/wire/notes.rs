@@ -374,8 +374,9 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             && sessions::matches_search(&m.content, &search)
             && allowed(db, &m.scope).is_ok()
         {
-            crate::memory::validate(&m.content)
-                .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+            if crate::memory::validate(&m.content).is_err() {
+                continue;
+            }
             entries.push(m);
         }
     }

@@ -174,25 +174,28 @@ pub(crate) fn extend_offer_tx(
             .join("\n");
         let safe_excerpt = redactor.redact_for_diagnostic(&excerpt);
         let end = safe_excerpt.floor_char_boundary(safe_excerpt.len().min(2_048));
-        let mem = MemoryEntry {
-            memory_id: MemoryId::new(Uuid::now_v7().to_string()),
-            scope: MemoryScope::BotExperience {
-                bot_id: bot_id.clone(),
-            },
-            kind: MemoryKind::Convention,
-            source: MemorySource::AutoDistilled,
-            content: safe_excerpt[..end].to_owned(),
-            provenance: Some(format!("hiring:{}", session.hiring_id)),
-            confidence: 0.85,
-            pinned: false,
-            supersedes: None,
-            tombstoned_at_ms: None,
-            undo_deadline_ms: None,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            source_turn_id: None,
-        };
-        save_wire_record(db, "MemoryEntry", mem.memory_id.as_str(), &mem)?;
+        let content = &safe_excerpt[..end];
+        if crate::memory::validate(content).is_ok() {
+            let mem = MemoryEntry {
+                memory_id: MemoryId::new(Uuid::now_v7().to_string()),
+                scope: MemoryScope::BotExperience {
+                    bot_id: bot_id.clone(),
+                },
+                kind: MemoryKind::Convention,
+                source: MemorySource::AutoDistilled,
+                content: content.to_owned(),
+                provenance: Some(format!("hiring:{}", session.hiring_id)),
+                confidence: 0.85,
+                pinned: false,
+                supersedes: None,
+                tombstoned_at_ms: None,
+                undo_deadline_ms: None,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                source_turn_id: None,
+            };
+            save_wire_record(db, "MemoryEntry", mem.memory_id.as_str(), &mem)?;
+        }
     }
 
     // Delete temporary candidate rows and persist idempotency receipt on the terminal session.

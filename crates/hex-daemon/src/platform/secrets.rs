@@ -35,6 +35,7 @@ pub trait SecretStore {
     fn remove(&self, id: Uuid) -> Result<()>;
 }
 pub(crate) const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+pub(crate) const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 trait KeychainBackend {
     fn put(&self, id: Uuid, bytes: &[u8], login: bool) -> std::result::Result<(), i32>;
@@ -100,7 +101,7 @@ impl<K: KeychainBackend> SecretStore for FallbackKeychain<K> {
     fn read(&self, id: Uuid) -> Result<Zeroizing<Vec<u8>>> {
         let raw = match self.0.read(id, false) {
             Ok(v) => Ok(v),
-            Err(ERR_SEC_MISSING_ENTITLEMENT) => self
+            Err(ERR_SEC_MISSING_ENTITLEMENT | ERR_SEC_ITEM_NOT_FOUND) => self
                 .0
                 .read(id, true)
                 .map_err(|_| Error::KeychainUnavailable),
@@ -111,7 +112,7 @@ impl<K: KeychainBackend> SecretStore for FallbackKeychain<K> {
     fn remove(&self, id: Uuid) -> Result<()> {
         match self.0.remove(id, false) {
             Ok(()) => Ok(()),
-            Err(ERR_SEC_MISSING_ENTITLEMENT) => self
+            Err(ERR_SEC_MISSING_ENTITLEMENT | ERR_SEC_ITEM_NOT_FOUND) => self
                 .0
                 .remove(id, true)
                 .map_err(|_| Error::KeychainUnavailable),
@@ -424,8 +425,46 @@ mod tests {
     }
 
     #[test]
-    fn non_34018_errors_never_touch_login_keychain_and_fail_closed() {
-        for status in [-25293, -25308, -25243, -25300] {
+    fn item_not_found_25300_falls_back_on_read_and_remove_but_never_on_put() -> Result<()> {
+        let mock = MockKeychain::new(Some(ERR_SEC_ITEM_NOT_FOUND), None);
+        let store = FallbackKeychain(&mock);
+        let id = Uuid::now_v7();
+        let secret = b"sk-test-d80-legacy-login-secret-0123456789";
+
+        // `put` MUST NEVER fall back on -25300 (new writes on Developer ID builds stay in Data Protection).
+        assert!(matches!(
+            store.put(id, secret),
+            Err(Error::KeychainUnavailable)
+        ));
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 1);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 0);
+
+        // Seed legacy login keychain entry and verify `read` + `remove` fall back cleanly.
+        mock.login_data
+            .lock()
+            .map_err(|_| Error::Invalid)?
+            .insert(id, secret.to_vec());
+
+        let loaded = store.read(id)?;
+        assert_eq!(&*loaded, secret);
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 2);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 1);
+
+        store.remove(id)?;
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 3);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 2);
+
+        // When also absent in login keychain, read/remove return KeychainUnavailable.
+        assert!(matches!(store.read(id), Err(Error::KeychainUnavailable)));
+        assert!(matches!(store.remove(id), Err(Error::KeychainUnavailable)));
+        assert_eq!(mock.protected_calls.load(Ordering::Acquire), 5);
+        assert_eq!(mock.login_calls.load(Ordering::Acquire), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn lock_acl_and_cancel_errors_never_touch_login_keychain_and_fail_closed() {
+        for status in [-25293, -25308, -25243, -128] {
             let mock = MockKeychain::new(Some(status), None);
             let store = FallbackKeychain(&mock);
             let id = Uuid::now_v7();
@@ -444,7 +483,7 @@ mod tests {
             assert_eq!(
                 mock.login_calls.load(Ordering::Acquire),
                 0,
-                "INV-D78-01: status {status} MUST NEVER fall back to login keychain"
+                "INV-D80-03: status {status} MUST NEVER fall back to login keychain"
             );
         }
     }

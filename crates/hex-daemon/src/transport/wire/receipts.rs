@@ -332,7 +332,7 @@ impl Kernel {
     fn erase_key(&self, s: &Session, key: Uuid) -> Result<()> {
         let p = self
             .gate
-            .issue(s, key, Op::Keychain, Duration::from_secs(3))?;
+            .issue(s, key, Op::Keychain, Duration::from_secs(10))?;
         self.vault
             .erase_revoked(&Host::new(&self.gate, s), key, key.try_into()?, p)
     }
@@ -550,7 +550,7 @@ impl Kernel {
         let key = Uuid::now_v7();
         let permit = self
             .gate
-            .issue(host, key, Op::Keychain, Duration::from_secs(3))?;
+            .issue(host, key, Op::Keychain, Duration::from_secs(10))?;
         let handle = self
             .vault
             .save_at(&Host::new(&self.gate, host), key, key, permit, bytes)?;
