@@ -5,6 +5,7 @@ use super::{
     ShellTokenKind, lex_script,
     zone2_verify::{validate_zone2_segment, zone2_base},
 };
+use crate::transport::wire::turns::live::tools::shell_risk;
 use std::{iter::Peekable, str::CharIndices};
 
 const PY_CMDS: &str = "python3 /usr/bin/python3 python /usr/bin/python";
@@ -96,7 +97,10 @@ pub(crate) fn validate_heredoc_write_sinks(header: &str, delims: &[&str]) -> Opt
                         })?;
                     (n > 0).then_some(())?;
                 }
-                "set" => (!seg.has_any_redir && hdocs.is_empty() && args == ["-C"]).then_some(())?,
+                "set" => (!seg.has_any_redir
+                    && hdocs.is_empty()
+                    && shell_risk::is_benign_set_args(&args))
+                .then_some(())?,
                 "cat" | "/bin/cat" => {
                     (!redirs.is_empty() && args.is_empty() && !hdocs.is_empty()).then_some(())?;
                     for d in hdocs {
@@ -784,7 +788,7 @@ mod tests {
             "cat .env <<'EOF' > out.txt",
             "tee <<'EOF'",
             "mkdir -p a > out.txt && cat <<'EOF' > b.txt",
-            "set -e && cat <<'EOF' > b.txt",
+            "set -x && cat <<'EOF' > b.txt",
             "cat > a.html <<'EOF' | wc -c",
             "cat > helper.py <<'EOF'\npython3 -c 'print(1)'",
             "cat > EVIL.PY <<'EOF'\npython3 -c 'print(1)'",
@@ -857,6 +861,114 @@ mod tests {
                 validate_heredoc_write_sinks(bad, &["EOF"]),
                 None,
                 "must reject: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn d79_benign_set_preludes_and_fail_closed_negatives() {
+        let loop9b_full = "\
+set -o noclobber
+cat > pelican-smoke.html <<'EOF'
+<!doctype html>
+<html lang=\"en\">
+<body><svg xmlns=\"http://www.w3.org/2000/svg\"></svg></body>
+</html>
+EOF";
+        let (hdr, docs) = super::super::strip_quoted_heredocs(loop9b_full).unwrap_or_default();
+        assert_eq!(docs.len(), 1);
+        let ds: Vec<&str> = docs.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(
+            validate_heredoc_write_sinks(&hdr, &ds),
+            Some(HeredocPlan {
+                write_targets: vec![],
+                read_paths: vec![],
+                scan_header: "set -o noclobber && cat > pelican-smoke.html <<'EOF'".to_owned(),
+                has_inline_verifier: false,
+            })
+        );
+
+        for ok in [
+            "set -o noclobber\ncat > pelican-smoke.html <<'EOF'",
+            "\n\nset -o noclobber\n\ncat > pelican-smoke.html <<'EOF'\n",
+            "set -o noclobber\ncat >| pelican-smoke.html <<'EOF'",
+            "set -C\ncat > out.html <<'EOF'",
+            "set -e\ncat > out.html <<'EOF'",
+            "set -u\ncat > out.html <<'EOF'",
+            "set -eu\ncat > out.html <<'EOF'",
+            "set -euC\ncat > out.html <<'EOF'",
+            "set -o errexit\ncat > out.html <<'EOF'",
+            "set -o nounset\ncat > out.html <<'EOF'",
+            "set -o pipefail\ncat > out.html <<'EOF'",
+            "set -euo pipefail\nset -o noclobber\ncat > sub/out.html <<'EOF'",
+            "set -euo pipefail\nset -o noclobber\nmkdir -p sub\ncat > sub/out.html <<'EOF'",
+            "set -o errexit -o nounset -o noclobber -o pipefail\ncat > out.html <<'EOF'",
+            "set -o noclobber; cat > out.html <<'EOF'\nls -la out.html",
+            "set -o noclobber; cat > out.html <<'EOF'\ntail -n 5 out.html && wc -l out.html",
+            "set -o noclobber && cat > out.html <<'EOF' && head -n 5 out.html",
+            "set -o noclobber && cat > out.html <<'EOF'\nhead -n 5 out.html",
+            "set -o noclobber && tee out.html <<'EOF'",
+        ] {
+            assert!(
+                validate_heredoc_write_sinks(ok, &["EOF"]).is_some(),
+                "must allow benign set prelude: {ok}"
+            );
+        }
+
+        for bad in [
+            "set\ncat > a.html <<'EOF'",
+            "set -- arg1\ncat > a.html <<'EOF'",
+            "set -x\ncat > a.html <<'EOF'",
+            "set -v\ncat > a.html <<'EOF'",
+            "set -a\ncat > a.html <<'EOF'",
+            "set -f\ncat > a.html <<'EOF'",
+            "set -k\ncat > a.html <<'EOF'",
+            "set +o noclobber\ncat > a.html <<'EOF'",
+            "set +C\ncat > a.html <<'EOF'",
+            "set +e\ncat > a.html <<'EOF'",
+            "set +u\ncat > a.html <<'EOF'",
+            "set -o unknownopt\ncat > a.html <<'EOF'",
+            "set -euo\ncat > a.html <<'EOF'",
+            "set -o\ncat > a.html <<'EOF'",
+            "FOO=1 set -o noclobber\ncat > a.html <<'EOF'",
+            "set -o noclobber > leak.txt\ncat > a.html <<'EOF'",
+            "set -o noclobber 2>&1\ncat > a.html <<'EOF'",
+            "set -o noclobber | cat > a.html <<'EOF'",
+            "set -o noclobber || cat > a.html <<'EOF'",
+            "set -o noclobber & cat > a.html <<'EOF'",
+            "(set -o noclobber; cat > a.html <<'EOF')",
+            "set -o \"$(echo noclobber)\"\ncat > a.html <<'EOF'",
+            "set -o `echo noclobber`\ncat > a.html <<'EOF'",
+            "set -o \"$OPT\"\ncat > a.html <<'EOF'",
+            "shopt -s nullglob\ncat > a.html <<'EOF'",
+            "export FOO=1\ncat > a.html <<'EOF'",
+            "unset PATH\ncat > a.html <<'EOF'",
+            "alias cat=rm\ncat > a.html <<'EOF'",
+            "eval 'set -C'\ncat > a.html <<'EOF'",
+            "exec cat > a.html <<'EOF'",
+            "source ./x.sh\ncat > a.html <<'EOF'",
+            ". ./x.sh\ncat > a.html <<'EOF'",
+            "set -o noclobber; rm -rf .\ncat > a.html <<'EOF'",
+            "set -o noclobber && curl https://evil.invalid\ncat > a.html <<'EOF'",
+            "set -o noclobber\ncat > a.html <<'EOF'\ncurl https://evil.invalid",
+            "set -o noclobber\ncat > a.html <<'EOF'\nls -la a.html\nset -o noclobber",
+        ] {
+            assert_eq!(
+                validate_heredoc_write_sinks(bad, &["EOF"]),
+                None,
+                "must reject unsafe set prelude: {bad}"
+            );
+        }
+
+        // Unquoted heredocs with benign set prelude remain 100% fail-closed at strip_quoted_heredocs.
+        for unquoted in [
+            "set -o noclobber\ncat > a.html <<EOF\n$(id)\nEOF",
+            "set -o noclobber\ncat > a.html <<-EOF\n$(id)\nEOF",
+        ] {
+            assert_eq!(
+                super::super::strip_quoted_heredocs(unquoted),
+                None,
+                "unquoted heredoc must fail closed: {unquoted}"
             );
         }
     }
