@@ -987,7 +987,8 @@ impl LiveHost for Host {
             return Err(Denied);
         }
         let is_mcp_meta = crate::mcp::exposure::is_mcp_meta_tool(&call.name);
-        if !tools::is_coding_tool(&call.name) && !is_mcp_meta {
+        let is_session_ctrl = tools::is_session_control_tool(&call.name);
+        if !tools::is_coding_tool(&call.name) && !is_mcp_meta && !is_session_ctrl {
             // Preserve legacy single-round behavior for `ask_user`, `request_approval`, and `count`.
             return Err(agent::AgentError::Incompatible);
         }
@@ -997,7 +998,7 @@ impl LiveHost for Host {
         if is_mcp_meta && !self.mcp_lazy {
             return Err(Denied);
         }
-        if !is_mcp_meta && self.work_root.is_none() {
+        if !is_mcp_meta && !is_session_ctrl && self.work_root.is_none() {
             return Err(Denied);
         }
         let mut lane = self.lane.clone();
@@ -1017,6 +1018,19 @@ impl LiveHost for Host {
         if !allowed.0 {
             self.token.cancel();
             return Err(Denied);
+        }
+        if is_session_ctrl {
+            return tools::dispatch_session_control_tool(
+                &self.rt,
+                &self.lane.active,
+                &self.secret,
+                &self.emitted_tool_receipts,
+                call,
+            )
+            .map_err(|e| match e {
+                Error::Stale => agent::AgentError::Stale,
+                _ => Denied,
+            });
         }
         if is_mcp_meta {
             return self.execute_mcp_meta_tool(call).map_err(|e| match e {

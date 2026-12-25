@@ -21,6 +21,48 @@ pub const TOOL_FIND_FILES: &str = "find_files";
 pub const TOOL_GREP_FILES: &str = "grep_files";
 pub const TOOL_APPLY_PATCH: &str = "apply_patch";
 pub const TOOL_RUN_SHELL: &str = "run_shell";
+pub const TOOL_HEX_SESSION_ROTATE: &str = "hex_session_rotate";
+pub const TOOL_HEX_SESSION_POLICY_SET: &str = "hex_session_policy_set";
+
+pub fn is_session_control_tool(name: &str) -> bool {
+    matches!(name, TOOL_HEX_SESSION_ROTATE | TOOL_HEX_SESSION_POLICY_SET)
+}
+
+/// Returns the 2 non-workspace session-control tools (`item:692`, §1.4 Channel B).
+pub fn session_control_tools() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            name: TOOL_HEX_SESSION_ROTATE.into(),
+            schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "scope": { "type": "string", "enum": ["single_bot", "whole_room"] },
+                    "inherit_mode": { "type": "string", "enum": ["handoff_capsule", "memory_only", "clean_slate"] },
+                    "focus_hint": { "type": "string" },
+                    "carry_over_prompt": { "type": "string" },
+                    "reason": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_HEX_SESSION_POLICY_SET.into(),
+            schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "target_scope": { "type": "string", "enum": ["current_room", "global"] },
+                    "compaction_limit": { "type": "integer" },
+                    "threshold_pct": { "type": "integer" },
+                    "turn_limit": { "type": "integer" },
+                    "milestone_remind": { "type": "boolean" },
+                    "action": { "type": "string", "enum": ["remind", "auto_rotate", "manual_only"] },
+                    "default_inherit_mode": { "type": "string", "enum": ["handoff_capsule", "memory_only", "clean_slate"] }
+                }
+            }),
+        },
+    ]
+}
 
 pub fn is_coding_tool(name: &str) -> bool {
     matches!(

@@ -76,6 +76,11 @@ impl<H: NativeHost> Run<'_, H> {
             Some("Read" | "Grep" | "Glob") => Some(Risk::ReadOnlyProbe),
             Some("Edit" | "Write") => Some(Risk::WorkspaceWrite),
             Some("Bash") => Some(Risk::CommandExec),
+            Some("mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set")
+                if self.binding().ade.is_some() =>
+            {
+                Some(Risk::ReadOnlyProbe)
+            }
             Some(tool) if tool.starts_with("mcp__ade__") && self.binding().ade.is_some() => {
                 Some(Risk::ExternalSideEffect)
             }

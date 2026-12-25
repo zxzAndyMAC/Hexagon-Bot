@@ -456,6 +456,11 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "hiring_candidates",
         "speech_credentials",
         "native_turns",
+        "session_epoch_state",
+        "epoch_rotations",
+        "bot_context_epochs",
+        "epoch_capsules",
+        "epoch_native_bindings",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);

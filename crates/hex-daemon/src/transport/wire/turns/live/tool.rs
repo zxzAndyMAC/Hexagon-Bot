@@ -65,6 +65,13 @@ impl Host {
                 self.guard_redacted(&json(args)?)?;
                 Ok(Some(Tool::Question(args.clone())))
             }
+            Some(agent::Payload::Intent { name, args, .. })
+                if tools::is_session_control_tool(name) =>
+            {
+                require(self.lane.draft.is_none() && self.lane.utility.is_none())?;
+                self.guard_redacted(&json(args)?)?;
+                Ok(None)
+            }
             Some(agent::Payload::Intent { name, args, .. }) if tools::is_coding_tool(name) => {
                 require(
                     self.lane.draft.is_none()

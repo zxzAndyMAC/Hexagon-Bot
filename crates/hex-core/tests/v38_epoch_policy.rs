@@ -1,3 +1,7 @@
+use hex_core::epoch_policy::{
+    DEFAULT_COMPACTION_LIMIT, MAX_COMPACTION_LIMIT, MIN_COMPACTION_LIMIT, SNOOZE_COMPACTION_STEP,
+    compute_snooze_with_compaction,
+};
 use hex_core::{
     CACHE_TTL_IDLE_MS, ControlIntentAction, ControlIntentInput, DEFAULT_THRESHOLD_PCT,
     DIRECT_EXECUTE_CONFIDENCE_BPS, EpochInheritMode, EpochPolicyAction, EpochRotationPolicy,
@@ -610,6 +614,7 @@ fn golden_set_40_bilingual_cases_zero_false_executions() {
 
 fn arb_policy() -> impl Strategy<Value = EpochRotationPolicy> {
     (
+        prop::option::of(0u32..=30),
         prop::option::of(0u8..=100),
         prop::option::of(0u16..=80),
         any::<bool>(),
@@ -625,8 +630,16 @@ fn arb_policy() -> impl Strategy<Value = EpochRotationPolicy> {
         ]),
     )
         .prop_map(
-            |(threshold_pct, turn_limit, milestone_remind, action, default_inherit_mode)| {
+            |(
+                compaction_limit,
+                threshold_pct,
+                turn_limit,
+                milestone_remind,
+                action,
+                default_inherit_mode,
+            )| {
                 EpochRotationPolicy {
+                    compaction_limit,
                     threshold_pct,
                     turn_limit,
                     milestone_remind,
@@ -635,6 +648,73 @@ fn arb_policy() -> impl Strategy<Value = EpochRotationPolicy> {
                 }
             },
         )
+}
+
+#[test]
+fn v38_section_1_6_compaction_limit_default_and_snooze_step() {
+    let default_policy = EpochRotationPolicy::default();
+    assert_eq!(
+        default_policy.compaction_limit,
+        Some(DEFAULT_COMPACTION_LIMIT)
+    );
+    assert_eq!(default_policy.threshold_pct, None);
+    assert!(default_policy.is_valid());
+
+    // Below 3 compactions: no compaction trigger (even if used_pct is 75%, since threshold_pct=None).
+    let below = EpochTriggerInput {
+        compaction_count: 2,
+        used_pct: 75,
+        is_turn_idle: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_policy_trigger(&default_policy, &below),
+        PolicyTriggerOutcome::NoAction
+    );
+
+    // At 3 compactions: fires CompactionLimit reminder.
+    let at_limit = EpochTriggerInput {
+        compaction_count: 3,
+        used_pct: 40,
+        is_turn_idle: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate_policy_trigger(&default_policy, &at_limit),
+        PolicyTriggerOutcome::SuggestReminder {
+            reason: PolicyTriggerReason::CompactionLimit,
+        }
+    );
+
+    // Clicking snooze sets snoozed_until_compaction = 4 -> silenced at 3, fires again at 4.
+    let snooze = compute_snooze_with_compaction(40, 10, 3);
+    assert_eq!(
+        snooze.snoozed_until_compaction,
+        Some(3 + SNOOZE_COMPACTION_STEP)
+    );
+    assert_eq!(
+        evaluate_policy_trigger(
+            &default_policy,
+            &EpochTriggerInput {
+                snooze: Some(snooze),
+                ..at_limit
+            }
+        ),
+        PolicyTriggerOutcome::SuppressedBySnooze
+    );
+    assert_eq!(
+        evaluate_policy_trigger(
+            &default_policy,
+            &EpochTriggerInput {
+                compaction_count: 4,
+                snooze: Some(snooze),
+                ..at_limit
+            }
+        ),
+        PolicyTriggerOutcome::SuggestReminder {
+            reason: PolicyTriggerReason::CompactionLimit,
+        }
+    );
 }
 
 proptest! {
@@ -663,6 +743,9 @@ proptest! {
     ) {
         let eff = resolve_effective_policy(global, room, single);
         prop_assert!(eff.is_valid());
+        if let Some(c) = eff.compaction_limit {
+            prop_assert!((MIN_COMPACTION_LIMIT..=MAX_COMPACTION_LIMIT).contains(&c));
+        }
         if let Some(t) = eff.threshold_pct {
             prop_assert!((MIN_THRESHOLD_PCT..=MAX_THRESHOLD_PCT).contains(&t));
         }
@@ -683,6 +766,7 @@ proptest! {
         // ManualOnly never acts.
         let manual = EpochRotationPolicy { action: EpochPolicyAction::ManualOnly, ..eff };
         let base_state = EpochTriggerInput {
+            compaction_count: 0,
             used_pct,
             turns_in_epoch,
             current_turn,
@@ -698,6 +782,7 @@ proptest! {
 
         // AutoRotate fail-closed when unsafe, anti-thrash when gap < 3.
         let auto_policy = EpochRotationPolicy {
+            compaction_limit: None,
             threshold_pct: Some(DEFAULT_THRESHOLD_PCT),
             turn_limit: None,
             milestone_remind: false,
@@ -727,8 +812,13 @@ proptest! {
         }
 
         // Remind snooze suppresses while both used_pct < snoozed_until_pct && current_turn < snoozed_until_turn.
-        let remind_policy = EpochRotationPolicy::default();
+        let remind_policy = EpochRotationPolicy {
+            compaction_limit: Some(DEFAULT_COMPACTION_LIMIT),
+            threshold_pct: Some(DEFAULT_THRESHOLD_PCT),
+            ..EpochRotationPolicy::default()
+        };
         let snoozed_state = EpochTriggerInput {
+            compaction_count: 0,
             used_pct: 75,
             current_turn: 20,
             snooze: Some(compute_snooze(70, 15)),
@@ -741,6 +831,7 @@ proptest! {
 
         // Milestone idle > 300s && used_pct >= 50 fires reminder when threshold not hit.
         let idle_state = EpochTriggerInput {
+            compaction_count: 0,
             used_pct: IDLE_MILESTONE_MIN_PCT,
             idle_ms: CACHE_TTL_IDLE_MS + 1,
             plan_completed: false,

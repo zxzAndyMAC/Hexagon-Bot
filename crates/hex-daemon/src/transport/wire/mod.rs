@@ -516,9 +516,9 @@ impl Kernel {
             Q::QuickOpenFiles { .. }
             | Q::SearchWorkspaceCode { .. }
             | Q::GetWorkspaceDiagnostics { .. } => workspace_search::query(self, s, q),
-            Q::ListContextEpochs { .. }
-            | Q::GetEpochCapsule { .. }
-            | Q::GetEpochPolicy { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
+            Q::ListContextEpochs { .. } | Q::GetEpochCapsule { .. } | Q::GetEpochPolicy { .. } => {
+                context::epochs::query(self, s, q)
+            }
             Q::ReadWorkspaceFileChunk { .. } => w3_work::files::chunked_query(self, s, q),
             Q::ListManagedProcesses { .. }
             | Q::ReadManagedProcessLog { .. }
@@ -768,7 +768,65 @@ impl Kernel {
                     raw_arguments,
                 );
             }
-            C::SendMessage { .. } | C::ResolveToolApproval { .. } => {
+            C::SendMessage { .. } => {
+                match context::epoch_intent::maybe_handle_front_door(self, s, &c, None)? {
+                    context::epoch_intent::FrontDoorOutcome::NormalMessage => {}
+                    context::epoch_intent::FrontDoorOutcome::SuggestedConfirm { user_seq } => {
+                        if let C::SendMessage { session_id, .. } = c {
+                            return Ok(A::MessageAccepted {
+                                session_id,
+                                user_entry_seq: user_seq,
+                                dispatched_turn_ids: vec![],
+                            });
+                        }
+                    }
+                    context::epoch_intent::FrontDoorOutcome::HandledInline {
+                        carry_over_prompt,
+                        user_seq,
+                    } => {
+                        if let Some(prompt) = carry_over_prompt
+                            && let C::SendMessage {
+                                session_id,
+                                attachments,
+                                attachment_tokens,
+                                mentions,
+                                reply_target,
+                                reply_to,
+                                diff_annotations,
+                                override_backend_id,
+                                override_model_id,
+                                ..
+                            } = c
+                        {
+                            return turns::command(
+                                self,
+                                s,
+                                C::SendMessage {
+                                    session_id,
+                                    text: prompt,
+                                    attachments,
+                                    attachment_tokens,
+                                    mentions,
+                                    reply_target,
+                                    reply_to,
+                                    diff_annotations,
+                                    override_backend_id,
+                                    override_model_id,
+                                },
+                            );
+                        }
+                        if let C::SendMessage { session_id, .. } = c {
+                            return Ok(A::MessageAccepted {
+                                session_id,
+                                user_entry_seq: user_seq,
+                                dispatched_turn_ids: vec![],
+                            });
+                        }
+                    }
+                }
+                return turns::command(self, s, c);
+            }
+            C::ResolveToolApproval { .. } => {
                 return turns::command(self, s, c);
             }
             C::SteerTurn {
@@ -830,7 +888,7 @@ impl Kernel {
             | C::UndoEpochRotation { .. }
             | C::UpdateEpochCapsule { .. }
             | C::SetEpochPolicy { .. }
-            | C::ManageContextEpoch { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
+            | C::ManageContextEpoch { .. } => return context::epochs::command(self, s, c),
             C::AddProject { .. }
             | C::UpdateProject { .. }
             | C::RemoveProject { .. }

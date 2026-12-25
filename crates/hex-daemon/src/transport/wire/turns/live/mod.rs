@@ -3127,14 +3127,16 @@ pub(in crate::transport::wire) fn direct_for_turn(
     with_workspace_coding_tools: bool,
 ) -> agent::DirectLlmBackend {
     let mut all_tools = if with_tools {
-        vec![
+        let mut base = vec![
             agent::ToolDefinition {
                 name: "count".into(),
                 schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             },
             tool::question_tool(),
             tool::approval_tool(),
-        ]
+        ];
+        base.extend(tools::session_control_tools());
+        base
     } else {
         vec![]
     };

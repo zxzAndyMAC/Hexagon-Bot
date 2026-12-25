@@ -181,7 +181,21 @@ impl Host {
         )
         .to_hex();
         let anchor = private_dir::Anchor::open(&self.rt.store.root, path)?;
-        let scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
+        let (sid_e, bid_e) = (
+            self.lane.active.session_id.clone(),
+            self.lane.active.summary.bot_id.clone(),
+        );
+        let active_ctx = self
+            .rt
+            .store
+            .db
+            .call(move |db| context::epochs::active_for_bot(db, &sid_e, &bid_e))?;
+        let mut scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
+        if active_ctx.epoch_no >= 2
+            && let Some(ref cid) = active_ctx.context_epoch_id
+        {
+            scope = core::sha256(json(&(scope, cid.as_str()))?.as_bytes()).to_hex();
+        }
         let private = private_dir::Private::new(false)?;
         let private_home = private.path();
         require(!private_home.starts_with(path))?;
@@ -202,6 +216,25 @@ impl Host {
         let staging = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&self.rt.store.root)?;
+        let has_http_utility = self
+            .rt
+            .providers
+            .pick_internal_route(None, providers::InternalRoutePolicy::HttpOnly)
+            .is_some();
+        let _session_mcp_guard = if let Some(direct_home) = channel.direct_home()
+            && !has_http_utility
+        {
+            crate::mcp::ade_server::SessionControlLauncherGuard::start(
+                self.rt.store.clone(),
+                self.lane.active.session_id.clone(),
+                Some(self.lane.active.summary.bot_id.clone()),
+                direct_home,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let ade = _session_mcp_guard.as_ref().map(|g| g.binding_pair());
         let binding = NativeBinding {
             subject: fence.token.bot_id,
             session: fence.token.session_id,
@@ -229,7 +262,7 @@ impl Host {
             } else {
                 Instant::now() + Duration::from_secs(60)
             },
-            ade: None,
+            ade,
         };
         agent::validate_capsule(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
         let payload = self.build_native_prompt_payload(
@@ -575,11 +608,29 @@ impl Host {
         let sid = self.lane.active.session_id.clone();
         let bid = self.lane.active.summary.bot_id.clone();
         let through = self.through.get();
-        let room_history = self
-            .rt
-            .store
-            .db
-            .call(move |db| load_group_room_history(db, &sid, &bid, through))?;
+        let (active_ctx, capsule_json, room_history) = self.rt.store.db.call(move |db| {
+            let act = context::epochs::active_for_bot(db, &sid, &bid)?;
+            let cap = match act.capsule_id {
+                Some(ref cid) if act.epoch_no >= 2 => {
+                    context::epochs::active_capsule_digest_json(db, cid)?
+                }
+                _ => None,
+            };
+            let hist = load_group_room_history(db, &sid, &bid, through)?;
+            Ok((act, cap, hist))
+        })?;
+        if !active_ctx.inject_memory {
+            input.memory_snippets.clear();
+        }
+        if !resumed
+            && let Some(cap) = capsule_json
+            && !cap.trim().is_empty()
+        {
+            input.untrusted_fragments.push(core::UntrustedFragment {
+                label: "context_epoch_handoff_capsule".into(),
+                content: cap,
+            });
+        }
         if !room_history.is_empty() {
             input.scenario = core::PromptScenario::CustomBotOrGroup;
             input.group_room_history = room_history;
@@ -632,12 +683,13 @@ fn load_group_room_history(
     if !matches!(session.target, SessionTarget::GroupChat { .. }) {
         return Ok(Vec::new());
     }
+    let boundary_seq = context::epochs::active_for_bot(db, session_id, own_bot_id)?.boundary_seq;
     let mut stmt = db.prepare(
-        "SELECT seq, body FROM wire_timeline WHERE session=? AND seq<=? ORDER BY seq DESC LIMIT 32",
+        "SELECT seq, body FROM wire_timeline WHERE session=?1 AND seq>?2 AND seq<=?3 ORDER BY seq DESC LIMIT 32",
     )?;
     let rows: Vec<(u64, String)> = stmt
         .query_map(
-            rusqlite::params![session_id.as_str(), through as i64],
+            rusqlite::params![session_id.as_str(), boundary_seq as i64, through as i64],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
         )?
         .collect::<rusqlite::Result<_>>()?;

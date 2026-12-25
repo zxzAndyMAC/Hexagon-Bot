@@ -383,6 +383,7 @@ export type BotContextEpochSummary = {
 	title?: string | null,
 	archived_in_ui?: boolean,
 	created_at_ms?: SafeU64,
+	compaction_count?: number,
 };
 
 /**  Per-member context occupancy snapshot scoped to the member's active context epoch. */
@@ -395,6 +396,7 @@ export type BotContextUsageEntry = {
 	used_pct?: number,
 	turns_in_context_epoch?: number,
 	measurement_source?: string,
+	compaction_count?: number,
 };
 
 /**  Editable draft specification for a proposed [`Bot`]. */
@@ -1235,10 +1237,15 @@ export type EpochManageAction = { kind: "rename"; title: string } | { kind: "set
 /**  Automated response behavior when a rotation policy lever fires. */
 export type EpochPolicyAction = "remind" | "auto_rotate" | "manual_only";
 
-/**  Three-lever context epoch rotation policy (persisted globally and optionally per room). */
+/**  Four-lever context epoch rotation policy (persisted globally and optionally per room). */
 export type EpochRotationPolicy = {
 	/**
-	 *  Optional usage-percentage trigger (`50..=90`, factory default `Some(70)`).
+	 *  Optional compaction-count trigger (`1..=20`, factory default `Some(3)` per §1.6).
+	 *  Intentionally always serialized so explicit `None` round-trips cleanly without bouncing back.
+	 */
+	compaction_limit?: number | null,
+	/**
+	 *  Optional usage-percentage trigger (`50..=90`, factory default `None` per §1.6).
 	 *  Intentionally always serialized so explicit `None` round-trips cleanly against `#[serde(default)]`.
 	 */
 	threshold_pct?: number | null,

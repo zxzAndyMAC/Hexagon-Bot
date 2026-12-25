@@ -24,6 +24,7 @@ pub(super) use approval::clear_permissions;
 pub(super) use input::command;
 pub(super) use live::steer::handle_steer_turn as steer;
 pub(in crate::transport::wire) mod live;
+pub(crate) use live::tools::{invoke_session_policy_set_tool, invoke_session_rotate_tool};
 pub(in crate::transport) mod providers;
 pub(in crate::transport::wire) mod selection;
 use hex_agent::live::TurnCancel;

@@ -26,7 +26,11 @@ fn sample_digest() -> EpochCapsuleDigest {
     }
 }
 
-fn sample_summary(sid: &SessionId, context_epoch_id: &UuidV7, epoch_no: u32) -> BotContextEpochSummary {
+fn sample_summary(
+    sid: &SessionId,
+    context_epoch_id: &UuidV7,
+    epoch_no: u32,
+) -> BotContextEpochSummary {
     BotContextEpochSummary {
         context_epoch_id: context_epoch_id.clone(),
         session_id: sid.clone(),
@@ -42,6 +46,7 @@ fn sample_summary(sid: &SessionId, context_epoch_id: &UuidV7, epoch_no: u32) -> 
         title: Some("Phase 2: file:rpc.rs checks".into()),
         archived_in_ui: false,
         created_at_ms: SafeU64::from_u32(1_700_000_000),
+        compaction_count: 0,
     }
 }
 
@@ -256,6 +261,7 @@ fn v38_session_rotation_commands_validation_pairing_and_budgets() {
 
     // 4. SetEpochPolicy: global & room override, bounds enforced.
     let valid_policy = EpochRotationPolicy {
+        compaction_limit: Some(3),
         threshold_pct: Some(75),
         turn_limit: Some(30),
         milestone_remind: true,
@@ -297,6 +303,15 @@ fn v38_session_rotation_commands_validation_pairing_and_budgets() {
         },
     };
     assert!(bridge::renderer_command(&invalid_policy_cmd).is_err());
+
+    let invalid_compaction_cmd = CommandRequest::SetEpochPolicy {
+        session_id: None,
+        policy: EpochRotationPolicy {
+            compaction_limit: Some(0),
+            ..valid_policy
+        },
+    };
+    assert!(bridge::renderer_command(&invalid_compaction_cmd).is_err());
 
     // 5. ManageContextEpoch: rename (prose-safe, non-blank), archive, snooze.
     let manage_cmd = CommandRequest::ManageContextEpoch {
@@ -374,6 +389,7 @@ fn v38_session_rotation_queries_validation_and_pairing() {
             used_pct: 6,
             turns_in_context_epoch: 2,
             measurement_source: "provider_usage".into(),
+            compaction_count: 1,
         }],
     };
     assert!(pair::query(&list_q, &list_ok));
