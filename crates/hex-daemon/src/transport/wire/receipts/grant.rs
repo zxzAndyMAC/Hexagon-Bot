@@ -12,6 +12,31 @@ const CONFIG_BACKUP: &str = "ApplyConfigBackupImport";
 const ECOSYSTEM_IMPORT: &str = "ApplyEcosystemImport";
 const PR_CREATE: &str = "CreateGitHubPullRequest";
 const PLAN_REVIEW: &str = "ReviewProposedPlan";
+const GIT_DISCARD: &str = "DiscardGitWorkingPaths";
+const GIT_DROP_STASH: &str = "DropGitStash";
+const GIT_PUSH: &str = "PushGitRemote";
+const GIT_COMMIT_HOOKS: &str = "CreateGitCommitHooks";
+
+fn git_scope_hash(target: &str) -> Result<(WorkspaceScopeId, Sha256Hex)> {
+    let hash = target.strip_prefix("git-").ok_or(Error::Denied)?;
+    check(
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+    )?;
+    Ok((WorkspaceScopeId::new(target), Sha256Hex::new(hash)))
+}
+
+fn parse_stash_expected(expected: &str) -> Result<u32> {
+    let inner = expected
+        .strip_prefix("stash@{")
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or(Error::Denied)?;
+    let idx = inner.parse::<u32>().map_err(|_| Error::Denied)?;
+    check(format!("stash@{{{idx}}}") == expected)?;
+    Ok(idx)
+}
 
 fn pr_authority(
     db: &Connection,
@@ -166,6 +191,19 @@ fn authority(
             (session.workspace.scope_id().cloned(), resource)
         }
         PR_CREATE => pr_authority(db, target, expected, resource)?,
+        GIT_DISCARD => {
+            let (scope, hash) = git_scope_hash(target)?;
+            let want = digest(&(GIT_DISCARD, &scope, &hash, &None::<String>))?;
+            check(expected == hash.as_str() && resource == want)?;
+            (Some(scope), resource)
+        }
+        GIT_DROP_STASH => {
+            let (scope, hash) = git_scope_hash(target)?;
+            let index = parse_stash_expected(expected)?;
+            let want = digest(&(GIT_DROP_STASH, &scope, &hash, &index))?;
+            check(resource == want)?;
+            (Some(scope), resource)
+        }
         _ => return Err(Error::Denied),
     };
     let generation = scope.map(|id| workspace::generation(db, &id)).transpose()?;
@@ -289,6 +327,32 @@ impl Kernel {
                     .store
                     .db
                     .call(move |db| workspace::generation(db, &scope_id))?;
+                (Some(generation), inner, None)
+            }
+            GIT_PUSH | GIT_COMMIT_HOOKS => {
+                let (scope, hash) = git_scope_hash(&target)?;
+                let want = digest(&(kind.as_str(), &scope, &hash, &None::<String>))?;
+                if expected != hash.as_str() || resource != want {
+                    return Err(Error::Denied);
+                }
+                let scope_for_db = scope.clone();
+                let generation = self
+                    .store
+                    .db
+                    .call(move |db| workspace::generation(db, &scope_for_db))?;
+                let repo_dir = self.directory(&scope)?;
+                let roots = crate::scm::lease_order::resolve_git_roots(&repo_dir)?;
+                let hook_scope = if kind == GIT_PUSH {
+                    crate::scm::GitHookScope::Push
+                } else {
+                    crate::scm::GitHookScope::Commit
+                };
+                let bundle = crate::scm::scan_git_hooks(
+                    &repo_dir,
+                    std::path::Path::new(&roots.canonical_common_dir),
+                    hook_scope,
+                )?;
+                let inner = digest(&(kind.as_str(), &scope, &bundle.combined_digest))?;
                 (Some(generation), inner, None)
             }
             _ => {
@@ -487,11 +551,98 @@ impl Grant {
                     draft,
                 ))?
             }
+            C::DiscardGitWorkingPaths {
+                workspace_scope_id,
+                rel_paths,
+                include_untracked,
+                ..
+            } => {
+                let (_, hash) = git_scope_hash(workspace_scope_id.as_str())?;
+                check(
+                    a.kind == GIT_DISCARD
+                        && a.target == workspace_scope_id.as_str()
+                        && a.expected == hash.as_str(),
+                )?;
+                digest(&(
+                    GIT_DISCARD,
+                    workspace_scope_id,
+                    rel_paths,
+                    include_untracked,
+                ))?
+            }
+            C::RunGitStashOp {
+                workspace_scope_id,
+                stash_op: GitStashOp::Drop { index, .. },
+            } => {
+                check(
+                    a.kind == GIT_DROP_STASH
+                        && a.target == workspace_scope_id.as_str()
+                        && a.expected == format!("stash@{{{index}}}"),
+                )?;
+                digest(&(GIT_DROP_STASH, workspace_scope_id, index))?
+            }
             _ => return Err(Error::Denied),
         };
         check(decision == a.decision)?;
         let (generation, inner) = authority(db, &a.kind, &a.target, &a.expected, a.resource)
             .map_err(|_| Error::Denied)?;
         check(a.until > Instant::now() && a.scope.generation == generation && a.inner == inner)
+    }
+
+    pub(in crate::transport::wire) fn consume_git_hooks(
+        self,
+        db: &Connection,
+        c: &C,
+        live_hook_digest: &str,
+    ) -> Result<()> {
+        let a = self.0;
+        check(!db.is_autocommit())?;
+        let (want_kind, scope_id, decision) = match c {
+            C::RunGitSyncOp {
+                workspace_scope_id,
+                sync_op:
+                    GitSyncOp::Push {
+                        force_with_lease,
+                        set_upstream,
+                    },
+                ..
+            } => (
+                GIT_PUSH,
+                workspace_scope_id,
+                digest(&(GIT_PUSH, workspace_scope_id, force_with_lease, set_upstream))?,
+            ),
+            C::CreateGitCommit {
+                workspace_scope_id,
+                message,
+                amend,
+                skip_hooks,
+                ..
+            } => (
+                GIT_COMMIT_HOOKS,
+                workspace_scope_id,
+                digest(&(
+                    GIT_COMMIT_HOOKS,
+                    workspace_scope_id,
+                    message,
+                    amend,
+                    skip_hooks,
+                ))?,
+            ),
+            _ => return Err(Error::Denied),
+        };
+        let (_, hash) = git_scope_hash(scope_id.as_str())?;
+        let want_resource = digest(&(want_kind, scope_id, &hash, &None::<String>))?;
+        let want_inner = digest(&(want_kind, scope_id, live_hook_digest))?;
+        let live_gen = workspace::generation(db, scope_id)?;
+        check(
+            a.kind == want_kind
+                && a.target == scope_id.as_str()
+                && a.expected == hash.as_str()
+                && a.resource == want_resource
+                && a.decision == decision
+                && a.inner == want_inner
+                && a.scope.generation.as_deref() == Some(live_gen.as_str())
+                && a.until > Instant::now(),
+        )
     }
 }
