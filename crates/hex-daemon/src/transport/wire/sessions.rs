@@ -405,19 +405,31 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
             let from_seq = since_seq.unwrap_or(SafeU64::ZERO);
             let head_seq = summary.last_seq;
             valid(from_seq <= head_seq)?;
+            let mut snapshot = CanonicalSessionSnapshot {
+                summary,
+                from_seq,
+                head_seq,
+                truncated: false,
+                entries: Vec::new(),
+                active_turns: turns::active(db, &session_id)?,
+                active_cua: None,
+                context_usage: Some(w3_work::usage(db, &session_id)?),
+                proposed_plans: w3_work::plans(db, &session_id)?,
+            };
+            let mut envelope_bytes = json(&snapshot)?.len() + 256;
+            let mut entry_budget = (MAX_FRAME - 2048)
+                .saturating_sub(envelope_bytes)
+                .min(45_000);
+            let row_limit = limit.unwrap_or(100);
             let mut stmt = db.prepare(
                 "SELECT t.body,r.body FROM wire_timeline t LEFT JOIN wire_records r
                  ON r.kind='ApprovalFold' AND r.id=t.session || '/' || t.seq
                  WHERE t.session=? AND t.seq>? ORDER BY t.seq LIMIT ?",
             )?;
-            let mut entries = vec![];
-            let mut bytes = 1; // Opening bracket, then one delimiter per entry.
+            let mut bytes = 1usize; // Opening bracket, then one delimiter per entry.
+            let mut hit_budget = false;
             for row in stmt.query_map(
-                params![
-                    session_id.as_str(),
-                    from_seq.get() as i64,
-                    limit.unwrap_or(100)
-                ],
+                params![session_id.as_str(), from_seq.get() as i64, row_limit],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )? {
                 let (body, fold) = row?;
@@ -427,29 +439,37 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                 }
                 if let TimelineEntryKind::WorkspaceChanged { previous, current } = &mut entry.kind {
                     project_history(previous, None);
-                    project_history(current, Some(&summary.workspace));
+                    project_history(current, Some(&snapshot.summary.workspace));
                 }
                 let len = json(&entry)?.len();
                 valid(len <= ENTRY_LIMIT)?;
-                bytes += len + 1;
-                if bytes > 45000 {
+                let next_bytes = bytes + len + 1;
+                if next_bytes > entry_budget {
+                    if snapshot.entries.is_empty() {
+                        if envelope_bytes + len + 2 > MAX_FRAME - 1024 && since_seq.is_some() {
+                            snapshot.proposed_plans.clear();
+                            envelope_bytes = json(&snapshot)?.len() + 256;
+                            entry_budget = (MAX_FRAME - 2048)
+                                .saturating_sub(envelope_bytes)
+                                .min(45_000);
+                        }
+                        if envelope_bytes + len + 2 <= MAX_FRAME - 1024 {
+                            bytes = next_bytes;
+                            snapshot.entries.push(entry);
+                            continue;
+                        }
+                    }
+                    hit_budget = true;
                     break;
                 }
-                entries.push(entry);
+                bytes = next_bytes;
+                snapshot.entries.push(entry);
             }
-            let truncated = from_seq.get() + (entries.len() as u64) < head_seq.get();
+            let last_seq = snapshot.entries.last().map_or(from_seq, |e| e.seq);
+            let exhausted = !hit_budget && (snapshot.entries.len() as u64) < u64::from(row_limit);
+            snapshot.truncated = !exhausted && last_seq.get() < head_seq.get();
             Ok(R::SessionLoaded {
-                snapshot: Box::new(CanonicalSessionSnapshot {
-                    summary,
-                    from_seq,
-                    head_seq,
-                    truncated,
-                    entries,
-                    active_turns: turns::active(db, &session_id)?,
-                    active_cua: None,
-                    context_usage: Some(w3_work::usage(db, &session_id)?),
-                    proposed_plans: w3_work::plans(db, &session_id)?,
-                }),
+                snapshot: Box::new(snapshot),
             })
         }
         _ => catalog::query(db, q),

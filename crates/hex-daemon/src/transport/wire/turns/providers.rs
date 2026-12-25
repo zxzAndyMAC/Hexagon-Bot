@@ -205,6 +205,77 @@ impl Providers {
             .find(|r| r.id == *id)
             .cloned()
     }
+    /// Unified deterministic ordered candidate list for internal AI routes.
+    /// - When `preferred == Some(pref)`: strictly evaluates `pref` alone and never
+    ///   silently switches to a different backend.
+    /// - When `preferred == None`: collects ready HTTP routes first (`r.composer == true`
+    ///   first, and ONLY `r.composer == true` when `require_composer_http == true` to preserve
+    ///   `INV-D81-02`), then appends ready Tier 2 Direct Native routes ordered by
+    ///   `Codex (0) < Claude (1) < Gemini (2) < Agy (3)`, tie-breaking by `id.as_str()`.
+    pub(crate) fn internal_route_candidates(
+        &self,
+        preferred: Option<&BackendId>,
+        policy: InternalRoutePolicy,
+        require_composer_http: bool,
+    ) -> Vec<Arc<Route>> {
+        let http_ready = |r: &Arc<Route>| {
+            (!require_composer_http || r.composer)
+                && r.native().is_none()
+                && self.valid_now(&r.id).is_ok()
+                && (r.local_service()
+                    || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
+        };
+        let tier2_native_ready = |r: &Arc<Route>| r.is_tier2_direct_native_ready();
+        if let Some(pref) = preferred {
+            return self
+                .route(pref)
+                .filter(|r| match policy {
+                    InternalRoutePolicy::HttpOnly => http_ready(r),
+                    InternalRoutePolicy::PreferHttpAllowTier2Native => {
+                        http_ready(r) || tier2_native_ready(r)
+                    }
+                })
+                .into_iter()
+                .collect();
+        }
+        let all = self.all();
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in all.iter().filter(|r| http_ready(r) && r.composer) {
+            if seen.insert(r.id.clone()) {
+                out.push(r.clone());
+            }
+        }
+        if !require_composer_http {
+            for r in all.iter().filter(|r| http_ready(r) && !r.composer) {
+                if seen.insert(r.id.clone()) {
+                    out.push(r.clone());
+                }
+            }
+        }
+        if policy == InternalRoutePolicy::PreferHttpAllowTier2Native {
+            let priority = |agent: Option<Agent>| match agent {
+                Some(Agent::Codex) => 0u8,
+                Some(Agent::Claude) => 1,
+                Some(Agent::Gemini) => 2,
+                Some(Agent::Agy) => 3,
+                _ => 255,
+            };
+            let mut natives: Vec<Arc<Route>> = all.into_iter().filter(tier2_native_ready).collect();
+            natives.sort_by(|a, b| {
+                priority(a.native())
+                    .cmp(&priority(b.native()))
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            });
+            for r in natives {
+                if seen.insert(r.id.clone()) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
     /// Unified internal AI route selector.
     /// - `HttpOnly`: strictly selects a ready DirectLlm HTTP route (never native, never offline demo).
     /// - `PreferHttpAllowTier2Native`: prefers a ready HTTP route; when none exists, deterministically
@@ -214,42 +285,9 @@ impl Providers {
         preferred: Option<&BackendId>,
         policy: InternalRoutePolicy,
     ) -> Option<Arc<Route>> {
-        let http_ready = |r: &Arc<Route>| {
-            r.native().is_none()
-                && self.valid_now(&r.id).is_ok()
-                && (r.local_service()
-                    || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
-        };
-        let tier2_native_ready = |r: &Arc<Route>| r.is_tier2_direct_native_ready();
-        if let Some(pref) = preferred {
-            return self.route(pref).filter(|r| match policy {
-                InternalRoutePolicy::HttpOnly => http_ready(r),
-                InternalRoutePolicy::PreferHttpAllowTier2Native => {
-                    http_ready(r) || tier2_native_ready(r)
-                }
-            });
-        }
-        let all = self.all();
-        if let Some(http) = all.iter().find(|r| http_ready(r)).cloned() {
-            return Some(http);
-        }
-        if policy != InternalRoutePolicy::PreferHttpAllowTier2Native {
-            return None;
-        }
-        let priority = |agent: Option<Agent>| match agent {
-            Some(Agent::Codex) => 0u8,
-            Some(Agent::Claude) => 1,
-            Some(Agent::Gemini) => 2,
-            Some(Agent::Agy) => 3,
-            _ => 255,
-        };
-        let mut natives: Vec<Arc<Route>> = all.into_iter().filter(tier2_native_ready).collect();
-        natives.sort_by(|a, b| {
-            priority(a.native())
-                .cmp(&priority(b.native()))
-                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-        });
-        natives.into_iter().next()
+        self.internal_route_candidates(preferred, policy, false)
+            .into_iter()
+            .next()
     }
     pub(in crate::transport) fn install(&self, store: &Store) -> Result<()> {
         let providers = self.clone();
@@ -1038,6 +1076,229 @@ mod tests {
             .pick_internal_route(None, InternalRoutePolicy::PreferHttpAllowTier2Native)
             .ok_or(Error::Denied)?;
         assert_eq!(picked.id, tier2_route.id);
+        Ok(())
+    }
+
+    #[test]
+    fn d82_failover_classifier_and_executor_enforce_failover_and_fail_fast() -> Result<()> {
+        use super::live::internal_failover::{
+            MAX_FAILOVER_CANDIDATES, infer_with_failover, is_failover_eligible,
+        };
+        use hex_agent::live::TurnCancel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let make_route = |name: &str, composer: bool| -> Result<Arc<Route>> {
+            let v = ServiceView {
+                id: fresh().into(),
+                rev: safe(1)?,
+                preset_id: None,
+                brand_key: None,
+                name: name.into(),
+                protocol: ModelServiceProtocol::OpenAiChat,
+                endpoint_display: "http://127.0.0.1:9/v1/chat/completions".into(),
+                enabled: true,
+                key_state: ServiceKeyState::LocalNoKey,
+                test_state: ServiceTestState::Untested,
+                model_count: 1,
+                is_background_utility: composer,
+                is_image_generation: false,
+            };
+            Ok(Arc::new(Route::service(
+                fresh().into(),
+                v,
+                selection::descriptor("m1".into()),
+                None,
+                composer,
+            )?))
+        };
+
+        let r1 = make_route("svc-1", true)?;
+        let r2 = make_route("svc-2", false)?;
+        let r3 = make_route("svc-3", true)?;
+        let r4 = make_route("svc-4", true)?;
+        let r5 = make_route("svc-5", true)?;
+
+        // Candidate ordering: require_composer_http filters out non-composer; preferred never switches.
+        let providers =
+            Providers::with_test_routes([82u8; 32], vec![r2.clone(), r1.clone(), r3.clone()])?;
+        let compose_pool = providers.internal_route_candidates(
+            None,
+            InternalRoutePolicy::PreferHttpAllowTier2Native,
+            true,
+        );
+        assert_eq!(
+            compose_pool.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            vec![&r1.id, &r3.id]
+        );
+        let hiring_pool = providers.internal_route_candidates(
+            None,
+            InternalRoutePolicy::PreferHttpAllowTier2Native,
+            false,
+        );
+        assert_eq!(
+            hiring_pool.iter().map(|r| &r.id).collect::<Vec<_>>(),
+            vec![&r1.id, &r3.id, &r2.id]
+        );
+        assert!(
+            providers
+                .internal_route_candidates(
+                    Some(&r2.id),
+                    InternalRoutePolicy::PreferHttpAllowTier2Native,
+                    true,
+                )
+                .is_empty(),
+            "explicit non-composer preferred route must NOT silently switch on require_composer_http"
+        );
+
+        let active = TurnCancel::default();
+        let cancelled = TurnCancel::default();
+        cancelled.cancel();
+
+        // Eligible availability errors failover when not cancelled.
+        for err in [
+            Error::Rpc(ErrorCode::BackendUnavailable),
+            Error::Rpc(ErrorCode::QuotaExhausted),
+            Error::Rpc(ErrorCode::RateLimited),
+            Error::Timeout,
+            Error::Exhausted,
+            Error::Denied,
+            Error::Protocol(Box::new(ProtocolError::new(
+                ErrorCode::QuotaExhausted,
+                "quota",
+            ))),
+        ] {
+            assert!(is_failover_eligible(&err, &active, false));
+            assert!(!is_failover_eligible(&err, &cancelled, true));
+        }
+        assert!(is_failover_eligible(&Error::Invalid, &active, true));
+        assert!(!is_failover_eligible(&Error::Invalid, &active, false));
+
+        // Non-availability errors strictly fail fast (0 calls to candidate 2).
+        for err in [
+            Error::Stopped,
+            Error::Rpc(ErrorCode::SecretRedactionBlocked),
+            Error::Rpc(ErrorCode::PolicyHardRefusal),
+            Error::Rpc(ErrorCode::ValidationFailed),
+            Error::Rpc(ErrorCode::Unauthorized),
+            Error::Rpc(ErrorCode::AuthExpired),
+            Error::Rpc(ErrorCode::ContextOverflow),
+            Error::Rpc(ErrorCode::Unsupported),
+            Error::Rpc(ErrorCode::InvalidFrame),
+        ] {
+            assert!(!is_failover_eligible(&err, &active, true));
+        }
+
+        // Failover succeeds on candidate 2 across all eligible errors.
+        for fail_err in [
+            || Err(Error::Rpc(ErrorCode::BackendUnavailable)),
+            || Err(Error::Rpc(ErrorCode::QuotaExhausted)),
+            || Err(Error::Rpc(ErrorCode::RateLimited)),
+            || Err(Error::Timeout),
+            || Ok(None),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let (win, val) = infer_with_failover(
+                &[r1.clone(), r2.clone()],
+                &active,
+                Duration::from_secs(5),
+                false,
+                |route, _| {
+                    let n = calls.fetch_add(1, Ordering::AcqRel);
+                    if n == 0 {
+                        assert_eq!(route.id, r1.id);
+                        fail_err()
+                    } else {
+                        assert_eq!(route.id, r2.id);
+                        Ok(Some("ok-from-r2"))
+                    }
+                },
+            )?;
+            assert_eq!(win.id, r2.id);
+            assert_eq!(val, "ok-from-r2");
+            assert_eq!(calls.load(Ordering::Acquire), 2);
+        }
+
+        // Fail-fast stops after candidate 1 (0 calls to candidate 2).
+        for ff in [
+            ErrorCode::SecretRedactionBlocked,
+            ErrorCode::ValidationFailed,
+            ErrorCode::Unauthorized,
+        ] {
+            let calls = AtomicUsize::new(0);
+            let res: Result<(Arc<Route>, &str)> = infer_with_failover(
+                &[r1.clone(), r2.clone()],
+                &active,
+                Duration::from_secs(5),
+                true,
+                |_, _| {
+                    calls.fetch_add(1, Ordering::AcqRel);
+                    Err(Error::Rpc(ff))
+                },
+            );
+            assert!(matches!(res, Err(Error::Rpc(c)) if c == ff));
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+        }
+
+        // Cancelled token returns Stopped with 0 candidate calls.
+        let calls = AtomicUsize::new(0);
+        let res: Result<(Arc<Route>, &str)> = infer_with_failover(
+            &[r1.clone(), r2.clone()],
+            &cancelled,
+            Duration::from_secs(5),
+            true,
+            |_, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Ok(Some("unreachable"))
+            },
+        );
+        assert!(matches!(res, Err(Error::Stopped)));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+
+        // Candidate attempt count is capped at MAX_FAILOVER_CANDIDATES (4) and candidate #1
+        // receives the full remaining total_budget (never starved by 1/N division).
+        let calls = AtomicUsize::new(0);
+        let mut first_budget = Duration::ZERO;
+        let res: Result<(Arc<Route>, &str)> = infer_with_failover(
+            &[r1.clone(), r2.clone(), r3, r4, r5],
+            &active,
+            Duration::from_secs(60),
+            false,
+            |_, budget| {
+                if calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    first_budget = budget;
+                }
+                Err(Error::Rpc(ErrorCode::BackendUnavailable))
+            },
+        );
+        assert!(matches!(
+            res,
+            Err(Error::Rpc(ErrorCode::BackendUnavailable))
+        ));
+        assert_eq!(calls.load(Ordering::Acquire), MAX_FAILOVER_CANDIDATES);
+        assert!(
+            first_budget >= Duration::from_secs(55),
+            "candidate #1 must receive full remaining budget without 1/N starvation; got {first_budget:?}"
+        );
+
+        // Once candidate #1 exhausts total_budget, candidate #2 is NOT invoked and last_err is returned.
+        let calls = AtomicUsize::new(0);
+        let res: Result<(Arc<Route>, &str)> = infer_with_failover(
+            &[r1, r2],
+            &active,
+            Duration::from_millis(25),
+            false,
+            |_, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(35));
+                Err(Error::Timeout)
+            },
+        );
+        assert!(matches!(res, Err(Error::Timeout)));
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "candidate #2 must not run once total_budget is exhausted"
+        );
         Ok(())
     }
 }

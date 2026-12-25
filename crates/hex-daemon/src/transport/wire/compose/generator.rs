@@ -54,7 +54,7 @@ impl Job {
         let mut bots = vec![];
         for m in answer.members {
             valid(m.name.len() <= 128)?;
-            clean(&m.name)?;
+            clean_display_label(&m.name, 128)?;
             clean(&m.soul)?;
             bots.push(BotDraft {
                 temp_id: format!("member-{}", bots.len() + 1),
@@ -68,7 +68,7 @@ impl Job {
         let group = if self.kind == ComposeDraftKind::Group && complete {
             let title = answer.title.ok_or(Error::Invalid)?;
             valid(title.len() <= 128 && bots.len() >= 2)?;
-            clean(&title)?;
+            clean_display_label(&title, 128)?;
             Some(GroupDraft {
                 display_name: title,
                 color_token: "accent".into(),

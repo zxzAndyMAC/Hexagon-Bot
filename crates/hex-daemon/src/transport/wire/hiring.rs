@@ -39,7 +39,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             preferred_backend_id,
         } => {
             let role = prestudy::validate_role_intent(role_intent)?;
-            let route = pick_route(k, preferred_backend_id.as_ref())?;
+            let routes = pick_routes(k, preferred_backend_id.as_ref())?;
             if let Some(g) = target_group_id.clone() {
                 k.store.db.call(move |db| Group::get(db, &g))?;
             }
@@ -54,7 +54,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             let (status, summary, capsule) =
                 prestudy::resolve_for_session(auth.as_deref(), has_ws, &cancel)?;
             let prompt = interview::build_candidate_prompt(&role, capsule.as_deref(), 1, &[], None);
-            let profile = gen_candidate(k, (&hid, &route, 1, &role), (prompt, &[]))?;
+            let profile = gen_candidate(k, (&hid, &routes, 1, &role), (prompt, &[]))?;
             let rec = offer::NewHiringRecord {
                 hiring_id: hid,
                 role_intent: role,
@@ -92,7 +92,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             voice_audio_token,
             speak_reply,
         } => {
-            let route = pick_route(k, None)?;
+            let mut routes = pick_routes(k, None)?;
             let txt = voice::merge_hiring_voice_input(k, s, text, voice_audio_token)?;
             let (ts, tid, seq) = (
                 now()?,
@@ -104,6 +104,12 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 let (row, cand) = interview::record_user_turn_tx(db, &h_w, t_w, txt_w, ts)?;
                 Ok((row, cand, settings::load(db)?))
             })?;
+            if let Some(pref_id) = cand.profile.recommended_backend_id.as_ref()
+                && let Some(pos) = routes.iter().position(|r| r.id == *pref_id)
+            {
+                let favored = routes.remove(pos);
+                routes.insert(0, favored);
+            }
             let auth = speak_reply
                 .then(|| {
                     voice::load_provider_auth(k, s, SpeechCredentialProvider::DoubaoSpeech).ok()
@@ -111,12 +117,11 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 .flatten();
             let cancel = TurnCancel::default();
             k.hiring.register_cancel(&hiring_id, cancel.clone());
-            let (st, ch, p, v, bid) = (
+            let (st, ch, p, v) = (
                 k.store.clone(),
                 k.changes.clone(),
                 k.providers.clone(),
                 Arc::clone(&k.voice),
-                route.id.clone(),
             );
             let (h_cb, c_i) = (hiring_id.clone(), cancel.clone());
             let run = interview::InterviewRun {
@@ -127,15 +132,15 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 user_text: txt,
                 cancel,
             };
-            let interview_timeout = if route.native().is_some() {
-                Duration::from_secs(30)
+            let interview_timeout = if routes.iter().any(|r| r.native().is_some()) {
+                Duration::from_secs(60)
             } else {
-                Duration::from_secs(20)
+                Duration::from_secs(40)
             };
             interview::spawn_interview_worker(
                 k.store.clone(),
                 run,
-                move |prompt| infer_opt((p, bid), prompt, interview_timeout, c_i),
+                move |prompt| infer_failover_opt(&p, &routes, prompt, interview_timeout, &c_i),
                 emit_interview_pair,
                 move |res| match res {
                     None => emit_bg(&st, &ch, &h_cb, |h, s| Ev::SessionError {
@@ -181,7 +186,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             note,
         } => {
             prestudy::validate_opt_text(note.as_deref(), MAX_HIRING_SWAP_NOTE_BYTES)?;
-            let route = pick_route(k, None)?;
+            let routes = pick_routes(k, None)?;
             let h_c = hiring_id.clone();
             let row = k
                 .store
@@ -201,7 +206,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             );
             let prof = gen_candidate(
                 k,
-                (&hiring_id, &route, ord, &row.role_intent),
+                (&hiring_id, &routes, ord, &row.role_intent),
                 (prompt, &merged),
             )?;
             let (ts, h_done) = (now()?, hiring_id.clone());
@@ -226,7 +231,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 focus_question.as_deref(),
                 MAX_HIRING_FOCUS_QUESTION_BYTES,
             )?;
-            let route = pick_route(k, None)?;
+            let routes = pick_routes(k, None)?;
             let (ts, h_c, cancel) = (now()?, hiring_id.clone(), TurnCancel::default());
             k.hiring.register_cancel(&hiring_id, cancel.clone());
             let c_run = cancel.clone();
@@ -240,11 +245,11 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                     ts,
                 )
             })?;
-            let (ch, p, bid) = (k.changes.clone(), k.providers.clone(), route.id.clone());
+            let (ch, p) = (k.changes.clone(), k.providers.clone());
             peer_review::spawn_reviewers_bounded(
                 run,
                 k.store.clone(),
-                move |prompt, rem| infer_opt((p.clone(), bid.clone()), prompt, rem, cancel.clone()),
+                move |prompt, rem| infer_failover_opt(&p, &routes, prompt, rem, &cancel),
                 |db, hid, review| {
                     emit_tx(db, hid, |h, seq| Ev::PeerReviewVerdict {
                         hiring_id: h,
@@ -343,28 +348,51 @@ fn updated_session(k: &Kernel, view: HiringSessionView) -> A {
     }
 }
 
-fn infer_opt(
-    (p, bid): (Providers, BackendId),
+fn infer_failover_opt(
+    providers: &Providers,
+    routes: &[Arc<turns::providers::Route>],
     prompt: String,
-    d: Duration,
-    c: TurnCancel,
+    total_budget: Duration,
+    cancel: &TurnCancel,
 ) -> Option<String> {
-    turns::live::utility::infer_bounded(p, bid, prompt, d, Some(c))
-        .ok()
-        .flatten()
+    turns::live::internal_failover::infer_with_failover(
+        routes,
+        cancel,
+        total_budget,
+        false,
+        |route, budget| {
+            let per_cap = if route.native().is_some() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(20)
+            };
+            turns::live::utility::infer_bounded(
+                providers.clone(),
+                route.id.clone(),
+                prompt.clone(),
+                budget.min(per_cap),
+                Some(cancel.clone()),
+            )
+        },
+    )
+    .ok()
+    .map(|(_, text)| text)
 }
 
 fn now_or_zero() -> SafeU64 {
     now().unwrap_or(SafeU64::ZERO)
 }
 
-fn pick_route(k: &Kernel, pref: Option<&BackendId>) -> Result<Arc<turns::providers::Route>> {
-    k.providers
-        .pick_internal_route(
-            pref,
-            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-        )
-        .ok_or_else(hiring::backend_unavailable_error)
+fn pick_routes(k: &Kernel, pref: Option<&BackendId>) -> Result<Vec<Arc<turns::providers::Route>>> {
+    let routes = k.providers.internal_route_candidates(
+        pref,
+        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+        false,
+    );
+    if routes.is_empty() {
+        return Err(hiring::backend_unavailable_error());
+    }
+    Ok(routes)
 }
 
 fn resolve_offer_model(k: &Kernel, r: &turns::providers::Route) -> String {
@@ -393,24 +421,51 @@ fn resolve_offer_model(k: &Kernel, r: &turns::providers::Route) -> String {
 
 fn gen_candidate(
     k: &Kernel,
-    (hid, r, ord, role): (&HiringId, &turns::providers::Route, u8, &str),
+    (hid, routes, ord, role): (&HiringId, &[Arc<turns::providers::Route>], u8, &str),
     (prompt, tags): (String, &[CandidateRejectTag]),
 ) -> Result<HiringCandidateProfile> {
-    let (c, bid) = (TurnCancel::default(), r.id.clone());
-    k.hiring.register_cancel(hid, c.clone());
-    let timeout = if r.native().is_some() {
-        Duration::from_secs(30)
+    let cancel = TurnCancel::default();
+    k.hiring.register_cancel(hid, cancel.clone());
+    let total_budget = if routes.iter().any(|r| r.native().is_some()) {
+        Duration::from_secs(60)
     } else {
-        Duration::from_secs(12)
+        Duration::from_secs(24)
     };
-    let raw = infer_opt((k.providers.clone(), bid.clone()), prompt, timeout, c)
-        .ok_or_else(hiring::backend_unavailable_error)?;
+    let (winning, raw) = match turns::live::internal_failover::infer_with_failover(
+        routes,
+        &cancel,
+        total_budget,
+        false,
+        |route, budget| {
+            let per_cap = if route.native().is_some() {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(12)
+            };
+            turns::live::utility::infer_bounded(
+                k.providers.clone(),
+                route.id.clone(),
+                prompt.clone(),
+                budget.min(per_cap),
+                Some(cancel.clone()),
+            )
+        },
+    ) {
+        Ok(res) => res,
+        Err(err) if turns::live::internal_failover::is_failover_eligible(&err, &cancel, false) => {
+            return Err(hiring::backend_unavailable_error());
+        }
+        Err(err) => return Err(err),
+    };
     let stripped = turns::live::utility::strip_single_json_fence(&raw);
     interview::parse_candidate_profile(
         stripped,
         ord,
         role,
-        (Some(bid), Some(resolve_offer_model(k, r))),
+        (
+            Some(winning.id.clone()),
+            Some(resolve_offer_model(k, &winning)),
+        ),
         tags,
     )
 }

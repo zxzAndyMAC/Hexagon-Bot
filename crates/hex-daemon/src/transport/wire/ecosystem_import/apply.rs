@@ -132,7 +132,7 @@ fn build_mcp_transport(
             && !has_bad_chars(&srv.name)
             && cand.redacted_secret_keys.len() <= 32,
     )?;
-    clean(&srv.name)?;
+    clean_service_name(&srv.name, 128)?;
     let transport = if let Some(ref cmd) = srv.command {
         valid(
             !cmd.trim().is_empty()

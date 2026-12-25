@@ -36,6 +36,7 @@ pub(in crate::transport::wire) mod tools;
 use native::NativeDirectory;
 #[path = "../../context/utility.rs"]
 mod http_utility;
+pub(in crate::transport::wire) mod internal_failover;
 pub(in crate::transport::wire) mod utility;
 
 #[derive(Clone)]

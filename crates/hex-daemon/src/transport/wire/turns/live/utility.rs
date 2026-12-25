@@ -487,7 +487,7 @@ fn prepare_acp_session(
         turn_id,
         epoch,
         chain,
-        agent::Mode::HostMediated,
+        agent::Mode::Opaque,
     );
     let host_id = core::ExecutionHostId::local_host();
     let fence = agent::TurnDispatch {
@@ -508,7 +508,7 @@ fn prepare_acp_session(
         "OneShot ACP",
         core::BackendTransport::Acp,
         core::CapabilityMask::STREAMING,
-        agent::Mode::HostMediated,
+        agent::Mode::Opaque,
         32_768,
     );
     backend.installation = core::InstallationAxis::Available;
@@ -727,17 +727,24 @@ fn run_one_shot_native(
     if timed_out {
         return Err(Error::Timeout);
     }
-    if cancel.is_cancelled() || !lease.current() {
+    if cancel.is_cancelled() {
         return Err(Error::Stopped);
+    }
+    if !lease.current() {
+        return Err(Error::Rpc(ErrorCode::BackendUnavailable));
     }
     res.map_err(|e| match e {
         agent::AgentError::TooLarge => Error::Rpc(ErrorCode::ContextOverflow),
         agent::AgentError::Timeout => Error::Timeout,
-        agent::AgentError::Stale => Error::Stopped,
-        agent::AgentError::Unavailable => Error::Rpc(ErrorCode::BackendUnavailable),
+        agent::AgentError::Stale
+        | agent::AgentError::Unavailable
+        | agent::AgentError::Incompatible
+        | agent::AgentError::InvalidFrame => Error::Rpc(ErrorCode::BackendUnavailable),
         _ => Error::Denied,
     })?;
-    let reply = done.try_recv().map_err(|_| Error::Stopped)?;
+    let reply = done
+        .try_recv()
+        .map_err(|_| Error::Rpc(ErrorCode::BackendUnavailable))?;
     if reply.text.len() > MAX_ONE_SHOT_OUTPUT_BYTES {
         return Err(Error::Rpc(ErrorCode::ContextOverflow));
     }
