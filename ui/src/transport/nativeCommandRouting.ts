@@ -46,7 +46,7 @@ export const PROHIBITED_DIRECT_OPS = new Set<CommandRequest['op']>([
   'confirm_backend_update',
 ])
 
-/** Commands permitted on `hex_native_command` (preserving 233 + Wave 3.2A/D41/§七 privileged ops). */
+/** Commands permitted on `hex_native_command` (preserving 233 + Wave 3.2A/D41/§七 + V38 P1-1 privileged ops). */
 export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
   'begin_credential_enrollment',
   'complete_connector_auth',
@@ -60,6 +60,10 @@ export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
   'prepare_app_update_restart',
   'apply_config_backup_import',
   'apply_ecosystem_import',
+  'discard_git_working_paths',
+  'run_git_stash_op',
+  'run_git_sync_op',
+  'create_git_commit',
 ])
 
 /** Commands that MUST ALWAYS use `hex_native_command` and NEVER `hex_command`. */
@@ -68,6 +72,7 @@ export const ALWAYS_NATIVE_OPS = new Set<CommandRequest['op']>([
   'add_mcp_server',
   'create_skill',
   'prepare_app_update_restart',
+  'discard_git_working_paths',
 ])
 
 const PERMISSION_MODE_RANK: Record<SessionPermissionMode, number> = {
@@ -243,6 +248,16 @@ export function hasForgedHostReceipt(req: CommandRequest): boolean {
   if ('host_approval_receipt_id' in req && req.host_approval_receipt_id != null) {
     return true
   }
+  if (req.op === 'create_git_commit' && req.hook_approval_receipt_id != null) {
+    return true
+  }
+  if (
+    req.op === 'run_git_stash_op' &&
+    req.stash_op.kind === 'drop' &&
+    req.stash_op.host_approval_receipt_id != null
+  ) {
+    return true
+  }
   if (req.op === 'complete_connector_auth' && req.credential_receipt_id != null) {
     return true
   }
@@ -322,6 +337,22 @@ export function assertCommandChannelAllowed(
         recovery_action: { kind: 'none' },
       })
     }
+    if (req.op === 'run_git_stash_op' && req.stash_op.kind === 'drop') {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'RunGitStashOp(drop) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (req.op === 'run_git_sync_op' && req.sync_op.kind === 'push') {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'RunGitSyncOp(push) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     return
   }
 
@@ -338,6 +369,22 @@ export function assertCommandChannelAllowed(
     throw new ProtocolErrorException({
       code: 'unauthorized',
       message: 'TestService(catalog) must use hex_command, not hex_native_command',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  if (req.op === 'run_git_stash_op' && req.stash_op.kind !== 'drop') {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: `RunGitStashOp(${req.stash_op.kind}) must use hex_command, not hex_native_command`,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  if (req.op === 'run_git_sync_op' && req.sync_op.kind !== 'push') {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: `RunGitSyncOp(${req.sync_op.kind}) must use hex_command, not hex_native_command`,
       retryable: false,
       recovery_action: { kind: 'none' },
     })
@@ -402,10 +449,21 @@ export function normalizeCommandForWire(req: CommandRequest): CommandRequest {
     case 'prepare_app_update_restart':
     case 'apply_config_backup_import':
     case 'apply_ecosystem_import':
+    case 'discard_git_working_paths':
+    case 'run_git_sync_op':
       return {
         ...req,
         host_approval_receipt_id: null,
       }
+    case 'create_git_commit':
+      return {
+        ...req,
+        hook_approval_receipt_id: null,
+      }
+    case 'run_git_stash_op':
+      return req.stash_op.kind === 'drop'
+        ? { ...req, stash_op: { ...req.stash_op, host_approval_receipt_id: null } }
+        : req
     case 'send_message':
       return {
         ...req,

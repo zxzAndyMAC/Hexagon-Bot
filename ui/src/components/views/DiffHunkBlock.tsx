@@ -44,6 +44,8 @@ export function DiffHunkBlock({
   totalPendingCount,
   onRevertHunk,
   onAddAnnotation,
+  hunkAction,
+  allowLineComments = true,
 }: {
   relPath: string
   hunk: DiffHunk
@@ -57,6 +59,15 @@ export function DiffHunkBlock({
   totalPendingCount: number
   onRevertHunk: (relPath: string, hunkIndex: number, expectedSha256: Sha256Hex) => void
   onAddAnnotation: (ref: DiffAnnotationRef) => { ok: true } | { ok: false; errorKey: string }
+  hunkAction?: {
+    label: string
+    title?: string
+    testId?: string
+    disabled?: boolean
+    loading?: boolean
+    onClick: () => void
+  }
+  allowLineComments?: boolean
 }) {
   const { t } = useTranslation()
   const [activeLine, setActiveLine] = useState<ActiveLineTarget | null>(null)
@@ -112,20 +123,34 @@ export function DiffHunkBlock({
     <div data-diff-hunk={hunkKey}>
       <div className="flex items-center justify-between gap-2 bg-canvas px-3 py-0.5 text-[11px] text-ink-3">
         <span className="min-w-0 truncate">{hunk.header}</span>
-        <Button
-          size="xs"
-          variant="ghost"
-          data-revert-hunk-btn={hunkKey}
-          disabled={!canRevertHunk}
-          loading={isThisReverting}
-          title={revertTitle}
-          onClick={() => {
-            if (currentSha256) onRevertHunk(relPath, hunkIndex, currentSha256)
-          }}
-        >
-          <RotateCcw className="size-3" />
-          {t('diff.revertHunk')}
-        </Button>
+        {hunkAction ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            data-hunk-action-btn={hunkAction.testId ?? hunkKey}
+            disabled={hunkAction.disabled}
+            loading={hunkAction.loading}
+            title={hunkAction.title ?? hunkAction.label}
+            onClick={hunkAction.onClick}
+          >
+            {hunkAction.label}
+          </Button>
+        ) : (
+          <Button
+            size="xs"
+            variant="ghost"
+            data-revert-hunk-btn={hunkKey}
+            disabled={!canRevertHunk}
+            loading={isThisReverting}
+            title={revertTitle}
+            onClick={() => {
+              if (currentSha256) onRevertHunk(relPath, hunkIndex, currentSha256)
+            }}
+          >
+            <RotateCcw className="size-3" />
+            {t('diff.revertHunk')}
+          </Button>
+        )}
       </div>
 
       {hunk.lines.map((ln, idx) => {
@@ -153,7 +178,7 @@ export function DiffHunkBlock({
               <span className="w-8 shrink-0 select-none pr-2 text-right text-ink-3">{ln.old_line ?? ''}</span>
               <span className="w-8 shrink-0 select-none pr-2 text-right text-ink-3">{ln.new_line ?? ''}</span>
               <span className="flex w-5 shrink-0 items-center justify-center select-none">
-                {target && lineKey ? (
+                {allowLineComments && target && lineKey ? (
                   <button
                     type="button"
                     data-diff-line-comment-btn={lineKey}

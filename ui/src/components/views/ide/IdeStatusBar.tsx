@@ -1,6 +1,7 @@
 // Lightweight 24px IDE bottom status bar (UX §4.3, D37 neutral surface, 0 new OKLCH tokens).
+import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { AlertTriangle, GitBranch } from 'lucide-react'
+import { AlertCircle, AlertTriangle, GitBranch } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 
 export interface IdeStatusBarProps {
@@ -8,7 +9,12 @@ export interface IdeStatusBarProps {
   headOid?: string | null
   isGitRepo: boolean
   isWorktree?: boolean
+  branchSlot?: ReactNode
   problemCount?: number
+  errorCount?: number
+  warningCount?: number
+  problemsOpen?: boolean
+  onToggleProblems?: () => void
   cursorLine: number
   cursorCol: number
   wordWrap: boolean
@@ -24,7 +30,12 @@ export function IdeStatusBar({
   headOid,
   isGitRepo,
   isWorktree = false,
+  branchSlot,
   problemCount = 0,
+  errorCount = 0,
+  warningCount = 0,
+  problemsOpen = false,
+  onToggleProblems,
   cursorLine,
   cursorCol,
   wordWrap,
@@ -36,15 +47,18 @@ export function IdeStatusBar({
 }: IdeStatusBarProps) {
   const { t } = useTranslation()
   const branchLabel = branchName ?? (headOid ? headOid.slice(0, 7) : null)
+  const totalProblems = Math.max(problemCount, errorCount + warningCount)
 
   return (
     <div
       data-slot="ide-status-bar"
       className="flex h-6 shrink-0 items-center justify-between gap-2 border-t border-line-soft bg-inset px-2.5 text-[11px] text-ink-3 select-none"
     >
-      {/* Left: Git Branch / Worktree readout + optional Problems slot */}
+      {/* Left: Git Branch / Worktree switcher + Problems toggle */}
       <div className="flex min-w-0 items-center gap-2">
-        {isGitRepo && branchLabel ? (
+        {branchSlot ? (
+          branchSlot
+        ) : isGitRepo && branchLabel ? (
           <Tooltip>
             <TooltipTrigger asChild>
               <span
@@ -70,14 +84,41 @@ export function IdeStatusBar({
           </span>
         )}
 
-        {problemCount > 0 && (
-          <span
+        {onToggleProblems ? (
+          <button
+            type="button"
             data-ide-status-problems
-            className="inline-flex items-center gap-1 font-mono tabular-nums text-ink-2"
+            aria-pressed={problemsOpen}
+            aria-label={t('ide.problemsToggleAria', { errors: errorCount, warnings: warningCount })}
+            onClick={onToggleProblems}
+            className={[
+              'hx-focus inline-flex h-[20px] cursor-pointer items-center gap-1.5 rounded-[4px] px-1.5 font-mono text-[11px] tabular-nums transition-colors hover:bg-hover',
+              problemsOpen
+                ? 'bg-hover-2 text-ink'
+                : totalProblems > 0
+                  ? 'text-ink-2'
+                  : 'text-ink-3 opacity-75',
+            ].join(' ')}
           >
-            <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
-            <span>{problemCount}</span>
-          </span>
+            <span className={errorCount > 0 ? 'inline-flex items-center gap-0.5 text-red-ink' : 'inline-flex items-center gap-0.5'}>
+              <AlertCircle className="size-3 shrink-0" aria-hidden="true" />
+              <span>{errorCount}</span>
+            </span>
+            <span className="inline-flex items-center gap-0.5">
+              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+              <span>{warningCount}</span>
+            </span>
+          </button>
+        ) : (
+          totalProblems > 0 && (
+            <span
+              data-ide-status-problems
+              className="inline-flex items-center gap-1 font-mono tabular-nums text-ink-2"
+            >
+              <AlertTriangle className="size-3 shrink-0" aria-hidden="true" />
+              <span>{totalProblems}</span>
+            </span>
+          )
         )}
       </div>
 

@@ -155,6 +155,14 @@ import {
   type DemoIdeTreeContext,
   type DemoIdeTreeState,
 } from './demoIdeTreeHandlers'
+import {
+  createDemoGitSearchState,
+  ensureDemoGitScopeState,
+  handleDemoGitSearchCommand,
+  handleDemoGitSearchQuery,
+  type DemoGitSearchContext,
+  type DemoGitSearchState,
+} from './demoGitSearchHandlers'
 import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
@@ -293,6 +301,7 @@ export class DemoTransport implements HexClient {
   private ptySessions = new Map<PtySessionId, PtySessionSummary>()
   private adeP0State = createDemoAdeP0State()
   private ideTreeState!: DemoIdeTreeState
+  private gitSearchState: DemoGitSearchState = createDemoGitSearchState()
   private upgradeStatus: UpgradeStatusSnapshot
   private recoveryCheckpoints: RecoveryCheckpointSummary[]
   // Wave 3 state
@@ -1311,6 +1320,20 @@ export class DemoTransport implements HexClient {
     }
   }
 
+  private gitSearchCtx(): DemoGitSearchContext {
+    return {
+      state: this.gitSearchState,
+      workspaceFiles: this.workspaceFiles,
+      baselineByPath: this.ideTreeState.baselineByPath,
+      sessions: this.sessions,
+      isGitScope: (scopeId) =>
+        scopeId.startsWith('git-') ||
+        this.boundWorkspaces.some((w) => w.scope_id === scopeId && w.kind === 'git_repo'),
+      nowMs,
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    }
+  }
+
   public emitDemoNativeDragHoverForTest(ev: NativeDragHoverEvent): void {
     emitDemoNativeDragHover(this.ideTreeState, ev)
   }
@@ -2124,6 +2147,8 @@ export class DemoTransport implements HexClient {
         }
 
       default: {
+        const gitSearchRes = handleDemoGitSearchQuery(this.gitSearchCtx(), req)
+        if (gitSearchRes) return gitSearchRes
         const ideTreeRes = handleDemoIdeTreeQuery(this.ideTreeCtx(), req)
         if (ideTreeRes) return ideTreeRes
         const wbRes = handleDemoWorktreeBrowserQuery(this.worktreeBrowserCtx(), req)
@@ -2226,11 +2251,14 @@ export class DemoTransport implements HexClient {
         if (req.workspace.kind !== 'unbound') {
           this.upsertBoundWorkspace(req.workspace)
         }
-        snap.summary.workspace = req.workspace
-        snap.summary.updated_at_ms = ts
         const seq = snap.head_seq + 1
         snap.head_seq = seq
-        snap.summary.last_seq = seq
+        snap.summary = {
+          ...snap.summary,
+          workspace: req.workspace,
+          updated_at_ms: ts,
+          last_seq: seq,
+        }
         snap.entries.push({
           seq,
           session_id: req.session_id,
@@ -3170,6 +3198,8 @@ export class DemoTransport implements HexClient {
       }
 
       default: {
+        const gitSearchRes = handleDemoGitSearchCommand(this.gitSearchCtx(), req)
+        if (gitSearchRes) return gitSearchRes
         const ideTreeRes = handleDemoIdeTreeCommand(this.ideTreeCtx(), req)
         if (ideTreeRes) return ideTreeRes
         const wbRes = handleDemoWorktreeBrowserCommand(this.worktreeBrowserCtx(), req, ts)
@@ -3306,6 +3336,21 @@ export class DemoTransport implements HexClient {
           )
         }, 0)
       }
+    }
+
+    if (topic.kind === 'workspace_diagnostics') {
+      const scopeState = ensureDemoGitScopeState(this.gitSearchCtx(), topic.workspace_scope_id)
+      const snapshot = {
+        ...scopeState.diagnostics,
+        diagnostics: [...(scopeState.diagnostics.diagnostics ?? [])],
+      }
+      this.schedule(() => {
+        if (!this.subs.has(id)) return
+        const seq = this.streamSeq + 1
+        this.streamSeq = seq
+        sub.lastSeq = seq
+        handlers.onEvent({ channel: 'workspace_diagnostics', snapshot }, seq)
+      }, 0)
     }
 
     return {
