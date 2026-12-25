@@ -72,6 +72,7 @@ fn load_approved_plan_state(
 }
 
 pub(in crate::transport::wire) mod files;
+mod import_batch;
 mod ledger;
 mod shadow_facade;
 pub(in crate::transport) mod tree_ops;
