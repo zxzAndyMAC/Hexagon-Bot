@@ -1,22 +1,10 @@
 // Services, Connectors, Quotas, Keep Awake, Backend Updates, CLI & Model Selection Slice (<= 360 lines).
 import type { BackendId, BackendUpdateInfo } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatServiceConflictMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, requireNativeCommand, shouldRouteTestServiceNative } from '@/transport'
 import { nextW3CommandId } from './storage'
 import type { ServicesSlice, W3Slice, W3SliceHost } from './w3Types'
-
-function formatDeleteServiceConflictMessage(rawMessage: string): string {
-  const trimmed = rawMessage.trim()
-  if (!trimmed) return i18n.t('providers.deleteInUseError')
-  const cleaned = trimmed
-    .replace(/^(?:(?:http\s*409|resource)\s+)?conflict(?:\s*[:：\-—]\s*|\.?$)/i, '')
-    .replace(/\s*\(conflict\)\s*$/i, '')
-    .trim()
-  if (!cleaned || /^(?:(?:http\s*409|resource)\s+)?conflict\.?$/i.test(cleaned)) {
-    return i18n.t('providers.deleteInUseError')
-  }
-  return cleaned
-}
 
 export function createServicesSlice<T extends W3Slice & W3SliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
@@ -25,7 +13,8 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    const text = pe.code === 'conflict' ? formatServiceConflictMessage(pe.message) : pe.message
+    get().pushToast({ tone: 'err', text, code: pe.code })
     return pe
   }
 
@@ -187,7 +176,7 @@ export function createServicesSlice<T extends W3Slice & W3SliceHost>(
         if (pe.code === 'conflict') {
           get().pushToast({
             tone: 'err',
-            text: formatDeleteServiceConflictMessage(pe.message),
+            text: formatServiceConflictMessage(pe.message),
             code: pe.code,
           })
           return false

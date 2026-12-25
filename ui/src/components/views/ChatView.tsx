@@ -227,6 +227,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const isColdStart = entries.length === 0 && !liveTurn
   const isSessionArchived = Boolean(activeSummary?.archived)
   const hasUnansweredLastUser = useMemo(() => {
+    if (snapshot?.truncated === true) return false
+    if (entries.length > 0 && snapshot && snapshot.head_seq > entries[entries.length - 1].seq) {
+      return false
+    }
     let lastUserIdx = -1
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       if (entries[i].kind.kind === 'user_message') {
@@ -236,7 +240,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     }
     if (lastUserIdx < 0) return false
     return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
-  }, [entries])
+  }, [entries, snapshot])
   const hasUnresolvedRecoveryForSession = Boolean(
     activeSessionId &&
       recoveryQueue?.entries.some(

@@ -1921,13 +1921,18 @@ export class DemoTransport implements HexClient {
           })
         }
         const since = req.since_seq ?? 0
-        const entries = since > 0 ? snap.entries.filter((e) => e.seq > since) : [...snap.entries]
+        const filtered = since > 0 ? snap.entries.filter((e) => e.seq > since) : [...snap.entries]
+        const limit = req.limit != null && req.limit > 0 ? req.limit : null
+        const pageEntries = limit != null ? filtered.slice(0, limit) : filtered
+        const lastReturnedSeq = pageEntries.length > 0 ? pageEntries[pageEntries.length - 1].seq : since
+        const truncated = lastReturnedSeq < snap.head_seq
         return {
           op: 'session_loaded',
           snapshot: {
             ...snap,
             from_seq: since,
-            entries,
+            truncated,
+            entries: pageEntries,
             active_cua: this.cuaRun && this.cuaRun.session_id === snap.summary.session_id ? this.cuaRun : snap.active_cua,
           },
         }

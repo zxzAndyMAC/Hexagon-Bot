@@ -1386,7 +1386,10 @@
     "setImageRouteBtn": "Usar para imágenes",
     "statusVerified": "Inferencia verificada · {{ms}}ms",
     "verifyMinimalBtn": "Verificar inferencia (1-token)",
-    "deleteInUseError": "No se puede eliminar este servicio mientras siga referenciado por una cadena de respaldo, ruta en segundo plano o ruta de generación de imágenes. Retira esas referencias primero."
+    "deleteInUseError": "No se puede eliminar este servicio mientras siga referenciado por una cadena de respaldo, ruta en segundo plano o ruta de generación de imágenes. Retira esas referencias primero.",
+    "deleteConflictFallbackChain": "Este servicio o modelo sigue referenciado por una cadena de respaldo de un agente. Cambia o retira primero esa referencia.",
+    "deleteConflictBackgroundRoute": "Este servicio o modelo sigue asignado a la ruta auxiliar en segundo plano. Cambia o borra primero esa ruta.",
+    "deleteConflictImageRoute": "Este servicio o modelo sigue asignado a la ruta de generación de imágenes. Cambia o borra primero esa ruta."
   },
   "quota": {
     "noAuthoritativeSamples": "Sin ventanas de cuota reportadas aún.",

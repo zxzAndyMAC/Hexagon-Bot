@@ -1386,7 +1386,10 @@
     "setImageRouteBtn": "设为图像路由",
     "statusVerified": "已验证推理 · {{ms}}ms",
     "verifyMinimalBtn": "验证推理（1-token）",
-    "deleteInUseError": "该模型服务仍被引擎链、后台路由或图像生成路由引用，无法删除。请先移除相关引用后再试。"
+    "deleteInUseError": "该模型服务仍被引擎链、后台路由或图像生成路由引用，无法删除。请先移除相关引用后再试。",
+    "deleteConflictFallbackChain": "该模型服务或模型仍被智能体引擎链引用，无法删除或移除。请先在对应引擎链中更换或解除引用。",
+    "deleteConflictBackgroundRoute": "该模型服务或模型仍被设为后台辅助路由，无法删除或移除。请先切换或清除后台辅助路由。",
+    "deleteConflictImageRoute": "该模型服务或模型仍被设为图像生成路由，无法删除或移除。请先切换或清除图像生成路由。"
   },
   "quota": {
     "noAuthoritativeSamples": "暂无实时配额窗口上报。",

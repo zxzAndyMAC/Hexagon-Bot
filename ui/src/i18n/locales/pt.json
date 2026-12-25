@@ -1386,7 +1386,10 @@
     "setImageRouteBtn": "Definir para imagens",
     "statusVerified": "Inferência verificada · {{ms}}ms",
     "verifyMinimalBtn": "Verificar inferência (1-token)",
-    "deleteInUseError": "Não é possível excluir este serviço enquanto ele ainda estiver referenciado por uma cadeia de fallback, rota em segundo plano ou rota de geração de imagens. Remova essas referências primeiro."
+    "deleteInUseError": "Não é possível excluir este serviço enquanto ele ainda estiver referenciado por uma cadeia de fallback, rota em segundo plano ou rota de geração de imagens. Remova essas referências primeiro.",
+    "deleteConflictFallbackChain": "Este serviço ou modelo ainda está referenciado por uma cadeia de fallback de agente. Altere ou remova essa referência primeiro.",
+    "deleteConflictBackgroundRoute": "Este serviço ou modelo ainda está atribuído à rota auxiliar em segundo plano. Altere ou limpe essa rota primeiro.",
+    "deleteConflictImageRoute": "Este serviço ou modelo ainda está atribuído à rota de geração de imagens. Altere ou limpe essa rota primeiro."
   },
   "quota": {
     "noAuthoritativeSamples": "Nenhuma janela de cota relatada ainda.",
