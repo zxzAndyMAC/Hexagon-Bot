@@ -58,6 +58,7 @@ import {
   type SessionSummary,
   type SkillBindingSummary,
   type SkillManifestSummary,
+  type StreamDeltaEvent,
   type StreamPayload,
   type StreamTopic,
   type SubscriptionId,
@@ -163,6 +164,16 @@ import {
   type DemoGitSearchContext,
   type DemoGitSearchState,
 } from './demoGitSearchHandlers'
+import {
+  createDemoContextEpochState,
+  emitDemoContextEpochDelta,
+  handleDemoContextEpochCommand,
+  handleDemoContextEpochQuery,
+  mergeDemoEpochBuiltinSlashCommands,
+  onDemoSessionCompacted,
+  type DemoContextEpochContext,
+  type DemoContextEpochState,
+} from './demoEpochHandlers'
 import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
@@ -302,6 +313,7 @@ export class DemoTransport implements HexClient {
   private adeP0State = createDemoAdeP0State()
   private ideTreeState!: DemoIdeTreeState
   private gitSearchState: DemoGitSearchState = createDemoGitSearchState()
+  private contextEpochState: DemoContextEpochState = createDemoContextEpochState()
   private upgradeStatus: UpgradeStatusSnapshot
   private recoveryCheckpoints: RecoveryCheckpointSummary[]
   // Wave 3 state
@@ -1334,6 +1346,25 @@ export class DemoTransport implements HexClient {
     }
   }
 
+  private contextEpochCtx(): DemoContextEpochContext {
+    return {
+      state: this.contextEpochState,
+      sessions: this.sessions,
+      bots: this.bots,
+      groups: this.groups,
+      nowMs,
+      nextStreamSeq: () => {
+        this.streamSeq += 1
+        return this.streamSeq
+      },
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    }
+  }
+
+  public emitDemoContextEpochDeltaForTest(delta: StreamDeltaEvent): void {
+    emitDemoContextEpochDelta(this.contextEpochCtx(), delta)
+  }
+
   public emitDemoNativeDragHoverForTest(ev: NativeDragHoverEvent): void {
     emitDemoNativeDragHover(this.ideTreeState, ev)
   }
@@ -2147,6 +2178,8 @@ export class DemoTransport implements HexClient {
         }
 
       default: {
+        const contextEpochRes = handleDemoContextEpochQuery(this.contextEpochCtx(), req)
+        if (contextEpochRes) return contextEpochRes
         const gitSearchRes = handleDemoGitSearchQuery(this.gitSearchCtx(), req)
         if (gitSearchRes) return gitSearchRes
         const ideTreeRes = handleDemoIdeTreeQuery(this.ideTreeCtx(), req)
@@ -2158,7 +2191,12 @@ export class DemoTransport implements HexClient {
         const w3SvcRes = handleDemoW3ServiceQuery(this.w3ServicesCtx(), req)
         if (w3SvcRes) return w3SvcRes
         const w3Res = this.w3.handleQuery(req)
-        if (w3Res) return w3Res
+        if (w3Res) {
+          if (w3Res.op === 'slash_command_catalog') {
+            return { ...w3Res, commands: mergeDemoEpochBuiltinSlashCommands(w3Res.commands) }
+          }
+          return w3Res
+        }
         const w32bRes = this.w32b.handleQuery(req)
         if (w32bRes) return w32bRes
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
@@ -3198,6 +3236,8 @@ export class DemoTransport implements HexClient {
       }
 
       default: {
+        const contextEpochRes = handleDemoContextEpochCommand(this.contextEpochCtx(), req)
+        if (contextEpochRes) return contextEpochRes
         const gitSearchRes = handleDemoGitSearchCommand(this.gitSearchCtx(), req)
         if (gitSearchRes) return gitSearchRes
         const ideTreeRes = handleDemoIdeTreeCommand(this.ideTreeCtx(), req)
@@ -3207,7 +3247,12 @@ export class DemoTransport implements HexClient {
         const adeRes = handleDemoAdeP0Command(this.adeP0Ctx(), req, ts)
         if (adeRes) return adeRes
         const w3SvcRes = handleDemoW3ServiceCommand(this.w3ServicesCtx(), req, ts)
-        if (w3SvcRes) return w3SvcRes
+        if (w3SvcRes) {
+          if (w3SvcRes.op === 'session_context_compacted') {
+            onDemoSessionCompacted(this.contextEpochCtx(), w3SvcRes.session_id)
+          }
+          return w3SvcRes
+        }
         const w3Res = this.w3.handleCommand(req)
         if (w3Res) return w3Res
         const w32bRes = this.w32b.handleCommand(req, ts)

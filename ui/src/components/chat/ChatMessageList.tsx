@@ -6,7 +6,7 @@
 //   so virtualized items never collapse margins, overflow, invert, or remount during streaming text_delta updates.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { ArrowDown } from 'lucide-react'
+import { ArrowDown, ChevronDown, ChevronRight } from 'lucide-react'
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso'
 import type {
   Bot,
@@ -18,7 +18,10 @@ import type {
 } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { clearUnclampedForwardHeight, syncScrollBottomOnLayout } from '@/hooks/useStickToBottom'
+import { useAppStore } from '@/store'
+import { selectSessionContextEpochBucket, type ContextEpochPendingTransition } from '@/stores/sessionEpochSlice'
 import { ChatMessageItem, LiveTurnMessageItem } from './ChatMessageItem'
+import { ContextEpochTransitionRow } from './ContextEpochDivider'
 
 export interface LiveTurnViewModel {
   turn_id: string
@@ -40,6 +43,8 @@ const AT_BOTTOM_THRESHOLD_PX = 48
 
 interface VirtuosoListContext {
   visibleLiveTurn: LiveTurnViewModel | undefined
+  pendingTransition: ContextEpochPendingTransition | null
+  onCancelTransition?: () => void
   hasEntries: boolean
   sessionId: SessionId | null
   isGroupChat: boolean
@@ -64,27 +69,37 @@ interface VirtuosoListContext {
 // Stable module-level Footer component (never inline!) so react-virtuoso updates context in place
 // without unmounting/remounting LiveTurnMessageItem on streaming text_delta ticks.
 function VirtuosoLiveTurnFooter({ context }: { context?: VirtuosoListContext }) {
-  if (!context?.visibleLiveTurn) return null
+  if (!context?.visibleLiveTurn && !context?.pendingTransition) return null
   return (
-    <div className="w-full flow-root" data-slot="live-turn-row">
-      <LiveTurnMessageItem
-        liveTurn={context.visibleLiveTurn}
-        sessionId={context.sessionId}
-        isGroupChat={context.isGroupChat}
-        switched={context.switched}
-        spacingClass={context.hasEntries ? 'pt-6' : ''}
-        bots={context.bots}
-        resolveBotAvatar={context.resolveBotAvatar}
-        backendDisplayName={context.backendDisplayName}
-        forcedExpandedCalls={context.forcedExpandedCalls}
-        highlightedCallId={context.highlightedCallId}
-        resolvingToolApprovalId={context.resolvingToolApprovalId}
-        workspaceRootPath={context.workspaceRootPath}
-        onOpenFile={context.onOpenFile}
-        onOpenLocalPreviewFile={context.onOpenLocalPreviewFile}
-        onResolveApproval={context.onResolveApproval}
-      />
-    </div>
+    <>
+      {context.pendingTransition && context.onCancelTransition && (
+        <ContextEpochTransitionRow
+          transition={context.pendingTransition}
+          onCancel={context.onCancelTransition}
+        />
+      )}
+      {context.visibleLiveTurn && (
+        <div className="w-full flow-root" data-slot="live-turn-row">
+          <LiveTurnMessageItem
+            liveTurn={context.visibleLiveTurn}
+            sessionId={context.sessionId}
+            isGroupChat={context.isGroupChat}
+            switched={context.switched}
+            spacingClass={context.hasEntries ? 'pt-6' : ''}
+            bots={context.bots}
+            resolveBotAvatar={context.resolveBotAvatar}
+            backendDisplayName={context.backendDisplayName}
+            forcedExpandedCalls={context.forcedExpandedCalls}
+            highlightedCallId={context.highlightedCallId}
+            resolvingToolApprovalId={context.resolvingToolApprovalId}
+            workspaceRootPath={context.workspaceRootPath}
+            onOpenFile={context.onOpenFile}
+            onOpenLocalPreviewFile={context.onOpenLocalPreviewFile}
+            onResolveApproval={context.onResolveApproval}
+          />
+        </div>
+      )}
+    </>
   )
 }
 
@@ -170,9 +185,14 @@ export function ChatMessageList({
   hostIsAtBottom?: boolean
 }) {
   const { t } = useTranslation()
+  const contextEpochBucket = useAppStore((s) => selectSessionContextEpochBucket(s.contextEpochsBySession, sessionId))
+  const toggleContextEpochSegmentExpanded = useAppStore((s) => s.toggleContextEpochSegmentExpanded)
+  const expandContextEpochForSeq = useAppStore((s) => s.expandContextEpochForSeq)
+  const cancelPendingContextEpochTransition = useAppStore((s) => s.cancelPendingContextEpochTransition)
   const listRef = useRef<HTMLDivElement | null>(null)
   const virtuosoRef = useRef<VirtuosoHandle | null>(null)
   const scrollParentRef = useRef<HTMLElement | undefined>(undefined)
+  const foldAnchorRef = useRef<{ rotationId: string; prevTop: number } | null>(null)
   const isAtBottomRef = useRef(true)
   const userScrolledUpRef = useRef(false)
   const prevScrollTopRef = useRef(0)
@@ -186,7 +206,103 @@ export function ChatMessageList({
     el: undefined,
   })
   const [isAtBottom, setIsAtBottom] = useState(true)
+  const [archivedExpanded, setArchivedExpanded] = useState(false)
   const isTestDom = typeof navigator !== 'undefined' && /HappyDOM|jsdom/i.test(navigator.userAgent)
+
+  const { expandedRotationIds, contextEpochs, pendingTransition } = contextEpochBucket
+  const archivedEpochNos = useMemo(() => {
+    const byNo = new Map<number, boolean[]>()
+    for (const item of contextEpochs) {
+      if (item.status === 'reverted') continue
+      const arr = byNo.get(item.epoch_no) ?? []
+      arr.push(Boolean(item.archived_in_ui))
+      byNo.set(item.epoch_no, arr)
+    }
+    const out = new Set<number>()
+    for (const [no, flags] of byNo) {
+      if (flags.length > 0 && flags.every(Boolean)) out.add(no)
+    }
+    return out
+  }, [contextEpochs])
+
+  const highlightedInArchived = useMemo(() => {
+    if (highlightedSeq == null || archivedEpochNos.size === 0) return false
+    let prevStart = 0
+    let prevSegNo = 1
+    for (let i = 0; i < entries.length; i += 1) {
+      const k = entries[i].kind
+      if (k.kind === 'context_epoch_divider' && k.undo_state !== 'reverted' && k.epoch_no >= 2) {
+        if (archivedEpochNos.has(prevSegNo)) {
+          for (let j = prevStart; j <= i; j += 1) {
+            if (entries[j].seq === highlightedSeq) return true
+          }
+        }
+        prevStart = i + 1
+        prevSegNo = k.epoch_no
+      }
+    }
+    return false
+  }, [highlightedSeq, archivedEpochNos, entries])
+
+  const [prevHighlightForArchive, setPrevHighlightForArchive] = useState<number | null>(null)
+  if ((highlightedSeq ?? null) !== prevHighlightForArchive) {
+    setPrevHighlightForArchive(highlightedSeq ?? null)
+    if (highlightedInArchived && !archivedExpanded) setArchivedExpanded(true)
+  }
+  const effectiveArchivedExpanded = archivedExpanded || highlightedInArchived
+
+  // Pure non-mutating gentle folding of sealed & archived segments when epoch_no >= 2 (normal flow + Virtuoso).
+  const visibleRows = useMemo(() => {
+    const activeDividers: Array<{ idx: number; rotationId: string; epochNo: number }> = []
+    for (let i = 0; i < entries.length; i += 1) {
+      const k = entries[i].kind
+      if (k.kind === 'context_epoch_divider' && k.undo_state !== 'reverted' && k.epoch_no >= 2) {
+        activeDividers.push({ idx: i, rotationId: k.rotation_id, epochNo: k.epoch_no })
+      }
+    }
+    if (activeDividers.length === 0 && archivedEpochNos.size === 0) {
+      return entries.map((entry, origIdx) => ({
+        entry, origIdx, prevSegmentCount: 0, prevSegmentLastSeq: null as number | null, isPrevExpanded: false, regionId: undefined as string | undefined,
+      }))
+    }
+    const hiddenIdx = new Set<number>()
+    const regionStartByIdx = new Map<number, string>()
+    const dividerMeta = new Map<number, { prevCount: number; prevLastSeq: number | null; isExpanded: boolean }>()
+    let prevStart = 0
+    for (let dIdx = 0; dIdx < activeDividers.length; dIdx += 1) {
+      const div = activeDividers[dIdx]
+      const prevSegNo = dIdx === 0 ? 1 : activeDividers[dIdx - 1].epochNo
+      const prevArchived = archivedEpochNos.has(prevSegNo) && !effectiveArchivedExpanded
+      const expanded = !prevArchived && Boolean(expandedRotationIds[div.rotationId])
+      let msgCount = 0
+      let lastSeq: number | null = null
+      let firstVisibleInSeg: number | null = null
+      for (let j = prevStart; j < div.idx; j += 1) {
+        const kind = entries[j].kind.kind
+        if (kind === 'user_message' || kind === 'assistant_message') {
+          msgCount += 1
+          lastSeq = entries[j].seq
+        }
+        if (!expanded) hiddenIdx.add(j)
+        else if (firstVisibleInSeg === null) firstVisibleInSeg = j
+      }
+      if (expanded && firstVisibleInSeg !== null) regionStartByIdx.set(firstVisibleInSeg, `segment-region-${div.rotationId}`)
+      if (prevArchived) hiddenIdx.add(div.idx)
+      dividerMeta.set(div.idx, { prevCount: msgCount, prevLastSeq: lastSeq, isExpanded: expanded })
+      prevStart = div.idx + 1
+    }
+    const out: Array<{ entry: TimelineEntry; origIdx: number; prevSegmentCount: number; prevSegmentLastSeq: number | null; isPrevExpanded: boolean; regionId: string | undefined }> = []
+    for (let i = 0; i < entries.length; i += 1) {
+      if (hiddenIdx.has(i)) continue
+      const meta = dividerMeta.get(i)
+      out.push({
+        entry: entries[i], origIdx: i, prevSegmentCount: meta?.prevCount ?? 0,
+        prevSegmentLastSeq: meta?.prevLastSeq ?? null, isPrevExpanded: meta?.isExpanded ?? false,
+        regionId: regionStartByIdx.get(i),
+      })
+    }
+    return out
+  }, [entries, expandedRotationIds, archivedEpochNos, effectiveArchivedExpanded])
 
   const scrollParent = scrollHost.el
   const isVirtualized = entries.length > CHAT_VIRTUALIZE_THRESHOLD
@@ -316,9 +432,9 @@ export function ChatMessageList({
       const follow = hostProvidesScrollPill
         ? hostIsAtBottom === true
         : isAtBottomRef.current && !userScrolledUpRef.current
-      if (follow && entries.length > 0) {
+      if (follow && visibleRows.length > 0) {
         virtuosoRef.current?.scrollToIndex({
-          index: entries.length - 1,
+          index: visibleRows.length - 1,
           align: 'end',
           behavior: 'auto',
         })
@@ -386,17 +502,45 @@ export function ChatMessageList({
     scrollParent,
     isVirtualized,
     entries.length,
+    visibleRows.length,
     hasLiveTurn,
     liveTurnText,
     liveTurnReasoning,
     liveTurnReceiptsLen,
   ])
 
-  // Jump-to-anchor via Virtuoso scrollToIndex (when virtualized) with DOM fallback for normal flow.
+  // Preserve divider scroll anchor on expand/collapse so viewport does not jump.
+  useLayoutEffect(() => {
+    const anchor = foldAnchorRef.current
+    if (!anchor) return
+    foldAnchorRef.current = null
+    const scroller = scrollParentRef.current
+    const divEl = listRef.current?.querySelector<HTMLElement>(`[data-rotation-id="${anchor.rotationId}"]`)
+    if (!scroller || !divEl) return
+    const delta = divEl.getBoundingClientRect().top - anchor.prevTop
+    if (Math.abs(delta) > 0.5) scroller.scrollTop += delta
+  }, [expandedRotationIds])
+
+  const handleTogglePrevSegment = useCallback(
+    (rotationId: string) => {
+      if (!sessionId) return
+      const divEl = listRef.current?.querySelector<HTMLElement>(`[data-rotation-id="${rotationId}"]`)
+      if (divEl) foldAnchorRef.current = { rotationId, prevTop: divEl.getBoundingClientRect().top }
+      toggleContextEpochSegmentExpanded(sessionId, rotationId)
+    },
+    [sessionId, toggleContextEpochSegmentExpanded],
+  )
+
+  // Auto-expand folded segment when highlightedSeq jumps inside a hidden range.
   useEffect(() => {
-    if (highlightedSeq == null) return
+    if (highlightedSeq == null || !sessionId) return
+    const isHidden = !visibleRows.some((r) => r.entry.seq === highlightedSeq) && entries.some((e) => e.seq === highlightedSeq)
+    if (isHidden) {
+      expandContextEpochForSeq(sessionId, highlightedSeq)
+      return
+    }
     if (isVirtualized) {
-      const targetIdx = entries.findIndex((e) => e.seq === highlightedSeq)
+      const targetIdx = visibleRows.findIndex((r) => r.entry.seq === highlightedSeq)
       if (targetIdx >= 0) {
         virtuosoRef.current?.scrollToIndex({
           index: targetIdx,
@@ -408,7 +552,7 @@ export function ChatMessageList({
     }
     const target = listRef.current?.querySelector<HTMLElement>(`[data-entry-seq="${highlightedSeq}"]`)
     target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-  }, [highlightedSeq, entries, isVirtualized])
+  }, [highlightedSeq, sessionId, visibleRows, entries, isVirtualized, expandContextEpochForSeq])
 
   const switchoverTurnIds = useMemo(() => {
     const ids = new Set<string>()
@@ -435,15 +579,17 @@ export function ChatMessageList({
     return out
   }, [entries])
 
-  const computeItemKey = useCallback((_idx: number, entry: TimelineEntry) => {
+  const computeItemKey = useCallback((_idx: number, row: { entry: TimelineEntry }) => {
+    const entry = row.entry
     return entry.kind.kind === 'switchover_notice'
       ? `sw-${entry.kind.trace.turn_id}-${entry.kind.trace.from_attempt_epoch}-${entry.kind.trace.to_attempt_epoch}`
       : String(entry.seq)
   }, [])
 
   const renderItem = useCallback(
-    (idx: number, entry: TimelineEntry) => {
-      const prevEntry = idx > 0 ? entries[idx - 1] : null
+    (idx: number, row: { entry: TimelineEntry; origIdx: number; prevSegmentCount: number; prevSegmentLastSeq: number | null; isPrevExpanded: boolean; regionId: string | undefined }) => {
+      const { entry, origIdx, prevSegmentCount, prevSegmentLastSeq, isPrevExpanded, regionId } = row
+      const prevEntry = idx > 0 ? visibleRows[idx - 1].entry : null
       const curSpeaker = speakerKeyForEntry(entry)
       const prevSpeaker = prevEntry ? speakerKeyForEntry(prevEntry) : null
       const isSameSpeaker = Boolean(curSpeaker && prevSpeaker && curSpeaker === prevSpeaker)
@@ -464,9 +610,10 @@ export function ChatMessageList({
       const switched =
         entry.kind.kind === 'assistant_message' &&
         (switchoverTurnIds.has(entry.kind.turn_id) || entry.kind.attempt_epoch > 1)
+      const rotationId = entry.kind.kind === 'context_epoch_divider' ? entry.kind.rotation_id : ''
 
       return (
-        <div className={`w-full flow-root ${rowPaddingClass}`}>
+        <div id={regionId ?? `timeline-row-${entry.seq}`} className={`w-full flow-root ${rowPaddingClass}`}>
           <ChatMessageItem
             entry={entry}
             sessionId={sessionId}
@@ -474,7 +621,7 @@ export function ChatMessageList({
             isGroupedContinuation={isGroupedContinuation}
             spacingClass=""
             spacingKind={spacingKind}
-            retryPrompt={retryPrompts[idx] ?? null}
+            retryPrompt={retryPrompts[origIdx] ?? null}
             liveTurnActive={hasLiveTurn}
             switched={switched}
             bots={bots}
@@ -494,12 +641,19 @@ export function ChatMessageList({
             onResolveApproval={onResolveApproval}
             onContinueTruncatedTurn={onContinueTruncatedTurn}
             continuingTruncated={continuingTruncated}
+            prevSegmentCount={prevSegmentCount}
+            prevSegmentRegionId={rotationId ? `segment-region-${rotationId}` : ''}
+            isPrevSegmentExpanded={isPrevExpanded}
+            onTogglePrevSegmentExpanded={rotationId ? () => handleTogglePrevSegment(rotationId) : undefined}
+            onForkFromPrevSegment={
+              prevSegmentLastSeq != null && onForkFromHere ? () => void onForkFromHere(prevSegmentLastSeq) : undefined
+            }
           />
         </div>
       )
     },
     [
-      entries,
+      visibleRows,
       switchoverTurnIds,
       retryPrompts,
       sessionId,
@@ -522,6 +676,7 @@ export function ChatMessageList({
       onResolveApproval,
       onContinueTruncatedTurn,
       continuingTruncated,
+      handleTogglePrevSegment,
     ],
   )
 
@@ -533,7 +688,9 @@ export function ChatMessageList({
   const virtuosoContext = useMemo<VirtuosoListContext>(
     () => ({
       visibleLiveTurn,
-      hasEntries: entries.length > 0,
+      pendingTransition,
+      onCancelTransition: sessionId ? () => cancelPendingContextEpochTransition(sessionId) : undefined,
+      hasEntries: visibleRows.length > 0,
       sessionId,
       isGroupChat,
       switched: liveTurnSwitched,
@@ -550,7 +707,9 @@ export function ChatMessageList({
     }),
     [
       visibleLiveTurn,
-      entries.length,
+      pendingTransition,
+      cancelPendingContextEpochTransition,
+      visibleRows.length,
       sessionId,
       isGroupChat,
       liveTurnSwitched,
@@ -581,9 +740,9 @@ export function ChatMessageList({
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
     setIsAtBottom(true)
-    if (isVirtualized && entries.length > 0) {
+    if (isVirtualized && visibleRows.length > 0) {
       virtuosoRef.current?.scrollToIndex({
-        index: entries.length - 1,
+        index: visibleRows.length - 1,
         align: 'end',
         behavior: 'auto',
       })
@@ -594,7 +753,7 @@ export function ChatMessageList({
     }
   }
 
-  const initialItemCount = Math.min(entries.length, VIRTUAL_INITIAL_ITEM_CAP)
+  const initialItemCount = Math.min(visibleRows.length, VIRTUAL_INITIAL_ITEM_CAP)
 
   return (
     <div
@@ -605,12 +764,29 @@ export function ChatMessageList({
       data-virtualized={isVirtualized ? 'true' : 'false'}
       data-total-items={entries.length}
     >
+      {archivedEpochNos.size > 0 && (
+        <div
+          data-slot="timeline-archived-segments-bar"
+          className="mb-3 flex w-full items-center justify-center"
+        >
+          <button
+            type="button"
+            data-timeline-archived-toggle
+            aria-expanded={effectiveArchivedExpanded}
+            onClick={() => setArchivedExpanded(!effectiveArchivedExpanded)}
+            className="hx-focus inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-inset px-3 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+          >
+            {effectiveArchivedExpanded ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+            <span>{t('contextSegment.archivedCount', { count: archivedEpochNos.size })}</span>
+          </button>
+        </div>
+      )}
       {isVirtualized ? (
         scrollHost.resolved && (
           <Virtuoso
             key={isTestDom ? `test-${sessionId ?? ''}-${initialItemCount}` : `virt-${sessionId ?? ''}`}
             ref={virtuosoRef}
-            data={entries}
+            data={visibleRows}
             context={virtuosoContext}
             components={VIRTUOSO_COMPONENTS}
             customScrollParent={scrollParent}
@@ -627,11 +803,17 @@ export function ChatMessageList({
         )
       ) : (
         <>
-          {entries.map((entry, idx) => (
-            <div key={computeItemKey(idx, entry)} className="w-full">
-              {renderItem(idx, entry)}
+          {visibleRows.map((row, idx) => (
+            <div key={computeItemKey(idx, row)} className="w-full">
+              {renderItem(idx, row)}
             </div>
           ))}
+          {contextEpochBucket.pendingTransition && sessionId && (
+            <ContextEpochTransitionRow
+              transition={contextEpochBucket.pendingTransition}
+              onCancel={() => cancelPendingContextEpochTransition(sessionId)}
+            />
+          )}
           {visibleLiveTurn && (
             <div className="w-full flow-root" data-slot="live-turn-row">
               <LiveTurnMessageItem
