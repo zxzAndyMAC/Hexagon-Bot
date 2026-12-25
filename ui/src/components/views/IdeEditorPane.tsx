@@ -1,30 +1,89 @@
-// D29-8 + D30-4 + P0-10 Lazy-loaded Built-in Project IDE Editor Pane (2 MiB Chunked + CAS Recovery).
-// Wires `ListWorkspaceFiles`, `ReadWorkspaceFile`/`ReadWorkspaceFileChunk`, and
-// `WriteWorkspaceFile`/3-phase chunked write with mandatory `session_id`, `scope_id`, and `expected_sha256` CAS.
-// On `Conflict` (INV-ADE-27), NEVER discards user's edited buffer: offers Reload (preserving backup),
-// Copy candidate edits, and explicit Force Save against refreshed SHA-256.
-import { useEffect, useMemo, useRef, useState } from 'react'
+// V38-UI-IDE-CM6 Built-in Project IDE Editor Pane:
+// - Lazy CodeMirror 6 editor (IdeCodeSurface) & lazy @codemirror/merge Diff surface (IdeDiffSurface)
+// - Resizable file tree via <ResizeHandle /> (160-420px, snap 110, double-click 220, localStorage persisted)
+// - Persistent top-left Collapse/Expand button (⇧⌘E), one-click Diff toggle (⌥⌘D), 24px IdeStatusBar
+// - Tree toolbar, D37 context menu, inline create/rename, native two-step system Trash, two-stage Finder Drag-In
+// - Preserves Markdown Preview|Source dual mode, INV-ADE-27 CAS conflict recovery, and INV-V38-KEY-01 focus scope.
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  Code2, Copy, ExternalLink, Eye, Folder, FolderKey, FolderOpen, MessageSquareQuote,
-  PanelLeftClose, PanelLeftOpen, RefreshCw, RotateCcw, Save, Terminal, X,
+  ChevronsDownUp, Code2, Copy, ExternalLink, Eye, FilePlus, Folder, FolderKey, FolderOpen,
+  FolderPlus, GitCompareArrows, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw,
+  RotateCcw, Save, Terminal, X,
 } from 'lucide-react'
+import type {
+  CommitDroppedImportRequest,
+  StageDroppedImportResult,
+  TrashInspectResult,
+  WorkspaceEntryKind,
+} from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
 import { formatBytes } from '@/lib/formatBytes'
 import { inferIdeLanguageInfo, isMarkdownPath } from '@/lib/codeHighlight'
+import type { Limits } from '@/layout'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { MarkdownBody } from '@/components/MarkdownBody'
-import { IdeCodeSurface } from './IdeCodeSurface'
+import { IdeCodeSurface, type Cm6SelectionSnippet, type Cm6SurfaceHandle } from './IdeCodeSurface'
+import { IdeStatusBar } from './ide/IdeStatusBar'
+import {
+  IdeTreeContextMenu,
+  type IdeTreeContextAction,
+  type IdeTreeContextTarget,
+} from './ide/IdeTreeContextMenu'
+import { validateInlineEntryName, type InlineNameValidationError } from './ide/treeNamePolicy'
+import { IdeDropConflictModal, IdeTrashConfirmModal } from './ide/IdeDropConflictModal'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { ResizeHandle } from '@/components/ui/resize-handle'
+
+const LazyIdeDiffSurface = lazy(() => import('./ide/IdeDiffSurface'))
+
+const TREE_WIDTH_KEY = 'hexagon.ide.treeWidth'
+const TREE_COLLAPSED_KEY = 'hexagon.ide.treeCollapsed'
+const WORD_WRAP_KEY = 'hexagon.ide.wordWrap'
+
+const IDE_TREE_DEFAULT_WIDTH = 220
+const IDE_TREE_LIMITS: Limits = {
+  min: 160,
+  max: 420,
+  snap: 110,
+  collapsedWidth: 0,
+}
+
+function readStoredNumber(key: string, fallback: number, min: number, max: number): number {
+  if (typeof localStorage === 'undefined') return fallback
+  const raw = localStorage.getItem(key)
+  if (!raw) return fallback
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.round(parsed))) : fallback
+}
+
+function readStoredBool(key: string, fallback: boolean): boolean {
+  if (typeof localStorage === 'undefined') return fallback
+  const raw = localStorage.getItem(key)
+  if (raw === 'true') return true
+  if (raw === 'false') return false
+  return fallback
+}
+
+interface InlineEditState {
+  mode: 'create_file' | 'create_dir' | 'rename'
+  parentDir: string
+  targetRelPath?: string
+  originalName?: string
+  value: string
+  error: InlineNameValidationError | null
+}
 
 export default function IdeEditorPane() {
   const { t } = useTranslation()
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const sessions = useAppStore((s) => s.sessions)
   const snapshots = useAppStore((s) => s.snapshots)
+  const client = useAppStore((s) => s.client)
   const workspaceFilesByKey = useAppStore((s) => s.workspaceFilesByKey)
   const workspaceFilesErrorByKey = useAppStore((s) => s.workspaceFilesErrorByKey)
   const workspaceTreeVersionByScope = useAppStore((s) => s.workspaceTreeVersionByScope)
@@ -42,6 +101,13 @@ export default function IdeEditorPane() {
   const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
   const ideSavingPath = useAppStore((s) => s.ideSavingPath)
   const ideJumpTarget = useAppStore((s) => s.ideJumpTarget)
+  const ideExpandedDirs = useAppStore((s) => s.ideExpandedDirs)
+  const ideDiffMode = useAppStore((s) => s.ideDiffMode)
+  const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
+  const ideWorkingDiffByKey = useAppStore((s) => s.ideWorkingDiffByKey)
+  const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
 
   const loadWorkspaceFiles = useAppStore((s) => s.loadWorkspaceFiles)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
@@ -58,26 +124,103 @@ export default function IdeEditorPane() {
   const openWorkspaceInTerminal = useAppStore((s) => s.openWorkspaceInTerminal)
   const closeIdeTab = useAppStore((s) => s.closeIdeTab)
   const setIdeActivePath = useAppStore((s) => s.setIdeActivePath)
+  const setIdeExpandedDirs = useAppStore((s) => s.setIdeExpandedDirs)
+  const expandIdeDirForScope = useAppStore((s) => s.expandIdeDirForScope)
+  const toggleIdeExpandedDir = useAppStore((s) => s.toggleIdeExpandedDir)
+  const collapseAllIdeDirs = useAppStore((s) => s.collapseAllIdeDirs)
+  const setIdeDiffMode = useAppStore((s) => s.setIdeDiffMode)
+  const requestIdeWorkspaceSearch = useAppStore((s) => s.requestIdeWorkspaceSearch)
+  const requestIdeQuickOpen = useAppStore((s) => s.requestIdeQuickOpen)
+  const loadIdeGitStatus = useAppStore((s) => s.loadIdeGitStatus)
+  const loadIdeWorkingDiff = useAppStore((s) => s.loadIdeWorkingDiff)
+  const createWorkspaceEntry = useAppStore((s) => s.createWorkspaceEntry)
+  const renameWorkspaceEntry = useAppStore((s) => s.renameWorkspaceEntry)
+  const inspectWorkspaceEntryForTrash = useAppStore((s) => s.inspectWorkspaceEntryForTrash)
+  const trashWorkspaceEntry = useAppStore((s) => s.trashWorkspaceEntry)
+  const commitDroppedImport = useAppStore((s) => s.commitDroppedImport)
   const insertComposerText = useAppStore((s) => s.insertComposerText)
+  const requestComposerFocus = useAppStore((s) => s.requestComposerFocus)
   const setActiveView = useAppStore((s) => s.setActiveView)
   const pushToast = useAppStore((s) => s.pushToast)
 
-  const [treeCollapsed, setTreeCollapsed] = useState(false)
+  const [treeWidth, setTreeWidth] = useState<number>(() =>
+    readStoredNumber(TREE_WIDTH_KEY, IDE_TREE_DEFAULT_WIDTH, IDE_TREE_LIMITS.min, IDE_TREE_LIMITS.max),
+  )
+  const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() => readStoredBool(TREE_COLLAPSED_KEY, false))
+  const [wordWrap, setWordWrap] = useState<boolean>(() => readStoredBool(WORD_WRAP_KEY, false))
   const [filterText, setFilterText] = useState('')
-  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({})
-  const [selectedSnippet, setSelectedSnippet] = useState<{ path: string; startLine: number; endLine: number; text: string } | null>(null)
+  const [refreshingTree, setRefreshingTree] = useState(false)
+  const [selectedSnippet, setSelectedSnippet] = useState<(Cm6SelectionSnippet & { path: string }) | null>(null)
   const [markdownModeByPath, setMarkdownModeByPath] = useState<Record<string, 'preview' | 'source'>>({})
   const [reauthorizing, setReauthorizing] = useState(false)
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
+  const [largeFileGuardActive, setLargeFileGuardActive] = useState(false)
+  const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
+
+  // Context menu, inline create/rename, trash confirm, and Finder drag-in states
+  const [contextMenu, setContextMenu] = useState<{
+    open: boolean
+    x: number
+    y: number
+    target: IdeTreeContextTarget | null
+    returnFocusEl: HTMLElement | null
+  }>({ open: false, x: 0, y: 0, target: null, returnFocusEl: null })
+  const [inlineEdit, setInlineEdit] = useState<InlineEditState | null>(null)
+  const [trashConfirm, setTrashConfirm] = useState<{ info: TrashInspectResult; trashing: boolean } | null>(null)
+  const [stagedDrop, setStagedDrop] = useState<StageDroppedImportResult | null>(null)
+  const [committingDrop, setCommittingDrop] = useState(false)
+  const [dragHoverState, setDragHoverState] = useState<{ active: boolean; targetDir: string; isBlankArea: boolean }>({
+    active: false,
+    targetDir: '',
+    isBlankArea: false,
+  })
+
   const mountedRef = useRef(true)
   const expandedDirsRef = useRef<Record<string, boolean>>({})
   const seenTreeVersionRef = useRef<{ key: string; version: number }>({ key: '', version: 0 })
   const fallbackRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const hoverTargetDirRef = useRef<string>('')
   const previewTabRef = useRef<HTMLButtonElement | null>(null)
   const sourceTabRef = useRef<HTMLButtonElement | null>(null)
+  const filterInputRef = useRef<HTMLInputElement | null>(null)
+  const inlineInputRef = useRef<HTMLInputElement | null>(null)
+  const surfaceRef = useRef<Cm6SurfaceHandle | null>(null)
   const lastHandledJumpNonceRef = useRef<number | null>(null)
 
-  useEffect(() => { expandedDirsRef.current = expandedDirs }, [expandedDirs])
-  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
+  useEffect(() => {
+    expandedDirsRef.current = ideExpandedDirs
+  }, [ideExpandedDirs])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (hoverExpandTimerRef.current) {
+        clearTimeout(hoverExpandTimerRef.current)
+        hoverExpandTimerRef.current = null
+      }
+    }
+  }, [])
+
+  const persistTreeWidth = useCallback((w: number) => {
+    const clamped = Math.min(IDE_TREE_LIMITS.max, Math.max(IDE_TREE_LIMITS.min, Math.round(w)))
+    setTreeWidth(clamped)
+    if (typeof localStorage !== 'undefined') localStorage.setItem(TREE_WIDTH_KEY, String(clamped))
+  }, [])
+
+  const persistTreeCollapsed = useCallback((next: boolean) => {
+    setTreeCollapsed(next)
+    if (typeof localStorage !== 'undefined') localStorage.setItem(TREE_COLLAPSED_KEY, String(next))
+  }, [])
+
+  const toggleWordWrap = useCallback(() => {
+    setWordWrap((prev) => {
+      const next = !prev
+      if (typeof localStorage !== 'undefined') localStorage.setItem(WORD_WRAP_KEY, String(next))
+      return next
+    })
+  }, [])
 
   const workspace = activeSessionId
     ? (snapshots[activeSessionId]?.summary.workspace ??
@@ -85,6 +228,8 @@ export default function IdeEditorPane() {
         ({ kind: 'unbound' as const }))
     : ({ kind: 'unbound' as const })
   const scopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
+  const workspaceRootDisplay = workspace.kind !== 'unbound' ? workspace.display_name : ''
+  const isGitWorkspace = workspace.kind === 'git_repo' || Boolean(ideGitStatusByScope[scopeId ?? '']?.branch)
   const treeScopeKey = activeSessionId && scopeId ? `${activeSessionId}:${scopeId}` : ''
   const workspaceTreeVersion = scopeId ? (workspaceTreeVersionByScope[scopeId] ?? 0) : 0
 
@@ -96,7 +241,8 @@ export default function IdeEditorPane() {
     const curVersion = useAppStore.getState().workspaceTreeVersionByScope[scopeId] ?? 0
     seenTreeVersionRef.current = { key: `${activeSessionId}:${scopeId}`, version: curVersion }
     void loadWorkspaceFiles(activeSessionId, scopeId, null)
-  }, [activeSessionId, scopeId, loadWorkspaceFiles])
+    void loadIdeGitStatus(scopeId)
+  }, [activeSessionId, scopeId, loadWorkspaceFiles, loadIdeGitStatus])
 
   const rootKey = scopeId ? `${scopeId}:` : ''
   const rootEntries = useMemo(() => workspaceFilesByKey[rootKey] ?? [], [workspaceFilesByKey, rootKey])
@@ -136,6 +282,7 @@ export default function IdeEditorPane() {
       }
     }
   }, [activeSessionId, scopeId, treeScopeKey, workspaceTreeVersion, isWorkspaceUnauthorized, loadWorkspaceFiles])
+
   const filteredRootEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase()
     if (!q) return rootEntries
@@ -170,8 +317,228 @@ export default function IdeEditorPane() {
   const isMarkdownFile = Boolean(effectiveActivePath && isMarkdownPath(effectiveActivePath))
   const activeMarkdownMode: 'preview' | 'source' =
     effectiveActivePath && isMarkdownFile ? (markdownModeByPath[effectiveActivePath] ?? 'preview') : 'source'
-  const isMarkdownPreview = isMarkdownFile && activeMarkdownMode === 'preview'
-  const activeLangInfo = useMemo(() => (effectiveActivePath ? inferIdeLanguageInfo(effectiveActivePath) : null), [effectiveActivePath])
+  const isMarkdownPreview = isMarkdownFile && activeMarkdownMode === 'preview' && !ideDiffMode
+  const activeLangInfo = useMemo(
+    () => (effectiveActivePath ? inferIdeLanguageInfo(effectiveActivePath) : null),
+    [effectiveActivePath],
+  )
+
+  const gitStatus = scopeId ? (ideGitStatusByScope[scopeId] ?? null) : null
+  const activeFileHasUncommittedChanges = useMemo(() => {
+    if (!effectiveActivePath || isVirtual) return false
+    if (isDirty) return true
+    if (gitStatus?.entries?.some((e) => e.rel_path === effectiveActivePath)) return true
+    return Object.values(workspaceFilesByKey).some((list) =>
+      list.some((e) => e.rel_path === effectiveActivePath && Boolean(e.git_status)),
+    )
+  }, [effectiveActivePath, isVirtual, isDirty, gitStatus, workspaceFilesByKey])
+
+  const gitDiffKey = scopeId && effectiveActivePath ? `${scopeId}:${effectiveActivePath}:wt` : ''
+  const activeGitDiffEntry = gitDiffKey ? (ideWorkingDiffByKey[gitDiffKey] ?? null) : null
+  const activeCheckpointDiffEntry = useMemo(() => {
+    if (!activeSessionId || !effectiveActivePath) return null
+    const turnDiff = turnDiffBySession[activeSessionId]
+    return turnDiff?.files.find((f) => f.relative_path === effectiveActivePath) ?? null
+  }, [activeSessionId, effectiveActivePath, turnDiffBySession])
+
+  const diffLoading = Boolean(ideDiffMode && gitDiffKey && !isVirtual && loadedDiffKey !== gitDiffKey)
+
+  useEffect(() => {
+    if (!ideDiffMode || !scopeId || !effectiveActivePath || isVirtual || !gitDiffKey) return
+    let cancelled = false
+    void loadIdeWorkingDiff(scopeId, effectiveActivePath, false).finally(() => {
+      if (!cancelled) setLoadedDiffKey(gitDiffKey)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [ideDiffMode, scopeId, effectiveActivePath, isVirtual, gitDiffKey, loadIdeWorkingDiff])
+
+  // INV-V38-DROP-01 & INV-V38-DROP-02: Native drag hover (zero-path) & Stage 1 drop subscriptions.
+  const clearDragHover = useCallback(() => {
+    if (hoverExpandTimerRef.current) {
+      clearTimeout(hoverExpandTimerRef.current)
+      hoverExpandTimerRef.current = null
+    }
+    hoverTargetDirRef.current = ''
+    setDragHoverState((prev) => (prev.active ? { active: false, targetDir: '', isBlankArea: false } : prev))
+  }, [])
+
+  useEffect(() => {
+    if (!client.subscribeNativeDragHover) return
+    let active = true
+    let unlisten: (() => void) | null = null
+    void client
+      .subscribeNativeDragHover((ev) => {
+        if (!active) return
+        if (ev.phase === 'leave') {
+          clearDragHover()
+          return
+        }
+        const hit =
+          typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+            ? document.elementFromPoint(ev.x, ev.y)?.closest<HTMLElement>('[data-hex-drop="ide_tree"]')
+            : null
+        if (!hit) {
+          clearDragHover()
+          return
+        }
+        const targetDir = hit.dataset.hexTargetRelDir ?? ''
+        const isBlankArea = hit.dataset.hexDropBlank === 'true'
+        setDragHoverState({ active: true, targetDir, isBlankArea })
+
+        if (targetDir !== hoverTargetDirRef.current) {
+          if (hoverExpandTimerRef.current) {
+            clearTimeout(hoverExpandTimerRef.current)
+            hoverExpandTimerRef.current = null
+          }
+          hoverTargetDirRef.current = targetDir
+          if (targetDir && !isBlankArea && !expandedDirsRef.current[targetDir]) {
+            hoverExpandTimerRef.current = setTimeout(() => {
+              hoverExpandTimerRef.current = null
+              if (!mountedRef.current || hoverTargetDirRef.current !== targetDir) return
+              setIdeExpandedDirs((prev) => (prev[targetDir] ? prev : { ...prev, [targetDir]: true }))
+              if (activeSessionId && scopeId) {
+                void loadWorkspaceFiles(activeSessionId, scopeId, targetDir, { silent: true })
+              }
+            }, 500)
+          }
+        }
+      })
+      .then((fn) => {
+        if (!active) fn()
+        else unlisten = fn
+      })
+
+    const onWindowBlur = () => clearDragHover()
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      active = false
+      window.removeEventListener('blur', onWindowBlur)
+      clearDragHover()
+      unlisten?.()
+    }
+  }, [client, clearDragHover, setIdeExpandedDirs, activeSessionId, scopeId, loadWorkspaceFiles])
+
+  useEffect(() => {
+    if (!client.subscribeIdeDropStaged) return
+    let active = true
+    let unlisten: (() => void) | null = null
+    void client
+      .subscribeIdeDropStaged((staged) => {
+        if (!active) return
+        clearDragHover()
+        if (staged.auto_committed) {
+          const prefixes = staged.target_rel_dir
+            ? expandIdeDirForScope(staged.scope_id, staged.target_rel_dir)
+            : []
+          for (const dir of prefixes) {
+            void loadWorkspaceFiles(staged.session_id, staged.scope_id, dir, { silent: true })
+          }
+          void loadWorkspaceFiles(staged.session_id, staged.scope_id, null, { silent: true })
+          const skipped = (staged.skipped_protected_count ?? 0) + (staged.skipped_symlink_count ?? 0)
+          if (skipped > 0) {
+            pushToast({
+              tone: 'info',
+              text: t('ide.dropSkippedSummaryToast', {
+                imported: staged.imported_count ?? 0,
+                skipped,
+              }),
+            })
+          } else if ((staged.imported_count ?? 0) > 0) {
+            pushToast({
+              tone: 'ok',
+              text: t('ide.dropImportedToast', { count: staged.imported_count ?? 0 }),
+            })
+          }
+          return
+        }
+        if ((staged.conflicts ?? []).length > 0) {
+          setStagedDrop(staged)
+        }
+      })
+      .then((fn) => {
+        if (!active) fn()
+        else unlisten = fn
+      })
+    return () => {
+      active = false
+      unlisten?.()
+    }
+  }, [client, clearDragHover, expandIdeDirForScope, loadWorkspaceFiles, pushToast, t])
+
+  // INV-V38-KEY-01: Focus-scoped IDE shortcuts (capture phase intercepts ⇧⌘F before App.tsx global listener).
+  const hasInlineEdit = Boolean(inlineEdit)
+  useEffect(() => {
+    const onWindowKeyDownCapture = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return
+      const store = useAppStore.getState()
+      const hasGlobalModal =
+        store.commandPaletteOpen ||
+        store.searchModalOpen ||
+        store.settingsOpen ||
+        Boolean(stagedDrop) ||
+        Boolean(trashConfirm) ||
+        Boolean(document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]'))
+
+      if (matches(e, bindingFor('searchHistory'), isMac)) {
+        if (isIdeWorkbenchSearchFocus(document.activeElement, hasGlobalModal)) {
+          e.preventDefault()
+          e.stopPropagation()
+          requestIdeWorkspaceSearch()
+          if (treeCollapsed) persistTreeCollapsed(false)
+          requestAnimationFrame(() => filterInputRef.current?.focus())
+        }
+        return
+      }
+
+      if (hasGlobalModal) return
+
+      if (e.key === 'Escape' && ideDiffMode && !contextMenu.open && !hasInlineEdit) {
+        e.preventDefault()
+        e.stopPropagation()
+        setIdeDiffMode(false)
+        requestAnimationFrame(() => surfaceRef.current?.focus())
+        return
+      }
+
+      if (!isIdeWorkbenchSearchFocus(document.activeElement, false)) return
+
+      if (matches(e, bindingFor('ideToggleTree'), isMac)) {
+        e.preventDefault()
+        e.stopPropagation()
+        persistTreeCollapsed(!treeCollapsed)
+      } else if (matches(e, bindingFor('ideToggleDiff'), isMac) && effectiveActivePath && !isVirtual) {
+        e.preventDefault()
+        e.stopPropagation()
+        setIdeDiffMode(!ideDiffMode)
+      } else if (matches(e, bindingFor('ideQuickOpen'), isMac)) {
+        e.preventDefault()
+        e.stopPropagation()
+        requestIdeQuickOpen()
+      } else if (matches(e, bindingFor('ideGotoLine'), isMac) && effectiveActivePath && !ideDiffMode) {
+        e.preventDefault()
+        e.stopPropagation()
+        surfaceRef.current?.openGotoLine()
+      }
+    }
+
+    window.addEventListener('keydown', onWindowKeyDownCapture, true)
+    return () => window.removeEventListener('keydown', onWindowKeyDownCapture, true)
+  }, [
+    treeCollapsed,
+    persistTreeCollapsed,
+    effectiveActivePath,
+    isVirtual,
+    ideDiffMode,
+    setIdeDiffMode,
+    requestIdeWorkspaceSearch,
+    requestIdeQuickOpen,
+    stagedDrop,
+    trashConfirm,
+    contextMenu.open,
+    hasInlineEdit,
+  ])
 
   useEffect(() => {
     if (!ideJumpTarget || !effectiveActivePath || !isMarkdownFile) return
@@ -181,6 +548,25 @@ export default function IdeEditorPane() {
       prev[ideJumpTarget.path] === 'source' ? prev : { ...prev, [ideJumpTarget.path]: 'source' },
     )
   }, [ideJumpTarget, effectiveActivePath, isMarkdownFile])
+
+  // Auto-focus inline input and select filename stem (without extension) on rename.
+  const inlineEditMode = inlineEdit?.mode ?? null
+  const inlineEditParent = inlineEdit?.parentDir ?? ''
+  const inlineEditTarget = inlineEdit?.targetRelPath ?? ''
+  const inlineEditOrigName = inlineEdit?.originalName ?? ''
+  useEffect(() => {
+    if (!inlineEditMode) return
+    requestAnimationFrame(() => {
+      const inp = inlineInputRef.current
+      if (!inp) return
+      inp.focus()
+      if (inlineEditMode === 'rename' && inlineEditOrigName) {
+        const dot = inlineEditOrigName.lastIndexOf('.')
+        const end = dot > 0 ? dot : inlineEditOrigName.length
+        inp.setSelectionRange(0, end)
+      }
+    })
+  }, [inlineEditMode, inlineEditParent, inlineEditTarget, inlineEditOrigName])
 
   const setActiveMarkdownMode = (mode: 'preview' | 'source') => {
     if (!effectiveActivePath) return
@@ -216,6 +602,11 @@ export default function IdeEditorPane() {
     closeIdeTab(path)
   }
 
+  const handleSave = async () => {
+    if (!canSave || !activeSessionId || !scopeId || !effectiveActivePath) return
+    await saveWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)
+  }
+
   const handlePaneKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.defaultPrevented) return
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's' && effectiveActivePath && !isVirtual) {
@@ -225,30 +616,204 @@ export default function IdeEditorPane() {
   }
 
   const toggleDir = async (relDir: string) => {
-    const nextOpen = !expandedDirs[relDir]
-    setExpandedDirs((prev) => ({ ...prev, [relDir]: nextOpen }))
+    const nextOpen = toggleIdeExpandedDir(relDir)
     if (nextOpen && activeSessionId && scopeId && !workspaceFilesByKey[`${scopeId}:${relDir}`]) {
       await loadWorkspaceFiles(activeSessionId, scopeId, relDir)
+    }
+  }
+
+  const handleManualRefreshTree = async () => {
+    if (!activeSessionId || !scopeId || refreshingTree) return
+    setRefreshingTree(true)
+    try {
+      await loadWorkspaceFiles(activeSessionId, scopeId, null)
+      const openDirs = Object.entries(ideExpandedDirs).filter(([, open]) => open).map(([dir]) => dir)
+      await Promise.all(openDirs.map((dir) => loadWorkspaceFiles(activeSessionId, scopeId, dir, { silent: true })))
+      void loadIdeGitStatus(scopeId)
+    } finally {
+      if (mountedRef.current) setRefreshingTree(false)
     }
   }
 
   const activeSelectedSnippet =
     selectedSnippet && selectedSnippet.path === effectiveActivePath ? selectedSnippet : null
 
+  const sendSnippetToComposer = useCallback(
+    (snippet: Cm6SelectionSnippet, path: string, askAi: boolean) => {
+      const refLine =
+        snippet.startLine === snippet.endLine
+          ? `${path}:${snippet.startLine}`
+          : `${path}:${snippet.startLine}-${snippet.endLine}`
+      const body = askAi
+        ? `${t('ide.askAiSnippetPrefix', { ref: refLine })}\n\`\`\`\n${snippet.text}\n\`\`\`\n`
+        : `\n\`${refLine}\`\n\`\`\`\n${snippet.text}\n\`\`\`\n`
+      insertComposerText(body)
+      setActiveView('chat')
+      requestComposerFocus()
+      setSelectedSnippet(null)
+    },
+    [insertComposerText, setActiveView, requestComposerFocus, t],
+  )
+
   const handleQuoteSelection = () => {
     if (!effectiveActivePath || !activeSelectedSnippet) return
-    const refLine =
-      activeSelectedSnippet.startLine === activeSelectedSnippet.endLine
-        ? `${effectiveActivePath}:${activeSelectedSnippet.startLine}`
-        : `${effectiveActivePath}:${activeSelectedSnippet.startLine}-${activeSelectedSnippet.endLine}`
-    insertComposerText(`\n\`${refLine}\`\n\`\`\`\n${activeSelectedSnippet.text}\n\`\`\`\n`)
-    setActiveView('chat')
-    setSelectedSnippet(null)
+    sendSnippetToComposer(activeSelectedSnippet, effectiveActivePath, false)
   }
 
-  const handleSave = async () => {
-    if (!canSave || !activeSessionId || !scopeId || !effectiveActivePath) return
-    await saveWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)
+  const startInlineCreate = (kind: WorkspaceEntryKind, parentDir: string) => {
+    if (!scopeId) return
+    if (treeCollapsed) persistTreeCollapsed(false)
+    if (parentDir) {
+      setIdeExpandedDirs((prev) => ({ ...prev, [parentDir]: true }))
+      if (activeSessionId && !workspaceFilesByKey[`${scopeId}:${parentDir}`]) {
+        void loadWorkspaceFiles(activeSessionId, scopeId, parentDir, { silent: true })
+      }
+    }
+    setInlineEdit({
+      mode: kind === 'file' ? 'create_file' : 'create_dir',
+      parentDir,
+      value: '',
+      error: null,
+    })
+  }
+
+  const startInlineRename = (relPath: string, name: string) => {
+    const slash = relPath.lastIndexOf('/')
+    const parentDir = slash === -1 ? '' : relPath.slice(0, slash)
+    setInlineEdit({
+      mode: 'rename',
+      parentDir,
+      targetRelPath: relPath,
+      originalName: name,
+      value: name,
+      error: null,
+    })
+  }
+
+  const getSiblingNames = (parentDir: string): string[] => {
+    if (!scopeId) return []
+    return (workspaceFilesByKey[`${scopeId}:${parentDir}`] ?? []).map((e) => e.name)
+  }
+
+  const inlineErrorText = (err: InlineNameValidationError | null): string | null => {
+    if (!err) return null
+    if (err === 'empty') return t('ide.inlineNameEmpty')
+    if (err === 'invalid_chars') return t('ide.inlineNameInvalid')
+    if (err === 'protected') return t('ide.inlineNameProtected')
+    return t('ide.inlineNameDuplicate')
+  }
+
+  const commitInlineEdit = async () => {
+    if (!inlineEdit || !activeSessionId || !scopeId) return
+    const check = validateInlineEntryName(
+      inlineEdit.value,
+      getSiblingNames(inlineEdit.parentDir),
+      inlineEdit.originalName,
+    )
+    if (!check.ok) {
+      setInlineEdit((prev) => (prev ? { ...prev, error: check.error } : null))
+      return
+    }
+    const nextRelPath = inlineEdit.parentDir ? `${inlineEdit.parentDir}/${check.name}` : check.name
+    const edit = inlineEdit
+    setInlineEdit(null)
+    if (edit.mode === 'rename' && edit.targetRelPath) {
+      if (nextRelPath === edit.targetRelPath) return
+      await renameWorkspaceEntry(activeSessionId, scopeId, edit.targetRelPath, nextRelPath)
+    } else {
+      await createWorkspaceEntry(
+        activeSessionId,
+        scopeId,
+        nextRelPath,
+        edit.mode === 'create_dir' ? 'directory' : 'file',
+      )
+    }
+  }
+
+  const copyTextToClipboard = async (text: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      }
+      pushToast({ tone: 'ok', text: t('ide.pathCopiedToast') })
+    } catch {
+      pushToast({ tone: 'info', text: t('ide.pathCopiedToast') })
+    }
+  }
+
+  const handleContextMenuAction = async (action: IdeTreeContextAction, target: IdeTreeContextTarget) => {
+    if (!activeSessionId || !scopeId) return
+    if (action === 'refresh') {
+      void handleManualRefreshTree()
+      return
+    }
+    if (action === 'collapse_all') {
+      collapseAllIdeDirs()
+      return
+    }
+    if (action === 'new_file') {
+      startInlineCreate('file', target.kind === 'directory' ? target.relPath : target.kind === 'blank' ? target.relDir : '')
+      return
+    }
+    if (action === 'new_folder') {
+      startInlineCreate('directory', target.kind === 'directory' ? target.relPath : target.kind === 'blank' ? target.relDir : '')
+      return
+    }
+    if (target.kind === 'blank') return
+
+    if (action === 'view_diff') {
+      await openWorkspaceFile(activeSessionId, scopeId, target.relPath)
+      setIdeDiffMode(true)
+    } else if (action === 'quote_to_ai') {
+      insertComposerText(`\n\`${target.relPath}\`\n`)
+      setActiveView('chat')
+      requestComposerFocus()
+    } else if (action === 'rename') {
+      startInlineRename(target.relPath, target.name)
+    } else if (action === 'copy_rel_path') {
+      await copyTextToClipboard(target.relPath)
+    } else if (action === 'copy_abs_path') {
+      const base = workspaceRootDisplay.replace(/\/+$/, '')
+      await copyTextToClipboard(base ? `${base}/${target.relPath}` : target.relPath)
+    } else if (action === 'reveal_in_finder') {
+      void revealWorkspaceFile(activeSessionId, scopeId, target.relPath)
+    } else if (action === 'open_in_terminal') {
+      const termTarget =
+        target.kind === 'directory'
+          ? target.relPath
+          : target.relPath.includes('/')
+            ? target.relPath.slice(0, target.relPath.lastIndexOf('/'))
+            : '.'
+      void openWorkspaceInTerminal(activeSessionId, scopeId, termTarget)
+    } else if (action === 'trash') {
+      const info = await inspectWorkspaceEntryForTrash(activeSessionId, scopeId, target.relPath)
+      if (info && mountedRef.current) {
+        setTrashConfirm({ info, trashing: false })
+      }
+    }
+  }
+
+  const handleConfirmTrash = async () => {
+    if (!trashConfirm || !activeSessionId || !scopeId) return
+    setTrashConfirm((prev) => (prev ? { ...prev, trashing: true } : null))
+    try {
+      await trashWorkspaceEntry(activeSessionId, scopeId, trashConfirm.info.rel_path)
+    } finally {
+      if (mountedRef.current) setTrashConfirm(null)
+    }
+  }
+
+  const handleCommitDrop = async (req: CommitDroppedImportRequest) => {
+    const targetDir = stagedDrop?.target_rel_dir
+    setCommittingDrop(true)
+    try {
+      await commitDroppedImport(req, targetDir)
+    } finally {
+      if (mountedRef.current) {
+        setCommittingDrop(false)
+        setStagedDrop(null)
+      }
+    }
   }
 
   const handleReloadFromDisk = async () => {
@@ -286,7 +851,7 @@ export default function IdeEditorPane() {
       const cur = useAppStore.getState()
       if (cur.client !== startClient || cur.activeSessionId !== targetSessionId) return
       if (result && result.status === 'bound' && result.scope.kind !== 'unbound') {
-        setExpandedDirs({})
+        setIdeExpandedDirs({})
         seenTreeVersionRef.current = {
           key: `${targetSessionId}:${result.scope.scope_id}`,
           version: useAppStore.getState().workspaceTreeVersionByScope[result.scope.scope_id] ?? 0,
@@ -298,30 +863,132 @@ export default function IdeEditorPane() {
     }
   }
 
-  const renderDirChildren = (relDir: string, depth: number) => {
-    if (!scopeId || !expandedDirs[relDir]) return null
-    const items = workspaceFilesByKey[`${scopeId}:${relDir}`] ?? []
-    return items.map((entry) => renderEntryRow(entry, depth))
+  const renderInlineInputRow = (depth: number) => {
+    if (!inlineEdit) return null
+    const errMsg = inlineErrorText(inlineEdit.error)
+    return (
+      <div
+        key={`inline-${inlineEdit.mode}-${inlineEdit.parentDir}-${inlineEdit.targetRelPath ?? ''}`}
+        style={{ paddingLeft: 8 + depth * 12 }}
+        className="my-0.5 pr-1"
+      >
+        <input
+          ref={inlineInputRef}
+          type="text"
+          value={inlineEdit.value}
+          data-ide-inline-input={inlineEdit.mode}
+          aria-invalid={Boolean(errMsg)}
+          placeholder={
+            inlineEdit.mode === 'create_dir' ? t('ide.newFolderPlaceholder') : t('ide.newFilePlaceholder')
+          }
+          onChange={(e) => {
+            const val = e.target.value
+            const check = validateInlineEntryName(val, getSiblingNames(inlineEdit.parentDir), inlineEdit.originalName)
+            setInlineEdit((prev) =>
+              prev ? { ...prev, value: val, error: check.ok ? null : check.error } : null,
+            )
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault()
+              void commitInlineEdit()
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              setInlineEdit(null)
+            }
+          }}
+          onBlur={() => {
+            if (!inlineEdit.value.trim() || inlineEdit.value.trim() === inlineEdit.originalName) {
+              setInlineEdit(null)
+            }
+          }}
+          className="h-[26px] w-full rounded-[6px] bg-inset px-2 text-[12px] text-ink ring-1 ring-line-strong outline-none"
+        />
+        {errMsg && (
+          <p data-ide-inline-error className="mt-0.5 px-1 text-[11px] leading-snug text-red-ink">
+            {errMsg}
+          </p>
+        )}
+      </div>
+    )
   }
 
-  const renderEntryRow = (entry: { rel_path: string; name: string; is_dir: boolean; git_status?: string | null }, depth: number) => {
+  const renderDirChildren = (relDir: string, depth: number) => {
+    if (!scopeId || !ideExpandedDirs[relDir]) return null
+    const items = workspaceFilesByKey[`${scopeId}:${relDir}`] ?? []
+    const creatingHere =
+      inlineEdit &&
+      (inlineEdit.mode === 'create_file' || inlineEdit.mode === 'create_dir') &&
+      inlineEdit.parentDir === relDir
+    return (
+      <>
+        {creatingHere && renderInlineInputRow(depth)}
+        {items.map((entry) => renderEntryRow(entry, depth))}
+      </>
+    )
+  }
+
+  const renderEntryRow = (
+    entry: { rel_path: string; name: string; is_dir: boolean; git_status?: string | null },
+    depth: number,
+  ) => {
+    if (inlineEdit?.mode === 'rename' && inlineEdit.targetRelPath === entry.rel_path) {
+      return (
+        <div key={entry.rel_path}>
+          {renderInlineInputRow(depth)}
+          {entry.is_dir && renderDirChildren(entry.rel_path, depth + 1)}
+        </div>
+      )
+    }
     const active = effectiveActivePath === entry.rel_path
+    const isDropTarget =
+      entry.is_dir && dragHoverState.active && !dragHoverState.isBlankArea && dragHoverState.targetDir === entry.rel_path
+
     return (
       <div key={entry.rel_path}>
         <button
           type="button"
           data-ide-tree-item={entry.rel_path}
+          data-ide-drop-hover={isDropTarget ? 'true' : undefined}
+          data-hex-drop={entry.is_dir && activeSessionId && scopeId ? 'ide_tree' : undefined}
+          data-hex-session-id={entry.is_dir && activeSessionId ? activeSessionId : undefined}
+          data-hex-scope-id={entry.is_dir && scopeId ? scopeId : undefined}
+          data-hex-target-rel-dir={entry.is_dir ? entry.rel_path : undefined}
           style={{ paddingLeft: 8 + depth * 12 }}
           onClick={() => {
             if (entry.is_dir) void toggleDir(entry.rel_path)
             else if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
           }}
+          onContextMenu={(e) => {
+            if (!scopeId) return
+            e.preventDefault()
+            e.stopPropagation()
+            setContextMenu({
+              open: true,
+              x: e.clientX,
+              y: e.clientY,
+              target: {
+                kind: entry.is_dir ? 'directory' : 'file',
+                relPath: entry.rel_path,
+                name: entry.name,
+              },
+              returnFocusEl: e.currentTarget,
+            })
+          }}
           className={[
             'flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-[6px] pr-2 text-left text-[12px] transition-colors',
-            active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
+            isDropTarget
+              ? 'bg-accent-tint/40 text-ink ring-1 ring-inset ring-[var(--accent)]'
+              : active
+                ? 'bg-hover-2 font-medium text-ink'
+                : 'text-ink-2 hover:bg-hover hover:text-ink',
           ].join(' ')}
         >
-          {entry.is_dir ? <Folder className="size-3.5 shrink-0 text-ink-3" /> : <FileTypeIcon name={entry.name} kind="file" size={14} />}
+          {entry.is_dir ? (
+            <Folder className="size-3.5 shrink-0 text-ink-3" />
+          ) : (
+            <FileTypeIcon name={entry.name} kind="file" size={14} />
+          )}
           <span className="min-w-0 flex-1 truncate">{entry.name}</span>
           {entry.git_status && <span className="font-mono text-[10px] font-semibold text-ink-3">{entry.git_status}</span>}
         </button>
@@ -330,16 +997,25 @@ export default function IdeEditorPane() {
     )
   }
 
+  const creatingAtRoot =
+    inlineEdit && (inlineEdit.mode === 'create_file' || inlineEdit.mode === 'create_dir') && inlineEdit.parentDir === ''
+
   return (
     <div
       data-slot="ide-editor-pane"
+      data-hex-ide-workbench="true"
       onKeyDown={handlePaneKeyDown}
       className="flex h-full min-h-0 w-full flex-col bg-page text-ink"
     >
       {/* Top IDE Bar */}
       <div className="@container flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-line-soft bg-surface px-2">
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
-          <IconButton label={treeCollapsed ? t('ide.showTree') : t('ide.hideTree')} size="sm" onClick={() => setTreeCollapsed((v) => !v)}>
+          <IconButton
+            data-ide-toggle-tree-btn
+            label={`${treeCollapsed ? t('ide.showTree') : t('ide.hideTree')} ${formatBinding(bindingFor('ideToggleTree'))}`}
+            size="sm"
+            onClick={() => persistTreeCollapsed(!treeCollapsed)}
+          >
             {treeCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
           </IconButton>
 
@@ -356,7 +1032,11 @@ export default function IdeEditorPane() {
                   active ? 'bg-hover-2 font-medium text-ink' : 'text-ink-2 hover:bg-hover',
                 ].join(' ')}
               >
-                <button type="button" onClick={() => setIdeActivePath(path)} className="flex min-w-0 cursor-pointer items-center gap-1.5 truncate">
+                <button
+                  type="button"
+                  onClick={() => setIdeActivePath(path)}
+                  className="flex min-w-0 cursor-pointer items-center gap-1.5 truncate"
+                >
                   <FileTypeIcon name={base} kind="file" size={13} />
                   <span className="truncate">{base}</span>
                   {dirty && <span className="size-1.5 shrink-0 rounded-full bg-accent-strong" />}
@@ -375,7 +1055,28 @@ export default function IdeEditorPane() {
         </div>
 
         <div className="ml-2 flex shrink-0 items-center gap-1.5">
-          {activeSelectedSnippet && (
+          {effectiveActivePath && !isVirtual && (
+            <div className="relative inline-flex">
+              <IconButton
+                size="sm"
+                data-ide-toggle-diff-btn
+                aria-pressed={ideDiffMode}
+                label={`${ideDiffMode ? t('ide.closeDiff') : t('ide.toggleDiff')} ${formatBinding(bindingFor('ideToggleDiff'))}`}
+                onClick={() => setIdeDiffMode(!ideDiffMode)}
+                className={ideDiffMode ? 'bg-hover-2 text-ink ring-1 ring-line' : undefined}
+              >
+                <GitCompareArrows className="size-3.5" />
+              </IconButton>
+              {activeFileHasUncommittedChanges && !ideDiffMode && (
+                <span
+                  aria-hidden="true"
+                  data-ide-diff-dirty-dot
+                  className="pointer-events-none absolute top-1 right-1 size-[5px] rounded-full bg-[var(--accent)]"
+                />
+              )}
+            </div>
+          )}
+          {activeSelectedSnippet && !ideDiffMode && (
             <Button size="xs" variant="default" data-ide-quote-btn onClick={handleQuoteSelection}>
               <MessageSquareQuote className="size-3" />
               {t('ide.quoteSelection')}
@@ -383,11 +1084,25 @@ export default function IdeEditorPane() {
           )}
           {activeSessionId && scopeId && (
             <>
-              <Button size="xs" variant="ghost" data-ide-open-dir-editor-btn aria-label={t('projects.openInEditor')} title={t('projects.openInEditor')} onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-dir-editor-btn
+                aria-label={t('projects.openInEditor')}
+                title={t('projects.openInEditor')}
+                onClick={() => void openWorkspaceInEditor(activeSessionId, scopeId, '.')}
+              >
                 <ExternalLink className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('projects.openInEditor')}</span>
               </Button>
-              <Button size="xs" variant="ghost" data-ide-open-terminal-btn aria-label={t('projects.openInTerminal')} title={t('projects.openInTerminal')} onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-terminal-btn
+                aria-label={t('projects.openInTerminal')}
+                title={t('projects.openInTerminal')}
+                onClick={() => void openWorkspaceInTerminal(activeSessionId, scopeId, '.')}
+              >
                 <Terminal className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('projects.openInTerminal')}</span>
               </Button>
@@ -395,18 +1110,39 @@ export default function IdeEditorPane() {
           )}
           {effectiveActivePath && !isVirtual && activeSessionId && scopeId && (
             <>
-              <Button size="xs" variant="ghost" data-ide-reveal-finder-btn aria-label={t('ide.revealInFinder')} title={t('ide.revealInFinder')} onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-reveal-finder-btn
+                aria-label={t('ide.revealInFinder')}
+                title={t('ide.revealInFinder')}
+                onClick={() => void revealWorkspaceFile(activeSessionId, scopeId, effectiveActivePath)}
+              >
                 <FolderOpen className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('ide.revealInFinder')}</span>
               </Button>
-              <Button size="xs" variant="ghost" data-ide-open-with-btn aria-label={t('ide.openWith')} title={t('ide.openWith')} onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, effectiveActivePath)}>
+              <Button
+                size="xs"
+                variant="ghost"
+                data-ide-open-with-btn
+                aria-label={t('ide.openWith')}
+                title={t('ide.openWith')}
+                onClick={() => void openWorkspaceFileWith(activeSessionId, scopeId, effectiveActivePath)}
+              >
                 <ExternalLink className="size-3 shrink-0" />
                 <span className="hidden @[560px]:inline">{t('ide.openWith')}</span>
               </Button>
             </>
           )}
           {effectiveActivePath && !isVirtual && (
-            <Button size="xs" variant={canSave ? 'primary' : 'default'} disabled={!canSave} loading={ideSavingPath === effectiveActivePath} data-ide-save-btn onClick={() => void handleSave()}>
+            <Button
+              size="xs"
+              variant={canSave ? 'primary' : 'default'}
+              disabled={!canSave}
+              loading={ideSavingPath === effectiveActivePath}
+              data-ide-save-btn
+              onClick={() => void handleSave()}
+            >
               <Save className="size-3" />
               {t('common.save')}
             </Button>
@@ -423,14 +1159,20 @@ export default function IdeEditorPane() {
           className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-2 text-[12px] text-ink"
         >
           <span className="min-w-0 flex-1 text-ink-2">{t('ide.reauthDesc')}</span>
-          <Button size="xs" variant="primary" loading={reauthorizing || pickingWorkspace} data-ide-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
+          <Button
+            size="xs"
+            variant="primary"
+            loading={reauthorizing || pickingWorkspace}
+            data-ide-reauthorize-btn
+            onClick={() => void handleReauthorizeWorkspace()}
+          >
             <FolderKey className="size-3 shrink-0" />
             {t('ide.reauthBtn')}
           </Button>
         </div>
       )}
 
-      {/* INV-ADE-27 Conflict Recovery Bar — D37 2px --orange accent, NEVER overwrites user's candidate edits */}
+      {/* INV-ADE-27 Conflict Recovery Bar */}
       {conflictMsg && (
         <div
           role="alert"
@@ -455,7 +1197,7 @@ export default function IdeEditorPane() {
         </div>
       )}
 
-      {/* Preserved Candidate Backup Bar after reloading latest disk version */}
+      {/* Preserved Candidate Backup Bar */}
       {!conflictMsg && effectiveActivePath && candidateBackup !== null && (
         <div
           role="status"
@@ -464,7 +1206,12 @@ export default function IdeEditorPane() {
         >
           <span>{t('ide.candidatePreservedNotice')}</span>
           <div className="flex items-center gap-1.5">
-            <Button size="xs" variant="default" data-ide-restore-candidate onClick={() => restoreIdeCandidate(effectiveActivePath)}>
+            <Button
+              size="xs"
+              variant="default"
+              data-ide-restore-candidate
+              onClick={() => restoreIdeCandidate(effectiveActivePath)}
+            >
               <RotateCcw className="size-3" />
               {t('ide.restoreCandidate')}
             </Button>
@@ -479,7 +1226,7 @@ export default function IdeEditorPane() {
         </div>
       )}
 
-      {/* Honest File Error Banner (e.g. > 2 MiB rejected cleanly without silent truncation) */}
+      {/* Honest File Error Banner */}
       {fileErrorMsg && !isWorkspaceUnauthorized && (
         <div
           role="alert"
@@ -490,32 +1237,165 @@ export default function IdeEditorPane() {
         </div>
       )}
 
-      {/* Split FileTree + Editor */}
+      {/* Split Resizable FileTree + Editor */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {!treeCollapsed && (
-          <aside className="flex w-[200px] shrink-0 flex-col border-r border-line-soft bg-page p-2">
-            <Input value={filterText} onChange={(e) => setFilterText(e.target.value)} placeholder={t('ide.filterFiles')} className="mb-2 h-7 text-[11.5px]" />
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              {!scopeId ? (
-                <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.unboundHint')}</p>
-              ) : isWorkspaceUnauthorized ? (
-                <div data-slot="ide-tree-reauth-notice" className="flex flex-col items-start gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft">
-                  <p className="leading-snug">{t('ide.reauthTitle')}</p>
-                  <Button size="xs" variant="default" loading={reauthorizing || pickingWorkspace} data-ide-tree-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
-                    <FolderKey className="size-3 shrink-0" />
-                    <span className="truncate">{t('ide.reauthBtn')}</span>
-                  </Button>
+          <>
+            <aside
+              data-slot="ide-file-tree"
+              data-hex-drop={activeSessionId && scopeId ? 'ide_tree' : undefined}
+              data-hex-drop-blank="true"
+              data-hex-session-id={activeSessionId ?? undefined}
+              data-hex-scope-id={scopeId ?? undefined}
+              data-hex-target-rel-dir=""
+              style={{ width: `${treeWidth}px` }}
+              onContextMenu={(e) => {
+                if (!scopeId) return
+                e.preventDefault()
+                setContextMenu({
+                  open: true,
+                  x: e.clientX,
+                  y: e.clientY,
+                  target: { kind: 'blank', relDir: '' },
+                  returnFocusEl: e.currentTarget,
+                })
+              }}
+              className={[
+                'relative flex shrink-0 flex-col bg-page p-2 transition-shadow',
+                dragHoverState.active && dragHoverState.isBlankArea
+                  ? 'ring-1 ring-inset ring-[var(--accent)]'
+                  : '',
+              ].join(' ')}
+            >
+              {/* Tree Top Toolbar (28px, 4 x 24px neutral IconButtons) */}
+              <div
+                data-slot="ide-tree-toolbar"
+                className="mb-1.5 flex h-7 items-center justify-between gap-1 px-0.5"
+              >
+                <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-ink-3">
+                  {t('ide.filesTitle')}
+                </span>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <IconButton
+                    size="sm"
+                    data-ide-tree-new-file
+                    disabled={!scopeId}
+                    label={t('ide.newFile')}
+                    onClick={() => startInlineCreate('file', '')}
+                    className="size-6"
+                  >
+                    <FilePlus className="size-3.5" />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    data-ide-tree-new-folder
+                    disabled={!scopeId}
+                    label={t('ide.newFolder')}
+                    onClick={() => startInlineCreate('directory', '')}
+                    className="size-6"
+                  >
+                    <FolderPlus className="size-3.5" />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    data-ide-tree-collapse-all
+                    disabled={!scopeId}
+                    label={t('ide.collapseAll')}
+                    onClick={() => collapseAllIdeDirs()}
+                    className="size-6"
+                  >
+                    <ChevronsDownUp className="size-3.5" />
+                  </IconButton>
+                  <IconButton
+                    size="sm"
+                    data-ide-tree-refresh
+                    disabled={!scopeId}
+                    label={t('ide.refreshTree')}
+                    onClick={() => void handleManualRefreshTree()}
+                    className="size-6"
+                  >
+                    <RefreshCw className={refreshingTree ? 'hx-spin size-3.5' : 'size-3.5'} />
+                  </IconButton>
                 </div>
-              ) : filteredRootEntries.length === 0 ? (
-                <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.emptyDir')}</p>
-              ) : (
-                filteredRootEntries.map((entry) => renderEntryRow(entry, 0))
+              </div>
+
+              <Input
+                ref={filterInputRef}
+                data-ide-tree-filter
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                placeholder={t('ide.filterFiles')}
+                className="mb-2 h-7 text-[11.5px]"
+              />
+
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {!scopeId ? (
+                  <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.unboundHint')}</p>
+                ) : isWorkspaceUnauthorized ? (
+                  <div
+                    data-slot="ide-tree-reauth-notice"
+                    className="flex flex-col items-start gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2 ring-1 ring-line-soft"
+                  >
+                    <p className="leading-snug">{t('ide.reauthTitle')}</p>
+                    <Button
+                      size="xs"
+                      variant="default"
+                      loading={reauthorizing || pickingWorkspace}
+                      data-ide-tree-reauthorize-btn
+                      onClick={() => void handleReauthorizeWorkspace()}
+                    >
+                      <FolderKey className="size-3 shrink-0" />
+                      <span className="truncate">{t('ide.reauthBtn')}</span>
+                    </Button>
+                  </div>
+                ) : filteredRootEntries.length === 0 && !creatingAtRoot ? (
+                  <p className="px-2 py-4 text-center text-[11.5px] text-ink-3">{t('ide.emptyDir')}</p>
+                ) : (
+                  <>
+                    {creatingAtRoot && renderInlineInputRow(0)}
+                    {filteredRootEntries.map((entry) => renderEntryRow(entry, 0))}
+                  </>
+                )}
+              </div>
+
+              {/* Finder Drag-In Floating Target Pill */}
+              {dragHoverState.active && (
+                <div
+                  data-slot="ide-drop-hover-pill"
+                  className="pointer-events-none absolute right-2 bottom-2 left-2 z-20 truncate rounded-[var(--r-pill)] bg-surface px-2.5 py-1 text-center font-mono text-[11px] text-ink shadow-[var(--shadow-raised)] ring-1 ring-[var(--accent)]"
+                >
+                  {t('ide.dropHintPill', { dir: dragHoverState.targetDir ? `${dragHoverState.targetDir}/` : '/' })}
+                </div>
               )}
-            </div>
-          </aside>
+            </aside>
+
+            <ResizeHandle
+              label={t('ide.treeWidthLabel')}
+              value={treeWidth}
+              limits={IDE_TREE_LIMITS}
+              direction={1}
+              tipTitle={t('ide.hideTree')}
+              tipBinding={bindingFor('ideToggleTree')}
+              tipExtra={t('layout.doubleClickReset')}
+              snapLabel={t('ide.snapCollapseTree')}
+              onDrag={(r) => {
+                if (!r.collapsed) setTreeWidth(r.width)
+              }}
+              onCommit={(r, startWidth) => {
+                if (r.collapsed) {
+                  persistTreeWidth(startWidth)
+                  persistTreeCollapsed(true)
+                } else {
+                  persistTreeWidth(r.width)
+                }
+              }}
+              onDoubleClick={() => persistTreeWidth(IDE_TREE_DEFAULT_WIDTH)}
+              onToggle={() => persistTreeCollapsed(!treeCollapsed)}
+            />
+          </>
         )}
 
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
+        <div className="flex min-h-0 min-w-[280px] flex-1 flex-col bg-surface">
           {!effectiveActivePath ? (
             isWorkspaceUnauthorized ? (
               <div className="flex flex-1 flex-col items-center justify-center p-6">
@@ -525,14 +1405,23 @@ export default function IdeEditorPane() {
                   data-ide-error-code="unauthorized"
                   className="flex w-full max-w-[380px] flex-col items-center gap-3 rounded-[var(--r-card)] bg-inset p-5 text-center shadow-[var(--shadow-card)] ring-1 ring-line-soft"
                 >
-                  <span aria-hidden="true" className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-surface text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft">
+                  <span
+                    aria-hidden="true"
+                    className="grid size-9 place-items-center rounded-[var(--r-sm)] bg-surface text-ink-2 shadow-[var(--shadow-xs)] ring-1 ring-line-soft"
+                  >
                     <FolderKey className="size-4" />
                   </span>
                   <div className="flex flex-col gap-1">
                     <h3 className="text-[13.5px] font-semibold text-ink">{t('ide.reauthTitle')}</h3>
                     <p className="text-[12px] leading-relaxed text-ink-2">{t('ide.reauthDesc')}</p>
                   </div>
-                  <Button size="sm" variant="primary" loading={reauthorizing || pickingWorkspace} data-ide-reauthorize-btn onClick={() => void handleReauthorizeWorkspace()}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={reauthorizing || pickingWorkspace}
+                    data-ide-reauthorize-btn
+                    onClick={() => void handleReauthorizeWorkspace()}
+                  >
                     <FolderKey className="size-3.5 shrink-0" />
                     {t('ide.reauthBtn')}
                   </Button>
@@ -548,8 +1437,13 @@ export default function IdeEditorPane() {
               <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-inset px-3 font-mono text-[11px] text-ink-3">
                 <span className="min-w-0 truncate">{effectiveActivePath}</span>
                 <div className="flex shrink-0 items-center gap-2">
-                  {isMarkdownFile && (
-                    <div role="tablist" aria-label={effectiveActivePath} data-slot="ide-markdown-mode-tabs" className="inline-flex h-6 items-center gap-0.5 rounded-[var(--r-sm)] bg-surface/60 p-0.5 font-sans ring-1 ring-line-soft">
+                  {isMarkdownFile && !ideDiffMode && (
+                    <div
+                      role="tablist"
+                      aria-label={effectiveActivePath}
+                      data-slot="ide-markdown-mode-tabs"
+                      className="inline-flex h-6 items-center gap-0.5 rounded-[var(--r-sm)] bg-surface/60 p-0.5 font-sans ring-1 ring-line-soft"
+                    >
                       {(['preview', 'source'] as const).map((mode) => {
                         const selected = activeMarkdownMode === mode
                         const IconComp = mode === 'preview' ? Eye : Code2
@@ -566,7 +1460,9 @@ export default function IdeEditorPane() {
                             onKeyDown={handleMarkdownTabKeyDown}
                             className={[
                               'hx-press hx-focus inline-flex h-5 cursor-pointer items-center gap-1 rounded-[6px] px-2 text-[11px] font-medium transition-colors',
-                              selected ? 'bg-surface text-ink shadow-[var(--shadow-xs)] ring-1 ring-line' : 'text-ink-3 hover:text-ink',
+                              selected
+                                ? 'bg-surface text-ink shadow-[var(--shadow-xs)] ring-1 ring-line'
+                                : 'text-ink-3 hover:text-ink',
                             ].join(' ')}
                           >
                             <IconComp className="size-3 shrink-0" aria-hidden="true" />
@@ -577,7 +1473,9 @@ export default function IdeEditorPane() {
                     </div>
                   )}
                   {activeLangInfo && activeLangInfo.id !== 'text' && (
-                    <span data-ide-lang-badge={activeLangInfo.id} className="font-sans text-[10.5px] text-ink-3">{activeLangInfo.label}</span>
+                    <span data-ide-lang-badge={activeLangInfo.id} className="font-sans text-[10.5px] text-ink-3">
+                      {activeLangInfo.label}
+                    </span>
                   )}
                   {activeByteLength !== undefined && <span className="tabular-nums">{formatBytes(activeByteLength)}</span>}
                   {ideLoadingPath === effectiveActivePath && <Badge variant="neutral">{t('ide.loading')}</Badge>}
@@ -585,24 +1483,68 @@ export default function IdeEditorPane() {
                   {isVirtual && <Badge variant="neutral">{t('ide.previewOnly')}</Badge>}
                 </div>
               </div>
-              {isMarkdownPreview ? (
-                <div role="tabpanel" tabIndex={-1} data-slot="ide-markdown-preview" className="min-h-0 flex-1 overflow-y-auto overflow-x-auto bg-surface outline-none">
+
+              {ideDiffMode && !isVirtual ? (
+                <Suspense
+                  fallback={
+                    <div className="flex flex-1 items-center justify-center bg-surface text-[12px] text-ink-3">
+                      {t('ide.loading')}
+                    </div>
+                  }
+                >
+                  <LazyIdeDiffSurface
+                    relPath={effectiveActivePath}
+                    modifiedContent={activeContent}
+                    gitDiffEntry={activeGitDiffEntry}
+                    checkpointDiffEntry={activeCheckpointDiffEntry}
+                    loading={diffLoading}
+                    onAskAiReview={(prompt) => {
+                      insertComposerText(prompt)
+                      setActiveView('chat')
+                      requestComposerFocus()
+                    }}
+                    onOpenGitPanel={() => openWorkbenchTab('worktree')}
+                    onClose={() => {
+                      setIdeDiffMode(false)
+                      requestAnimationFrame(() => surfaceRef.current?.focus())
+                    }}
+                  />
+                </Suspense>
+              ) : isMarkdownPreview ? (
+                <div
+                  role="tabpanel"
+                  tabIndex={-1}
+                  data-slot="ide-markdown-preview"
+                  className="min-h-0 flex-1 overflow-y-auto overflow-x-auto bg-surface outline-none"
+                >
                   <div className="mx-auto max-w-[780px]">
                     <MarkdownBody className="msg-body md-doc px-7 py-5">{activeContent}</MarkdownBody>
                   </div>
                 </div>
               ) : (
                 <IdeCodeSurface
+                  ref={surfaceRef}
+                  scopeKey={scopeId ?? 'virtual'}
                   relPath={effectiveActivePath}
                   value={activeContent}
                   byteLength={isDirty ? undefined : activeByteLength}
                   readOnly={isVirtual || isTruncated || expectedSha === null}
                   highlightedLine={highlightedLine}
                   jumpTarget={ideJumpTarget}
+                  wordWrap={wordWrap}
+                  onToggleWordWrap={toggleWordWrap}
                   onChange={(next) => updateIdeDraft(effectiveActivePath, next)}
                   onSelectSnippet={(snippet) =>
                     setSelectedSnippet(snippet && effectiveActivePath ? { ...snippet, path: effectiveActivePath } : null)
                   }
+                  onCursorChange={setCursorPos}
+                  onGuardChange={setLargeFileGuardActive}
+                  onQuoteToChat={(snippet) => {
+                    if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, false)
+                  }}
+                  onAskAi={(snippet) => {
+                    if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, true)
+                  }}
                   onSaveShortcut={() => {
                     if (canSave) void handleSave()
                   }}
@@ -612,6 +1554,56 @@ export default function IdeEditorPane() {
           )}
         </div>
       </div>
+
+      {/* 24px Lightweight IDE Status Bar */}
+      <IdeStatusBar
+        branchName={gitStatus?.branch ?? (workspace.kind === 'git_repo' ? (workspace.branch ?? null) : null)}
+        headOid={gitStatus?.head_oid ?? null}
+        isGitRepo={isGitWorkspace}
+        isWorktree={Boolean(
+          scopeId &&
+            (worktreesByScope[scopeId] ?? []).some(
+              (w) =>
+                w.lifecycle.kind === 'active' &&
+                (!gitStatus?.branch || w.branch_name === gitStatus.branch),
+            ),
+        )}
+        cursorLine={cursorPos.line}
+        cursorCol={cursorPos.col}
+        wordWrap={wordWrap}
+        largeFileGuardActive={largeFileGuardActive}
+        languageLabel={activeLangInfo?.label ?? null}
+        hasActiveFile={Boolean(effectiveActivePath)}
+        onOpenGotoLine={() => surfaceRef.current?.openGotoLine()}
+        onToggleWordWrap={toggleWordWrap}
+      />
+
+      {/* D37 Tree Context Menu */}
+      <IdeTreeContextMenu
+        open={contextMenu.open}
+        x={contextMenu.x}
+        y={contextMenu.y}
+        target={contextMenu.target}
+        returnFocusEl={contextMenu.returnFocusEl}
+        onAction={(action, target) => void handleContextMenuAction(action, target)}
+        onClose={() => setContextMenu((prev) => ({ ...prev, open: false }))}
+      />
+
+      {/* Native Two-Step System Trash Confirmation */}
+      <IdeTrashConfirmModal
+        info={trashConfirm?.info ?? null}
+        trashing={trashConfirm?.trashing ?? false}
+        onConfirm={() => void handleConfirmTrash()}
+        onCancel={() => setTrashConfirm(null)}
+      />
+
+      {/* Two-Stage Finder Drag-In Conflict Modal */}
+      <IdeDropConflictModal
+        staged={stagedDrop}
+        committing={committingDrop}
+        onCommit={(req) => void handleCommitDrop(req)}
+        onCancel={() => setStagedDrop(null)}
+      />
     </div>
   )
 }

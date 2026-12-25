@@ -26,10 +26,13 @@ import {
   isStreamEventFrame,
   type CommandRequest,
   type CommandResponse,
+  type CommitDroppedImportRequest,
+  type CommitDroppedImportResult,
   type QueryRequest,
   type QueryResponse,
   type SafeU64,
   type ServerFrame,
+  type StageDroppedImportResult,
   type StreamTopic,
   type SubscriptionId,
   type VoiceTranscriptionResult,
@@ -56,7 +59,10 @@ import {
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type IdeDropStagedHandler,
   type LocalPreviewFileResult,
+  type NativeDragHoverEvent,
+  type NativeDragHoverHandler,
   type PickWorkspaceResult,
   type RestartDaemonResult,
   type ResyncNotice,
@@ -136,12 +142,17 @@ const CLIENT_VALIDATED_QUERY_OPS = new Set<QueryRequest['op']>([
   'list_managed_ports',
   'get_active_hiring_session',
   'get_speech_config',
+  'get_git_working_status',
+  'get_git_working_diff',
+  'inspect_workspace_entry_for_trash',
 ])
 
 const CLIENT_VALIDATED_COMMAND_OPS = new Set<CommandRequest['op']>([
   'begin_workspace_file_write',
   'append_workspace_file_chunk',
   'commit_workspace_file_write',
+  'create_workspace_entry',
+  'rename_workspace_entry',
   'write_pty_input',
   'create_git_hub_pull_request',
   'watch_git_hub_pull_request',
@@ -873,6 +884,68 @@ export class TauriTransport implements HexClient {
 
   openInTerminal(args: DesktopFileActionArgs): Promise<void> {
     return this.desktop.openInTerminal(args)
+  }
+
+  async trashWorkspaceEntry(args: DesktopFileActionArgs): Promise<void> {
+    const bridge = await this.getBridge()
+    try {
+      await bridge.invoke<void>('trash_workspace_entry', {
+        sessionId: args.sessionId,
+        scopeId: args.scopeId,
+        relPath: args.relPath,
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async commitDroppedImport(req: CommitDroppedImportRequest): Promise<CommitDroppedImportResult> {
+    const bridge = await this.getBridge()
+    try {
+      return await bridge.invoke<CommitDroppedImportResult>('commit_dropped_import', {
+        batchId: req.batch_id,
+        sessionId: req.session_id,
+        scopeId: req.scope_id,
+        defaultAction: req.default_action ?? null,
+        overrides: req.overrides ?? [],
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
+  }
+
+  async subscribeNativeDragHover(handler: NativeDragHoverHandler): Promise<() => void> {
+    const bridge = await this.getBridge()
+    return bridge.listen<NativeDragHoverEvent>('hex://native-drag-hover', (ev) => {
+      if (this.disposed) return
+      const payload = ev?.payload as Partial<NativeDragHoverEvent> | null | undefined
+      if (
+        payload &&
+        (payload.phase === 'enter' || payload.phase === 'over' || payload.phase === 'leave') &&
+        typeof payload.x === 'number' &&
+        Number.isFinite(payload.x) &&
+        typeof payload.y === 'number' &&
+        Number.isFinite(payload.y)
+      ) {
+        handler({ phase: payload.phase, x: payload.x, y: payload.y })
+      }
+    })
+  }
+
+  async subscribeIdeDropStaged(handler: IdeDropStagedHandler): Promise<() => void> {
+    const bridge = await this.getBridge()
+    return bridge.listen<StageDroppedImportResult>('hex://ide-drop-staged', (ev) => {
+      if (this.disposed) return
+      const payload = ev?.payload as Partial<StageDroppedImportResult> | null | undefined
+      if (
+        payload &&
+        typeof payload.batch_id === 'string' &&
+        typeof payload.session_id === 'string' &&
+        typeof payload.scope_id === 'string'
+      ) {
+        handler(payload as StageDroppedImportResult)
+      }
+    })
   }
 
   restartDaemon(): Promise<RestartDaemonResult> {

@@ -8,6 +8,8 @@ import {
   type BackendUpdatePlanId,
   type CommandRequest,
   type CommandResponse,
+  type CommitDroppedImportRequest,
+  type CommitDroppedImportResult,
   type NeedsYouEntryId,
   type ProtocolError,
   type QueryRequest,
@@ -19,6 +21,7 @@ import {
   type SpeechChallengeId,
   type SpeechCredentialProvider,
   type SpeechDiagnosticCode,
+  type StageDroppedImportResult,
   type StreamPayload,
   type StreamTopic,
   type SttEngineId,
@@ -263,6 +266,16 @@ export interface DesktopFileActionArgs {
   relPath: string
 }
 
+/** V38-PROTO-DESKTOP `hex://native-drag-hover` zero-path hover coordinates (`INV-V38-DROP-01`). */
+export interface NativeDragHoverEvent {
+  phase: 'enter' | 'over' | 'leave'
+  x: number
+  y: number
+}
+
+export type NativeDragHoverHandler = (event: NativeDragHoverEvent) => void
+export type IdeDropStagedHandler = (result: StageDroppedImportResult) => void
+
 /** Wave 3.4A `hex_restart_daemon({})` result matching `crates/hex-desktop/src/invoke.rs::RestartDaemonResult`. */
 export interface RestartDaemonResult {
   restarted: boolean
@@ -488,6 +501,14 @@ export interface HexClient {
   openWith?(args: DesktopFileActionArgs): Promise<void>
   openInEditor?(args: DesktopFileActionArgs): Promise<void>
   openInTerminal?(args: DesktopFileActionArgs): Promise<void>
+  /** V38-PROTO-DESKTOP native two-step system trash (`trash_workspace_entry`, `INV-V38-TREE-01`). */
+  trashWorkspaceEntry?(args: DesktopFileActionArgs): Promise<void>
+  /** V38-PROTO-DESKTOP Stage 2 Finder drop commit (`commit_dropped_import`, `INV-V38-DROP-02`). */
+  commitDroppedImport?(req: CommitDroppedImportRequest): Promise<CommitDroppedImportResult>
+  /** V38-PROTO-DESKTOP zero-path native drag hover stream (`hex://native-drag-hover`). */
+  subscribeNativeDragHover?(handler: NativeDragHoverHandler): Promise<() => void>
+  /** V38-PROTO-DESKTOP Stage 1 Finder drop staged stream (`hex://ide-drop-staged`). */
+  subscribeIdeDropStaged?(handler: IdeDropStagedHandler): Promise<() => void>
   restartDaemon?(): Promise<RestartDaemonResult>
   applyAppUpdateRestart?(args: ApplyAppUpdateRestartArgs): Promise<ApplyAppUpdateRestartOutcome>
   readThirdPartyNotices?(): Promise<ThirdPartyNotices>

@@ -92,6 +92,7 @@ import { createW3Slice, type W3Slice } from './storeW3'
 import { createBrowserCuaSlice, type BrowserCuaSlice } from './stores/browserCuaSlice'
 import { createWorktreeGitHubSlice, type WorktreeGitHubSlice } from './stores/worktreeGitHubSlice'
 import { createAdeP0Slice, reconcileSnapshotPlans, type AdeP0Slice } from './stores/adeP0Slice'
+import { createIdeWorkspaceSlice, resolveActiveWorkspaceScopeId, type IdeWorkspaceSlice } from './stores/ideWorkspaceSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -326,7 +327,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -885,6 +886,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...browserCua.slice,
     ...worktreeGitHub,
     ...adeP0,
+    ...createIdeWorkspaceSlice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -2287,6 +2289,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
       })
       get().clearWorkspaceWorkbenchState(workspaceScopeId, affectedSessionIds)
+      get().clearIdeScopeBucket(workspaceScopeId)
       return true
     } catch (err) {
       // Honest failure: keep boundWorkspaces, sessions, snapshots & debugLogStatus untouched.
@@ -4045,6 +4048,13 @@ useAppStore.subscribe((state, prev) => {
       state.managedPorts.length > 0)
   ) {
     state.onManagedProcSessionChanged(state.activeSessionId)
+  }
+  const prevScopeId = resolveActiveWorkspaceScopeId(prev)
+  const nextScopeId = resolveActiveWorkspaceScopeId(state)
+  if (state.client !== prev.client) {
+    state.resetIdeWorkspaceScopeState(nextScopeId)
+  } else if (nextScopeId !== prevScopeId) {
+    state.syncIdeWorkspaceScope(nextScopeId)
   }
 })
 

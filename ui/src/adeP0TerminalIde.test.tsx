@@ -53,6 +53,15 @@ async function flush(ticks = 6): Promise<void> {
   }
 }
 
+async function waitForCondition(check: () => boolean, maxAttempts = 80): Promise<void> {
+  for (let i = 0; i < maxAttempts; i += 1) {
+    if (check()) return
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 15))
+    })
+  }
+}
+
 async function mountNode(node: React.ReactNode): Promise<HTMLDivElement> {
   host = document.createElement('div')
   document.body.appendChild(host)
@@ -466,16 +475,22 @@ describe('INV-ADE-27: IDE CAS Conflict Preservation & Recovery + IdeCodeSurface 
         onSaveShortcut={() => {}}
       />,
     )
-    await flush()
+    await waitForCondition(
+      () =>
+        elSmall.querySelector('[data-slot="ide-code-surface"]')?.getAttribute('data-ide-surface-mode') ===
+          'highlighted' &&
+        elSmall.querySelector('.cm-content .hx-tk-k') !== null &&
+        elSmall.querySelector('[data-ide-gutter-line="2"]')?.getAttribute('data-ide-line-highlighted') === 'true',
+    )
 
     const smallSurface = elSmall.querySelector('[data-slot="ide-code-surface"]')!
     expect(smallSurface.getAttribute('data-ide-surface-mode')).toBe('highlighted')
     expect(elSmall.querySelector('[data-ide-large-file-badge]')).toBeNull()
-    expect(elSmall.querySelector('[data-slot="ide-line-gutter"]')).not.toBeNull()
+    expect(elSmall.querySelector('.cm-gutters')).not.toBeNull()
     expect(elSmall.querySelector('[data-ide-gutter-line="2"]')?.getAttribute('data-ide-line-highlighted')).toBe('true')
-    const overlay = elSmall.querySelector('[data-slot="ide-shiki-overlay"]')!
-    expect(overlay).not.toBeNull()
-    expect(overlay.querySelector('.hx-tk-k')).not.toBeNull()
+    const cmContent = elSmall.querySelector('.cm-content')!
+    expect(cmContent).not.toBeNull()
+    expect(cmContent.querySelector('.hx-tk-k')).not.toBeNull()
 
     // Unmount and render > 256 KiB file -> smooth downgrade to large-plain mode
     await act(async () => {
@@ -499,11 +514,15 @@ describe('INV-ADE-27: IDE CAS Conflict Preservation & Recovery + IdeCodeSurface 
         onSaveShortcut={() => {}}
       />,
     )
-    await flush()
+    await waitForCondition(
+      () =>
+        elLarge.querySelector('[data-slot="ide-code-surface"]')?.getAttribute('data-ide-surface-mode') ===
+          'large-plain' && elLarge.querySelector('[data-ide-large-file-badge]') !== null,
+    )
     const largeSurface = elLarge.querySelector('[data-slot="ide-code-surface"]')!
     expect(largeSurface.getAttribute('data-ide-surface-mode')).toBe('large-plain')
     expect(elLarge.querySelector('[data-ide-large-file-badge]')).not.toBeNull()
-    expect(elLarge.querySelector('[data-slot="ide-shiki-overlay"]')).toBeNull()
+    expect(elLarge.querySelector('.cm-content .hx-tk-k')).toBeNull()
   })
 })
 
@@ -635,7 +654,10 @@ describe('C1 Pre-Review Hardening Regressions (P1–P4)', () => {
     expect(opened).toBe(true)
 
     const el = await mountNode(<IdeEditorPane />)
-    await flush()
+    await waitForCondition(
+      () =>
+        el.querySelector('[data-slot="ide-code-surface"]')?.getAttribute('data-ide-surface-mode') === 'highlighted',
+    )
 
     const initialSurface = el.querySelector('[data-slot="ide-code-surface"]')!
     expect(initialSurface.getAttribute('data-ide-surface-mode')).toBe('highlighted')
@@ -644,12 +666,16 @@ describe('C1 Pre-Review Hardening Regressions (P1–P4)', () => {
     await act(async () => {
       useAppStore.getState().updateIdeDraft('src/small-then-big.ts', pastedBig)
     })
-    await flush()
+    await waitForCondition(
+      () =>
+        el.querySelector('[data-slot="ide-code-surface"]')?.getAttribute('data-ide-surface-mode') === 'large-plain' &&
+        el.querySelector('[data-ide-large-file-badge]') !== null,
+    )
 
     const updatedSurface = el.querySelector('[data-slot="ide-code-surface"]')!
     expect(updatedSurface.getAttribute('data-ide-surface-mode')).toBe('large-plain')
     expect(el.querySelector('[data-ide-large-file-badge]')).not.toBeNull()
-    expect(el.querySelector('[data-slot="ide-shiki-overlay"]')).toBeNull()
+    expect(el.querySelector('.cm-content .hx-tk-k')).toBeNull()
   })
 
   it('P4: concurrent saveWorkspaceFile & forceReapplyIdeCandidate calls for the same file deduplicate to 1 outbound write while pending', async () => {

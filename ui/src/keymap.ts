@@ -19,6 +19,11 @@ export type ActionId =
   | 'openSettings'
   | 'focusToasts'
   | 'toggleVoiceDictation'
+  | 'ideToggleTree'
+  | 'ideToggleDiff'
+  | 'ideQuickOpen'
+  | 'ideGotoLine'
+  | 'ideSendSelectionToAi'
 
 export const DEFAULTS: Record<ActionId, string> = {
   newChat: 'mod+N',
@@ -38,6 +43,11 @@ export const DEFAULTS: Record<ActionId, string> = {
   openSettings: 'mod+,',
   focusToasts: 'F6',
   toggleVoiceDictation: 'alt+shift+V',
+  ideToggleTree: 'shift+mod+E',
+  ideToggleDiff: 'alt+mod+D',
+  ideQuickOpen: 'mod+P',
+  ideGotoLine: 'ctrl+G',
+  ideSendSelectionToAi: 'shift+mod+L',
 }
 
 // Prefer userAgentData when available; fall back to navigator.userAgent sniffing.
@@ -71,6 +81,11 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'openSettings', labelKey: 'keys.openSettings' },
   { id: 'focusToasts', labelKey: 'keys.focusToasts' },
   { id: 'toggleVoiceDictation', labelKey: 'keys.toggleVoiceDictation' },
+  { id: 'ideToggleTree', labelKey: 'keys.ideToggleTree' },
+  { id: 'ideToggleDiff', labelKey: 'keys.ideToggleDiff' },
+  { id: 'ideQuickOpen', labelKey: 'keys.ideQuickOpen' },
+  { id: 'ideGotoLine', labelKey: 'keys.ideGotoLine' },
+  { id: 'ideSendSelectionToAi', labelKey: 'keys.ideSendSelectionToAi' },
 ]
 
 export function bindingFor(a: ActionId): string {
@@ -115,6 +130,7 @@ export function normalizeEvent(e: KeyboardEvent | React.KeyboardEvent, mac = isM
   if (e.altKey) mods.push('alt')
   if (e.shiftKey) mods.push('shift')
   if (mac ? e.metaKey : e.ctrlKey) mods.push('mod')
+  else if (mac && e.ctrlKey) mods.push('ctrl')
   const key = shortcutKey(e, mac)
   return [...mods, key].join('+')
 }
@@ -129,15 +145,19 @@ export function formatBinding(b: string, mac = isMac): string {
       ? mac
         ? '⌘'
         : 'Ctrl+'
-      : m === 'shift'
+      : m === 'ctrl'
         ? mac
-          ? '⇧'
-          : 'Shift+'
-        : m === 'alt'
+          ? '⌃'
+          : 'Ctrl+'
+        : m === 'shift'
           ? mac
-            ? '⌥'
-            : 'Alt+'
-          : m
+            ? '⇧'
+            : 'Shift+'
+          : m === 'alt'
+            ? mac
+              ? '⌥'
+              : 'Alt+'
+            : m
   const keySym =
     (
       {
@@ -160,16 +180,44 @@ export function matches(e: KeyboardEvent | React.KeyboardEvent, binding: string,
   const parts = binding.split('+')
   const key = parts[parts.length - 1].toLowerCase()
   const wantMod = parts.includes('mod')
+  const wantCtrl = parts.includes('ctrl')
   const wantShift = parts.includes('shift')
   const wantAlt = parts.includes('alt')
-  // Fail-closed platform modifier check: macOS mod = metaKey only, non-mac mod = ctrlKey only.
-  const modHit = mac ? e.metaKey : e.ctrlKey
-  const otherMod = mac ? e.ctrlKey : e.metaKey
-  if (modHit !== wantMod || otherMod) return false
+  if (wantCtrl) {
+    // Explicit Control binding (e.g. `ctrl+G`): requires ctrlKey on all platforms, forbids metaKey unless mod also requested.
+    if (!e.ctrlKey) return false
+    if (mac && e.metaKey !== wantMod) return false
+  } else {
+    // Fail-closed platform modifier check: macOS mod = metaKey only, non-mac mod = ctrlKey only.
+    const modHit = mac ? e.metaKey : e.ctrlKey
+    const otherMod = mac ? e.ctrlKey : e.metaKey
+    if (modHit !== wantMod || otherMod) return false
+  }
   if (e.shiftKey !== wantShift) return false
   if (e.altKey !== wantAlt) return false
   const evKey = shortcutKey(e, mac).toLowerCase()
   return evKey === key.toLowerCase()
+}
+
+/**
+ * INV-V38-KEY-01 deterministic `shift+mod+F` focus-scope arbitration:
+ * returns true ONLY when no global modal is open and focus sits inside `[data-hex-ide-workbench="true"]`.
+ */
+export function isIdeWorkbenchSearchFocus(
+  activeEl: Element | null = typeof document !== 'undefined' ? document.activeElement : null,
+  hasGlobalModal?: boolean,
+): boolean {
+  const modalOpen =
+    hasGlobalModal ??
+    (typeof document !== 'undefined' &&
+      Boolean(
+        document.querySelector(
+          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
+        ),
+      ))
+  if (modalOpen) return false
+  if (!activeEl || typeof (activeEl as HTMLElement).closest !== 'function') return false
+  return Boolean(activeEl.closest('[data-hex-ide-workbench="true"]'))
 }
 
 export function isComposingEvent(e: KeyboardEvent | React.KeyboardEvent): boolean {
