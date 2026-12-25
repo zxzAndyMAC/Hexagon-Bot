@@ -38,6 +38,7 @@ import { MessageContextMenu } from './ChatContextMenus'
 import { formatReplyExcerptForDisplay } from './ChatComposerExtras'
 import { StructuredErrorCard } from './StructuredErrorCard'
 import { ThinkingBlock } from './ThinkingBlock'
+import { ContextEpochDivider } from './ContextEpochDivider'
 import { AttachmentCard, MessageActionBar, SwitchoverBanner, ToolReceiptList } from './ChatMessageParts'
 export { AttachmentCard } from './ChatMessageParts'
 
@@ -87,6 +88,11 @@ export interface ChatMessageItemProps {
   }) => Promise<unknown>
   onContinueTruncatedTurn?: () => void
   continuingTruncated?: boolean
+  prevSegmentCount?: number
+  prevSegmentRegionId?: string
+  isPrevSegmentExpanded?: boolean
+  onTogglePrevSegmentExpanded?: () => void
+  onForkFromPrevSegment?: () => void
 }
 
 export function ChatMessageItem({
@@ -111,6 +117,11 @@ export function ChatMessageItem({
   onEditAndRegenerate, onForkFromHere, workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
   onContinueTruncatedTurn,
   continuingTruncated = false,
+  prevSegmentCount = 0,
+  prevSegmentRegionId = '',
+  isPrevSegmentExpanded = false,
+  onTogglePrevSegmentExpanded,
+  onForkFromPrevSegment,
 }: ChatMessageItemProps) {
   const backends = useAppStore((s) => s.backends)
   const sessions = useAppStore((s) => s.sessions)
@@ -384,7 +395,37 @@ export function ChatMessageItem({
     )
   }
 
-  if (k.kind === 'context_epoch_divider') return null
+  if (k.kind === 'context_epoch_divider') {
+    const windowTokens = sessionId ? snapshots[sessionId]?.context_usage?.window_tokens ?? null : null
+    return (
+      <div className={`w-full ${spacingClass} ${highlightRing}`} data-turn-spacing={spacingKind}>
+        <ContextEpochDivider
+          sessionId={sessionId}
+          seq={entry.seq}
+          timestampMs={entry.timestamp_ms}
+          rotationId={k.rotation_id}
+          scope={k.scope}
+          inheritMode={k.inherit_mode}
+          epochNo={k.epoch_no}
+          capsuleId={k.capsule_id}
+          tokensBefore={k.tokens_before}
+          tokensAfter={k.tokens_after}
+          measurementSource={k.measurement_source}
+          undoState={k.undo_state}
+          windowTokens={windowTokens}
+          isGroupChat={isGroupChat}
+          bots={bots}
+          resolveBotAvatar={resolveBotAvatar}
+          prevSegmentCount={prevSegmentCount}
+          prevRegionId={prevSegmentRegionId}
+          isPrevExpanded={isPrevSegmentExpanded}
+          onTogglePrevExpanded={() => onTogglePrevSegmentExpanded?.()}
+          onForkFromPrev={onForkFromPrevSegment}
+          onOpenFile={onOpenFile}
+        />
+      </div>
+    )
+  }
 
   const fold: ReasoningFold | null | undefined = k.reasoning_summary
   const botObj = bots.find((b) => b.bot_id === k.bot_id)

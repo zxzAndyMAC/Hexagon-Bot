@@ -20,6 +20,7 @@ import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Kbd } from '@/components/ui/kbd'
+import { EpochPolicyCard } from '@/components/chat/EpochPolicyCard'
 import { toastError, toastOk } from '@/toast'
 
 const AUTONOMY_TIERS: { id: AutonomyTier; titleKey: string; descKey: string }[] = [
@@ -57,6 +58,10 @@ export function GeneralSettingsTab() {
   const notificationsEnabled = useAppStore((s) => s.notificationsEnabled)
   const enableNotifications = useAppStore((s) => s.enableNotifications)
   const setEcosystemImportOpen = useAppStore((s) => s.setEcosystemImportOpen)
+  const globalContextEpochPolicy = useAppStore((s) => s.globalContextEpochPolicy)
+  const refreshContextEpochPolicy = useAppStore((s) => s.refreshContextEpochPolicy)
+  const setContextEpochPolicy = useAppStore((s) => s.setContextEpochPolicy)
+  const [epochPolicySaving, setEpochPolicySaving] = useState(false)
 
   const [installingCli, setInstallingCli] = useState(false)
   const [enablingNotif, setEnablingNotif] = useState(false)
@@ -90,7 +95,8 @@ export function GeneralSettingsTab() {
   useEffect(() => {
     void refreshCliStatus()
     void refreshAppSettings()
-  }, [refreshCliStatus, refreshAppSettings])
+    void refreshContextEpochPolicy(null)
+  }, [refreshCliStatus, refreshAppSettings, refreshContextEpochPolicy])
 
   const normalizedTheme = themePref === 'night' ? 'dark' : themePref
   const autonomyLevel: AutonomyTier = appSettings.default_autonomy_tier ?? 'l1'
@@ -247,6 +253,32 @@ export function GeneralSettingsTab() {
             data-send-mode-option="cmd_enter"
           />
         </div>
+      </section>
+
+      {/* V38-DELTA-UI-EPOCH Global Default 3-Lever Context Management Policy (0 new top-level tab) */}
+      <section
+        data-slot="context-epoch-policy-section"
+        className="flex flex-col gap-2.5 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
+      >
+        <div>
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('contextSegment.settingsSectionTitle')}</h3>
+          <p className="mt-0.5 text-[11.5px] text-ink-2">{t('contextSegment.settingsSectionDesc')}</p>
+        </div>
+        <EpochPolicyCard
+          policy={globalContextEpochPolicy}
+          mode="global"
+          saving={epochPolicySaving}
+          onSave={async (next) => {
+            setEpochPolicySaving(true)
+            try {
+              const ok = await setContextEpochPolicy(null, next)
+              if (ok) toastOk(t('settings.savedToast'))
+              return ok
+            } finally {
+              setEpochPolicySaving(false)
+            }
+          }}
+        />
       </section>
 
       {/* Spend & Execution Loop Guardrails (USD suffix inside inputs; NEVER expose micro_usd) */}

@@ -4,12 +4,14 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
   Check,
+  ChevronDown,
   Code2,
   Columns2,
   Columns3,
   Download,
   ExternalLink,
   GitBranch,
+  Layers,
   LayoutGrid,
   PanelRightOpen,
   Pencil,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react'
 import type { Bot, BotId, Group, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { selectSessionContextEpochBucket } from '@/stores/sessionEpochSlice'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import type { SplitLayoutMode } from '@/stores/splitPaneSlice'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
@@ -34,6 +37,7 @@ import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { Input } from '@/components/ui/input'
 import { GroupChatHeaderControls } from './GroupChatOverlays'
 import { ChatTargetPopover, ChatWorkspacePopover } from './ChatHeaderPopovers'
+import { EpochHistoryDrawer } from './EpochHistoryDrawer'
 
 const SPLIT_OPTIONS: { id: SplitLayoutMode; labelKey: string; icon: typeof Columns2 }[] = [
   { id: '1x1', labelKey: 'chat.split1x1', icon: RectangleHorizontal },
@@ -99,6 +103,21 @@ export function ChatHeader({
   const openProjectInBuiltinIde = useAppStore((s) => s.openProjectInBuiltinIde)
   const openProjectInExternalEditor = useAppStore((s) => s.openProjectInExternalEditor)
   const openProjectInTerminal = useAppStore((s) => s.openProjectInTerminal)
+  const bots = useAppStore((s) => s.bots)
+  const contextEpochBucket = useAppStore((s) => selectSessionContextEpochBucket(s.contextEpochsBySession, sessionId))
+  const refreshContextEpochs = useAppStore((s) => s.refreshContextEpochs)
+  const setContextEpochDrawerOpen = useAppStore((s) => s.setContextEpochDrawerOpen)
+  const snapshotDividerCount = useAppStore((s) => {
+    if (!sessionId) return 0
+    const list = s.snapshots[sessionId]?.entries
+    if (!list) return 0
+    let count = 0
+    for (let i = 0; i < list.length; i += 1) {
+      const k = list[i].kind
+      if (k.kind === 'context_epoch_divider' && k.undo_state !== 'reverted') count += 1
+    }
+    return count
+  })
   const macDesktop = isMacDesktopTauri(macOverride)
   const showCollapsedTitlebarControls = sidebarCollapsed && macDesktop
   const editorName = formatPreferredEditorName(preferredEditor)
@@ -119,6 +138,19 @@ export function ChatHeader({
   const [splitMenuPos, setSplitMenuPos] = useState<CSSProperties | null>(null)
   const splitTriggerRef = useRef<HTMLButtonElement | null>(null)
   const splitPopRef = useRef<HTMLDivElement | null>(null)
+  const epochHistoryTriggerRef = useRef<HTMLButtonElement | null>(null)
+
+  useEffect(() => {
+    if (!sessionId || isColdStart) return
+    void refreshContextEpochs(sessionId, true)
+  }, [sessionId, isColdStart, snapshotDividerCount, refreshContextEpochs])
+
+  const distinctSegmentNos = new Set(
+    contextEpochBucket.contextEpochs.filter((item) => item.status !== 'reverted').map((item) => item.epoch_no),
+  )
+  const totalSegmentCount = Math.max(distinctSegmentNos.size, snapshotDividerCount > 0 ? snapshotDividerCount + 1 : 1)
+  const activeSegmentNo = distinctSegmentNos.size > 0 ? Math.max(...distinctSegmentNos) : totalSegmentCount
+  const showEpochHistoryPill = Boolean(sessionId && totalSegmentCount >= 2)
 
   useLayoutEffect(() => {
     if (!splitMenuOpen) return
@@ -352,6 +384,27 @@ export function ChatHeader({
       </div>
 
       <div data-slot="chat-header-actions" className="ml-2 flex shrink-0 items-center gap-1.5 bg-page">
+        {showEpochHistoryPill && sessionId && (
+          <button
+            ref={epochHistoryTriggerRef}
+            type="button"
+            data-epoch-history-trigger
+            aria-haspopup="dialog"
+            aria-expanded={contextEpochBucket.drawerOpen}
+            onClick={() => setContextEpochDrawerOpen(sessionId, !contextEpochBucket.drawerOpen)}
+            className={[
+              'hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] ring-1 transition-colors',
+              contextEpochBucket.drawerOpen
+                ? 'bg-hover-2 text-ink ring-line-strong'
+                : 'bg-inset text-ink-2 ring-line-soft hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            <Layers className="size-[13px] shrink-0" aria-hidden="true" />
+            <span className="whitespace-nowrap">{t('contextSegment.segmentN', { n: activeSegmentNo })}</span>
+            <ChevronDown className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
+          </button>
+        )}
+
         {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
 
         <ManagedProcessesPopover sessionId={sessionId} />
@@ -449,6 +502,17 @@ export function ChatHeader({
           </div>,
           document.body,
         )}
+      {sessionId && (
+        <EpochHistoryDrawer
+          sessionId={sessionId}
+          open={contextEpochBucket.drawerOpen}
+          onClose={() => setContextEpochDrawerOpen(sessionId, false)}
+          triggerRef={epochHistoryTriggerRef}
+          bots={bots}
+          isGroupChat={Boolean(activeGroup)}
+          resolveBotAvatar={(botId, hash) => resolveAvatar('bot', botId, hash)}
+        />
+      )}
     </header>
   )
 }

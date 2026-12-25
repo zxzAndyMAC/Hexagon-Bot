@@ -6,10 +6,20 @@ import {
   type AttachmentKind,
   type AttachmentToken,
   type BackendUpdatePlanId,
+  type BotContextEpochSummary,
+  type BotContextUsageEntry,
+  type CommandId,
   type CommandRequest,
   type CommandResponse,
   type CommitDroppedImportRequest,
   type CommitDroppedImportResult,
+  type EpochCapsuleDigest,
+  type EpochCapsuleView,
+  type EpochInheritMode,
+  type EpochManageAction,
+  type EpochRotationPolicy,
+  type EpochRotationScope,
+  type EpochTriggerSource,
   type NeedsYouEntryId,
   type ProtocolError,
   type QueryRequest,
@@ -26,6 +36,7 @@ import {
   type StreamTopic,
   type SttEngineId,
   type SubscriptionId,
+  type UuidV7,
   type VoiceTranscriptionResult,
   type WorkspaceScope,
   type WorkspaceScopeId,
@@ -891,4 +902,119 @@ export function isTauriRuntime(): boolean {
  */
 export function isMacDesktopTauri(macOverride = isMac): boolean {
   return isTauriRuntime() && macOverride
+}
+
+export interface ContextEpochListResult {
+  session_id: SessionId
+  room_boundary_seq: SafeU64
+  epochs: BotContextEpochSummary[]
+  member_usage: BotContextUsageEntry[]
+}
+
+export interface ContextEpochPolicyResult {
+  effective: EpochRotationPolicy
+  room_override: EpochRotationPolicy | null
+  global_default: EpochRotationPolicy
+}
+
+export interface RotateContextEpochArgs {
+  command_id: CommandId
+  session_id: SessionId
+  scope: EpochRotationScope
+  inherit_mode?: EpochInheritMode
+  focus_hint?: string | null
+  trigger_source?: EpochTriggerSource
+  carry_over_prompt?: string | null
+}
+
+function invalidContextEpochFrame(expected: string, got: string): ProtocolErrorException {
+  return new ProtocolErrorException({
+    code: 'invalid_frame',
+    message: `Expected ${expected}, received ${got}`,
+    retryable: false,
+    recovery_action: { kind: 'none' },
+  })
+}
+
+export async function listContextEpochs(
+  client: HexClient,
+  sessionId: SessionId,
+  includeArchived = true,
+): Promise<ContextEpochListResult> {
+  const res = await client.query({ op: 'list_context_epochs', session_id: sessionId, include_archived: includeArchived })
+  if (res.op !== 'context_epoch_list') throw invalidContextEpochFrame('context_epoch_list', res.op)
+  return {
+    session_id: res.session_id,
+    room_boundary_seq: res.room_boundary_seq ?? 0,
+    epochs: res.epochs ?? [],
+    member_usage: res.member_usage ?? [],
+  }
+}
+
+export async function getEpochCapsule(
+  client: HexClient,
+  sessionId: SessionId,
+  capsuleId: UuidV7,
+): Promise<EpochCapsuleView> {
+  const res = await client.query({ op: 'get_epoch_capsule', session_id: sessionId, capsule_id: capsuleId })
+  if (res.op !== 'epoch_capsule_detail') throw invalidContextEpochFrame('epoch_capsule_detail', res.op)
+  return res.capsule
+}
+
+export async function getEpochPolicy(
+  client: HexClient,
+  sessionId?: SessionId | null,
+): Promise<ContextEpochPolicyResult> {
+  const res = await client.query({ op: 'get_epoch_policy', session_id: sessionId ?? null })
+  if (res.op !== 'epoch_policy_detail') throw invalidContextEpochFrame('epoch_policy_detail', res.op)
+  return {
+    effective: res.effective,
+    room_override: res.room_override ?? null,
+    global_default: res.global_default,
+  }
+}
+
+export async function rotateContextEpoch(
+  client: HexClient,
+  args: RotateContextEpochArgs,
+): Promise<Extract<CommandResponse, { op: 'context_epoch_rotated' }>> {
+  const res = await client.command({ op: 'rotate_context_epoch', ...args })
+  if (res.op !== 'context_epoch_rotated') throw invalidContextEpochFrame('context_epoch_rotated', res.op)
+  return res
+}
+
+export async function undoEpochRotation(
+  client: HexClient,
+  args: { command_id: CommandId; session_id: SessionId; rotation_id: UuidV7 },
+): Promise<Extract<CommandResponse, { op: 'context_epoch_reverted' }>> {
+  const res = await client.command({ op: 'undo_epoch_rotation', ...args })
+  if (res.op !== 'context_epoch_reverted') throw invalidContextEpochFrame('context_epoch_reverted', res.op)
+  return res
+}
+
+export async function updateEpochCapsule(
+  client: HexClient,
+  args: { session_id: SessionId; capsule_id: UuidV7; expected_revision: SafeU64; digest: EpochCapsuleDigest },
+): Promise<EpochCapsuleView> {
+  const res = await client.command({ op: 'update_epoch_capsule', ...args })
+  if (res.op !== 'epoch_capsule_updated') throw invalidContextEpochFrame('epoch_capsule_updated', res.op)
+  return res.capsule
+}
+
+export async function setEpochPolicy(
+  client: HexClient,
+  args: { session_id?: SessionId | null; policy: EpochRotationPolicy },
+): Promise<Extract<CommandResponse, { op: 'epoch_policy_updated' }>> {
+  const res = await client.command({ op: 'set_epoch_policy', session_id: args.session_id ?? null, policy: args.policy })
+  if (res.op !== 'epoch_policy_updated') throw invalidContextEpochFrame('epoch_policy_updated', res.op)
+  return res
+}
+
+export async function manageContextEpoch(
+  client: HexClient,
+  args: { session_id: SessionId; context_epoch_id: UuidV7; action: EpochManageAction },
+): Promise<Extract<CommandResponse, { op: 'context_epoch_managed' }>> {
+  const res = await client.command({ op: 'manage_context_epoch', ...args })
+  if (res.op !== 'context_epoch_managed') throw invalidContextEpochFrame('context_epoch_managed', res.op)
+  return res
 }

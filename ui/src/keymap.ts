@@ -24,6 +24,7 @@ export type ActionId =
   | 'ideQuickOpen'
   | 'ideGotoLine'
   | 'ideSendSelectionToAi'
+  | 'rotateContextEpoch'
 
 export const DEFAULTS: Record<ActionId, string> = {
   newChat: 'mod+N',
@@ -48,6 +49,7 @@ export const DEFAULTS: Record<ActionId, string> = {
   ideQuickOpen: 'mod+P',
   ideGotoLine: 'ctrl+G',
   ideSendSelectionToAi: 'shift+mod+L',
+  rotateContextEpoch: 'shift+mod+K',
 }
 
 // Prefer userAgentData when available; fall back to navigator.userAgent sniffing.
@@ -86,6 +88,7 @@ export const ACTIONS: { id: ActionId; labelKey: string }[] = [
   { id: 'ideQuickOpen', labelKey: 'keys.ideQuickOpen' },
   { id: 'ideGotoLine', labelKey: 'keys.ideGotoLine' },
   { id: 'ideSendSelectionToAi', labelKey: 'keys.ideSendSelectionToAi' },
+  { id: 'rotateContextEpoch', labelKey: 'keys.rotateContextEpoch' },
 ]
 
 export function bindingFor(a: ActionId): string {

@@ -94,6 +94,7 @@ import { createWorktreeGitHubSlice, type WorktreeGitHubSlice } from './stores/wo
 import { createAdeP0Slice, reconcileSnapshotPlans, type AdeP0Slice } from './stores/adeP0Slice'
 import { createIdeWorkspaceSlice, resolveActiveWorkspaceScopeId, type IdeWorkspaceSlice } from './stores/ideWorkspaceSlice'
 import { createGitSearchSlice, type GitSearchSlice } from './stores/gitSearchSlice'
+import { createSessionEpochSlice, type SessionEpochSlice } from './stores/sessionEpochSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -110,6 +111,7 @@ export type {
 } from './stores/worktreeGitHubSlice'
 export type { AdeP0Slice, ManagedProcessLogState, ReviewProposedPlanOptions } from './stores/adeP0Slice'
 export type { GitSearchSlice } from './stores/gitSearchSlice'
+export type { SessionEpochSlice } from './stores/sessionEpochSlice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -329,7 +331,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -760,6 +762,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (get().client !== client) return
       // Invalidate any in-flight browser chunk reads & revoke previous Blob URL on resync/epoch change.
       invalidateBrowserSurface({ clearFrame: true, bumpOpenGen: true, bumpResetSeq: true })
+      get().resetContextEpochState()
       const activeSessionId = get().activeSessionId
       const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessSnap] = await Promise.all([
         client.query({ op: 'list_bound_workspaces' }).catch(() => null),
@@ -890,6 +893,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...adeP0,
     ...createIdeWorkspaceSlice((partial) => set(partial), () => get()),
     ...createGitSearchSlice((partial) => set(partial), () => get()),
+    ...createSessionEpochSlice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -986,6 +990,7 @@ export const useAppStore = create<AppState>((set, get) => {
       clearAllToastTimers()
       probeToastSettlementUntilMs = 0
       resetBrowserState()
+      get().resetContextEpochState()
       await cleanupSubscriptions()
       const prevClient = get().client
       prevClient.setResyncHandler(null)
@@ -1396,6 +1401,7 @@ export const useAppStore = create<AppState>((set, get) => {
       clearAllToastTimers()
       probeToastSettlementUntilMs = 0
       resetBrowserState()
+      get().resetContextEpochState()
       await cleanupSubscriptions()
       const client = get().client
       client.setResyncHandler(null)
@@ -2603,7 +2609,10 @@ export const useAppStore = create<AppState>((set, get) => {
     if (
       delta.kind === 'context_epoch_rotated' || delta.kind === 'context_epoch_reverted' ||
       delta.kind === 'epoch_reminder_suggested' || delta.kind === 'rotation_confirm_suggested'
-    ) return
+    ) {
+      get().applyContextEpochStreamDelta(delta)
+      return
+    }
 
     const existing = state.liveTurns[sessionId]
     // Race guard: reject stale attempt_epoch or duplicate/out-of-order seq for same turn & epoch.
@@ -4062,6 +4071,7 @@ useAppStore.subscribe((state, prev) => {
   if (state.client !== prev.client) {
     state.resetIdeWorkspaceScopeState(nextScopeId)
     state.resetGitSearchState()
+    state.resetContextEpochState()
   } else if (nextScopeId !== prevScopeId) {
     state.syncIdeWorkspaceScope(nextScopeId)
   }

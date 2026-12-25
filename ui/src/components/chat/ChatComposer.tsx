@@ -2,7 +2,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUp, Plus, Square } from 'lucide-react'
-import type { AgentBackendStatus, Bot, BotId, ContextUsage, Group, MidTurnSwitchPolicy, SessionId, SlashCommandEntry, WorkspaceScope } from '@hexagon/protocol-ts'
+import type { AgentBackendStatus, Bot, BotId, ContextUsage, EpochInheritMode, EpochRotationScope, Group, MidTurnSwitchPolicy, SessionId, SlashCommandEntry, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { isComposingEvent } from '@/keymap'
 import { collectFromFileList, extractClipboardImages, type IncomingAttachmentCandidate } from '@/lib/attachments'
@@ -27,6 +27,7 @@ import { DiffAnnotationChips } from './DiffAnnotationChips'
 import { ComposerMentionPopover, ComposerPasteCapsules, ComposerPathPopover, type PathOption } from './ChatComposerOverlays'
 import { ComposerSlashPopover } from './ComposerSlashPopover'
 import { ContextRingTrigger } from './ContextWindowPopover'
+import { EpochConfirmBanner } from './EpochConfirmBanner'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
 import { GroupMemberRoutesCapsule, GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar } from './ChatComposerExtras'
 import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule } from './ComposerVoiceBar'
@@ -188,8 +189,9 @@ export function ChatComposer(props: ChatComposerProps) {
   const setSessionPermissionMode = useAppStore((s) => s.setSessionPermissionMode)
   const setGroupReplyTarget = useAppStore((s) => s.setGroupReplyTarget)
   const compactSessionContext = useAppStore((s) => s.compactSessionContext)
-  const setContextPolicy = useAppStore((s) => s.setContextPolicy)
   const handoffSession = useAppStore((s) => s.handoffSession)
+  const rotateContextEpoch = useAppStore((s) => s.rotateContextEpoch)
+  const setContextEpochDrawerOpen = useAppStore((s) => s.setContextEpochDrawerOpen)
   const cancelActiveTurn = useAppStore((s) => s.cancelActiveTurn)
   const cancelActiveMediaBatch = useAppStore((s) => s.cancelActiveMediaBatch)
   const dismissRejectedAttachment = useAppStore((s) => s.dismissRejectedAttachment)
@@ -210,7 +212,6 @@ export function ChatComposer(props: ChatComposerProps) {
   const slashCommands = useAppStore((s) => s.slashCommands)
   const refreshSlashCommands = useAppStore((s) => s.refreshSlashCommands)
   const expandSlashCommand = useAppStore((s) => s.expandSlashCommand)
-  const createNewSession = useAppStore((s) => s.createNewSession)
   const onVoiceDraftEdited = useAppStore((s) => s.onVoiceDraftEdited)
   const revertVoicePolishToRaw = useAppStore((s) => s.revertVoicePolishToRaw)
   const dismissVoicePolish = useAppStore((s) => s.dismissVoicePolish)
@@ -369,7 +370,13 @@ export function ChatComposer(props: ChatComposerProps) {
     })
     const builtins = matched.filter((c) => c.source === 'builtin')
     const customs = matched.filter((c) => c.source !== 'builtin')
-    return [...builtins, ...customs]
+    const ordered = [...builtins, ...customs]
+    if (!q) return ordered
+    return [...ordered].sort((a, b) => {
+      const aCmd = a.command.toLowerCase().includes(q) ? 0 : 1
+      const bCmd = b.command.toLowerCase().includes(q) ? 0 : 1
+      return aCmd - bCmd
+    })
   }, [slashQuery, slashCommands])
 
   const updateDraft = (val: string) => {
@@ -383,6 +390,79 @@ export function ChatComposer(props: ChatComposerProps) {
     setMentionQuery(atMatch ? atMatch[1].toLowerCase() : null)
     setPathQuery(hashMatch ? hashMatch[1] : null)
     setSlashQuery(!atMatch && !hashMatch && slashMatch ? slashMatch[1].toLowerCase() : null)
+  }
+
+  const defaultEpochScope = (): EpochRotationScope => {
+    if (activeGroup) return { kind: 'whole_room' }
+    if (activeBotId) return { kind: 'single_bot', bot_id: activeBotId }
+    return bots[0] ? { kind: 'single_bot', bot_id: bots[0].bot_id } : { kind: 'whole_room' }
+  }
+
+  const executeBuiltinNewSlash = async (targetSessionId: SessionId, rawArgs: string) => {
+    const st = useAppStore.getState()
+    const defaultPolicyMode: EpochInheritMode =
+      (st.contextEpochsBySession[targetSessionId]?.policyEffective ?? st.globalContextEpochPolicy).default_inherit_mode ?? 'handoff_capsule'
+    const trimmed = rawArgs.trim()
+    let inheritMode: EpochInheritMode = defaultPolicyMode
+    let modeExplicit = false
+    let scope: EpochRotationScope = defaultEpochScope()
+    let rest = trimmed
+    if (/^clean(?:\s|$)/i.test(rest)) {
+      inheritMode = 'clean_slate'
+      modeExplicit = true
+      rest = rest.replace(/^clean\s*/i, '').trim()
+    } else if (/^memory(?:\s|$)/i.test(rest)) {
+      inheritMode = 'memory_only'
+      modeExplicit = true
+      rest = rest.replace(/^memory\s*/i, '').trim()
+    }
+    if (/(?:^|\s)@\S+/.test(rest)) {
+      const pool = activeGroup ? activeGroupMembers : activeBot ? [activeBot] : bots
+      const sortedByName = [...pool].filter((b) => b.display_name.trim().length > 0).sort((a, b) => b.display_name.length - a.display_name.length)
+      const matchedIds: BotId[] = []
+      const unmatchedTokens: string[] = []
+      let working = rest
+      // Match longest display_name case-insensitively first (handles multi-word display names cleanly)
+      for (const bot of sortedByName) {
+        const escaped = bot.display_name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        const re = new RegExp(`(^|\\s)@${escaped}(?=$|\\s)`, 'gi')
+        if (re.test(working)) {
+          if (!matchedIds.includes(bot.bot_id)) matchedIds.push(bot.bot_id)
+          working = working.replace(re, '$1').trim()
+        }
+      }
+      // Match remaining @tokens case-insensitively against bot_id or display_name; reject unknown @mentions fail-closed
+      const tokenMatches = [...working.matchAll(/(?:^|\s)@([^\s]+)/g)]
+      for (const m of tokenMatches) {
+        const tok = m[1]
+        const lower = tok.toLowerCase()
+        const hit = pool.find((b) => b.bot_id.toLowerCase() === lower || b.display_name.toLowerCase() === lower)
+        if (hit) {
+          if (!matchedIds.includes(hit.bot_id)) matchedIds.push(hit.bot_id)
+          const esc = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+          working = working.replace(new RegExp(`(^|\\s)@${esc}(?=$|\\s)`, 'gi'), '$1').trim()
+        } else {
+          unmatchedTokens.push(`@${tok}`)
+        }
+      }
+      if (unmatchedTokens.length > 0 || matchedIds.length === 0) {
+        toastError(t('contextSegment.slashUnknownMember', { mention: unmatchedTokens[0] ?? '@' }))
+        return
+      }
+      scope = matchedIds.length === 1 ? { kind: 'single_bot', bot_id: matchedIds[0] } : { kind: 'selected_bots', bot_ids: matchedIds }
+      rest = working
+      if (!modeExplicit) {
+        if (/^clean(?:\s|$)/i.test(rest)) {
+          inheritMode = 'clean_slate'
+          rest = rest.replace(/^clean\s*/i, '').trim()
+        } else if (/^memory(?:\s|$)/i.test(rest)) {
+          inheritMode = 'memory_only'
+          rest = rest.replace(/^memory\s*/i, '').trim()
+        }
+      }
+    }
+    const focusHint = inheritMode === 'handoff_capsule' && rest.length > 0 ? rest : null
+    await rotateContextEpoch({ sessionId: targetSessionId, scope, inheritMode, focusHint, triggerSource: 'slash_command' })
   }
 
   const pickSlashCommand = async (entry: SlashCommandEntry) => {
@@ -400,13 +480,23 @@ export function ChatComposer(props: ChatComposerProps) {
 
     if (entry.source === 'builtin') {
       if (entry.command === '/clear') {
+        const hasExtraText = preservedPrefix.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRichAttachments
         updateDraft('')
+        if (!hasExtraText) {
+          await rotateContextEpoch({ sessionId: targetSessionId, scope: defaultEpochScope(), inheritMode: 'handoff_capsule', triggerSource: 'slash_command' })
+        }
         textareaRef.current?.focus()
         return
       }
       if (entry.command === '/new') {
         updateDraft(preservedPrefix.trimEnd())
-        await createNewSession()
+        await executeBuiltinNewSlash(targetSessionId, '')
+        textareaRef.current?.focus()
+        return
+      }
+      if (entry.command === '/epochs') {
+        updateDraft(preservedPrefix.trimEnd())
+        setContextEpochDrawerOpen(targetSessionId, true)
         return
       }
       if (entry.command === '/model') {
@@ -485,6 +575,52 @@ export function ChatComposer(props: ChatComposerProps) {
   const submitSend = async () => {
     const composedText =
       pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
+    if (sessionId && /^\/clear(?:\s+[\s\S]*)?$/i.test(draft.trim())) {
+      const hasExtraContent =
+        /^\/clear\s+\S/i.test(draft.trim()) ||
+        attachments.length > 0 ||
+        hasSendableRichAttachments ||
+        pastedSnippets.length > 0
+      setSlashQuery(null)
+      setPopoverIndexState({ key: '', index: 0 })
+      updateDraft('')
+      if (!hasExtraContent) {
+        await rotateContextEpoch({ sessionId, scope: defaultEpochScope(), inheritMode: 'handoff_capsule', triggerSource: 'slash_command' })
+      }
+      textareaRef.current?.focus()
+      return
+    }
+    if (sessionId && attachments.length === 0 && !hasSendableRichAttachments && pastedSnippets.length === 0) {
+      const slashMatch = /^\/(new|epochs|compact|model)(?:\s+([\s\S]*))?$/i.exec(composedText)
+      if (slashMatch) {
+        const cmd = slashMatch[1].toLowerCase()
+        const rawArgs = (slashMatch[2] ?? '').trim()
+        setSlashQuery(null)
+        setPopoverIndexState({ key: '', index: 0 })
+        if (cmd === 'new') {
+          updateDraft('')
+          await executeBuiltinNewSlash(sessionId, rawArgs)
+          textareaRef.current?.focus()
+          return
+        }
+        if (cmd === 'epochs') {
+          updateDraft('')
+          setContextEpochDrawerOpen(sessionId, true)
+          return
+        }
+        if (cmd === 'compact') {
+          updateDraft('')
+          await compactSessionContext(sessionId, rawArgs || null)
+          textareaRef.current?.focus()
+          return
+        }
+        if (cmd === 'model') {
+          updateDraft('')
+          onBackendPopoverOpenChange(true)
+          return
+        }
+      }
+    }
     const byteLen = utf8Encoder.encode(composedText).byteLength
     if (byteLen > MAX_SEND_MESSAGE_TEXT_BYTES) {
       toastError(
@@ -589,6 +725,14 @@ export function ChatComposer(props: ChatComposerProps) {
           savedSelRef.current = { start: sel.selectionStart, end: sel.selectionEnd }
           setSelectionSeq((n) => n + 1)
         }}
+      />
+
+      <EpochConfirmBanner
+        sessionId={sessionId}
+        isGroupChat={Boolean(activeGroup)}
+        activeGroupMembers={activeGroupMembers}
+        bots={bots}
+        onSendNormalMessage={(text) => onSend(text, [])}
       />
 
       <div
@@ -790,11 +934,14 @@ export function ChatComposer(props: ChatComposerProps) {
               if (e.key === 'ArrowDown') { e.preventDefault(); if (filteredMentions.length) setPopoverActiveIndex((i) => (i + 1) % filteredMentions.length); return }
               if (e.key === 'ArrowUp') { e.preventDefault(); if (filteredMentions.length) setPopoverActiveIndex((i) => (i - 1 + filteredMentions.length) % filteredMentions.length); return }
               if (e.key === 'Enter' || e.key === 'Tab') {
-                e.preventDefault()
                 const picked = activeMentionIdx >= 0 ? filteredMentions[activeMentionIdx] : null
-                if (picked) insertMention(picked.bot_id, picked.display_name)
-                else setMentionQuery(null)
-                return
+                if (picked) {
+                  e.preventDefault()
+                  insertMention(picked.bot_id, picked.display_name)
+                  return
+                }
+                setMentionQuery(null)
+                if (e.key === 'Tab') { e.preventDefault(); return }
               }
             }
             if (pathQuery !== null) {
@@ -815,11 +962,14 @@ export function ChatComposer(props: ChatComposerProps) {
               if (e.key === 'ArrowDown') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i + 1) % filteredSlashCommands.length); return }
               if (e.key === 'ArrowUp') { e.preventDefault(); if (filteredSlashCommands.length) setPopoverActiveIndex((i) => (i - 1 + filteredSlashCommands.length) % filteredSlashCommands.length); return }
               if (e.key === 'Enter' || e.key === 'Tab') {
-                e.preventDefault()
                 const picked = activeSlashIdx >= 0 ? filteredSlashCommands[activeSlashIdx] : null
-                if (picked) void pickSlashCommand(picked)
-                else setSlashQuery(null)
-                return
+                if (picked) {
+                  e.preventDefault()
+                  void pickSlashCommand(picked)
+                  return
+                }
+                setSlashQuery(null)
+                if (e.key === 'Tab') { e.preventDefault(); return }
               }
             }
             if (sessionId && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
@@ -941,8 +1091,10 @@ export function ChatComposer(props: ChatComposerProps) {
                 sessionId={sessionId}
                 workspaceKey={workspace.kind !== 'unbound' ? workspace.scope_id : 'unbound'}
                 usage={contextUsage}
+                activeGroup={activeGroup}
+                activeGroupMembers={activeGroupMembers}
+                activeBackend={activeBackend}
                 onCompact={(hint) => compactSessionContext(sessionId, hint)}
-                onSetPolicy={(thresholdPct) => setContextPolicy(sessionId, thresholdPct)}
                 onHandoff={(hint) => handoffSession(sessionId, hint)}
               />
             )}
