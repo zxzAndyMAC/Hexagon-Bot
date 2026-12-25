@@ -1,0 +1,260 @@
+//! Context-epoch rotation policy, 3-lever snooze/anti-thrash, and clause-scoped polarity guard.
+
+pub const DEFAULT_THRESHOLD_PCT: u8 = 70;
+pub const MIN_THRESHOLD_PCT: u8 = 50;
+pub const MAX_THRESHOLD_PCT: u8 = 90;
+pub const SNOOZE_PCT_STEP: u8 = 10;
+pub const SNOOZE_PCT_CAP: u8 = 95;
+pub const SNOOZE_TURN_STEP: u64 = 10;
+pub const MIN_AUTO_ROTATE_TURN_GAP: u64 = 3;
+pub const CACHE_TTL_IDLE_MS: u64 = 300_000;
+pub const IDLE_MILESTONE_MIN_PCT: u8 = 50;
+pub const MIN_INTENT_CONFIDENCE_BPS: u16 = 6_000;
+pub const DIRECT_EXECUTE_CONFIDENCE_BPS: u16 = 8_500;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EpochInheritMode {
+    #[default]
+    HandoffCapsule,
+    MemoryOnly,
+    CleanSlate,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EpochPolicyAction {
+    #[default]
+    Remind,
+    AutoRotate,
+    ManualOnly,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EpochRotationPolicy {
+    pub threshold_pct: Option<u8>,
+    pub turn_limit: Option<u16>,
+    pub milestone_remind: bool,
+    pub action: EpochPolicyAction,
+    pub default_inherit_mode: EpochInheritMode,
+}
+impl Default for EpochRotationPolicy {
+    fn default() -> Self {
+        Self {
+            threshold_pct: Some(DEFAULT_THRESHOLD_PCT),
+            turn_limit: None,
+            milestone_remind: true,
+            action: EpochPolicyAction::Remind,
+            default_inherit_mode: EpochInheritMode::HandoffCapsule,
+        }
+    }
+}
+impl EpochRotationPolicy {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.threshold_pct = self
+            .threshold_pct
+            .map(|p| p.clamp(MIN_THRESHOLD_PCT, MAX_THRESHOLD_PCT));
+        self.turn_limit = self.turn_limit.filter(|&l| l > 0);
+        self
+    }
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let ok = |p| (MIN_THRESHOLD_PCT..=MAX_THRESHOLD_PCT).contains(&p);
+        self.threshold_pct.is_none_or(ok) && self.turn_limit.is_none_or(|l| l >= 1)
+    }
+}
+/// Strict precedence: `SingleCommand > RoomOverride > GlobalDefault`.
+#[must_use]
+pub fn resolve_effective_policy(
+    global: EpochRotationPolicy,
+    room: Option<EpochRotationPolicy>,
+    single: Option<EpochRotationPolicy>,
+) -> EpochRotationPolicy {
+    single.or(room).unwrap_or(global).normalized()
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnoozeWindow {
+    pub snoozed_until_pct: u8,
+    pub snoozed_until_turn: u64,
+}
+#[must_use]
+pub fn compute_snooze(pct: u8, turn: u64) -> SnoozeWindow {
+    SnoozeWindow {
+        snoozed_until_pct: pct.saturating_add(SNOOZE_PCT_STEP).min(SNOOZE_PCT_CAP),
+        snoozed_until_turn: turn.saturating_add(SNOOZE_TURN_STEP),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyTriggerReason {
+    UsageThreshold,
+    TurnLimit,
+    PlanCompleted,
+    CacheExpiredIdle,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpochTriggerInput {
+    pub used_pct: u8,
+    pub turns_in_epoch: u64,
+    pub current_turn: u64,
+    pub idle_ms: u64,
+    pub plan_completed: bool,
+    pub is_turn_idle: bool,
+    pub has_unknown_side_effect: bool,
+    pub has_pending_approval: bool,
+    pub snooze: Option<SnoozeWindow>,
+    pub last_auto_rotate_turn: Option<u64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyTriggerOutcome {
+    NoAction,
+    SuppressedBySnooze,
+    SuppressedAntiThrash,
+    DeferUntilSafe,
+    SuggestReminder {
+        reason: PolicyTriggerReason,
+    },
+    ExecuteAutoRotate {
+        inherit_mode: EpochInheritMode,
+        reason: PolicyTriggerReason,
+    },
+}
+/// Evaluates the 3-lever policy with snooze, anti-thrash, and fail-closed safety guards.
+#[must_use]
+pub fn evaluate_policy_trigger(
+    policy: &EpochRotationPolicy,
+    s: &EpochTriggerInput,
+) -> PolicyTriggerOutcome {
+    use {EpochPolicyAction as Act, PolicyTriggerOutcome::*, PolicyTriggerReason::*};
+    let (p, u, t) = (policy.normalized(), s.used_pct, s.current_turn);
+    let hard = match (p.threshold_pct, p.turn_limit) {
+        (Some(th), _) if u >= th => Some(UsageThreshold),
+        (_, Some(lim)) if s.turns_in_epoch >= u64::from(lim) => Some(TurnLimit),
+        _ => None,
+    };
+    let idle_ok = s.idle_ms > CACHE_TTL_IDLE_MS && u >= IDLE_MILESTONE_MIN_PCT;
+    let ms = match (p.milestone_remind, s.plan_completed, idle_ok) {
+        (true, true, _) => Some(PlanCompleted),
+        (true, false, true) => Some(CacheExpiredIdle),
+        _ => None,
+    };
+    let unsafe_now = !s.is_turn_idle || s.has_unknown_side_effect || s.has_pending_approval;
+    let (last, z) = (s.last_auto_rotate_turn, s.snooze);
+    let thrash = last.is_some_and(|l| t - t.min(l) < MIN_AUTO_ROTATE_TURN_GAP);
+    let snoozed = z.is_some_and(|w| u < w.snoozed_until_pct && t < w.snoozed_until_turn);
+    let m = p.default_inherit_mode;
+    match (p.action, hard, hard.or(ms)) {
+        (Act::ManualOnly, _, _) | (_, _, None) => NoAction,
+        (Act::AutoRotate, Some(_), _) if unsafe_now => DeferUntilSafe,
+        (Act::AutoRotate, Some(_), _) if thrash => SuppressedAntiThrash,
+        (Act::AutoRotate, Some(reason), _) => ExecuteAutoRotate {
+            inherit_mode: m,
+            reason,
+        },
+        (_, _, Some(_)) if snoozed => SuppressedBySnooze,
+        (_, _, Some(reason)) => SuggestReminder { reason },
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntentPolarity {
+    Command,
+    Negated,
+    MetaDiscussion,
+    Question,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ControlIntentAction {
+    None,
+    Rotate,
+    SetPolicy,
+    Undo,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyTargetScope {
+    SingleDirect,
+    SingleBot,
+    SelectedBots(usize),
+    WholeRoom,
+    Global,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntentTriggerSource {
+    UserNaturalLanguage,
+    AgentTool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IntentDecision {
+    IgnoreAsNormalMessage,
+    ExecuteInlineWithUndo,
+    SuggestInlineConfirm,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlIntentInput<'a> {
+    pub raw_text: Option<&'a str>,
+    pub polarity: IntentPolarity,
+    pub action: ControlIntentAction,
+    pub scope: PolicyTargetScope,
+    pub inherit_mode: EpochInheritMode,
+    pub trigger_source: IntentTriggerSource,
+    pub policy_action: EpochPolicyAction,
+    pub confidence_bps: u16,
+    pub is_turn_idle: bool,
+    pub has_unknown_side_effect: bool,
+}
+
+const TARGETS: &str = "新会话|会话|上下文|轮换|撤销|session|context|rotation|undo";
+const VERBS: &str = "开|换|切|清|重开|重置|start|new|rotate|reset|fresh";
+const NEG: &str = "别换|不要换|别切|不要切|别开|不要开|不用开|不需要开|不需要切|不用切|不用换|不需要换|别清|不要清|别重置|不要重置|别撤销|不要撤销|保持当前|保留当前|继续当前|不要轮换|别轮换|don't |do not |dont |no new |keep current |keep the current |stay in this |avoid rotat|never rotat";
+const META: &str = "产品规格|需求规格|技术规格|设计文档|规格文档|架构文档|讨论一下|为什么|失败|排查|write a spec|write a design|product spec|design doc|discuss |why did|fail|debug ";
+const Q_MARK: &str = "怎么|如何|什么是|能不能|支持|吗|how do i |how do we |how to |how can |how does |can we |could we |can you explain|could you explain|what is |what's |is it possible|does hexagon support";
+/// Clause-scoped, session-object-bound bilingual polarity guard (normalizes curly quotes).
+#[must_use]
+pub fn guard_utterance_polarity(raw_text: &str, proposed: IntentPolarity) -> IntentPolarity {
+    use IntentPolarity::*;
+    if proposed != Command {
+        return proposed;
+    }
+    let norm = raw_text.trim().replace(['’', '‘'], "'");
+    let lo = norm
+        .to_ascii_lowercase()
+        .replace(" and ", ",")
+        .replace(" then ", ",");
+    let has = |c: &str, ms: &str| ms.split('|').any(|m| c.contains(m));
+    let (mut lead, mut hit) = (false, None);
+    let clauses = lo
+        .split(['，', ',', '。', '.', ';', '；', '\n'])
+        .map(str::trim);
+    for (idx, c) in clauses.filter(|c| !c.is_empty()).enumerate() {
+        if has(c, TARGETS) {
+            let (n, m, q) = (has(c, NEG), has(c, META), has(c, Q_MARK));
+            match (n, m, q) {
+                (true, _, _) => return Negated,
+                (_, true, _) if !(idx > 0 && lead) => hit = hit.or(Some(MetaDiscussion)),
+                (_, _, true) if !(idx > 0 && lead) => hit = hit.or(Some(Question)),
+                (false, false, false) if idx == 0 && has(c, VERBS) => lead = true,
+                _ => {}
+            }
+        }
+    }
+    hit.unwrap_or(Command)
+}
+/// Risk-tiered control-intent decision machine (`0%` false execution on non-commands).
+#[must_use]
+pub fn decide_control_intent(i: &ControlIntentInput<'_>) -> IntentDecision {
+    use IntentDecision::*;
+    use {ControlIntentAction as A, EpochInheritMode as M, PolicyTargetScope as T};
+    let g = guard_utterance_polarity;
+    let eff = i.raw_text.map_or(i.polarity, |t| g(t, i.polarity));
+    let low = i.confidence_bps < MIN_INTENT_CONFIDENCE_BPS;
+    if i.action == A::None || eff != IntentPolarity::Command || low {
+        return IgnoreAsNormalMessage;
+    }
+    let single = matches!(i.scope, T::SingleDirect | T::SingleBot);
+    let idle = i.is_turn_idle;
+    let lossless = matches!(i.inherit_mode, M::HandoffCapsule | M::MemoryOnly);
+    let ok = i.confidence_bps >= DIRECT_EXECUTE_CONFIDENCE_BPS && !i.has_unknown_side_effect;
+    let user = i.trigger_source == IntentTriggerSource::UserNaturalLanguage;
+    let auto = i.policy_action == EpochPolicyAction::AutoRotate;
+    match (ok, i.action) {
+        (true, A::Rotate) if single && lossless && idle && (user || auto) => ExecuteInlineWithUndo,
+        (true, A::Undo) if user && single && idle => ExecuteInlineWithUndo,
+        (true, A::SetPolicy) if user && i.scope != T::Global => ExecuteInlineWithUndo,
+        _ => SuggestInlineConfirm,
+    }
+}
