@@ -17,6 +17,7 @@ use specta::Type;
 use crate::harness_mcp::AutonomyTier;
 use crate::model_services::{ModelRoute, ServiceKeyState};
 use crate::primitives::SafeU64;
+use crate::v38_session_rotation::EpochRotationPolicy;
 use crate::w34b_ops::VoiceSettings;
 use crate::w35_hiring_voice::{DoubaoTtsResourceId, SpeechCredentialProvider, TtsEngineId};
 
@@ -232,6 +233,9 @@ pub struct AppSettings {
     /// Native CLI/ACP execution security boundary (D58, additive fail-closed default).
     #[serde(default)]
     pub native_execution_mode: NativeExecutionMode,
+    /// Global default context-epoch rotation policy (Demo v3.8 Wave 1B, additive default).
+    #[serde(default)]
+    pub default_epoch_policy: EpochRotationPolicy,
 }
 
 const fn default_true() -> bool {
@@ -267,6 +271,7 @@ impl Default for AppSettings {
             voice: VoiceSettings::default(),
             speech_output: SpeechOutputSettings::default(),
             native_execution_mode: NativeExecutionMode::Tier1ZeroNetRelay,
+            default_epoch_policy: EpochRotationPolicy::default(),
         }
     }
 }

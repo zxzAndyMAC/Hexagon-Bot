@@ -8,8 +8,11 @@ use crate::cua_browser::{CuaRunSnapshot, CuaRunState, ElementAnnotation};
 use crate::harness_mcp::AutonomyTier;
 use crate::primitives::{
     AttachmentToken, BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus,
-    ProposedPlanId, ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId,
+    ProposedPlanId, ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId, UuidV7,
     WorkspaceScopeId,
+};
+use crate::v38_session_rotation::{
+    EpochInheritMode, EpochRotationScope, EpochTriggerSource, EpochUndoState,
 };
 
 /// Algebraic target of a [`SessionSummary`] (eliminates empty or dual-target invalid states).
@@ -668,6 +671,26 @@ pub enum TimelineEntryKind {
         message: String,
         severity: NoticeSeverity,
     },
+    /// In-place context epoch rotation divider committed to the append-only canonical ledger (`item:692`).
+    ContextEpochDivider {
+        rotation_id: String,
+        scope: EpochRotationScope,
+        #[serde(default)]
+        inherit_mode: EpochInheritMode,
+        epoch_no: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capsule_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<SafeU64>,
+        #[serde(default)]
+        measurement_source: String,
+        #[serde(default)]
+        trigger_source: EpochTriggerSource,
+        #[serde(default)]
+        undo_state: EpochUndoState,
+    },
 }
 
 /// Strictly ordered entry in the append-only canonical session ledger.
@@ -791,5 +814,44 @@ pub enum StreamDeltaEvent {
         /// Redacted, bounded preview (`<= 256` UTF-8 bytes) for low-noise timeline/UI badge.
         preview: String,
         timestamp_ms: SafeU64,
+    },
+    /// Emitted when an in-place context epoch rotation commits to the room ledger (`item:692`).
+    ContextEpochRotated {
+        session_id: SessionId,
+        rotation_id: UuidV7,
+        divider_seq: SafeU64,
+        seq: SafeU64,
+    },
+    /// Emitted when a recent context epoch rotation is reverted in place (`item:692`).
+    ContextEpochReverted {
+        session_id: SessionId,
+        rotation_id: UuidV7,
+        seq: SafeU64,
+    },
+    /// Non-blocking reminder emitted when a context epoch policy lever crosses its threshold (`item:692`).
+    EpochReminderSuggested {
+        session_id: SessionId,
+        #[serde(default)]
+        bot_ids: Vec<BotId>,
+        used_pct: u8,
+        #[serde(default)]
+        reason: String,
+        seq: SafeU64,
+    },
+    /// Inline confirmation proposal emitted by the natural-language router or session control tools (`item:692`).
+    RotationConfirmSuggested {
+        session_id: SessionId,
+        proposal_id: String,
+        scope: EpochRotationScope,
+        #[serde(default)]
+        inherit_mode: EpochInheritMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carry_over_prompt: Option<String>,
+        confidence_bps: u16,
+        #[serde(default)]
+        reason: String,
+        seq: SafeU64,
     },
 }

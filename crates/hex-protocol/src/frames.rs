@@ -41,8 +41,8 @@ use crate::primitives::{
     FallbackChainId, GroupId, GroupTaskCommentId, GroupTaskId, HookPlanId, LookAroundSuggestionId,
     McpServerId, MemoryId, NeedsYouEntryId, ProcessCleanupStatus, ProjectId, ProposedPlanId,
     ProtocolError, ProtocolVersionInfo, PtySessionId, RequestId, SafeU64, ServiceDraftId,
-    ServiceId, SessionId, Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, WorkspaceScopeId,
-    WorktreeId,
+    ServiceId, SessionId, Sha256Hex, SubscriptionId, ToolApprovalId, TurnId, UuidV7,
+    WorkspaceScopeId, WorktreeId,
 };
 use crate::pty_terminal::{PtyDimensions, PtyInputLane, PtySessionSummary, PtyStreamEvent};
 use crate::scm_github::{
@@ -68,6 +68,11 @@ use crate::v38_git_ide::{
     GitBranchEntry, GitBranchSwitchResult, GitCommitDraft, GitCommitEntry, GitStashEntry,
     GitStashOp, GitSyncOp, GitWorkingStatus, QuickOpenFileHit, TrashInspectResult,
     WorkspaceCodeMatch, WorkspaceDiagnosticsSnapshot, WorkspaceEntryKind,
+};
+use crate::v38_session_rotation::{
+    BotContextEpochSummary, BotContextUsageEntry, EpochCapsuleDigest, EpochCapsuleView,
+    EpochInheritMode, EpochManageAction, EpochRotationPolicy, EpochRotationScope,
+    EpochTriggerSource,
 };
 use crate::w34_ops::{
     AppUpdateAvailability, AppUpdateProgressEvent, AuditLogEntry, AuditLogFilter,
@@ -467,6 +472,21 @@ pub enum QueryRequest {
         scope_id: WorkspaceScopeId,
         rel_path: String,
     },
+
+    // Demo v3.8 Wave 1B (item:692): Session × ContextEpoch lossless in-place session rotation
+    ListContextEpochs {
+        session_id: SessionId,
+        #[serde(default)]
+        include_archived: bool,
+    },
+    GetEpochCapsule {
+        session_id: SessionId,
+        capsule_id: UuidV7,
+    },
+    GetEpochPolicy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -825,6 +845,26 @@ pub enum QueryResponse {
     WorkspaceEntryTrashInfo {
         scope_id: WorkspaceScopeId,
         info: TrashInspectResult,
+    },
+
+    // Demo v3.8 Wave 1B (item:692): Session × ContextEpoch lossless in-place session rotation
+    ContextEpochList {
+        session_id: SessionId,
+        #[serde(default)]
+        room_boundary_seq: SafeU64,
+        #[serde(default)]
+        epochs: Vec<BotContextEpochSummary>,
+        #[serde(default)]
+        member_usage: Vec<BotContextUsageEntry>,
+    },
+    EpochCapsuleDetail {
+        capsule: EpochCapsuleView,
+    },
+    EpochPolicyDetail {
+        effective: EpochRotationPolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_override: Option<EpochRotationPolicy>,
+        global_default: EpochRotationPolicy,
     },
 }
 
@@ -1888,6 +1928,42 @@ pub enum CommandRequest {
         from_rel_path: String,
         to_rel_path: String,
     },
+
+    // Demo v3.8 Wave 1B (item:692): Session × ContextEpoch lossless in-place session rotation
+    RotateContextEpoch {
+        command_id: CommandId,
+        session_id: SessionId,
+        scope: EpochRotationScope,
+        #[serde(default)]
+        inherit_mode: EpochInheritMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_hint: Option<String>,
+        #[serde(default)]
+        trigger_source: EpochTriggerSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carry_over_prompt: Option<String>,
+    },
+    UndoEpochRotation {
+        command_id: CommandId,
+        session_id: SessionId,
+        rotation_id: UuidV7,
+    },
+    UpdateEpochCapsule {
+        session_id: SessionId,
+        capsule_id: UuidV7,
+        expected_revision: SafeU64,
+        digest: EpochCapsuleDigest,
+    },
+    SetEpochPolicy {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        policy: EpochRotationPolicy,
+    },
+    ManageContextEpoch {
+        session_id: SessionId,
+        context_epoch_id: UuidV7,
+        action: EpochManageAction,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -2480,6 +2556,40 @@ pub enum CommandResponse {
         scope_id: WorkspaceScopeId,
         from_rel_path: String,
         to_rel_path: String,
+    },
+
+    // Demo v3.8 Wave 1B (item:692): Session × ContextEpoch lossless in-place session rotation
+    ContextEpochRotated {
+        rotation_id: UuidV7,
+        session_id: SessionId,
+        divider_seq: SafeU64,
+        #[serde(default)]
+        active_epochs: Vec<BotContextEpochSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_before: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_after: Option<SafeU64>,
+    },
+    ContextEpochReverted {
+        session_id: SessionId,
+        rotation_id: UuidV7,
+        #[serde(default)]
+        restored_epochs: Vec<BotContextEpochSummary>,
+        #[serde(default)]
+        native_resume_status: String,
+    },
+    EpochCapsuleUpdated {
+        capsule: EpochCapsuleView,
+    },
+    EpochPolicyUpdated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        policy: EpochRotationPolicy,
+    },
+    ContextEpochManaged {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_epoch: Option<BotContextEpochSummary>,
     },
 }
 

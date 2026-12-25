@@ -81,6 +81,7 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | EditAndRegenerate { .. }
                     | RetryLastTurn { .. }
                     | HandoffSession { .. }
+                    | RotateContextEpoch { .. }
                     | GenerateAvatar { .. }
                     | UploadAvatar { .. }
                     | DedupeMemories { .. }
@@ -148,7 +149,8 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 | CommandRequest::TestSpeechRoute { .. }
                 | CommandRequest::ResolveToolApproval { .. }
                 | CommandRequest::SwitchGitBranch { .. }
-                | CommandRequest::CreateGitBranch { .. },
+                | CommandRequest::CreateGitBranch { .. }
+                | CommandRequest::UndoEpochRotation { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),

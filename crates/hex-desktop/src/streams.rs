@@ -791,6 +791,68 @@ pub(crate) fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: S
                 seq: inner,
                 ..
             } => *inner == seq && id == session_id,
+            ContextEpochRotated {
+                session_id,
+                rotation_id,
+                seq: inner,
+                ..
+            }
+            | ContextEpochReverted {
+                session_id,
+                rotation_id,
+                seq: inner,
+            } => *inner == seq && id == session_id && crate::approval::v7(rotation_id.as_str()),
+            EpochReminderSuggested {
+                session_id,
+                bot_ids,
+                used_pct,
+                reason,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && *used_pct <= 100
+                    && bot_ids
+                        .iter()
+                        .all(|b| crate::v3::id(b.as_str()) && b.as_str().len() <= 128)
+                    && crate::workspace::source_safe_text(
+                        reason,
+                        hex_protocol::MAX_EPOCH_REASON_BYTES,
+                    )
+            }
+            RotationConfirmSuggested {
+                session_id,
+                proposal_id,
+                scope,
+                focus_hint,
+                carry_over_prompt,
+                confidence_bps,
+                reason,
+                seq: inner,
+                ..
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && crate::approval::v7(proposal_id)
+                    && crate::rpc::valid_epoch_rotation_scope(scope)
+                    && *confidence_bps <= hex_protocol::MAX_EPOCH_CONFIDENCE_BPS
+                    && focus_hint.as_deref().is_none_or(|hint| {
+                        crate::workspace::source_safe_text(
+                            hint,
+                            hex_protocol::MAX_EPOCH_FOCUS_HINT_BYTES,
+                        )
+                    })
+                    && carry_over_prompt.as_deref().is_none_or(|prompt| {
+                        crate::workspace::source_safe_text(
+                            prompt,
+                            hex_protocol::MAX_EPOCH_CARRY_OVER_PROMPT_BYTES,
+                        )
+                    })
+                    && crate::workspace::source_safe_text(
+                        reason,
+                        hex_protocol::MAX_EPOCH_REASON_BYTES,
+                    )
+            }
             Switchover { trace, seq: inner } => *inner == seq && id == &trace.session_id,
         },
         _ => false,

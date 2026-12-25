@@ -2594,6 +2594,11 @@ export const useAppStore = create<AppState>((set, get) => {
       return
     }
 
+    if (
+      delta.kind === 'context_epoch_rotated' || delta.kind === 'context_epoch_reverted' ||
+      delta.kind === 'epoch_reminder_suggested' || delta.kind === 'rotation_confirm_suggested'
+    ) return
+
     const existing = state.liveTurns[sessionId]
     // Race guard: reject stale attempt_epoch or duplicate/out-of-order seq for same turn & epoch.
     if (existing && existing.turn_id === delta.turn_id) {

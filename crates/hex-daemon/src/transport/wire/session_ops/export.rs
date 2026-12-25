@@ -118,7 +118,8 @@ pub(super) fn export_markdown(
                     });
                 }
                 TimelineEntryKind::SwitchoverNotice { .. }
-                | TimelineEntryKind::WorkspaceChanged { .. } => {}
+                | TimelineEntryKind::WorkspaceChanged { .. }
+                | TimelineEntryKind::ContextEpochDivider { .. } => {}
             }
         }
         let input = MarkdownExportInput {

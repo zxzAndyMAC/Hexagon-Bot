@@ -26,6 +26,7 @@ pub mod session;
 pub mod settings;
 pub mod upgrade_recovery;
 pub mod v38_git_ide;
+pub mod v38_session_rotation;
 pub mod w34_ops;
 pub mod w34b_ops;
 pub mod w35_hiring_voice;
@@ -47,6 +48,7 @@ pub use session::*;
 pub use settings::*;
 pub use upgrade_recovery::*;
 pub use v38_git_ide::*;
+pub use v38_session_rotation::*;
 pub use w34_ops::*;
 pub use w34b_ops::*;
 pub use w35_hiring_voice::*;
@@ -178,6 +180,20 @@ pub fn protocol_types() -> specta::Types {
         .register::<CommitDroppedImportDecision>()
         .register::<CommitDroppedImportRequest>()
         .register::<CommitDroppedImportResult>()
+        .register::<EpochInheritMode>()
+        .register::<EpochRotationScope>()
+        .register::<EpochTriggerSource>()
+        .register::<EpochUndoState>()
+        .register::<CapsuleGenerationSource>()
+        .register::<EpochPolicyAction>()
+        .register::<ContextEpochStatus>()
+        .register::<EpochRotationPolicy>()
+        .register::<EpochManageAction>()
+        .register::<EpochCapsuleReceipt>()
+        .register::<EpochCapsuleDigest>()
+        .register::<EpochCapsuleView>()
+        .register::<BotContextEpochSummary>()
+        .register::<BotContextUsageEntry>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

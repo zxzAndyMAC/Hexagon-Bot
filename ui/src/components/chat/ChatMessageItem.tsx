@@ -384,6 +384,8 @@ export function ChatMessageItem({
     )
   }
 
+  if (k.kind === 'context_epoch_divider') return null
+
   const fold: ReasoningFold | null | undefined = k.reasoning_summary
   const botObj = bots.find((b) => b.bot_id === k.bot_id)
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')

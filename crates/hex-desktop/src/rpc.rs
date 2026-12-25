@@ -33,6 +33,20 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
             }
             attachments
         }
+        TimelineEntryKind::ContextEpochDivider {
+            rotation_id,
+            scope,
+            epoch_no,
+            capsule_id,
+            measurement_source,
+            ..
+        } => {
+            return crate::approval::v7(rotation_id)
+                && valid_epoch_rotation_scope(scope)
+                && *epoch_no >= 1
+                && capsule_id.as_deref().is_none_or(crate::approval::v7)
+                && workspace::source_safe_text(measurement_source, 128);
+        }
         _ => return true,
     };
     attachments.iter().all(|a| match a {
@@ -72,8 +86,118 @@ pub fn valid_query(q: &Q) -> bool {
                 && (1..=MAX_MEDIA_CHUNK_BYTES).contains(&max_bytes.get())
                 && offset.checked_add(1).is_some()
         }
+        Q::ListContextEpochs { session_id, .. } => crate::approval::v7(session_id.as_str()),
+        Q::GetEpochCapsule {
+            session_id,
+            capsule_id,
+        } => crate::approval::v7(session_id.as_str()) && crate::approval::v7(capsule_id.as_str()),
+        Q::GetEpochPolicy { session_id } => session_id
+            .as_ref()
+            .is_none_or(|sid| crate::approval::v7(sid.as_str())),
         _ => true,
     }
+}
+
+pub(crate) fn valid_epoch_rotation_scope(scope: &EpochRotationScope) -> bool {
+    match scope {
+        EpochRotationScope::SingleBot { bot_id } => {
+            id(bot_id.as_str()) && bot_id.as_str().len() <= 128
+        }
+        EpochRotationScope::SelectedBots { bot_ids } => {
+            if bot_ids.is_empty() || bot_ids.len() > MAX_EPOCH_SELECTED_BOTS {
+                return false;
+            }
+            let mut seen = std::collections::HashSet::with_capacity(bot_ids.len());
+            bot_ids.iter().all(|bot_id| {
+                id(bot_id.as_str())
+                    && bot_id.as_str().len() <= 128
+                    && seen.insert(bot_id.as_str())
+            })
+        }
+        EpochRotationScope::WholeRoom => true,
+    }
+}
+
+pub(crate) fn valid_epoch_capsule_digest(digest: &EpochCapsuleDigest) -> bool {
+    let valid_list = |items: &[String]| {
+        items.len() <= MAX_EPOCH_CAPSULE_LIST_ITEMS
+            && items
+                .iter()
+                .all(|item| workspace::source_safe_text(item, MAX_EPOCH_CAPSULE_FIELD_BYTES))
+    };
+    workspace::source_safe_text(&digest.goal, MAX_EPOCH_CAPSULE_FIELD_BYTES)
+        && workspace::source_safe_text(&digest.approved_plan_ref, MAX_EPOCH_CAPSULE_FIELD_BYTES)
+        && valid_list(&digest.architecture_decisions)
+        && valid_list(&digest.touched_files)
+        && valid_list(&digest.verified_tests)
+        && valid_list(&digest.open_issues)
+        && digest.receipts.len() <= MAX_EPOCH_CAPSULE_RECEIPTS
+        && digest.receipts.iter().all(|receipt| {
+            id(&receipt.tool_name)
+                && receipt.tool_name.len() <= 128
+                && workspace::source_safe_text(&receipt.summary, MAX_EPOCH_CAPSULE_FIELD_BYTES)
+                && receipt.affected_target.as_deref().is_none_or(|target| {
+                    workspace::source_safe_text(target, MAX_EPOCH_CAPSULE_FIELD_BYTES)
+                })
+                && receipt
+                    .digest
+                    .as_ref()
+                    .is_none_or(|hash| sha256_hex(hash.as_str()))
+        })
+        && serde_json::to_vec(digest).is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_CAPSULE_DIGEST_BYTES)
+}
+
+fn valid_bot_context_epoch_summary(
+    summary: &BotContextEpochSummary,
+    expected_session: &SessionId,
+) -> bool {
+    crate::approval::v7(summary.context_epoch_id.as_str())
+        && &summary.session_id == expected_session
+        && id(summary.bot_id.as_str())
+        && summary.bot_id.as_str().len() <= 128
+        && summary.epoch_no >= 1
+        && summary
+            .rotation_id
+            .as_ref()
+            .is_none_or(|rid| crate::approval::v7(rid.as_str()))
+        && summary
+            .parent_context_epoch_id
+            .as_ref()
+            .is_none_or(|pid| crate::approval::v7(pid.as_str()))
+        && summary
+            .capsule_id
+            .as_ref()
+            .is_none_or(|cid| crate::approval::v7(cid.as_str()))
+        && summary
+            .title
+            .as_deref()
+            .is_none_or(|title| workspace::source_safe_text(title, MAX_EPOCH_TITLE_BYTES))
+}
+
+fn valid_bot_context_usage_entry(entry: &BotContextUsageEntry) -> bool {
+    id(entry.bot_id.as_str())
+        && entry.bot_id.as_str().len() <= 128
+        && entry
+            .context_epoch_id
+            .as_ref()
+            .is_none_or(|cid| crate::approval::v7(cid.as_str()))
+        && entry.epoch_no >= 1
+        && entry.used_pct <= 100
+        && workspace::source_safe_text(&entry.measurement_source, 128)
+}
+
+fn valid_epoch_capsule_view(capsule: &EpochCapsuleView, expected_session: &SessionId) -> bool {
+    crate::approval::v7(capsule.capsule_id.as_str())
+        && &capsule.session_id == expected_session
+        && id(capsule.bot_id.as_str())
+        && capsule.bot_id.as_str().len() <= 128
+        && crate::approval::v7(capsule.context_epoch_id.as_str())
+        && capsule
+            .focus_hint
+            .as_deref()
+            .is_none_or(|hint| workspace::source_safe_text(hint, MAX_EPOCH_FOCUS_HINT_BYTES))
+        && valid_epoch_capsule_digest(&capsule.digest)
+        && sha256_hex(capsule.capsule_sha256.as_str())
 }
 fn image(mime: &str) -> bool {
     matches!(
@@ -137,7 +261,9 @@ fn valid_voice_transcription(result: &VoiceTranscriptionResult) -> bool {
 pub fn query(q: &Q, s: &S) -> bool {
     match (q, s) {
         (Q::GetAppSettings, S::AppSettings { settings }) => {
-            crate::settings::valid(settings) && crate::bridge::valid_voice_settings(&settings.voice)
+            crate::settings::valid(settings)
+                && crate::bridge::valid_voice_settings(&settings.voice)
+                && settings.default_epoch_policy.is_valid()
         }
         (
             Q::ReadAttachmentPreview {
@@ -619,6 +745,51 @@ pub fn query(q: &Q, s: &S) -> bool {
                 && rel_path == &info.rel_path
                 && info.descendant_count <= MAX_TRASH_DESCENDANT_SCAN
         }
+        (
+            Q::ListContextEpochs { session_id, .. },
+            S::ContextEpochList {
+                session_id: sid,
+                epochs,
+                member_usage,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && epochs
+                    .iter()
+                    .all(|item| valid_bot_context_epoch_summary(item, sid))
+                && member_usage.iter().all(valid_bot_context_usage_entry)
+                && serde_json::to_vec(s)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
+        (
+            Q::GetEpochCapsule {
+                session_id,
+                capsule_id,
+            },
+            S::EpochCapsuleDetail { capsule },
+        ) => {
+            session_id == &capsule.session_id
+                && capsule_id == &capsule.capsule_id
+                && valid_epoch_capsule_view(capsule, session_id)
+                && serde_json::to_vec(s)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
+        (
+            Q::GetEpochPolicy { session_id },
+            S::EpochPolicyDetail {
+                effective,
+                room_override,
+                global_default,
+            },
+        ) => {
+            effective.is_valid()
+                && room_override
+                    .as_ref()
+                    .is_none_or(EpochRotationPolicy::is_valid)
+                && global_default.is_valid()
+                && (session_id.is_some() || room_override.is_none())
+        }
         _ => false,
     }
 }
@@ -714,6 +885,65 @@ pub fn valid(c: &C) -> bool {
                 && id(trigger_description)
                 && !body_markdown.trim().is_empty()
                 && workspace::non_secret(body_markdown)
+        }
+        C::RotateContextEpoch {
+            command_id,
+            session_id,
+            scope,
+            focus_hint,
+            carry_over_prompt,
+            ..
+        } => {
+            crate::approval::v7(command_id.as_str())
+                && crate::approval::v7(session_id.as_str())
+                && valid_epoch_rotation_scope(scope)
+                && focus_hint
+                    .as_deref()
+                    .is_none_or(|hint| workspace::source_safe_text(hint, MAX_EPOCH_FOCUS_HINT_BYTES))
+                && carry_over_prompt.as_deref().is_none_or(|prompt| {
+                    workspace::source_safe_text(prompt, MAX_EPOCH_CARRY_OVER_PROMPT_BYTES)
+                })
+        }
+        C::UndoEpochRotation {
+            command_id,
+            session_id,
+            rotation_id,
+        } => {
+            crate::approval::v7(command_id.as_str())
+                && crate::approval::v7(session_id.as_str())
+                && crate::approval::v7(rotation_id.as_str())
+        }
+        C::UpdateEpochCapsule {
+            session_id,
+            capsule_id,
+            digest,
+            ..
+        } => {
+            crate::approval::v7(session_id.as_str())
+                && crate::approval::v7(capsule_id.as_str())
+                && valid_epoch_capsule_digest(digest)
+        }
+        C::SetEpochPolicy { session_id, policy } => {
+            session_id
+                .as_ref()
+                .is_none_or(|sid| crate::approval::v7(sid.as_str()))
+                && policy.is_valid()
+        }
+        C::ManageContextEpoch {
+            session_id,
+            context_epoch_id,
+            action,
+        } => {
+            crate::approval::v7(session_id.as_str())
+                && crate::approval::v7(context_epoch_id.as_str())
+                && match action {
+                    EpochManageAction::Rename { title } => {
+                        !title.trim().is_empty()
+                            && workspace::source_safe_text(title, MAX_EPOCH_TITLE_BYTES)
+                    }
+                    EpochManageAction::SetArchivedInUi { .. }
+                    | EpochManageAction::SnoozeReminder => true,
+                }
         }
         _ => true,
     }
@@ -1311,6 +1541,87 @@ pub fn command(c: &C, a: &A) -> bool {
                 to_rel_path: to,
             },
         ) => scope_id == sid && from_rel_path == from && to_rel_path == to,
+        (
+            C::RotateContextEpoch { session_id, .. },
+            A::ContextEpochRotated {
+                rotation_id,
+                session_id: sid,
+                active_epochs,
+                ..
+            },
+        ) => {
+            session_id == sid
+                && crate::approval::v7(rotation_id.as_str())
+                && active_epochs
+                    .iter()
+                    .all(|item| valid_bot_context_epoch_summary(item, sid))
+                && serde_json::to_vec(a)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
+        (
+            C::UndoEpochRotation {
+                session_id,
+                rotation_id,
+                ..
+            },
+            A::ContextEpochReverted {
+                session_id: sid,
+                rotation_id: rid,
+                restored_epochs,
+                native_resume_status,
+            },
+        ) => {
+            session_id == sid
+                && rotation_id == rid
+                && restored_epochs
+                    .iter()
+                    .all(|item| valid_bot_context_epoch_summary(item, sid))
+                && workspace::source_safe_text(native_resume_status, 256)
+                && serde_json::to_vec(a)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
+        (
+            C::UpdateEpochCapsule {
+                session_id,
+                capsule_id,
+                expected_revision,
+                ..
+            },
+            A::EpochCapsuleUpdated { capsule },
+        ) => {
+            session_id == &capsule.session_id
+                && capsule_id == &capsule.capsule_id
+                && capsule.revision > *expected_revision
+                && valid_epoch_capsule_view(capsule, session_id)
+                && serde_json::to_vec(a)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
+        (
+            C::SetEpochPolicy { session_id, policy },
+            A::EpochPolicyUpdated {
+                session_id: sid,
+                policy: actual,
+            },
+        ) => session_id == sid && policy == actual && actual.is_valid(),
+        (
+            C::ManageContextEpoch {
+                session_id,
+                context_epoch_id,
+                ..
+            },
+            A::ContextEpochManaged {
+                session_id: sid,
+                context_epoch,
+            },
+        ) => {
+            session_id == sid
+                && context_epoch.as_ref().is_none_or(|item| {
+                    &item.context_epoch_id == context_epoch_id
+                        && valid_bot_context_epoch_summary(item, sid)
+                })
+                && serde_json::to_vec(a)
+                    .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
+        }
         _ => false,
     }
 }

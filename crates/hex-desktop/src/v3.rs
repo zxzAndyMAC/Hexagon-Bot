@@ -87,6 +87,12 @@ pub fn valid_query(q: &Q) -> bool {
             session_id,
             turn_id,
         } => id(session_id.as_str()) && turn_id.as_ref().is_none_or(|t| id(t.as_str())),
+        Q::ListContextEpochs { session_id, .. } => id(session_id.as_str()),
+        Q::GetEpochCapsule {
+            session_id,
+            capsule_id,
+        } => id(session_id.as_str()) && id(capsule_id.as_str()),
+        Q::GetEpochPolicy { session_id } => session_id.as_ref().is_none_or(|s| id(s.as_str())),
         _ => true,
     }
 }
@@ -215,6 +221,29 @@ pub fn valid_command(c: &C) -> bool {
             turn_id,
         } => id(session_id.as_str()) && id(turn_id.as_str()),
         C::CompactSessionContext { session_id, .. } => id(session_id.as_str()),
+        C::RotateContextEpoch {
+            command_id,
+            session_id,
+            ..
+        } => id(command_id.as_str()) && id(session_id.as_str()),
+        C::UndoEpochRotation {
+            command_id,
+            session_id,
+            rotation_id,
+        } => id(command_id.as_str()) && id(session_id.as_str()) && id(rotation_id.as_str()),
+        C::UpdateEpochCapsule {
+            session_id,
+            capsule_id,
+            ..
+        } => id(session_id.as_str()) && id(capsule_id.as_str()),
+        C::SetEpochPolicy { session_id, policy } => {
+            session_id.as_ref().is_none_or(|s| id(s.as_str())) && policy.is_valid()
+        }
+        C::ManageContextEpoch {
+            session_id,
+            context_epoch_id,
+            ..
+        } => id(session_id.as_str()) && id(context_epoch_id.as_str()),
         _ => true,
     }
 }

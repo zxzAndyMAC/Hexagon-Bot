@@ -18,6 +18,12 @@ import type {
   CredentialReceiptId,
   DiffAnnotationRef,
   DoubaoTtsResourceId,
+  EpochCapsuleDigest,
+  EpochInheritMode,
+  EpochManageAction,
+  EpochRotationPolicy,
+  EpochRotationScope,
+  EpochTriggerSource,
   FallbackChainId,
   GitStashOp,
   GitSyncOp,
@@ -47,6 +53,7 @@ import type {
   TextHighlightRange,
   TurnId,
   UiResumeState,
+  UuidV7,
   VoiceSettings,
   VoiceSynthChunk,
   WorkspaceEntryKind,
@@ -2878,5 +2885,144 @@ export function createRenameWorkspaceEntryFrame(
     scope_id: scopeId,
     from_rel_path: fromRelPath,
     to_rel_path: toRelPath,
+  });
+}
+
+// Demo v3.8 Wave 1B (item:692): Session × ContextEpoch lossless in-place session rotation
+
+/** Default context usage percentage that triggers a rotation reminder (`50..=90`). */
+export const DEFAULT_EPOCH_THRESHOLD_PCT = 70 as const;
+/** Minimum permitted `EpochRotationPolicy.threshold_pct`. */
+export const MIN_EPOCH_THRESHOLD_PCT = 50 as const;
+/** Maximum permitted `EpochRotationPolicy.threshold_pct`. */
+export const MAX_EPOCH_THRESHOLD_PCT = 90 as const;
+/** Maximum permitted `EpochRotationPolicy.turn_limit`. */
+export const MAX_EPOCH_TURN_LIMIT = 500 as const;
+/** Maximum number of bots accepted in `EpochRotationScope::SelectedBots`. */
+export const MAX_EPOCH_SELECTED_BOTS = 32 as const;
+/** Maximum UTF-8 byte length permitted for `focus_hint`. */
+export const MAX_EPOCH_FOCUS_HINT_BYTES = 1_024 as const;
+/** Maximum UTF-8 byte length permitted for `carry_over_prompt`. */
+export const MAX_EPOCH_CARRY_OVER_PROMPT_BYTES = 16_384 as const;
+/** Maximum UTF-8 byte length permitted for `EpochManageAction::Rename.title`. */
+export const MAX_EPOCH_TITLE_BYTES = 128 as const;
+/** Maximum UTF-8 byte length permitted for suggestion / status `reason` strings. */
+export const MAX_EPOCH_REASON_BYTES = 512 as const;
+/** Maximum serialized byte size of a single v3.8 session-rotation response (`48 KiB`). */
+export const MAX_EPOCH_RESPONSE_PAYLOAD_BYTES = 49_152 as const;
+/** Maximum basis points for `RotationConfirmSuggested.confidence_bps` (`10_000` = `100.00%`). */
+export const MAX_EPOCH_CONFIDENCE_BPS = 10_000 as const;
+
+export function createListContextEpochsFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  includeArchived = false,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_context_epochs",
+    session_id: sessionId,
+    include_archived: includeArchived,
+  });
+}
+
+export function createGetEpochCapsuleFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  capsuleId: UuidV7,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_epoch_capsule",
+    session_id: sessionId,
+    capsule_id: capsuleId,
+  });
+}
+
+export function createGetEpochPolicyFrame(
+  requestId: RequestId,
+  sessionId?: SessionId | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_epoch_policy",
+    session_id: sessionId ?? null,
+  });
+}
+
+export function createRotateContextEpochFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  sessionId: SessionId,
+  scope: EpochRotationScope,
+  options?: {
+    inheritMode?: EpochInheritMode;
+    focusHint?: string | null;
+    triggerSource?: EpochTriggerSource;
+    carryOverPrompt?: string | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "rotate_context_epoch",
+    command_id: commandId,
+    session_id: sessionId,
+    scope,
+    inherit_mode: options?.inheritMode ?? "handoff_capsule",
+    focus_hint: options?.focusHint ?? null,
+    trigger_source: options?.triggerSource ?? "manual_ui",
+    carry_over_prompt: options?.carryOverPrompt ?? null,
+  });
+}
+
+export function createUndoEpochRotationFrame(
+  requestId: RequestId,
+  commandId: CommandId,
+  sessionId: SessionId,
+  rotationId: UuidV7,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "undo_epoch_rotation",
+    command_id: commandId,
+    session_id: sessionId,
+    rotation_id: rotationId,
+  });
+}
+
+export function createUpdateEpochCapsuleFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  capsuleId: UuidV7,
+  expectedRevision: SafeU64,
+  digest: EpochCapsuleDigest,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "update_epoch_capsule",
+    session_id: sessionId,
+    capsule_id: capsuleId,
+    expected_revision: expectedRevision,
+    digest,
+  });
+}
+
+export function createSetEpochPolicyFrame(
+  requestId: RequestId,
+  policy: EpochRotationPolicy,
+  sessionId?: SessionId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "set_epoch_policy",
+    session_id: sessionId ?? null,
+    policy,
+  });
+}
+
+export function createManageContextEpochFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  contextEpochId: UuidV7,
+  action: EpochManageAction,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "manage_context_epoch",
+    session_id: sessionId,
+    context_epoch_id: contextEpochId,
+    action,
   });
 }

@@ -32,6 +32,9 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/v38_ide_git.rs"]
 mod v38_ide_git;
+#[cfg(test)]
+#[path = "tests/v38_session_rotation.rs"]
+mod v38_session_rotation;
 mod tray;
 mod trust;
 mod upgrade_launcher;
