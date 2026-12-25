@@ -44,6 +44,36 @@ interface SandboxSession {
   stagedToken: string | null
 }
 
+export interface SandboxHeightBounds {
+  min: number
+  max: number
+  initial: number
+  debounceMs: number
+  deadbandPx: number
+}
+
+const DEFAULT_INLINE_HEIGHT_BOUNDS: SandboxHeightBounds = {
+  min: 140,
+  max: 460,
+  initial: 240,
+  debounceMs: 80,
+  deadbandPx: 6,
+}
+
+function buildInlineAutoResizeSnippet(channelToken: string): string {
+  const tokenJson = JSON.stringify(channelToken)
+  return `<script>(function(){var T=${tokenJson};function report(){try{var b=document.body,d=document.documentElement;var h=Math.ceil(Math.max(b?b.scrollHeight:0,d?d.scrollHeight:0));if(h>0){window.parent.postMessage({channel:T,type:'resize',height:h},'*');}}catch(_){}}window.addEventListener('load',report);if(typeof ResizeObserver!=='undefined'){try{var ro=new ResizeObserver(report);if(document.body)ro.observe(document.body);}catch(_){}}setTimeout(report,60);})();</script>`
+}
+
+function injectInlineResizeReporter(htmlDoc: string, channelToken: string): string {
+  const snippet = buildInlineAutoResizeSnippet(channelToken)
+  const closeBodyIdx = htmlDoc.lastIndexOf('</body>')
+  if (closeBodyIdx >= 0) {
+    return `${htmlDoc.slice(0, closeBodyIdx)}${snippet}${htmlDoc.slice(closeBodyIdx)}`
+  }
+  return `${htmlDoc}${snippet}`
+}
+
 export interface ArtifactSandboxFrameProps {
   content: string
   revision: number
@@ -52,6 +82,12 @@ export interface ArtifactSandboxFrameProps {
   isResizing: boolean
   onFallback: (reason: string) => void
   onExportRequest: (kind: ArtifactExportKind, filenameSuggested: string) => void
+  variant?: 'workbench' | 'inline'
+  heightBounds?: SandboxHeightBounds
+  lightCanvasOverride?: boolean
+  onHeightChange?: (height: number, overflowing: boolean) => void
+  onReady?: () => void
+  onStageError?: (reason: string) => void
 }
 
 export function ArtifactSandboxFrame({
@@ -62,34 +98,76 @@ export function ArtifactSandboxFrame({
   isResizing,
   onFallback,
   onExportRequest,
+  variant = 'workbench',
+  heightBounds,
+  lightCanvasOverride = false,
+  onHeightChange,
+  onReady,
+  onStageError,
 }: ArtifactSandboxFrameProps) {
   const { t } = useTranslation()
   const themePref = useAppStore((s) => s.themePref)
   const client = useAppStore((s) => s.client)
   const pushToast = useAppStore((s) => s.pushToast)
 
+  const isInline = variant === 'inline'
+  const inlineMin = heightBounds?.min ?? DEFAULT_INLINE_HEIGHT_BOUNDS.min
+  const inlineMax = heightBounds?.max ?? DEFAULT_INLINE_HEIGHT_BOUNDS.max
+  const inlineInitial = heightBounds?.initial ?? DEFAULT_INLINE_HEIGHT_BOUNDS.initial
+  const inlineDebounceMs = heightBounds?.debounceMs ?? DEFAULT_INLINE_HEIGHT_BOUNDS.debounceMs
+  const inlineDeadbandPx = heightBounds?.deadbandPx ?? DEFAULT_INLINE_HEIGHT_BOUNDS.deadbandPx
+  const initialHeight = isInline ? inlineInitial : 420
+
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const mountedRef = useRef(true)
   const loadCountsBySrcRef = useRef(new Map<string, number>())
   const lastHeightUpdateRef = useRef(0)
   const pendingHeightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const currentHeightRef = useRef(initialHeight)
+  const currentOverflowRef = useRef(false)
   const lastLinkClickAtRef = useRef(0)
   const blobUrlRef = useRef<string | null>(null)
   const activeSessionRef = useRef<SandboxSession | null>(null)
   const revokedTokensRef = useRef<Set<string>>(new Set())
+  const retryCountRef = useRef(0)
   const onFallbackRef = useRef(onFallback)
+  const onHeightChangeRef = useRef(onHeightChange)
+  const onReadyRef = useRef(onReady)
+  const onStageErrorRef = useRef(onStageError)
+  const lightCanvasOverrideRef = useRef(lightCanvasOverride)
   const fallbackSecurityMsgRef = useRef(t('artifacts.fallbackSecurityIntercept'))
 
   const [sandboxSession, setSandboxSession] = useState<SandboxSession | null>(null)
   const [destroyedSrc, setDestroyedSrc] = useState<string | null>(null)
-  const [frameHeight, setFrameHeight] = useState(420)
+  const [frameHeight, setFrameHeight] = useState(initialHeight)
   const [hasExplicitResize, setHasExplicitResize] = useState(false)
   const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null)
   const [openingExternal, setOpeningExternal] = useState(false)
+  const [retryNonce, setRetryNonce] = useState(0)
 
   useEffect(() => {
     onFallbackRef.current = onFallback
   }, [onFallback])
+
+  useEffect(() => {
+    onHeightChangeRef.current = onHeightChange
+  }, [onHeightChange])
+
+  useEffect(() => {
+    onReadyRef.current = onReady
+  }, [onReady])
+
+  useEffect(() => {
+    onStageErrorRef.current = onStageError
+  }, [onStageError])
+
+  useEffect(() => {
+    lightCanvasOverrideRef.current = lightCanvasOverride
+  }, [lightCanvasOverride])
+
+  useEffect(() => {
+    retryCountRef.current = 0
+  }, [content, revision, client])
 
   useEffect(() => {
     fallbackSecurityMsgRef.current = t('artifacts.fallbackSecurityIntercept')
@@ -123,8 +201,13 @@ export function ArtifactSandboxFrame({
     }
     const loadCountsBySrc = loadCountsBySrcRef.current
     const token = generateChannelToken()
-    const initialTheme = readHostThemeTokens()
-    const htmlDoc = buildSandboxedHtmlDocument(content, token, initialTheme)
+    const rawTheme = readHostThemeTokens()
+    const initialTheme =
+      isInline && lightCanvasOverrideRef.current
+        ? { mode: 'light' as const, tokens: { ...rawTheme.tokens, '--surface': '#ffffff', '--ink': '#18181b' } }
+        : rawTheme
+    const baseHtmlDoc = buildSandboxedHtmlDocument(content, token, initialTheme)
+    const htmlDoc = isInline ? injectInlineResizeReporter(baseHtmlDoc, token) : baseHtmlDoc
     const stagePreview = client.stageArtifactPreview?.bind(client)
     const revokePreview = client.revokeArtifactPreview?.bind(client)
 
@@ -145,7 +228,11 @@ export function ArtifactSandboxFrame({
             if (!cancelled && mountedRef.current) {
               activeSessionRef.current = null
               setSandboxSession(null)
-              onFallbackRef.current(fallbackSecurityMsgRef.current)
+              if (isInline && onStageErrorRef.current) {
+                onStageErrorRef.current(fallbackSecurityMsgRef.current)
+              } else {
+                onFallbackRef.current(fallbackSecurityMsgRef.current)
+              }
             }
             return
           }
@@ -166,14 +253,25 @@ export function ArtifactSandboxFrame({
           setOpeningExternal(false)
           setDestroyedSrc(null)
           setHasExplicitResize(false)
-          setFrameHeight(420)
+          currentHeightRef.current = initialHeight
+          currentOverflowRef.current = false
+          setFrameHeight(initialHeight)
           setSandboxSession(nextSession)
         })
         .catch(() => {
           if (cancelled || !mountedRef.current) return
           activeSessionRef.current = null
           setSandboxSession(null)
-          onFallbackRef.current(fallbackSecurityMsgRef.current)
+          if (isInline && retryCountRef.current < 1) {
+            retryCountRef.current += 1
+            setRetryNonce((n) => n + 1)
+            return
+          }
+          if (isInline && onStageErrorRef.current) {
+            onStageErrorRef.current(fallbackSecurityMsgRef.current)
+          } else {
+            onFallbackRef.current(fallbackSecurityMsgRef.current)
+          }
         })
 
       return () => {
@@ -213,7 +311,9 @@ export function ArtifactSandboxFrame({
       setOpeningExternal(false)
       setDestroyedSrc(null)
       setHasExplicitResize(false)
-      setFrameHeight(420)
+      currentHeightRef.current = initialHeight
+      currentOverflowRef.current = false
+      setFrameHeight(initialHeight)
       setSandboxSession(nextSession)
     })
     return () => {
@@ -234,7 +334,7 @@ export function ArtifactSandboxFrame({
       }
       URL.revokeObjectURL(url)
     }
-  }, [content, revision, client])
+  }, [content, revision, client, isInline, initialHeight, retryNonce])
 
   const channelToken = sandboxSession?.channelToken ?? null
   const activeFrameSrc =
@@ -246,7 +346,14 @@ export function ArtifactSandboxFrame({
     const syncTheme = () => {
       const win = iframeRef.current?.contentWindow
       if (!win) return
-      const payload = readHostThemeTokens()
+      const rawPayload = readHostThemeTokens()
+      const payload =
+        isInline && lightCanvasOverride
+          ? {
+              mode: 'light' as const,
+              tokens: { ...rawPayload.tokens, '--surface': '#ffffff', '--ink': '#18181b' },
+            }
+          : rawPayload
       try {
         win.postMessage({ channel: channelToken, type: 'theme_sync', ...payload }, '*')
       } catch {
@@ -258,7 +365,7 @@ export function ArtifactSandboxFrame({
     const observer = new MutationObserver(() => syncTheme())
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     return () => observer.disconnect()
-  }, [channelToken, themePref])
+  }, [channelToken, themePref, isInline, lightCanvasOverride])
 
   // Strict triple-verified postMessage receiver.
   useEffect(() => {
@@ -271,6 +378,29 @@ export function ArtifactSandboxFrame({
       if (!data || typeof data !== 'object' || data.channel !== channelToken) return
 
       if (data.type === 'resize') {
+        if (isInline) {
+          if (typeof data.height !== 'number' || !Number.isFinite(data.height) || data.height <= 0) return
+          const rounded = Math.round(data.height)
+          const clamped = Math.max(inlineMin, Math.min(inlineMax, rounded))
+          const overflowing = rounded > inlineMax
+          if (
+            Math.abs(clamped - currentHeightRef.current) < inlineDeadbandPx &&
+            overflowing === currentOverflowRef.current
+          ) {
+            return
+          }
+          if (pendingHeightTimerRef.current) clearTimeout(pendingHeightTimerRef.current)
+          pendingHeightTimerRef.current = setTimeout(() => {
+            pendingHeightTimerRef.current = null
+            if (!mountedRef.current) return
+            currentHeightRef.current = clamped
+            currentOverflowRef.current = overflowing
+            setHasExplicitResize(true)
+            setFrameHeight(clamped)
+            onHeightChangeRef.current?.(clamped, overflowing)
+          }, inlineDebounceMs)
+          return
+        }
         const clamped = clampIframeHeight(data.height)
         if (clamped === null) return
         const now = Date.now()
@@ -314,8 +444,14 @@ export function ArtifactSandboxFrame({
     }
 
     window.addEventListener('message', onMessage)
-    return () => window.removeEventListener('message', onMessage)
-  }, [channelToken, title, onExportRequest])
+    return () => {
+      window.removeEventListener('message', onMessage)
+      if (pendingHeightTimerRef.current) {
+        clearTimeout(pendingHeightTimerRef.current)
+        pendingHeightTimerRef.current = null
+      }
+    }
+  }, [channelToken, title, onExportRequest, isInline, inlineMin, inlineMax, inlineDebounceMs, inlineDeadbandPx])
 
   const handleLoad = (expectedSrc: string) => {
     if (activeSessionRef.current?.frameSrc !== expectedSrc) return
@@ -339,12 +475,31 @@ export function ArtifactSandboxFrame({
     }
     const win = iframeRef.current?.contentWindow
     if (win && channelToken) {
+      const rawPayload = readHostThemeTokens()
+      const payload =
+        isInline && lightCanvasOverride
+          ? {
+              mode: 'light' as const,
+              tokens: { ...rawPayload.tokens, '--surface': '#ffffff', '--ink': '#18181b' },
+            }
+          : rawPayload
       try {
-        win.postMessage({ channel: channelToken, type: 'theme_sync', ...readHostThemeTokens() }, '*')
+        win.postMessage({ channel: channelToken, type: 'theme_sync', ...payload }, '*')
       } catch {
         // ignore detached frame
       }
     }
+    onReadyRef.current?.()
+  }
+
+  const handleFrameError = () => {
+    if (!isInline) return
+    if (retryCountRef.current < 1) {
+      retryCountRef.current += 1
+      setRetryNonce((n) => n + 1)
+      return
+    }
+    onStageErrorRef.current?.(fallbackSecurityMsgRef.current)
   }
 
   const handleConfirmExternalLink = async () => {
@@ -378,16 +533,29 @@ export function ArtifactSandboxFrame({
   return (
     <div
       data-slot="artifact-sandbox-container"
+      data-sandbox-variant={variant}
       data-channel-token-bound="true"
-      className="flex h-full min-h-0 w-full justify-center overflow-auto bg-canvas/40 p-3"
+      className={
+        isInline
+          ? 'flex w-full justify-center overflow-hidden'
+          : 'flex h-full min-h-0 w-full justify-center overflow-auto bg-canvas/40 p-3'
+      }
     >
       <div
-        className={[
-          'flex flex-col min-h-[120px] overflow-hidden rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] ring-1 ring-line transition-[width] duration-150',
-          hasExplicitResize ? 'h-fit shrink-0' : 'h-full',
-          viewportMode === 'mobile' ? 'w-[390px] max-w-full' : 'w-full',
-          isResizing ? 'pointer-events-none' : '',
-        ].join(' ')}
+        className={
+          isInline
+            ? [
+                'flex w-full flex-col overflow-hidden',
+                lightCanvasOverride ? 'bg-white/95' : 'bg-surface',
+                isResizing ? 'pointer-events-none' : '',
+              ].join(' ')
+            : [
+                'flex flex-col min-h-[120px] overflow-hidden rounded-[var(--r-card)] bg-surface shadow-[var(--shadow-card)] ring-1 ring-line transition-[width] duration-150',
+                hasExplicitResize ? 'h-fit shrink-0' : 'h-full',
+                viewportMode === 'mobile' ? 'w-[390px] max-w-full' : 'w-full',
+                isResizing ? 'pointer-events-none' : '',
+              ].join(' ')
+        }
       >
         {activeFrameSrc && (
           <iframe
@@ -399,10 +567,12 @@ export function ArtifactSandboxFrame({
             referrerPolicy="no-referrer"
             src={activeFrameSrc}
             onLoad={() => handleLoad(activeFrameSrc)}
+            onError={handleFrameError}
             style={{ height: `${frameHeight}px` }}
             className={[
-              'block w-full border-0 bg-surface',
-              hasExplicitResize ? '' : 'min-h-0 flex-1',
+              'block w-full border-0',
+              isInline && lightCanvasOverride ? 'bg-white/95' : 'bg-surface',
+              isInline || hasExplicitResize ? '' : 'min-h-0 flex-1',
               isResizing ? 'pointer-events-none' : '',
             ].join(' ')}
           />

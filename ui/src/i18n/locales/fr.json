@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} est temporairement indisponible",
       "transientDesc": "Réessayez dans un instant ou basculez vers un autre moteur prêt.",
       "actionSwitchEngine": "Changer de moteur",
-      "actionOpenProviders": "Fournisseurs de modèles"
+      "actionOpenProviders": "Fournisseurs de modèles",
+      "outputTruncatedTitle": "Réponse mise en pause à la limite de sortie",
+      "outputTruncatedDesc": "Le modèle a atteint sa limite de sortie sur un tour avant de finir. Poursuivez la suite ci-dessous.",
+      "actionContinueTruncated": "Continuer la suite",
+      "continueTruncatedPrompt": "Continue à partir de l’endroit où tu t’es arrêté et termine la suite."
     },
     "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de texte intégré de {{max}}. Raccourcissez le texte ou envoyez-le en pièce jointe.",
     "unknownSideEffectResolvedBadge": "Vérifié et déverrouillé",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "Autonomie complète",
     "fullAutonomyDesc": "Exécution quasi sans pause — à utiliser avec prudence.",
     "readOnlyBotBadge": "Bot en lecture seule (L0)",
-    "readOnlyBotTooltip": "Ce Bot dispose d'autorisations d'outils en lecture seule (L0) et ne peut ni modifier de fichiers ni exécuter de commandes de modification, même dans un espace de travail lié."
+    "readOnlyBotTooltip": "Ce Bot dispose d'autorisations d'outils en lecture seule (L0) et ne peut ni modifier de fichiers ni exécuter de commandes de modification, même dans un espace de travail lié.",
+    "clampedTooltip": "Actif : {{effective}} (session demandée : {{requested}}, plafonné au seuil global {{ceiling}})",
+    "clampedBanner": "Actuellement actif en {{effective}}. La session demande {{requested}}, mais le plafond global est {{ceiling}}. Choisir un niveau supérieur demandera de relever le plafond global.",
+    "requiresGlobalRaise": "Relève le plafond global"
   },
   "presence": {
     "idle": "Inactif",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "Aperçu interrompu par sécurité ; passage en Source.",
     "fallbackCsvError": "Erreur CSV ; passage en Source.",
     "fallbackSvgError": "SVG invalide après filtrage ; passage en Source.",
-    "fallbackMermaidError": "Erreur Mermaid ; passage en Source."
+    "fallbackMermaidError": "Erreur Mermaid ; passage en Source.",
+    "inlineDefaultHtmlTitle": "Aperçu interactif",
+    "inlineDefaultSvgTitle": "Graphique SVG",
+    "inlineFrameTitle": "Aperçu interactif : {{title}}",
+    "inlineOpenWorkbench": "Ouvrir dans le panneau droit",
+    "inlineViewSource": "Voir le code",
+    "inlineBackToPreview": "Retour à l’aperçu",
+    "inlineCollapse": "Réduire l’aperçu",
+    "inlineExpand": "Déployer l’aperçu",
+    "inlineExportSvg": "Exporter le fichier .svg",
+    "inlineCopySvg": "Copier le code SVG",
+    "inlineLinkedWorkbench": "Ouvert dans le panneau droit",
+    "inlineFocusWorkbench": "Afficher à droite",
+    "inlineRestoreHere": "Restaurer ici",
+    "inlineEmpty": "Aucun contenu à prévisualiser",
+    "inlineResume": "Cliquer pour reprendre l’aperçu",
+    "inlinePausedHint": "Ancien aperçu mis en pause pour rester fluide",
+    "inlineScrollToLoad": "Faites défiler ici pour charger l’aperçu",
+    "inlineLoading": "Chargement de l’aperçu…",
+    "inlineLoadFailed": "Impossible de charger le contenu de l’aperçu",
+    "inlineLoadTimeout": "Le chargement de l’aperçu a expiré",
+    "inlineTooLarge": "Le contenu dépasse la limite de 2 Mio",
+    "inlineLightCanvas": "Fond clair",
+    "inlineFollowTheme": "Suivre le thème",
+    "inlineExpandFullView": "Ouvrir en grand ↗",
+    "inlineStreamingHint": "Aperçu disponible dès la fin"
   },
   "plan": {
     "statusPending": "En attente de revue",

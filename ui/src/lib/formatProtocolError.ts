@@ -24,6 +24,7 @@ export type StructuredErrorActionKind =
   | 'open_engines_usage'
   | 'bind_workspace'
   | 'retry_last_turn'
+  | 'continue_truncated_turn'
   | 'switch_backend'
   | 'inspect_unknown_side_effect'
 
@@ -50,6 +51,9 @@ const BOT_PREFIX_RE = /^\[([^[\]\r\n]{1,64})\]\s+(.+)$/s
 
 const NO_READY_HIRING_ENGINE_RE =
   /no\s+ready\s+(?:llm|ai)\s+engine(?:\s+route)?\s+(?:is\s+)?available/i
+
+const OUTPUT_TRUNCATED_OVERFLOW_RE =
+  /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
 const CONFLICT_FALLBACK_CHAIN_RE = /referenced\s+by\s+(?:an?\s+)?(?:agent\s+)?fallback\s+chain/i
 const CONFLICT_BACKGROUND_ROUTE_RE =
@@ -361,6 +365,21 @@ export function parseStructuredChatError(input: {
         label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
       },
       rawCode: code ?? 'backend_unavailable',
+      rawDetails,
+    }
+  }
+
+  if (code === 'context_overflow' && OUTPUT_TRUNCATED_OVERFLOW_RE.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('chat.structuredErrors.outputTruncatedTitle'),
+      reason: i18n.t('chat.structuredErrors.outputTruncatedDesc'),
+      primaryAction: {
+        kind: 'continue_truncated_turn',
+        label: i18n.t('chat.structuredErrors.actionContinueTruncated'),
+      },
+      secondaryAction: null,
+      rawCode: code,
       rawDetails,
     }
   }

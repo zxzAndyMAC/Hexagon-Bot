@@ -18,13 +18,52 @@ export interface StickToBottomResult {
   cancelPin: () => void
 }
 
-function advanceScrollTopToBottom(el: HTMLElement): boolean {
+export type ScrollSyncOutcome = 'clamped' | 'followed' | 'noop'
+
+// Tracks forward-follow `el.scrollTop = el.scrollHeight` writes that were NOT synchronously clamped
+// by a non-clamping mock DOM (e.g. HappyDOM). Always empty in real browsers / WKWebView because
+// native `scrollTop` clamps to `maxScrollTop` synchronously on assignment.
+const unclampedForwardHeight = new WeakMap<HTMLElement, number>()
+
+export function clearUnclampedForwardHeight(el: HTMLElement | null | undefined): void {
+  if (el) unclampedForwardHeight.delete(el)
+}
+
+/**
+ * Bidirectional layout scroll sync (INV-V38-D10):
+ * - Rule 1 (Unconditional physical clamp): if `scrollTop > maxScrollTop + 1` (blank-space overshoot),
+ *   clamp immediately regardless of `followBottom`.
+ * - Rule 2 (Pinned bottom follow): if `followBottom` and `maxScrollTop - scrollTop > 1`, advance to bottom.
+ * - Rule 3 (User scrolled-up preservation): if `!followBottom` and in-bounds, perform 0 writes to `scrollTop`.
+ */
+export function syncScrollBottomOnLayout(el: HTMLElement, followBottom: boolean): ScrollSyncOutcome {
   const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-  if (maxScrollTop - el.scrollTop > 1) {
-    el.scrollTop = el.scrollHeight
-    return true
+  const mockH = unclampedForwardHeight.get(el)
+  if (mockH !== undefined && el.scrollTop === mockH && el.scrollHeight >= mockH) {
+    if (el.scrollHeight > mockH && followBottom) {
+      el.scrollTop = el.scrollHeight
+      if (el.scrollTop > maxScrollTop + 1) {
+        unclampedForwardHeight.set(el, el.scrollHeight)
+      } else {
+        unclampedForwardHeight.delete(el)
+      }
+      return 'followed'
+    }
+    return 'noop'
   }
-  return false
+  unclampedForwardHeight.delete(el)
+  if (el.scrollTop > maxScrollTop + 1) {
+    el.scrollTop = maxScrollTop
+    return 'clamped'
+  }
+  if (followBottom && maxScrollTop - el.scrollTop > 1) {
+    el.scrollTop = el.scrollHeight
+    if (el.scrollTop > maxScrollTop + 1) {
+      unclampedForwardHeight.set(el, el.scrollHeight)
+    }
+    return 'followed'
+  }
+  return 'noop'
 }
 
 export function useStickToBottom(
@@ -36,9 +75,11 @@ export function useStickToBottom(
   const isAtBottomRef = useRef(true)
   const userScrolledUpRef = useRef(false)
   const prevScrollTopRef = useRef(0)
+  const programmaticClampTopRef = useRef<number | null>(null)
   const pinnedPendingRef = useRef(false)
   const pinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rafRef = useRef<number | null>(null)
+  const clampRafRef = useRef<number | null>(null)
   const prevDepSigRef = useRef<string>('')
   const prevResetKeyRef = useRef<unknown>(resetKey)
   const lastObservedScrollHeightRef = useRef<number>(0)
@@ -52,6 +93,33 @@ export function useStickToBottom(
     },
     [thresholdPx],
   )
+
+  const cancelClampRaf = useCallback(() => {
+    if (clampRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(clampRafRef.current)
+      clampRafRef.current = null
+    }
+  }, [])
+
+  const scheduleFollowUpClamp = useCallback(() => {
+    if (typeof requestAnimationFrame !== 'function') return
+    cancelClampRaf()
+    clampRafRef.current = requestAnimationFrame(() => {
+      clampRafRef.current = null
+      const target = scrollRef.current
+      if (!target) return
+      clearUnclampedForwardHeight(target)
+      const follow = (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current
+      const outcome = syncScrollBottomOnLayout(target, follow)
+      if (outcome === 'clamped' && userScrolledUpRef.current) {
+        programmaticClampTopRef.current = target.scrollTop
+      }
+      if (outcome !== 'noop') {
+        prevScrollTopRef.current = target.scrollTop
+      }
+      lastObservedScrollHeightRef.current = target.scrollHeight
+    })
+  }, [cancelClampRaf])
 
   const cancelPin = useCallback(() => {
     pinnedPendingRef.current = false
@@ -68,7 +136,9 @@ export function useStickToBottom(
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
       cancelPin()
+      programmaticClampTopRef.current = null
       const el = scrollRef.current
+      clearUnclampedForwardHeight(el)
       if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight + 1) {
         prevScrollTopRef.current = el.scrollTop
         userScrolledUpRef.current = true
@@ -82,8 +152,17 @@ export function useStickToBottom(
   const onScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
+    if (programmaticClampTopRef.current !== null) {
+      const clampedTop = programmaticClampTopRef.current
+      programmaticClampTopRef.current = null
+      if (userScrolledUpRef.current && Math.abs(el.scrollTop - clampedTop) <= 1) {
+        prevScrollTopRef.current = el.scrollTop
+        return
+      }
+    }
     if (pinnedPendingRef.current) {
-      advanceScrollTopToBottom(el)
+      const outcome = syncScrollBottomOnLayout(el, true)
+      if (outcome === 'clamped') scheduleFollowUpClamp()
       prevScrollTopRef.current = el.scrollTop
       lastObservedScrollHeightRef.current = el.scrollHeight
       userScrolledUpRef.current = false
@@ -92,6 +171,7 @@ export function useStickToBottom(
       setHasNewContent(false)
       return
     }
+    clearUnclampedForwardHeight(el)
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     if (userScrolledUpRef.current) {
       const scrolledDownToBottom = el.scrollTop > prevScrollTopRef.current && checkNearBottom(el)
@@ -117,21 +197,24 @@ export function useStickToBottom(
       setHasNewContent(false)
     }
     prevScrollTopRef.current = el.scrollTop
-  }, [checkNearBottom])
+  }, [checkNearBottom, scheduleFollowUpClamp])
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
+    programmaticClampTopRef.current = null
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
     setIsAtBottom(true)
     setHasNewContent(false)
     if (!el) return
-    advanceScrollTopToBottom(el)
+    const outcome = syncScrollBottomOnLayout(el, true)
+    if (outcome === 'clamped') scheduleFollowUpClamp()
     prevScrollTopRef.current = el.scrollTop
     lastObservedScrollHeightRef.current = el.scrollHeight
-  }, [])
+  }, [scheduleFollowUpClamp])
 
   const pinToBottom = useCallback(() => {
+    programmaticClampTopRef.current = null
     pinnedPendingRef.current = true
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
@@ -139,7 +222,8 @@ export function useStickToBottom(
     setHasNewContent(false)
     const el = scrollRef.current
     if (el) {
-      advanceScrollTopToBottom(el)
+      const outcome = syncScrollBottomOnLayout(el, true)
+      if (outcome === 'clamped') scheduleFollowUpClamp()
       prevScrollTopRef.current = el.scrollTop
       lastObservedScrollHeightRef.current = el.scrollHeight
     }
@@ -148,17 +232,35 @@ export function useStickToBottom(
       pinnedPendingRef.current = false
       pinTimerRef.current = null
     }, 250)
-  }, [])
+  }, [scheduleFollowUpClamp])
 
   useEffect(
     () => () => {
       cancelPin()
+      cancelClampRaf()
     },
-    [cancelPin],
+    [cancelPin, cancelClampRaf],
   )
 
-  // Observe async content growth (e.g. code highlight, image decode, thinking block expand)
-  // monotonically: only advance scrollTop when locked to bottom AND scrollHeight strictly grew.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const onUserInteraction = () => {
+      programmaticClampTopRef.current = null
+      clearUnclampedForwardHeight(el)
+    }
+    el.addEventListener('pointerdown', onUserInteraction, { passive: true })
+    el.addEventListener('touchstart', onUserInteraction, { passive: true })
+    el.addEventListener('keydown', onUserInteraction, { passive: true })
+    return () => {
+      el.removeEventListener('pointerdown', onUserInteraction)
+      el.removeEventListener('touchstart', onUserInteraction)
+      el.removeEventListener('keydown', onUserInteraction)
+    }
+  }, [])
+
+  // Observe both growth AND shrinkage (e.g. live turn collapse) so WKWebView never overshoots into blank space,
+  // while preserving user scroll-up position when in bounds.
   useEffect(() => {
     const el = scrollRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
@@ -170,16 +272,21 @@ export function useStickToBottom(
       const scroller = scrollRef.current
       if (!scroller) return
       const nextHeight = scroller.scrollHeight
-      const grew = nextHeight > lastObservedScrollHeightRef.current
+      if (nextHeight === lastObservedScrollHeightRef.current) return
       lastObservedScrollHeightRef.current = nextHeight
-      if (grew && (isAtBottomRef.current || pinnedPendingRef.current)) {
-        advanceScrollTopToBottom(scroller)
+      const follow = (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current
+      const outcome = syncScrollBottomOnLayout(scroller, follow)
+      if (outcome === 'clamped') {
+        if (userScrolledUpRef.current) programmaticClampTopRef.current = scroller.scrollTop
+        scheduleFollowUpClamp()
+        prevScrollTopRef.current = scroller.scrollTop
+      } else if (outcome === 'followed') {
         prevScrollTopRef.current = scroller.scrollTop
       }
     })
     observer.observe(contentNode)
     return () => observer.disconnect()
-  }, [])
+  }, [scheduleFollowUpClamp])
 
   const depSig = deps.map((d) => String(d ?? '')).join('|')
 
@@ -191,6 +298,9 @@ export function useStickToBottom(
     const el = scrollRef.current
     if (resetChanged) {
       cancelPin()
+      cancelClampRaf()
+      programmaticClampTopRef.current = null
+      clearUnclampedForwardHeight(el)
       userScrolledUpRef.current = false
       isAtBottomRef.current = true
       setIsAtBottom(true)
@@ -200,6 +310,8 @@ export function useStickToBottom(
           el.scrollTop = 0
         } else {
           el.scrollTop = el.scrollHeight
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+          if (el.scrollTop > maxTop + 1) unclampedForwardHeight.set(el, el.scrollHeight)
         }
         prevScrollTopRef.current = el.scrollTop
         lastObservedScrollHeightRef.current = el.scrollHeight
@@ -208,12 +320,19 @@ export function useStickToBottom(
     }
     if (!el) return
     if (isAtBottomRef.current || pinnedPendingRef.current) {
-      advanceScrollTopToBottom(el)
+      const follow = !userScrolledUpRef.current
+      const outcome = syncScrollBottomOnLayout(el, follow)
+      if (outcome === 'clamped') {
+        if (userScrolledUpRef.current) programmaticClampTopRef.current = el.scrollTop
+        scheduleFollowUpClamp()
+      }
       prevScrollTopRef.current = el.scrollTop
       lastObservedScrollHeightRef.current = el.scrollHeight
-      isAtBottomRef.current = true
-      setIsAtBottom(true)
-      setHasNewContent(false)
+      if (follow) {
+        isAtBottomRef.current = true
+        setIsAtBottom(true)
+        setHasNewContent(false)
+      }
       if (pinnedPendingRef.current && typeof requestAnimationFrame === 'function') {
         if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(rafRef.current)
@@ -221,17 +340,28 @@ export function useStickToBottom(
         rafRef.current = requestAnimationFrame(() => {
           rafRef.current = null
           const target = scrollRef.current
-          if (target && (isAtBottomRef.current || pinnedPendingRef.current)) {
-            advanceScrollTopToBottom(target)
+          if (target && (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current) {
+            const rafOutcome = syncScrollBottomOnLayout(target, true)
+            if (rafOutcome === 'clamped') scheduleFollowUpClamp()
             prevScrollTopRef.current = target.scrollTop
             lastObservedScrollHeightRef.current = target.scrollHeight
           }
         })
       }
-    } else if (changed) {
-      setHasNewContent(true)
+    } else {
+      // Unconditional physical out-of-bounds clamp even when user scrolled up; 0 writes when in bounds.
+      const outcome = syncScrollBottomOnLayout(el, false)
+      if (outcome === 'clamped') {
+        if (userScrolledUpRef.current) programmaticClampTopRef.current = el.scrollTop
+        scheduleFollowUpClamp()
+        prevScrollTopRef.current = el.scrollTop
+      }
+      lastObservedScrollHeightRef.current = el.scrollHeight
+      if (changed) {
+        setHasNewContent(true)
+      }
     }
-  }, [depSig, resetKey, cancelPin])
+  }, [depSig, resetKey, cancelPin, cancelClampRaf, scheduleFollowUpClamp])
 
   return {
     scrollRef,

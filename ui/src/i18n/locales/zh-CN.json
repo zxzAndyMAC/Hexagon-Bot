@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} 暂时无响应，请稍后重试或切换其他引擎",
       "transientDesc": "可能是临时网络波动或服务繁忙，您可以立即重试或切换至其他就绪引擎。",
       "actionSwitchEngine": "切换引擎",
-      "actionOpenProviders": "模型服务商"
+      "actionOpenProviders": "模型服务商",
+      "outputTruncatedTitle": "本轮输出达到长度上限，已暂停",
+      "outputTruncatedDesc": "模型在完成前触及单次输出上限。点击下方按钮即可接着生成剩余内容。",
+      "actionContinueTruncated": "继续生成剩余部分",
+      "continueTruncatedPrompt": "请从上次中断处继续，完成剩余部分。"
     },
     "messageTooLargeNotice": "消息大小为 {{size}}，超出单条内联文本 {{max}} 上限。请精简文本，或改用文件附件发送。",
     "unknownSideEffectResolvedBadge": "已核查解锁",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "全自动执行",
     "fullAutonomyDesc": "极少暂停确认 — 请谨慎使用。",
     "readOnlyBotBadge": "只读 Bot (L0)",
-    "readOnlyBotTooltip": "当前 Bot 已配置为只读工具权限 (L0)，即使已绑定工作目录，也不会执行文件写入或修改命令。"
+    "readOnlyBotTooltip": "当前 Bot 已配置为只读工具权限 (L0)，即使已绑定工作目录，也不会执行文件写入或修改命令。",
+    "clampedTooltip": "当前生效：{{effective}}（本会话请求 {{requested}}，受全局 {{ceiling}} 上限约束）",
+    "clampedBanner": "当前实际生效为 {{effective}}。本会话请求 {{requested}}，但全局上限为 {{ceiling}}；选择更高档位将先请求提升全局上限。",
+    "requiresGlobalRaise": "需提升全局上限"
   },
   "presence": {
     "idle": "空闲",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "预览渲染异常或已被安全拦截，已自动切换为源码查看。",
     "fallbackCsvError": "CSV 格式异常，已自动切换为源码查看。",
     "fallbackSvgError": "SVG 清洗后无效或为空，已自动切换为源码查看。",
-    "fallbackMermaidError": "Mermaid 语法错误，已自动切换为源码查看。"
+    "fallbackMermaidError": "Mermaid 语法错误，已自动切换为源码查看。",
+    "inlineDefaultHtmlTitle": "交互预览",
+    "inlineDefaultSvgTitle": "SVG 图形",
+    "inlineFrameTitle": "交互预览：{{title}}",
+    "inlineOpenWorkbench": "在右侧工作台展开",
+    "inlineViewSource": "查看源码",
+    "inlineBackToPreview": "返回预览",
+    "inlineCollapse": "折叠预览",
+    "inlineExpand": "展开预览",
+    "inlineExportSvg": "导出 .svg 文件",
+    "inlineCopySvg": "复制 SVG 代码",
+    "inlineLinkedWorkbench": "已在右侧工作台打开",
+    "inlineFocusWorkbench": "聚焦右侧",
+    "inlineRestoreHere": "在此恢复内联",
+    "inlineEmpty": "暂无可预览内容",
+    "inlineResume": "点击恢复预览",
+    "inlinePausedHint": "已暂停旧预览以保持流畅",
+    "inlineScrollToLoad": "滚动至此自动加载预览",
+    "inlineLoading": "正在安全加载预览…",
+    "inlineLoadFailed": "无法加载预览内容",
+    "inlineLoadTimeout": "预览加载超时",
+    "inlineTooLarge": "预览内容超出 2 MiB 限制",
+    "inlineLightCanvas": "浅色画布",
+    "inlineFollowTheme": "跟随主题",
+    "inlineExpandFullView": "展开完整视图 ↗",
+    "inlineStreamingHint": "生成完成后自动预览"
   },
   "plan": {
     "statusPending": "待审批",

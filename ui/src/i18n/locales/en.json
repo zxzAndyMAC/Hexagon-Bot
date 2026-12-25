@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} is temporarily unavailable",
       "transientDesc": "Retry this turn in a moment or switch to another ready engine.",
       "actionSwitchEngine": "Switch engine",
-      "actionOpenProviders": "Model Providers"
+      "actionOpenProviders": "Model Providers",
+      "outputTruncatedTitle": "Response paused at output length limit",
+      "outputTruncatedDesc": "The model reached its single-turn output limit before finishing. Continue generating the remaining part below.",
+      "actionContinueTruncated": "Continue remaining part",
+      "continueTruncatedPrompt": "Continue from where you stopped and finish the remaining part."
     },
     "messageTooLargeNotice": "Message is {{size}}, exceeding the {{max}} inline text limit. Shorten the text or send it as a file attachment instead.",
     "unknownSideEffectResolvedBadge": "Reviewed & unlocked",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "Full Autonomy",
     "fullAutonomyDesc": "Execute with minimal pauses — use with caution.",
     "readOnlyBotBadge": "Read-only Bot (L0)",
-    "readOnlyBotTooltip": "This Bot is configured with read-only tool permissions (L0) and cannot write files or run modifying commands even in a bound workspace."
+    "readOnlyBotTooltip": "This Bot is configured with read-only tool permissions (L0) and cannot write files or run modifying commands even in a bound workspace.",
+    "clampedTooltip": "Active: {{effective}} (session requested {{requested}}, capped by global {{ceiling}} limit)",
+    "clampedBanner": "Currently running at {{effective}}. Session requested {{requested}}, but the global limit is {{ceiling}}. Picking a higher level will ask to raise the global limit.",
+    "requiresGlobalRaise": "Raises global limit"
   },
   "presence": {
     "idle": "Idle",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "Preview interrupted for security; switched to Source view.",
     "fallbackCsvError": "CSV parse error detected; switched to Source view.",
     "fallbackSvgError": "Invalid or empty SVG after sanitization; switched to Source view.",
-    "fallbackMermaidError": "Mermaid syntax error; switched to Source view."
+    "fallbackMermaidError": "Mermaid syntax error; switched to Source view.",
+    "inlineDefaultHtmlTitle": "Interactive Preview",
+    "inlineDefaultSvgTitle": "Vector Graphic",
+    "inlineFrameTitle": "Interactive preview: {{title}}",
+    "inlineOpenWorkbench": "Open in right workbench",
+    "inlineViewSource": "View source",
+    "inlineBackToPreview": "Back to preview",
+    "inlineCollapse": "Collapse preview",
+    "inlineExpand": "Expand preview",
+    "inlineExportSvg": "Export .svg file",
+    "inlineCopySvg": "Copy SVG code",
+    "inlineLinkedWorkbench": "Opened in right workbench",
+    "inlineFocusWorkbench": "Focus right panel",
+    "inlineRestoreHere": "Restore inline",
+    "inlineEmpty": "Nothing to preview yet",
+    "inlineResume": "Click to resume preview",
+    "inlinePausedHint": "Paused older preview to keep chat smooth",
+    "inlineScrollToLoad": "Scroll into view to load preview",
+    "inlineLoading": "Loading preview...",
+    "inlineLoadFailed": "Unable to load preview content",
+    "inlineLoadTimeout": "Preview took too long to load",
+    "inlineTooLarge": "Preview content exceeds the 2 MiB limit",
+    "inlineLightCanvas": "Use light canvas",
+    "inlineFollowTheme": "Follow app theme",
+    "inlineExpandFullView": "Expand full view ↗",
+    "inlineStreamingHint": "Preview appears when finished"
   },
   "plan": {
     "statusPending": "Pending review",

@@ -1,5 +1,5 @@
 // P0-6 ChatMessageItem & LiveTurnMessageItem (D33 two-column 32px avatar rail + group surface card + D30-5 bottom-right actions).
-import { useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   Bot,
@@ -23,6 +23,11 @@ import { iconKeyForBackendStatus } from '@/providerIcons'
 import { useAppStore } from '@/store'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { MarkdownBody } from '@/components/MarkdownBody'
+import { InlineArtifactPreviewCard } from '@/components/artifacts/InlineArtifactPreviewCard'
+import {
+  extractMarkdownInlineFingerprints,
+  extractReceiptInlineArtifacts,
+} from '@/components/artifacts/inlineArtifactPool'
 import { Icon } from '@/components/Icon'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Badge } from '@/components/ui/badge'
@@ -80,6 +85,8 @@ export interface ChatMessageItemProps {
     resolution: ToolApprovalResolution
     requiresHostReceipt: boolean
   }) => Promise<unknown>
+  onContinueTruncatedTurn?: () => void
+  continuingTruncated?: boolean
 }
 
 export function ChatMessageItem({
@@ -102,6 +109,8 @@ export function ChatMessageItem({
   onReply,
   onRetry,
   onEditAndRegenerate, onForkFromHere, workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
+  onContinueTruncatedTurn,
+  continuingTruncated = false,
 }: ChatMessageItemProps) {
   const backends = useAppStore((s) => s.backends)
   const sessions = useAppStore((s) => s.sessions)
@@ -117,7 +126,31 @@ export function ChatMessageItem({
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
   const [submittingEdit, setSubmittingEdit] = useState(false)
+  const [dedupedReceipts, setDedupedReceipts] = useState<Record<string, { fp: string; relPath: string }>>({})
   const k = entry.kind
+  const inlinePrefix = `msg-${sessionId ?? 's'}-${entry.seq}`
+  const activeWorkspace = sessionId
+    ? (snapshots[sessionId]?.summary.workspace ?? sessions.find((s) => s.session_id === sessionId)?.workspace)
+    : undefined
+  const workspaceScopeId = activeWorkspace && activeWorkspace.kind !== 'unbound' ? activeWorkspace.scope_id : null
+  const assistantText = k.kind === 'assistant_message' ? k.text : ''
+  const assistantReceipts = k.kind === 'assistant_message' ? k.tool_receipts : null
+  const sourceAFingerprints = useMemo(
+    () => (assistantText ? extractMarkdownInlineFingerprints(assistantText) : new Set<string>()),
+    [assistantText],
+  )
+  const receiptArtifacts = useMemo(
+    () => (assistantReceipts ? extractReceiptInlineArtifacts(assistantReceipts, inlinePrefix) : []),
+    [assistantReceipts, inlinePrefix],
+  )
+  const inlineMergedFileByFingerprint = useMemo(() => {
+    const out: Record<string, string> = {}
+    for (const item of Object.values(dedupedReceipts)) out[item.fp] = item.relPath
+    return out
+  }, [dedupedReceipts])
+  const handleDuplicateReceipt = useCallback((receiptId: string, fp: string, relPath: string) => {
+    setDedupedReceipts((prev) => (prev[receiptId] ? prev : { ...prev, [receiptId]: { fp, relPath } }))
+  }, [])
   const botName = (id: BotId) => bots.find((b) => b.bot_id === id)?.display_name ?? id
   const timestamp = formatMessageTime(entry.timestamp_ms)
   const highlightRing = isHighlighted
@@ -317,11 +350,25 @@ export function ChatMessageItem({
         else if (kind === 'switch_backend') document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
         else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
         else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
+        else if (kind === 'continue_truncated_turn' && onContinueTruncatedTurn && !liveTurnActive && !sessionSummary?.archived) onContinueTruncatedTurn()
       }
       const isResolvedUnknown = k.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery && !liveTurnActive
       return (
         <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
-          <StructuredErrorCard model={model} botLabel={botLabel} resolved={isResolvedUnknown} canRetryTurn={canRetryNoticeTurn} onAction={handleNoticeAction} onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined} />
+          <StructuredErrorCard
+            model={model}
+            botLabel={botLabel}
+            resolved={isResolvedUnknown}
+            canRetryTurn={canRetryNoticeTurn}
+            continuing={continuingTruncated}
+            onAction={handleNoticeAction}
+            onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
+            onContinueTruncatedTurn={
+              onContinueTruncatedTurn && !liveTurnActive && !sessionSummary?.archived
+                ? onContinueTruncatedTurn
+                : undefined
+            }
+          />
         </div>
       )
     }
@@ -433,6 +480,20 @@ export function ChatMessageItem({
             onOpenFile={onOpenFile}
             onResolveApproval={onResolveApproval}
           />
+          {receiptArtifacts.filter((art) => !dedupedReceipts[art.id]).map((art) => (
+            <InlineArtifactPreviewCard
+              key={art.id}
+              id={art.id}
+              kind={art.kind}
+              title={art.title}
+              relPath={art.relPath}
+              absPath={art.absPath}
+              sessionId={sessionId}
+              workspaceScopeId={workspaceScopeId}
+              dedupFingerprints={sourceAFingerprints}
+              onDuplicateDetected={handleDuplicateReceipt}
+            />
+          ))}
           <MessageContextMenu
             messageKey={`asst-${entry.seq}`}
             body={k.text}
@@ -441,7 +502,18 @@ export function ChatMessageItem({
             forkDisabled={liveTurnActive}
             className="msg-body max-w-none border-0 bg-transparent p-0"
           >
-            <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{displayAssistantText}</MarkdownBody>
+            <MarkdownBody
+              workspaceRootPath={workspaceRootPath}
+              onOpenFile={onOpenFile}
+              onOpenLocalPreviewFile={onOpenLocalPreviewFile}
+              allowInlineArtifactCard
+              inlineArtifactPrefix={inlinePrefix}
+              inlineSessionId={sessionId}
+              inlineWorkspaceScopeId={workspaceScopeId}
+              inlineMergedFileByFingerprint={inlineMergedFileByFingerprint}
+            >
+              {displayAssistantText}
+            </MarkdownBody>
           </MessageContextMenu>
         </div>
 
@@ -578,7 +650,15 @@ export function LiveTurnMessageItem({
           />
           {liveTurn.text ? (
             <div className="msg-body live max-w-none border-0 bg-transparent p-0" data-streaming-caret="true">
-              <MarkdownBody workspaceRootPath={workspaceRootPath} onOpenFile={onOpenFile} onOpenLocalPreviewFile={onOpenLocalPreviewFile}>{displayLiveText}</MarkdownBody>
+              <MarkdownBody
+                workspaceRootPath={workspaceRootPath}
+                onOpenFile={onOpenFile}
+                onOpenLocalPreviewFile={onOpenLocalPreviewFile}
+                allowInlineArtifactCard={false}
+                streaming
+              >
+                {displayLiveText}
+              </MarkdownBody>
             </div>
           ) : (
             <div role="status" className="inline-flex items-center gap-2 text-[12.5px] text-ink-2">

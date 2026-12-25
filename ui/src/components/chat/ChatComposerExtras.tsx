@@ -8,11 +8,13 @@ import { useTranslation } from 'react-i18next'
 import { Check, ChevronDown, Cpu, ExternalLink, Reply, Shield, ShieldAlert, ShieldCheck, Users, X } from 'lucide-react'
 import type {
   AgentBackendStatus,
+  AutonomyTier,
   Bot,
   FallbackChain,
   Group,
   GroupRoutingMode,
   ReplyReference,
+  SessionId,
 } from '@hexagon/protocol-ts'
 import { useAppStore, type GroupReplyTarget, type PermissionMode } from '@/store'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
@@ -24,23 +26,37 @@ import {
 } from '@/lib/vendorReasoning'
 import { computeUpwardPopoverStyle } from '@/components/shell/popoverPosition'
 
-const PERMISSION_MODES: { id: PermissionMode; labelKey: string; descKey: string }[] = [
-  { id: 'read_only_plan', labelKey: 'permission.readOnly', descKey: 'permission.readOnlyDesc' },
-  { id: 'controlled_approval', labelKey: 'permission.controlled', descKey: 'permission.controlledDesc' },
-  { id: 'workspace_auto', labelKey: 'permission.workspaceAuto', descKey: 'permission.workspaceAutoDesc' },
-  { id: 'full_autonomy', labelKey: 'permission.fullAutonomy', descKey: 'permission.fullAutonomyDesc' },
+const PERMISSION_MODES: { id: PermissionMode; level: 'L0' | 'L1' | 'L2' | 'L3'; rank: number; labelKey: string; descKey: string }[] = [
+  { id: 'read_only_plan', level: 'L0', rank: 0, labelKey: 'permission.readOnly', descKey: 'permission.readOnlyDesc' },
+  { id: 'controlled_approval', level: 'L1', rank: 1, labelKey: 'permission.controlled', descKey: 'permission.controlledDesc' },
+  { id: 'workspace_auto', level: 'L2', rank: 2, labelKey: 'permission.workspaceAuto', descKey: 'permission.workspaceAutoDesc' },
+  { id: 'full_autonomy', level: 'L3', rank: 3, labelKey: 'permission.fullAutonomy', descKey: 'permission.fullAutonomyDesc' },
 ]
+
+const AUTONOMY_TIER_RANK: Record<AutonomyTier, number> = { l0: 0, l1: 1, l2: 2, l3: 3 }
+
+function modeMeta(mode: PermissionMode) {
+  return PERMISSION_MODES.find((m) => m.id === mode) ?? PERMISSION_MODES[1]
+}
 
 export function PermissionShieldControl({
   mode,
   readOnlyBot = false,
+  sessionId,
   onChange,
 }: {
   mode: PermissionMode
   readOnlyBot?: boolean
+  sessionId?: SessionId | null
   onChange: (mode: PermissionMode) => void
 }) {
   const { t } = useTranslation()
+  const globalCeiling: AutonomyTier = useAppStore((s) => s.appSettings.default_autonomy_tier ?? 'l1')
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const sessions = useAppStore((s) => s.sessions)
+  const archivedSessions = useAppStore((s) => s.archivedSessions)
+  const snapshots = useAppStore((s) => s.snapshots)
+  const permissionModeBySession = useAppStore((s) => s.permissionModeBySession)
   const [open, setOpen] = useState(false)
   const [prevReadOnlyBot, setPrevReadOnlyBot] = useState(readOnlyBot)
   if (prevReadOnlyBot !== readOnlyBot) {
@@ -95,15 +111,44 @@ export function PermissionShieldControl({
     )
   }
 
-  const isCaution = mode === 'full_autonomy'
-  const permissionLevel =
-    mode === 'read_only_plan'
-      ? 'L0'
-      : mode === 'controlled_approval'
-        ? 'L1'
-        : mode === 'workspace_auto'
-          ? 'L2'
-          : 'L3'
+  const requestedMeta = modeMeta(mode)
+  const ceilingRank = AUTONOMY_TIER_RANK[globalCeiling]
+  // N5: Walk `parent_session_id` ancestor chain (cycle-guarded) to match backend `resolve_effective`.
+  const resolvedSessionId = sessionId !== undefined ? sessionId : activeSessionId
+  let ancestorRank = 3
+  if (resolvedSessionId) {
+    const findSummary = (sid: SessionId) =>
+      snapshots[sid]?.summary ??
+      sessions.find((x) => x.session_id === sid) ??
+      archivedSessions.find((x) => x.session_id === sid)
+    const visited = new Set<string>([resolvedSessionId])
+    let curParent = findSummary(resolvedSessionId)?.parent_session_id ?? null
+    while (curParent && !visited.has(curParent)) {
+      visited.add(curParent)
+      const parentSummary = findSummary(curParent)
+      const parentMode = parentSummary?.permission_mode ?? permissionModeBySession[curParent]
+      if (parentMode) {
+        ancestorRank = Math.min(ancestorRank, modeMeta(parentMode).rank)
+      }
+      curParent = parentSummary?.parent_session_id ?? null
+    }
+  }
+  const effectiveCeilingRank = Math.min(ceilingRank, ancestorRank)
+  const effectiveRank = Math.min(requestedMeta.rank, effectiveCeilingRank)
+  const effectiveMeta = PERMISSION_MODES[effectiveRank] ?? PERMISSION_MODES[1]
+  const effectiveMode = effectiveMeta.id
+  const isClampedByCeiling = effectiveRank < requestedMeta.rank
+  const isCaution = effectiveMode === 'full_autonomy'
+  const effectiveLabel = t(effectiveMeta.labelKey)
+  const requestedLabel = t(requestedMeta.labelKey)
+  const ceilingLevel = (PERMISSION_MODES[effectiveCeilingRank]?.level ?? globalCeiling.toUpperCase())
+  const shieldTooltip = isClampedByCeiling
+    ? t('permission.clampedTooltip', {
+        effective: effectiveLabel,
+        requested: requestedLabel,
+        ceiling: ceilingLevel,
+      })
+    : effectiveLabel
 
   return (
     <div className="relative">
@@ -111,14 +156,16 @@ export function PermissionShieldControl({
         ref={triggerRef}
         type="button"
         data-permission-shield-btn
-        data-permission-level={permissionLevel}
+        data-permission-level={effectiveMeta.level}
+        data-permission-session-level={requestedMeta.level}
+        data-permission-clamped={isClampedByCeiling ? 'true' : undefined}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={t('permission.title')}
-        title={t(`permission.${mode === 'read_only_plan' ? 'readOnly' : mode === 'controlled_approval' ? 'controlled' : mode === 'workspace_auto' ? 'workspaceAuto' : 'fullAutonomy'}`)}
+        aria-label={isClampedByCeiling ? shieldTooltip : t('permission.title')}
+        title={shieldTooltip}
         onClick={() => setOpen((v) => !v)}
         className={[
-          'hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+          'hx-focus relative inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] transition-colors',
           isCaution
             ? 'bg-red-tint text-red-ink ring-1 ring-line-soft'
             : open
@@ -128,10 +175,17 @@ export function PermissionShieldControl({
       >
         {isCaution ? (
           <ShieldAlert className="size-3.5" />
-        ) : mode === 'controlled_approval' ? (
+        ) : effectiveMode === 'controlled_approval' ? (
           <ShieldCheck className="size-3.5" />
         ) : (
           <Shield className="size-3.5" />
+        )}
+        {isClampedByCeiling && (
+          <span
+            data-permission-clamped-dot
+            aria-hidden="true"
+            className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-orange"
+          />
         )}
       </button>
 
@@ -147,9 +201,22 @@ export function PermissionShieldControl({
             className="hx-reveal z-[80] max-h-[calc(100vh-24px)] overflow-y-auto rounded-[var(--r-card)] bg-surface p-1.5 shadow-[var(--shadow-overlay)] ring-1 ring-line"
           >
             <div className="px-2 py-1 text-[10.5px] font-semibold text-ink-3">{t('permission.title')}</div>
+            {isClampedByCeiling && (
+              <div
+                data-permission-clamp-notice
+                className="mx-1 mb-1 rounded-[7px] bg-inset px-2 py-1.5 text-[11px] leading-snug text-ink-2 ring-1 ring-line-soft"
+              >
+                {t('permission.clampedBanner', {
+                  effective: effectiveLabel,
+                  requested: requestedLabel,
+                  ceiling: ceilingLevel,
+                })}
+              </div>
+            )}
             {PERMISSION_MODES.map((opt) => {
-              const selected = mode === opt.id
+              const selected = effectiveMode === opt.id
               const isDanger = opt.id === 'full_autonomy'
+              const aboveGlobal = opt.rank > ceilingRank && opt.rank >= 2
               return (
                 <button
                   key={opt.id}
@@ -171,8 +238,15 @@ export function PermissionShieldControl({
                   ].join(' ')}
                 >
                   <div className="min-w-0">
-                    <div className={['text-[12px] font-medium', isDanger ? 'text-red-ink' : ''].join(' ')}>
-                      {t(opt.labelKey)}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={['text-[12px] font-medium', isDanger ? 'text-red-ink' : ''].join(' ')}>
+                        {t(opt.labelKey)}
+                      </span>
+                      {aboveGlobal && (
+                        <span className="rounded bg-inset px-1 py-0.5 text-[10px] text-ink-3 ring-1 ring-line-soft">
+                          {t('permission.requiresGlobalRaise')}
+                        </span>
+                      )}
                     </div>
                     <div className="text-[10.5px] text-ink-3">{t(opt.descKey)}</div>
                   </div>

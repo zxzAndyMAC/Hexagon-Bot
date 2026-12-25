@@ -140,6 +140,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const [highlightedCallId, setHighlightedCallId] = useState<string | null>(null)
   const [highlightedNotice, setHighlightedNotice] = useState<{ sessionId: string; seq: number } | null>(null)
   const [sendSeq, setSendSeq] = useState(0)
+  const [continuingTruncated, setContinuingTruncated] = useState(false)
+  const continuingTruncatedRef = useRef(false)
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const backendSelectSeqRef = useRef(0)
   const lastHandledInspectSeqRef = useRef(unknownSideEffectInspectReq?.seq ?? 0)
@@ -301,12 +303,13 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         ? highlightedMessageSeq.seq
         : null
 
-  const { scrollRef, showScrollButton, hasNewContent, onScroll, onWheel, scrollToBottom, pinToBottom, cancelPin } =
+  const { scrollRef, isAtBottom, showScrollButton, hasNewContent, onScroll, onWheel, scrollToBottom, pinToBottom, cancelPin } =
     useStickToBottom(
       [
         activeSessionId,
         sendSeq,
         entries.length,
+        Boolean(liveTurn),
         liveTurn?.text.length ?? 0,
         liveTurn?.reasoning.length ?? 0,
         liveTurn?.tool_receipts.length ?? 0,
@@ -463,6 +466,18 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     pinToBottom()
   }
 
+  const handleContinueTruncatedTurn = async () => {
+    if (!activeSessionId || liveTurn || isSessionArchived || continuingTruncatedRef.current) return
+    continuingTruncatedRef.current = true
+    setContinuingTruncated(true)
+    try {
+      await handleSend(t('chat.structuredErrors.continueTruncatedPrompt'))
+    } finally {
+      continuingTruncatedRef.current = false
+      setContinuingTruncated(false)
+    }
+  }
+
   const handleDropFolder = async (e: React.DragEvent) => {
     e.preventDefault()
     dragCounterRef.current = 0
@@ -600,6 +615,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       case 'retry_last_turn':
         if (activeSessionId && canRetryLastTurn) void retryLastTurn(activeSessionId)
         else void handleSend()
+        break
+      case 'continue_truncated_turn':
+        void handleContinueTruncatedTurn()
         break
     }
   }
@@ -887,6 +905,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   workspaceRootPath={workspaceRootPath}
                   onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
+                  onContinueTruncatedTurn={() => void handleContinueTruncatedTurn()}
+                  continuingTruncated={continuingTruncated}
+                  hostIsAtBottom={isAtBottom}
                 />
               )}
 
@@ -944,11 +965,17 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                         !isSessionArchived,
                     )}
                     retrying={sessionDeepOpPending === `retry:${activeSessionId}`}
+                    continuing={continuingTruncated}
                     onAction={handleStructuredErrorAction}
                     onRetryTurn={
                       activeSessionId ? () => void retryLastTurn(activeSessionId) : undefined
                     }
                     onResendDraft={() => void handleSend()}
+                    onContinueTruncatedTurn={
+                      activeSessionId && !liveTurn && !isSessionArchived
+                        ? () => void handleContinueTruncatedTurn()
+                        : undefined
+                    }
                   />
                 </div>
               )}

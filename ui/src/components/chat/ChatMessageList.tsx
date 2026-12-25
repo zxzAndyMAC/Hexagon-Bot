@@ -17,6 +17,7 @@ import type {
   ToolReceiptSummary,
 } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
+import { clearUnclampedForwardHeight, syncScrollBottomOnLayout } from '@/hooks/useStickToBottom'
 import { ChatMessageItem, LiveTurnMessageItem } from './ChatMessageItem'
 
 export interface LiveTurnViewModel {
@@ -97,12 +98,9 @@ function speakerKeyForEntry(entry: TimelineEntry): string | null {
   return null
 }
 
-function advanceScrollElementToBottom(el: HTMLElement | undefined) {
-  if (!el) return
-  const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight)
-  if (maxScrollTop - el.scrollTop > 1) {
-    el.scrollTop = el.scrollHeight
-  }
+function advanceScrollElementToBottom(el: HTMLElement | undefined, followBottom = true): boolean {
+  if (!el) return false
+  return syncScrollBottomOnLayout(el, followBottom) !== 'noop'
 }
 
 function findScrollParent(node: HTMLElement | null): HTMLElement | undefined {
@@ -139,6 +137,9 @@ export function ChatMessageList({
   onOpenFile,
   onOpenLocalPreviewFile,
   onResolveApproval,
+  onContinueTruncatedTurn,
+  continuingTruncated = false,
+  hostIsAtBottom,
 }: {
   entries: TimelineEntry[]
   liveTurn?: LiveTurnViewModel
@@ -164,6 +165,9 @@ export function ChatMessageList({
     resolution: ToolApprovalResolution
     requiresHostReceipt: boolean
   }) => Promise<unknown>
+  onContinueTruncatedTurn?: () => void
+  continuingTruncated?: boolean
+  hostIsAtBottom?: boolean
 }) {
   const { t } = useTranslation()
   const listRef = useRef<HTMLDivElement | null>(null)
@@ -172,7 +176,11 @@ export function ChatMessageList({
   const isAtBottomRef = useRef(true)
   const userScrolledUpRef = useRef(false)
   const prevScrollTopRef = useRef(0)
+  const programmaticClampTopRef = useRef<number | null>(null)
+  const hostIsAtBottomRef = useRef<boolean | undefined>(hostIsAtBottom)
   const prevSessionIdRef = useRef<SessionId | null>(sessionId)
+  const prevHadLiveTurnRef = useRef(false)
+  const clampRafRef = useRef<number | null>(null)
   const [scrollHost, setScrollHost] = useState<{ resolved: boolean; el: HTMLElement | undefined }>({
     resolved: false,
     el: undefined,
@@ -207,12 +215,25 @@ export function ChatMessageList({
   const liveTurnReasoning = visibleLiveTurn?.reasoning
   const liveTurnReceiptsLen = visibleLiveTurn?.tool_receipts.length ?? 0
 
+  useLayoutEffect(() => {
+    hostIsAtBottomRef.current = hostIsAtBottom
+  }, [hostIsAtBottom])
+
   // Standalone scroll containers (e.g. SplitChatPane without ChatView's useStickToBottom) track
   // at-bottom state directly with directional upward-wheel protection and zero smooth-scroll loops.
   useEffect(() => {
     if (!scrollParent || hostProvidesScrollPill) return
     prevScrollTopRef.current = scrollParent.scrollTop
     const syncAtBottom = () => {
+      if (programmaticClampTopRef.current !== null) {
+        const clampedTop = programmaticClampTopRef.current
+        programmaticClampTopRef.current = null
+        if (userScrolledUpRef.current && Math.abs(scrollParent.scrollTop - clampedTop) <= 1) {
+          prevScrollTopRef.current = scrollParent.scrollTop
+          return
+        }
+      }
+      clearUnclampedForwardHeight(scrollParent)
       const distance = scrollParent.scrollHeight - scrollParent.scrollTop - scrollParent.clientHeight
       if (userScrolledUpRef.current) {
         const scrolledDownToBottom =
@@ -237,6 +258,8 @@ export function ChatMessageList({
       prevScrollTopRef.current = scrollParent.scrollTop
     }
     const handleWheel = (e: WheelEvent) => {
+      programmaticClampTopRef.current = null
+      clearUnclampedForwardHeight(scrollParent)
       if (e.deltaY < 0 && scrollParent.scrollHeight > scrollParent.clientHeight + 1) {
         prevScrollTopRef.current = scrollParent.scrollTop
         userScrolledUpRef.current = true
@@ -244,32 +267,124 @@ export function ChatMessageList({
         setIsAtBottom(false)
       }
     }
+    const clearProgrammatic = () => {
+      programmaticClampTopRef.current = null
+      clearUnclampedForwardHeight(scrollParent)
+    }
     syncAtBottom()
     scrollParent.addEventListener('scroll', syncAtBottom, { passive: true })
     scrollParent.addEventListener('wheel', handleWheel, { passive: true })
+    scrollParent.addEventListener('pointerdown', clearProgrammatic, { passive: true })
+    scrollParent.addEventListener('touchstart', clearProgrammatic, { passive: true })
+    scrollParent.addEventListener('keydown', clearProgrammatic, { passive: true })
     return () => {
       scrollParent.removeEventListener('scroll', syncAtBottom)
       scrollParent.removeEventListener('wheel', handleWheel)
+      scrollParent.removeEventListener('pointerdown', clearProgrammatic)
+      scrollParent.removeEventListener('touchstart', clearProgrammatic)
+      scrollParent.removeEventListener('keydown', clearProgrammatic)
     }
   }, [scrollParent, hostProvidesScrollPill])
+
+  useEffect(
+    () => () => {
+      if (clampRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(clampRafRef.current)
+        clampRafRef.current = null
+      }
+    },
+    [],
+  )
 
   useLayoutEffect(() => {
     const sessionChanged = !Object.is(prevSessionIdRef.current, sessionId)
     prevSessionIdRef.current = sessionId
+    const prevHadLiveTurn = prevHadLiveTurnRef.current
+    prevHadLiveTurnRef.current = hasLiveTurn
     if (sessionChanged) {
+      programmaticClampTopRef.current = null
       userScrolledUpRef.current = false
       isAtBottomRef.current = true
       setIsAtBottom(true)
     }
-    if (hostProvidesScrollPill || !isAtBottomRef.current) return
-    advanceScrollElementToBottom(scrollParentRef.current)
-    if (scrollParentRef.current) {
-      prevScrollTopRef.current = scrollParentRef.current.scrollTop
+
+    const scroller = scrollParentRef.current
+    const liveTurnCollapsed = prevHadLiveTurn && !hasLiveTurn
+    if (isVirtualized && liveTurnCollapsed) {
+      // B1 (INV-V38-D10 Rule 3): When ChatView owns scrolling, derive follow strictly from
+      // authoritative `hostIsAtBottom` (never from unmaintained local refs).
+      const follow = hostProvidesScrollPill
+        ? hostIsAtBottom === true
+        : isAtBottomRef.current && !userScrolledUpRef.current
+      if (follow && entries.length > 0) {
+        virtuosoRef.current?.scrollToIndex({
+          index: entries.length - 1,
+          align: 'end',
+          behavior: 'auto',
+        })
+      }
+      if (scroller) {
+        const outcome = syncScrollBottomOnLayout(scroller, follow)
+        if (outcome === 'clamped') {
+          if (!hostProvidesScrollPill && userScrolledUpRef.current) {
+            programmaticClampTopRef.current = scroller.scrollTop
+          }
+          if (typeof requestAnimationFrame === 'function') {
+            if (clampRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+              cancelAnimationFrame(clampRafRef.current)
+            }
+            clampRafRef.current = requestAnimationFrame(() => {
+              clampRafRef.current = null
+              const cur = scrollParentRef.current
+              if (!cur) return
+              clearUnclampedForwardHeight(cur)
+              const rafFollow = hostProvidesScrollPill
+                ? hostIsAtBottomRef.current === true
+                : isAtBottomRef.current && !userScrolledUpRef.current
+              const rafOutcome = syncScrollBottomOnLayout(cur, rafFollow)
+              if (rafOutcome === 'clamped' && !hostProvidesScrollPill && userScrolledUpRef.current) {
+                programmaticClampTopRef.current = cur.scrollTop
+              }
+            })
+          }
+        }
+        if (outcome !== 'noop') prevScrollTopRef.current = scroller.scrollTop
+      }
+      return
+    }
+
+    if (hostProvidesScrollPill) return
+    if (!scroller) return
+    const follow = isAtBottomRef.current && !userScrolledUpRef.current
+    const outcome = syncScrollBottomOnLayout(scroller, follow)
+    if (outcome === 'clamped') {
+      if (userScrolledUpRef.current) programmaticClampTopRef.current = scroller.scrollTop
+      if (typeof requestAnimationFrame === 'function') {
+        if (clampRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(clampRafRef.current)
+        }
+        clampRafRef.current = requestAnimationFrame(() => {
+          clampRafRef.current = null
+          const cur = scrollParentRef.current
+          if (!cur) return
+          clearUnclampedForwardHeight(cur)
+          const rafOutcome = syncScrollBottomOnLayout(cur, isAtBottomRef.current && !userScrolledUpRef.current)
+          if (rafOutcome === 'clamped' && userScrolledUpRef.current) {
+            programmaticClampTopRef.current = cur.scrollTop
+          }
+          if (rafOutcome !== 'noop') prevScrollTopRef.current = cur.scrollTop
+        })
+      }
+    }
+    if (outcome !== 'noop') {
+      prevScrollTopRef.current = scroller.scrollTop
     }
   }, [
     sessionId,
     hostProvidesScrollPill,
+    hostIsAtBottom,
     scrollParent,
+    isVirtualized,
     entries.length,
     hasLiveTurn,
     liveTurnText,
@@ -377,6 +492,8 @@ export function ChatMessageList({
             onOpenFile={onOpenFile}
             onOpenLocalPreviewFile={onOpenLocalPreviewFile}
             onResolveApproval={onResolveApproval}
+            onContinueTruncatedTurn={onContinueTruncatedTurn}
+            continuingTruncated={continuingTruncated}
           />
         </div>
       )
@@ -403,6 +520,8 @@ export function ChatMessageList({
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
+      onContinueTruncatedTurn,
+      continuingTruncated,
     ],
   )
 

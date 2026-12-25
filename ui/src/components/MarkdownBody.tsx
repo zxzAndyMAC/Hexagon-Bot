@@ -16,12 +16,20 @@ import { useTranslation } from 'react-i18next'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { FileCode2 } from 'lucide-react'
+import type { SessionId, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { Icon } from '@/components/Icon'
 import { normalizeCodeLang, tokenizeCode } from '@/lib/codeHighlight'
 import { normalizeProtocolError } from '@/transport/client'
 import { useAppStore } from '@/store'
 import type { ArtifactKind } from '@/stores/artifactsSlice'
+import { InlineArtifactPreviewCard } from '@/components/artifacts/InlineArtifactPreviewCard'
+import {
+  INLINE_ARTIFACT_MAX_BYTES,
+  inlineContentFingerprint,
+} from '@/components/artifacts/inlineArtifactPool'
+
+const inlineUtf8Encoder = new TextEncoder()
 
 function detectPreviewableArtifactKind(rawLang?: string, code?: string): ArtifactKind | null {
   const lower = (rawLang ?? '').trim().toLowerCase()
@@ -30,7 +38,7 @@ function detectPreviewableArtifactKind(rawLang?: string, code?: string): Artifac
   if (lower === 'mermaid') return 'mermaid'
   if (lower === 'csv') return 'csv'
   if (lower === 'markdown' || lower === 'md') return 'markdown'
-  if (!lower && code && /^\s*<svg[\s>]/i.test(code)) return 'svg'
+  if ((!lower || lower === 'xml') && code && /^\s*<svg[\s>]/i.test(code)) return 'svg'
   return null
 }
 
@@ -38,10 +46,12 @@ export function CodeBlock({
   code,
   lang,
   allowArtifactPreview = true,
+  streamingPreviewHint = false,
 }: {
   code: string
   lang?: string
   allowArtifactPreview?: boolean
+  streamingPreviewHint?: boolean
 }) {
   const { t } = useTranslation()
   const normalized = normalizeCodeLang(lang)
@@ -78,25 +88,31 @@ export function CodeBlock({
           {displayLang}
         </span>
         <div className="inline-flex items-center gap-1">
-          {artifactKind && (
-            <button
-              type="button"
-              data-code-preview-artifact={artifactKind}
-              onClick={() =>
-                useAppStore.getState().openArtifactPreview({
-                  title: `${displayLang} ${t('artifacts.artifactWord')}`,
-                  kind: artifactKind,
-                  content: cleanCode,
-                  sourceLanguage: normalized ?? lang,
-                })
-              }
-              aria-label={t('artifacts.openInPreview')}
-              title={t('artifacts.openInPreview')}
-              className="icon-btn code-copy hx-focus inline-flex items-center gap-1"
-            >
-              <FileCode2 className="size-3" />
-              <span>{t('artifacts.modePreview')}</span>
-            </button>
+          {streamingPreviewHint ? (
+            <span data-inline-streaming-hint className="px-1.5 text-[11px] text-ink-3">
+              {t('artifacts.inlineStreamingHint')}
+            </span>
+          ) : (
+            artifactKind && (
+              <button
+                type="button"
+                data-code-preview-artifact={artifactKind}
+                onClick={() =>
+                  useAppStore.getState().openArtifactPreview({
+                    title: `${displayLang} ${t('artifacts.artifactWord')}`,
+                    kind: artifactKind,
+                    content: cleanCode,
+                    sourceLanguage: normalized ?? lang,
+                  })
+                }
+                aria-label={t('artifacts.openInPreview')}
+                title={t('artifacts.openInPreview')}
+                className="icon-btn code-copy hx-focus inline-flex items-center gap-1"
+              >
+                <FileCode2 className="size-3" />
+                <span>{t('artifacts.modePreview')}</span>
+              </button>
+            )
           )}
           <button
             type="button"
@@ -397,10 +413,26 @@ function buildMarkdownComponents(opts: {
   workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
+  allowInlineArtifactCard?: boolean
+  streaming?: boolean
+  inlineArtifactPrefix?: string
+  inlineSessionId?: SessionId | null
+  inlineWorkspaceScopeId?: WorkspaceScopeId | null
+  inlineMergedFileByFingerprint?: Record<string, string>
 }): Components {
-  const { workspaceRootPath, onOpenFile, onOpenLocalPreviewFile } = opts
+  const {
+    workspaceRootPath,
+    onOpenFile,
+    onOpenLocalPreviewFile,
+    allowInlineArtifactCard = false,
+    streaming = false,
+    inlineArtifactPrefix = 'md',
+    inlineSessionId = null,
+    inlineWorkspaceScopeId = null,
+    inlineMergedFileByFingerprint,
+  } = opts
   return {
-    pre: ({ children }: { children?: ReactNode }) => {
+    pre: ({ node, children }: { node?: { position?: { start?: { offset?: number; line?: number; column?: number } } }; children?: ReactNode }) => {
       const child = (Array.isArray(children) ? children[0] : children) as
         | ReactElement<{ className?: string; children?: ReactNode }>
         | undefined
@@ -408,7 +440,43 @@ function buildMarkdownComponents(opts: {
         const match = /language-([^\s]+)/.exec(child.props.className ?? '')
         const raw = child.props.children
         const text = Array.isArray(raw) ? raw.join('') : String(raw ?? '')
-        return <CodeBlock code={text} lang={match?.[1]} />
+        const lang = match?.[1]
+        const cleanCode = text.replace(/\n$/, '')
+        const kind = detectPreviewableArtifactKind(lang, cleanCode)
+        const isInlineKind = kind === 'html' || kind === 'svg'
+        if (
+          allowInlineArtifactCard &&
+          !streaming &&
+          isInlineKind &&
+          inlineUtf8Encoder.encode(cleanCode).byteLength <= INLINE_ARTIFACT_MAX_BYTES
+        ) {
+          const fp = inlineContentFingerprint(kind, cleanCode)
+          const start = node?.position?.start
+          const posKey =
+            start?.offset !== undefined
+              ? String(start.offset)
+              : start?.line !== undefined
+                ? `${start.line}:${start.column ?? 0}`
+                : '0'
+          return (
+            <InlineArtifactPreviewCard
+              id={`${inlineArtifactPrefix}:${posKey}:${fp}`}
+              kind={kind}
+              content={cleanCode}
+              sourceLanguage={lang ?? kind}
+              sessionId={inlineSessionId}
+              workspaceScopeId={inlineWorkspaceScopeId}
+              mergedFilePath={inlineMergedFileByFingerprint?.[fp] ?? null}
+            />
+          )
+        }
+        return (
+          <CodeBlock
+            code={text}
+            lang={lang}
+            streamingPreviewHint={Boolean(streaming && isInlineKind)}
+          />
+        )
       }
       return <pre>{children}</pre>
     },
@@ -552,6 +620,12 @@ export const MarkdownBody = memo(function MarkdownBody({
   workspaceRootPath,
   onOpenFile,
   onOpenLocalPreviewFile,
+  allowInlineArtifactCard = false,
+  streaming = false,
+  inlineArtifactPrefix,
+  inlineSessionId,
+  inlineWorkspaceScopeId,
+  inlineMergedFileByFingerprint,
 }: {
   children: string
   preserveLineBreaks?: boolean
@@ -559,11 +633,38 @@ export const MarkdownBody = memo(function MarkdownBody({
   workspaceRootPath?: string | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
+  allowInlineArtifactCard?: boolean
+  streaming?: boolean
+  inlineArtifactPrefix?: string
+  inlineSessionId?: SessionId | null
+  inlineWorkspaceScopeId?: WorkspaceScopeId | null
+  inlineMergedFileByFingerprint?: Record<string, string>
 }) {
   const plugins = preserveLineBreaks ? REMARK_PLUGINS_SOFT_BREAKS : REMARK_PLUGINS_DEFAULT
   const components = useMemo(
-    () => buildMarkdownComponents({ workspaceRootPath, onOpenFile, onOpenLocalPreviewFile }),
-    [workspaceRootPath, onOpenFile, onOpenLocalPreviewFile],
+    () =>
+      buildMarkdownComponents({
+        workspaceRootPath,
+        onOpenFile,
+        onOpenLocalPreviewFile,
+        allowInlineArtifactCard,
+        streaming,
+        inlineArtifactPrefix,
+        inlineSessionId,
+        inlineWorkspaceScopeId,
+        inlineMergedFileByFingerprint,
+      }),
+    [
+      workspaceRootPath,
+      onOpenFile,
+      onOpenLocalPreviewFile,
+      allowInlineArtifactCard,
+      streaming,
+      inlineArtifactPrefix,
+      inlineSessionId,
+      inlineWorkspaceScopeId,
+      inlineMergedFileByFingerprint,
+    ],
   )
   const content = (
     <ReactMarkdown

@@ -16,15 +16,17 @@ export interface StructuredErrorCardProps {
   canRetryTurn?: boolean
   canResendDraft?: boolean
   retrying?: boolean
+  continuing?: boolean
   onAction: (kind: StructuredErrorActionKind, turnId?: string) => void
   onRetryTurn?: () => void
   onResendDraft?: () => void
+  onContinueTruncatedTurn?: () => void
   className?: string
 }
 
 export function StructuredErrorCard({
   model, slotName = 'structured-error-card', botLabel = null, resolved = false, canRetryTurn = false, canResendDraft = false,
-  retrying = false, onAction, onRetryTurn, onResendDraft, className,
+  retrying = false, continuing = false, onAction, onRetryTurn, onResendDraft, onContinueTruncatedTurn, className,
 }: StructuredErrorCardProps) {
   const { t } = useTranslation()
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -52,9 +54,13 @@ export function StructuredErrorCard({
   const effectivePrimary =
     resolved && model.primaryAction?.kind === 'inspect_unknown_side_effect' ? null : model.primaryAction
   const primaryIsRetry = effectivePrimary?.kind === 'retry_last_turn'
-  const showPrimary = effectivePrimary != null && (!primaryIsRetry || canRetryTurn || canResendDraft)
-  const showExtraTurnRetry = canRetryTurn && !primaryIsRetry && Boolean(onRetryTurn)
-  const showExtraDraftRetry = !canRetryTurn && canResendDraft && !primaryIsRetry && Boolean(onResendDraft)
+  const primaryIsContinueTruncated = effectivePrimary?.kind === 'continue_truncated_turn'
+  const showPrimary =
+    effectivePrimary != null &&
+    (!primaryIsRetry || canRetryTurn || canResendDraft) &&
+    (!primaryIsContinueTruncated || Boolean(onContinueTruncatedTurn))
+  const showExtraTurnRetry = canRetryTurn && !primaryIsRetry && !primaryIsContinueTruncated && Boolean(onRetryTurn)
+  const showExtraDraftRetry = !canRetryTurn && canResendDraft && !primaryIsRetry && !primaryIsContinueTruncated && Boolean(onResendDraft)
   const showActions = showPrimary || model.secondaryAction != null || showExtraTurnRetry || showExtraDraftRetry
 
   return (
@@ -107,14 +113,19 @@ export function StructuredErrorCard({
             <Button
               size="xs"
               variant="primary"
-              loading={primaryIsRetry ? retrying : false}
+              loading={primaryIsRetry ? retrying : primaryIsContinueTruncated ? continuing : false}
+              disabled={primaryIsContinueTruncated && continuing}
               data-error-primary-action={effectivePrimary.kind}
               data-retry-last-turn-btn={primaryIsRetry && canRetryTurn ? '' : undefined}
+              data-continue-truncated-btn={primaryIsContinueTruncated ? '' : undefined}
               data-inspect-unknown-btn={effectivePrimary.kind === 'inspect_unknown_side_effect' ? '' : undefined}
               onClick={() => {
                 if (primaryIsRetry) {
                   if (canRetryTurn && onRetryTurn) onRetryTurn()
                   else if (canResendDraft && onResendDraft) onResendDraft()
+                } else if (primaryIsContinueTruncated) {
+                  if (onContinueTruncatedTurn) onContinueTruncatedTurn()
+                  else onAction(effectivePrimary.kind, effectivePrimary.turnId)
                 } else {
                   onAction(effectivePrimary.kind, effectivePrimary.turnId)
                 }
