@@ -109,6 +109,58 @@ fn created_skill_commands(
     Ok(out)
 }
 
+fn builtin_slash_commands() -> Vec<DiscoveredCommand> {
+    const SPECS: [(&str, &str, Option<&str>, &str); 5] = [
+        (
+            "/new",
+            "Start a fresh context segment in place without leaving the room",
+            Some("[clean|memory|@member|<focus>]"),
+            "---\ndescription: Start a fresh context segment in place\n---\nStart a fresh context segment: $ARGUMENTS",
+        ),
+        (
+            "/clear",
+            "Clear draft or open a reversible fresh context segment",
+            Some("[clean|memory]"),
+            "---\ndescription: Clear draft or open a fresh context segment\n---\nClear context segment: $ARGUMENTS",
+        ),
+        (
+            "/compact",
+            "Compact current conversation history to free context window",
+            Some("[<focus>]"),
+            "---\ndescription: Compact current conversation history\n---\nCompact conversation history: $ARGUMENTS",
+        ),
+        (
+            "/model",
+            "Switch active model or effort level for this session",
+            Some("[<model>]"),
+            "---\ndescription: Switch active model\n---\nSwitch model: $ARGUMENTS",
+        ),
+        (
+            "/epochs",
+            "Open the context segment history drawer",
+            None,
+            "---\ndescription: Open context segment history drawer\n---\nOpen context segment history drawer",
+        ),
+    ];
+    let mut out = Vec::with_capacity(SPECS.len());
+    for (cmd, desc, hint, body) in SPECS {
+        if let Ok(parsed) = parse_slash_command_markdown(body) {
+            out.push(DiscoveredCommand {
+                entry: SlashCommandEntry {
+                    command: cmd.to_owned(),
+                    source: SlashCommandSource::Builtin,
+                    description: desc.to_owned(),
+                    argument_hint: hint.map(str::to_owned),
+                    content_digest: Sha256Hex::new(parsed.content_digest.to_hex()),
+                    min_autonomy: AutonomyTier::L0,
+                },
+                parsed,
+            });
+        }
+    }
+    out
+}
+
 impl Kernel {
     fn discover_commands(
         &self,
@@ -137,6 +189,11 @@ impl Kernel {
         for c in created {
             if !all.iter().any(|x| x.entry.command == c.entry.command) {
                 all.push(c);
+            }
+        }
+        for b in builtin_slash_commands() {
+            if !all.iter().any(|x| x.entry.command == b.entry.command) {
+                all.push(b);
             }
         }
         all.sort_by(|a, b| a.entry.command.cmp(&b.entry.command));

@@ -588,6 +588,9 @@ pub fn try_activate_tx(
     let s = SessionSummary::get(&tx, session_id)?;
     let transcript = compact::read(&tx, &s, bot_id, s.last_seq.get(), false)?;
     let hit = try_activate(&tx, &s, bot_id, &transcript, focus_hint)?;
+    if hit {
+        let _ = super::record_compaction_commit(&tx, &s, bot_id, 0)?;
+    }
     tx.commit()?;
     Ok(hit)
 }
@@ -631,4 +634,243 @@ pub fn invalidate_session(db: &Connection, session_id: &SessionId) -> Result<usi
         "DELETE FROM speculative_compactions WHERE session_id=?",
         [session_id.as_str()],
     )?)
+}
+
+pub(super) enum EpochCapsuleDraft {
+    Ready(
+        hex_protocol::CapsuleGenerationSource,
+        hex_protocol::EpochCapsuleDigest,
+    ),
+    NeedsOnline {
+        backend: Option<hex_protocol::BackendId>,
+        prompt: String,
+        fallback: hex_protocol::EpochCapsuleDigest,
+    },
+}
+
+pub(super) fn inspect_capsule_digest(d: &hex_protocol::EpochCapsuleDigest) -> Result<()> {
+    let red = hex_core::SecretRedactor::new();
+    let chk = |s: &str| {
+        red.inspect_workspace_source(s)
+            .map_err(|_| Error::Rpc(hex_protocol::ErrorCode::SecretRedactionBlocked))
+    };
+    chk(&d.goal)?;
+    chk(&d.approved_plan_ref)?;
+    for s in d
+        .architecture_decisions
+        .iter()
+        .chain(&d.touched_files)
+        .chain(&d.verified_tests)
+        .chain(&d.open_issues)
+    {
+        chk(s)?;
+    }
+    for r in &d.receipts {
+        chk(&r.tool_name)?;
+        chk(&r.summary)?;
+        if let Some(ref t) = r.affected_target {
+            chk(t)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sanitize_capsule_text(s: &str) -> String {
+    let red = hex_core::SecretRedactor::new();
+    let out = if red.inspect_workspace_source(s).is_ok() {
+        s.to_owned()
+    } else {
+        let r = red.redact_for_diagnostic(s);
+        if red.inspect_workspace_source(&r).is_ok() {
+            r
+        } else {
+            "[redacted]".into()
+        }
+    };
+    out.chars().take(512).collect()
+}
+
+pub(super) fn parse_and_redact_capsule_digest(
+    raw: &str,
+) -> Option<hex_protocol::EpochCapsuleDigest> {
+    let cleaned = crate::transport::wire::turns::live::utility::strip_single_json_fence(raw);
+    let mut d = serde_json::from_str::<hex_protocol::EpochCapsuleDigest>(cleaned).ok()?;
+    d.goal = sanitize_capsule_text(&d.goal);
+    d.approved_plan_ref = sanitize_capsule_text(&d.approved_plan_ref);
+    for list in [
+        &mut d.architecture_decisions,
+        &mut d.touched_files,
+        &mut d.verified_tests,
+        &mut d.open_issues,
+    ] {
+        *list = list.iter().map(|s| sanitize_capsule_text(s)).collect();
+    }
+    Some(d)
+}
+
+pub(super) fn prepare_epoch_capsule(
+    db: &Connection,
+    s: &SessionSummary,
+    bot_id: &BotId,
+    ws_gen: i64,
+    hint: Option<&str>,
+    providers: &crate::transport::wire::turns::providers::Providers,
+) -> Result<EpochCapsuleDraft> {
+    let last = s.last_seq.get();
+    if hint.is_none()
+        && let Some((ss, rw, raw)) = db
+            .query_row(
+                "SELECT source_through_seq,workspace_generation,digest_json
+                 FROM speculative_compactions WHERE session_id=?1 AND bot_id=?2",
+                params![s.session_id.as_str(), bot_id.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        && rw == ws_gen
+        && ss >= 0
+        && (ss as u64) >= last.saturating_sub(2)
+        && (ss as u64) <= last
+        && let Some(d) = parse_and_redact_capsule_digest(&raw)
+    {
+        return Ok(EpochCapsuleDraft::Ready(
+            hex_protocol::CapsuleGenerationSource::SpeculativeReuse,
+            d,
+        ));
+    }
+    let act = super::epochs::active_for_bot(db, &s.session_id, bot_id)?;
+    let rows = cache::read_visible_l2(db, s, bot_id, act.boundary_seq, last)?;
+    let goal = hint
+        .filter(|h| !h.trim().is_empty())
+        .map(sanitize_capsule_text)
+        .or_else(|| {
+            rows.iter()
+                .find(|r| r.speaker == hex_agent::PromptTurnRole::User)
+                .map(|r| sanitize_capsule_text(&r.text))
+        })
+        .unwrap_or_else(|| "Continue session in fresh context".into());
+    let open_issues = rows
+        .iter()
+        .rev()
+        .take(3)
+        .map(|r| sanitize_capsule_text(&r.text))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let fallback = hex_protocol::EpochCapsuleDigest {
+        goal,
+        open_issues,
+        ..hex_protocol::EpochCapsuleDigest::default()
+    };
+    let backend = compact::resolve_online_backend(db, s, bot_id, providers)?;
+    let excerpt = rows
+        .iter()
+        .rev()
+        .take(12)
+        .map(|r| sanitize_capsule_text(&r.text))
+        .collect::<Vec<_>>()
+        .join("\n- ");
+    let focus_line = hint.unwrap_or("none");
+    let prompt = format!(
+        "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array).\nFocus: {focus_line}\nRecent messages:\n- {excerpt}"
+    );
+    Ok(EpochCapsuleDraft::NeedsOnline {
+        backend,
+        prompt,
+        fallback,
+    })
+}
+
+pub(super) fn materialize_epoch_capsule(
+    k: &crate::transport::wire::Kernel,
+    draft: EpochCapsuleDraft,
+    hint: Option<&str>,
+) -> Result<(
+    hex_protocol::CapsuleGenerationSource,
+    hex_protocol::EpochCapsuleDigest,
+)> {
+    match draft {
+        EpochCapsuleDraft::Ready(src, dig) => Ok((src, dig)),
+        EpochCapsuleDraft::NeedsOnline {
+            backend: Some(be),
+            prompt,
+            fallback,
+        } => {
+            let cancel = hex_agent::live::TurnCancel::default();
+            let c2 = cancel.clone();
+            let prov = k.providers.clone();
+            let deadline = compact::compact_deadline();
+            let raw = k
+                .turn_host
+                .utility(uuid::Uuid::now_v7(), cancel, || {
+                    crate::transport::wire::turns::live::utility::infer_bounded(
+                        prov,
+                        be,
+                        prompt,
+                        deadline,
+                        Some(c2),
+                    )
+                })
+                .ok()
+                .flatten();
+            if let Some(t) = raw
+                && let Some(mut d) = parse_and_redact_capsule_digest(&t)
+            {
+                if let Some(h) = hint.filter(|s| !s.trim().is_empty())
+                    && d.goal.is_empty()
+                {
+                    d.goal = sanitize_capsule_text(h);
+                }
+                return Ok((hex_protocol::CapsuleGenerationSource::SemanticAi, d));
+            }
+            Ok((
+                hex_protocol::CapsuleGenerationSource::OfflineDeterministic,
+                fallback,
+            ))
+        }
+        EpochCapsuleDraft::NeedsOnline {
+            backend: None,
+            fallback,
+            ..
+        } => Ok((
+            hex_protocol::CapsuleGenerationSource::OfflineDeterministic,
+            fallback,
+        )),
+    }
+}
+
+pub(super) fn update_epoch_capsule_tx(
+    db: &Connection,
+    sid: &SessionId,
+    cap_id: &hex_protocol::UuidV7,
+    rev: hex_protocol::SafeU64,
+    digest: hex_protocol::EpochCapsuleDigest,
+) -> Result<hex_protocol::CommandResponse> {
+    let _ = super::epochs_tx::require_writable_session(db, sid)?;
+    inspect_capsule_digest(&digest)?;
+    let dj = crate::transport::wire::json(&digest)?;
+    crate::transport::wire::valid(dj.len() <= hex_protocol::MAX_EPOCH_CAPSULE_DIGEST_BYTES)?;
+    let n = db.execute(
+        "UPDATE epoch_capsules SET digest_json=?1,capsule_sha256=?2,user_edited=1,
+         revision=revision+1,updated_at_ms=?3
+         WHERE capsule_id=?4 AND session_id=?5 AND revision=?6",
+        params![
+            dj,
+            hex_core::sha256(dj.as_bytes()).to_hex(),
+            crate::transport::wire::now()?.get() as i64,
+            cap_id.as_str(),
+            sid.as_str(),
+            rev.get() as i64
+        ],
+    )?;
+    if n == 0 {
+        return Err(Error::Rpc(hex_protocol::ErrorCode::Conflict));
+    }
+    Ok(hex_protocol::CommandResponse::EpochCapsuleUpdated {
+        capsule: super::epochs_query::load_epoch_capsule(db, sid, cap_id)?,
+    })
 }

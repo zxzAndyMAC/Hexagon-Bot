@@ -9,22 +9,19 @@ use browser_tools::{
     TOOL_BROWSER_DIAGNOSTICS, TOOL_BROWSER_INTERACT, TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_OPEN,
     TOOL_BROWSER_SNAPSHOT,
 };
-use hex_core::{SecretRedactor, SessionPermissionMode as CoreMode};
-use hex_protocol::{SessionId, WorkspaceScopeId};
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::unistd::{geteuid, getpeereid};
+use hex_core::SessionPermissionMode as CoreMode;
+use hex_protocol::{BotId, SessionId, WorkspaceScopeId};
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::Shutdown;
-use std::os::fd::AsFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{thread, time::Duration};
+use std::thread;
 use zeroize::Zeroizing;
+
+pub(crate) use super::{SessionControlLauncherGuard, is_verified_session_control_launcher};
 
 pub use browser_tools::{
     AdeBrowserGateway, BrowserBackendAdapter, BrowserInteractResult, BrowserInvokeRequest,
@@ -36,10 +33,18 @@ pub const TOOL_HEX_PROC_READ_LOG: &str = "hex_proc_read_log";
 pub const TOOL_HEX_PROC_LIST_PORTS: &str = "hex_proc_list_ports";
 pub const TOOL_HEX_PROC_STOP: &str = "hex_proc_stop";
 pub const TOOL_HEX_PLAN_UPDATE_STEP: &str = "hex_plan_update_step";
+pub const TOOL_HEX_SESSION_ROTATE: &str = "hex_session_rotate";
+pub const TOOL_HEX_SESSION_POLICY_SET: &str = "hex_session_policy_set";
 pub const MAX_ADE_MCP_LINE_BYTES: usize = 64 * 1024;
-const MAX_CONNECTIONS: usize = 8;
 
-/// All 10 tools exposed by the built-in local ADE MCP server.
+/// Least-privilege tool surface exposed by an [`AdeMcpServer`] instance (`item:692`, §1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdeToolSurface {
+    FullWorkspaceAde,
+    SessionControlOnly,
+}
+
+/// All 10 tools exposed by the full workspace-bound local ADE MCP server.
 pub const ADE_MCP_TOOLS: [&str; 10] = [
     TOOL_BROWSER_OPEN,
     TOOL_BROWSER_NAVIGATE,
@@ -53,6 +58,20 @@ pub const ADE_MCP_TOOLS: [&str; 10] = [
     TOOL_HEX_PLAN_UPDATE_STEP,
 ];
 
+/// Compile-time allowlist for pure BYOS `SessionControlOnly` MCP surface (0 browser/proc/fs/shell).
+pub const SESSION_CONTROL_MCP_TOOLS: [&str; 2] =
+    [TOOL_HEX_SESSION_ROTATE, TOOL_HEX_SESSION_POLICY_SET];
+
+fn mint_session_token() -> Result<(Zeroizing<String>, hmac::Key, hmac::Tag)> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    let rng = SystemRandom::new();
+    rng.fill(raw.as_mut()).map_err(|_| Error::Stopped)?;
+    let token = Zeroizing::new(raw.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng).map_err(|_| Error::Stopped)?;
+    let tag = hmac::sign(&key, token.as_bytes());
+    Ok((token, key, tag))
+}
+
 #[derive(Clone, Debug)]
 pub struct AdeMcpSessionBinding {
     pub session_id: SessionId,
@@ -62,14 +81,16 @@ pub struct AdeMcpSessionBinding {
 }
 
 pub struct AdeMcpServer {
+    surface: AdeToolSurface,
     binding: AdeMcpSessionBinding,
-    work_root: AdeWorkRoot,
+    bot_id: Option<BotId>,
+    work_root: Option<AdeWorkRoot>,
     token: Zeroizing<String>,
     token_mac_key: hmac::Key,
     token_tag: hmac::Tag,
     store: Store,
-    proc_host: Arc<ManagedProcHost>,
-    browser: Arc<AdeBrowserGateway>,
+    proc_host: Option<Arc<ManagedProcHost>>,
+    browser: Option<Arc<AdeBrowserGateway>>,
     revoked: Arc<AtomicBool>,
 }
 
@@ -126,29 +147,54 @@ impl AdeMcpServer {
         )?;
         let chk = work_root.clone();
         store.db.call(move |db| chk.check(db))?;
-        let mut raw = Zeroizing::new([0u8; 32]);
-        let rng = SystemRandom::new();
-        rng.fill(raw.as_mut()).map_err(|_| Error::Stopped)?;
-        let token = Zeroizing::new(raw.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let token_mac_key =
-            hmac::Key::generate(hmac::HMAC_SHA256, &rng).map_err(|_| Error::Stopped)?;
-        let token_tag = hmac::sign(&token_mac_key, token.as_bytes());
+        let (token, token_mac_key, token_tag) = mint_session_token()?;
         Ok(Self {
+            surface: AdeToolSurface::FullWorkspaceAde,
             binding: AdeMcpSessionBinding {
                 workspace_path: canonical,
                 ..binding
             },
-            work_root,
+            bot_id: None,
+            work_root: Some(work_root),
             token,
             token_mac_key,
             token_tag,
             store,
-            proc_host,
-            browser,
+            proc_host: Some(proc_host),
+            browser: Some(browser),
             revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
+    pub fn new_session_control(
+        store: Store,
+        session_id: SessionId,
+        bot_id: Option<BotId>,
+    ) -> Result<Self> {
+        let (token, token_mac_key, token_tag) = mint_session_token()?;
+        Ok(Self {
+            surface: AdeToolSurface::SessionControlOnly,
+            binding: AdeMcpSessionBinding {
+                session_id,
+                workspace_scope_id: WorkspaceScopeId::new(String::new()),
+                generation: String::new(),
+                workspace_path: PathBuf::new(),
+            },
+            bot_id,
+            work_root: None,
+            token,
+            token_mac_key,
+            token_tag,
+            store,
+            proc_host: None,
+            browser: None,
+            revoked: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn surface(&self) -> AdeToolSurface {
+        self.surface
+    }
     pub fn auth_token(&self) -> &str {
         self.token.as_str()
     }
@@ -157,7 +203,9 @@ impl AdeMcpServer {
     }
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
-        self.browser.revoke_session(&self.binding.session_id);
+        if let Some(ref b) = self.browser {
+            b.revoke_session(&self.binding.session_id);
+        }
     }
 
     /// Binds a private `0o700` short-root dir + `0o600` Unix domain socket on demand.
@@ -167,7 +215,7 @@ impl AdeMcpServer {
         let (stop_bg, srv_bg) = (Arc::clone(&stop), Arc::clone(&self));
         let accept_thread = thread::Builder::new()
             .name("ade-mcp-uds".into())
-            .spawn(move || accept_loop(listener, srv_bg, stop_bg))?;
+            .spawn(move || super::ade_accept_loop(listener, srv_bg, stop_bg))?;
         Ok(AdeMcpUdsListener {
             guard,
             stop,
@@ -227,9 +275,13 @@ impl AdeMcpServer {
                 json!({"protocolVersion":"2024-11-05","serverInfo":{"name":"hexagon-ade-mcp","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{"listChanged":false}}}),
             ),
             "tools/list" => {
-                let tools: Vec<Value> = ADE_MCP_TOOLS
+                let list: &[&str] = match self.surface {
+                    AdeToolSurface::FullWorkspaceAde => &ADE_MCP_TOOLS,
+                    AdeToolSurface::SessionControlOnly => &SESSION_CONTROL_MCP_TOOLS,
+                };
+                let tools: Vec<Value> = list
                     .iter()
-                    .map(|n| json!({"name":n,"description":format!("Hexagon ADE tool {n}"),"inputSchema":{"type":"object"}}))
+                    .map(|n| json!({"name":n,"description":format!("Hexagon tool {n}"),"inputSchema":{"type":"object"}}))
                     .collect();
                 rpc_ok(id, json!({ "tools": tools }))
             }
@@ -240,11 +292,16 @@ impl AdeMcpServer {
 
     fn scope_ok(&self, obj: &Value) -> bool {
         let eq = |k, want: &str| obj.get(k).and_then(Value::as_str).is_none_or(|v| v == want);
-        eq("session_id", self.binding.session_id.as_str())
-            && eq(
-                "workspace_scope_id",
-                self.binding.workspace_scope_id.as_str(),
-            )
+        let session_ok = eq("session_id", self.binding.session_id.as_str());
+        if self.surface == AdeToolSurface::SessionControlOnly {
+            session_ok
+        } else {
+            session_ok
+                && eq(
+                    "workspace_scope_id",
+                    self.binding.workspace_scope_id.as_str(),
+                )
+        }
     }
 
     fn verify_auth(&self, req: &Value, params: &Value) -> Result<()> {
@@ -280,7 +337,29 @@ impl AdeMcpServer {
         if !self.scope_ok(&args) {
             return rpc_err(id, -32001, "Cross-session or cross-workspace call denied");
         }
-        let (root, sid) = (self.work_root.clone(), self.binding.session_id.clone());
+        if self.surface == AdeToolSurface::SessionControlOnly {
+            let out = super::dispatch_session_control_mcp(
+                &self.store,
+                &self.binding.session_id,
+                self.bot_id.as_ref(),
+                name,
+                &args,
+            );
+            return match out {
+                Ok(text) => rpc_ok(
+                    id,
+                    json!({"content":[{"type":"text","text":self.scrub(&text)}],"isError":false}),
+                ),
+                Err((code, msg)) => rpc_err(id, code, &self.scrub(&msg)),
+            };
+        }
+        if !ADE_MCP_TOOLS.contains(&name) {
+            return rpc_err(id, -32003, "Denied: unknown ADE tool");
+        }
+        let Some(root) = self.work_root.clone() else {
+            return rpc_err(id, -32001, "Workspace binding required");
+        };
+        let sid = self.binding.session_id.clone();
         let Ok(mode) = self.store.db.call(move |db| {
             root.check(db)?;
             effective_session_permission(db, &sid)
@@ -312,14 +391,18 @@ impl AdeMcpServer {
     ) -> std::result::Result<String, (i32, String)> {
         let (canary, b) = (self.token.as_bytes(), &self.binding);
         if ADE_MCP_TOOLS[..5].contains(&name) {
-            self.browser
+            let browser = self
+                .browser
+                .as_ref()
+                .ok_or_else(|| (-32003, "Browser gateway unavailable".into()))?;
+            browser
                 .ensure_session_bound(
                     b.session_id.clone(),
                     b.workspace_scope_id.clone(),
                     b.generation.clone(),
                 )
                 .map_err(|e| (-32003, format!("Browser tool denied: {e}")))?;
-            self.browser
+            browser
                 .invoke(&BrowserInvokeRequest {
                     session_id: &b.session_id,
                     workspace_scope_id: &b.workspace_scope_id,
@@ -331,9 +414,17 @@ impl AdeMcpServer {
                 })
                 .map_err(|e| (-32003, format!("Browser tool denied: {e}")))
         } else {
-            self.work_root.dispatch_proc_or_plan(
+            let work_root = self
+                .work_root
+                .as_ref()
+                .ok_or_else(|| (-32003, "Workspace binding required".into()))?;
+            let proc_host = self
+                .proc_host
+                .as_ref()
+                .ok_or_else(|| (-32003, "Process host unavailable".into()))?;
+            work_root.dispatch_proc_or_plan(
                 &self.store,
-                &self.proc_host,
+                proc_host,
                 (&b.session_id, &b.workspace_scope_id),
                 (name, args, canary),
             )
@@ -341,84 +432,7 @@ impl AdeMcpServer {
     }
 
     fn scrub(&self, raw: &str) -> String {
-        let mut r = SecretRedactor::new();
-        r.register_canary(self.token.as_str());
-        let pre = raw.replace(self.token.as_str(), "[REDACTED]");
-        let out = serde_json::from_str::<Value>(&pre).map_or_else(
-            |_| r.redact_for_diagnostic(&pre),
-            |mut v| {
-                scrub_json_val(&r, &mut v, None);
-                v.to_string()
-            },
-        );
-        if out.contains(self.token.as_str()) {
-            "[REDACTED]".into()
-        } else {
-            out
-        }
-    }
-}
-
-fn is_sha256_lower_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn scrub_json_val(r: &SecretRedactor, val: &mut Value, key: Option<&str>) {
-    match val {
-        Value::String(s)
-            if key == Some("plan_digest")
-                && is_sha256_lower_hex(s)
-                && r.inspect_canaries(s).is_ok() => {}
-        Value::String(s) => *s = r.redact_for_diagnostic(s),
-        Value::Array(arr) => arr.iter_mut().for_each(|v| scrub_json_val(r, v, None)),
-        Value::Object(m) => m
-            .iter_mut()
-            .for_each(|(k, v)| scrub_json_val(r, v, Some(k))),
-        _ => {}
-    }
-}
-
-fn accept_loop(listener: UnixListener, server: Arc<AdeMcpServer>, stop: Arc<AtomicBool>) {
-    let mut workers: Vec<(UnixStream, thread::JoinHandle<()>)> = Vec::new();
-    while !stop.load(Ordering::Acquire) && !server.is_revoked() {
-        workers.retain(|(_, h)| !h.is_finished());
-        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, PollTimeout::from(25_u16)) {
-            Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => break,
-            Ok(_) => {}
-        }
-        let Ok((stream, _)) = listener.accept() else {
-            continue;
-        };
-        if workers.len() >= MAX_CONNECTIONS
-            || !getpeereid(&stream).is_ok_and(|(u, _)| u == geteuid())
-        {
-            let _ = stream.shutdown(Shutdown::Both);
-            continue;
-        }
-        let timeout = Some(Duration::from_secs(5));
-        let _ = (
-            stream.set_nonblocking(false),
-            stream.set_read_timeout(timeout),
-            stream.set_write_timeout(timeout),
-        );
-        let (Ok(sh), Ok(rs)) = (stream.try_clone(), stream.try_clone()) else {
-            continue;
-        };
-        let srv = Arc::clone(&server);
-        if let Ok(h) = thread::Builder::new()
-            .name("ade-mcp-conn".into())
-            .spawn(move || {
-                let _ = srv.serve_stdio(BufReader::new(rs), stream);
-            })
-        {
-            workers.push((sh, h));
-        }
-    }
-    for (s, h) in workers {
-        let _ = s.shutdown(Shutdown::Both);
-        let _ = h.join();
+        super::scrub_ade_output(self.token.as_str(), raw)
     }
 }
 

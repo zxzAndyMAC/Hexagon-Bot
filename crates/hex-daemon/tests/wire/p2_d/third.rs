@@ -15,7 +15,16 @@ pub(super) fn tool_tokens(body: &Value) -> Test<u32> {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(names, ["ask_user", "count", "request_approval"]);
+    assert_eq!(
+        names,
+        [
+            "ask_user",
+            "count",
+            "hex_session_policy_set",
+            "hex_session_rotate",
+            "request_approval",
+        ]
+    );
     Ok((body.to_string().len() - bare.to_string().len()).div_ceil(4) as u32)
 }
 

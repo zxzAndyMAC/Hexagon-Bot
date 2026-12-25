@@ -199,7 +199,11 @@ pub(in crate::transport::wire) fn stage1_mask_savings(
     used_tokens: u32,
     working_budget: u32,
 ) -> Result<(usize, Option<Seq>)> {
-    let after = read_saved_summary(db, &s.session_id, bot)?.map_or(0, |(seq, _)| seq);
+    let bseq = epochs::active_for_bot(db, &s.session_id, bot)?.boundary_seq;
+    let after = match read_saved_summary(db, &s.session_id, bot)? {
+        Some((seq, _)) if seq > bseq => seq,
+        _ => bseq,
+    };
     let rows = read_visible_l2(db, s, bot, after, through)?;
     let candidates: Vec<MaskCandidate> = rows
         .iter()

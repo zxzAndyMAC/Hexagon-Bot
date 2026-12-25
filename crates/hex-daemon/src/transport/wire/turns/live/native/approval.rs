@@ -165,6 +165,41 @@ impl NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> Result<Option<NativeReceipt>> {
+        if self.root.is_none() {
+            let ade_verified = self.binding.ade.as_ref().is_some_and(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            });
+            if ade_verified
+                && let Some(op @ Operation::Read) =
+                    approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)?
+            {
+                self.current()?;
+                require(
+                    self.active.load(Ordering::Acquire)
+                        && call.binding == self.binding
+                        && call.turn == 1
+                        && call.risk == Risk::ReadOnlyProbe,
+                )?;
+                let expires = self
+                    .binding
+                    .expires
+                    .min(Instant::now() + Duration::from_secs(300));
+                let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
+                require(pending.is_none() && Instant::now() < expires)?;
+                *pending = Some(Approved {
+                    call: call.clone(),
+                    authority: NativeAuthority::Policy,
+                    expires,
+                    operation: op,
+                    settled_receipt: None,
+                });
+                return Ok(Some(NativeReceipt {
+                    call: call.clone(),
+                    authority: NativeAuthority::Policy,
+                    expires,
+                }));
+            }
+        }
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         self.current()?;
         require(
@@ -196,10 +231,17 @@ impl NativeRun {
                 let b = before.as_deref().unwrap_or("new");
                 let sha = w3_work::files::sha(text);
                 let t = format!("{path} {b} → {sha} [{call_id}/{}]", self.binding.generation);
-                let bucket = before
-                    .is_none()
-                    .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive);
-                Some(("native_write", t, base_h, true, "Native workspace edit", bucket))
+                let bucket = before.is_none().then_some(
+                    tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
+                );
+                Some((
+                    "native_write",
+                    t,
+                    base_h,
+                    true,
+                    "Native workspace edit",
+                    bucket,
+                ))
             }
             Operation::DirectWrite(_, summary, destructive) => {
                 require(eff != Mode::ReadOnlyPlan)?;
@@ -207,8 +249,9 @@ impl NativeRun {
                     "{summary} [{call_id}/{}]",
                     self.binding.generation
                 ));
-                let bucket = (!*destructive)
-                    .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive);
+                let bucket = (!*destructive).then_some(
+                    tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
+                );
                 Some((
                     "native_write",
                     t,
@@ -222,9 +265,24 @@ impl NativeRun {
                 require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 let high = *risk == Risk::DestructiveMutation || *hook;
                 let bucket = tools::is_safe_workspace_shell_for_bucket(
-                    root, &[], eff, cmd, cwd.as_deref(), *risk, *hook, false,
-                ).then_some(tools::approval_broker::SessionGrantBucket::WorkspaceSafeCommand);
-                Some(("native_command", clip(display_cmd), base_h || high, high, "Native workspace command", bucket))
+                    root,
+                    &[],
+                    eff,
+                    cmd,
+                    cwd.as_deref(),
+                    *risk,
+                    *hook,
+                    false,
+                )
+                .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceSafeCommand);
+                Some((
+                    "native_command",
+                    clip(display_cmd),
+                    base_h || high,
+                    high,
+                    "Native workspace command",
+                    bucket,
+                ))
             }
         };
         let is_direct_async = matches!(
@@ -243,7 +301,13 @@ impl NativeRun {
                 );
                 self.rt.store.db.call(move |db| {
                     tools::approval_broker::find_reusable_session_grant(
-                        db, &sid, &bid, &scope, &generation, tier, bucket,
+                        db,
+                        &sid,
+                        &bid,
+                        &scope,
+                        &generation,
+                        tier,
+                        bucket,
                     )
                 })?
             } else {
@@ -262,9 +326,20 @@ impl NativeRun {
                 secret: &[],
                 parent_cancel: &self.parent,
             };
-            let dec = if needs_prompt { GuardianVerdictKind::EscalateNeedsYou } else { GuardianVerdictKind::AllowLowRisk };
+            let dec = if needs_prompt {
+                GuardianVerdictKind::EscalateNeedsYou
+            } else {
+                GuardianVerdictKind::AllowLowRisk
+            };
             let ann = guardian::record_deterministic(
-                &self.rt.store, &input, dec, if reused_grant.is_some() { "Reused approved session grant" } else { note },
+                &self.rt.store,
+                &input,
+                dec,
+                if reused_grant.is_some() {
+                    "Reused approved session grant"
+                } else {
+                    note
+                },
             );
             let mut approval_payload = None;
             if human {
@@ -369,7 +444,6 @@ impl NativeRun {
     }
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
-        let root = self.root.as_ref().ok_or(Error::Denied)?;
         let app = self
             .pending
             .lock()
@@ -383,6 +457,14 @@ impl NativeRun {
             && self.active.load(Ordering::Acquire);
         require(ok)?;
         self.current()?;
+        if matches!(app.operation, Operation::Read) && self.root.is_none() {
+            let ade_verified = self.binding.ade.as_ref().is_some_and(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            });
+            require(ade_verified)?;
+            return Ok(());
+        }
+        let root = self.root.as_ref().ok_or(Error::Denied)?;
         if !matches!(app.operation, Operation::Read) {
             self.installation.verify_content()?;
             let scm = matches!(

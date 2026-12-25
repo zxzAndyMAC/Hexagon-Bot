@@ -48,8 +48,9 @@ use std::{sync::mpsc, time::Duration};
 
 pub(in crate::transport::wire::turns) use approval_broker::ApprovalBroker as LiveApprovalBroker;
 pub use schema::{
-    TOOL_APPLY_PATCH, TOOL_FIND_FILES, TOOL_GREP_FILES, TOOL_LIST_DIR, TOOL_READ_FILE,
-    TOOL_RUN_SHELL, coding_tools, is_coding_tool,
+    TOOL_APPLY_PATCH, TOOL_FIND_FILES, TOOL_GREP_FILES, TOOL_HEX_SESSION_POLICY_SET,
+    TOOL_HEX_SESSION_ROTATE, TOOL_LIST_DIR, TOOL_READ_FILE, TOOL_RUN_SHELL, coding_tools,
+    is_coding_tool, is_session_control_tool, session_control_tools,
 };
 
 /// Builds a `SecretRedactor` with the active HTTP provider secret registered as a canary.
@@ -313,7 +314,12 @@ fn requires_host_receipt(verdict: Verdict, risk: Risk) -> bool {
         || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec)
 }
 
-fn path_contained(j: &std::path::Path, canon: &std::path::Path, sh: &PrivacyShield, no_dot: bool) -> bool {
+fn path_contained(
+    j: &std::path::Path,
+    canon: &std::path::Path,
+    sh: &PrivacyShield,
+    no_dot: bool,
+) -> bool {
     let mut cur = j;
     while !cur.exists() && cur.symlink_metadata().is_err() {
         let Some(p) = cur.parent() else { return false };
@@ -322,10 +328,14 @@ fn path_contained(j: &std::path::Path, canon: &std::path::Path, sh: &PrivacyShie
     cur.canonicalize().is_ok_and(|res| {
         res.starts_with(canon)
             && (res == canon
-                || res.strip_prefix(canon).ok().and_then(std::path::Path::to_str).is_some_and(|rel| {
-                    !(no_dot && rel.split('/').any(|s| s.is_empty() || s.starts_with('.')))
-                        && check_ancestors_and_file(sh, rel, res.is_dir()).is_ok()
-                }))
+                || res
+                    .strip_prefix(canon)
+                    .ok()
+                    .and_then(std::path::Path::to_str)
+                    .is_some_and(|rel| {
+                        !(no_dot && rel.split('/').any(|s| s.is_empty() || s.starts_with('.')))
+                            && check_ancestors_and_file(sh, rel, res.is_dir()).is_ok()
+                    }))
     })
 }
 
@@ -336,47 +346,91 @@ fn valid_shell_path(raw: &str, canon: &std::path::Path, sh: &PrivacyShield, dot:
     if matches!(raw, "." | "./") || std::path::Path::new(raw) == canon {
         return dot;
     }
-    let t = if dot { raw.strip_suffix('/').unwrap_or(raw) } else { raw };
+    let t = if dot {
+        raw.strip_suffix('/').unwrap_or(raw)
+    } else {
+        raw
+    };
     let rel = if std::path::Path::new(t).is_absolute() {
-        let Some(s) = std::path::Path::new(t).strip_prefix(canon).ok().and_then(std::path::Path::to_str) else { return false };
+        let Some(s) = std::path::Path::new(t)
+            .strip_prefix(canon)
+            .ok()
+            .and_then(std::path::Path::to_str)
+        else {
+            return false;
+        };
         s
     } else if t.starts_with("../") || t.starts_with('~') {
         return false;
     } else {
         t.strip_prefix("./").unwrap_or(t)
     };
-    let bad = rel.split('/').any(|s| s.is_empty() || s.starts_with('.') || hex_core::is_builtin_high_risk_segment(s));
+    let bad = rel
+        .split('/')
+        .any(|s| s.is_empty() || s.starts_with('.') || hex_core::is_builtin_high_risk_segment(s));
     let j = canon.join(rel);
-    !rel.is_empty() && rel.len() <= 240 && !bad && path_contained(&j, canon, sh, true) && check_ancestors_and_file(sh, rel, dot && j.is_dir()).is_ok()
+    !rel.is_empty()
+        && rel.len() <= 240
+        && !bad
+        && path_contained(&j, canon, sh, true)
+        && check_ancestors_and_file(sh, rel, dot && j.is_dir()).is_ok()
 }
 
 fn check_ancestors_only(full: &str, sh: &PrivacyShield) -> bool {
     let segs: Vec<&str> = full.split(['/', '\\']).collect();
-    if segs.iter().any(|s| hex_core::is_builtin_high_risk_segment(s)) { return false; }
+    if segs
+        .iter()
+        .any(|s| hex_core::is_builtin_high_risk_segment(s))
+    {
+        return false;
+    }
     let mut anc = String::new();
     for seg in segs.iter().take(segs.len().saturating_sub(1)) {
-        if seg.is_empty() || seg.starts_with('.') { return false; }
-        if !anc.is_empty() { anc.push('/'); }
+        if seg.is_empty() || seg.starts_with('.') {
+            return false;
+        }
+        if !anc.is_empty() {
+            anc.push('/');
+        }
         anc.push_str(seg);
-        if !sh.evaluate(&anc, true).is_allowed() { return false; }
+        if !sh.evaluate(&anc, true).is_allowed() {
+            return false;
+        }
     }
     true
 }
 
-fn check_shell_rel(rel: &str, base: &std::path::Path, canon: &std::path::Path, sh: &PrivacyShield) -> std::result::Result<bool, ()> {
-    if rel.split(['/', '\\']).any(hex_core::is_builtin_high_risk_segment) { return Err(()); }
-    let full = match base.strip_prefix(canon).ok().and_then(std::path::Path::to_str) {
+fn check_shell_rel(
+    rel: &str,
+    base: &std::path::Path,
+    canon: &std::path::Path,
+    sh: &PrivacyShield,
+) -> std::result::Result<bool, ()> {
+    if rel
+        .split(['/', '\\'])
+        .any(hex_core::is_builtin_high_risk_segment)
+    {
+        return Err(());
+    }
+    let full = match base
+        .strip_prefix(canon)
+        .ok()
+        .and_then(std::path::Path::to_str)
+    {
         Some(p) if !p.is_empty() => format!("{p}/{rel}"),
         _ => rel.to_owned(),
     };
     let j = base.join(rel);
     match sh.evaluate(&full, false) {
-        hex_core::PrivacyDecision::Allowed => {
-            (check_ancestors_and_file(sh, &full, false).is_ok() && path_contained(&j, canon, sh, true)).then_some(true).ok_or(())
-        }
+        hex_core::PrivacyDecision::Allowed => (check_ancestors_and_file(sh, &full, false).is_ok()
+            && path_contained(&j, canon, sh, true))
+        .then_some(true)
+        .ok_or(()),
         hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath) => {
             if rel.contains(['/', '\\']) || j.exists() || j.symlink_metadata().is_ok() {
-                (check_ancestors_only(&full, sh) && path_contained(&j, canon, sh, true)).then_some(true).ok_or(())
+                (check_ancestors_only(&full, sh) && path_contained(&j, canon, sh, true))
+                    .then_some(true)
+                    .ok_or(())
             } else {
                 Ok(false)
             }
@@ -386,64 +440,171 @@ fn check_shell_rel(rel: &str, base: &std::path::Path, canon: &std::path::Path, s
 }
 
 fn is_dangerous_bucket_env(assign: &str) -> bool {
-    let n = assign.split_once('=').map_or(assign, |(k, _)| k).to_ascii_uppercase();
-    matches!(n.as_str(), "PATH" | "IFS" | "ENV" | "BASH_ENV" | "ZDOTDIR" | "FPATH" | "CDPATH" | "PROMPT_COMMAND"
-        | "SHELLOPTS" | "BASHOPTS" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY" | "EDITOR" | "VISUAL" | "PAGER" | "BROWSER")
-        || ["LD_", "DYLD_", "PYTHON", "NODE_", "RUBY", "PERL", "GIT_", "CARGO_", "RUSTC", "SSH_", "SSL_", "CURL_"].iter().any(|p| n.starts_with(p))
+    let n = assign
+        .split_once('=')
+        .map_or(assign, |(k, _)| k)
+        .to_ascii_uppercase();
+    matches!(
+        n.as_str(),
+        "PATH"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "ZDOTDIR"
+            | "FPATH"
+            | "CDPATH"
+            | "PROMPT_COMMAND"
+            | "SHELLOPTS"
+            | "BASHOPTS"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "EDITOR"
+            | "VISUAL"
+            | "PAGER"
+            | "BROWSER"
+    ) || [
+        "LD_", "DYLD_", "PYTHON", "NODE_", "RUBY", "PERL", "GIT_", "CARGO_", "RUSTC", "SSH_",
+        "SSL_", "CURL_",
+    ]
+    .iter()
+    .any(|p| n.starts_with(p))
 }
 
 fn is_allowed_bucket_commands(cmds: &[shell_lex::StaticBucketCommand]) -> bool {
     const DENIED_HEADS: &str = ". source nc ncat netcat ssh scp sftp socat telnet ftp rsync curl wget http httpie dig nslookup host ping \
 sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascript command builtin time nice timeout gtimeout chroot stdbuf caffeinate awk gawk nawk mawk";
     let any_out_redir = cmds.iter().any(|c| c.has_output_redir);
-    !cmds.is_empty() && cmds.iter().all(|c| {
-        if c.env_assigns.iter().any(|e| is_dangerous_bucket_env(e))
-            || c.command.is_empty() || c.command.contains(['/', '\\']) { return false; }
-        let h = c.command.to_ascii_lowercase();
-        if DENIED_HEADS.split(' ').any(|b| b == h) { return false; }
-        let interp = matches!(h.as_str(), "python" | "python3" | "python2" | "node" | "deno" | "bun" | "ruby" | "perl" | "php" | "lua" | "swift" | "tsx" | "ts-node")
-            || ["python", "ruby", "perl", "php", "lua"].iter().any(|p| h.strip_prefix(p).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'.')));
-        if interp {
-            if c.after_pipe || c.has_input_redir || any_out_redir
-                || c.args.iter().any(|a| a == "-")
-                || !c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-')) { return false; }
-            return c.args.iter().all(|a| {
-                let bad_sf = a.strip_prefix('-').filter(|f| !f.starts_with('-') && !f.is_empty()).is_some_and(|f| f.chars().any(|ch| matches!(ch, 'c' | 'e' | 'E' | 'p' | 'r')));
-                !(bad_sf || matches!(a.as_str(), "--eval" | "--print") || a.starts_with("--eval=") || a.starts_with("--print=") || (h == "deno" && a == "eval"))
+    !cmds.is_empty()
+        && cmds.iter().all(|c| {
+            if c.env_assigns.iter().any(|e| is_dangerous_bucket_env(e))
+                || c.command.is_empty()
+                || c.command.contains(['/', '\\'])
+            {
+                return false;
+            }
+            let h = c.command.to_ascii_lowercase();
+            if DENIED_HEADS.split(' ').any(|b| b == h) {
+                return false;
+            }
+            let interp = matches!(
+                h.as_str(),
+                "python"
+                    | "python3"
+                    | "python2"
+                    | "node"
+                    | "deno"
+                    | "bun"
+                    | "ruby"
+                    | "perl"
+                    | "php"
+                    | "lua"
+                    | "swift"
+                    | "tsx"
+                    | "ts-node"
+            ) || ["python", "ruby", "perl", "php", "lua"].iter().any(|p| {
+                h.strip_prefix(p).is_some_and(|r| {
+                    !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                })
             });
-        }
-        if h == "find" {
-            return !c.args.iter().any(|a| matches!(a.to_ascii_lowercase().as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"));
-        }
-        if h == "git" {
-            return !c.args.iter().any(|a| a == "-c" || (a.starts_with("-c") && !a.starts_with("--")) || a == "--config-env" || a.starts_with("--config-env="));
-        }
-        true
-    })
+            if interp {
+                if c.after_pipe
+                    || c.has_input_redir
+                    || any_out_redir
+                    || c.args.iter().any(|a| a == "-")
+                    || !c.args.iter().any(|a| !a.is_empty() && !a.starts_with('-'))
+                {
+                    return false;
+                }
+                return c.args.iter().all(|a| {
+                    let bad_sf = a
+                        .strip_prefix('-')
+                        .filter(|f| !f.starts_with('-') && !f.is_empty())
+                        .is_some_and(|f| {
+                            f.chars()
+                                .any(|ch| matches!(ch, 'c' | 'e' | 'E' | 'p' | 'r'))
+                        });
+                    !(bad_sf
+                        || matches!(a.as_str(), "--eval" | "--print")
+                        || a.starts_with("--eval=")
+                        || a.starts_with("--print=")
+                        || (h == "deno" && a == "eval"))
+                });
+            }
+            if h == "find" {
+                return !c.args.iter().any(|a| {
+                    matches!(
+                        a.to_ascii_lowercase().as_str(),
+                        "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"
+                    )
+                });
+            }
+            if h == "git" {
+                return !c.args.iter().any(|a| {
+                    a == "-c"
+                        || (a.starts_with("-c") && !a.starts_with("--"))
+                        || a == "--config-env"
+                        || a.starts_with("--config-env=")
+                });
+            }
+            true
+        })
 }
 
-fn check_shell_candidate(kind: shell_lex::ShellTokenKind, c: &str, base: &std::path::Path, canon: &std::path::Path, sh: &PrivacyShield) -> bool {
-    if c.contains('\0') || c.contains("..") || c.starts_with('~') { return false; }
-    if c == "/dev/null" { return true; }
+fn check_shell_candidate(
+    kind: shell_lex::ShellTokenKind,
+    c: &str,
+    base: &std::path::Path,
+    canon: &std::path::Path,
+    sh: &PrivacyShield,
+) -> bool {
+    if c.contains('\0') || c.contains("..") || c.starts_with('~') {
+        return false;
+    }
+    if c == "/dev/null" {
+        return true;
+    }
     if kind == shell_lex::ShellTokenKind::RedirectTarget {
         let p = std::path::Path::new(c);
-        let chk = if p.is_absolute() || base == canon { c.to_owned() } else { base.join(c).to_string_lossy().into_owned() };
+        let chk = if p.is_absolute() || base == canon {
+            c.to_owned()
+        } else {
+            base.join(c).to_string_lossy().into_owned()
+        };
         return valid_shell_path(&chk, canon, sh, false);
     }
     if c.starts_with('/') {
-        return (kind == shell_lex::ShellTokenKind::Command && (c.starts_with("/bin/") || c.starts_with("/usr/bin/"))) || valid_shell_path(c, canon, sh, true);
+        return (kind == shell_lex::ShellTokenKind::Command
+            && (c.starts_with("/bin/") || c.starts_with("/usr/bin/")))
+            || valid_shell_path(c, canon, sh, true);
     }
-    if c.strip_prefix('$').is_some_and(|s| s.split(['/', '\\']).any(hex_core::is_builtin_high_risk_segment)) { return false; }
+    if c.strip_prefix('$').is_some_and(|s| {
+        s.split(['/', '\\'])
+            .any(hex_core::is_builtin_high_risk_segment)
+    }) {
+        return false;
+    }
     let cl = c.strip_prefix("./").unwrap_or(c).trim_end_matches('/');
-    if c.starts_with('-') || matches!(c, "." | "./") || cl.is_empty() { return true; }
-    let col = |s: &str| s.split('/').filter(|x| !x.is_empty() && *x != ".").collect::<Vec<_>>().join("/");
+    if c.starts_with('-') || matches!(c, "." | "./") || cl.is_empty() {
+        return true;
+    }
+    let col = |s: &str| {
+        s.split('/')
+            .filter(|x| !x.is_empty() && *x != ".")
+            .collect::<Vec<_>>()
+            .join("/")
+    };
     match check_shell_rel(cl, base, canon, sh) {
         Ok(true) => true,
         Err(()) => false,
         Ok(false) => {
             let c1 = col(cl);
             let ok1 = c1.is_empty() || c1 == cl || check_shell_rel(&c1, base, canon, sh).is_ok();
-            let ok2 = !cl.contains('\\') || { let c2 = col(&cl.replace('\\', "")); c2.is_empty() || check_shell_rel(&c2, base, canon, sh).is_ok() };
+            let ok2 = !cl.contains('\\') || {
+                let c2 = col(&cl.replace('\\', ""));
+                c2.is_empty() || check_shell_rel(&c2, base, canon, sh).is_ok()
+            };
             ok1 && ok2
         }
     }
@@ -451,73 +612,503 @@ fn check_shell_candidate(kind: shell_lex::ShellTokenKind, c: &str, base: &std::p
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn is_safe_workspace_shell_for_bucket(
-    root: &files::Root, secret: &[u8], core_mode: CoreMode, cmd: &str, cwd: Option<&str>,
-    risk: Risk, is_push_or_hook: bool, guardian_denied: bool,
+    root: &files::Root,
+    secret: &[u8],
+    core_mode: CoreMode,
+    cmd: &str,
+    cwd: Option<&str>,
+    risk: Risk,
+    is_push_or_hook: bool,
+    guardian_denied: bool,
 ) -> bool {
-    let triage = hex_core::triage_tool_action(guardian::to_guardian_mode(approval::from_core_mode(core_mode)), TOOL_RUN_SHELL, cmd, true, false);
-    if risk != Risk::CommandExec || is_push_or_hook || guardian_denied || cmd.contains('\0') || shell_risk::has_sensitive_shell(cmd)
-        || matches!(triage, hex_core::GuardianTriageDecision::HardEscalate(..) | hex_core::GuardianTriageDecision::HardDeny(..))
-        || redactor_with_canary(secret).inspect_workspace_source(cmd).is_err() { return false; }
-    let (Ok(sh), Ok(canon)) = (root.shield(), root.path().canonicalize()) else { return false };
-    if matches!(sh.state(), hex_core::HexignoreState::Error { .. }) || canon != root.path() { return false; }
+    let triage = hex_core::triage_tool_action(
+        guardian::to_guardian_mode(approval::from_core_mode(core_mode)),
+        TOOL_RUN_SHELL,
+        cmd,
+        true,
+        false,
+    );
+    if risk != Risk::CommandExec
+        || is_push_or_hook
+        || guardian_denied
+        || cmd.contains('\0')
+        || shell_risk::has_sensitive_shell(cmd)
+        || matches!(
+            triage,
+            hex_core::GuardianTriageDecision::HardEscalate(..)
+                | hex_core::GuardianTriageDecision::HardDeny(..)
+        )
+        || redactor_with_canary(secret)
+            .inspect_workspace_source(cmd)
+            .is_err()
+    {
+        return false;
+    }
+    let (Ok(sh), Ok(canon)) = (root.shield(), root.path().canonicalize()) else {
+        return false;
+    };
+    if matches!(sh.state(), hex_core::HexignoreState::Error { .. }) || canon != root.path() {
+        return false;
+    }
     let base = match cwd {
         Some(c) => {
-            if !valid_shell_path(c, &canon, &sh, true) { return false; }
+            if !valid_shell_path(c, &canon, &sh, true) {
+                return false;
+            }
             let p = std::path::Path::new(c);
-            let Ok(b) = (if p.is_absolute() { p.to_path_buf() } else { canon.join(c) }).canonicalize() else { return false };
-            if !b.starts_with(&canon) { return false; }
+            let Ok(b) = (if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon.join(c)
+            })
+            .canonicalize() else {
+                return false;
+            };
+            if !b.starts_with(&canon) {
+                return false;
+            }
             b
         }
         None => canon.clone(),
     };
     let unwrapped = shell_lex::unwrap_single_login_shell(cmd);
-    let Some((hdr, docs)) = unwrapped.as_str().and_then(shell_lex::strip_quoted_heredocs) else { return false };
-    if shell_risk::has_sensitive_shell(&hdr) { return false; }
+    let Some((hdr, docs)) = unwrapped
+        .as_str()
+        .and_then(shell_lex::strip_quoted_heredocs)
+    else {
+        return false;
+    };
+    if shell_risk::has_sensitive_shell(&hdr) {
+        return false;
+    }
     let scan_buf;
-    let scan = if docs.is_empty() { hdr.as_str() } else {
+    let scan = if docs.is_empty() {
+        hdr.as_str()
+    } else {
         let ds: Vec<&str> = docs.iter().map(|(d, _)| d.as_str()).collect();
-        let Some(p) = shell_lex::validate_heredoc_write_sinks(&hdr, &ds) else { return false };
-        if p.has_inline_verifier || p.write_targets.iter().any(|w| !valid_shell_path(w, &canon, &sh, false))
-            || p.read_paths.iter().any(|r| !valid_shell_path(r, &canon, &sh, true)) { return false; }
+        let Some(p) = shell_lex::validate_heredoc_write_sinks(&hdr, &ds) else {
+            return false;
+        };
+        if p.has_inline_verifier
+            || p.write_targets
+                .iter()
+                .any(|w| !valid_shell_path(w, &canon, &sh, false))
+            || p.read_paths
+                .iter()
+                .any(|r| !valid_shell_path(r, &canon, &sh, true))
+        {
+            return false;
+        }
         scan_buf = p.scan_header;
         scan_buf.as_str()
     };
-    let Some(cmds) = shell_lex::lex_static_bucket_tokens(scan) else { return false };
-    if !is_allowed_bucket_commands(&cmds) { return false; }
-    let Some(cands) = shell_risk::expand_command_candidates(scan) else { return false };
+    let Some(cmds) = shell_lex::lex_static_bucket_tokens(scan) else {
+        return false;
+    };
+    if !is_allowed_bucket_commands(&cmds) {
+        return false;
+    }
+    let Some(cands) = shell_risk::expand_command_candidates(scan) else {
+        return false;
+    };
     use shell_lex::ShellTokenKind as K;
     cmds.iter().all(|c| {
         check_shell_candidate(K::Command, &c.command, &base, &canon, &sh)
-            && c.env_assigns.iter().all(|e| check_shell_candidate(K::Arg, e, &base, &canon, &sh))
-            && c.args.iter().all(|a| check_shell_candidate(K::Arg, a, &base, &canon, &sh))
-            && c.redirects.iter().all(|r| check_shell_candidate(K::RedirectTarget, r, &base, &canon, &sh))
-    }) && cands.iter().all(|(k, c)| check_shell_candidate(*k, c, &base, &canon, &sh))
+            && c.env_assigns
+                .iter()
+                .all(|e| check_shell_candidate(K::Arg, e, &base, &canon, &sh))
+            && c.args
+                .iter()
+                .all(|a| check_shell_candidate(K::Arg, a, &base, &canon, &sh))
+            && c.redirects
+                .iter()
+                .all(|r| check_shell_candidate(K::RedirectTarget, r, &base, &canon, &sh))
+    }) && cands
+        .iter()
+        .all(|(k, c)| check_shell_candidate(*k, c, &base, &canon, &sh))
 }
 
 fn preflight_apply_patch_paths(ctx: &ToolExecCtx<'_>, parsed: &patch_tool::ParsedPatch) -> bool {
-    let (Ok(sh), Ok(canon)) = (ctx.root.shield(), ctx.root.path().canonicalize()) else { return false };
-    if matches!(sh.state(), hex_core::HexignoreState::Error { .. }) || canon != ctx.root.path() { return false; }
+    let (Ok(sh), Ok(canon)) = (ctx.root.shield(), ctx.root.path().canonicalize()) else {
+        return false;
+    };
+    if matches!(sh.state(), hex_core::HexignoreState::Error { .. }) || canon != ctx.root.path() {
+        return false;
+    }
     let redactor = redactor_with_canary(ctx.secret);
     parsed.ops.iter().all(|op| {
         let (rel, j) = (op.rel_path(), canon.join(op.rel_path()));
-        files::validate_rel_path(rel).is_ok() && check_ancestors_and_file(&sh, rel, false).is_ok()
-            && redactor.inspect(rel).is_ok() && !j.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+        files::validate_rel_path(rel).is_ok()
+            && check_ancestors_and_file(&sh, rel, false).is_ok()
+            && redactor.inspect(rel).is_ok()
+            && !j
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
             && path_contained(&j, &canon, &sh, false)
     })
 }
 
-fn try_reuse_grant(ctx: &ToolExecCtx<'_>, spec: &ApprovalRequestSpec<'_>, bucket: Option<SessionGrantBucket>) -> Result<bool> {
-    let Some(bucket) = bucket else { return Ok(false) };
-    let (sid, bid, scope, generation, tier) = (
-        ctx.active.session_id.clone(), ctx.active.summary.bot_id.clone(),
-        ctx.root.scope.clone(), ctx.root.generation.clone(), spec.tier,
-    );
-    let Some(grant_id) = ctx.rt.store.db.call(move |db| find_reusable_session_grant(db, &sid, &bid, &scope, &generation, tier, bucket))? else {
+fn try_reuse_grant(
+    ctx: &ToolExecCtx<'_>,
+    spec: &ApprovalRequestSpec<'_>,
+    bucket: Option<SessionGrantBucket>,
+) -> Result<bool> {
+    let Some(bucket) = bucket else {
         return Ok(false);
     };
-    let receipt = publish_reused_session_grant(ctx.rt, spec, format!("{}:session_grant", spec.call_id), grant_id);
+    let (sid, bid, scope, generation, tier) = (
+        ctx.active.session_id.clone(),
+        ctx.active.summary.bot_id.clone(),
+        ctx.root.scope.clone(),
+        ctx.root.generation.clone(),
+        spec.tier,
+    );
+    let Some(grant_id) = ctx.rt.store.db.call(move |db| {
+        find_reusable_session_grant(db, &sid, &bid, &scope, &generation, tier, bucket)
+    })?
+    else {
+        return Ok(false);
+    };
+    let receipt = publish_reused_session_grant(
+        ctx.rt,
+        spec,
+        format!("{}:session_grant", spec.call_id),
+        grant_id,
+    );
     record_emitted_receipt(ctx.emitted_receipts, receipt);
     Ok(true)
+}
+
+/// Shared Channel B handler for `hex_session_rotate` (Direct HTTP & Pure BYOS `SessionControlOnly` MCP).
+/// Enforces same-session binding, `INV-V38-D03` (`OutcomeUnknown`/pending fail-closed), and
+/// `INV-V38-D05` (runs through `decide_control_intent(AgentTool)` and NEVER silently force-rotates).
+pub(crate) fn invoke_session_rotate_tool(
+    store: &Store,
+    session_id: &SessionId,
+    bot_id: Option<&BotId>,
+    args: &serde_json::Value,
+) -> std::result::Result<String, (i32, String)> {
+    use hex_core::epoch_policy::{
+        ControlIntentAction, ControlIntentInput, DIRECT_EXECUTE_CONFIDENCE_BPS, IntentDecision,
+        IntentPolarity, IntentTriggerSource, PolicyTargetScope, decide_control_intent,
+    };
+    let red = SecretRedactor::new();
+    let im =
+        context::parse_epoch_inherit(args.get("inherit_mode").and_then(serde_json::Value::as_str));
+    let focus = args
+        .get("focus_hint")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let carry = args
+        .get("carry_over_prompt")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let reason = context::sanitize_epoch_reason(
+        args.get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Agent suggested opening a fresh context segment"),
+    );
+    if focus.as_deref().is_some_and(|h| {
+        h.len() > MAX_EPOCH_FOCUS_HINT_BYTES || red.inspect_workspace_source(h).is_err()
+    }) || carry.as_deref().is_some_and(|c| {
+        c.len() > MAX_EPOCH_CARRY_OVER_PROMPT_BYTES || red.inspect_workspace_source(c).is_err()
+    }) {
+        return Err((-32602, "focus_hint or carry_over_prompt rejected".into()));
+    }
+    let scope_kind = args
+        .get("scope")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("single_bot")
+        .to_owned();
+    let (sid, req_bot) = (session_id.clone(), bot_id.cloned());
+    store
+        .db
+        .write(move |db| {
+            let sess = SessionSummary::get(db, &sid)?;
+            require(!sess.archived)?;
+            context::writable(db, &sid)?;
+            let all = match &sess.target {
+                SessionTarget::DirectBot { bot_id } => vec![bot_id.clone()],
+                SessionTarget::GroupChat { group_id } => Group::get(db, group_id)?.member_bot_ids,
+            };
+            let wire_scope = if scope_kind == "whole_room" {
+                EpochRotationScope::WholeRoom
+            } else {
+                let chosen = req_bot
+                    .filter(|b| all.contains(b))
+                    .or_else(|| all.first().cloned())
+                    .ok_or(Error::Invalid)?;
+                EpochRotationScope::SingleBot { bot_id: chosen }
+            };
+            let target_bots = match &wire_scope {
+                EpochRotationScope::SingleBot { bot_id } => vec![bot_id.clone()],
+                EpochRotationScope::SelectedBots { bot_ids } => bot_ids.clone(),
+                EpochRotationScope::WholeRoom => all,
+            };
+            for b in &target_bots {
+                if let (Ok(su), Ok(bu)) = (
+                    uuid::Uuid::parse_str(sid.as_str()),
+                    uuid::Uuid::parse_str(b.as_str()),
+                ) && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM effects e JOIN turns t ON t.id=e.turn_id
+                     WHERE e.status='OutcomeUnknown' AND t.session_id=?1 AND t.bot_id=?2)",
+                    rusqlite::params![su, bu],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Error::Rpc(ErrorCode::UnknownSideEffectInFlight));
+                }
+                if crate::platform::probe_cache::has_blocking_pending_native_turn(
+                    db,
+                    sid.as_str(),
+                    b.as_str(),
+                )? {
+                    return Err(Error::Rpc(ErrorCode::UnknownSideEffectInFlight));
+                }
+            }
+            let (policy, _, _) = context::load_epoch_policy_detail(db, Some(&sid))?;
+            let decision = decide_control_intent(&ControlIntentInput {
+                raw_text: None,
+                polarity: IntentPolarity::Command,
+                action: ControlIntentAction::Rotate,
+                scope: match &wire_scope {
+                    EpochRotationScope::SingleBot { .. } => PolicyTargetScope::SingleBot,
+                    EpochRotationScope::SelectedBots { bot_ids } => {
+                        PolicyTargetScope::SelectedBots(bot_ids.len())
+                    }
+                    EpochRotationScope::WholeRoom => PolicyTargetScope::WholeRoom,
+                },
+                inherit_mode: context::to_core_epoch_inherit(im),
+                trigger_source: IntentTriggerSource::AgentTool,
+                policy_action: context::to_core_epoch_action(policy.action),
+                confidence_bps: DIRECT_EXECUTE_CONFIDENCE_BPS,
+                // Active tool invocation runs mid-turn (`is_turn_idle = false`): NEVER silently
+                // force-rotate; emit non-blocking `RotationConfirmSuggested` instead (`INV-V38-D05`).
+                is_turn_idle: false,
+                has_unknown_side_effect: false,
+            });
+            let seq = context::emit_rotation_confirm_suggestion(
+                db,
+                context::RotationConfirmSuggestion {
+                    session_id: sid,
+                    scope: wire_scope,
+                    inherit_mode: im,
+                    focus_hint: focus,
+                    carry_over_prompt: carry,
+                    confidence_bps: DIRECT_EXECUTE_CONFIDENCE_BPS,
+                    reason,
+                },
+            )?;
+            let status = if decision == IntentDecision::IgnoreAsNormalMessage {
+                "ignored"
+            } else {
+                "confirm_suggested"
+            };
+            Ok(serde_json::json!({"status": status, "seq": seq.get()}).to_string())
+        })
+        .map_err(|e| (-32003, format!("hex_session_rotate denied: {e}")))
+}
+
+/// Shared Channel B handler for `hex_session_policy_set` (Direct HTTP & Pure BYOS MCP).
+/// Fail-closed against prompt-injected privilege escalation: `AgentTool` may ONLY adjust
+/// low-risk reminder thresholds for `current_room` (`Remind` / `ManualOnly` + `HandoffCapsule`
+/// / `MemoryOnly`). Global scope, `AutoRotate`, and `CleanSlate` ALWAYS require human UI confirm.
+pub(crate) fn invoke_session_policy_set_tool(
+    store: &Store,
+    session_id: &SessionId,
+    args: &serde_json::Value,
+) -> std::result::Result<String, (i32, String)> {
+    use hex_core::epoch_policy::{
+        ControlIntentAction, ControlIntentInput, DIRECT_EXECUTE_CONFIDENCE_BPS, IntentDecision,
+        IntentPolarity, IntentTriggerSource, PolicyTargetScope, decide_control_intent,
+    };
+    let target_scope = args
+        .get("target_scope")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("current_room");
+    if target_scope != "current_room" {
+        return Err((
+            -32003,
+            "Denied: global policy changes require human confirmation in Settings UI".into(),
+        ));
+    }
+    if let Some(a) = args.get("action") {
+        let Some(a_str) = a.as_str() else {
+            return Err((-32602, "Invalid action field".into()));
+        };
+        if !matches!(a_str, "remind" | "manual_only") {
+            return Err((
+                -32003,
+                "Denied: auto_rotate requires human confirmation in Settings UI".into(),
+            ));
+        }
+    }
+    if let Some(im) = args.get("default_inherit_mode") {
+        let Some(im_str) = im.as_str() else {
+            return Err((-32602, "Invalid default_inherit_mode field".into()));
+        };
+        if !matches!(im_str, "handoff_capsule" | "memory_only") {
+            return Err((
+                -32003,
+                "Denied: clean_slate requires human confirmation in Settings UI".into(),
+            ));
+        }
+    }
+    let (sid, args_c) = (session_id.clone(), args.clone());
+    store
+        .db
+        .write(move |db| {
+            let sess = SessionSummary::get(db, &sid)?;
+            require(!sess.archived)?;
+            context::writable(db, &sid)?;
+            let (mut p, _, _) = context::load_epoch_policy_detail(db, Some(&sid))?;
+            if let Some(v) = args_c.get("compaction_limit") {
+                p.compaction_limit = if v.is_null() {
+                    None
+                } else {
+                    Some(
+                        v.as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or(Error::Invalid)?,
+                    )
+                };
+            }
+            if let Some(v) = args_c.get("threshold_pct") {
+                p.threshold_pct = if v.is_null() {
+                    None
+                } else {
+                    Some(
+                        v.as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .ok_or(Error::Invalid)?,
+                    )
+                };
+            }
+            if let Some(v) = args_c.get("turn_limit") {
+                p.turn_limit = if v.is_null() {
+                    None
+                } else {
+                    Some(
+                        v.as_u64()
+                            .and_then(|n| u16::try_from(n).ok())
+                            .ok_or(Error::Invalid)?,
+                    )
+                };
+            }
+            if let Some(m) = args_c
+                .get("milestone_remind")
+                .and_then(serde_json::Value::as_bool)
+            {
+                p.milestone_remind = m;
+            }
+            if let Some(a) = args_c.get("action").and_then(serde_json::Value::as_str) {
+                p.action = context::parse_epoch_action(a);
+            }
+            if let Some(im) = args_c
+                .get("default_inherit_mode")
+                .and_then(serde_json::Value::as_str)
+            {
+                p.default_inherit_mode = context::parse_epoch_inherit(Some(im));
+            }
+            valid(p.is_valid())?;
+            let decision = decide_control_intent(&ControlIntentInput {
+                raw_text: None,
+                polarity: IntentPolarity::Command,
+                action: ControlIntentAction::SetPolicy,
+                scope: PolicyTargetScope::WholeRoom,
+                inherit_mode: context::to_core_epoch_inherit(p.default_inherit_mode),
+                trigger_source: IntentTriggerSource::AgentTool,
+                policy_action: context::to_core_epoch_action(p.action),
+                confidence_bps: DIRECT_EXECUTE_CONFIDENCE_BPS,
+                is_turn_idle: false,
+                has_unknown_side_effect: false,
+            });
+            if decision == IntentDecision::IgnoreAsNormalMessage
+                || !matches!(
+                    p.action,
+                    EpochPolicyAction::Remind | EpochPolicyAction::ManualOnly
+                )
+                || !matches!(
+                    p.default_inherit_mode,
+                    EpochInheritMode::HandoffCapsule | EpochInheritMode::MemoryOnly
+                )
+            {
+                return Err(Error::Denied);
+            }
+            db.execute(
+                "INSERT INTO session_epoch_state(session_id,room_boundary_seq,epoch_policy_json,updated_at_ms)
+                 VALUES(?1,0,?2,?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   epoch_policy_json=excluded.epoch_policy_json,
+                   updated_at_ms=excluded.updated_at_ms",
+                rusqlite::params![sid.as_str(), json(&p)?, now()?.get() as i64],
+            )?;
+            Ok(serde_json::json!({"status": "updated", "policy": p}).to_string())
+        })
+        .map_err(|e| match e {
+            Error::Denied => (
+                -32003,
+                "Denied: privileged policy mutation requires human confirmation in Settings UI"
+                    .into(),
+            ),
+            other => (-32602, format!("hex_session_policy_set failed: {other}")),
+        })
+}
+
+/// Dispatches the 2 non-workspace Direct HTTP session-control tools (`hex_session_rotate`,
+/// `hex_session_policy_set`) without requiring a workspace `work_root`.
+pub(super) fn dispatch_session_control_tool(
+    rt: &Runtime,
+    active: &Active,
+    secret: &[u8],
+    emitted_receipts: &std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
+    call: ToolCallIntent,
+) -> Result<ToolCallExecution> {
+    let outcome = match call.name.as_str() {
+        TOOL_HEX_SESSION_ROTATE => invoke_session_rotate_tool(
+            &rt.store,
+            &active.session_id,
+            Some(&active.summary.bot_id),
+            &call.args,
+        ),
+        TOOL_HEX_SESSION_POLICY_SET => {
+            invoke_session_policy_set_tool(&rt.store, &active.session_id, &call.args)
+        }
+        _ => return Err(Error::Denied),
+    };
+    rt.changes.notify();
+    let (ok, text) = match outcome {
+        Ok(body) => (true, sanitize_for_model(&body, secret)),
+        Err((_, msg)) => (false, sanitize_for_model(&msg, secret)),
+    };
+    let receipt = ToolReceiptSummary {
+        call_id: call.call_id,
+        tool_name: call.name.clone(),
+        tier: ToolExecutionTier::ReadChip,
+        status: if ok {
+            ToolExecutionStatus::Committed
+        } else {
+            ToolExecutionStatus::Failed
+        },
+        summary: format!("{} {}", call.name, if ok { "ok" } else { "denied" }),
+        digest: None,
+        affected_target: Some(active.session_id.as_str().to_owned()),
+        payload: None,
+    };
+    record_emitted_receipt(emitted_receipts, receipt.clone());
+    let a = active.clone();
+    let _ = rt
+        .store
+        .db
+        .write(move |db| a.publish_tool(db, receipt, None));
+    rt.changes.notify();
+    Ok(ToolCallExecution {
+        content: text,
+        is_error: !ok,
+    })
 }
 
 /// Dispatches one of the trusted DirectLlm ADE primitives with full security gating.
@@ -610,23 +1201,58 @@ pub(super) fn dispatch_coding_tool(
                 });
             }
             if !preflight_apply_patch_paths(&ctx, &parsed) {
-                return Ok(ToolCallExecution { content: "Denied by workspace privacy/containment policy".into(), is_error: true });
+                return Ok(ToolCallExecution {
+                    content: "Denied by workspace privacy/containment policy".into(),
+                    is_error: true,
+                });
             }
             if verdict == Verdict::AutoAllow {
-                return Ok(execute_apply_patch(&ctx, &call.call_id, &parsed, core_mode, PatchApproval::None));
+                return Ok(execute_apply_patch(
+                    &ctx,
+                    &call.call_id,
+                    &parsed,
+                    core_mode,
+                    PatchApproval::None,
+                ));
             }
-            let bucket = (!parsed.has_delete()).then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
+            let bucket =
+                (!parsed.has_delete()).then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
             let mut spec = ApprovalRequestSpec {
-                active: ctx.active, scope_id: Some(&ctx.root.scope), generation: Some(&ctx.root.generation),
-                call_id: &call.call_id, tool_name: TOOL_APPLY_PATCH, target: &target, tier,
-                requires_host_approval_receipt: false, high_severity: parsed.has_delete(), guardian: None, mcp_min_autonomy: None,
+                active: ctx.active,
+                scope_id: Some(&ctx.root.scope),
+                generation: Some(&ctx.root.generation),
+                call_id: &call.call_id,
+                tool_name: TOOL_APPLY_PATCH,
+                target: &target,
+                tier,
+                requires_host_approval_receipt: false,
+                high_severity: parsed.has_delete(),
+                guardian: None,
+                mcp_min_autonomy: None,
             };
             if try_reuse_grant(&ctx, &spec, bucket)? {
-                let _ = guardian::record_deterministic(&ctx.rt.store, &g_input, GuardianVerdictKind::AllowLowRisk, "reused approved session grant for workspace write");
-                return Ok(execute_apply_patch(&ctx, &call.call_id, &parsed, core_mode, PatchApproval::Scoped));
+                let _ = guardian::record_deterministic(
+                    &ctx.rt.store,
+                    &g_input,
+                    GuardianVerdictKind::AllowLowRisk,
+                    "reused approved session grant for workspace write",
+                );
+                return Ok(execute_apply_patch(
+                    &ctx,
+                    &call.call_id,
+                    &parsed,
+                    core_mode,
+                    PatchApproval::Scoped,
+                ));
             }
-            spec.guardian = Some(guardian::record_deterministic(&ctx.rt.store, &g_input, GuardianVerdictKind::EscalateNeedsYou, "workspace file patch requires human approval"));
-            let (approval_id, approval_rx) = approvals.register_with_bucket(ctx.rt, spec, bucket)?;
+            spec.guardian = Some(guardian::record_deterministic(
+                &ctx.rt.store,
+                &g_input,
+                GuardianVerdictKind::EscalateNeedsYou,
+                "workspace file patch requires human approval",
+            ));
+            let (approval_id, approval_rx) =
+                approvals.register_with_bucket(ctx.rt, spec, bucket)?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
             match decision {
                 ToolApprovalResolution::Rejected => Ok(ToolCallExecution {
@@ -715,20 +1341,37 @@ pub(super) fn dispatch_coding_tool(
             }
             let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
             let bucket = is_safe_workspace_shell_for_bucket(
-                ctx.root, ctx.secret, core_mode, &parsed.command, None, risk, is_push_or_hook,
+                ctx.root,
+                ctx.secret,
+                core_mode,
+                &parsed.command,
+                None,
+                risk,
+                is_push_or_hook,
                 outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
-            ).then_some(SessionGrantBucket::WorkspaceSafeCommand);
+            )
+            .then_some(SessionGrantBucket::WorkspaceSafeCommand);
             let spec = ApprovalRequestSpec {
-                active: ctx.active, scope_id: Some(&ctx.root.scope), generation: Some(&ctx.root.generation),
-                call_id: &call.call_id, tool_name: TOOL_RUN_SHELL, target: &target, tier, requires_host_approval_receipt,
-                high_severity: requires_host_approval_receipt || risk == Risk::DestructiveMutation || is_push_or_hook
+                active: ctx.active,
+                scope_id: Some(&ctx.root.scope),
+                generation: Some(&ctx.root.generation),
+                call_id: &call.call_id,
+                tool_name: TOOL_RUN_SHELL,
+                target: &target,
+                tier,
+                requires_host_approval_receipt,
+                high_severity: requires_host_approval_receipt
+                    || risk == Risk::DestructiveMutation
+                    || is_push_or_hook
                     || outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
-                guardian: Some(outcome.annotation), mcp_min_autonomy: None,
+                guardian: Some(outcome.annotation),
+                mcp_min_autonomy: None,
             };
             if try_reuse_grant(&ctx, &spec, bucket)? {
                 return run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed);
             }
-            let (approval_id, approval_rx) = approvals.register_with_bucket(ctx.rt, spec, bucket)?;
+            let (approval_id, approval_rx) =
+                approvals.register_with_bucket(ctx.rt, spec, bucket)?;
             let decision = wait_for_approval(&approval_rx, ctx.cancel, approvals, &approval_id)?;
             match decision {
                 ToolApprovalResolution::Rejected => Ok(ToolCallExecution {

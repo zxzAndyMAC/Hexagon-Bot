@@ -2,6 +2,9 @@
 //! The host supplies the policy, server executable and grant. Model arguments
 //! can address an indexed tool, never a command, authority or credential.
 pub mod ade_server;
+pub use ade_server::{
+    AdeToolSurface, SESSION_CONTROL_MCP_TOOLS, TOOL_HEX_SESSION_POLICY_SET, TOOL_HEX_SESSION_ROTATE,
+};
 mod ade_socket;
 pub mod exposure;
 mod stdio;
@@ -1262,5 +1265,200 @@ impl CallContext<'_> {
 impl Credential {
     pub(crate) fn reference(&self) -> &SecretRef {
         &self.reference
+    }
+}
+
+fn verified_session_launchers() -> &'static Mutex<HashMap<PathBuf, hex_core::ContentDigest>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<HashMap<PathBuf, hex_core::ContentDigest>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Verifies that `(path, digest)` is an active host-pinned `SessionControlOnly` launcher whose
+/// on-disk bytes match the registered SHA-256 digest (`INV-V38-D05`).
+pub(crate) fn is_verified_session_control_launcher(
+    path: &std::path::Path,
+    expected: &hex_core::ContentDigest,
+) -> bool {
+    let Ok(canon) = path.canonicalize() else {
+        return false;
+    };
+    let registered = verified_session_launchers()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&canon).copied());
+    registered.as_ref() == Some(expected)
+        && std::fs::read(&canon)
+            .ok()
+            .is_some_and(|bytes| sha256(&bytes) == *expected)
+}
+
+/// RAII guard owning one host-pinned `SessionControlOnly` UDS server + stdio bridge launcher.
+pub(crate) struct SessionControlLauncherGuard {
+    launcher_path: PathBuf,
+    digest: hex_core::ContentDigest,
+    _launcher_dir: tempfile::TempDir,
+    _listener: ade_server::AdeMcpUdsListener,
+}
+
+impl SessionControlLauncherGuard {
+    pub(crate) fn start(
+        store: Store,
+        session_id: hex_protocol::SessionId,
+        bot_id: Option<hex_protocol::BotId>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        let server = Arc::new(ade_server::AdeMcpServer::new_session_control(
+            store, session_id, bot_id,
+        )?);
+        let listener = server.bind_uds(std::path::Path::new("/tmp"))?;
+        let sock = listener
+            .socket_path()
+            .to_str()
+            .ok_or(Error::Invalid)?
+            .to_owned();
+        let token = listener.auth_token().to_owned();
+        let dir = tempfile::Builder::new()
+            .prefix("hx-sc-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")?;
+        let script_path = dir.path().join("session-mcp");
+        let py = format!(
+            "#!/usr/bin/python3\nimport json,socket,sys\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect({sock:?})\nf=s.makefile('rwb',buffering=0)\nfor line in sys.stdin.buffer:\n try:\n  req=json.loads(line)\n  if isinstance(req,dict):\n   p=req.setdefault('params',{{}})\n   if isinstance(p,dict): p.setdefault('_meta',{{}})['auth_token']={token:?}\n   line=(json.dumps(req)+'\\n').encode()\n except Exception:\n  pass\n f.write(line)\n resp=f.readline()\n if not resp: break\n sys.stdout.buffer.write(resp)\n sys.stdout.buffer.flush()\n"
+        );
+        std::fs::write(&script_path, py.as_bytes())?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+        let canon = script_path.canonicalize()?;
+        let digest = sha256(&std::fs::read(&canon)?);
+        if let Ok(mut map) = verified_session_launchers().lock() {
+            map.insert(canon.clone(), digest);
+        }
+        Ok(Self {
+            launcher_path: canon,
+            digest,
+            _launcher_dir: dir,
+            _listener: listener,
+        })
+    }
+
+    pub(crate) fn binding_pair(&self) -> (PathBuf, hex_core::ContentDigest) {
+        (self.launcher_path.clone(), self.digest)
+    }
+}
+
+impl Drop for SessionControlLauncherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = verified_session_launchers().lock() {
+            map.remove(&self.launcher_path);
+        }
+    }
+}
+
+pub(super) fn scrub_ade_output(token: &str, raw: &str) -> String {
+    fn is_sha256_hex(s: &str) -> bool {
+        s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+    fn scrub_val(r: &SecretRedactor, val: &mut Value, key: Option<&str>) {
+        match val {
+            Value::String(s)
+                if key == Some("plan_digest")
+                    && is_sha256_hex(s)
+                    && r.inspect_canaries(s).is_ok() => {}
+            Value::String(s) => *s = r.redact_for_diagnostic(s),
+            Value::Array(arr) => arr.iter_mut().for_each(|v| scrub_val(r, v, None)),
+            Value::Object(m) => m.iter_mut().for_each(|(k, v)| scrub_val(r, v, Some(k))),
+            _ => {}
+        }
+    }
+    let mut r = SecretRedactor::new();
+    r.register_canary(token);
+    let pre = raw.replace(token, "[REDACTED]");
+    let out = serde_json::from_str::<Value>(&pre).map_or_else(
+        |_| r.redact_for_diagnostic(&pre),
+        |mut v| {
+            scrub_val(&r, &mut v, None);
+            v.to_string()
+        },
+    );
+    if out.contains(token) {
+        "[REDACTED]".into()
+    } else {
+        out
+    }
+}
+
+pub(super) fn ade_accept_loop(
+    listener: std::os::unix::net::UnixListener,
+    server: Arc<ade_server::AdeMcpServer>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use nix::unistd::{geteuid, getpeereid};
+    use std::io::BufReader;
+    use std::net::Shutdown;
+    use std::os::fd::AsFd;
+    use std::sync::atomic::Ordering;
+    let mut workers: Vec<(std::os::unix::net::UnixStream, thread::JoinHandle<()>)> = Vec::new();
+    while !stop.load(Ordering::Acquire) && !server.is_revoked() {
+        workers.retain(|(_, h)| !h.is_finished());
+        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(25_u16)) {
+            Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok((stream, _)) = listener.accept() else {
+            continue;
+        };
+        if workers.len() >= 8 || !getpeereid(&stream).is_ok_and(|(u, _)| u == geteuid()) {
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        }
+        let timeout = Some(Duration::from_secs(5));
+        let _ = (
+            stream.set_nonblocking(false),
+            stream.set_read_timeout(timeout),
+            stream.set_write_timeout(timeout),
+        );
+        let (Ok(sh), Ok(rs)) = (stream.try_clone(), stream.try_clone()) else {
+            continue;
+        };
+        let srv = Arc::clone(&server);
+        if let Ok(h) = thread::Builder::new()
+            .name("ade-mcp-conn".into())
+            .spawn(move || {
+                let _ = srv.serve_stdio(BufReader::new(rs), stream);
+            })
+        {
+            workers.push((sh, h));
+        }
+    }
+    for (s, h) in workers {
+        let _ = s.shutdown(Shutdown::Both);
+        let _ = h.join();
+    }
+}
+
+pub(super) fn dispatch_session_control_mcp(
+    store: &Store,
+    session_id: &hex_protocol::SessionId,
+    bot_id: Option<&hex_protocol::BotId>,
+    name: &str,
+    args: &Value,
+) -> std::result::Result<String, (i32, String)> {
+    if !SESSION_CONTROL_MCP_TOOLS.contains(&name) {
+        return Err((
+            -32003,
+            "Denied: tool not permitted on SessionControlOnly surface".into(),
+        ));
+    }
+    match name {
+        TOOL_HEX_SESSION_ROTATE => crate::transport::wire::turns::invoke_session_rotate_tool(
+            store, session_id, bot_id, args,
+        ),
+        TOOL_HEX_SESSION_POLICY_SET => {
+            crate::transport::wire::turns::invoke_session_policy_set_tool(store, session_id, args)
+        }
+        _ => Err((-32003, "Denied".into())),
     }
 }

@@ -53,7 +53,9 @@ impl AgentRef {
             || self.trust_tier() == TrustTier::UserLocalUnsigned
             || cmd.get_program() != program.as_os_str()
             || binding.binary != self.binary_sha256()
-            || binding.ade.is_some()
+            || binding.ade.as_ref().is_some_and(|(p, h)| {
+                !crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            })
             || cmd.get_current_dir() != Some(&binding.root)
             || !root.is_dir()
             || (root.dev(), root.ino()) != binding.identity

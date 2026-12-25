@@ -1,5 +1,9 @@
-//! Context-epoch rotation policy, 3-lever snooze/anti-thrash, and clause-scoped polarity guard.
+//! Context-epoch rotation policy, 4-lever snooze/anti-thrash, and clause-scoped polarity guard.
 
+pub const DEFAULT_COMPACTION_LIMIT: u32 = 3;
+pub const MIN_COMPACTION_LIMIT: u32 = 1;
+pub const MAX_COMPACTION_LIMIT: u32 = 20;
+pub const SNOOZE_COMPACTION_STEP: u32 = 1;
 pub const DEFAULT_THRESHOLD_PCT: u8 = 70;
 pub const MIN_THRESHOLD_PCT: u8 = 50;
 pub const MAX_THRESHOLD_PCT: u8 = 90;
@@ -28,6 +32,7 @@ pub enum EpochPolicyAction {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EpochRotationPolicy {
+    pub compaction_limit: Option<u32>,
     pub threshold_pct: Option<u8>,
     pub turn_limit: Option<u16>,
     pub milestone_remind: bool,
@@ -37,7 +42,8 @@ pub struct EpochRotationPolicy {
 impl Default for EpochRotationPolicy {
     fn default() -> Self {
         Self {
-            threshold_pct: Some(DEFAULT_THRESHOLD_PCT),
+            compaction_limit: Some(DEFAULT_COMPACTION_LIMIT),
+            threshold_pct: None,
             turn_limit: None,
             milestone_remind: true,
             action: EpochPolicyAction::Remind,
@@ -48,16 +54,21 @@ impl Default for EpochRotationPolicy {
 impl EpochRotationPolicy {
     #[must_use]
     pub fn normalized(mut self) -> Self {
-        self.threshold_pct = self
-            .threshold_pct
-            .map(|p| p.clamp(MIN_THRESHOLD_PCT, MAX_THRESHOLD_PCT));
+        let clamp_c = |n: u32| n.clamp(MIN_COMPACTION_LIMIT, MAX_COMPACTION_LIMIT);
+        let clamp_p = |p: u8| p.clamp(MIN_THRESHOLD_PCT, MAX_THRESHOLD_PCT);
+        self.compaction_limit = self.compaction_limit.map(clamp_c);
+        self.threshold_pct = self.threshold_pct.map(clamp_p);
         self.turn_limit = self.turn_limit.filter(|&l| l > 0);
         self
     }
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        let ok = |p| (MIN_THRESHOLD_PCT..=MAX_THRESHOLD_PCT).contains(&p);
-        self.threshold_pct.is_none_or(ok) && self.turn_limit.is_none_or(|l| l >= 1)
+        self.compaction_limit
+            .is_none_or(|n| (MIN_COMPACTION_LIMIT..=MAX_COMPACTION_LIMIT).contains(&n))
+            && self
+                .threshold_pct
+                .is_none_or(|p| (MIN_THRESHOLD_PCT..=MAX_THRESHOLD_PCT).contains(&p))
+            && self.turn_limit.is_none_or(|l| l >= 1)
     }
 }
 /// Strict precedence: `SingleCommand > RoomOverride > GlobalDefault`.
@@ -73,16 +84,25 @@ pub fn resolve_effective_policy(
 pub struct SnoozeWindow {
     pub snoozed_until_pct: u8,
     pub snoozed_until_turn: u64,
+    pub snoozed_until_compaction: Option<u32>,
 }
 #[must_use]
 pub fn compute_snooze(pct: u8, turn: u64) -> SnoozeWindow {
     SnoozeWindow {
         snoozed_until_pct: pct.saturating_add(SNOOZE_PCT_STEP).min(SNOOZE_PCT_CAP),
         snoozed_until_turn: turn.saturating_add(SNOOZE_TURN_STEP),
+        snoozed_until_compaction: None,
     }
+}
+#[must_use]
+pub fn compute_snooze_with_compaction(pct: u8, turn: u64, compaction_count: u32) -> SnoozeWindow {
+    let mut w = compute_snooze(pct, turn);
+    w.snoozed_until_compaction = Some(compaction_count.saturating_add(SNOOZE_COMPACTION_STEP));
+    w
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyTriggerReason {
+    CompactionLimit,
     UsageThreshold,
     TurnLimit,
     PlanCompleted,
@@ -90,6 +110,7 @@ pub enum PolicyTriggerReason {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EpochTriggerInput {
+    pub compaction_count: u32,
     pub used_pct: u8,
     pub turns_in_epoch: u64,
     pub current_turn: u64,
@@ -115,7 +136,7 @@ pub enum PolicyTriggerOutcome {
         reason: PolicyTriggerReason,
     },
 }
-/// Evaluates the 3-lever policy with snooze, anti-thrash, and fail-closed safety guards.
+/// Evaluates the 4-lever policy with snooze, anti-thrash, and fail-closed safety guards.
 #[must_use]
 pub fn evaluate_policy_trigger(
     policy: &EpochRotationPolicy,
@@ -123,9 +144,10 @@ pub fn evaluate_policy_trigger(
 ) -> PolicyTriggerOutcome {
     use {EpochPolicyAction as Act, PolicyTriggerOutcome::*, PolicyTriggerReason::*};
     let (p, u, t) = (policy.normalized(), s.used_pct, s.current_turn);
-    let hard = match (p.threshold_pct, p.turn_limit) {
-        (Some(th), _) if u >= th => Some(UsageThreshold),
-        (_, Some(lim)) if s.turns_in_epoch >= u64::from(lim) => Some(TurnLimit),
+    let hard = match (p.compaction_limit, p.threshold_pct, p.turn_limit) {
+        (Some(lim), _, _) if s.compaction_count >= lim => Some(CompactionLimit),
+        (_, Some(th), _) if u >= th => Some(UsageThreshold),
+        (_, _, Some(lim)) if s.turns_in_epoch >= u64::from(lim) => Some(TurnLimit),
         _ => None,
     };
     let idle_ok = s.idle_ms > CACHE_TTL_IDLE_MS && u >= IDLE_MILESTONE_MIN_PCT;
@@ -135,11 +157,18 @@ pub fn evaluate_policy_trigger(
         _ => None,
     };
     let unsafe_now = !s.is_turn_idle || s.has_unknown_side_effect || s.has_pending_approval;
-    let (last, z) = (s.last_auto_rotate_turn, s.snooze);
-    let thrash = last.is_some_and(|l| t - t.min(l) < MIN_AUTO_ROTATE_TURN_GAP);
-    let snoozed = z.is_some_and(|w| u < w.snoozed_until_pct && t < w.snoozed_until_turn);
+    let thrash = s
+        .last_auto_rotate_turn
+        .is_some_and(|l| t - t.min(l) < MIN_AUTO_ROTATE_TURN_GAP);
+    let effective = hard.or(ms);
+    let snoozed = s.snooze.is_some_and(|w| match effective {
+        Some(CompactionLimit) => w
+            .snoozed_until_compaction
+            .is_some_and(|until| s.compaction_count < until),
+        _ => u < w.snoozed_until_pct && t < w.snoozed_until_turn,
+    });
     let m = p.default_inherit_mode;
-    match (p.action, hard, hard.or(ms)) {
+    match (p.action, hard, effective) {
         (Act::ManualOnly, _, _) | (_, _, None) => NoAction,
         (Act::AutoRotate, Some(_), _) if unsafe_now => DeferUntilSafe,
         (Act::AutoRotate, Some(_), _) if thrash => SuppressedAntiThrash,

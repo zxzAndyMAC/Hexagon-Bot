@@ -10,7 +10,13 @@ use specta::Type;
 
 use crate::primitives::{BotId, SafeU64, SessionId, Sha256Hex, UuidV7};
 
-/// Default context usage percentage that triggers a rotation reminder (`50..=90`).
+/// Default compaction count that triggers a rotation reminder (`1..=20`, §1.6).
+pub const DEFAULT_EPOCH_COMPACTION_LIMIT: u32 = 3;
+/// Minimum permitted `EpochRotationPolicy::compaction_limit`.
+pub const MIN_EPOCH_COMPACTION_LIMIT: u32 = 1;
+/// Maximum permitted `EpochRotationPolicy::compaction_limit`.
+pub const MAX_EPOCH_COMPACTION_LIMIT: u32 = 20;
+/// Legacy usage percentage reference constant (`50..=90`; factory default is `None` per §1.6).
 pub const DEFAULT_EPOCH_THRESHOLD_PCT: u8 = 70;
 /// Minimum permitted `EpochRotationPolicy::threshold_pct`.
 pub const MIN_EPOCH_THRESHOLD_PCT: u8 = 50;
@@ -114,12 +120,17 @@ pub enum ContextEpochStatus {
     Reverted,
 }
 
-/// Three-lever context epoch rotation policy (persisted globally and optionally per room).
+/// Four-lever context epoch rotation policy (persisted globally and optionally per room).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(default)]
 pub struct EpochRotationPolicy {
-    /// Optional usage-percentage trigger (`50..=90`, factory default `Some(70)`).
+    /// Optional compaction-count trigger (`1..=20`, factory default `Some(3)` per §1.6).
+    /// Intentionally always serialized so explicit `None` round-trips cleanly without bouncing back.
+    #[serde(default = "default_compaction_limit")]
+    pub compaction_limit: Option<u32>,
+    /// Optional usage-percentage trigger (`50..=90`, factory default `None` per §1.6).
     /// Intentionally always serialized so explicit `None` round-trips cleanly against `#[serde(default)]`.
+    #[serde(default)]
     pub threshold_pct: Option<u8>,
     /// Optional turn-count trigger (e.g., `None` | `20` | `30` | `50`; contract `1..=500`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,7 +146,8 @@ pub struct EpochRotationPolicy {
 impl Default for EpochRotationPolicy {
     fn default() -> Self {
         Self {
-            threshold_pct: Some(DEFAULT_EPOCH_THRESHOLD_PCT),
+            compaction_limit: Some(DEFAULT_EPOCH_COMPACTION_LIMIT),
+            threshold_pct: None,
             turn_limit: None,
             milestone_remind: true,
             action: EpochPolicyAction::Remind,
@@ -145,9 +157,15 @@ impl Default for EpochRotationPolicy {
 }
 
 impl EpochRotationPolicy {
-    /// Validates wire bounds (`threshold_pct` in `50..=90`, `turn_limit` in `1..=500`).
+    /// Validates wire bounds (`compaction_limit` in `1..=20`, `threshold_pct` in `50..=90`, `turn_limit` in `1..=500`).
     #[must_use]
     pub const fn is_valid(&self) -> bool {
+        let compaction_ok = match self.compaction_limit {
+            Some(limit) => {
+                limit >= MIN_EPOCH_COMPACTION_LIMIT && limit <= MAX_EPOCH_COMPACTION_LIMIT
+            }
+            None => true,
+        };
         let threshold_ok = match self.threshold_pct {
             Some(pct) => pct >= MIN_EPOCH_THRESHOLD_PCT && pct <= MAX_EPOCH_THRESHOLD_PCT,
             None => true,
@@ -156,7 +174,7 @@ impl EpochRotationPolicy {
             Some(limit) => limit >= 1 && limit <= MAX_EPOCH_TURN_LIMIT,
             None => true,
         };
-        threshold_ok && turn_ok
+        compaction_ok && threshold_ok && turn_ok
     }
 }
 
@@ -245,6 +263,8 @@ pub struct BotContextEpochSummary {
     pub archived_in_ui: bool,
     #[serde(default)]
     pub created_at_ms: SafeU64,
+    #[serde(default)]
+    pub compaction_count: u32,
 }
 
 /// Per-member context occupancy snapshot scoped to the member's active context epoch.
@@ -264,8 +284,14 @@ pub struct BotContextUsageEntry {
     pub turns_in_context_epoch: u32,
     #[serde(default)]
     pub measurement_source: String,
+    #[serde(default)]
+    pub compaction_count: u32,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_compaction_limit() -> Option<u32> {
+    Some(DEFAULT_EPOCH_COMPACTION_LIMIT)
 }

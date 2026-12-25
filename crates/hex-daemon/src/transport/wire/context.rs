@@ -10,12 +10,16 @@ use turns::parse;
 pub(super) mod assemble;
 pub(super) mod cache;
 mod compact;
+pub(in crate::transport::wire) mod epoch_intent;
+pub(in crate::transport::wire) mod epochs;
+pub(in crate::transport::wire) mod epochs_query;
+pub(super) mod epochs_tx;
 mod handoff;
 mod host;
 pub(in crate::transport) use host::TurnHost;
 pub(super) mod routing;
 pub mod speculative;
-pub(super) use compact::{compact, history};
+pub(super) use compact::history;
 pub(super) use handoff::seal;
 
 // Host history is limited to 96 KiB. This estimate is a working limit only,
@@ -36,6 +40,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     db.prepare("SELECT bot,through_seq,body FROM context_summaries WHERE session=?")?;
     db.prepare("SELECT parent,digest,response FROM session_handoffs WHERE command=?")?;
     speculative::init(db)?;
+    epochs::init(db)?;
     Ok(())
 }
 
@@ -180,17 +185,34 @@ impl Limits {
 }
 
 fn is_reasoning_model(d: &ModelDescriptor) -> bool {
-    if matches!(d.effort_spec, EffortSpec::Levels { .. } | EffortSpec::Budget { .. }) {
+    if matches!(
+        d.effort_spec,
+        EffortSpec::Levels { .. } | EffortSpec::Budget { .. }
+    ) {
         return true;
     }
-    let id = d.id.rsplit('/').next().unwrap_or(&d.id).to_ascii_lowercase();
+    let id =
+        d.id.rsplit('/')
+            .next()
+            .unwrap_or(&d.id)
+            .to_ascii_lowercase();
     matches!(id.as_str(), "o1" | "o3" | "o4")
         || [
-            "deepseek-", "qwen3", "qwq", "o1-", "o3-", "o4-", "gpt-5", "gemini-2.5", "gemini-3",
+            "deepseek-",
+            "qwen3",
+            "qwq",
+            "o1-",
+            "o3-",
+            "o4-",
+            "gpt-5",
+            "gemini-2.5",
+            "gemini-3",
         ]
         .iter()
         .any(|p| id.starts_with(p))
-        || (id.starts_with("claude-") && !id.starts_with("claude-3") && (id.contains("-4") || id.contains("-5")))
+        || (id.starts_with("claude-")
+            && !id.starts_with("claude-3")
+            && (id.contains("-4") || id.contains("-5")))
 }
 
 fn limits(db: &Connection, backend: &BackendId, model: &str) -> Result<Limits> {
@@ -330,6 +352,525 @@ fn sync_temp_instructions(db: &Connection, sid: &SessionId, tokens: u64) -> Resu
     Ok(())
 }
 
+fn calc_used_pct(u: &ContextUsage, fallback_cap: u32) -> u8 {
+    let denom = u
+        .working_budget_tokens
+        .map_or(u64::from(fallback_cap), SafeU64::get)
+        .max(1);
+    (u.used_tokens.get().saturating_mul(100) / denom).min(100) as u8
+}
+
+pub(super) fn set_epoch_policy_tx(
+    db: &Connection,
+    sid: Option<SessionId>,
+    policy: EpochRotationPolicy,
+) -> Result<A> {
+    valid(policy.is_valid())?;
+    match &sid {
+        None => {
+            let mut app = settings::load(db)?;
+            app.default_epoch_policy = policy;
+            settings::save(db, &app)?;
+        }
+        Some(id) => {
+            let _ = epochs_tx::require_writable_session(db, id)?;
+            db.execute(
+                "INSERT INTO session_epoch_state(session_id,room_boundary_seq,epoch_policy_json,updated_at_ms)
+                 VALUES(?1,0,?2,?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   epoch_policy_json=excluded.epoch_policy_json,
+                   updated_at_ms=excluded.updated_at_ms",
+                params![id.as_str(), json(&policy)?, now()?.get() as i64],
+            )?;
+        }
+    }
+    Ok(A::EpochPolicyUpdated {
+        session_id: sid,
+        policy,
+    })
+}
+
+pub(super) fn manage_context_epoch_tx(
+    db: &Connection,
+    sid: &SessionId,
+    cid: &UuidV7,
+    action: EpochManageAction,
+) -> Result<A> {
+    let _ = epochs_tx::require_writable_session(db, sid)?;
+    match action {
+        EpochManageAction::Rename { title } => {
+            let t = title.trim();
+            valid(!t.is_empty() && t.len() <= MAX_EPOCH_TITLE_BYTES)?;
+            hex_core::SecretRedactor::new()
+                .inspect_workspace_source(t)
+                .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+            require(
+                db.execute(
+                    "UPDATE bot_context_epochs SET title=?1 WHERE context_epoch_id=?2 AND session_id=?3",
+                    params![t, cid.as_str(), sid.as_str()],
+                )? == 1,
+            )?;
+            Ok(A::ContextEpochManaged {
+                session_id: sid.clone(),
+                context_epoch: Some(epochs_query::load_epoch_summary(db, cid)?),
+            })
+        }
+        EpochManageAction::SetArchivedInUi { archived } => {
+            require(
+                db.execute(
+                    "UPDATE bot_context_epochs SET archived_in_ui=?1 WHERE context_epoch_id=?2 AND session_id=?3",
+                    params![i64::from(archived), cid.as_str(), sid.as_str()],
+                )? == 1,
+            )?;
+            Ok(A::ContextEpochManaged {
+                session_id: sid.clone(),
+                context_epoch: Some(epochs_query::load_epoch_summary(db, cid)?),
+            })
+        }
+        EpochManageAction::SnoozeReminder => {
+            let exact: Option<u32> = db
+                .query_row(
+                    "SELECT compaction_count FROM bot_context_epochs WHERE context_epoch_id=?1 AND session_id=?2",
+                    params![cid.as_str(), sid.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let cc: u32 = match exact {
+                Some(n) => n,
+                None => db.query_row(
+                    "SELECT COALESCE(MAX(compaction_count),0) FROM bot_context_epochs WHERE session_id=?1 AND status='active'",
+                    [sid.as_str()],
+                    |r| r.get(0),
+                )?,
+            };
+            let pct = usage(db, sid)
+                .ok()
+                .map_or(0, |u| calc_used_pct(&u, HOST_BUDGET));
+            let sw = hex_core::epoch_policy::compute_snooze_with_compaction(
+                pct,
+                epochs_query::count_user_turns_since(db, sid, 0)?,
+                cc,
+            );
+            let sql = "INSERT INTO session_epoch_state(session_id,room_boundary_seq,snoozed_until_pct,snoozed_until_turn,snoozed_until_compaction,updated_at_ms) VALUES(?1,0,?2,?3,?4,?5) ON CONFLICT(session_id) DO UPDATE SET snoozed_until_pct=excluded.snoozed_until_pct,snoozed_until_turn=excluded.snoozed_until_turn,snoozed_until_compaction=excluded.snoozed_until_compaction,updated_at_ms=excluded.updated_at_ms";
+            db.execute(
+                sql,
+                params![
+                    sid.as_str(),
+                    i64::from(sw.snoozed_until_pct),
+                    sw.snoozed_until_turn as i64,
+                    sw.snoozed_until_compaction.map(i64::from),
+                    now()?.get() as i64
+                ],
+            )?;
+            Ok(A::ContextEpochManaged {
+                session_id: sid.clone(),
+                context_epoch: epochs_query::load_epoch_summary(db, cid).ok(),
+            })
+        }
+    }
+}
+
+pub(super) fn estimate_post_rotation_tokens(
+    db: &Connection,
+    s: &SessionSummary,
+    targets: &[BotId],
+    mode: EpochInheritMode,
+    capsules: &[(BotId, CapsuleGenerationSource, EpochCapsuleDigest)],
+) -> Option<SafeU64> {
+    let mut max_tokens = 0u64;
+    for b in targets {
+        let Ok(bot) = Bot::get(db, b) else { continue };
+        let Ok(slot) = selected(db, s, &bot) else {
+            continue;
+        };
+        let Ok(l) = limits(db, &slot.backend_id, &slot.model_id) else {
+            continue;
+        };
+        let cap_bytes = if mode == EpochInheritMode::HandoffCapsule {
+            capsules
+                .iter()
+                .find(|(x, _, _)| x == b)
+                .and_then(|(_, _, d)| json(d).ok())
+                .map_or(0, |s| s.len())
+        } else {
+            0
+        };
+        let conv = (cap_bytes.div_ceil(4) as u64, cap_bytes);
+        if let Ok((u, _)) = meter(db, s, &bot, &l, conv, 0) {
+            max_tokens = max_tokens.max(u.used_tokens.get());
+        }
+    }
+    safe(max_tokens).ok()
+}
+
+pub(in crate::transport::wire) fn load_epoch_policy_detail(
+    db: &Connection,
+    sid: Option<&SessionId>,
+) -> Result<(
+    EpochRotationPolicy,
+    Option<EpochRotationPolicy>,
+    EpochRotationPolicy,
+)> {
+    let global = settings::load(db)?.default_epoch_policy;
+    let room = match sid {
+        Some(id) if db.table_exists(None, "session_epoch_state")? => db
+            .query_row(
+                "SELECT epoch_policy_json FROM session_epoch_state WHERE session_id=?",
+                [id.as_str()],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(decode::<EpochRotationPolicy>)
+            .transpose()?,
+        _ => None,
+    };
+    Ok((room.unwrap_or(global), room, global))
+}
+
+pub(in crate::transport::wire) fn load_epoch_snooze_state(
+    db: &Connection,
+    sid: &SessionId,
+) -> Result<(Option<hex_core::epoch_policy::SnoozeWindow>, Option<u64>)> {
+    let q =
+        "SELECT snoozed_until_pct,snoozed_until_turn,snoozed_until_compaction,last_auto_rotate_turn
+             FROM session_epoch_state WHERE session_id=?";
+    let Some((p, t, c, la)) = db
+        .query_row(q, [sid.as_str()], |r| {
+            Ok((
+                r.get::<_, Option<i64>>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok((None, None));
+    };
+    let sw =
+        (p.is_some() || t.is_some() || c.is_some()).then(|| hex_core::epoch_policy::SnoozeWindow {
+            snoozed_until_pct: p.unwrap_or(0).clamp(0, 100) as u8,
+            snoozed_until_turn: t.unwrap_or(0).max(0) as u64,
+            snoozed_until_compaction: c.and_then(|v| u32::try_from(v).ok()),
+        });
+    Ok((sw, la.and_then(|v| u64::try_from(v).ok())))
+}
+
+pub(in crate::transport::wire) fn to_core_epoch_policy(
+    p: EpochRotationPolicy,
+) -> hex_core::epoch_policy::EpochRotationPolicy {
+    use hex_core::epoch_policy as core_ep;
+    core_ep::EpochRotationPolicy {
+        compaction_limit: p.compaction_limit,
+        threshold_pct: p.threshold_pct,
+        turn_limit: p.turn_limit,
+        milestone_remind: p.milestone_remind,
+        action: to_core_epoch_action(p.action),
+        default_inherit_mode: to_core_epoch_inherit(p.default_inherit_mode),
+    }
+}
+
+pub(in crate::transport::wire) fn parse_epoch_inherit(s: Option<&str>) -> EpochInheritMode {
+    match s.unwrap_or("handoff_capsule") {
+        "memory_only" => EpochInheritMode::MemoryOnly,
+        "clean_slate" => EpochInheritMode::CleanSlate,
+        _ => EpochInheritMode::HandoffCapsule,
+    }
+}
+
+pub(in crate::transport::wire) fn parse_epoch_action(s: &str) -> EpochPolicyAction {
+    match s {
+        "auto_rotate" => EpochPolicyAction::AutoRotate,
+        "manual_only" => EpochPolicyAction::ManualOnly,
+        _ => EpochPolicyAction::Remind,
+    }
+}
+
+pub(in crate::transport::wire) const fn to_core_epoch_inherit(
+    m: EpochInheritMode,
+) -> hex_core::epoch_policy::EpochInheritMode {
+    use hex_core::epoch_policy::EpochInheritMode as CoreMode;
+    match m {
+        EpochInheritMode::HandoffCapsule => CoreMode::HandoffCapsule,
+        EpochInheritMode::MemoryOnly => CoreMode::MemoryOnly,
+        EpochInheritMode::CleanSlate => CoreMode::CleanSlate,
+    }
+}
+
+pub(in crate::transport::wire) const fn to_core_epoch_action(
+    a: EpochPolicyAction,
+) -> hex_core::epoch_policy::EpochPolicyAction {
+    use hex_core::epoch_policy::EpochPolicyAction as CoreAction;
+    match a {
+        EpochPolicyAction::Remind => CoreAction::Remind,
+        EpochPolicyAction::AutoRotate => CoreAction::AutoRotate,
+        EpochPolicyAction::ManualOnly => CoreAction::ManualOnly,
+    }
+}
+
+pub(in crate::transport::wire) fn sanitize_epoch_reason(s: &str) -> String {
+    let r = hex_core::SecretRedactor::new();
+    let out = if r.inspect_workspace_source(s).is_ok() {
+        s.to_owned()
+    } else {
+        r.redact_for_diagnostic(s)
+    };
+    out.chars().take(MAX_EPOCH_REASON_BYTES / 2).collect()
+}
+
+pub(super) fn resolve_intent_scope(
+    s: &SessionSummary,
+    all: &[BotId],
+    policy_global: bool,
+    scope: Option<&str>,
+    target_bot_ids: &[BotId],
+) -> (
+    hex_core::epoch_policy::PolicyTargetScope,
+    EpochRotationScope,
+) {
+    use hex_core::epoch_policy::PolicyTargetScope as PScope;
+    if policy_global {
+        return (PScope::Global, EpochRotationScope::WholeRoom);
+    }
+    if let SessionTarget::DirectBot { bot_id } = &s.target {
+        return (
+            PScope::SingleDirect,
+            EpochRotationScope::SingleBot {
+                bot_id: bot_id.clone(),
+            },
+        );
+    }
+    let vt: Vec<BotId> = target_bot_ids
+        .iter()
+        .filter(|b| all.contains(b))
+        .cloned()
+        .collect();
+    match (scope, vt.len()) {
+        (Some("whole_room"), _) | (_, 0) => (PScope::WholeRoom, EpochRotationScope::WholeRoom),
+        (_, 1) => (
+            PScope::SingleBot,
+            EpochRotationScope::SingleBot {
+                bot_id: vt[0].clone(),
+            },
+        ),
+        (_, n) => (
+            PScope::SelectedBots(n),
+            EpochRotationScope::SelectedBots { bot_ids: vt },
+        ),
+    }
+}
+
+pub(in crate::transport::wire) struct RotationConfirmSuggestion {
+    pub session_id: SessionId,
+    pub scope: EpochRotationScope,
+    pub inherit_mode: EpochInheritMode,
+    pub focus_hint: Option<String>,
+    pub carry_over_prompt: Option<String>,
+    pub confidence_bps: u16,
+    pub reason: String,
+}
+
+pub(in crate::transport::wire) fn emit_rotation_confirm_suggestion(
+    db: &Connection,
+    req: RotationConfirmSuggestion,
+) -> Result<SafeU64> {
+    let (proposal_id, sid_e) = (fresh(), req.session_id.clone());
+    let topic = StreamTopic::SessionTimeline {
+        session_id: req.session_id,
+    };
+    streams::emit(db, &topic, |seq| StreamPayload::SessionDelta {
+        delta: StreamDeltaEvent::RotationConfirmSuggested {
+            session_id: sid_e,
+            proposal_id,
+            scope: req.scope,
+            inherit_mode: req.inherit_mode,
+            focus_hint: req.focus_hint,
+            carry_over_prompt: req.carry_over_prompt,
+            confidence_bps: req.confidence_bps,
+            reason: req.reason,
+            seq,
+        },
+    })
+}
+
+pub(super) enum CompactionFollowUp {
+    None,
+    AutoRotate {
+        bot_id: BotId,
+        inherit_mode: EpochInheritMode,
+    },
+}
+
+fn emit_epoch_reminder(
+    db: &Connection,
+    sid: &SessionId,
+    bot_id: &BotId,
+    used_pct: u8,
+    reason: String,
+) -> Result<()> {
+    let (sid_e, bid_e) = (sid.clone(), bot_id.clone());
+    streams::emit(
+        db,
+        &StreamTopic::SessionTimeline {
+            session_id: sid.clone(),
+        },
+        |seq| StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::EpochReminderSuggested {
+                session_id: sid_e,
+                bot_ids: vec![bid_e],
+                used_pct,
+                reason,
+                seq,
+            },
+        },
+    )?;
+    Ok(())
+}
+
+const fn from_core_epoch_inherit(m: hex_core::epoch_policy::EpochInheritMode) -> EpochInheritMode {
+    use hex_core::epoch_policy::EpochInheritMode as CoreMode;
+    match m {
+        CoreMode::HandoffCapsule => EpochInheritMode::HandoffCapsule,
+        CoreMode::MemoryOnly => EpochInheritMode::MemoryOnly,
+        CoreMode::CleanSlate => EpochInheritMode::CleanSlate,
+    }
+}
+
+pub(in crate::transport::wire) fn record_compaction_commit(
+    db: &Connection,
+    s: &SessionSummary,
+    bot_id: &BotId,
+    used_pct: u8,
+) -> Result<CompactionFollowUp> {
+    use hex_core::epoch_policy::{
+        EpochTriggerInput, PolicyTriggerOutcome, PolicyTriggerReason, evaluate_policy_trigger,
+    };
+    if !db.table_exists(None, "bot_context_epochs")? {
+        return Ok(CompactionFollowUp::None);
+    }
+    let (cid, _, bseq) =
+        epochs::ensure_materialized_active(db, &s.session_id, bot_id, now()?.get())?;
+    db.execute(
+        "UPDATE bot_context_epochs SET compaction_count=compaction_count+1 WHERE context_epoch_id=?",
+        [cid.as_str()],
+    )?;
+    let count: u32 = db.query_row(
+        "SELECT compaction_count FROM bot_context_epochs WHERE context_epoch_id=?",
+        [cid.as_str()],
+        |r| r.get(0),
+    )?;
+    let (eff, _, _) = load_epoch_policy_detail(db, Some(&s.session_id))?;
+    let (snooze, last_auto) = load_epoch_snooze_state(db, &s.session_id)?;
+    let blocked = epochs::has_in_flight_blocker(db, &s.session_id, bot_id)?;
+    let input = EpochTriggerInput {
+        compaction_count: count,
+        used_pct,
+        turns_in_epoch: epochs_query::count_user_turns_since(db, &s.session_id, bseq)?,
+        current_turn: epochs_query::count_user_turns_since(db, &s.session_id, 0)?,
+        idle_ms: 0,
+        plan_completed: false,
+        is_turn_idle: !s.is_running,
+        has_unknown_side_effect: blocked,
+        has_pending_approval: s.has_needs_you,
+        snooze,
+        last_auto_rotate_turn: last_auto,
+    };
+    let fmt_reason = |r: PolicyTriggerReason| match r {
+        PolicyTriggerReason::CompactionLimit => format!("compaction_limit:{count}"),
+        PolicyTriggerReason::UsageThreshold => format!("usage_threshold:{used_pct}"),
+        PolicyTriggerReason::TurnLimit => "turn_limit".into(),
+        PolicyTriggerReason::PlanCompleted => "plan_completed".into(),
+        PolicyTriggerReason::CacheExpiredIdle => "cache_expired_idle".into(),
+    };
+    match evaluate_policy_trigger(&to_core_epoch_policy(eff), &input) {
+        PolicyTriggerOutcome::SuggestReminder { reason } => {
+            emit_epoch_reminder(db, &s.session_id, bot_id, used_pct, fmt_reason(reason))?;
+            Ok(CompactionFollowUp::None)
+        }
+        PolicyTriggerOutcome::ExecuteAutoRotate {
+            inherit_mode,
+            reason,
+        } => {
+            let wire_mode = from_core_epoch_inherit(inherit_mode);
+            if s.is_running || blocked || wire_mode == EpochInheritMode::CleanSlate {
+                emit_epoch_reminder(db, &s.session_id, bot_id, used_pct, fmt_reason(reason))?;
+                Ok(CompactionFollowUp::None)
+            } else {
+                Ok(CompactionFollowUp::AutoRotate {
+                    bot_id: bot_id.clone(),
+                    inherit_mode: wire_mode,
+                })
+            }
+        }
+        PolicyTriggerOutcome::DeferUntilSafe => {
+            emit_epoch_reminder(
+                db,
+                &s.session_id,
+                bot_id,
+                used_pct,
+                format!("compaction_limit:{count}"),
+            )?;
+            Ok(CompactionFollowUp::None)
+        }
+        _ => Ok(CompactionFollowUp::None),
+    }
+}
+
+fn dispatch_auto_rotations(k: &Kernel, sid: &SessionId, pending: Vec<(BotId, EpochInheritMode)>) {
+    for (bot_id, inherit_mode) in pending {
+        let req = epochs::RotateRequest {
+            command_id: CommandId::new(fresh()),
+            session_id: sid.clone(),
+            scope: EpochRotationScope::SingleBot {
+                bot_id: bot_id.clone(),
+            },
+            inherit_mode,
+            focus_hint: None,
+            trigger_source: EpochTriggerSource::AutoPolicy,
+            carry_over_prompt: None,
+        };
+        if epochs::rotate_context_epoch(k, req).is_err() {
+            let (sid_f, bid_f) = (sid.clone(), bot_id);
+            let _ = k.store.db.write(move |db| {
+                emit_epoch_reminder(db, &sid_f, &bid_f, 0, "auto_rotate_deferred".into())
+            });
+        }
+    }
+}
+
+pub(in crate::transport::wire) fn compact(
+    k: &Kernel,
+    peer: &Session,
+    id: SessionId,
+    hint: Option<String>,
+) -> Result<A> {
+    let (ack, committed_bots) = compact::compact(k, peer, id.clone(), hint)?;
+    if let A::SessionContextCompacted { ref after, .. } = ack
+        && !committed_bots.is_empty()
+    {
+        let pct = calc_used_pct(after, HOST_BUDGET);
+        let sid = id.clone();
+        let auto_rot = k.store.db.write(move |db| {
+            let s = SessionSummary::get(db, &sid)?;
+            let mut pending = Vec::new();
+            for bid in committed_bots {
+                if let CompactionFollowUp::AutoRotate {
+                    bot_id,
+                    inherit_mode,
+                } = record_compaction_commit(db, &s, &bid, pct)?
+                {
+                    pending.push((bot_id, inherit_mode));
+                }
+            }
+            Ok(pending)
+        })?;
+        dispatch_auto_rotations(k, &id, auto_rot);
+        k.changes.notify();
+    }
+    Ok(ack)
+}
+
 fn due_automatic_compacts(db: &Connection, s: &SessionSummary) -> Result<Vec<(BotId, u64)>> {
     if s.is_running || s.archived || s.last_seq.get() == 0 || writable(db, &s.session_id).is_err() {
         return Ok(Vec::new());
@@ -351,7 +892,8 @@ fn due_automatic_compacts(db: &Connection, s: &SessionSummary) -> Result<Vec<(Bo
         let Ok(l) = limits(db, &slot.backend_id, &slot.model_id) else {
             continue;
         };
-        let (u0, mut status) = meter(db, s, &b, &l, history.conversation(None), 0)?;
+        let scoped_conv = history.conversation(None);
+        let (u0, mut status) = meter(db, s, &b, &l, scoped_conv, 0)?;
         if status != Pressure::Healthy {
             let working = u0
                 .working_budget_tokens
@@ -365,7 +907,7 @@ fn due_automatic_compacts(db: &Connection, s: &SessionSummary) -> Result<Vec<(Bo
                 working,
             )?;
             if saved > 0 {
-                let (conv, bytes) = history.conversation(None);
+                let (conv, bytes) = scoped_conv;
                 status = meter(
                     db,
                     s,
@@ -396,6 +938,22 @@ fn run_automatic_compacts(
     for (bot_id, through) in candidates {
         if compact::automatic_with_kernel(k, id, &bot_id, through)? {
             compacted = true;
+            let (sid_c, bid_c) = (id.clone(), bot_id.clone());
+            let auto_rot = k.store.db.write(move |db| {
+                let s = SessionSummary::get(db, &sid_c)?;
+                let pct = usage(db, &sid_c)
+                    .ok()
+                    .map_or(0, |u| calc_used_pct(&u, HOST_BUDGET));
+                Ok(match record_compaction_commit(db, &s, &bid_c, pct)? {
+                    CompactionFollowUp::AutoRotate {
+                        bot_id,
+                        inherit_mode,
+                    } => vec![(bot_id, inherit_mode)],
+                    CompactionFollowUp::None => Vec::new(),
+                })
+            })?;
+            dispatch_auto_rotations(k, id, auto_rot);
+            k.changes.notify();
         }
     }
     Ok(compacted)
@@ -513,7 +1071,8 @@ fn meter(
     let has_memories: bool = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='MemoryEntry')")?
         .query_row([], |r| r.get(0))?;
-    let memory = if has_memories {
+    let active_ctx = epochs::active_for_bot(db, &s.session_id, &b.bot_id)?;
+    let memory = if has_memories && active_ctx.inject_memory {
         turns::handoff::context(db, s, b)?
             .memory_snippets
             .iter()
@@ -712,7 +1271,19 @@ pub(super) fn admit_at(
     }
     if status != Pressure::Healthy && compact::automatic(db, s, &b.bot_id, through, &t)? {
         t = compact::saved(db, &s.session_id, &b.bot_id)?;
-        status = meter(db, s, b, &l, t.conversation(Some(goal)), media)?.1;
+        let (u_after, st_after) = meter(db, s, b, &l, t.conversation(Some(goal)), media)?;
+        status = st_after;
+        if let CompactionFollowUp::AutoRotate { bot_id, .. } =
+            record_compaction_commit(db, s, &b.bot_id, calc_used_pct(&u_after, l.capacity()))?
+        {
+            emit_epoch_reminder(
+                db,
+                &s.session_id,
+                &bot_id,
+                calc_used_pct(&u_after, l.capacity()),
+                "auto_rotate_deferred".into(),
+            )?;
+        }
     }
     if status == Pressure::Overflow {
         return Err(Error::Rpc(ErrorCode::ContextOverflow));
@@ -801,7 +1372,20 @@ pub(super) fn completed(db: &Connection, s: &SessionSummary, t: &TurnSummary) ->
         .1;
     }
     if status != Pressure::Healthy {
-        compact::automatic(db, s, id, s.last_seq.get(), &history)?;
+        if compact::automatic(db, s, id, s.last_seq.get(), &history)? {
+            let pct = calc_used_pct(&u0, l.capacity());
+            if let CompactionFollowUp::AutoRotate { bot_id, .. } =
+                record_compaction_commit(db, s, id, pct)?
+            {
+                emit_epoch_reminder(
+                    db,
+                    &s.session_id,
+                    &bot_id,
+                    pct,
+                    "auto_rotate_deferred".into(),
+                )?;
+            }
+        }
     } else {
         let used_pct = u0
             .used_tokens
@@ -855,7 +1439,10 @@ mod d81_limits_tests {
             let l_ds = limits(db, &b_ds_unknown, "deepseek-v4.1-flash")?;
             assert_eq!(l_ds.request_max_output_tokens, 16_384);
             assert_eq!(l_ds.reserve, 12_288);
-            assert_eq!(input_budget(db, &b_ds_unknown, "deepseek-v4.1-flash")?, 12_288);
+            assert_eq!(
+                input_budget(db, &b_ds_unknown, "deepseek-v4.1-flash")?,
+                12_288
+            );
 
             // 1c. Explicit 32_768 max_output_tokens with unknown window -> 32_768 request, 12_288 input_reserve
             let b_32k = insert_model("custom-32k", None, Some(32_768))?;

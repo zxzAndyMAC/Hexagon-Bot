@@ -441,6 +441,18 @@ pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
                     project_history(previous, None);
                     project_history(current, Some(&snapshot.summary.workspace));
                 }
+                if let TimelineEntryKind::ContextEpochDivider {
+                    rotation_id,
+                    undo_state,
+                    ..
+                } = &mut entry.kind
+                {
+                    *undo_state = context::epochs_query::project_divider_undo_state(
+                        db,
+                        &session_id,
+                        rotation_id,
+                    )?;
+                }
                 let len = json(&entry)?.len();
                 valid(len <= ENTRY_LIMIT)?;
                 let next_bytes = bytes + len + 1;

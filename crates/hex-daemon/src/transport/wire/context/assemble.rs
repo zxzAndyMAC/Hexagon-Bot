@@ -118,7 +118,12 @@ pub(in crate::transport::wire) fn assemble(
     let l = limits(db, inp.backend_id, inp.model_id)?;
     let working = policy(db, sid)?.1.unwrap_or(l.capacity()).min(l.capacity());
     let ws_scope_id = turns::handoff::workspace(&inp.session.workspace)?.scope_id();
-    let mut mems = collect_memories(db, inp.session, inp.bot)?;
+    let active_ctx = epochs::active_for_bot(db, sid, bid)?;
+    let mut mems = if active_ctx.inject_memory {
+        collect_memories(db, inp.session, inp.bot)?
+    } else {
+        Vec::new()
+    };
     mems.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut l1_parts = Vec::new();
     if let Some(ws) = inp.workspace_instructions.filter(|s| !s.trim().is_empty()) {
@@ -152,16 +157,27 @@ pub(in crate::transport::wire) fn assemble(
     }
     let l1 = L1VersionedMemory::new(ws_scope_id, entry_versions, l1_parts.join("\n\n"));
     let (anchor, l2_summary, anchor_seq) = match read_saved_summary(db, sid, bid)? {
-        Some((seq, body)) => {
+        Some((seq, body)) if active_ctx.boundary_seq == 0 || seq > active_ctx.boundary_seq => {
             let ca = CompactionAnchor {
                 through_seq: Seq::new(seq),
                 summary_digest: sha256(body.as_bytes()),
             };
             (Some(ca), Some(body), seq)
         }
-        None => (None, None, 0),
+        _ => {
+            let cap_body = match active_ctx.capsule_id {
+                Some(ref cap_id) => epochs::active_capsule_digest_json(db, cap_id)?,
+                None => None,
+            };
+            let ca = cap_body.as_ref().map(|body| CompactionAnchor {
+                through_seq: Seq::new(active_ctx.boundary_seq),
+                summary_digest: sha256(body.as_bytes()),
+            });
+            (ca, cap_body, active_ctx.boundary_seq)
+        }
     };
-    let rows = read_visible_l2(db, inp.session, bid, anchor_seq, inp.through_seq)?;
+    let effective_start_seq = anchor_seq.max(active_ctx.boundary_seq);
+    let rows = read_visible_l2(db, inp.session, bid, effective_start_seq, inp.through_seq)?;
     let candidates: Vec<_> = rows
         .iter()
         .filter_map(|r| r.tool_candidate.clone())

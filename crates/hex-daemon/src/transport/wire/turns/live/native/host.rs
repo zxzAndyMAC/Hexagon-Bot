@@ -306,10 +306,10 @@ impl NativeRun {
                 core::HexignoreState::Absent | core::HexignoreState::Active { rule_count: 0 }
             ))?;
         } else {
-            require(
-                self.binding.mode() == core::SessionPermissionMode::ReadOnlyPlan
-                    && self.binding.ade.is_none(),
-            )?;
+            let ade_ok = self.binding.ade.as_ref().is_none_or(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            });
+            require(self.binding.mode() == core::SessionPermissionMode::ReadOnlyPlan && ade_ok)?;
         }
         let m = self.binding.root.symlink_metadata()?;
         require(current == self.policy && m.is_dir() && (m.dev(), m.ino()) == self.binding.identity)

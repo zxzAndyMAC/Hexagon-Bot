@@ -12,6 +12,38 @@ use w3_work::files::Root;
 const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_CMD: usize = 4096;
 
+pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set"
+    )
+}
+
+/// Fail-closed parser for the exact 2 pure-BYOS `SessionControlOnly` MCP tools when
+/// `work_root` is `None`. Verifies exact full tool name (no prefix wildcards), zero privilege
+/// expansion (`additionalPermissions`, `networkApprovalContext`, `grantRoot`), and redaction.
+pub(super) fn parse_unbound_session_control_mcp(r: &Value, red: &Red) -> Result<Option<Operation>> {
+    let Some(name) = r["tool_name"].as_str() else {
+        return Ok(None);
+    };
+    if !is_exact_session_control_mcp_tool(name) {
+        return Ok(None);
+    }
+    let params = &r["request"]["params"];
+    let no_expansion = !has_additional_permissions(&r["additionalPermissions"])
+        && r["networkApprovalContext"].is_null()
+        && r["grantRoot"].is_null()
+        && !has_additional_permissions(&params["additionalPermissions"])
+        && params["networkApprovalContext"].is_null()
+        && params["grantRoot"].is_null();
+    require(no_expansion)?;
+    let raw = serde_json::to_string(&r["input"]).map_err(|_| Error::Denied)?;
+    require(raw.len() <= MAX_PAYLOAD)?;
+    red.inspect_workspace_source(&raw)
+        .map_err(|_| Error::Denied)?;
+    Ok(Some(Operation::Read))
+}
+
 pub(super) enum Operation {
     Read,
     Write(String, String, Option<String>),
@@ -210,6 +242,12 @@ impl ParseCtx<'_> {
                 str_any(inp, "command cmd").ok_or(Error::Denied)?,
                 inp["cwd"].as_str(),
             ),
+            "mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set" => {
+                let raw = serde_json::to_string(inp).map_err(|_| Error::Denied)?;
+                let mut tot = 0;
+                self.body(&mut tot, &raw)?;
+                Ok(Operation::Read)
+            }
             _ => Err(Error::Denied),
         }
     }

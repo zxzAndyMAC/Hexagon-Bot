@@ -8833,14 +8833,18 @@ fn v38_git_ide_protocol_roundtrip_defaults_and_bounds() -> TestResult {
     let batch_id = ImportBatchId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e93");
 
     // 1. Minimal legacy/default JSON deserialization (`#[serde(default)]` compatibility).
-    let minimal_status: GitWorkingStatus =
-        from_str(&format!(r#"{{"workspace_scope_id":"{}"}}"#, scope_id.as_str()))?;
+    let minimal_status: GitWorkingStatus = from_str(&format!(
+        r#"{{"workspace_scope_id":"{}"}}"#,
+        scope_id.as_str()
+    ))?;
     assert_eq!(minimal_status.repo_state, GitRepoState::Clean);
     assert!(minimal_status.entries.is_empty());
     assert!(!minimal_status.truncated);
 
-    let minimal_diag: WorkspaceDiagnosticsSnapshot =
-        from_str(&format!(r#"{{"workspace_scope_id":"{}"}}"#, scope_id.as_str()))?;
+    let minimal_diag: WorkspaceDiagnosticsSnapshot = from_str(&format!(
+        r#"{{"workspace_scope_id":"{}"}}"#,
+        scope_id.as_str()
+    ))?;
     assert_eq!(minimal_diag.revision, SafeU64::ZERO);
     assert!(minimal_diag.diagnostics.is_empty());
 
@@ -9365,9 +9369,10 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
     let cap_id = UuidV7::new("01960000-0000-7000-8000-000000000008");
     let sha = Sha256Hex::new("a".repeat(64));
 
-    // 1. Default policy + explicit threshold_pct=None roundtrip + legacy AppSettings compat.
+    // 1. Default policy (§1.6: compaction_limit=Some(3), threshold_pct=None) + null non-bounceback + legacy compat.
     let default_policy = EpochRotationPolicy::default();
-    assert_eq!(default_policy.threshold_pct, Some(70));
+    assert_eq!(default_policy.compaction_limit, Some(3));
+    assert_eq!(default_policy.threshold_pct, None);
     assert_eq!(default_policy.turn_limit, None);
     assert!(default_policy.milestone_remind);
     assert_eq!(default_policy.action, EpochPolicyAction::Remind);
@@ -9378,16 +9383,39 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
     assert!(default_policy.is_valid());
     assert_eq!(from_str::<EpochRotationPolicy>("{}")?, default_policy);
 
-    let disabled_threshold = EpochRotationPolicy {
+    let disabled_limits = EpochRotationPolicy {
+        compaction_limit: None,
         threshold_pct: None,
         turn_limit: Some(30),
         milestone_remind: false,
         action: EpochPolicyAction::AutoRotate,
         default_inherit_mode: EpochInheritMode::MemoryOnly,
     };
-    assert!(disabled_threshold.is_valid());
-    let _ = roundtrip(&disabled_threshold)?;
+    assert!(disabled_limits.is_valid());
+    let disabled_json = roundtrip(&disabled_limits)?;
+    assert!(
+        disabled_json.contains(r#""compaction_limit":null"#),
+        "explicit None compaction_limit must serialize as null: {disabled_json}"
+    );
+    assert!(
+        disabled_json.contains(r#""threshold_pct":null"#),
+        "explicit None threshold_pct must serialize as null: {disabled_json}"
+    );
+    let reparsed_disabled: EpochRotationPolicy = from_str(&disabled_json)?;
+    assert_eq!(reparsed_disabled.compaction_limit, None);
+    assert_eq!(reparsed_disabled.threshold_pct, None);
+    let disabled_threshold = disabled_limits;
 
+    let bad_compaction_zero = EpochRotationPolicy {
+        compaction_limit: Some(0),
+        ..default_policy
+    };
+    assert!(!bad_compaction_zero.is_valid());
+    let bad_compaction_high = EpochRotationPolicy {
+        compaction_limit: Some(21),
+        ..default_policy
+    };
+    assert!(!bad_compaction_high.is_valid());
     let bad_threshold = EpochRotationPolicy {
         threshold_pct: Some(49),
         ..default_policy
@@ -9418,7 +9446,10 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
         }],
     };
     let _ = roundtrip(&digest)?;
-    assert_eq!(from_str::<EpochCapsuleDigest>("{}")?, EpochCapsuleDigest::default());
+    assert_eq!(
+        from_str::<EpochCapsuleDigest>("{}")?,
+        EpochCapsuleDigest::default()
+    );
 
     let capsule = EpochCapsuleView {
         capsule_id: cap_id.clone(),
@@ -9451,6 +9482,7 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
         title: Some("Phase 2 Verification".into()),
         archived_in_ui: false,
         created_at_ms: SafeU64::new(1_766_000_000_000)?,
+        compaction_count: 2,
     };
     let _ = roundtrip(&summary)?;
 
@@ -9463,6 +9495,7 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
         used_pct: 6,
         turns_in_context_epoch: 3,
         measurement_source: "provider_usage".into(),
+        compaction_count: 2,
     };
     let _ = roundtrip(&usage)?;
 

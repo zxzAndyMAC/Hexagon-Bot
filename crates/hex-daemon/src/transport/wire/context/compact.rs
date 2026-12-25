@@ -146,6 +146,7 @@ pub(super) struct Transcript {
 }
 
 pub(super) fn saved(db: &Connection, id: &SessionId, bot: &BotId) -> Result<Transcript> {
+    let act = epochs::active_for_bot(db, id, bot)?;
     let saved = db
         .query_row(
             "SELECT through_seq,body FROM context_summaries WHERE session=? AND bot=?",
@@ -155,23 +156,37 @@ pub(super) fn saved(db: &Connection, id: &SessionId, bot: &BotId) -> Result<Tran
         .optional()?;
     let mut t = Transcript::default();
     if let Some((seq, body)) = saved {
-        t.through = seq.try_into().map_err(|_| Error::Invalid)?;
-        t.bytes = body.len() + 1;
-        t.size = body.chars().count() as u64;
-        t.units = units(&body);
-        if let Ok(sem) = serde_json::from_str::<SemanticDigest>(&body) {
-            t.previous = Digest {
-                goal: sem.goal.clone(),
-                outcome: sem.verified_tests.join("; "),
-                focus: sem.open_issues.join("; "),
-            };
-            t.previous_semantic = Some(sem);
-            t.previous_raw = Some(body);
-        } else {
-            t.previous = decode(body)?;
+        let seq_u64: u64 = seq.try_into().map_err(|_| Error::Invalid)?;
+        if act.boundary_seq == 0 || seq_u64 > act.boundary_seq {
+            t.through = seq_u64;
+            t.bytes = body.len() + 1;
+            t.size = body.chars().count() as u64;
+            t.units = units(&body);
+            if let Ok(sem) = serde_json::from_str::<SemanticDigest>(&body) {
+                t.previous = Digest {
+                    goal: sem.goal.clone(),
+                    outcome: sem.verified_tests.join("; "),
+                    focus: sem.open_issues.join("; "),
+                };
+                t.previous_semantic = Some(sem);
+                t.previous_raw = Some(body);
+            } else {
+                t.previous = decode(body)?;
+            }
         }
     }
-    t.legacy_history = t.through == 0 && t.previous.goal.is_empty();
+    if t.through <= act.boundary_seq && act.boundary_seq > 0 {
+        t.through = act.boundary_seq;
+        if let Some(ref cap_id) = act.capsule_id
+            && let Some(cap_body) = epochs::active_capsule_digest_json(db, cap_id)?
+        {
+            t.bytes = cap_body.len() + 1;
+            t.size = cap_body.chars().count() as u64;
+            t.units = units(&cap_body);
+            t.previous_raw = Some(cap_body);
+        }
+    }
+    t.legacy_history = act.boundary_seq == 0 && t.through == 0 && t.previous.goal.is_empty();
     Ok(t)
 }
 
@@ -189,11 +204,14 @@ pub(super) fn read_many(
         .map(|b| saved(db, &s.session_id, b))
         .collect::<Result<Vec<_>>>()?;
     // Handoff may stop at an earlier completion than a late card included
-    // in a saved summary. Rebuild that prefix from the append-only timeline.
-    for t in &mut transcripts {
+    // in a saved summary. Rebuild that prefix from the append-only timeline,
+    // never crossing below the active context epoch boundary.
+    for (bot, t) in bots.iter().zip(&mut transcripts) {
         if t.through > end {
+            let bseq = epochs::active_for_bot(db, &s.session_id, bot)?.boundary_seq;
             *t = Transcript {
-                legacy_history: true,
+                through: bseq.min(end),
+                legacy_history: bseq == 0,
                 ..Default::default()
             };
         }
@@ -334,9 +352,12 @@ impl Transcript {
             return Err(Error::Exhausted);
         }
         let mut lines = vec![];
+        let has_prev_digest = !self.previous.goal.is_empty()
+            || !self.previous.outcome.is_empty()
+            || !self.previous.focus.is_empty();
         if let Some(raw) = &self.previous_raw {
             lines.push(raw.clone());
-        } else if self.through != 0 || !self.previous.goal.is_empty() {
+        } else if has_prev_digest {
             lines.push(json(&self.previous)?);
         }
         lines.extend(
@@ -917,7 +938,7 @@ pub(in crate::transport::wire) fn compact(
     peer: &Session,
     id: SessionId,
     hint: Option<String>,
-) -> Result<A> {
+) -> Result<(A, Vec<BotId>)> {
     let hint = focus(hint.as_deref())?;
     refresh_mcp(k, peer, &id)?;
     let providers = k.providers.clone();
@@ -971,7 +992,8 @@ pub(in crate::transport::wire) fn compact(
                 return Ok(None);
             }
             db.execute_batch("SAVEPOINT speculative_fast_path;")?;
-            let applied = (|| -> Result<Option<A>> {
+            let applied = (|| -> Result<Option<(A, Vec<BotId>)>> {
+                let mut committed_bots = Vec::with_capacity(validated.len());
                 for (bot, candidate) in &validated {
                     match candidate {
                         speculative::CandidateSummary::Semantic(raw) => {
@@ -981,16 +1003,20 @@ pub(in crate::transport::wire) fn compact(
                             save(db, &cur, bot, cur.last_seq.get(), digest)?;
                         }
                     }
+                    committed_bots.push(bot.clone());
                     speculative::delete_bot_row(db, &fast_sid, bot)?;
                 }
                 let after = usage(db, &fast_sid)?;
                 if after.used_tokens < before.used_tokens {
-                    Ok(Some(A::SessionContextCompacted {
-                        session_id: fast_sid.clone(),
-                        before,
-                        after,
-                        compacted_at_ms: now()?,
-                    }))
+                    Ok(Some((
+                        A::SessionContextCompacted {
+                            session_id: fast_sid.clone(),
+                            before,
+                            after,
+                            compacted_at_ms: now()?,
+                        },
+                        committed_bots,
+                    )))
                 } else {
                     Ok(None)
                 }
@@ -1092,6 +1118,7 @@ pub(in crate::transport::wire) fn compact(
             require(Group::get(db, &g.group_id)? == g)?;
         }
         let before = usage(db, &session_id)?;
+        let mut committed_bots = Vec::with_capacity(summaries.len());
         for (bot, resolved, prior, stamp) in summaries {
             require(saved(db, &session_id, &bot)?.through == prior)?;
             // Discard stale compaction if a newer plan was approved or workspace/seq advanced.
@@ -1104,16 +1131,20 @@ pub(in crate::transport::wire) fn compact(
                     save(db, &s, &bot, s.last_seq.get(), &d)?;
                 }
             }
+            committed_bots.push(bot);
         }
         let after = usage(db, &session_id)?;
         require(after.used_tokens < before.used_tokens)?;
         speculative::invalidate_session(db, &session_id)?;
-        Ok(A::SessionContextCompacted {
-            session_id,
-            before,
-            after,
-            compacted_at_ms: now()?,
-        })
+        Ok((
+            A::SessionContextCompacted {
+                session_id,
+                before,
+                after,
+                compacted_at_ms: now()?,
+            },
+            committed_bots,
+        ))
     })?;
     k.store.db.mark_reclaim_pending();
     Ok(ack)
