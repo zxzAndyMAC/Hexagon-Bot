@@ -966,6 +966,7 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "ProjectId",
         "EcosystemImportItem",
         "EcosystemItemKind",
+        "WholeRoom",
     ];
     let strip_approved_tokens = |input: &str| -> String {
         let mut out = input.to_owned();
@@ -1051,6 +1052,7 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "ade_p0.rs",
         "group_tasks.rs",
         "search_policy.rs",
+        "v38_session_rotation.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
@@ -9345,6 +9347,391 @@ fn v38_git_ide_protocol_roundtrip_defaults_and_bounds() -> TestResult {
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing v3.8 symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult {
+    let sid = SessionId::new("01960000-0000-7000-8000-000000000001");
+    let bid = BotId::new("01960000-0000-7000-8000-000000000002");
+    let bid2 = BotId::new("01960000-0000-7000-8000-000000000003");
+    let cmd_id = CommandId::new("01960000-0000-7000-8000-000000000004");
+    let rot_id = UuidV7::new("01960000-0000-7000-8000-000000000005");
+    let ctx_epoch_id = UuidV7::new("01960000-0000-7000-8000-000000000006");
+    let parent_ctx_epoch_id = UuidV7::new("01960000-0000-7000-8000-000000000007");
+    let cap_id = UuidV7::new("01960000-0000-7000-8000-000000000008");
+    let sha = Sha256Hex::new("a".repeat(64));
+
+    // 1. Default policy + explicit threshold_pct=None roundtrip + legacy AppSettings compat.
+    let default_policy = EpochRotationPolicy::default();
+    assert_eq!(default_policy.threshold_pct, Some(70));
+    assert_eq!(default_policy.turn_limit, None);
+    assert!(default_policy.milestone_remind);
+    assert_eq!(default_policy.action, EpochPolicyAction::Remind);
+    assert_eq!(
+        default_policy.default_inherit_mode,
+        EpochInheritMode::HandoffCapsule
+    );
+    assert!(default_policy.is_valid());
+    assert_eq!(from_str::<EpochRotationPolicy>("{}")?, default_policy);
+
+    let disabled_threshold = EpochRotationPolicy {
+        threshold_pct: None,
+        turn_limit: Some(30),
+        milestone_remind: false,
+        action: EpochPolicyAction::AutoRotate,
+        default_inherit_mode: EpochInheritMode::MemoryOnly,
+    };
+    assert!(disabled_threshold.is_valid());
+    let _ = roundtrip(&disabled_threshold)?;
+
+    let bad_threshold = EpochRotationPolicy {
+        threshold_pct: Some(49),
+        ..default_policy
+    };
+    assert!(!bad_threshold.is_valid());
+    let bad_turn_limit = EpochRotationPolicy {
+        turn_limit: Some(0),
+        ..default_policy
+    };
+    assert!(!bad_turn_limit.is_valid());
+
+    let legacy_settings: AppSettings = from_str("{}")?;
+    assert_eq!(legacy_settings.default_epoch_policy, default_policy);
+
+    // 2. Supporting DTOs roundtrip & default compat.
+    let digest = EpochCapsuleDigest {
+        goal: "Ship lossless in-place session rotation".into(),
+        approved_plan_ref: "plan-v38".into(),
+        architecture_decisions: vec!["Preserve session_id and wire_timeline".into()],
+        touched_files: vec!["crates/hex-protocol/src/v38_session_rotation.rs".into()],
+        verified_tests: vec!["cargo test -p hex-protocol --locked".into()],
+        open_issues: vec!["Wire Wave 2 runtime".into()],
+        receipts: vec![EpochCapsuleReceipt {
+            tool_name: "apply_patch".into(),
+            summary: "Added protocol DTOs".into(),
+            affected_target: Some("crates/hex-protocol/src/v38_session_rotation.rs".into()),
+            digest: Some(sha.clone()),
+        }],
+    };
+    let _ = roundtrip(&digest)?;
+    assert_eq!(from_str::<EpochCapsuleDigest>("{}")?, EpochCapsuleDigest::default());
+
+    let capsule = EpochCapsuleView {
+        capsule_id: cap_id.clone(),
+        session_id: sid.clone(),
+        bot_id: bid.clone(),
+        context_epoch_id: ctx_epoch_id.clone(),
+        source_through_seq: SafeU64::new(42)?,
+        generation_source: CapsuleGenerationSource::SpeculativeReuse,
+        focus_hint: Some("Keep API contracts intact".into()),
+        digest: digest.clone(),
+        capsule_sha256: sha.clone(),
+        user_edited: false,
+        revision: SafeU64::new(1)?,
+        updated_at_ms: SafeU64::new(1_766_000_000_000)?,
+    };
+    let _ = roundtrip(&capsule)?;
+
+    let summary = BotContextEpochSummary {
+        context_epoch_id: ctx_epoch_id.clone(),
+        session_id: sid.clone(),
+        bot_id: bid.clone(),
+        epoch_no: 2,
+        rotation_id: Some(rot_id.clone()),
+        parent_context_epoch_id: Some(parent_ctx_epoch_id.clone()),
+        boundary_seq: SafeU64::new(43)?,
+        inherit_mode: EpochInheritMode::HandoffCapsule,
+        capsule_id: Some(cap_id.clone()),
+        inject_memory: true,
+        status: ContextEpochStatus::Active,
+        title: Some("Phase 2 Verification".into()),
+        archived_in_ui: false,
+        created_at_ms: SafeU64::new(1_766_000_000_000)?,
+    };
+    let _ = roundtrip(&summary)?;
+
+    let usage = BotContextUsageEntry {
+        bot_id: bid.clone(),
+        context_epoch_id: Some(ctx_epoch_id.clone()),
+        epoch_no: 2,
+        used_tokens: SafeU64::new(12_400)?,
+        window_tokens: SafeU64::new(200_000)?,
+        used_pct: 6,
+        turns_in_context_epoch: 3,
+        measurement_source: "provider_usage".into(),
+    };
+    let _ = roundtrip(&usage)?;
+
+    // 3. TimelineEntryKind::ContextEpochDivider roundtrip + < 1.2 KiB typical cap.
+    let divider_entry = TimelineEntry {
+        seq: SafeU64::new(43)?,
+        session_id: sid.clone(),
+        timestamp_ms: SafeU64::new(1_766_000_000_000)?,
+        kind: TimelineEntryKind::ContextEpochDivider {
+            rotation_id: rot_id.as_str().to_owned(),
+            scope: EpochRotationScope::SelectedBots {
+                bot_ids: vec![bid.clone(), bid2.clone()],
+            },
+            inherit_mode: EpochInheritMode::HandoffCapsule,
+            epoch_no: 2,
+            capsule_id: Some(cap_id.as_str().to_owned()),
+            tokens_before: Some(SafeU64::new(172_000)?),
+            tokens_after: Some(SafeU64::new(14_000)?),
+            measurement_source: "provider_usage".into(),
+            trigger_source: EpochTriggerSource::ManualUi,
+            undo_state: EpochUndoState::Available,
+        },
+    };
+    let divider_json = roundtrip(&divider_entry)?;
+    assert!(
+        divider_json.len() < 1_200,
+        "typical ContextEpochDivider should stay < 1.2 KiB, got {} B",
+        divider_json.len()
+    );
+
+    // 4. All 5 commands & 5 responses roundtrip.
+    let commands = [
+        CommandRequest::RotateContextEpoch {
+            command_id: cmd_id.clone(),
+            session_id: sid.clone(),
+            scope: EpochRotationScope::SingleBot {
+                bot_id: bid.clone(),
+            },
+            inherit_mode: EpochInheritMode::HandoffCapsule,
+            focus_hint: Some("Continue refactoring auth module".into()),
+            trigger_source: EpochTriggerSource::SlashCommand,
+            carry_over_prompt: Some("Run the unit test suite next".into()),
+        },
+        CommandRequest::UndoEpochRotation {
+            command_id: cmd_id.clone(),
+            session_id: sid.clone(),
+            rotation_id: rot_id.clone(),
+        },
+        CommandRequest::UpdateEpochCapsule {
+            session_id: sid.clone(),
+            capsule_id: cap_id.clone(),
+            expected_revision: SafeU64::new(1)?,
+            digest: digest.clone(),
+        },
+        CommandRequest::SetEpochPolicy {
+            session_id: Some(sid.clone()),
+            policy: disabled_threshold,
+        },
+        CommandRequest::SetEpochPolicy {
+            session_id: None,
+            policy: default_policy,
+        },
+        CommandRequest::ManageContextEpoch {
+            session_id: sid.clone(),
+            context_epoch_id: ctx_epoch_id.clone(),
+            action: EpochManageAction::Rename {
+                title: "Refactor phase".into(),
+            },
+        },
+        CommandRequest::ManageContextEpoch {
+            session_id: sid.clone(),
+            context_epoch_id: ctx_epoch_id.clone(),
+            action: EpochManageAction::SetArchivedInUi { archived: true },
+        },
+        CommandRequest::ManageContextEpoch {
+            session_id: sid.clone(),
+            context_epoch_id: ctx_epoch_id.clone(),
+            action: EpochManageAction::SnoozeReminder,
+        },
+    ];
+    for command in commands {
+        let frame = ClientFrame::Command {
+            request_id: RequestId::new("req-v38-rot"),
+            command,
+        };
+        let _ = roundtrip(&frame)?;
+    }
+
+    let cmd_responses = [
+        CommandResponse::ContextEpochRotated {
+            rotation_id: rot_id.clone(),
+            session_id: sid.clone(),
+            divider_seq: SafeU64::new(43)?,
+            active_epochs: vec![summary.clone()],
+            tokens_before: Some(SafeU64::new(172_000)?),
+            tokens_after: Some(SafeU64::new(14_000)?),
+        },
+        CommandResponse::ContextEpochReverted {
+            session_id: sid.clone(),
+            rotation_id: rot_id.clone(),
+            restored_epochs: vec![summary.clone()],
+            native_resume_status: "restored".into(),
+        },
+        CommandResponse::EpochCapsuleUpdated {
+            capsule: capsule.clone(),
+        },
+        CommandResponse::EpochPolicyUpdated {
+            session_id: Some(sid.clone()),
+            policy: disabled_threshold,
+        },
+        CommandResponse::ContextEpochManaged {
+            session_id: sid.clone(),
+            context_epoch: Some(summary.clone()),
+        },
+    ];
+    for result in cmd_responses {
+        let frame = ServerFrame::CommandAck {
+            request_id: RequestId::new("req-v38-rot"),
+            result,
+        };
+        let encoded = roundtrip(&frame)?;
+        assert!(encoded.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    // 5. All 3 queries & 3 responses roundtrip.
+    let queries = [
+        QueryRequest::ListContextEpochs {
+            session_id: sid.clone(),
+            include_archived: true,
+        },
+        QueryRequest::GetEpochCapsule {
+            session_id: sid.clone(),
+            capsule_id: cap_id.clone(),
+        },
+        QueryRequest::GetEpochPolicy {
+            session_id: Some(sid.clone()),
+        },
+        QueryRequest::GetEpochPolicy { session_id: None },
+    ];
+    for query in queries {
+        let frame = ClientFrame::Query {
+            request_id: RequestId::new("req-v38-rot-q"),
+            query,
+        };
+        let _ = roundtrip(&frame)?;
+    }
+
+    let query_responses = [
+        QueryResponse::ContextEpochList {
+            session_id: sid.clone(),
+            room_boundary_seq: SafeU64::new(43)?,
+            epochs: vec![summary.clone()],
+            member_usage: vec![usage],
+        },
+        QueryResponse::EpochCapsuleDetail { capsule },
+        QueryResponse::EpochPolicyDetail {
+            effective: disabled_threshold,
+            room_override: Some(disabled_threshold),
+            global_default: default_policy,
+        },
+    ];
+    for result in query_responses {
+        let frame = ServerFrame::QueryResult {
+            request_id: RequestId::new("req-v38-rot-q"),
+            result,
+        };
+        let encoded = roundtrip(&frame)?;
+        assert!(encoded.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    // 6. All 4 StreamDeltaEvent variants roundtrip.
+    let deltas = [
+        StreamDeltaEvent::ContextEpochRotated {
+            session_id: sid.clone(),
+            rotation_id: rot_id.clone(),
+            divider_seq: SafeU64::new(43)?,
+            seq: SafeU64::new(100)?,
+        },
+        StreamDeltaEvent::ContextEpochReverted {
+            session_id: sid.clone(),
+            rotation_id: rot_id.clone(),
+            seq: SafeU64::new(101)?,
+        },
+        StreamDeltaEvent::EpochReminderSuggested {
+            session_id: sid.clone(),
+            bot_ids: vec![bid.clone()],
+            used_pct: 74,
+            reason: "Usage reached 74% threshold".into(),
+            seq: SafeU64::new(102)?,
+        },
+        StreamDeltaEvent::RotationConfirmSuggested {
+            session_id: sid.clone(),
+            proposal_id: "01960000-0000-7000-8000-000000000009".into(),
+            scope: EpochRotationScope::WholeRoom,
+            inherit_mode: EpochInheritMode::CleanSlate,
+            focus_hint: Some("Start fresh debugging session".into()),
+            carry_over_prompt: Some("Inspect failing test".into()),
+            confidence_bps: 7_800,
+            reason: "Natural language rotation request requires confirmation".into(),
+            seq: SafeU64::new(103)?,
+        },
+    ];
+    for (idx, delta) in deltas.into_iter().enumerate() {
+        let frame = ServerFrame::StreamEvent {
+            subscription_id: SubscriptionId::new("sub-v38-rot"),
+            daemon_instance_epoch: SafeU64::new(1)?,
+            seq: SafeU64::new(100 + idx as u64)?,
+            payload: StreamPayload::SessionDelta { delta },
+        };
+        let _ = roundtrip(&frame)?;
+    }
+
+    // 7. SafeU64 overflow rejection.
+    assert!(
+        from_str::<BotContextUsageEntry>(
+            r#"{"bot_id":"b1","epoch_no":1,"used_tokens":9007199254740992}"#
+        )
+        .is_err()
+    );
+    assert!(
+        from_str::<EpochCapsuleView>(
+            r#"{"capsule_id":"c1","session_id":"s1","bot_id":"b1","context_epoch_id":"e1","capsule_sha256":"aaaa","revision":9007199254740992}"#
+        )
+        .is_err()
+    );
+
+    // 8. Generated TypeScript bindings include all v3.8 session-rotation symbols.
+    let ts_bindings = export_typescript()?;
+    for symbol in [
+        "export type EpochInheritMode =",
+        "export type EpochRotationScope =",
+        "export type EpochTriggerSource =",
+        "export type EpochUndoState =",
+        "export type CapsuleGenerationSource =",
+        "export type EpochPolicyAction =",
+        "export type ContextEpochStatus =",
+        "export type EpochRotationPolicy =",
+        "export type EpochManageAction =",
+        "export type EpochCapsuleReceipt =",
+        "export type EpochCapsuleDigest =",
+        "export type EpochCapsuleView =",
+        "export type BotContextEpochSummary =",
+        "export type BotContextUsageEntry =",
+        "default_epoch_policy?: EpochRotationPolicy",
+        r#"kind: "context_epoch_divider""#,
+        r#"op: "rotate_context_epoch""#,
+        r#"op: "undo_epoch_rotation""#,
+        r#"op: "update_epoch_capsule""#,
+        r#"op: "set_epoch_policy""#,
+        r#"op: "manage_context_epoch""#,
+        r#"op: "list_context_epochs""#,
+        r#"op: "get_epoch_capsule""#,
+        r#"op: "get_epoch_policy""#,
+        r#"op: "context_epoch_rotated""#,
+        r#"op: "context_epoch_reverted""#,
+        r#"op: "epoch_capsule_updated""#,
+        r#"op: "epoch_policy_updated""#,
+        r#"op: "context_epoch_managed""#,
+        r#"op: "context_epoch_list""#,
+        r#"op: "epoch_capsule_detail""#,
+        r#"op: "epoch_policy_detail""#,
+        r#"kind: "context_epoch_rotated""#,
+        r#"kind: "context_epoch_reverted""#,
+        r#"kind: "epoch_reminder_suggested""#,
+        r#"kind: "rotation_confirm_suggested""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing v3.8 session rotation symbol `{symbol}`"
         );
     }
 

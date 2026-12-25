@@ -516,6 +516,9 @@ impl Kernel {
             Q::QuickOpenFiles { .. }
             | Q::SearchWorkspaceCode { .. }
             | Q::GetWorkspaceDiagnostics { .. } => workspace_search::query(self, s, q),
+            Q::ListContextEpochs { .. }
+            | Q::GetEpochCapsule { .. }
+            | Q::GetEpochPolicy { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
             Q::ReadWorkspaceFileChunk { .. } => w3_work::files::chunked_query(self, s, q),
             Q::ListManagedProcesses { .. }
             | Q::ReadManagedProcessLog { .. }
@@ -823,6 +826,11 @@ impl Kernel {
             | C::DraftGitCommitIntent { .. }
             | C::SwitchGitBranch { .. }
             | C::CreateGitBranch { .. } => return git_ops::command(self, s, c),
+            C::RotateContextEpoch { .. }
+            | C::UndoEpochRotation { .. }
+            | C::UpdateEpochCapsule { .. }
+            | C::SetEpochPolicy { .. }
+            | C::ManageContextEpoch { .. } => return Err(Error::Rpc(ErrorCode::Unsupported)),
             C::AddProject { .. }
             | C::UpdateProject { .. }
             | C::RemoveProject { .. }
@@ -1163,6 +1171,14 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::CreateGitBranch { session_id, .. }
                 | C::CreateWorkspaceEntry { session_id, .. }
                 | C::RenameWorkspaceEntry { session_id, .. }
+                | C::RotateContextEpoch { session_id, .. }
+                | C::UndoEpochRotation { session_id, .. }
+                | C::UpdateEpochCapsule { session_id, .. }
+                | C::ManageContextEpoch { session_id, .. }
+                | C::SetEpochPolicy {
+                    session_id: Some(session_id),
+                    ..
+                }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
                 },
@@ -1187,6 +1203,11 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::ExportSessionMarkdown { session_id, .. }
                 | Q::GetWorkspaceContextPolicy { session_id }
                 | Q::GetSessionDraft { session_id }
+                | Q::ListContextEpochs { session_id, .. }
+                | Q::GetEpochCapsule { session_id, .. }
+                | Q::GetEpochPolicy {
+                    session_id: Some(session_id),
+                }
                 | Q::SearchHistory {
                     session_id: Some(session_id),
                     ..

@@ -1042,6 +1042,71 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && from_rel_path != to_rel_path)
         .then_some(())
         .ok_or_else(invalid),
+        C::RotateContextEpoch {
+            command_id,
+            session_id,
+            scope,
+            focus_hint,
+            carry_over_prompt,
+            ..
+        } => (crate::approval::v7(command_id.as_str())
+            && crate::approval::v7(session_id.as_str())
+            && crate::rpc::valid_epoch_rotation_scope(scope)
+            && focus_hint.as_deref().is_none_or(|hint| {
+                crate::workspace::source_safe_text(hint, hex_protocol::MAX_EPOCH_FOCUS_HINT_BYTES)
+            })
+            && carry_over_prompt.as_deref().is_none_or(|prompt| {
+                crate::workspace::source_safe_text(
+                    prompt,
+                    hex_protocol::MAX_EPOCH_CARRY_OVER_PROMPT_BYTES,
+                )
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::UndoEpochRotation {
+            command_id,
+            session_id,
+            rotation_id,
+        } => (crate::approval::v7(command_id.as_str())
+            && crate::approval::v7(session_id.as_str())
+            && crate::approval::v7(rotation_id.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::UpdateEpochCapsule {
+            session_id,
+            capsule_id,
+            digest,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && crate::approval::v7(capsule_id.as_str())
+            && crate::rpc::valid_epoch_capsule_digest(digest))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SetEpochPolicy { session_id, policy } => (session_id
+            .as_ref()
+            .is_none_or(|sid| crate::approval::v7(sid.as_str()))
+            && policy.is_valid())
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ManageContextEpoch {
+            session_id,
+            context_epoch_id,
+            action,
+        } => (crate::approval::v7(session_id.as_str())
+            && crate::approval::v7(context_epoch_id.as_str())
+            && match action {
+                hex_protocol::EpochManageAction::Rename { title } => {
+                    !title.trim().is_empty()
+                        && crate::workspace::source_safe_text(
+                            title,
+                            hex_protocol::MAX_EPOCH_TITLE_BYTES,
+                        )
+                }
+                hex_protocol::EpochManageAction::SetArchivedInUi { .. }
+                | hex_protocol::EpochManageAction::SnoozeReminder => true,
+            })
+        .then_some(())
+        .ok_or_else(invalid),
     }
 }
 
@@ -1426,6 +1491,32 @@ impl Lane {
                     if !crate::approval::v7(session_id.as_str())
                         || !valid_bounded_id(scope_id.as_str())
                         || !valid_safe_rel_path(rel_path)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListContextEpochs { session_id, .. } => {
+                    if !crate::approval::v7(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetEpochCapsule {
+                    session_id,
+                    capsule_id,
+                } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !crate::approval::v7(capsule_id.as_str())
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetEpochPolicy { session_id } => {
+                    if !session_id
+                        .as_ref()
+                        .is_none_or(|sid| crate::approval::v7(sid.as_str()))
                     {
                         return Err(invalid());
                     }
