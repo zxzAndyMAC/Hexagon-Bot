@@ -300,6 +300,7 @@ impl Resources {
         let terminals = self.terminals.revoke(id, generation, check);
         let browser = self.browser.revoke(id, generation);
         self.ade_browser_gateway.revoke_workspace(id, generation);
+        crate::search::evict_workspace(id);
         let mcp = self.revoke_ade_mcp_workspace(id, generation);
         paths.and(trees).and(terminals).and(browser).and(mcp)
     }

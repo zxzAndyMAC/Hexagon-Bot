@@ -1,27 +1,32 @@
-//! Isolated diagnostic cache dir (`0700`, no-symlink, 2 GiB LRU) and `nice -n 15`
-//! scale-to-zero `RunRef` process runner (`4,000ms` hard timeout + `killpg`).
+//! Isolated diagnostic cache dir (`0700`, no-symlink, 2 GiB LRU), hardened host-only
+//! multi-language binary resolver (zero workspace execution / `PATH` hijacking), and
+//! `nice -n 15` scale-to-zero `RunRef` process runner with mutex-guarded PGID cancellation.
 
 use super::diag_parse::ToolchainKind;
 use crate::{Error, Result, platform::RunRef};
 use hex_agent::live::TurnCancel;
+use hex_core::diag_budget::{DiagCacheWarmth, DiagToolchainKind};
 use hex_protocol::WorkspaceScopeId;
 use nix::{
     poll::PollFlags,
     sys::signal::{Signal, killpg},
-    unistd::Pid,
+    unistd::{Pid, geteuid},
 };
 use std::{
     fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
 pub const DIAG_LRU_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_DIAG_CAPTURE_BYTES: usize = 256 * 1024;
+const ALLOWLISTED_DIAG_BINS: [&str; 9] = [
+    "oxlint", "biome", "ruff", "cargo", "tsc", "pyright", "go", "swift", "swiftc",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiagRunOutcome {
@@ -30,28 +35,65 @@ pub enum DiagRunOutcome {
     Unavailable,
 }
 
+/// Mutex-guarded `(cancelled, pgid)` handle eliminating PGID-reuse mis-kills and Dekker races.
+#[derive(Debug, Default)]
+pub struct DiagPgidSlot(Mutex<(bool, i32)>);
+
+impl DiagPgidSlot {
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.lock().map_or(true, |st| st.0)
+    }
+
+    /// Binds `pgid` under mutex; returns `false` if already cancelled.
+    pub fn bind(&self, pgid: i32) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|mut st| (!st.0).then(|| st.1 = pgid).is_some())
+    }
+
+    /// Clears `pgid` strictly BEFORE `run.stop()` waits so OS PGID reuse can never mis-kill.
+    pub fn clear_before_wait(&self) {
+        if let Ok(mut st) = self.0.lock() {
+            st.1 = 0;
+        }
+    }
+
+    /// Atomically marks cancelled, drains `pgid` under lock, and `killpg(SIGKILL)`s the group.
+    pub fn cancel_and_kill(&self) {
+        let pgid = self.0.lock().ok().map_or(0, |mut st| {
+            st.0 = true;
+            std::mem::replace(&mut st.1, 0)
+        });
+        if pgid > 1 {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DiagCommandSpec {
     pub toolchain: ToolchainKind,
     pub workspace_root: PathBuf,
     pub target_dir: PathBuf,
     pub timeout: Duration,
+    pub pgid_slot: Option<Arc<DiagPgidSlot>>,
 }
 
-/// Joint cancellation view combining a live `TurnCancel` with per-flight debounce supersession.
+/// Joint cancellation view combining a live `TurnCancel` with per-flight `DiagPgidSlot`.
 #[derive(Clone, Copy)]
 pub struct DiagCancel<'a> {
     pub turn: &'a TurnCancel,
-    pub superseded: &'a AtomicBool,
+    pub slot: &'a DiagPgidSlot,
 }
 
 impl DiagCancel<'_> {
     pub fn is_cancelled(&self) -> bool {
-        self.turn.is_cancelled() || self.superseded.load(Ordering::Acquire)
+        self.turn.is_cancelled() || self.slot.is_cancelled()
     }
 }
 
-/// Injectable execution seam so tests verify debounce, timeout, and diff logic offline.
+/// Injectable execution seam so tests verify debounce, adaptive budget, and diff logic offline.
 pub trait DiagRunner: Send + Sync {
     fn run(&self, spec: &DiagCommandSpec, cancel: DiagCancel<'_>) -> DiagRunOutcome;
 }
@@ -70,15 +112,25 @@ impl DiagRunner for ProcessDiagRunner {
         let Some(cmd) = build_command(spec) else {
             return DiagRunOutcome::Unavailable;
         };
-        run_bounded_command(cmd, spec.timeout, cancel)
+        run_bounded_command_with_pgid(cmd, spec.timeout, cancel, spec.pgid_slot.as_deref())
     }
 }
 
 /// Runs an arbitrary `Command` inside a `RunRef` private PGID with bounded capture & `killpg`.
+#[cfg(test)]
 pub fn run_bounded_command(
+    cmd: Command,
+    timeout: Duration,
+    cancel: DiagCancel<'_>,
+) -> DiagRunOutcome {
+    run_bounded_command_with_pgid(cmd, timeout, cancel, Some(cancel.slot))
+}
+
+pub fn run_bounded_command_with_pgid(
     mut cmd: Command,
     timeout: Duration,
     cancel: DiagCancel<'_>,
+    pgid_slot: Option<&DiagPgidSlot>,
 ) -> DiagRunOutcome {
     if cancel.is_cancelled() {
         return DiagRunOutcome::TimedOut;
@@ -96,11 +148,17 @@ pub fn run_bounded_command(
         return DiagRunOutcome::Unavailable;
     };
     drop(cmd);
+    let pgid = run.owned_group();
+    let mut interrupted = false;
+    if let Some(slot) = pgid_slot
+        && (pgid <= 1 || !slot.bind(pgid) || cancel.is_cancelled())
+    {
+        interrupted = true;
+    }
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
-    let mut interrupted = false;
-    loop {
+    while !interrupted {
         if cancel.is_cancelled() || Instant::now() >= deadline {
             interrupted = true;
             break;
@@ -120,9 +178,12 @@ pub fn run_bounded_command(
             Err(_) => break,
         }
     }
-    let pgid = run.owned_group();
-    if interrupted {
+    if interrupted && pgid > 1 {
         let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
+    }
+    // Clear PGID strictly BEFORE run.stop() waits so OS PGID reuse can never mis-kill.
+    if let Some(slot) = pgid_slot {
+        slot.clear_before_wait();
     }
     let _report = run.stop();
     if interrupted {
@@ -131,7 +192,106 @@ pub fn run_bounded_command(
     DiagRunOutcome::Output(String::from_utf8_lossy(&out).into_owned())
 }
 
-fn build_command(spec: &DiagCommandSpec) -> Option<Command> {
+/// Detects whether isolated incremental cache artifacts already exist for `kind`.
+pub fn detect_cache_warmth(target_dir: &Path, kind: DiagToolchainKind) -> DiagCacheWarmth {
+    let marker = match kind {
+        DiagToolchainKind::Rust => target_dir.join("cargo"),
+        DiagToolchainKind::TypeScript => target_dir.join("tsbuildinfo"),
+        DiagToolchainKind::Go => target_dir.join("go-cache"),
+        DiagToolchainKind::Swift => target_dir.join("swift-build"),
+        DiagToolchainKind::PythonFast => target_dir.join("ruff-cache"),
+        DiagToolchainKind::JsTsFast | DiagToolchainKind::PythonType => {
+            return DiagCacheWarmth::Cold;
+        }
+    };
+    if marker.exists() {
+        DiagCacheWarmth::Warm
+    } else {
+        DiagCacheWarmth::Cold
+    }
+}
+
+/// Fail-closed host-only diagnostic binary resolver (`P0-1`):
+/// NEVER executes binaries inside `workspace_root` (`node_modules/.bin`, `.venv/bin`, or symlinks
+/// into the workspace); resolves ONLY allowlisted executables in `trusted_host_diag_dirs()`.
+pub fn resolve_diag_binary(workspace_root: &Path, name: &str) -> Option<PathBuf> {
+    if !ALLOWLISTED_DIAG_BINS.contains(&name) {
+        return None;
+    }
+    let ws_canon = workspace_root.canonicalize().ok()?;
+    for dir in trusted_host_diag_dirs() {
+        if let Some(resolved) = verify_host_executable(&dir.join(name), &ws_canon) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn verify_host_executable(path: &Path, ws_canon: &Path) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    if canon.starts_with(ws_canon) {
+        return None;
+    }
+    let meta = fs::metadata(&canon).ok()?;
+    let mode = meta.permissions().mode();
+    let (uid, me) = (meta.uid(), geteuid().as_raw());
+    if !meta.is_file() || (mode & 0o111) == 0 || (mode & 0o002) != 0 || (uid != 0 && uid != me) {
+        return None;
+    }
+    Some(canon)
+}
+
+fn trusted_host_diag_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME")
+        && home.starts_with('/')
+    {
+        let h = Path::new(&home);
+        dirs.push(h.join(".cargo/bin"));
+        dirs.push(h.join("go/bin"));
+        dirs.push(h.join(".volta/bin"));
+        let nvm_dir = h.join(".nvm/versions/node");
+        if let Ok(rd) = fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            dirs.extend(versions.into_iter().take(8));
+        }
+    }
+    for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        dirs.push(PathBuf::from(sys));
+    }
+    dirs
+}
+
+/// Host-only `PATH` for diagnostic child processes (STRICTLY excludes all workspace directories).
+pub fn safe_diag_path() -> String {
+    trusted_host_diag_dirs()
+        .into_iter()
+        .filter_map(|d| d.to_str().map(str::to_owned))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn is_safe_tool_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with(['-', '/'])
+        && !rel.contains(['\\', '\0', '\n', '\r'])
+        && !rel.chars().any(char::is_control)
+        && rel.split('/').all(|s| !matches!(s, "" | ".."))
+}
+
+fn is_safe_go_pkg_rel(rel: &str) -> bool {
+    rel == "."
+        || (rel.starts_with("./") && rel.strip_prefix("./").is_some_and(is_safe_tool_rel_path))
+}
+
+/// Builds the isolated diagnostic command (zero workspace artifact writes, zero workspace binaries).
+pub fn build_command(spec: &DiagCommandSpec) -> Option<Command> {
     let mut cmd = Command::new("/usr/bin/nice");
     cmd.args(["-n", "15"])
         .env_clear()
@@ -139,62 +299,124 @@ fn build_command(spec: &DiagCommandSpec) -> Option<Command> {
         .env("LC_ALL", "C")
         .env("TMPDIR", &spec.target_dir);
     match &spec.toolchain {
+        ToolchainKind::JsTsFast {
+            project_dir,
+            rel_path,
+        } => {
+            if !is_safe_tool_rel_path(rel_path) {
+                return None;
+            }
+            if let Some(bin) = resolve_diag_binary(&spec.workspace_root, "oxlint") {
+                cmd.current_dir(project_dir)
+                    .arg(bin)
+                    .args(["--format=json", "--", rel_path]);
+            } else {
+                let bin = resolve_diag_binary(&spec.workspace_root, "biome")?;
+                cmd.current_dir(project_dir).arg(bin).args([
+                    "check",
+                    "--reporter=json",
+                    "--",
+                    rel_path,
+                ]);
+            }
+        }
+        ToolchainKind::PythonFast {
+            project_dir,
+            rel_path,
+        } => {
+            if !is_safe_tool_rel_path(rel_path) {
+                return None;
+            }
+            let bin = resolve_diag_binary(&spec.workspace_root, "ruff")?;
+            let cache = spec.target_dir.join("ruff-cache");
+            cmd.current_dir(project_dir)
+                .arg(bin)
+                .args(["check", "--output-format=json", "--cache-dir"])
+                .arg(cache)
+                .args(["--", rel_path]);
+        }
         ToolchainKind::Rust {
             manifest_dir,
             package_name,
             has_lock,
         } => {
+            let bin = resolve_diag_binary(&spec.workspace_root, "cargo")?;
+            let cargo_target = spec.target_dir.join("cargo");
             cmd.current_dir(manifest_dir)
-                .env("CARGO_TARGET_DIR", &spec.target_dir)
-                .args(["cargo", "check", "-p", package_name, "--offline"]);
+                .env("CARGO_TARGET_DIR", cargo_target)
+                .arg(bin)
+                .args(["check", "-p", package_name, "--offline"]);
             if *has_lock {
                 cmd.arg("--locked");
             }
             cmd.arg("--message-format=short");
         }
         ToolchainKind::TypeScript { tsconfig_dir } => {
+            let bin = resolve_diag_binary(&spec.workspace_root, "tsc")?;
             let tsbuild = spec.target_dir.join("tsbuildinfo");
-            cmd.current_dir(tsconfig_dir).args([
-                "tsc",
-                "--noEmit",
-                "--pretty",
-                "false",
-                "--incremental",
-                "--tsBuildInfoFile",
-            ]);
-            cmd.arg(tsbuild);
+            cmd.current_dir(tsconfig_dir)
+                .arg(bin)
+                .args([
+                    "--noEmit",
+                    "--pretty",
+                    "false",
+                    "--incremental",
+                    "--tsBuildInfoFile",
+                ])
+                .arg(tsbuild);
         }
         ToolchainKind::Python {
             project_dir,
             rel_path,
         } => {
-            if !binary_exists("pyright") {
+            if !is_safe_tool_rel_path(rel_path) {
                 return None;
             }
+            let bin = resolve_diag_binary(&spec.workspace_root, "pyright")?;
             cmd.current_dir(project_dir)
-                .args(["pyright", "--outputjson", rel_path]);
+                .arg(bin)
+                .args(["--outputjson", "--", rel_path]);
+        }
+        ToolchainKind::Go {
+            module_dir,
+            pkg_rel_dir,
+        } => {
+            if !is_safe_go_pkg_rel(pkg_rel_dir) {
+                return None;
+            }
+            let bin = resolve_diag_binary(&spec.workspace_root, "go")?;
+            let go_cache = spec.target_dir.join("go-cache");
+            let go_tmp = spec.target_dir.join("go-tmp");
+            let _ = fs::create_dir_all(&go_tmp);
+            cmd.current_dir(module_dir)
+                .env("GOCACHE", go_cache)
+                .env("GOTMPDIR", go_tmp)
+                .arg(bin)
+                .args(["vet", "-json", pkg_rel_dir]);
+        }
+        ToolchainKind::Swift {
+            package_dir,
+            rel_path,
+        } => {
+            if let Some(pkg_dir) = package_dir {
+                let bin = resolve_diag_binary(&spec.workspace_root, "swift")?;
+                let build_path = spec.target_dir.join("swift-build");
+                cmd.current_dir(pkg_dir)
+                    .arg(bin)
+                    .args(["build", "--disable-automatic-resolution", "--build-path"])
+                    .arg(build_path);
+            } else {
+                if !is_safe_tool_rel_path(rel_path) {
+                    return None;
+                }
+                let bin = resolve_diag_binary(&spec.workspace_root, "swiftc")?;
+                cmd.current_dir(&spec.workspace_root)
+                    .arg(bin)
+                    .args(["-typecheck", &format!("./{rel_path}")]);
+            }
         }
     }
     Some(cmd)
-}
-
-fn safe_diag_path() -> String {
-    let mut parts = vec![
-        "/opt/homebrew/bin".to_owned(),
-        "/usr/local/bin".to_owned(),
-        "/usr/bin".to_owned(),
-        "/bin".to_owned(),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        parts.insert(0, format!("{home}/.cargo/bin"));
-    }
-    parts.join(":")
-}
-
-fn binary_exists(name: &str) -> bool {
-    safe_diag_path()
-        .split(':')
-        .any(|dir| Path::new(dir).join(name).is_file())
 }
 
 /// Resolves isolated diagnostic cache directory per W33A §7.2 priority order.

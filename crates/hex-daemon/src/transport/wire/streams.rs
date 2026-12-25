@@ -552,6 +552,11 @@ impl Sub {
                     k.cua.observe(session_id.as_ref(), &mut self.observed)?,
                 )
             }
+            StreamTopic::WorkspaceDiagnostics { workspace_scope_id } => {
+                let (rev, payload) =
+                    workspace_search::diagnostics_snapshot(k, s, workspace_scope_id)?;
+                (Some(rev), vec![payload])
+            }
             _ => return Err(Error::Rpc(ErrorCode::Unsupported)),
         };
         // A coalesced A → A+B → A still revokes the old shortcut proof.
