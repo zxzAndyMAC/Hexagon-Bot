@@ -93,6 +93,7 @@ import { createBrowserCuaSlice, type BrowserCuaSlice } from './stores/browserCua
 import { createWorktreeGitHubSlice, type WorktreeGitHubSlice } from './stores/worktreeGitHubSlice'
 import { createAdeP0Slice, reconcileSnapshotPlans, type AdeP0Slice } from './stores/adeP0Slice'
 import { createIdeWorkspaceSlice, resolveActiveWorkspaceScopeId, type IdeWorkspaceSlice } from './stores/ideWorkspaceSlice'
+import { createGitSearchSlice, type GitSearchSlice } from './stores/gitSearchSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -108,6 +109,7 @@ export type {
   WorktreeGitHubSlice,
 } from './stores/worktreeGitHubSlice'
 export type { AdeP0Slice, ManagedProcessLogState, ReviewProposedPlanOptions } from './stores/adeP0Slice'
+export type { GitSearchSlice } from './stores/gitSearchSlice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -327,7 +329,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -887,6 +889,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...worktreeGitHub,
     ...adeP0,
     ...createIdeWorkspaceSlice((partial) => set(partial), () => get()),
+    ...createGitSearchSlice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -4058,6 +4061,7 @@ useAppStore.subscribe((state, prev) => {
   const nextScopeId = resolveActiveWorkspaceScopeId(state)
   if (state.client !== prev.client) {
     state.resetIdeWorkspaceScopeState(nextScopeId)
+    state.resetGitSearchState()
   } else if (nextScopeId !== prevScopeId) {
     state.syncIdeWorkspaceScope(nextScopeId)
   }

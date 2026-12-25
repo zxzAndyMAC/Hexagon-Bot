@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next'
 import {
   ChevronsDownUp, Code2, Copy, ExternalLink, Eye, FilePlus, Folder, FolderKey, FolderOpen,
   FolderPlus, GitCompareArrows, MessageSquareQuote, PanelLeftClose, PanelLeftOpen, RefreshCw,
-  RotateCcw, Save, Terminal, X,
+  RotateCcw, Save, Search, Terminal, X,
 } from 'lucide-react'
 import type {
   CommitDroppedImportRequest,
@@ -18,13 +18,18 @@ import type {
   WorkspaceEntryKind,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
 import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
 import { formatBytes } from '@/lib/formatBytes'
 import { inferIdeLanguageInfo, isMarkdownPath } from '@/lib/codeHighlight'
 import type { Limits } from '@/layout'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { MarkdownBody } from '@/components/MarkdownBody'
+import { QuickOpenModal } from '@/components/shell/QuickOpenModal'
+import { BranchWorktreePopover } from './BranchWorktreePopover'
 import { IdeCodeSurface, type Cm6SelectionSnippet, type Cm6SurfaceHandle } from './IdeCodeSurface'
+import { WorkspaceProblemsPanel } from './WorkspaceProblemsPanel'
+import { WorkspaceSearchPane } from './WorkspaceSearchPane'
 import { IdeStatusBar } from './ide/IdeStatusBar'
 import {
   IdeTreeContextMenu,
@@ -101,13 +106,22 @@ export default function IdeEditorPane() {
   const ideLoadingPath = useAppStore((s) => s.ideLoadingPath)
   const ideSavingPath = useAppStore((s) => s.ideSavingPath)
   const ideJumpTarget = useAppStore((s) => s.ideJumpTarget)
+  const ideJumpColTarget = useAppStore((s) => s.ideJumpColTarget)
   const ideExpandedDirs = useAppStore((s) => s.ideExpandedDirs)
   const ideDiffMode = useAppStore((s) => s.ideDiffMode)
+  const ideSearchFocusNonce = useAppStore((s) => s.ideSearchFocusNonce)
+  const ideQuickOpenNonce = useAppStore((s) => s.ideQuickOpenNonce)
   const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
   const ideWorkingDiffByKey = useAppStore((s) => s.ideWorkingDiffByKey)
-  const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
+  const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
+  const liveTurns = useAppStore((s) => s.liveTurns)
+  const activeRuns = useAppStore((s) => s.activeRuns)
   const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
+  const refreshWorkspaceDiagnostics = useAppStore((s) => s.refreshWorkspaceDiagnostics)
+  const subscribeWorkspaceDiagnostics = useAppStore((s) => s.subscribeWorkspaceDiagnostics)
+  const unsubscribeWorkspaceDiagnostics = useAppStore((s) => s.unsubscribeWorkspaceDiagnostics)
 
   const loadWorkspaceFiles = useAppStore((s) => s.loadWorkspaceFiles)
   const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
@@ -156,6 +170,21 @@ export default function IdeEditorPane() {
   const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
   const [largeFileGuardActive, setLargeFileGuardActive] = useState(false)
   const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
+  const [sidebarTab, setSidebarTab] = useState<'files' | 'search'>('files')
+  const [problemsOpen, setProblemsOpen] = useState(false)
+  const [quickOpenVisible, setQuickOpenVisible] = useState(false)
+  const [seenSearchNonce, setSeenSearchNonce] = useState(ideSearchFocusNonce)
+  const [seenQuickOpenNonce, setSeenQuickOpenNonce] = useState(ideQuickOpenNonce)
+
+  if (ideSearchFocusNonce !== seenSearchNonce) {
+    setSeenSearchNonce(ideSearchFocusNonce)
+    setSidebarTab('search')
+    if (treeCollapsed) setTreeCollapsed(false)
+  }
+  if (ideQuickOpenNonce !== seenQuickOpenNonce) {
+    setSeenQuickOpenNonce(ideQuickOpenNonce)
+    setQuickOpenVisible(true)
+  }
 
   // Context menu, inline create/rename, trash confirm, and Finder drag-in states
   const [contextMenu, setContextMenu] = useState<{
@@ -186,7 +215,28 @@ export default function IdeEditorPane() {
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
   const surfaceRef = useRef<Cm6SurfaceHandle | null>(null)
+  const pendingEditorFocusRef = useRef(false)
   const lastHandledJumpNonceRef = useRef<number | null>(null)
+
+  const attachSurfaceRef = useCallback((handle: Cm6SurfaceHandle | null) => {
+    surfaceRef.current = handle
+    if (handle && pendingEditorFocusRef.current) {
+      pendingEditorFocusRef.current = false
+      requestAnimationFrame(() => {
+        surfaceRef.current?.focus()
+      })
+    }
+  }, [])
+
+  const focusEditorWhenReady = useCallback(() => {
+    pendingEditorFocusRef.current = true
+    requestAnimationFrame(() => {
+      if (surfaceRef.current && pendingEditorFocusRef.current) {
+        pendingEditorFocusRef.current = false
+        surfaceRef.current.focus()
+      }
+    })
+  }, [])
 
   useEffect(() => {
     expandedDirsRef.current = ideExpandedDirs
@@ -196,6 +246,7 @@ export default function IdeEditorPane() {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      pendingEditorFocusRef.current = false
       if (hoverExpandTimerRef.current) {
         clearTimeout(hoverExpandTimerRef.current)
         hoverExpandTimerRef.current = null
@@ -324,6 +375,77 @@ export default function IdeEditorPane() {
   )
 
   const gitStatus = scopeId ? (ideGitStatusByScope[scopeId] ?? null) : null
+  const gitSearchBucket = selectGitSearchBucket(gitSearchByScope, scopeId)
+  const diagnosticsSnapshot = gitSearchBucket.diagnostics
+  const activeFileDiagnostics = useMemo(() => {
+    if (!effectiveActivePath || isVirtual || !diagnosticsSnapshot?.diagnostics?.length) return []
+    return diagnosticsSnapshot.diagnostics.filter((d) => d.rel_path === effectiveActivePath)
+  }, [effectiveActivePath, isVirtual, diagnosticsSnapshot])
+  const diagErrorCount =
+    diagnosticsSnapshot?.error_count ??
+    (diagnosticsSnapshot?.diagnostics?.filter((d) => (d.severity ?? 'error') === 'error').length ?? 0)
+  const diagWarningCount =
+    diagnosticsSnapshot?.warning_count ??
+    (diagnosticsSnapshot?.diagnostics?.filter((d) => d.severity === 'warning').length ?? 0)
+  // B5 + R3-N1: Check ALL sessions bound to `scopeId` (including live activeRuns) plus daemon worktree guards.
+  const isActiveTurnRunning = useMemo(() => {
+    if (!scopeId) return false
+    const hasSessionTurn = sessions.some((s) => {
+      const ws = snapshots[s.session_id]?.summary.workspace ?? s.workspace
+      if (ws.kind === 'unbound' || ws.scope_id !== scopeId) return false
+      return (
+        Boolean(liveTurns[s.session_id]) ||
+        activeRuns.some((r) => r.session_id === s.session_id) ||
+        Boolean(snapshots[s.session_id]?.summary.is_running) ||
+        Boolean(s.is_running)
+      )
+    })
+    if (hasSessionTurn) return true
+    const scopeWorktrees = worktreesByScope[scopeId] ?? []
+    return scopeWorktrees.some(
+      (w) =>
+        w.lifecycle.kind === 'active' &&
+        ((w.active_turn_count ?? 0) > 0 || Boolean(w.destructive_git_blocked)),
+    )
+  }, [scopeId, sessions, snapshots, liveTurns, activeRuns, worktreesByScope])
+  const hasUnsavedIdeDrafts = useMemo(
+    () =>
+      visibleOpenTabs.some(
+        (p) => !p.startsWith('attached/') && ideDraftsByPath[p] !== undefined && ideDraftsByPath[p] !== ideContentByPath[p],
+      ),
+    [visibleOpenTabs, ideDraftsByPath, ideContentByPath],
+  )
+  // B2: Unified monotonic nonce match between ideJumpTarget and ideJumpColTarget (zero Date.now() collision).
+  const mergedJumpTarget = useMemo(() => {
+    if (!ideJumpTarget) return null
+    if (
+      ideJumpColTarget &&
+      ideJumpColTarget.path === ideJumpTarget.path &&
+      ideJumpColTarget.line === ideJumpTarget.line &&
+      ideJumpColTarget.nonce === ideJumpTarget.nonce
+    ) {
+      return {
+        path: ideJumpTarget.path,
+        line: ideJumpTarget.line,
+        col: ideJumpColTarget.col,
+        nonce: ideJumpTarget.nonce,
+      }
+    }
+    return ideJumpTarget
+  }, [ideJumpTarget, ideJumpColTarget])
+
+  // B8: Include `client` in deps so client reconnect/replacement re-subscribes even when `scopeId` is unchanged.
+  useEffect(() => {
+    if (!scopeId) {
+      void unsubscribeWorkspaceDiagnostics()
+      return
+    }
+    void refreshWorkspaceDiagnostics(scopeId)
+    void subscribeWorkspaceDiagnostics(scopeId)
+    return () => {
+      void unsubscribeWorkspaceDiagnostics()
+    }
+  }, [client, scopeId, refreshWorkspaceDiagnostics, subscribeWorkspaceDiagnostics, unsubscribeWorkspaceDiagnostics])
   const activeFileHasUncommittedChanges = useMemo(() => {
     if (!effectiveActivePath || isVirtual) return false
     if (isDirty) return true
@@ -485,14 +607,24 @@ export default function IdeEditorPane() {
         if (isIdeWorkbenchSearchFocus(document.activeElement, hasGlobalModal)) {
           e.preventDefault()
           e.stopPropagation()
-          requestIdeWorkspaceSearch()
+          setSidebarTab('search')
           if (treeCollapsed) persistTreeCollapsed(false)
-          requestAnimationFrame(() => filterInputRef.current?.focus())
+          requestIdeWorkspaceSearch()
         }
         return
       }
 
       if (hasGlobalModal) return
+
+      // B1: Allow ⌘P Quick Open whenever a workspace is bound and no global modal is open.
+      if (matches(e, bindingFor('ideQuickOpen'), isMac)) {
+        if (scopeId) {
+          e.preventDefault()
+          e.stopPropagation()
+          requestIdeQuickOpen()
+        }
+        return
+      }
 
       if (e.key === 'Escape' && ideDiffMode && !contextMenu.open && !hasInlineEdit) {
         e.preventDefault()
@@ -512,10 +644,6 @@ export default function IdeEditorPane() {
         e.preventDefault()
         e.stopPropagation()
         setIdeDiffMode(!ideDiffMode)
-      } else if (matches(e, bindingFor('ideQuickOpen'), isMac)) {
-        e.preventDefault()
-        e.stopPropagation()
-        requestIdeQuickOpen()
       } else if (matches(e, bindingFor('ideGotoLine'), isMac) && effectiveActivePath && !ideDiffMode) {
         e.preventDefault()
         e.stopPropagation()
@@ -526,6 +654,7 @@ export default function IdeEditorPane() {
     window.addEventListener('keydown', onWindowKeyDownCapture, true)
     return () => window.removeEventListener('keydown', onWindowKeyDownCapture, true)
   }, [
+    scopeId,
     treeCollapsed,
     persistTreeCollapsed,
     effectiveActivePath,
@@ -1267,6 +1396,52 @@ export default function IdeEditorPane() {
                   : '',
               ].join(' ')}
             >
+              {/* Sidebar Tab Switcher: Files | Search */}
+              <div
+                role="tablist"
+                data-slot="ide-sidebar-tabs"
+                className="mb-1.5 flex h-7 shrink-0 items-center gap-0.5 rounded-[var(--r-sm)] bg-inset p-0.5 ring-1 ring-line-soft"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sidebarTab === 'files'}
+                  data-ide-sidebar-tab="files"
+                  onClick={() => setSidebarTab('files')}
+                  className={[
+                    'hx-focus flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] text-[11px] font-medium transition-colors',
+                    sidebarTab === 'files'
+                      ? 'bg-surface text-ink shadow-[var(--shadow-xs)]'
+                      : 'text-ink-3 hover:text-ink',
+                  ].join(' ')}
+                >
+                  <Folder className="size-3 shrink-0" />
+                  <span className="truncate">{t('ide.filesTitle')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={sidebarTab === 'search'}
+                  data-ide-sidebar-tab="search"
+                  onClick={() => {
+                    setSidebarTab('search')
+                    // N3: Auto-focus workspace search input when switching to Search tab by click.
+                    requestIdeWorkspaceSearch()
+                  }}
+                  className={[
+                    'hx-focus flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] text-[11px] font-medium transition-colors',
+                    sidebarTab === 'search'
+                      ? 'bg-surface text-ink shadow-[var(--shadow-xs)]'
+                      : 'text-ink-3 hover:text-ink',
+                  ].join(' ')}
+                >
+                  <Search className="size-3 shrink-0" />
+                  <span className="truncate">{t('ide.searchTabTitle')}</span>
+                </button>
+              </div>
+
+              {/* Files Tab Body (kept mounted via CSS hidden to preserve tree state & DOM focus anchors) */}
+              <div className={sidebarTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
               {/* Tree Top Toolbar (28px, 4 x 24px neutral IconButtons) */}
               <div
                 data-slot="ide-tree-toolbar"
@@ -1357,6 +1532,15 @@ export default function IdeEditorPane() {
                   </>
                 )}
               </div>
+              </div>
+
+              {sidebarTab === 'search' && (
+                <WorkspaceSearchPane
+                  sessionId={activeSessionId}
+                  scopeId={scopeId}
+                  focusNonce={ideSearchFocusNonce}
+                />
+              )}
 
               {/* Finder Drag-In Floating Target Pill */}
               {dragHoverState.active && (
@@ -1523,14 +1707,15 @@ export default function IdeEditorPane() {
                 </div>
               ) : (
                 <IdeCodeSurface
-                  ref={surfaceRef}
+                  ref={attachSurfaceRef}
                   scopeKey={scopeId ?? 'virtual'}
                   relPath={effectiveActivePath}
                   value={activeContent}
                   byteLength={isDirty ? undefined : activeByteLength}
                   readOnly={isVirtual || isTruncated || expectedSha === null}
                   highlightedLine={highlightedLine}
-                  jumpTarget={ideJumpTarget}
+                  jumpTarget={mergedJumpTarget}
+                  diagnostics={activeFileDiagnostics}
                   wordWrap={wordWrap}
                   onToggleWordWrap={toggleWordWrap}
                   onChange={(next) => updateIdeDraft(effectiveActivePath, next)}
@@ -1555,19 +1740,49 @@ export default function IdeEditorPane() {
         </div>
       </div>
 
+      {/* Collapsible Workspace Problems Panel */}
+      {problemsOpen && (
+        <WorkspaceProblemsPanel
+          sessionId={activeSessionId}
+          scopeId={scopeId}
+          onClose={() => setProblemsOpen(false)}
+        />
+      )}
+
       {/* 24px Lightweight IDE Status Bar */}
       <IdeStatusBar
         branchName={gitStatus?.branch ?? (workspace.kind === 'git_repo' ? (workspace.branch ?? null) : null)}
         headOid={gitStatus?.head_oid ?? null}
         isGitRepo={isGitWorkspace}
-        isWorktree={Boolean(
-          scopeId &&
-            (worktreesByScope[scopeId] ?? []).some(
-              (w) =>
-                w.lifecycle.kind === 'active' &&
-                (!gitStatus?.branch || w.branch_name === gitStatus.branch),
-            ),
-        )}
+        branchSlot={
+          <BranchWorktreePopover
+            sessionId={activeSessionId}
+            scopeId={scopeId}
+            workspace={workspace}
+            isActiveTurnRunning={isActiveTurnRunning}
+            hasUnsavedIdeDrafts={hasUnsavedIdeDrafts}
+            onSaveAllDrafts={async () => {
+              if (!activeSessionId || !scopeId) return true
+              const dirtyPaths = visibleOpenTabs.filter(
+                (p) =>
+                  !p.startsWith('attached/') &&
+                  ideDraftsByPath[p] !== undefined &&
+                  ideDraftsByPath[p] !== ideContentByPath[p],
+              )
+              for (const p of dirtyPaths) {
+                // B3: Strictly check 'saved' — abort on 'conflict' or 'failed'.
+                const saveStatus = await saveWorkspaceFile(activeSessionId, scopeId, p)
+                if (saveStatus !== 'saved') return false
+              }
+              return true
+            }}
+            onOpenSourceControl={() => openWorkbenchTab('worktree')}
+          />
+        }
+        errorCount={diagErrorCount}
+        warningCount={diagWarningCount}
+        problemsOpen={problemsOpen}
+        onToggleProblems={() => setProblemsOpen((v) => !v)}
         cursorLine={cursorPos.line}
         cursorCol={cursorPos.col}
         wordWrap={wordWrap}
@@ -1576,6 +1791,18 @@ export default function IdeEditorPane() {
         hasActiveFile={Boolean(effectiveActivePath)}
         onOpenGotoLine={() => surfaceRef.current?.openGotoLine()}
         onToggleWordWrap={toggleWordWrap}
+      />
+
+      {/* Quick Open Modal (⌘P / Ctrl+P) */}
+      <QuickOpenModal
+        open={quickOpenVisible}
+        onOpenChange={(next) => {
+          if (next) pendingEditorFocusRef.current = false
+          setQuickOpenVisible(next)
+        }}
+        sessionId={activeSessionId}
+        scopeId={scopeId}
+        onFileOpened={focusEditorWhenReady}
       />
 
       {/* D37 Tree Context Menu */}

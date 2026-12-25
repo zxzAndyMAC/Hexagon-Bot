@@ -26,12 +26,14 @@ import {
 } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentWithTab, toggleComment } from '@codemirror/commands'
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput } from '@codemirror/language'
-import { lintGutter, linter } from '@codemirror/lint'
+import { lintGutter } from '@codemirror/lint'
 import { search } from '@codemirror/search'
+import type { WorkspaceDiagnosticEntry } from '@hexagon/protocol-ts'
 import { inferIdeLanguage } from '@/lib/codeHighlight'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { commentTokensExtensionForLang, resolveCm6Language } from './cm6Languages'
+import { createWorkspaceDiagnosticsLinter } from './cm6LintAdapter'
 import { hexagonEditorTheme, hexagonSyntaxHighlighting } from './cm6Theme'
 import { inspectLargeFileGuard } from './largeFileGuard'
 import { createShikiViewportPlugin } from './shikiViewportPlugin'
@@ -59,7 +61,8 @@ export interface Cm6CodeSurfaceProps {
   byteLength?: number
   readOnly: boolean
   highlightedLine: number | null
-  jumpTarget: { path: string; line: number; nonce: number } | null
+  jumpTarget: { path: string; line: number; col?: number; nonce: number } | null
+  diagnostics?: readonly WorkspaceDiagnosticEntry[]
   wordWrap: boolean
   onToggleWordWrap?: () => void
   onChange: (next: string) => void
@@ -119,6 +122,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     readOnly,
     highlightedLine,
     jumpTarget,
+    diagnostics,
     wordWrap,
     onToggleWordWrap,
     onChange,
@@ -326,8 +330,10 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
           ? createShikiViewportPlugin(langResolution.langId, true)
           : [],
       ),
-      // S2-4B ready lint compartment slot (`@codemirror/lint` wired cleanly).
-      lintCompRef.current.of([linter(null), lintGutter()]),
+      // S2-4B WorkspaceDiagnostics lint compartment (`@codemirror/lint` isolated inside lazy CM6 chunk).
+      lintCompRef.current.of(
+        guard.active ? [] : [createWorkspaceDiagnosticsLinter(diagnostics ?? []), lintGutter()],
+      ),
       keymap.of([
         {
           key: 'Mod-s',
@@ -475,6 +481,9 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         ]),
         wordWrapCompRef.current.reconfigure(effectiveWordWrap ? EditorView.lineWrapping : []),
         gutterCompRef.current.reconfigure(buildGutterExtension(highlightedLine, guard.active)),
+        lintCompRef.current.reconfigure(
+          guard.active ? [] : [createWorkspaceDiagnosticsLinter(diagnostics ?? []), lintGutter()],
+        ),
         setJumpLineEffect.of(highlightedLine),
         stateSwitchedEffect.of(null),
       ],
@@ -522,12 +531,15 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         ]),
         wordWrapCompRef.current.reconfigure(effectiveWordWrap ? EditorView.lineWrapping : []),
         gutterCompRef.current.reconfigure(buildGutterExtension(highlightedLine, guard.active)),
+        lintCompRef.current.reconfigure(
+          guard.active ? [] : [createWorkspaceDiagnosticsLinter(diagnostics ?? []), lintGutter()],
+        ),
         setJumpLineEffect.of(highlightedLine),
       ],
     })
     syncGutterHighlight(highlightedLine)
     requestAnimationFrame(() => syncGutterHighlight(highlightedLine))
-  }, [readOnly, effectiveWordWrap, highlightedLine, guard.active, buildGutterExtension, syncGutterHighlight])
+  }, [readOnly, effectiveWordWrap, highlightedLine, guard.active, diagnostics, buildGutterExtension, syncGutterHighlight])
 
   // Dynamic Lezer loader OR Shiki visible-viewport plugin (bypassed in large-file guard mode).
   useEffect(() => {
@@ -582,10 +594,14 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     lastConsumedJumpNonceRef.current = jumpTarget.nonce
     const lineNum = Math.max(1, Math.min(view.state.doc.lines, jumpTarget.line))
     const lineObj = view.state.doc.line(lineNum)
+    const hasExplicitCol = jumpTarget.col != null && Number.isFinite(jumpTarget.col) && jumpTarget.col >= 1
+    const colPos = hasExplicitCol
+      ? lineObj.from + Math.min(Math.trunc(jumpTarget.col!) - 1, lineObj.length)
+      : lineObj.from
     view.dispatch({
-      selection: { anchor: lineObj.from, head: lineObj.to },
+      selection: hasExplicitCol ? { anchor: colPos, head: colPos } : { anchor: lineObj.from, head: lineObj.to },
       effects: [
-        EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+        EditorView.scrollIntoView(colPos, { y: 'center' }),
         setJumpLineEffect.of(lineNum),
       ],
     })

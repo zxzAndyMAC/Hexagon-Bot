@@ -27,6 +27,7 @@ import {
 } from '@/components/ui/dialog'
 import { GitHubSummarySection } from '@/components/views/GitHubSummarySection'
 import { GitHubCreatePrDialog } from '@/components/views/GitHubCreatePrDialog'
+import { SourceControlPanel } from '@/components/views/SourceControlPanel'
 
 function formatReclaimNotice(
   outcome: WorktreeReclaimOutcome,
@@ -280,6 +281,9 @@ export function WorktreeGitHubPanel({
       data-git-scope={scopeId}
       className={compact ? 'flex flex-col gap-3 border-t border-line-soft pt-2.5' : 'flex flex-col gap-4'}
     >
+      {/* Section 0: Working-Tree Source Control (P1-1) */}
+      <SourceControlPanel workspace={gitWorkspace} compact={compact} />
+
       {/* Section 1: Git Worktrees */}
       <section className="flex flex-col gap-2" data-slot="git-worktrees-section">
         <div className="flex items-center justify-between gap-2">
