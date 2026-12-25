@@ -99,7 +99,10 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | StartHiringSession { .. }
                     | SendInterviewTurn { .. }
                     | SwapHiringCandidate { .. }
-                    | RequestHiringPeerReview { .. },
+                    | RequestHiringPeerReview { .. }
+                    | RunGitSyncOp { .. }
+                    | DraftGitCommitIntent { .. }
+                    | CreateGitCommit { .. },
                 ..
             }
         )
@@ -120,6 +123,10 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
             ..
         } => Duration::from_secs(190),
         ClientFrame::Command {
+            command: CommandRequest::RunGitSyncOp { .. },
+            ..
+        } => Duration::from_secs(60),
+        ClientFrame::Command {
             command:
                 CommandRequest::StartHiringSession { .. } | CommandRequest::SwapHiringCandidate { .. },
             ..
@@ -139,7 +146,9 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 CommandRequest::CaptureBrowserFrame { .. }
                 | CommandRequest::UploadAvatar { .. }
                 | CommandRequest::TestSpeechRoute { .. }
-                | CommandRequest::ResolveToolApproval { .. },
+                | CommandRequest::ResolveToolApproval { .. }
+                | CommandRequest::SwitchGitBranch { .. }
+                | CommandRequest::CreateGitBranch { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),

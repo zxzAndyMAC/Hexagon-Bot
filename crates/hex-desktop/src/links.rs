@@ -5,7 +5,12 @@ use crate::{
     wire::{self, End, Peer},
 };
 use hex_protocol::{ClientFrame, CommandRequest as C, GuideAction as G, QueryRequest as Q};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+
+/// Extended private UDS timeout for Stage 1 `StageDroppedImport` (`15s`).
+pub(crate) const DROP_STAGE_LIMIT: Duration = Duration::from_secs(15);
+/// Extended private UDS timeout for Stage 2 `CommitDroppedImport` (`120s`, streaming up to 256 MiB).
+pub(crate) const DROP_COMMIT_LIMIT: Duration = Duration::from_secs(120);
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
@@ -237,6 +242,39 @@ impl Lease<'_> {
         serde_json::from_slice(&answer).map_err(|_| crate::invalid())
     }
 
+    /// Extended-timeout private request that isolates ONLY this link on local timeout
+    /// without ever calling `peer.transport(Err(unavailable()))` or retiring the shared `Peer`.
+    pub async fn private_with_timeout<T: serde::de::DeserializeOwned>(
+        &mut self,
+        value: &impl serde::Serialize,
+        valid: &(dyn Fn() -> bool + Sync),
+        read_timeout: Duration,
+    ) -> Result<T> {
+        let peer = self.guard.peer;
+        let data = wire::encode(value)?;
+        if !self.between_frames || data.len() > 52 * 1024 {
+            return Err(crate::invalid());
+        }
+        let mut started = false;
+        let sent = peer
+            .send_tracked(&self.io, &data, &mut started, valid)
+            .await;
+        self.between_frames = !started;
+        sent?;
+        let answer = match tokio::time::timeout(read_timeout, wire::read_rpc(&mut self.io)).await {
+            Ok(read_result) => peer.transport(read_result)?,
+            Err(_) => {
+                // Mark socket dirty (`!between_frames`) and isolated so Drop closes only
+                // this fd without retiring the shared Peer, and `park()` refuses reuse.
+                self.between_frames = false;
+                self.isolate();
+                return Err(unavailable());
+            }
+        };
+        self.between_frames = true;
+        serde_json::from_slice(&answer).map_err(|_| crate::invalid())
+    }
+
     // A local probe deadline or revoked prompt closes only its own socket.
     // Auth failure, wrong epoch and transport loss still retire the peer.
     pub fn isolate(&mut self) {
@@ -245,7 +283,13 @@ impl Lease<'_> {
 
     // While parked, EOF or unsolicited bytes revoke the generation even
     // without another invocation. No idle Ping or reconnect in this task.
+    // Note: `guard.isolated` is proactively true on clean probes/private links
+    // (meaning "drop without retiring Peer"); `!self.between_frames` is the
+    // exact structural invariant that forbids parking a dirty/mid-frame socket.
     pub fn park(mut self) {
+        if !self.between_frames {
+            return;
+        }
         let (tx, rx) = oneshot::channel();
         self.guard.slot.idle = Some(tx);
         let ended = self.guard.peer.ended.clone();

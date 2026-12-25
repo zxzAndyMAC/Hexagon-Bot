@@ -93,6 +93,26 @@ pub enum Request {
         scope_id: hex_protocol::WorkspaceScopeId,
         rel_path: String,
     },
+    PrepareWorkspaceTrash {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        rel_path: String,
+    },
+    StageDroppedImport {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        target_rel_dir: String,
+        source_paths: Vec<PathBuf>,
+    },
+    CommitDroppedImport {
+        batch_id: hex_protocol::ImportBatchId,
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        #[serde(default)]
+        default_action: Option<hex_protocol::DropConflictResolution>,
+        #[serde(default)]
+        overrides: Vec<hex_protocol::CommitDroppedImportDecision>,
+    },
     EnsureAdeMcpSession(hex_protocol::SessionId),
     ActiveAdeMcpCount,
     BeginMedia {
@@ -177,6 +197,10 @@ pub enum Reply {
         ino: u64,
         is_dir: bool,
     },
+    WorkspaceTrashPrepared(hex_protocol::TrashProof),
+    DroppedImportStaged(hex_protocol::StageDroppedImportResult),
+    DroppedImportCommitted(hex_protocol::CommitDroppedImportResult),
+    Unsupported,
     AdeMcpEndpoint {
         socket_path: PathBuf,
         auth_token: String,
@@ -1018,6 +1042,45 @@ impl Kernel {
                 scope_id,
                 rel_path,
             } => self.resolve_workspace_target(runtime.session, session_id, scope_id, &rel_path),
+            Request::PrepareWorkspaceTrash {
+                session_id,
+                scope_id,
+                rel_path,
+            } => wire::w3_work::tree_ops::prepare_workspace_trash(
+                self,
+                runtime.session,
+                session_id,
+                scope_id,
+                &rel_path,
+            ),
+            Request::StageDroppedImport {
+                session_id,
+                scope_id,
+                target_rel_dir,
+                source_paths,
+            } => wire::w3_work::tree_ops::stage_dropped_import(
+                self,
+                runtime.session,
+                session_id,
+                scope_id,
+                &target_rel_dir,
+                source_paths,
+            ),
+            Request::CommitDroppedImport {
+                batch_id,
+                session_id,
+                scope_id,
+                default_action,
+                overrides,
+            } => wire::w3_work::tree_ops::commit_dropped_import(
+                self,
+                runtime.session,
+                batch_id,
+                session_id,
+                scope_id,
+                default_action,
+                overrides,
+            ),
             Request::EnsureAdeMcpSession(session_id) => {
                 let (socket_path, auth_token) =
                     self.ensure_ade_mcp_session(runtime.session, session_id)?;
@@ -1179,7 +1242,10 @@ impl Request {
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
             SubscribeVoiceSynth => (subject, Op::Read),
             ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
-            EnsureAdeMcpSession(_) => (subject, Op::Write),
+            PrepareWorkspaceTrash { .. }
+            | StageDroppedImport { .. }
+            | CommitDroppedImport { .. }
+            | EnsureAdeMcpSession(_) => (subject, Op::Write),
             BeginMedia { .. }
             | AppendMedia { .. }
             | FinishMedia { .. }

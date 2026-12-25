@@ -95,6 +95,27 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                 | C::ReviewProposedPlan {
                     host_approval_receipt_id: None,
                     ..
+                }
+                | C::DiscardGitWorkingPaths {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::RunGitStashOp {
+                    stash_op:
+                        GitStashOp::Drop {
+                            host_approval_receipt_id: None,
+                            ..
+                        },
+                    ..
+                }
+                | C::RunGitSyncOp {
+                    sync_op: GitSyncOp::Push { .. },
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::CreateGitCommit {
+                    hook_approval_receipt_id: None,
+                    ..
                 },
             ..
         } => Ok(Intent::Command(Box::new(frame))),
@@ -135,6 +156,10 @@ pub enum Kind {
     ApplyEcosystemImport,
     CreateGitHubPullRequest,
     ReviewProposedPlan,
+    DiscardGitWorkingPaths,
+    DropGitStash,
+    PushGitRemote,
+    CreateGitCommitHooks,
 }
 #[derive(Serialize)]
 pub enum Request<'a> {
@@ -500,6 +525,46 @@ fn is_w34a_gated(c: &C) -> bool {
     )
 }
 
+fn is_v38_git_native(c: &C) -> bool {
+    matches!(
+        c,
+        C::DiscardGitWorkingPaths { .. }
+            | C::RunGitStashOp {
+                stash_op: GitStashOp::Drop { .. },
+                ..
+            }
+            | C::RunGitSyncOp {
+                sync_op: GitSyncOp::Push { .. },
+                ..
+            }
+            | C::CreateGitCommit { .. }
+    )
+}
+
+async fn resolve_bound_git_workspace(
+    peer: &Peer,
+    workspace_scope_id: &WorkspaceScopeId,
+) -> Result<(String, Option<String>, Sha256Hex)> {
+    let QueryResponse::BoundWorkspaces { workspaces } =
+        crate::bridge::query(peer, QueryRequest::ListBoundWorkspaces).await?
+    else {
+        return Err(denied());
+    };
+    workspaces
+        .into_iter()
+        .find_map(|ws| match ws {
+            WorkspaceScope::GitRepo {
+                scope_id,
+                common_dir_hash,
+                display_name,
+                branch,
+                ..
+            } if &scope_id == workspace_scope_id => Some((display_name, branch, common_dir_hash)),
+            _ => None,
+        })
+        .ok_or_else(denied)
+}
+
 #[derive(PartialEq, Eq)]
 struct W34aReview {
     required: bool,
@@ -739,6 +804,156 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 body,
             })
         }
+        C::DiscardGitWorkingPaths {
+            workspace_scope_id,
+            rel_paths,
+            include_untracked,
+            host_approval_receipt_id: None,
+        } => {
+            let (display_name, branch, common_dir_hash) =
+                resolve_bound_git_workspace(peer, workspace_scope_id).await?;
+            let resource = digest(&(
+                "DiscardGitWorkingPaths",
+                workspace_scope_id,
+                &common_dir_hash,
+                &branch,
+            ))?;
+            let decision = digest(&(
+                "DiscardGitWorkingPaths",
+                workspace_scope_id,
+                rel_paths,
+                include_untracked,
+            ))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let preview = rel_paths
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = format!(
+                "Permanently discard working-tree changes?\nWorkspace: {display_name} ({})\nPaths ({}): {preview}\nInclude untracked: {}\n{sig}",
+                branch.as_deref().unwrap_or("detached"),
+                rel_paths.len(),
+                lang.flag(*include_untracked),
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::DiscardGitWorkingPaths,
+                target: workspace_scope_id.as_str().to_owned(),
+                expected: common_dir_hash.as_str().to_owned(),
+                resource,
+                decision,
+                body,
+            })
+        }
+        C::RunGitStashOp {
+            workspace_scope_id,
+            stash_op:
+                GitStashOp::Drop {
+                    index,
+                    host_approval_receipt_id: None,
+                },
+        } => {
+            let (display_name, branch, common_dir_hash) =
+                resolve_bound_git_workspace(peer, workspace_scope_id).await?;
+            let resource = digest(&("DropGitStash", workspace_scope_id, &common_dir_hash, index))?;
+            let decision = digest(&("DropGitStash", workspace_scope_id, index))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "Permanently drop Git stash entry?\nWorkspace: {display_name} ({})\nStash: stash@{{{index}}}\n{sig}",
+                branch.as_deref().unwrap_or("detached"),
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::DropGitStash,
+                target: workspace_scope_id.as_str().to_owned(),
+                expected: format!("stash@{{{index}}}"),
+                resource,
+                decision,
+                body,
+            })
+        }
+        C::RunGitSyncOp {
+            workspace_scope_id,
+            sync_op:
+                GitSyncOp::Push {
+                    force_with_lease,
+                    set_upstream,
+                },
+            host_approval_receipt_id: None,
+        } => {
+            let (display_name, branch, common_dir_hash) =
+                resolve_bound_git_workspace(peer, workspace_scope_id).await?;
+            let resource = digest(&(
+                "PushGitRemote",
+                workspace_scope_id,
+                &common_dir_hash,
+                &branch,
+            ))?;
+            let decision = digest(&(
+                "PushGitRemote",
+                workspace_scope_id,
+                force_with_lease,
+                set_upstream,
+            ))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "Push commits to Git remote?\nWorkspace: {display_name} ({})\nForce-with-lease: {}, Set-upstream: {}\n{sig}",
+                branch.as_deref().unwrap_or("detached"),
+                lang.flag(*force_with_lease),
+                lang.flag(*set_upstream),
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::PushGitRemote,
+                target: workspace_scope_id.as_str().to_owned(),
+                expected: common_dir_hash.as_str().to_owned(),
+                resource,
+                decision,
+                body,
+            })
+        }
+        C::CreateGitCommit {
+            workspace_scope_id,
+            message,
+            amend,
+            skip_hooks,
+            hook_approval_receipt_id: None,
+        } => {
+            let (display_name, branch, common_dir_hash) =
+                resolve_bound_git_workspace(peer, workspace_scope_id).await?;
+            let subject: String = message.lines().next().unwrap_or("").chars().take(120).collect();
+            let resource = digest(&(
+                "CreateGitCommitHooks",
+                workspace_scope_id,
+                &common_dir_hash,
+                &branch,
+            ))?;
+            let decision = digest(&(
+                "CreateGitCommitHooks",
+                workspace_scope_id,
+                message,
+                amend,
+                skip_hooks,
+            ))?;
+            let sig = lang.decision_hash((&hex(&decision),))?;
+            let body = format!(
+                "Confirm Git commit with repository hooks?\nWorkspace: {display_name} ({})\nAmend: {}, Skip hooks: {}\nSubject: {subject:?}\n{sig}",
+                branch.as_deref().unwrap_or("detached"),
+                lang.flag(*amend),
+                lang.flag(*skip_hooks),
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::CreateGitCommitHooks,
+                target: workspace_scope_id.as_str().to_owned(),
+                expected: common_dir_hash.as_str().to_owned(),
+                resource,
+                decision,
+                body,
+            })
+        }
         _ => Err(denied()),
     }
 }
@@ -776,6 +991,27 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
         }
         | C::CreateGitHubPullRequest {
             host_approval_receipt_id,
+            ..
+        }
+        | C::DiscardGitWorkingPaths {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::RunGitStashOp {
+            stash_op:
+                GitStashOp::Drop {
+                    host_approval_receipt_id,
+                    ..
+                },
+            ..
+        }
+        | C::RunGitSyncOp {
+            sync_op: GitSyncOp::Push { .. },
+            host_approval_receipt_id,
+            ..
+        }
+        | C::CreateGitCommit {
+            hook_approval_receipt_id: host_approval_receipt_id,
             ..
         } => *host_approval_receipt_id = None,
         _ => return Err(denied()),
@@ -821,6 +1057,27 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
         }
         | C::CreateGitHubPullRequest {
             host_approval_receipt_id,
+            ..
+        }
+        | C::DiscardGitWorkingPaths {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::RunGitStashOp {
+            stash_op:
+                GitStashOp::Drop {
+                    host_approval_receipt_id,
+                    ..
+                },
+            ..
+        }
+        | C::RunGitSyncOp {
+            sync_op: GitSyncOp::Push { .. },
+            host_approval_receipt_id,
+            ..
+        }
+        | C::CreateGitCommit {
+            hook_approval_receipt_id: host_approval_receipt_id,
             ..
         } => *host_approval_receipt_id = Some(receipt),
         _ => return Err(denied()),
@@ -889,7 +1146,8 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             (issued, settings, login) = review::authorize(peer, command, &live, confirm).await?;
             *f
         }
-        Intent::Command(mut f) if matches!(f.as_ref(), ClientFrame::Command { command, .. } if is_w34a_gated(command)) =>
+        Intent::Command(mut f)
+            if matches!(f.as_ref(), ClientFrame::Command { command, .. } if is_w34a_gated(command) || is_v38_git_native(command)) =>
         {
             let ClientFrame::Command { command, .. } = f.as_mut() else {
                 return Err(denied());

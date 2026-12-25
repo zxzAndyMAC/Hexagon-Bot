@@ -175,4 +175,91 @@ static BOOL openEditor(NSWorkspace *workspace, NSURL *file, NSURL *app) API_AVAI
     } else return 0;
     return 1;
 }
+
+// INV-V38-TREE-01: Verify target (dev, ino), parent (pDev, pIno), F_GETPATH, and entry kind
+// via lstat / AT_SYMLINK_NOFOLLOW immediately before NSFileManager.trashItemAtURL.
+// NEVER follow symlinks: trashing a symlink moves only the link itself, leaving its target intact.
++ (int)trash:(const Buffer *)path device:(uint64_t)dev inode:(uint64_t)ino parentDevice:(uint64_t)pDev parentInode:(uint64_t)pIno directory:(int)dir symlink:(int)sym {
+    @autoreleasepool {
+        if (!path || (dir && sym)) return 0;
+        const char *raw = (const char *)path;
+        size_t len = strnlen(raw, sizeof(Buffer));
+        if (!len || len == sizeof(Buffer) || len >= PATH_MAX || raw[0] != '/') return 0;
+        const char *slash = strrchr(raw, '/');
+        if (!slash || slash == raw) return 0;
+        const char *name = slash + 1;
+        if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..")) return 0;
+        size_t parentLen = (size_t)(slash - raw);
+        if (parentLen >= PATH_MAX) return 0;
+        char parentPath[PATH_MAX];
+        memcpy(parentPath, raw, parentLen);
+        parentPath[parentLen] = '\0';
+
+        int parentFd = open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (parentFd < 0) return 0;
+        struct stat pSt;
+        char actualParent[PATH_MAX];
+        BOOL parentOk = !fstat(parentFd, &pSt)
+            && S_ISDIR(pSt.st_mode)
+            && (uint64_t)pSt.st_dev == pDev
+            && pSt.st_ino == pIno
+            && !fcntl(parentFd, F_GETPATH, actualParent)
+            && !strcmp(actualParent, parentPath);
+        if (!parentOk) {
+            close(parentFd);
+            return 0;
+        }
+
+        struct stat st, atSt;
+        BOOL entryOk = !lstat(raw, &st)
+            && !fstatat(parentFd, name, &atSt, AT_SYMLINK_NOFOLLOW)
+            && (uint64_t)st.st_dev == dev
+            && st.st_ino == ino
+            && atSt.st_dev == st.st_dev
+            && atSt.st_ino == st.st_ino
+            && atSt.st_mode == st.st_mode
+            && (sym
+                ? S_ISLNK(st.st_mode)
+                : (dir ? S_ISDIR(st.st_mode) : (S_ISREG(st.st_mode) && st.st_nlink == 1)));
+        if (!entryOk) {
+            close(parentFd);
+            return 0;
+        }
+
+        int entryFlags = sym
+            ? (O_RDONLY | O_SYMLINK | O_CLOEXEC)
+            : (dir ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                   : (O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+        int entryFd = openat(parentFd, name, entryFlags);
+        close(parentFd);
+        if (entryFd < 0) return 0;
+        struct stat fdSt;
+        char actualEntry[PATH_MAX];
+        BOOL pathOk = !fstat(entryFd, &fdSt)
+            && (uint64_t)fdSt.st_dev == dev
+            && fdSt.st_ino == ino
+            && fdSt.st_mode == st.st_mode
+            && !fcntl(entryFd, F_GETPATH, actualEntry)
+            && !strcmp(actualEntry, raw);
+        close(entryFd);
+        if (!pathOk) return 0;
+
+        // Re-verify via lstat immediately prior to trashItemAtURL.
+        struct stat finalSt;
+        if (lstat(actualEntry, &finalSt)
+            || (uint64_t)finalSt.st_dev != dev
+            || finalSt.st_ino != ino
+            || finalSt.st_mode != st.st_mode) {
+            return 0;
+        }
+
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:actualEntry
+                                                    isDirectory:(dir && !sym)
+                                                  relativeToURL:nil];
+        if (!url) return 0;
+        NSFileManager *fm = [[NSFileManager alloc] init];
+        NSError *error = nil;
+        return [fm trashItemAtURL:url resultingItemURL:nil error:&error] ? 1 : 0;
+    }
+}
 @end

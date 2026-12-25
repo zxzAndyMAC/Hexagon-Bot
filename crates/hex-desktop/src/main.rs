@@ -29,6 +29,9 @@ mod speech_out;
 mod streams;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "tests/v38_ide_git.rs"]
+mod v38_ide_git;
 mod tray;
 mod trust;
 mod upgrade_launcher;

@@ -482,6 +482,143 @@ pub fn query(q: &Q, s: &S) -> bool {
                         && p.proc_id.as_ref().is_none_or(|pid| id(pid.as_str()))
                 })
         }
+        (
+            Q::GetGitWorkingStatus { workspace_scope_id },
+            S::GitWorkingStatus { status },
+        ) => {
+            workspace_scope_id == &status.workspace_scope_id
+                && status.entries.len() <= MAX_GIT_STATUS_ENTRIES
+                && status
+                    .branch
+                    .as_deref()
+                    .is_none_or(workspace::branch)
+        }
+        (
+            Q::GetGitWorkingDiff {
+                workspace_scope_id,
+                rel_path,
+                staged,
+            },
+            S::GitWorkingDiff {
+                workspace_scope_id: wid,
+                staged: actual_staged,
+                entry,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && staged == actual_staged
+                && rel_path == &entry.relative_path
+        }
+        (
+            Q::ListGitBranches {
+                workspace_scope_id,
+                limit,
+            },
+            S::GitBranchList {
+                workspace_scope_id: wid,
+                branches,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && branches.len() <= limit.unwrap_or(MAX_GIT_BRANCH_LIST_LIMIT) as usize
+                && branches.iter().all(|b| workspace::branch(&b.name))
+        }
+        (
+            Q::GetGitCommitLog {
+                workspace_scope_id,
+                limit,
+                ..
+            },
+            S::GitCommitLog {
+                workspace_scope_id: wid,
+                commits,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && commits.len() <= limit.unwrap_or(MAX_GIT_COMMIT_LOG_LIMIT) as usize
+                && commits
+                    .iter()
+                    .all(|c| !c.oid.is_empty() && workspace::source_safe_text(&c.subject, 4_096))
+        }
+        (
+            Q::ListGitStashes { workspace_scope_id },
+            S::GitStashList {
+                workspace_scope_id: wid,
+                stashes,
+            },
+        ) => {
+            workspace_scope_id == wid
+                && stashes
+                    .iter()
+                    .all(|st| workspace::source_safe_text(&st.message, 4_096))
+        }
+        (
+            Q::QuickOpenFiles {
+                workspace_scope_id,
+                limit,
+                ..
+            },
+            S::QuickOpenFileList {
+                workspace_scope_id: wid,
+                hits,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && hits.len() <= limit.unwrap_or(MAX_QUICK_OPEN_LIMIT) as usize
+                && hits.iter().all(|h| {
+                    h.highlight_ranges
+                        .iter()
+                        .all(|r| r.is_valid_for_text(&h.rel_path))
+                })
+        }
+        (
+            Q::SearchWorkspaceCode {
+                workspace_scope_id,
+                max_matches,
+                ..
+            },
+            S::WorkspaceCodeSearchResults {
+                workspace_scope_id: wid,
+                matches,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && matches.len() <= max_matches.unwrap_or(MAX_CODE_SEARCH_MATCHES) as usize
+                && matches.iter().all(|m| {
+                    workspace::source_safe_text(&m.line_text, 4_096)
+                        && m.highlight_ranges
+                            .iter()
+                            .all(|r| r.is_valid_for_text(&m.line_text))
+                })
+        }
+        (
+            Q::GetWorkspaceDiagnostics { workspace_scope_id },
+            S::WorkspaceDiagnostics { snapshot },
+        ) => {
+            workspace_scope_id == &snapshot.workspace_scope_id
+                && snapshot
+                    .diagnostics
+                    .iter()
+                    .all(|d| workspace::source_safe_text(&d.message, 8_192))
+        }
+        (
+            Q::InspectWorkspaceEntryForTrash {
+                scope_id, rel_path, ..
+            },
+            S::WorkspaceEntryTrashInfo {
+                scope_id: sid,
+                info,
+            },
+        ) => {
+            scope_id == sid
+                && rel_path == &info.rel_path
+                && info.descendant_count <= MAX_TRASH_DESCENDANT_SCAN
+        }
         _ => false,
     }
 }
@@ -1035,6 +1172,145 @@ pub fn command(c: &C, a: &A) -> bool {
                 ..
             },
         ) => session_id == sid && proc_id == pid,
+        (
+            C::StageGitPaths {
+                workspace_scope_id, ..
+            },
+            A::GitPathsStaged {
+                workspace_scope_id: wid,
+                ..
+            },
+        )
+        | (
+            C::UnstageGitPaths {
+                workspace_scope_id, ..
+            },
+            A::GitPathsUnstaged {
+                workspace_scope_id: wid,
+                ..
+            },
+        )
+        | (
+            C::DiscardGitWorkingPaths {
+                workspace_scope_id, ..
+            },
+            A::GitWorkingPathsDiscarded {
+                workspace_scope_id: wid,
+                ..
+            },
+        )
+        | (
+            C::RunGitStashOp {
+                workspace_scope_id, ..
+            },
+            A::GitStashOpCompleted {
+                workspace_scope_id: wid,
+                ..
+            },
+        ) => workspace_scope_id == wid,
+        (
+            C::ApplyGitHunkIndex {
+                workspace_scope_id,
+                rel_path,
+                reverse,
+                ..
+            },
+            A::GitHunkIndexApplied {
+                workspace_scope_id: wid,
+                rel_path: path,
+                reverse: actual_reverse,
+                new_file_sha256,
+            },
+        ) => {
+            workspace_scope_id == wid
+                && rel_path == path
+                && reverse == actual_reverse
+                && sha256_hex(new_file_sha256.as_str())
+        }
+        (
+            C::CreateGitCommit {
+                workspace_scope_id, ..
+            },
+            A::GitCommitCreated {
+                workspace_scope_id: wid,
+                commit,
+            },
+        ) => {
+            workspace_scope_id == wid
+                && !commit.oid.is_empty()
+                && workspace::source_safe_text(&commit.subject, 4_096)
+        }
+        (
+            C::RunGitSyncOp {
+                workspace_scope_id,
+                sync_op,
+                ..
+            },
+            A::GitSyncOpCompleted {
+                workspace_scope_id: wid,
+                sync_op: actual_op,
+                summary,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && sync_op == actual_op
+                && workspace::source_safe_text(summary, 4_096)
+        }
+        (
+            C::DraftGitCommitIntent { workspace_scope_id },
+            A::GitCommitIntentDrafted { draft },
+        ) => {
+            workspace_scope_id == &draft.workspace_scope_id
+                && workspace::source_safe_text(&draft.subject, 4_096)
+                && workspace::source_safe_text(&draft.body, 16_384)
+        }
+        (
+            C::SwitchGitBranch {
+                workspace_scope_id,
+                branch_name,
+                ..
+            },
+            A::GitBranchSwitched { result },
+        ) => workspace_scope_id == &result.workspace_scope_id && branch_name == &result.branch_name,
+        (
+            C::CreateGitBranch {
+                workspace_scope_id,
+                branch_name,
+                ..
+            },
+            A::GitBranchCreated {
+                workspace_scope_id: wid,
+                branch,
+                ..
+            },
+        ) => workspace_scope_id == wid && branch_name == &branch.name,
+        (
+            C::CreateWorkspaceEntry {
+                scope_id,
+                rel_path,
+                kind,
+                ..
+            },
+            A::WorkspaceEntryCreated {
+                scope_id: sid,
+                rel_path: path,
+                kind: actual_kind,
+            },
+        ) => scope_id == sid && rel_path == path && kind == actual_kind,
+        (
+            C::RenameWorkspaceEntry {
+                scope_id,
+                from_rel_path,
+                to_rel_path,
+                ..
+            },
+            A::WorkspaceEntryRenamed {
+                scope_id: sid,
+                from_rel_path: from,
+                to_rel_path: to,
+            },
+        ) => scope_id == sid && from_rel_path == from && to_rel_path == to,
         _ => false,
     }
 }

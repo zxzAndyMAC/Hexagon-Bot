@@ -1,6 +1,7 @@
 export type * from "./bindings";
 
 import type {
+  ApprovalReceiptId,
   AttachmentToken,
   AuditLogFilter,
   BackendDispatchReadiness,
@@ -18,6 +19,8 @@ import type {
   DiffAnnotationRef,
   DoubaoTtsResourceId,
   FallbackChainId,
+  GitStashOp,
+  GitSyncOp,
   GroupId,
   GroupTaskId,
   HiringCancelReason,
@@ -46,6 +49,7 @@ import type {
   UiResumeState,
   VoiceSettings,
   VoiceSynthChunk,
+  WorkspaceEntryKind,
   WorkspaceScopeId,
   WorkspaceUploadId,
   WorktreeId,
@@ -199,6 +203,23 @@ export const MAX_HIRING_PEER_REVIEWERS = 3 as const;
 export const MAX_HIRING_FOCUS_QUESTION_BYTES = 512 as const;
 export const HIRING_PRESTUDY_TIMEOUT_SECS = 15 as const;
 export const HIRING_PEER_REVIEW_TIMEOUT_SECS = 20 as const;
+
+// Demo v3.8 / ADE-CORE-P1A operational bounds
+export const MAX_V38_RESPONSE_PAYLOAD_BYTES = 49_152 as const;
+export const MAX_GIT_STATUS_ENTRIES = 2_000 as const;
+export const MAX_GIT_COMMIT_LOG_LIMIT = 50 as const;
+export const MAX_GIT_BRANCH_LIST_LIMIT = 200 as const;
+export const MAX_GIT_BATCH_PATHS = 256 as const;
+export const MAX_QUICK_OPEN_QUERY_CHARS = 128 as const;
+export const MAX_QUICK_OPEN_LIMIT = 100 as const;
+export const MAX_CODE_SEARCH_MATCHES = 500 as const;
+export const MAX_CODE_SEARCH_LINE_CHARS = 240 as const;
+export const MAX_TRASH_DESCENDANT_SCAN = 1_000 as const;
+export const MAX_DROP_IMPORT_TOP_LEVEL = 128 as const;
+export const MAX_DROP_IMPORT_DEPTH = 16 as const;
+export const MAX_DROP_IMPORT_FILES = 500 as const;
+export const MAX_DROP_IMPORT_SINGLE_FILE_BYTES = 52_428_800 as const;
+export const MAX_DROP_IMPORT_TOTAL_BYTES = 268_435_456 as const;
 
 /** Valid wire values for `NativeExecutionMode` (D58). */
 export const NATIVE_EXECUTION_MODES = [
@@ -416,6 +437,7 @@ export function getStreamDeliveryMode(topic: StreamTopic): StreamDeliveryMode {
     case "app_update":
     case "stt_model_download":
     case "active_runs":
+    case "workspace_diagnostics":
       return "snapshot";
   }
 }
@@ -2540,5 +2562,321 @@ export function createDeleteSpeechCredentialFrame(
   return createCommandFrame(requestId, {
     op: "delete_speech_credential",
     provider,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Demo v3.8 / ADE-CORE-P1A Frame Builders
+// ---------------------------------------------------------------------------
+
+export function createGetGitWorkingStatusFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_git_working_status",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+export function createGetGitWorkingDiffFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  staged = false,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_git_working_diff",
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    staged,
+  });
+}
+
+export function createListGitBranchesFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  limit?: number | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_git_branches",
+    workspace_scope_id: workspaceScopeId,
+    limit: limit ?? null,
+  });
+}
+
+export function createGetGitCommitLogFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  options?: { cursor?: string | null; limit?: number | null },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_git_commit_log",
+    workspace_scope_id: workspaceScopeId,
+    cursor: options?.cursor ?? null,
+    limit: options?.limit ?? null,
+  });
+}
+
+export function createListGitStashesFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_git_stashes",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+export function createQuickOpenFilesFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  query: string,
+  options?: { limit?: number | null; activeSessionId?: SessionId | null },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "quick_open_files",
+    workspace_scope_id: workspaceScopeId,
+    query,
+    limit: options?.limit ?? null,
+    active_session_id: options?.activeSessionId ?? null,
+  });
+}
+
+export function createSearchWorkspaceCodeFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  query: string,
+  options?: {
+    isRegex?: boolean;
+    caseSensitive?: boolean;
+    includeGlob?: string | null;
+    excludeGlob?: string | null;
+    maxMatches?: number | null;
+  },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "search_workspace_code",
+    workspace_scope_id: workspaceScopeId,
+    query,
+    is_regex: options?.isRegex ?? false,
+    case_sensitive: options?.caseSensitive ?? false,
+    include_glob: options?.includeGlob ?? null,
+    exclude_glob: options?.excludeGlob ?? null,
+    max_matches: options?.maxMatches ?? null,
+  });
+}
+
+export function createGetWorkspaceDiagnosticsFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_workspace_diagnostics",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+export function createWorkspaceDiagnosticsSubscribeFrame(
+  subscriptionId: SubscriptionId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "subscribe" }> {
+  return createSubscribeFrame(
+    subscriptionId,
+    { kind: "workspace_diagnostics", workspace_scope_id: workspaceScopeId },
+    null,
+  );
+}
+
+export function createInspectWorkspaceEntryForTrashFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  scopeId: WorkspaceScopeId,
+  relPath: string,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "inspect_workspace_entry_for_trash",
+    session_id: sessionId,
+    scope_id: scopeId,
+    rel_path: relPath,
+  });
+}
+
+export function createSwitchGitBranchFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  workspaceScopeId: WorkspaceScopeId,
+  branchName: string,
+  stashDirty = false,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "switch_git_branch",
+    session_id: sessionId,
+    workspace_scope_id: workspaceScopeId,
+    branch_name: branchName,
+    stash_dirty: stashDirty,
+  });
+}
+
+export function createCreateGitBranchFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  workspaceScopeId: WorkspaceScopeId,
+  branchName: string,
+  options?: { startPoint?: string | null; checkout?: boolean },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "create_git_branch",
+    session_id: sessionId,
+    workspace_scope_id: workspaceScopeId,
+    branch_name: branchName,
+    start_point: options?.startPoint ?? null,
+    checkout: options?.checkout ?? false,
+  });
+}
+
+export function createStageGitPathsFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPaths: string[],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "stage_git_paths",
+    workspace_scope_id: workspaceScopeId,
+    rel_paths: relPaths,
+  });
+}
+
+export function createUnstageGitPathsFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPaths: string[],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "unstage_git_paths",
+    workspace_scope_id: workspaceScopeId,
+    rel_paths: relPaths,
+  });
+}
+
+export function createApplyGitHunkIndexFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  hunkPatch: string,
+  expectedFileSha256: Sha256Hex,
+  reverse = false,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "apply_git_hunk_index",
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    hunk_patch: hunkPatch,
+    reverse,
+    expected_file_sha256: expectedFileSha256,
+  });
+}
+
+export function createDiscardGitWorkingPathsFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPaths: string[],
+  hostApprovalReceiptId?: ApprovalReceiptId | null,
+  includeUntracked = false,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "discard_git_working_paths",
+    workspace_scope_id: workspaceScopeId,
+    rel_paths: relPaths,
+    include_untracked: includeUntracked,
+    host_approval_receipt_id: hostApprovalReceiptId ?? null,
+  });
+}
+
+export function createCreateGitCommitFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  message: string,
+  options?: {
+    amend?: boolean;
+    skipHooks?: boolean;
+    hookApprovalReceiptId?: ApprovalReceiptId | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "create_git_commit",
+    workspace_scope_id: workspaceScopeId,
+    message,
+    amend: options?.amend ?? false,
+    skip_hooks: options?.skipHooks ?? false,
+    hook_approval_receipt_id: options?.hookApprovalReceiptId ?? null,
+  });
+}
+
+export function createRunGitStashOpFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  stashOp: GitStashOp,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "run_git_stash_op",
+    workspace_scope_id: workspaceScopeId,
+    stash_op: stashOp,
+  });
+}
+
+export function createRunGitSyncOpFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  syncOp: GitSyncOp,
+  hostApprovalReceiptId?: ApprovalReceiptId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "run_git_sync_op",
+    workspace_scope_id: workspaceScopeId,
+    sync_op: syncOp,
+    host_approval_receipt_id: hostApprovalReceiptId ?? null,
+  });
+}
+
+export function createDraftGitCommitIntentFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "draft_git_commit_intent",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+export function createCreateWorkspaceEntryFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  scopeId: WorkspaceScopeId,
+  relPath: string,
+  kind: WorkspaceEntryKind,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "create_workspace_entry",
+    session_id: sessionId,
+    scope_id: scopeId,
+    rel_path: relPath,
+    kind,
+  });
+}
+
+export function createRenameWorkspaceEntryFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  scopeId: WorkspaceScopeId,
+  fromRelPath: string,
+  toRelPath: string,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "rename_workspace_entry",
+    session_id: sessionId,
+    scope_id: scopeId,
+    from_rel_path: fromRelPath,
+    to_rel_path: toRelPath,
   });
 }

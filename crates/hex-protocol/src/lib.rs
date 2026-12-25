@@ -25,6 +25,7 @@ pub mod search_policy;
 pub mod session;
 pub mod settings;
 pub mod upgrade_recovery;
+pub mod v38_git_ide;
 pub mod w34_ops;
 pub mod w34b_ops;
 pub mod w35_hiring_voice;
@@ -45,6 +46,7 @@ pub use search_policy::*;
 pub use session::*;
 pub use settings::*;
 pub use upgrade_recovery::*;
+pub use v38_git_ide::*;
 pub use w34_ops::*;
 pub use w34b_ops::*;
 pub use w35_hiring_voice::*;
@@ -149,6 +151,33 @@ pub fn protocol_types() -> specta::Types {
         .register::<HiringSessionView>()
         .register::<TtsStreamState>()
         .register::<HiringStreamEvent>()
+        .register::<GitRepoState>()
+        .register::<GitFileStatusKind>()
+        .register::<GitStatusEntry>()
+        .register::<GitWorkingStatus>()
+        .register::<GitBranchEntry>()
+        .register::<GitCommitEntry>()
+        .register::<GitStashEntry>()
+        .register::<GitStashOp>()
+        .register::<GitSyncOp>()
+        .register::<GitCommitHunkCluster>()
+        .register::<GitCommitDraft>()
+        .register::<GitBranchSwitchResult>()
+        .register::<QuickOpenFileHit>()
+        .register::<WorkspaceCodeMatch>()
+        .register::<WorkspaceDiagSeverity>()
+        .register::<WorkspaceDiagToolchain>()
+        .register::<WorkspaceDiagnosticEntry>()
+        .register::<WorkspaceDiagnosticsSnapshot>()
+        .register::<WorkspaceEntryKind>()
+        .register::<TrashInspectResult>()
+        .register::<ImportBatchId>()
+        .register::<DropConflictResolution>()
+        .register::<StagedDropConflict>()
+        .register::<StageDroppedImportResult>()
+        .register::<CommitDroppedImportDecision>()
+        .register::<CommitDroppedImportRequest>()
+        .register::<CommitDroppedImportResult>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

@@ -74,6 +74,7 @@ fn load_approved_plan_state(
 pub(in crate::transport::wire) mod files;
 mod ledger;
 mod shadow_facade;
+pub(in crate::transport) mod tree_ops;
 pub(super) use ledger::TurnEditHost;
 pub(super) fn prune(db: &Connection) -> Result<()> {
     db.execute("DELETE FROM wire_records WHERE kind='EditPublication' AND replace(id,'-','') NOT IN (SELECT lower(hex(action)) FROM w3_edits)",[])?;
@@ -693,6 +694,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             github::resolve_workspace_git_remote(k, s, workspace_scope_id)
         }
         Q::FetchGitHubFailedCheckLogs { .. } => github::fetch_failed_check_logs(k, s, q),
+        Q::InspectWorkspaceEntryForTrash { .. } => tree_ops::query(k, s, q),
         _ => Err(Error::Invalid),
     }
 }
@@ -755,6 +757,9 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             content_utf8,
             expected_sha256,
         ),
+        C::CreateWorkspaceEntry { .. } | C::RenameWorkspaceEntry { .. } => {
+            tree_ops::command(k, s, c)
+        }
         _ => Err(Error::Invalid),
     }?;
     k.changes.notify();

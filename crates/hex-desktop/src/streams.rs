@@ -192,6 +192,9 @@ impl Streams {
                     group_id.as_ref().is_none_or(|g| crate::v3::id(g.as_str()))
                 }
                 StreamTopic::Hiring { hiring_id } => crate::v3::id(hiring_id.as_str()),
+                StreamTopic::WorkspaceDiagnostics { workspace_scope_id } => {
+                    crate::v3::id(workspace_scope_id.as_str())
+                }
                 StreamTopic::UsageMicroCard
                 | StreamTopic::BackendStatus
                 | StreamTopic::CuaGlobalStatus
@@ -617,7 +620,7 @@ impl Subscription {
     }
 }
 
-fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> bool {
+pub(crate) fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> bool {
     use ComposeDraftStreamEvent::*;
     use StreamDeltaEvent::*;
     match (topic, payload) {
@@ -651,6 +654,16 @@ fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: SafeU64) -> 
         }
         (StreamTopic::ActiveRuns, StreamPayload::ActiveRunsChanged { runs, .. }) => {
             crate::rpc::valid_active_runs(runs)
+        }
+        (
+            StreamTopic::WorkspaceDiagnostics { workspace_scope_id },
+            StreamPayload::WorkspaceDiagnostics { snapshot },
+        ) => {
+            workspace_scope_id == &snapshot.workspace_scope_id
+                && snapshot
+                    .diagnostics
+                    .iter()
+                    .all(|d| crate::workspace::source_safe_text(&d.message, 8_192))
         }
         (
             StreamTopic::BackendUpdate { plan_id },
