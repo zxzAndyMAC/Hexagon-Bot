@@ -17,6 +17,7 @@ import {
   shouldRoutePermissionModeNative,
   type HexClient,
 } from '@/transport'
+import { loadFullSessionSnapshot } from './sessionSnapshotLoader'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
 
@@ -112,17 +113,19 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
       let jobRef: Promise<CanonicalSessionSnapshot | null> | null = null
       const job = (async (): Promise<CanonicalSessionSnapshot | null> => {
         try {
-          const res = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
+          const snap = await loadFullSessionSnapshot(client, sessionId, {
+            isStale: () => get().client !== client,
+          })
           if (get().client !== client) return null
-          if (res.op === 'session_loaded') {
+          if (snap) {
             set((s) => ({
-              snapshots: { ...s.snapshots, [sessionId]: res.snapshot },
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? res.snapshot.summary : x)),
-              permissionModeBySession: res.snapshot.summary.permission_mode
-                ? { ...s.permissionModeBySession, [sessionId]: res.snapshot.summary.permission_mode }
+              snapshots: { ...s.snapshots, [sessionId]: snap },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
+              permissionModeBySession: snap.summary.permission_mode
+                ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
                 : s.permissionModeBySession,
             }) as Partial<T>)
-            return res.snapshot
+            return snap
           }
           return null
         } catch {
@@ -424,15 +427,17 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
             return nextErrors
           }
 
-          const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
-          if (loadRes.op === 'session_loaded') {
+          const snap = await loadFullSessionSnapshot(client, sessionId, {
+            isStale: () => get().client !== client,
+          })
+          if (snap && get().client === client) {
             set((s) => ({
               boundWorkspaces:
                 workspace.kind !== 'unbound'
                   ? dedupeBoundWorkspaces([workspace, ...s.boundWorkspaces])
                   : s.boundWorkspaces,
-              snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+              snapshots: { ...s.snapshots, [sessionId]: snap },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
               worktreeReclaimNotice:
                 s.worktreeReclaimNotice && s.worktreeReclaimNotice.workspaceScopeId === nextScopeId
                   ? s.worktreeReclaimNotice
@@ -470,11 +475,13 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
       try {
         const res = await client.command({ op: 'detach_workspace', session_id: sessionId })
         if (res.op === 'workspace_updated') {
-          const loadRes = await client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null })
-          if (loadRes.op === 'session_loaded') {
+          const snap = await loadFullSessionSnapshot(client, sessionId, {
+            isStale: () => get().client !== client,
+          })
+          if (snap && get().client === client) {
             set((s) => ({
-              snapshots: { ...s.snapshots, [sessionId]: loadRes.snapshot },
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+              snapshots: { ...s.snapshots, [sessionId]: snap },
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
             }) as Partial<T>)
           }
           if (prevScopeId) {

@@ -25,9 +25,13 @@ import {
 import { ProviderIcon } from '@/components/ProviderIcon'
 import {
   computeCascaderPortalStyle,
+  getGroupModelsWithFallback,
+  groupCascaderAgents,
   isBackendReady,
   isDemoBackend,
   normalizeBackendModels,
+  type CascaderAgentGroup,
+  type CascaderModelItem,
 } from './routeCascaderHelpers'
 import { RouteCascaderColumns } from './RouteCascaderColumns'
 
@@ -113,16 +117,34 @@ export function RouteTargetCascader({
     return realBackends.filter((b) => !readyIds.has(b.backend_id))
   }, [realBackends, readyBackends])
 
-  const cliAgents = useMemo(() => readyBackends.filter((b) => b.kind === 'cli' || b.kind === 'acp'), [readyBackends])
-  const directAgents = useMemo(() => readyBackends.filter((b) => b.kind === 'direct_llm'), [readyBackends])
-  const orderedAgents = useMemo(() => {
-    const primary = [...cliAgents, ...directAgents, ...demoBackends]
-    return primary.length > 0 ? primary : backends
-  }, [cliAgents, directAgents, demoBackends, backends])
+  const cliGroups = useMemo(
+    () => groupCascaderAgents(readyBackends.filter((b) => b.kind === 'cli' || b.kind === 'acp')),
+    [readyBackends],
+  )
+  const directGroups = useMemo(
+    () => groupCascaderAgents(readyBackends.filter((b) => b.kind === 'direct_llm')),
+    [readyBackends],
+  )
+  const unavailableGroups = useMemo(
+    () => groupCascaderAgents(unavailableBackends),
+    [unavailableBackends],
+  )
+  const demoGroups = useMemo(() => groupCascaderAgents(demoBackends), [demoBackends])
+  const orderedGroups = useMemo(() => {
+    const primary = [...cliGroups, ...directGroups, ...demoGroups]
+    return primary.length > 0 ? primary : unavailableGroups
+  }, [cliGroups, directGroups, demoGroups, unavailableGroups])
 
   const activeBackend = useMemo(
-    () => backends.find((b) => b.backend_id === backendId) ?? orderedAgents[0] ?? null,
-    [backends, backendId, orderedAgents],
+    () => backends.find((b) => b.backend_id === backendId) ?? orderedGroups[0]?.primaryBackend ?? null,
+    [backends, backendId, orderedGroups],
+  )
+  const activeGroup = useMemo(
+    () =>
+      orderedGroups.find((g) => g.backends.some((b) => b.backend_id === backendId)) ??
+      orderedGroups[0] ??
+      null,
+    [orderedGroups, backendId],
   )
   const activeModels = useMemo(() => (activeBackend ? normalizeBackendModels(activeBackend) : []), [activeBackend])
   const activeModelDesc: ModelDescriptor = useMemo(
@@ -150,8 +172,10 @@ export function RouteTargetCascader({
     [activeReasoningSpec, effectiveStrictEffort, strictAppliedEffort],
   )
 
-  const [previewAgentId, setPreviewAgentId] = useState<string>(activeBackend?.backend_id ?? backendId)
-  const [previewModelId, setPreviewModelId] = useState<string>(activeModelDesc.id)
+  const [previewGroupKey, setPreviewGroupKey] = useState<string>(activeGroup?.groupKey ?? '')
+  const [previewItemKey, setPreviewItemKey] = useState<string>(
+    activeBackend ? `${activeBackend.backend_id}:${activeModelDesc.id}` : '',
+  )
   const [focusCol, setFocusCol] = useState<0 | 1 | 2>(1)
   const [focusedEffortIdx, setFocusedEffortIdx] = useState(0)
   const [portalStyle, setPortalStyle] = useState<CSSProperties | null>(null)
@@ -161,21 +185,32 @@ export function RouteTargetCascader({
   if (open !== prevOpen) {
     setPrevOpen(open)
     if (open) {
-      setPreviewAgentId(activeBackend?.backend_id ?? orderedAgents[0]?.backend_id ?? '')
-      setPreviewModelId(activeModelDesc.id)
+      const initialGroup = activeGroup ?? orderedGroups[0] ?? null
+      const initialItems = getGroupModelsWithFallback(initialGroup, backendId, modelId)
+      const initialItem =
+        initialItems.find((it) => it.backend.backend_id === backendId && it.model.id === modelId) ??
+        initialItems[0] ??
+        null
+      setPreviewGroupKey(initialGroup?.groupKey ?? '')
+      setPreviewItemKey(initialItem?.key ?? '')
       setFocusCol(1)
     }
   }
 
-  const previewAgent = useMemo(
-    () => orderedAgents.find((b) => b.backend_id === previewAgentId) ?? orderedAgents[0] ?? null,
-    [orderedAgents, previewAgentId],
+  const previewGroup = useMemo(
+    () => orderedGroups.find((g) => g.groupKey === previewGroupKey) ?? orderedGroups[0] ?? null,
+    [orderedGroups, previewGroupKey],
   )
-  const previewModels = useMemo(() => (previewAgent ? normalizeBackendModels(previewAgent) : []), [previewAgent])
-  const previewModel = useMemo(
-    () => previewModels.find((m) => m.id === previewModelId) ?? previewModels[0] ?? null,
-    [previewModels, previewModelId],
+  const previewItems = useMemo(
+    () => getGroupModelsWithFallback(previewGroup, backendId, modelId),
+    [previewGroup, backendId, modelId],
   )
+  const previewItem = useMemo(
+    () => previewItems.find((it) => it.key === previewItemKey) ?? previewItems[0] ?? null,
+    [previewItems, previewItemKey],
+  )
+  const previewAgent = previewItem?.backend ?? previewGroup?.primaryBackend ?? null
+  const previewModel = previewItem?.model ?? null
   const previewSpec = useMemo(
     () =>
       resolveVendorReasoning(previewModel, previewAgent?.backend_id, previewAgent?.brand_key, {
@@ -205,31 +240,31 @@ export function RouteTargetCascader({
     [backendId, modelId, effort, strictAppliedEffort],
   )
 
-  const previewKey = open && previewAgent && previewModel ? `${previewAgent.backend_id}:${previewModel.id}:${effectiveStrictEffort ?? ''}` : ''
+  const previewKey =
+    open && previewItem ? `${previewItem.key}:${effectiveStrictEffort ?? ''}` : ''
   if (previewKey !== prevPreviewKey) {
     setPrevPreviewKey(previewKey)
-    if (open && previewAgent && previewModel) {
-      const resolved = resolveEffortFor(previewAgent, previewModel)
+    if (open && previewItem) {
+      const resolved = resolveEffortFor(previewItem.backend, previewItem.model)
       const idx = resolved ? previewSpec.tiers.findIndex((tier) => tier.value === resolved) : 0
       setFocusedEffortIdx(idx >= 0 ? idx : 0)
     }
   }
 
-  const selectPreviewAgent = useCallback(
-    (agent: AgentBackendStatus) => {
-      setPreviewAgentId(agent.backend_id)
-      const models = normalizeBackendModels(agent)
-      if (agent.backend_id === backendId && models.some((m) => m.id === modelId)) {
-        setPreviewModelId(modelId)
-      } else if (models[0]) {
-        setPreviewModelId(models[0].id)
-      }
+  const selectPreviewGroup = useCallback(
+    (group: CascaderAgentGroup) => {
+      setPreviewGroupKey(group.groupKey)
+      const items = getGroupModelsWithFallback(group, backendId, modelId)
+      const matching = items.find((it) => it.backend.backend_id === backendId && it.model.id === modelId)
+      setPreviewItemKey((matching ?? items[0])?.key ?? '')
     },
     [backendId, modelId],
   )
 
   const commitSelection = useCallback(
-    (agent: AgentBackendStatus, mod: ModelDescriptor, chosenEffort: string | null, policy?: MidTurnSwitchPolicy) => {
+    (item: CascaderModelItem, chosenEffort: string | null, policy?: MidTurnSwitchPolicy) => {
+      const agent = item.backend
+      const mod = item.model
       const spec = resolveVendorReasoning(mod, agent.backend_id, agent.brand_key, {
         strictAuthoritative: strictAppliedEffort,
       })
@@ -238,7 +273,12 @@ export function RouteTargetCascader({
         : strictAppliedEffort && chosenEffort == null
           ? null
           : normalizeReasoningEffort(spec, chosenEffort)
-      onChange({ backendId: agent.backend_id, modelId: mod.id, effort: finalEffort, ...(policy ? { policy } : {}) })
+      onChange({
+        backendId: agent.backend_id,
+        modelId: mod.id,
+        effort: finalEffort,
+        ...(policy ? { policy } : {}),
+      })
       setOpen(false, true)
     },
     [onChange, setOpen, strictAppliedEffort],
@@ -284,30 +324,30 @@ export function RouteTargetCascader({
         e.preventDefault()
         e.stopPropagation()
         const delta = e.key === 'ArrowDown' ? 1 : -1
-        if (focusCol === 0 && orderedAgents.length > 0) {
-          const cur = Math.max(0, orderedAgents.findIndex((a) => a.backend_id === previewAgent?.backend_id))
-          selectPreviewAgent(orderedAgents[(cur + delta + orderedAgents.length) % orderedAgents.length])
-        } else if (focusCol === 1 && previewModels.length > 0) {
-          const cur = Math.max(0, previewModels.findIndex((m) => m.id === previewModel?.id))
-          setPreviewModelId(previewModels[(cur + delta + previewModels.length) % previewModels.length].id)
+        if (focusCol === 0 && orderedGroups.length > 0) {
+          const cur = Math.max(0, orderedGroups.findIndex((g) => g.groupKey === previewGroup?.groupKey))
+          selectPreviewGroup(orderedGroups[(cur + delta + orderedGroups.length) % orderedGroups.length])
+        } else if (focusCol === 1 && previewItems.length > 0) {
+          const cur = Math.max(0, previewItems.findIndex((it) => it.key === previewItem?.key))
+          setPreviewItemKey(previewItems[(cur + delta + previewItems.length) % previewItems.length].key)
         } else if (focusCol === 2 && previewSpec.tiers.length > 0) {
           setFocusedEffortIdx((cur) => (cur + delta + previewSpec.tiers.length) % previewSpec.tiers.length)
         }
         return
       }
-      if (e.key === 'Enter' && previewAgent) {
+      if (e.key === 'Enter' && previewGroup) {
         e.preventDefault()
         e.stopPropagation()
         if (focusCol === 0) {
           setFocusCol(1)
           return
         }
-        if (!previewModel) return
+        if (!previewItem) return
         const pol = liveTurnActive ? 'next_turn_only' : undefined
         if (focusCol === 1) {
-          commitSelection(previewAgent, previewModel, resolveEffortFor(previewAgent, previewModel), pol)
+          commitSelection(previewItem, resolveEffortFor(previewItem.backend, previewItem.model), pol)
         } else if (focusCol === 2 && previewSpec.supported && previewSpec.tiers[focusedEffortIdx]) {
-          commitSelection(previewAgent, previewModel, previewSpec.tiers[focusedEffortIdx].value, pol)
+          commitSelection(previewItem, previewSpec.tiers[focusedEffortIdx].value, pol)
         }
       }
     }
@@ -333,15 +373,15 @@ export function RouteTargetCascader({
     focusCol,
     focusedEffortIdx,
     liveTurnActive,
-    orderedAgents,
-    previewAgent,
-    previewModel,
-    previewModels,
+    orderedGroups,
+    previewGroup,
+    previewItem,
+    previewItems,
     previewSpec.supported,
     previewSpec.tiers,
     commitSelection,
     resolveEffortFor,
-    selectPreviewAgent,
+    selectPreviewGroup,
     setOpen,
   ])
 
@@ -349,13 +389,20 @@ export function RouteTargetCascader({
     if (open) portalRef.current?.focus({ preventScroll: true })
   }, [open])
 
-  const isPreviewCurrentModel = previewAgent?.backend_id === backendId && previewModel?.id === modelId
-  const previewActiveEffort = previewAgent && previewModel ? resolveEffortFor(previewAgent, previewModel) : null
+  const isPreviewCurrentModel =
+    previewItem?.backend.backend_id === backendId && previewItem?.model.id === modelId
+  const previewActiveEffort = previewItem
+    ? resolveEffortFor(previewItem.backend, previewItem.model)
+    : null
+  const previewGroupAgentId = previewGroup
+    ? (previewGroup.backends.find((b) => b.backend_id === backendId)?.backend_id ??
+        previewGroup.primaryBackend.backend_id)
+    : null
   const activeDescendantId =
-    focusCol === 0 && previewAgent
-      ? `${baseId}-ag-${previewAgent.backend_id}`
-      : focusCol === 1 && previewAgent && previewModel
-        ? `${baseId}-mod-${previewAgent.backend_id}-${previewModel.id}`
+    focusCol === 0 && previewGroupAgentId
+      ? `${baseId}-ag-${previewGroupAgentId}`
+      : focusCol === 1 && previewItem
+        ? `${baseId}-mod-${previewItem.backend.backend_id}-${previewItem.model.id}`
         : focusCol === 2 && previewSpec.tiers[focusedEffortIdx]
           ? `${baseId}-eff-${previewSpec.tiers[focusedEffortIdx].value}`
           : undefined
@@ -428,15 +475,15 @@ export function RouteTargetCascader({
             </div>
             <RouteCascaderColumns
               baseId={baseId}
-              cliAgents={cliAgents}
-              directAgents={directAgents}
-              unavailableBackends={unavailableBackends}
-              demoBackends={demoBackends}
+              cliGroups={cliGroups}
+              directGroups={directGroups}
+              unavailableGroups={unavailableGroups}
+              demoGroups={demoGroups}
               backendId={backendId}
               modelId={modelId}
-              previewAgent={previewAgent}
-              previewModels={previewModels}
-              previewModel={previewModel}
+              previewGroup={previewGroup}
+              previewItems={previewItems}
+              previewItem={previewItem}
               previewSpec={previewSpec}
               isPreviewCurrentModel={isPreviewCurrentModel}
               previewActiveEffort={previewActiveEffort}
@@ -444,8 +491,8 @@ export function RouteTargetCascader({
               focusedEffortIdx={focusedEffortIdx}
               liveTurnActive={liveTurnActive}
               strictAppliedEffort={strictAppliedEffort}
-              onSelectPreviewAgent={selectPreviewAgent}
-              onSelectPreviewModel={setPreviewModelId}
+              onSelectPreviewGroup={selectPreviewGroup}
+              onSelectPreviewItem={setPreviewItemKey}
               onSetFocusCol={setFocusCol}
               onSetFocusedEffortIdx={setFocusedEffortIdx}
               resolveEffortFor={resolveEffortFor}

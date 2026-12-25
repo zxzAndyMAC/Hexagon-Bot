@@ -9,6 +9,7 @@ import type {
   SpeechProviderKeyEntry,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { makeStableOfferCommandId, normalizePersonaOverlay } from '@/lib/hiringHelpers'
 import { normalizeProtocolError, type StreamSubscriptionHandle } from '@/transport'
 import { abortActiveDictationControl } from './dictationMutex'
@@ -170,15 +171,16 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
 
   const pushErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
-    if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
-    return pe
+    const text = formatProtocolErrorMessage(pe)
+    if (pe.code === 'user_cancelled') return { pe, text }
+    get().pushToast({ tone: 'err', text, code: pe.code })
+    return { pe, text }
   }
 
   const failOp = (client: unknown, epoch: number, err: unknown) => {
     if (get().client !== client || epoch !== hiringEpoch) return
-    const pe = pushErr(err)
-    set({ hiringSubmitting: false, hiringError: pe.message } as Partial<T>)
+    const { text } = pushErr(err)
+    set({ hiringSubmitting: false, hiringError: text } as Partial<T>)
   }
 
   return {
@@ -367,8 +369,8 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
         return false
       } catch (err) {
         if (get().client === client && epoch === hiringEpoch) {
-          const pe = pushErr(err)
-          set({ hiringPeerReviewLoading: false, hiringError: pe.message } as Partial<T>)
+          const { text } = pushErr(err)
+          set({ hiringPeerReviewLoading: false, hiringError: text } as Partial<T>)
         }
         return false
       } finally {
@@ -511,7 +513,13 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
         if (get().client === client && epoch === hiringEpoch) {
           const pe = normalizeProtocolError(err)
           set((s) => ({
-            hiringTtsState: { ...s.hiringTtsState, phase: 'error', speaking: false, diagnosticCode: 'audio_device_unavailable', message: pe.message },
+            hiringTtsState: {
+              ...s.hiringTtsState,
+              phase: 'error',
+              speaking: false,
+              diagnosticCode: 'audio_device_unavailable',
+              message: formatProtocolErrorMessage(pe),
+            },
           }) as Partial<T>)
         }
         return false

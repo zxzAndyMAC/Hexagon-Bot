@@ -7,19 +7,24 @@ import { iconKeyForBackendStatus } from '@/providerIcons'
 import { resolveVendorReasoning, type VendorReasoningSpec } from '@/lib/vendorReasoning'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
-import { formatContextShort, readinessMicroBadgeKey } from './routeCascaderHelpers'
+import {
+  formatContextShort,
+  readinessMicroBadgeKey,
+  type CascaderAgentGroup,
+  type CascaderModelItem,
+} from './routeCascaderHelpers'
 
 export interface RouteCascaderColumnsProps {
   baseId: string
-  cliAgents: AgentBackendStatus[]
-  directAgents: AgentBackendStatus[]
-  unavailableBackends: AgentBackendStatus[]
-  demoBackends: AgentBackendStatus[]
+  cliGroups: CascaderAgentGroup[]
+  directGroups: CascaderAgentGroup[]
+  unavailableGroups: CascaderAgentGroup[]
+  demoGroups: CascaderAgentGroup[]
   backendId: string
   modelId: string
-  previewAgent: AgentBackendStatus | null
-  previewModels: ModelDescriptor[]
-  previewModel: ModelDescriptor | null
+  previewGroup: CascaderAgentGroup | null
+  previewItems: CascaderModelItem[]
+  previewItem: CascaderModelItem | null
   previewSpec: VendorReasoningSpec
   isPreviewCurrentModel: boolean
   previewActiveEffort: string | null
@@ -27,12 +32,12 @@ export interface RouteCascaderColumnsProps {
   focusedEffortIdx: number
   liveTurnActive: boolean
   strictAppliedEffort?: boolean
-  onSelectPreviewAgent: (agent: AgentBackendStatus) => void
-  onSelectPreviewModel: (modelId: string) => void
+  onSelectPreviewGroup: (group: CascaderAgentGroup) => void
+  onSelectPreviewItem: (itemKey: string) => void
   onSetFocusCol: (col: 0 | 1 | 2) => void
   onSetFocusedEffortIdx: (idx: number) => void
   resolveEffortFor: (agent: AgentBackendStatus, mod: ModelDescriptor) => string | null
-  onCommit: (agent: AgentBackendStatus, mod: ModelDescriptor, effort: string | null, policy?: MidTurnSwitchPolicy) => void
+  onCommit: (item: CascaderModelItem, effort: string | null, policy?: MidTurnSwitchPolicy) => void
   onOpenSettingsProviders?: () => void
   onOpenEngines?: () => void
   onClosePopover: () => void
@@ -40,15 +45,15 @@ export interface RouteCascaderColumnsProps {
 
 export function RouteCascaderColumns({
   baseId,
-  cliAgents,
-  directAgents,
-  unavailableBackends,
-  demoBackends,
+  cliGroups,
+  directGroups,
+  unavailableGroups,
+  demoGroups,
   backendId,
   modelId,
-  previewAgent,
-  previewModels,
-  previewModel,
+  previewGroup,
+  previewItems,
+  previewItem,
   previewSpec,
   isPreviewCurrentModel,
   previewActiveEffort,
@@ -56,8 +61,8 @@ export function RouteCascaderColumns({
   focusedEffortIdx,
   liveTurnActive,
   strictAppliedEffort = false,
-  onSelectPreviewAgent,
-  onSelectPreviewModel,
+  onSelectPreviewGroup,
+  onSelectPreviewItem,
   onSetFocusCol,
   onSetFocusedEffortIdx,
   resolveEffortFor,
@@ -70,17 +75,17 @@ export function RouteCascaderColumns({
   const modelsColRef = useRef<HTMLDivElement | null>(null)
   const effortColRef = useRef<HTMLDivElement | null>(null)
 
-  const previewAgentId = previewAgent?.backend_id ?? null
-  const previewModelId = previewModel?.id ?? null
+  const previewGroupKey = previewGroup?.groupKey ?? null
+  const previewItemKey = previewItem?.key ?? null
 
   useEffect(() => {
     if (modelsColRef.current) modelsColRef.current.scrollTop = 0
     if (effortColRef.current) effortColRef.current.scrollTop = 0
-  }, [previewAgentId])
+  }, [previewGroupKey])
 
   useEffect(() => {
     if (effortColRef.current) effortColRef.current.scrollTop = 0
-  }, [previewModelId])
+  }, [previewItemKey])
 
   const handleConfigureUnavailable = (ag: AgentBackendStatus) => {
     onClosePopover()
@@ -97,26 +102,30 @@ export function RouteCascaderColumns({
     onOpenSettingsProviders?.()
   }
 
-  const renderAgentRows = (list: AgentBackendStatus[], isDemo = false) =>
-    list.map((ag) => {
-      const isPrev = previewAgent?.backend_id === ag.backend_id
-      const isCur = ag.backend_id === backendId
+  const renderGroupRows = (list: CascaderAgentGroup[], isDemo = false) =>
+    list.map((group) => {
+      const ag = group.primaryBackend
+      const isPrev = previewGroup?.groupKey === group.groupKey
+      const matchedMember = group.backends.find((b) => b.backend_id === backendId)
+      const isCur = Boolean(matchedMember)
+      const dataAgentId = matchedMember?.backend_id ?? ag.backend_id
       const badgeKey = isDemo ? null : readinessMicroBadgeKey(ag)
       return (
         <button
-          key={ag.backend_id}
-          id={`${baseId}-ag-${ag.backend_id}`}
+          key={group.groupKey}
+          id={`${baseId}-ag-${dataAgentId}`}
           type="button"
           role="option"
           aria-selected={isPrev}
-          data-cascader-agent={ag.backend_id}
+          data-cascader-agent={dataAgentId}
+          data-cascader-group={group.groupKey}
           data-cascader-demo={isDemo ? 'true' : undefined}
           onMouseEnter={() => {
-            onSelectPreviewAgent(ag)
+            onSelectPreviewGroup(group)
             onSetFocusCol(0)
           }}
           onClick={() => {
-            onSelectPreviewAgent(ag)
+            onSelectPreviewGroup(group)
             onSetFocusCol(1)
           }}
           className={[
@@ -138,8 +147,19 @@ export function RouteCascaderColumns({
             </span>
           </span>
           <span className="flex shrink-0 items-center gap-1">
+            {group.isDirectGroup && group.models.length > 1 && (
+              <span
+                data-cascader-group-count={group.models.length}
+                className="rounded bg-inset px-1 py-0.5 font-mono text-[9.5px] font-medium text-ink-3 tabular-nums ring-1 ring-line-soft"
+              >
+                {group.models.length}
+              </span>
+            )}
             {badgeKey && (
-              <span className="rounded bg-inset px-1 py-0.5 text-[9.5px] font-medium text-ink-3 ring-1 ring-line-soft">
+              <span
+                data-cascader-group-badge={badgeKey}
+                className="rounded bg-inset px-1 py-0.5 text-[9.5px] font-medium text-ink-3 ring-1 ring-line-soft"
+              >
                 {t(badgeKey)}
               </span>
             )}
@@ -155,27 +175,29 @@ export function RouteCascaderColumns({
       {/* Column 1: Agents / Direct Providers */}
       <div role="listbox" aria-label={t('cascader.colAgents')} data-cascader-col="agents" className="flex min-h-0 flex-col overflow-y-auto p-1.5">
         <div className="flex-1">
-          {cliAgents.length > 0 && (
+          {cliGroups.length > 0 && (
             <div className="mb-1" data-cascader-ready-section>
               <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionAgents')}</div>
-              {renderAgentRows(cliAgents)}
+              {renderGroupRows(cliGroups)}
             </div>
           )}
-          {directAgents.length > 0 && (
-            <div className={cliAgents.length > 0 ? 'mt-1 border-t border-line-soft pt-1' : ''}>
+          {directGroups.length > 0 && (
+            <div className={cliGroups.length > 0 ? 'mt-1 border-t border-line-soft pt-1' : ''}>
               <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionDirect')}</div>
-              {renderAgentRows(directAgents)}
+              {renderGroupRows(directGroups)}
             </div>
           )}
-          {unavailableBackends.length > 0 && (
+          {unavailableGroups.length > 0 && (
             <div className="mt-1 border-t border-line-soft pt-1" data-cascader-setup-section>
               <div className="px-2 py-1 text-[10px] font-semibold text-ink-3">{t('cascader.sectionUnavailable')}</div>
-              {unavailableBackends.map((ag) => {
+              {unavailableGroups.map((group) => {
+                const ag = group.primaryBackend
                 const canConfigure = Boolean(onOpenEngines || onOpenSettingsProviders)
                 return (
                   <div
-                    key={ag.backend_id}
+                    key={group.groupKey}
                     data-cascader-unavailable={ag.backend_id}
+                    data-cascader-group={group.groupKey}
                     data-dispatch-readiness={ag.dispatch_readiness ?? undefined}
                     className="flex items-center justify-between gap-1.5 rounded-[7px] px-2 py-1 text-[11.5px] text-ink-3"
                   >
@@ -186,6 +208,14 @@ export function RouteCascaderColumns({
                       </span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
+                      {group.isDirectGroup && group.models.length > 1 && (
+                        <span
+                          data-cascader-group-count={group.models.length}
+                          className="rounded bg-inset px-1 py-0.5 font-mono text-[9.5px] font-medium text-ink-3 tabular-nums ring-1 ring-line-soft"
+                        >
+                          {group.models.length}
+                        </span>
+                      )}
                       {canConfigure && (
                         <button
                           type="button"
@@ -204,10 +234,10 @@ export function RouteCascaderColumns({
           )}
         </div>
 
-        {demoBackends.length > 0 && (
+        {demoGroups.length > 0 && (
           <div className="mt-2 shrink-0 border-t border-line-soft pt-1.5" data-cascader-demo-section>
             <div className="px-2 py-0.5 text-[10px] font-medium text-ink-3">{t('cascader.sectionDemo')}</div>
-            {renderAgentRows(demoBackends, true)}
+            {renderGroupRows(demoGroups, true)}
           </div>
         )}
       </div>
@@ -220,28 +250,30 @@ export function RouteCascaderColumns({
         data-cascader-col="models"
         className="min-h-0 overflow-y-auto p-1.5"
       >
-        {previewAgent &&
-          previewModels.map((mod) => {
-            const isPrevMod = previewModel?.id === mod.id
-            const isActiveMod = previewAgent.backend_id === backendId && mod.id === modelId
-            const spec = resolveVendorReasoning(mod, previewAgent.backend_id, previewAgent.brand_key, {
+        {previewGroup &&
+          previewItems.map((item) => {
+            const mod = item.model
+            const itemBackend = item.backend
+            const key = item.key
+            const isPrevMod = previewItem?.key === key
+            const isActiveMod = itemBackend.backend_id === backendId && mod.id === modelId
+            const spec = resolveVendorReasoning(mod, itemBackend.backend_id, itemBackend.brand_key, {
               strictAuthoritative: strictAppliedEffort,
             })
             const ctxShort = formatContextShort(mod.context_window)
-            const key = `${previewAgent.backend_id}:${mod.id}`
             const displayLabel = mod.display_name || mod.id
 
             if (liveTurnActive && !isActiveMod) {
               return (
                 <div
                   key={key}
-                  id={`${baseId}-mod-${previewAgent.backend_id}-${mod.id}`}
+                  id={`${baseId}-mod-${itemBackend.backend_id}-${mod.id}`}
                   role="option"
                   aria-selected={isPrevMod}
                   data-cascader-model={key}
                   data-select-model={key}
                   onMouseEnter={() => {
-                    onSelectPreviewModel(mod.id)
+                    onSelectPreviewItem(key)
                     onSetFocusCol(1)
                   }}
                   className={[
@@ -253,10 +285,10 @@ export function RouteCascaderColumns({
                     {displayLabel}
                   </span>
                   <div className="flex items-center gap-1" data-midturn-switch-actions>
-                    <Button size="xs" variant="default" data-switch-next={key} onClick={() => onCommit(previewAgent, mod, resolveEffortFor(previewAgent, mod), 'next_turn_only')}>
+                    <Button size="xs" variant="default" data-switch-next={key} onClick={() => onCommit(item, resolveEffortFor(itemBackend, mod), 'next_turn_only')}>
                       {t('chat.backendSwitchNext')}
                     </Button>
-                    <Button size="xs" variant="ink" data-switch-now={key} onClick={() => onCommit(previewAgent, mod, resolveEffortFor(previewAgent, mod), 'abort_and_handoff')}>
+                    <Button size="xs" variant="ink" data-switch-now={key} onClick={() => onCommit(item, resolveEffortFor(itemBackend, mod), 'abort_and_handoff')}>
                       {t('chat.backendSwitchNow')}
                     </Button>
                   </div>
@@ -267,7 +299,7 @@ export function RouteCascaderColumns({
             return (
               <button
                 key={key}
-                id={`${baseId}-mod-${previewAgent.backend_id}-${mod.id}`}
+                id={`${baseId}-mod-${itemBackend.backend_id}-${mod.id}`}
                 type="button"
                 role="option"
                 aria-selected={isPrevMod}
@@ -275,10 +307,10 @@ export function RouteCascaderColumns({
                 data-select-model={key}
                 data-active-model={isActiveMod ? 'true' : undefined}
                 onMouseEnter={() => {
-                  onSelectPreviewModel(mod.id)
+                  onSelectPreviewItem(key)
                   onSetFocusCol(1)
                 }}
-                onClick={() => onCommit(previewAgent, mod, resolveEffortFor(previewAgent, mod), liveTurnActive ? 'next_turn_only' : undefined)}
+                onClick={() => onCommit(item, resolveEffortFor(itemBackend, mod), liveTurnActive ? 'next_turn_only' : undefined)}
                 className={[
                   'flex w-full cursor-pointer flex-col gap-0.5 rounded-[7px] px-2 py-1.5 text-left transition-colors',
                   isPrevMod ? 'bg-hover-2 text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',
@@ -310,17 +342,17 @@ export function RouteCascaderColumns({
         data-slot="reasoning-effort-column"
         className="min-h-0 overflow-y-auto p-1.5"
       >
-        {previewAgent && previewModel ? (
+        {previewItem ? (
           !previewSpec.supported || previewSpec.tiers.length === 0 ? (
             <div data-cascader-effort-unsupported="true" className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5 text-[11.5px] text-ink-2">
               <div className="flex items-center gap-1.5 font-medium text-ink">
                 <Lock className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
-                <span className="min-w-0 truncate" title={previewModel.display_name || previewModel.id}>
-                  {previewModel.display_name || previewModel.id}
+                <span className="min-w-0 truncate" title={previewItem.model.display_name || previewItem.model.id}>
+                  {previewItem.model.display_name || previewItem.model.id}
                 </span>
               </div>
               <p className="m-0 leading-relaxed text-ink-3">{t('reasoning.fixedDesc')}</p>
-              <Button size="xs" variant="default" data-cascader-apply-unsupported onClick={() => onCommit(previewAgent, previewModel, null, liveTurnActive ? 'next_turn_only' : undefined)}>
+              <Button size="xs" variant="default" data-cascader-apply-unsupported onClick={() => onCommit(previewItem, null, liveTurnActive ? 'next_turn_only' : undefined)}>
                 <Check className="size-3 shrink-0" />
                 <span className="min-w-0 truncate">{t('cascader.applyModelBtn')}</span>
               </Button>
@@ -344,7 +376,7 @@ export function RouteCascaderColumns({
                       onSetFocusCol(2)
                       onSetFocusedEffortIdx(idx)
                     }}
-                    onClick={() => onCommit(previewAgent, previewModel, tier.value, liveTurnActive ? 'next_turn_only' : undefined)}
+                    onClick={() => onCommit(previewItem, tier.value, liveTurnActive ? 'next_turn_only' : undefined)}
                     className={[
                       'flex w-full cursor-pointer items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12px] transition-colors',
                       isSelected ? 'bg-hover-2 font-medium text-ink ring-1 ring-line-strong' : isFocused ? 'bg-hover font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink',

@@ -370,11 +370,11 @@ describe('D81-UI-POLISH Regression Suite (Demo v3.7.17)', () => {
       { raw: '', expected: i18n.t('providers.deleteInUseError') },
       {
         raw: 'Conflict: Service is still referenced by fallback chain Primary',
-        expected: 'Service is still referenced by fallback chain Primary',
+        expected: i18n.t('providers.deleteConflictFallbackChain'),
       },
       {
         raw: 'Referenced by background utility route',
-        expected: 'Referenced by background utility route',
+        expected: i18n.t('providers.deleteConflictBackgroundRoute'),
       },
     ]
 

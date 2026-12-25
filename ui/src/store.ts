@@ -98,6 +98,7 @@ import {
   bindDesktopClientEventHandlers,
   unbindDesktopClientEventHandlers,
 } from './stores/sessionControlSlice'
+import { loadFullSessionSnapshot } from './stores/sessionSnapshotLoader'
 export type { BrowserCuaSlice } from './stores/browserCuaSlice'
 export type {
   CreateGitHubPrResult,
@@ -228,6 +229,11 @@ function applyMonotonicSnapshotPlans(
 function hasAssistantAfterLastUser(snapshot: CanonicalSessionSnapshot | undefined): boolean {
   const entries = snapshot?.entries
   if (!entries || entries.length === 0) return false
+  // Truncated/incomplete history cannot prove the trailing user turn is unanswered;
+  // returning true suppresses false stale-turn failure states while live turn_failed still fires.
+  if (snapshot.truncated || snapshot.head_seq > entries[entries.length - 1].seq) {
+    return true
+  }
   let lastUserIdx = -1
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     if (entries[i].kind.kind === 'user_message') {
@@ -752,7 +758,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Invalidate any in-flight browser chunk reads & revoke previous Blob URL on resync/epoch change.
       invalidateBrowserSurface({ clearFrame: true, bumpOpenGen: true, bumpResetSeq: true })
       const activeSessionId = get().activeSessionId
-      const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessRes] = await Promise.all([
+      const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessSnap] = await Promise.all([
         client.query({ op: 'list_bound_workspaces' }).catch(() => null),
         client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
         client.query({ op: 'list_backends', kind_filter: null }).catch(() => null),
@@ -761,7 +767,9 @@ export const useAppStore = create<AppState>((set, get) => {
         client.query({ op: 'list_fallback_chains' }).catch(() => null),
         client.query({ op: 'list_bots' }).catch(() => null),
         activeSessionId
-          ? client.query({ op: 'load_session', session_id: activeSessionId, since_seq: null, limit: null }).catch(() => null)
+          ? loadFullSessionSnapshot(client, activeSessionId, {
+              isStale: () => get().client !== client || get().activeSessionId !== activeSessionId,
+            }).catch(() => null)
           : Promise.resolve(null),
       ])
       if (get().client !== client) return
@@ -775,17 +783,17 @@ export const useAppStore = create<AppState>((set, get) => {
         let nextCuaGlobal = s.cuaGlobalSnapshot
         let nextCua = s.cuaSnapshot
         let nextPlanVersions = s.planVersionById
-        if (activeSessionId && activeSessRes && activeSessRes.op === 'session_loaded') {
+        if (activeSessionId && activeSessSnap) {
           const mergedSnap = applyMonotonicSnapshotPlans(
             s.snapshots[activeSessionId],
-            activeSessRes.snapshot,
+            activeSessSnap,
             nextPlanVersions,
           )
           nextSnapshots[activeSessionId] = mergedSnap.snapshot
           nextPlanVersions = mergedSnap.planVersionById
           delete nextLiveTurns[activeSessionId]
-          if (activeSessRes.snapshot.active_cua !== undefined) {
-            nextCua = activeSessRes.snapshot.active_cua ?? nextCua
+          if (activeSessSnap.active_cua !== undefined) {
+            nextCua = activeSessSnap.active_cua ?? nextCua
           }
         }
         if (cuaGlobalRes && cuaGlobalRes.op === 'cua_global_snapshot') {
@@ -1951,8 +1959,14 @@ export const useAppStore = create<AppState>((set, get) => {
     }
 
     try {
-      const [res] = await Promise.all([
-        client.query({ op: 'load_session', session_id: sessionId, since_seq: null, limit: null }),
+      const [snap] = await Promise.all([
+        loadFullSessionSnapshot(client, sessionId, {
+          isStale: () =>
+            token !== sessionLoadToken ||
+            transportSessionEpoch !== epoch ||
+            get().client !== client ||
+            get().activeSessionId !== sessionId,
+        }),
         get().hydrateSessionDraft(sessionId),
       ])
       // Race isolation: drop stale load_session result if user already switched away or transport changed.
@@ -1965,8 +1979,7 @@ export const useAppStore = create<AppState>((set, get) => {
         return
       }
 
-      if (res.op === 'session_loaded') {
-        const snap = res.snapshot
+      if (snap) {
         set((s) => {
           const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], snap, s.planVersionById)
           const fromGlobal = s.cuaGlobalSnapshot
@@ -2222,9 +2235,9 @@ export const useAppStore = create<AppState>((set, get) => {
         client.query({ op: 'list_sessions', search: null, limit: 100 }).catch(() => null),
         client.query({ op: 'debug_log_status' }).catch(() => null),
         ...[...reloadIds].map((sid) =>
-          client
-            .query({ op: 'load_session', session_id: sid, since_seq: null, limit: null })
-            .catch(() => null),
+          loadFullSessionSnapshot(client, sid, {
+            isStale: () => get().client !== client,
+          }).catch(() => null),
         ),
       ])
 
@@ -2245,10 +2258,10 @@ export const useAppStore = create<AppState>((set, get) => {
 
         const nextSnapshots = { ...s.snapshots }
         let nextPlanVersions = s.planVersionById
-        for (const r of reloadedSnaps) {
-          if (r && r.op === 'session_loaded') {
-            const sid = r.snapshot.summary.session_id
-            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sid], r.snapshot, nextPlanVersions)
+        for (const snap of reloadedSnaps) {
+          if (snap) {
+            const sid = snap.summary.session_id
+            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sid], snap, nextPlanVersions)
             nextSnapshots[sid] = mergedSnap.snapshot
             nextPlanVersions = mergedSnap.planVersionById
           }
@@ -2423,19 +2436,16 @@ export const useAppStore = create<AppState>((set, get) => {
             }
           })
         }
-        const loadRes = await state.client.query({
-          op: 'load_session',
-          session_id: sessionId,
-          since_seq: null,
-          limit: null,
+        const loadedSnap = await loadFullSessionSnapshot(state.client, sessionId, {
+          isStale: () => get().client !== state.client,
         })
-        if (loadRes.op === 'session_loaded') {
+        if (loadedSnap && get().client === state.client) {
           set((s) => {
-            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], loadRes.snapshot, s.planVersionById)
+            const mergedSnap = applyMonotonicSnapshotPlans(s.snapshots[sessionId], loadedSnap, s.planVersionById)
             return {
               snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
               planVersionById: mergedSnap.planVersionById,
-              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadRes.snapshot.summary : x)),
+              sessions: s.sessions.map((x) => (x.session_id === sessionId ? loadedSnap.summary : x)),
             }
           })
         }
@@ -2759,13 +2769,17 @@ export const useAppStore = create<AppState>((set, get) => {
           .then((snap) => {
             if (get().client !== expectedClient) return
             const stillAwaitingTurn = get().liveTurns[sessionId]?.turn_id === delta.turn_id
+            const hasCommittedEntry =
+              snap != null &&
+              snap.entries.some(
+                (e) =>
+                  (delta.committed_seq != null && e.seq === delta.committed_seq) ||
+                  (e.kind.kind === 'assistant_message' && e.kind.turn_id === delta.turn_id),
+              )
             const missingCommittedTurn =
               snap != null &&
-              delta.committed_seq != null &&
-              snap.head_seq < delta.committed_seq &&
-              !snap.entries.some(
-                (e) => e.kind.kind === 'assistant_message' && e.kind.turn_id === delta.turn_id,
-              )
+              !hasCommittedEntry &&
+              ((delta.committed_seq != null && snap.head_seq < delta.committed_seq) || snap.truncated)
             if (stillAwaitingTurn && missingCommittedTurn) {
               return get().refreshSessionSnapshot(sessionId)
             }

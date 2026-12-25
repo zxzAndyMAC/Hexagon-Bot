@@ -48,7 +48,47 @@ const BARE_ENUM_RE =
 
 const BOT_PREFIX_RE = /^\[([^[\]\r\n]{1,64})\]\s+(.+)$/s
 
-const NO_READY_HIRING_ENGINE_RE = /no\s+ready\s+llm\s+engine\s+route\s+available/i
+const NO_READY_HIRING_ENGINE_RE =
+  /no\s+ready\s+(?:llm|ai)\s+engine(?:\s+route)?\s+(?:is\s+)?available/i
+
+const CONFLICT_FALLBACK_CHAIN_RE = /referenced\s+by\s+(?:an?\s+)?(?:agent\s+)?fallback\s+chain/i
+const CONFLICT_BACKGROUND_ROUTE_RE =
+  /(?:assigned\s+as\s+the|referenced\s+by(?:\s+the)?)\s+background\s+utility\s+route/i
+const CONFLICT_IMAGE_ROUTE_RE =
+  /(?:assigned\s+as\s+the|referenced\s+by(?:\s+the)?)\s+image\s+generation\s+route/i
+const BARE_CONFLICT_PREFIX_RE = /^(?:(?:http\s*409|resource)\s+)?conflict(?:\s*[:：\-—]\s*|\.?$)/i
+const BARE_CONFLICT_ONLY_RE = /^(?:(?:http\s*409|resource)\s+)?conflict\.?$/i
+
+function matchServiceConflictKey(text: string): string | null {
+  if (CONFLICT_FALLBACK_CHAIN_RE.test(text)) {
+    return 'providers.deleteConflictFallbackChain'
+  }
+  if (CONFLICT_BACKGROUND_ROUTE_RE.test(text)) {
+    return 'providers.deleteConflictBackgroundRoute'
+  }
+  if (CONFLICT_IMAGE_ROUTE_RE.test(text)) {
+    return 'providers.deleteConflictImageRoute'
+  }
+  return null
+}
+
+/**
+ * Formats service deletion/update conflict diagnostics into localized user-facing copy.
+ */
+export function formatServiceConflictMessage(rawMessage: string): string {
+  const trimmed = rawMessage.trim()
+  if (!trimmed) return i18n.t('providers.deleteInUseError')
+  const matchedKey = matchServiceConflictKey(trimmed)
+  if (matchedKey) return i18n.t(matchedKey)
+  const cleaned = trimmed
+    .replace(BARE_CONFLICT_PREFIX_RE, '')
+    .replace(/\s*\(conflict\)\s*$/i, '')
+    .trim()
+  if (!cleaned || BARE_CONFLICT_ONLY_RE.test(cleaned)) {
+    return i18n.t('providers.deleteInUseError')
+  }
+  return cleaned
+}
 
 export const NON_RETRYABLE_ERROR_CODES: ReadonlySet<string> = new Set([
   'unknown_side_effect_in_flight',
@@ -457,8 +497,10 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
       return i18n.t('errors.unauthorized')
     case 'validation_failed':
       return i18n.t('errors.validationFailed')
-    case 'conflict':
-      return i18n.t('errors.conflict')
+    case 'conflict': {
+      const conflictKey = matchServiceConflictKey(raw)
+      return i18n.t(conflictKey ?? 'errors.conflict')
+    }
     case 'not_found':
       return i18n.t('errors.notFound')
     case 'rate_limited':
