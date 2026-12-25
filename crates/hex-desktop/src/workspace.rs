@@ -191,6 +191,35 @@ pub(crate) fn non_secret_text(text: &str) -> bool {
     no_api_key_markers(&lower) && no_credential_tokens(&lower)
 }
 
+/// Source-code / diagnostic / commit-subject safe validation (`V38-R2`).
+/// Enforces length bounds and forbids non-whitespace control characters, while blocking ONLY
+/// high-confidence credential prefixes (`sk-`, `ghp_`, `github_pat_`, `xoxb-`, `xoxp-`, `AKIA`,
+/// `-----BEGIN `) so ordinary code tokens (`file:`, `api_key`, `token=`, `password=`, `secret=`,
+/// `%2f`) never false-positive.
+pub(crate) fn source_safe_text(text: &str, max_bytes: usize) -> bool {
+    if text.len() > max_bytes
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("-----begin ") {
+        return false;
+    }
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_')) {
+        if word.starts_with("AKIA") {
+            return false;
+        }
+        let lower_word = word.to_ascii_lowercase();
+        if credential_prefix(&lower_word) {
+            return false;
+        }
+    }
+    true
+}
+
 fn safe_component(lower: &str) -> bool {
     if lower.contains(['/', '\\']) || lower.chars().any(char::is_control) {
         return false;

@@ -1,4 +1,4 @@
-//! D70 Desktop 43/43 ACL mechanical gate & `hex-artifact://` WKWebView sandbox preview tests
+//! D70 Desktop 45/45 ACL mechanical gate & `hex-artifact://` WKWebView sandbox preview tests
 //! (`INV-D70-07`, `INV-D70-08`).
 
 use super::*;
@@ -199,8 +199,8 @@ fn desktop_permissions_toml_matches_invoke_handler_exactly() -> Test {
         missing_in_toml.is_empty() && extra_in_toml.is_empty(),
         "ACL drift between invoke.rs and desktop.toml: missing={missing_in_toml:?}, extra={extra_in_toml:?}"
     );
-    assert_eq!(invoke_set.len(), 43);
-    assert_eq!(toml_set.len(), 43);
+    assert_eq!(invoke_set.len(), 45);
+    assert_eq!(toml_set.len(), 45);
     Ok(())
 }
 

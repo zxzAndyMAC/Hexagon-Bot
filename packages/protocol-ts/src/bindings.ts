@@ -797,12 +797,39 @@ retained_attachment_ids?: string[]; stashed_text?: string | null } | { op: "save
 /**  Starts a session-scoped managed background dev server bound to a `RunRef` process group (`P0-3`, `INV-ADE-09`). */
 { op: "start_managed_process"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; command: string; ready_pattern?: string | null; port_hint?: number | null; cwd_rel?: string | null } | 
 /**  Stops a session-owned managed background dev server after re-verifying `session_id` + `RunRef` ownership (`P0-3`, `INV-ADE-09`). */
-{ op: "stop_managed_process"; session_id: SessionId; proc_id: ManagedProcessId } | { op: "start_hiring_session"; role_intent: string; workspace_scope_id?: WorkspaceScopeId | null; target_group_id?: GroupId | null; preferred_backend_id?: BackendId | null } | { op: "send_interview_turn"; hiring_id: HiringId; text: string; voice_audio_token?: string | null; speak_reply?: boolean } | { op: "swap_hiring_candidate"; hiring_id: HiringId; negative_tags?: CandidateRejectTag[]; note?: string | null } | { op: "request_hiring_peer_review"; hiring_id: HiringId; reviewer_bot_ids: BotId[]; focus_question?: string | null } | { op: "extend_hiring_offer"; command_id: CommandId; hiring_id: HiringId; display_name?: string | null; work_soul_override?: string | null; persona?: PersonaOverlay | null; target_group_id?: GroupId | null; fallback_chain_id?: FallbackChainId | null; capability_overrides?: CapabilityOverride[]; import_interview_summary?: boolean } | { op: "cancel_hiring_session"; hiring_id: HiringId; reason: HiringCancelReason } | { op: "update_bot_persona"; bot_id: BotId; expected_persona_rev?: SafeU64 | null; persona?: PersonaOverlay | null } | { op: "prepare_speech_credential"; provider: SpeechCredentialProvider } | { op: "save_speech_config"; receipt_id?: CredentialReceiptId | null; patch: SpeechConfigPatch } | { op: "test_speech_route"; kind: SpeechRouteTestKind; tts_resource_id?: DoubaoTtsResourceId | null; speaker_id?: string | null } | { op: "cancel_voice_synthesis"; session_id: string; utterance_seq: SafeU64 } | { op: "delete_speech_credential"; provider: SpeechCredentialProvider };
+{ op: "stop_managed_process"; session_id: SessionId; proc_id: ManagedProcessId } | { op: "start_hiring_session"; role_intent: string; workspace_scope_id?: WorkspaceScopeId | null; target_group_id?: GroupId | null; preferred_backend_id?: BackendId | null } | { op: "send_interview_turn"; hiring_id: HiringId; text: string; voice_audio_token?: string | null; speak_reply?: boolean } | { op: "swap_hiring_candidate"; hiring_id: HiringId; negative_tags?: CandidateRejectTag[]; note?: string | null } | { op: "request_hiring_peer_review"; hiring_id: HiringId; reviewer_bot_ids: BotId[]; focus_question?: string | null } | { op: "extend_hiring_offer"; command_id: CommandId; hiring_id: HiringId; display_name?: string | null; work_soul_override?: string | null; persona?: PersonaOverlay | null; target_group_id?: GroupId | null; fallback_chain_id?: FallbackChainId | null; capability_overrides?: CapabilityOverride[]; import_interview_summary?: boolean } | { op: "cancel_hiring_session"; hiring_id: HiringId; reason: HiringCancelReason } | { op: "update_bot_persona"; bot_id: BotId; expected_persona_rev?: SafeU64 | null; persona?: PersonaOverlay | null } | { op: "prepare_speech_credential"; provider: SpeechCredentialProvider } | { op: "save_speech_config"; receipt_id?: CredentialReceiptId | null; patch: SpeechConfigPatch } | { op: "test_speech_route"; kind: SpeechRouteTestKind; tts_resource_id?: DoubaoTtsResourceId | null; speaker_id?: string | null } | { op: "cancel_voice_synthesis"; session_id: string; utterance_seq: SafeU64 } | { op: "delete_speech_credential"; provider: SpeechCredentialProvider } | { op: "stage_git_paths"; workspace_scope_id: WorkspaceScopeId; rel_paths: string[] } | { op: "unstage_git_paths"; workspace_scope_id: WorkspaceScopeId; rel_paths: string[] } | { op: "apply_git_hunk_index"; workspace_scope_id: WorkspaceScopeId; rel_path: string; hunk_patch: string; reverse?: boolean; expected_file_sha256: Sha256Hex } | 
+/**  Destructively discards working-tree changes; daemon requires host-minted `Some(receipt)`. */
+{ op: "discard_git_working_paths"; workspace_scope_id: WorkspaceScopeId; rel_paths: string[]; include_untracked?: boolean; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "create_git_commit"; workspace_scope_id: WorkspaceScopeId; message: string; amend?: boolean; skip_hooks?: boolean; hook_approval_receipt_id?: ApprovalReceiptId | null } | { op: "run_git_stash_op"; workspace_scope_id: WorkspaceScopeId; stash_op: GitStashOp } | { op: "run_git_sync_op"; workspace_scope_id: WorkspaceScopeId; sync_op: GitSyncOp; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "draft_git_commit_intent"; workspace_scope_id: WorkspaceScopeId } | 
+/**  Non-destructive branch switch (`INV-V38-GIT-01`: NEVER supports `--force`). */
+{ op: "switch_git_branch"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; branch_name: string; stash_dirty?: boolean } | { op: "create_git_branch"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; branch_name: string; start_point?: string | null; checkout?: boolean } | { op: "create_workspace_entry"; session_id: SessionId; scope_id: WorkspaceScopeId; rel_path: string; kind: WorkspaceEntryKind } | { op: "rename_workspace_entry"; session_id: SessionId; scope_id: WorkspaceScopeId; from_rel_path: string; to_rel_path: string };
 
 /**  Acknowledgements returned on the `Command` channel. */
 export type CommandResponse = { op: "workspace_bound"; scope: WorkspaceScope } | { op: "workspace_unbound"; workspace_scope_id: WorkspaceScopeId } | { op: "session_created"; session: SessionSummary } | { op: "workspace_updated"; session_id: SessionId; workspace: WorkspaceScope; seq: SafeU64 } | { op: "message_accepted"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "turn_cancel_ack"; session_id: SessionId; turn_id: TurnId; cleanup: ProcessCleanupStatus } | { op: "turn_backend_switched"; session_id: SessionId; bot_id: BotId; new_attempt_epoch?: SafeU64 | null; applied_policy: MidTurnSwitchPolicy } | { op: "bot_saved"; bot: Bot } | { op: "bot_deleted"; bot_id: BotId } | { op: "bot_soul_updated"; bot_id: BotId; soul: Soul } | { op: "bot_soul_polished"; result: SoulPolishResult } | { op: "group_saved"; group: Group } | { op: "group_deleted"; group_id: GroupId } | { op: "fallback_chain_saved"; chain: FallbackChain } | { op: "fallback_chain_deleted"; chain_id: FallbackChainId } | { op: "compose_draft_started"; draft_id: DraftId } | { op: "compose_draft_confirmed"; created_bots: Bot[]; created_group?: Group | null; started_session?: SessionSummary | null } | { op: "composer_draft_cancelled"; draft_id: DraftId } | { op: "memory_saved"; entry: MemoryEntry } | { op: "memory_deleted"; result: DeleteMemoryResult } | { op: "memory_restored"; entry: MemoryEntry } | { op: "backends_probed"; backends: AgentBackendStatus[]; probed_at_ms: SafeU64 } | { op: "backend_guide_result"; result: GuideResult } | { op: "backend_credential_bound"; backend_id: BackendId; credential_handle_id: CredentialHandleId } | { op: "cua_emergency_stopped"; ack: CuaEmergencyStopAck } | { op: "cua_control_ack"; snapshot: CuaRunSnapshot } | { op: "cua_shortcut_acked"; instance_epoch: SafeU64; request_id: string; registered: boolean } | { op: "debug_logging_updated"; enabled: boolean } | { op: "debug_bundle_exported"; archive_path: string; bytes: SafeU64; redacted: boolean } | { op: "debug_logs_cleared"; freed_bytes: SafeU64 } | { op: "browser_session_opened"; session_id: SessionId; state: BrowserSessionLifecycleState; viewport: BrowserViewport } | { op: "browser_session_closed"; session_id: SessionId; state: BrowserSessionLifecycleState; cleanup: ProcessCleanupStatus } | { op: "browser_navigated"; session_id: SessionId; viewport: BrowserViewport; outcome_unknown: boolean } | { op: "browser_frame_captured"; frame: BrowserFrameSummary } | { op: "browser_element_annotated"; draft: BrowserAnnotationDraft } | { op: "browser_input_dispatched"; session_id: SessionId; frame_id: FrameId; dispatched: boolean; outcome_unknown: boolean } | { op: "worktree_created"; worktree: WorktreeSummary } | { op: "worktree_switched"; worktree: WorktreeSummary } | { op: "worktree_reclaimed"; worktree_id: WorktreeId; outcome: WorktreeReclaimOutcome } | { op: "scm_hook_plan_prepared"; plan: HookApprovalRequestSummary; requires_human_approval: boolean } | { op: "scm_hook_executed"; outcome: HookExecutionOutcome } | { op: "mcp_server_updated"; server: McpServerSummary } | { op: "bot_skill_binding_updated"; binding: SkillBindingSummary } | { op: "pty_session_started"; pty: PtySessionSummary } | { op: "pty_input_accepted"; pty_session_id: PtySessionId; accepted_bytes: SafeU64; lane: PtyInputLane } | { op: "pty_session_resized"; pty_session_id: PtySessionId; dimensions: PtyDimensions } | { op: "pty_session_terminated"; pty_session_id: PtySessionId; cleanup: ProcessCleanupStatus } | { op: "recovery_checkpoint_resolved"; entry: RecoveryCheckpointSummary; applied_decision: RecoveryHumanDecision } | { op: "service_prepared"; prepared: PreparedServiceDraft } | { op: "credential_enrollment_started"; challenge: CredentialEnrollmentChallenge } | { op: "service_saved"; service: ServiceView } | { op: "service_deleted"; service_id: ServiceId } | { op: "service_tested"; result: ServiceProbeResult } | { op: "background_utility_route_updated"; service_id?: ServiceId | null; model_id?: string | null } | { op: "turn_model_selected"; resolution: ResolvedModelSelection; handoff?: HandoffCapsule | null } | { op: "keep_awake_updated"; state: KeepAwakeState } | { op: "backend_update_prepared"; plan: BackendUpdatePlan } | { op: "backend_update_confirmed"; plan_id: BackendUpdatePlanId; backend_id: BackendId; started_at_ms: SafeU64 } | { op: "project_added"; project: ProjectEntry } | { op: "project_updated"; project: ProjectEntry } | { op: "project_removed"; project_id: ProjectId } | { op: "connector_auth_prepared"; plan: ConnectorAuthPlan } | { op: "connector_auth_completed"; connector: ConnectorView } | { op: "connector_disconnected"; connector_id: ConnectorId } | { op: "look_around_config_updated"; bot_id: BotId; config: LookAroundConfig } | { op: "look_around_triggered"; bot_id: BotId; run_ref_id: string; started_at_ms: SafeU64 } | { op: "look_around_suggestion_dispatched"; suggestion_id: LookAroundSuggestionId; session_id: SessionId; turn_id?: TurnId | null } | { op: "needs_you_resolved"; receipt: NeedsYouResolutionReceipt } | { op: "proposed_plan_reviewed"; plan: ProposedPlanCard } | { op: "turn_checkpoint_reverted"; session_id: SessionId; turn_id: TurnId; reverted_files: string[]; reverted_at_ms: SafeU64 } | { op: "session_context_compacted"; session_id: SessionId; before: ContextUsage; after: ContextUsage; compacted_at_ms: SafeU64 } | { op: "workspace_file_written"; result: WorkspaceFileWriteResult } | { op: "session_meta_updated"; summary: SessionSummary } | { op: "session_permission_mode_updated"; session_id: SessionId; mode: SessionPermissionMode } | { op: "session_handed_off"; summary: SessionSummary; capsule: HandoffCapsule } | { op: "tool_approval_resolved"; session_id: SessionId; approval_id: ToolApprovalId; resolution: ToolApprovalResolution; resolved_at_ms: SafeU64 } | { op: "context_policy_updated"; session_id: SessionId; auto_compact_threshold_pct?: number | null; working_budget_tokens?: SafeU64 | null } | { op: "avatar_updated"; target: AvatarTarget; avatar: AvatarSpec } | { op: "avatar_deleted"; target: AvatarTarget } | { op: "image_generation_route_updated"; route?: ModelRoute | null } | { op: "app_settings_updated"; settings: AppSettings } | { op: "mcp_server_added"; server: McpServerSummary } | { op: "mcp_server_removed"; server_id: McpServerId } | { op: "skill_created"; skill: SkillManifestSummary } | { op: "memories_deduped"; removed_count: number; merged_count: number; dry_run: boolean } | { op: "group_task_saved"; task: GroupTask } | { op: "group_task_comment_added"; comment: GroupTaskComment; task_rev: SafeU64 } | { op: "group_task_deleted"; task_id: GroupTaskId } | { op: "session_forked"; session: SessionSummary; source_session_id: SessionId; forked_at_seq: SafeU64 } | { op: "session_edited_and_regenerated"; branch_session: SessionSummary; source_session_id: SessionId; branched_before_seq: SafeU64; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "last_turn_retried"; session_id: SessionId; user_entry_seq: SafeU64; dispatched_turn_ids: TurnId[] } | { op: "session_deleted"; session_id: SessionId } | { op: "turn_steered"; session_id: SessionId; turn_id: TurnId; disposition: SteerDisposition; steer_seq?: SafeU64 | null; reason?: string | null } | { op: "turn_hunk_reverted"; session_id: SessionId; turn_id: TurnId; rel_path: string; hunk_index: number; new_sha256: Sha256Hex; reverted_at_ms: SafeU64 } | { op: "session_draft_saved"; session_id: SessionId; updated_at_ms: SafeU64; attachment_count: number; 
 /**  `true` when empty text + empty stashed_text + 0 attachments deleted the SQLite draft row. */
-cleared?: boolean } | { op: "ui_resume_state_saved"; updated_at_ms: SafeU64 } | { op: "app_update_download_started"; target_version: string } | { op: "app_update_cancelled"; status: UpgradeStatusSnapshot } | { op: "app_update_restart_prepared"; target_version: string; binary_digest: Sha256Hex; snapshot_precheck: UpgradeSnapshotPrecheckSummary } | { op: "storage_cleaned"; freed_bytes: SafeU64; removed_files: number; summary: StorageSummary } | { op: "config_backup_imported"; applied_settings: boolean; bots_imported: number; groups_imported: number; services_imported: number } | { op: "ecosystem_imported"; imported_count: number; skipped_count: number; pending_keychain_bindings: string[] } | { op: "slash_command_expanded"; expanded_prompt: string; command: string; content_digest: Sha256Hex } | { op: "stt_model_download_started"; engine_id: SttEngineId } | { op: "stt_model_download_cancelled"; engine_id: SttEngineId } | { op: "stt_model_deleted"; engine_id: SttEngineId; freed_bytes: SafeU64 } | { op: "voice_transcribed"; result: VoiceTranscriptionResult } | { op: "voice_transcription_cancelled" } | { op: "git_hub_pull_request_created"; workspace_scope_id: WorkspaceScopeId; worktree_id: WorktreeId; repository: string; pr_number: SafeU64; url: string; head_ref: string; base_ref: string; draft: boolean; created_at_ms: SafeU64 } | { op: "git_hub_pull_request_watched"; session_id: SessionId; account_scope: ScmAccountScope; repository: string; pr_number: SafeU64; auto_fix_max_attempts: number; watch_generation: SafeU64; watched_at_ms: SafeU64 } | { op: "workspace_file_write_begun"; upload_id: WorkspaceUploadId; max_chunk_bytes: number; expires_at_ms: SafeU64 } | { op: "workspace_file_chunk_appended"; upload_id: WorkspaceUploadId; received_bytes: SafeU64 } | { op: "workspace_file_write_committed"; rel_path: string; sha256: Sha256Hex; bytes_written: SafeU64 } | { op: "managed_process_started"; process: ManagedProcessSummary; initial_log: string; ready: boolean } | { op: "managed_process_stopped"; session_id: SessionId; proc_id: ManagedProcessId; cleanup: ProcessCleanupStatus; stopped_at_ms: SafeU64 } | { op: "hiring_session_updated"; session: HiringSessionView } | { op: "interview_turn_accepted"; hiring_id: HiringId; turn_id: TurnId; utterance_seq: SafeU64 } | { op: "hiring_peer_review_started"; hiring_id: HiringId; reviewer_count: number } | { op: "hiring_offer_accepted"; bot: Bot; group?: Group | null } | { op: "hiring_session_closed"; hiring_id: HiringId; reason: HiringCancelReason } | { op: "bot_updated"; bot: Bot } | { op: "speech_credential_prepared"; challenge: SpeechCredentialChallenge } | { op: "speech_config_saved"; config: SpeechConfigView } | { op: "speech_route_tested"; result: SpeechRouteProbeResult } | { op: "voice_synthesis_cancelled"; session_id: string; utterance_seq: SafeU64 } | { op: "speech_credential_deleted"; config: SpeechConfigView };
+cleared?: boolean } | { op: "ui_resume_state_saved"; updated_at_ms: SafeU64 } | { op: "app_update_download_started"; target_version: string } | { op: "app_update_cancelled"; status: UpgradeStatusSnapshot } | { op: "app_update_restart_prepared"; target_version: string; binary_digest: Sha256Hex; snapshot_precheck: UpgradeSnapshotPrecheckSummary } | { op: "storage_cleaned"; freed_bytes: SafeU64; removed_files: number; summary: StorageSummary } | { op: "config_backup_imported"; applied_settings: boolean; bots_imported: number; groups_imported: number; services_imported: number } | { op: "ecosystem_imported"; imported_count: number; skipped_count: number; pending_keychain_bindings: string[] } | { op: "slash_command_expanded"; expanded_prompt: string; command: string; content_digest: Sha256Hex } | { op: "stt_model_download_started"; engine_id: SttEngineId } | { op: "stt_model_download_cancelled"; engine_id: SttEngineId } | { op: "stt_model_deleted"; engine_id: SttEngineId; freed_bytes: SafeU64 } | { op: "voice_transcribed"; result: VoiceTranscriptionResult } | { op: "voice_transcription_cancelled" } | { op: "git_hub_pull_request_created"; workspace_scope_id: WorkspaceScopeId; worktree_id: WorktreeId; repository: string; pr_number: SafeU64; url: string; head_ref: string; base_ref: string; draft: boolean; created_at_ms: SafeU64 } | { op: "git_hub_pull_request_watched"; session_id: SessionId; account_scope: ScmAccountScope; repository: string; pr_number: SafeU64; auto_fix_max_attempts: number; watch_generation: SafeU64; watched_at_ms: SafeU64 } | { op: "workspace_file_write_begun"; upload_id: WorkspaceUploadId; max_chunk_bytes: number; expires_at_ms: SafeU64 } | { op: "workspace_file_chunk_appended"; upload_id: WorkspaceUploadId; received_bytes: SafeU64 } | { op: "workspace_file_write_committed"; rel_path: string; sha256: Sha256Hex; bytes_written: SafeU64 } | { op: "managed_process_started"; process: ManagedProcessSummary; initial_log: string; ready: boolean } | { op: "managed_process_stopped"; session_id: SessionId; proc_id: ManagedProcessId; cleanup: ProcessCleanupStatus; stopped_at_ms: SafeU64 } | { op: "hiring_session_updated"; session: HiringSessionView } | { op: "interview_turn_accepted"; hiring_id: HiringId; turn_id: TurnId; utterance_seq: SafeU64 } | { op: "hiring_peer_review_started"; hiring_id: HiringId; reviewer_count: number } | { op: "hiring_offer_accepted"; bot: Bot; group?: Group | null } | { op: "hiring_session_closed"; hiring_id: HiringId; reason: HiringCancelReason } | { op: "bot_updated"; bot: Bot } | { op: "speech_credential_prepared"; challenge: SpeechCredentialChallenge } | { op: "speech_config_saved"; config: SpeechConfigView } | { op: "speech_route_tested"; result: SpeechRouteProbeResult } | { op: "voice_synthesis_cancelled"; session_id: string; utterance_seq: SafeU64 } | { op: "speech_credential_deleted"; config: SpeechConfigView } | { op: "git_paths_staged"; workspace_scope_id: WorkspaceScopeId; affected_paths?: string[] } | { op: "git_paths_unstaged"; workspace_scope_id: WorkspaceScopeId; affected_paths?: string[] } | { op: "git_hunk_index_applied"; workspace_scope_id: WorkspaceScopeId; rel_path: string; reverse?: boolean; new_file_sha256: Sha256Hex } | { op: "git_working_paths_discarded"; workspace_scope_id: WorkspaceScopeId; discarded_paths?: string[] } | { op: "git_commit_created"; workspace_scope_id: WorkspaceScopeId; commit: GitCommitEntry } | { op: "git_stash_op_completed"; workspace_scope_id: WorkspaceScopeId; stash_ref?: string | null; remaining_count?: number } | { op: "git_sync_op_completed"; workspace_scope_id: WorkspaceScopeId; sync_op: GitSyncOp; summary?: string; completed_at_ms?: SafeU64 } | { op: "git_commit_intent_drafted"; draft: GitCommitDraft } | { op: "git_branch_switched"; result: GitBranchSwitchResult } | { op: "git_branch_created"; workspace_scope_id: WorkspaceScopeId; branch: GitBranchEntry; checked_out?: boolean } | { op: "workspace_entry_created"; scope_id: WorkspaceScopeId; rel_path: string; kind: WorkspaceEntryKind } | { op: "workspace_entry_renamed"; scope_id: WorkspaceScopeId; from_rel_path: string; to_rel_path: string };
+
+export type CommitDroppedImportDecision = {
+	rel_path: string,
+	resolution: DropConflictResolution,
+	expected_sha256?: Sha256Hex | null,
+};
+
+/**  Compact Stage 2 commit payload (`default_action` + sparse `overrides`, `< 52 KiB` for 500 items). */
+export type CommitDroppedImportRequest = {
+	batch_id: ImportBatchId,
+	session_id: SessionId,
+	scope_id: WorkspaceScopeId,
+	default_action?: DropConflictResolution | null,
+	overrides?: CommitDroppedImportDecision[],
+};
+
+export type CommitDroppedImportResult = {
+	batch_id: ImportBatchId,
+	imported_count?: number,
+	skipped_protected_count?: number,
+	skipped_symlink_count?: number,
+	conflict_aborted_paths?: string[],
+};
 
 /**  Target shape for View 2 AI one-sentence Describe-to-Assemble (`mod+G`). */
 export type ComposeDraftKind = "bot" | "group";
@@ -1081,6 +1108,8 @@ export type DoubaoTtsResourceId = "seed_tts30" | "seed_tts20" | "seed_tts10" | "
 /**  AI compose assembly draft identifier (`UuidV7`). */
 export type DraftId = string;
 
+export type DropConflictResolution = "keep_both" | "overwrite" | "skip";
+
 /**  Conflict state relative to Hexagon's current persisted configuration. */
 export type EcosystemDiffStatus = "new" | "conflict" | "already_exists";
 
@@ -1173,6 +1202,50 @@ export type FrameId = {
 	sequence: SafeU64,
 };
 
+export type GitBranchEntry = {
+	name: string,
+	is_current?: boolean,
+	is_remote?: boolean,
+	head_oid?: string | null,
+	upstream?: string | null,
+	ahead?: number,
+	behind?: number,
+	worktree_label?: string | null,
+};
+
+export type GitBranchSwitchResult = {
+	workspace_scope_id: WorkspaceScopeId,
+	branch_name: string,
+	head_oid?: string | null,
+	stash_ref?: string | null,
+};
+
+export type GitCommitDraft = {
+	workspace_scope_id: WorkspaceScopeId,
+	subject: string,
+	body?: string,
+	clusters?: GitCommitHunkCluster[],
+	diagnostics_passed?: boolean,
+	generated_at_ms?: SafeU64,
+};
+
+export type GitCommitEntry = {
+	oid: string,
+	short_oid: string,
+	subject: string,
+	author_name: string,
+	committed_at_ms: SafeU64,
+	parent_oids?: string[],
+};
+
+export type GitCommitHunkCluster = {
+	label: string,
+	rel_paths?: string[],
+	rationale?: string,
+};
+
+export type GitFileStatusKind = "modified" | "added" | "deleted" | "renamed" | "copied" | "unmerged" | "untracked" | "type_changed";
+
 /**  Deduplicated CI check run summary aligned with `hex_core::CheckRunSample`. */
 export type GitHubCheckRunSummary = {
 	run_id: SafeU64,
@@ -1236,6 +1309,41 @@ export type GitRemoteInfo = {
 	owner: string,
 	repo: string,
 	remote_name: string,
+};
+
+export type GitRepoState = "clean" | "merging" | "rebasing" | "cherry_picking" | "detached";
+
+export type GitStashEntry = {
+	index: number,
+	stash_ref: string,
+	message: string,
+	branch?: string | null,
+	created_at_ms?: SafeU64,
+};
+
+export type GitStashOp = { kind: "push"; message?: string | null; include_untracked?: boolean } | { kind: "pop"; index: number } | { kind: "apply"; index: number } | { kind: "drop"; index: number; host_approval_receipt_id?: ApprovalReceiptId | null };
+
+export type GitStatusEntry = {
+	rel_path: string,
+	orig_rel_path?: string | null,
+	staged?: GitFileStatusKind | null,
+	unstaged?: GitFileStatusKind | null,
+	untracked?: boolean,
+};
+
+export type GitSyncOp = { kind: "fetch" } | { kind: "pull"; rebase?: boolean } | { kind: "push"; force_with_lease?: boolean; set_upstream?: boolean };
+
+export type GitWorkingStatus = {
+	workspace_scope_id: WorkspaceScopeId,
+	branch?: string | null,
+	head_oid?: string | null,
+	upstream?: string | null,
+	ahead?: number,
+	behind?: number,
+	repo_state?: GitRepoState,
+	entries?: GitStatusEntry[],
+	truncated?: boolean,
+	observed_at_ms?: SafeU64,
 };
 
 /**  Multi-bot free-form collaboration container. */
@@ -1508,6 +1616,8 @@ export type ImagePoint = {
 	width: number | null,
 	height: number | null,
 };
+
+export type ImportBatchId = string;
 
 /**  Transparent install plan shown for explicit user confirmation before any install executes. */
 export type InstallGuidePlan = {
@@ -2088,10 +2198,17 @@ export type QueryRequest = { op: "protocol_info" } | { op: "list_bound_workspace
 /**  Reads incremental redacted logs (`max_bytes <= 16 KiB`) for a session-owned managed process (`P0-3`, `INV-ADE-10`). */
 { op: "read_managed_process_log"; session_id: SessionId; proc_id: ManagedProcessId; cursor: SafeU64; max_bytes?: number | null } | 
 /**  Lists loopback TCP listening ports owned by `session_id`'s managed process tree (`P0-3`, `INV-ADE-10`). */
-{ op: "list_managed_ports"; session_id: SessionId } | { op: "get_active_hiring_session" } | { op: "get_speech_config" };
+{ op: "list_managed_ports"; session_id: SessionId } | { op: "get_active_hiring_session" } | { op: "get_speech_config" } | { op: "get_git_working_status"; workspace_scope_id: WorkspaceScopeId } | { op: "get_git_working_diff"; workspace_scope_id: WorkspaceScopeId; rel_path: string; staged?: boolean } | { op: "list_git_branches"; workspace_scope_id: WorkspaceScopeId; limit?: number | null } | { op: "get_git_commit_log"; workspace_scope_id: WorkspaceScopeId; cursor?: string | null; limit?: number | null } | { op: "list_git_stashes"; workspace_scope_id: WorkspaceScopeId } | { op: "quick_open_files"; workspace_scope_id: WorkspaceScopeId; query: string; limit?: number | null; active_session_id?: SessionId | null } | { op: "search_workspace_code"; workspace_scope_id: WorkspaceScopeId; query: string; is_regex?: boolean; case_sensitive?: boolean; include_glob?: string | null; exclude_glob?: string | null; max_matches?: number | null } | { op: "get_workspace_diagnostics"; workspace_scope_id: WorkspaceScopeId } | { op: "inspect_workspace_entry_for_trash"; session_id: SessionId; scope_id: WorkspaceScopeId; rel_path: string };
 
 /**  Read-only `Query` channel responses paired 1:1 with [`QueryRequest`]. */
-export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot } | { op: "provider_preset_list"; revision: SafeU64; presets: ProviderPresetView[] } | { op: "service_list"; services: ServiceView[] } | { op: "service_detail"; service: ServiceView } | { op: "service_model_page"; page: ServiceModelPage } | { op: "agent_options"; options: BotAgentOptionsSnapshot } | { op: "quota_windows"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { op: "keep_awake"; state: KeepAwakeState } | { op: "backend_update_list"; updates: BackendUpdateInfo[] } | { op: "project_list"; projects: ProjectEntry[] } | { op: "connector_list"; connectors: ConnectorView[] } | { op: "look_around_suggestion_list"; suggestions: LookAroundSuggestion[] } | { op: "needs_you_list"; entries: NeedsYouEntry[] } | { op: "turn_diff"; diff: TurnDiffSnapshot } | { op: "workspace_files"; scope_id: WorkspaceScopeId; entries: WorkspaceFileEntry[] } | { op: "workspace_file_content"; file: WorkspaceFileContent } | { op: "attachment_preview_chunk"; preview_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "avatar_chunk"; avatar_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "app_settings"; settings: AppSettings } | { op: "group_task_list"; tasks: GroupTask[]; total_count: SafeU64; has_more: boolean } | { op: "group_task_detail"; task: GroupTask; comments: GroupTaskComment[]; has_more_comments: boolean } | { op: "history_search_results"; hits: HistorySearchHit[]; total_hits: SafeU64; has_more: boolean; elapsed_ms: SafeU64 } | { op: "session_markdown_chunk"; session_id: SessionId; suggested_filename: string; content_sha256: Sha256Hex; total_bytes: SafeU64; offset: SafeU64; markdown_chunk: string; next_offset?: SafeU64 | null; done: boolean } | { op: "workspace_context_policy"; policy: WorkspaceContextPolicySnapshot } | { op: "session_draft"; draft?: SessionDraft | null } | { op: "app_update_info"; info: AppUpdateAvailability } | { op: "ui_resume_state"; state: UiResumeState } | { op: "storage_summary"; summary: StorageSummary } | { op: "audit_log_page"; entries: AuditLogEntry[]; next_before_ms?: SafeU64 | null; has_more: boolean } | { op: "config_backup_exported"; backup: ConfigBackupExport } | { op: "config_backup_preview"; preview: ConfigImportPreview } | { op: "ecosystem_scan_result"; items: EcosystemImportItem[]; ai_conflict_hint?: string | null; scanned_at_ms: SafeU64 } | { op: "slash_command_catalog"; commands: SlashCommandEntry[] } | { op: "stt_model_list"; models: SttModelStatus[] } | { op: "active_run_list"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 } | { op: "workspace_git_remote"; workspace_scope_id: WorkspaceScopeId; remote?: GitRemoteInfo | null } | { op: "git_hub_failed_check_logs"; account_scope: ScmAccountScope; repository: string; run_id: SafeU64; log_excerpt: string; truncated: boolean; redacted: boolean; fetched_at_ms: SafeU64 } | { op: "workspace_file_chunk"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; rel_path: string; chunk_base64: string; offset_bytes: SafeU64; chunk_bytes: number; total_bytes: SafeU64; sha256: Sha256Hex; eof: boolean } | { op: "managed_process_list"; session_id: SessionId; processes: ManagedProcessSummary[]; max_per_session: number } | { op: "managed_process_log"; session_id: SessionId; proc_id: ManagedProcessId; cursor: SafeU64; next_cursor: SafeU64; dropped_bytes: SafeU64; log_chunk: string; redacted: boolean; eof: boolean } | { op: "managed_port_list"; session_id: SessionId; ports: ManagedPortSummary[]; scanned_at_ms: SafeU64 } | { op: "active_hiring_session"; session?: HiringSessionView | null } | { op: "speech_config"; config: SpeechConfigView };
+export type QueryResponse = { op: "protocol_info"; info: ProtocolVersionInfo; host: ExecutionHostId } | { op: "bound_workspaces"; workspaces: WorkspaceScope[] } | { op: "session_list"; sessions: SessionSummary[] } | { op: "session_loaded"; snapshot: CanonicalSessionSnapshot } | { op: "bot_list"; bots: Bot[] } | { op: "bot_detail"; bot: Bot } | { op: "group_list"; groups: Group[] } | { op: "group_detail"; group: Group } | { op: "fallback_chain_list"; chains: FallbackChain[] } | { op: "memory_list"; entries: MemoryEntry[] } | { op: "backend_list"; backends: AgentBackendStatus[] } | { op: "usage_report"; report: UsageReport } | { op: "usage_export"; export: UsageExportPayload } | { op: "cua_run"; run?: CuaRunSnapshot | null } | { op: "cua_global_snapshot"; snapshot: CuaGlobalSnapshot } | { op: "debug_log_status"; status: DebugLogStatus } | { op: "browser_frame_summary"; session_id: SessionId; state: BrowserSessionLifecycleState; frame?: BrowserFrameSummary | null } | { op: "browser_frame_chunk"; session_id: SessionId; sequence: SafeU64; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "browser_diagnostics"; diagnostics: BrowserDiagnosticsSnapshot } | { op: "worktree_list"; workspace_scope_id: WorkspaceScopeId; worktrees: WorktreeSummary[] } | { op: "git_hub_summary"; summary: GitHubSummaryPage } | { op: "mcp_server_list"; servers: McpServerSummary[] } | { op: "skill_catalog"; manifests: SkillManifestSummary[]; bindings: SkillBindingSummary[] } | { op: "upgrade_status"; status: UpgradeStatusSnapshot } | { op: "recovery_checkpoint_list"; queue: RecoveryQueueSnapshot } | { op: "provider_preset_list"; revision: SafeU64; presets: ProviderPresetView[] } | { op: "service_list"; services: ServiceView[] } | { op: "service_detail"; service: ServiceView } | { op: "service_model_page"; page: ServiceModelPage } | { op: "agent_options"; options: BotAgentOptionsSnapshot } | { op: "quota_windows"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { op: "keep_awake"; state: KeepAwakeState } | { op: "backend_update_list"; updates: BackendUpdateInfo[] } | { op: "project_list"; projects: ProjectEntry[] } | { op: "connector_list"; connectors: ConnectorView[] } | { op: "look_around_suggestion_list"; suggestions: LookAroundSuggestion[] } | { op: "needs_you_list"; entries: NeedsYouEntry[] } | { op: "turn_diff"; diff: TurnDiffSnapshot } | { op: "workspace_files"; scope_id: WorkspaceScopeId; entries: WorkspaceFileEntry[] } | { op: "workspace_file_content"; file: WorkspaceFileContent } | { op: "attachment_preview_chunk"; preview_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "avatar_chunk"; avatar_hash: Sha256Hex; mime_type: string; total_bytes: SafeU64; offset: SafeU64; data_base64: string; next_offset?: SafeU64 | null; done: boolean } | { op: "app_settings"; settings: AppSettings } | { op: "group_task_list"; tasks: GroupTask[]; total_count: SafeU64; has_more: boolean } | { op: "group_task_detail"; task: GroupTask; comments: GroupTaskComment[]; has_more_comments: boolean } | { op: "history_search_results"; hits: HistorySearchHit[]; total_hits: SafeU64; has_more: boolean; elapsed_ms: SafeU64 } | { op: "session_markdown_chunk"; session_id: SessionId; suggested_filename: string; content_sha256: Sha256Hex; total_bytes: SafeU64; offset: SafeU64; markdown_chunk: string; next_offset?: SafeU64 | null; done: boolean } | { op: "workspace_context_policy"; policy: WorkspaceContextPolicySnapshot } | { op: "session_draft"; draft?: SessionDraft | null } | { op: "app_update_info"; info: AppUpdateAvailability } | { op: "ui_resume_state"; state: UiResumeState } | { op: "storage_summary"; summary: StorageSummary } | { op: "audit_log_page"; entries: AuditLogEntry[]; next_before_ms?: SafeU64 | null; has_more: boolean } | { op: "config_backup_exported"; backup: ConfigBackupExport } | { op: "config_backup_preview"; preview: ConfigImportPreview } | { op: "ecosystem_scan_result"; items: EcosystemImportItem[]; ai_conflict_hint?: string | null; scanned_at_ms: SafeU64 } | { op: "slash_command_catalog"; commands: SlashCommandEntry[] } | { op: "stt_model_list"; models: SttModelStatus[] } | { op: "active_run_list"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 } | { op: "workspace_git_remote"; workspace_scope_id: WorkspaceScopeId; remote?: GitRemoteInfo | null } | { op: "git_hub_failed_check_logs"; account_scope: ScmAccountScope; repository: string; run_id: SafeU64; log_excerpt: string; truncated: boolean; redacted: boolean; fetched_at_ms: SafeU64 } | { op: "workspace_file_chunk"; session_id: SessionId; workspace_scope_id: WorkspaceScopeId; rel_path: string; chunk_base64: string; offset_bytes: SafeU64; chunk_bytes: number; total_bytes: SafeU64; sha256: Sha256Hex; eof: boolean } | { op: "managed_process_list"; session_id: SessionId; processes: ManagedProcessSummary[]; max_per_session: number } | { op: "managed_process_log"; session_id: SessionId; proc_id: ManagedProcessId; cursor: SafeU64; next_cursor: SafeU64; dropped_bytes: SafeU64; log_chunk: string; redacted: boolean; eof: boolean } | { op: "managed_port_list"; session_id: SessionId; ports: ManagedPortSummary[]; scanned_at_ms: SafeU64 } | { op: "active_hiring_session"; session?: HiringSessionView | null } | { op: "speech_config"; config: SpeechConfigView } | { op: "git_working_status"; status: GitWorkingStatus } | { op: "git_working_diff"; workspace_scope_id: WorkspaceScopeId; staged?: boolean; entry: DiffFileEntry; truncated?: boolean } | { op: "git_branch_list"; workspace_scope_id: WorkspaceScopeId; branches?: GitBranchEntry[]; truncated?: boolean } | { op: "git_commit_log"; workspace_scope_id: WorkspaceScopeId; commits?: GitCommitEntry[]; next_cursor?: string | null; has_more?: boolean } | { op: "git_stash_list"; workspace_scope_id: WorkspaceScopeId; stashes?: GitStashEntry[] } | { op: "quick_open_file_list"; workspace_scope_id: WorkspaceScopeId; hits?: QuickOpenFileHit[]; indexed_files?: number; elapsed_ms?: SafeU64 } | { op: "workspace_code_search_results"; workspace_scope_id: WorkspaceScopeId; matches?: WorkspaceCodeMatch[]; truncated?: boolean; elapsed_ms?: SafeU64 } | { op: "workspace_diagnostics"; snapshot: WorkspaceDiagnosticsSnapshot } | { op: "workspace_entry_trash_info"; scope_id: WorkspaceScopeId; info: TrashInspectResult };
+
+export type QuickOpenFileHit = {
+	rel_path: string,
+	score: number,
+	highlight_ranges?: TextHighlightRange[],
+	in_active_turn?: boolean,
+};
 
 /**  Enforcement level of a subscription quota window (only authoritative `HardStop` may block). */
 export type QuotaEnforcement = "informational" | "soft_warn" | "hard_stop";
@@ -2581,6 +2698,25 @@ export type SpendGuardrails = {
 	group_loop_breaker_enabled?: boolean,
 };
 
+export type StageDroppedImportResult = {
+	batch_id: ImportBatchId,
+	session_id: SessionId,
+	scope_id: WorkspaceScopeId,
+	target_rel_dir?: string,
+	auto_committed?: boolean,
+	imported_count?: number,
+	conflicts?: StagedDropConflict[],
+	skipped_protected_count?: number,
+	skipped_symlink_count?: number,
+	expires_at_ms?: SafeU64,
+};
+
+export type StagedDropConflict = {
+	rel_path: string,
+	expected_sha256: Sha256Hex,
+	is_dir?: boolean,
+};
+
 /**  Honest live-steering capability advertised per backend (`#[serde(default)]` -> `Unsupported`). */
 export type SteerCapability = 
 /**  Host-mediated DirectLlm tool loop injects steering cleanly at tool boundaries. */
@@ -2649,10 +2785,10 @@ export type StreamDeltaEvent = { kind: "turn_started"; session_id: SessionId; tu
 preview: string; timestamp_ms: SafeU64 };
 
 /**  Typed event payload pushed by the server on an active stream subscription. */
-export type StreamPayload = { channel: "session_delta"; delta: StreamDeltaEvent } | { channel: "compose_draft"; event: ComposeDraftStreamEvent } | { channel: "backend_updated"; backend: AgentBackendStatus } | { channel: "usage_micro_card"; tick: UsageMicroCardTick } | { channel: "cua_updated"; snapshot: CuaRunSnapshot } | { channel: "cua_global_status"; snapshot: CuaGlobalSnapshot } | { channel: "browser_status"; event: BrowserStatusEvent } | { channel: "pty_output"; event: PtyStreamEvent } | { channel: "service_changed"; event: ServiceChangedEvent } | { channel: "model_selection_resolved"; selection: ResolvedModelSelection; handoff?: HandoffCapsule | null } | { channel: "quota_windows_changed"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { channel: "keep_awake_changed"; state: KeepAwakeState } | { channel: "backend_update_progress"; event: BackendUpdateProgressEvent } | { channel: "group_task_changed"; event: GroupTaskChangedEvent } | { channel: "app_update_progress"; event: AppUpdateProgressEvent } | { channel: "stt_model_progress"; status: SttModelStatus } | { channel: "active_runs_changed"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 } | { channel: "hiring_event"; event: HiringStreamEvent };
+export type StreamPayload = { channel: "session_delta"; delta: StreamDeltaEvent } | { channel: "compose_draft"; event: ComposeDraftStreamEvent } | { channel: "backend_updated"; backend: AgentBackendStatus } | { channel: "usage_micro_card"; tick: UsageMicroCardTick } | { channel: "cua_updated"; snapshot: CuaRunSnapshot } | { channel: "cua_global_status"; snapshot: CuaGlobalSnapshot } | { channel: "browser_status"; event: BrowserStatusEvent } | { channel: "pty_output"; event: PtyStreamEvent } | { channel: "service_changed"; event: ServiceChangedEvent } | { channel: "model_selection_resolved"; selection: ResolvedModelSelection; handoff?: HandoffCapsule | null } | { channel: "quota_windows_changed"; backend_id?: BackendId | null; windows: QuotaWindow[]; observed_at_ms: SafeU64 } | { channel: "keep_awake_changed"; state: KeepAwakeState } | { channel: "backend_update_progress"; event: BackendUpdateProgressEvent } | { channel: "group_task_changed"; event: GroupTaskChangedEvent } | { channel: "app_update_progress"; event: AppUpdateProgressEvent } | { channel: "stt_model_progress"; status: SttModelStatus } | { channel: "active_runs_changed"; runs: ActiveRunEntry[]; snapshot_at_ms: SafeU64 } | { channel: "hiring_event"; event: HiringStreamEvent } | { channel: "workspace_diagnostics"; snapshot: WorkspaceDiagnosticsSnapshot };
 
 /**  Subscription topics for the `Stream` channel with incremental `since_seq` resume support. */
-export type StreamTopic = { kind: "session_timeline"; session_id: SessionId } | { kind: "compose_draft"; draft_id: DraftId } | { kind: "backend_status" } | { kind: "usage_micro_card" } | { kind: "cua_status"; session_id?: SessionId | null } | { kind: "cua_global_status" } | { kind: "browser_status"; session_id: SessionId } | { kind: "pty_output"; pty_session_id: PtySessionId } | { kind: "service_events" } | { kind: "model_selection"; session_id: SessionId } | { kind: "quota_windows"; backend_id?: BackendId | null } | { kind: "keep_awake" } | { kind: "backend_update"; plan_id: BackendUpdatePlanId } | { kind: "group_tasks"; group_id?: GroupId | null } | { kind: "app_update" } | { kind: "stt_model_download" } | { kind: "active_runs" } | { kind: "hiring"; hiring_id: HiringId };
+export type StreamTopic = { kind: "session_timeline"; session_id: SessionId } | { kind: "compose_draft"; draft_id: DraftId } | { kind: "backend_status" } | { kind: "usage_micro_card" } | { kind: "cua_status"; session_id?: SessionId | null } | { kind: "cua_global_status" } | { kind: "browser_status"; session_id: SessionId } | { kind: "pty_output"; pty_session_id: PtySessionId } | { kind: "service_events" } | { kind: "model_selection"; session_id: SessionId } | { kind: "quota_windows"; backend_id?: BackendId | null } | { kind: "keep_awake" } | { kind: "backend_update"; plan_id: BackendUpdatePlanId } | { kind: "group_tasks"; group_id?: GroupId | null } | { kind: "app_update" } | { kind: "stt_model_download" } | { kind: "active_runs" } | { kind: "hiring"; hiring_id: HiringId } | { kind: "workspace_diagnostics"; workspace_scope_id: WorkspaceScopeId };
 
 /**  Supported Speech-to-Text engine identifiers across local and cloud tracks. */
 export type SttEngineId = "sense_voice_small_local" | "whisper_large_v3_turbo_local" | "apple_speech_analyzer" | "groq_whisper_turbo" | "bailian_asr" | "open_ai_transcribe" | "doubao_asr";
@@ -2756,6 +2892,14 @@ export type ToolReceiptSummary = {
 	digest?: Sha256Hex | null,
 	affected_target?: string | null,
 	payload?: ToolReceiptPayload | null,
+};
+
+export type TrashInspectResult = {
+	rel_path: string,
+	is_dir?: boolean,
+	is_symlink?: boolean,
+	descendant_count?: number,
+	count_capped?: boolean,
 };
 
 export type TtsEngineId = "doubao_tts3" | "open_ai_tts" | "eleven_labs" | "apple_speech_synthesizer";
@@ -2969,6 +3113,14 @@ export type VoiceTranscriptionResult = {
 	latency_ms: SafeU64,
 };
 
+export type WorkspaceCodeMatch = {
+	rel_path: string,
+	line_number: number,
+	column_utf16: number,
+	line_text: string,
+	highlight_ranges?: TextHighlightRange[],
+};
+
 /**
  *  On-demand read-only snapshot of workspace instruction discovery and `.hexignore` privacy-shield
  *  enforcement returned by `QueryRequest::GetWorkspaceContextPolicy`.
@@ -2991,6 +3143,35 @@ export type WorkspaceDebugLogUsage = {
 	bytes: SafeU64,
 	file_count: number,
 };
+
+export type WorkspaceDiagSeverity = "error" | "warning" | "info" | "hint";
+
+export type WorkspaceDiagToolchain = "rust" | "type_script" | "js_ts_fast" | "python_fast" | "python_type" | "go" | "swift" | "other";
+
+export type WorkspaceDiagnosticEntry = {
+	rel_path: string,
+	line: number,
+	column: number,
+	end_line?: number | null,
+	end_column?: number | null,
+	severity?: WorkspaceDiagSeverity,
+	toolchain?: WorkspaceDiagToolchain,
+	code?: string | null,
+	message: string,
+};
+
+export type WorkspaceDiagnosticsSnapshot = {
+	workspace_scope_id: WorkspaceScopeId,
+	revision?: SafeU64,
+	diagnostics?: WorkspaceDiagnosticEntry[],
+	error_count?: number,
+	warning_count?: number,
+	truncated?: boolean,
+	root_cause_summary?: string | null,
+	updated_at_ms?: SafeU64,
+};
+
+export type WorkspaceEntryKind = "file" | "directory";
 
 /**
  *  Bounded UTF-8 file payload returned by `QueryRequest::ReadWorkspaceFile` (D29-8).

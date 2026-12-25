@@ -181,7 +181,19 @@ impl Kernel {
                     | C::SwapHiringCandidate { .. }
                     | C::RequestHiringPeerReview { .. }
                     | C::TranscribeVoice { .. }
-                    | C::TestSpeechRoute { .. },
+                    | C::TestSpeechRoute { .. }
+                    | C::StageGitPaths { .. }
+                    | C::UnstageGitPaths { .. }
+                    | C::ApplyGitHunkIndex { .. }
+                    | C::DiscardGitWorkingPaths { .. }
+                    | C::CreateGitCommit { .. }
+                    | C::RunGitStashOp { .. }
+                    | C::RunGitSyncOp { .. }
+                    | C::DraftGitCommitIntent { .. }
+                    | C::SwitchGitBranch { .. }
+                    | C::CreateGitBranch { .. }
+                    | C::CreateWorkspaceEntry { .. }
+                    | C::RenameWorkspaceEntry { .. },
                 ..
             } => Op::Run,
             ClientFrame::Command { .. } => Op::Write,
@@ -307,6 +319,26 @@ impl Kernel {
                         | C::ApplyEcosystemImport {
                             host_approval_receipt_id: Some(id),
                             ..
+                        }
+                        | C::DiscardGitWorkingPaths {
+                            host_approval_receipt_id: Some(id),
+                            ..
+                        }
+                        | C::RunGitStashOp {
+                            stash_op:
+                                GitStashOp::Drop {
+                                    host_approval_receipt_id: Some(id),
+                                    ..
+                                },
+                            ..
+                        }
+                        | C::CreateGitCommit {
+                            hook_approval_receipt_id: Some(id),
+                            ..
+                        }
+                        | C::RunGitSyncOp {
+                            host_approval_receipt_id: Some(id),
+                            ..
                         } => Some(id.clone()),
                         _ => None,
                     };
@@ -370,6 +402,7 @@ mod config_backup;
 pub(crate) mod context;
 pub mod drafts;
 mod ecosystem_import;
+mod git_ops;
 mod group_tasks;
 mod hiring;
 mod history_search;
@@ -382,6 +415,7 @@ mod storage;
 mod upgrade_ops;
 mod voice;
 mod workspace_policy;
+mod workspace_search;
 mod worktrees;
 pub(in crate::transport) use resources::install_default_ade_browser;
 pub use resources::{HostServices, HumanReview};
@@ -470,9 +504,18 @@ impl Kernel {
             Q::GetQuotaWindows { .. } | Q::GetKeepAwake | Q::CheckBackendUpdate { .. } => {
                 w3_runtime::query(self, s, q)
             }
-            Q::GetTurnDiff { .. } | Q::ListWorkspaceFiles { .. } | Q::ReadWorkspaceFile { .. } => {
-                w3_work::query(self, s, q)
-            }
+            Q::GetTurnDiff { .. }
+            | Q::ListWorkspaceFiles { .. }
+            | Q::ReadWorkspaceFile { .. }
+            | Q::InspectWorkspaceEntryForTrash { .. } => w3_work::query(self, s, q),
+            Q::GetGitWorkingStatus { .. }
+            | Q::GetGitWorkingDiff { .. }
+            | Q::ListGitBranches { .. }
+            | Q::GetGitCommitLog { .. }
+            | Q::ListGitStashes { .. } => git_ops::query(self, s, q),
+            Q::QuickOpenFiles { .. }
+            | Q::SearchWorkspaceCode { .. }
+            | Q::GetWorkspaceDiagnostics { .. } => workspace_search::query(self, s, q),
             Q::ReadWorkspaceFileChunk { .. } => w3_work::files::chunked_query(self, s, q),
             Q::ListManagedProcesses { .. }
             | Q::ReadManagedProcessLog { .. }
@@ -767,7 +810,19 @@ impl Kernel {
             | C::RevertTurnCheckpoint { .. }
             | C::RevertTurnHunk { .. }
             | C::CompactSessionContext { .. }
-            | C::WriteWorkspaceFile { .. } => return w3_work::command(self, s, c),
+            | C::WriteWorkspaceFile { .. }
+            | C::CreateWorkspaceEntry { .. }
+            | C::RenameWorkspaceEntry { .. } => return w3_work::command(self, s, c),
+            C::StageGitPaths { .. }
+            | C::UnstageGitPaths { .. }
+            | C::ApplyGitHunkIndex { .. }
+            | C::DiscardGitWorkingPaths { .. }
+            | C::CreateGitCommit { .. }
+            | C::RunGitStashOp { .. }
+            | C::RunGitSyncOp { .. }
+            | C::DraftGitCommitIntent { .. }
+            | C::SwitchGitBranch { .. }
+            | C::CreateGitBranch { .. } => return git_ops::command(self, s, c),
             C::AddProject { .. }
             | C::UpdateProject { .. }
             | C::RemoveProject { .. }
@@ -1104,6 +1159,10 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::RevertTurnHunk { session_id, .. }
                 | C::WatchGitHubPullRequest { session_id, .. }
                 | C::SaveSessionDraft { session_id, .. }
+                | C::SwitchGitBranch { session_id, .. }
+                | C::CreateGitBranch { session_id, .. }
+                | C::CreateWorkspaceEntry { session_id, .. }
+                | C::RenameWorkspaceEntry { session_id, .. }
                 | C::EmergencyStopCua {
                     session_id: Some(session_id),
                 },
@@ -1115,6 +1174,11 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::ListWorkspaceFiles { session_id, .. }
                 | Q::ReadWorkspaceFile { session_id, .. }
                 | Q::ReadWorkspaceFileChunk { session_id, .. }
+                | Q::InspectWorkspaceEntryForTrash { session_id, .. }
+                | Q::QuickOpenFiles {
+                    active_session_id: Some(session_id),
+                    ..
+                }
                 | Q::ListManagedProcesses { session_id }
                 | Q::ReadManagedProcessLog { session_id, .. }
                 | Q::ListManagedPorts { session_id }

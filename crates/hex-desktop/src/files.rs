@@ -34,6 +34,16 @@ mod mac {
             ) -> i32;
             #[unsafe(method(show:application:))]
             pub(super) fn show(file_url: &[u8; 4096], app_url: Option<&[u8; 4096]>) -> i32;
+            #[unsafe(method(trash:device:inode:parentDevice:parentInode:directory:symlink:))]
+            pub(super) fn trash(
+                path: &[u8; 4096],
+                dev: u64,
+                ino: u64,
+                parent_dev: u64,
+                parent_ino: u64,
+                dir: i32,
+                sym: i32,
+            ) -> i32;
         );
     }
 }
@@ -302,6 +312,7 @@ pub struct Target {
 #[derive(Serialize)]
 enum Request<'a> {
     ResolveWorkspaceTarget(&'a Target),
+    PrepareWorkspaceTrash(&'a Target),
 }
 #[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -314,6 +325,8 @@ struct Proof {
 #[derive(Deserialize)]
 enum Reply {
     WorkspaceTargetResolved(Proof),
+    WorkspaceTrashPrepared(hex_protocol::TrashProof),
+    Unsupported,
     Rejected,
 }
 
@@ -329,9 +342,88 @@ impl Resolver for Peer {
         link.park();
         match reply {
             Reply::WorkspaceTargetResolved(p) => Ok(p),
-            Reply::Rejected => Err(denied()),
+            Reply::Unsupported => Err(hex_protocol::ProtocolError::new(
+                hex_protocol::ErrorCode::Unsupported,
+                "Workspace target resolution unsupported",
+            )),
+            Reply::Rejected | Reply::WorkspaceTrashPrepared(_) => Err(denied()),
         }
     }
+}
+
+async fn prepare_trash(peer: &Peer, target: &Target) -> Result<hex_protocol::TrashProof> {
+    let mut link = peer.private_link().await?;
+    let reply = link
+        .private(&Request::PrepareWorkspaceTrash(target), &|| peer.live())
+        .await?;
+    link.park();
+    match reply {
+        Reply::WorkspaceTrashPrepared(proof) => Ok(proof),
+        Reply::Unsupported => Err(hex_protocol::ProtocolError::new(
+            hex_protocol::ErrorCode::Unsupported,
+            "Workspace trash preparation unsupported",
+        )),
+        Reply::Rejected | Reply::WorkspaceTargetResolved(_) => Err(denied()),
+    }
+}
+
+pub(crate) fn validate_trash_target(target: &Target) -> Result<()> {
+    if target.rel_path.is_empty()
+        || target.rel_path == "."
+        || !allowed(&target.rel_path, false)
+        || !crate::approval::v7(target.session_id.as_str())
+        || !matches!(target.scope_id.as_str().split_once('-'), Some(("dir" | "git", hash)) if pair::sha256_hex(hash))
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn trash_verified(proof: &hex_protocol::TrashProof) -> Result<()> {
+    if proof.is_dir && proof.is_symlink {
+        return Err(denied());
+    }
+    let path_buf = native::buffer(&proof.canonical_path).ok_or_else(denied)?;
+    let rc = mac::HexagonFiles::trash(
+        &path_buf,
+        proof.dev.get(),
+        proof.ino.get(),
+        proof.parent_dev.get(),
+        proof.parent_ino.get(),
+        i32::from(proof.is_dir),
+        i32::from(proof.is_symlink),
+    );
+    (rc == 1).then_some(()).ok_or_else(denied)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn trash_verified(_proof: &hex_protocol::TrashProof) -> Result<()> {
+    Err(hex_protocol::ProtocolError::new(
+        hex_protocol::ErrorCode::Unsupported,
+        "Native trash unsupported on this platform",
+    ))
+}
+
+pub async fn trash_target(view: WebviewWindow, page: u64, target: Target) -> Result<()> {
+    validate_trash_target(&target)?;
+    let state = view.state::<Desktop>();
+    if !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let _permit = state.selection.try_acquire().map_err(|_| busy())?;
+    let peer = state.host.current()?;
+    let epoch = native::epoch();
+    let proof = prepare_trash(&peer, &target).await?;
+    if !Path::new(&proof.canonical_path).ends_with(&target.rel_path)
+        || !workspace::valid_document(&view, &state, page)
+        || epoch == 0
+        || epoch != native::epoch()
+        || !peer.live()
+    {
+        return Err(denied());
+    }
+    blocking(move || trash_verified(&proof)).await?
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

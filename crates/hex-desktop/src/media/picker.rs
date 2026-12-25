@@ -32,6 +32,8 @@ mod mac {
             pub(super) fn paste(epoch: u64, data: &mut [u8; crate::media::IMAGE_BYTES]) -> i32;
             #[unsafe(method(clear))]
             pub(super) fn clear();
+            #[unsafe(method(takeHover:))]
+            pub(super) fn take_hover(slot: &mut [i32; 3]) -> i32;
         );
     }
 }
@@ -121,13 +123,202 @@ pub(super) fn clipboard(_: u64) -> Result<Vec<u8>> {
     Err(crate::unavailable())
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(tag = "zone", rename_all = "snake_case", deny_unknown_fields)]
-enum Landing {
+pub(crate) enum Landing {
     Workspace,
     Composer {
         session_id: Option<hex_protocol::SessionId>,
     },
+    IdeTree {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        target_rel_dir: String,
+    },
+}
+
+pub(crate) fn validate_ide_tree_landing(
+    session_id: &hex_protocol::SessionId,
+    scope_id: &hex_protocol::WorkspaceScopeId,
+    target_rel_dir: &str,
+) -> Result<()> {
+    if !crate::approval::v7(session_id.as_str())
+        || !matches!(
+            scope_id.as_str().split_once('-'),
+            Some(("dir" | "git", hash)) if crate::pair::sha256_hex(hash)
+        )
+    {
+        return Err(denied());
+    }
+    if target_rel_dir.is_empty() {
+        return Ok(());
+    }
+    if target_rel_dir.len() > 1024
+        || target_rel_dir.starts_with('/')
+        || target_rel_dir.ends_with('/')
+        || target_rel_dir.contains('\\')
+        || target_rel_dir.chars().any(char::is_control)
+        || !target_rel_dir.split('/').all(crate::files::safe)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+enum DropImportRequest {
+    StageDroppedImport {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        target_rel_dir: String,
+        source_paths: Vec<PathBuf>,
+    },
+    CommitDroppedImport {
+        batch_id: hex_protocol::ImportBatchId,
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        default_action: Option<hex_protocol::DropConflictResolution>,
+        overrides: Vec<hex_protocol::CommitDroppedImportDecision>,
+    },
+}
+
+#[derive(serde::Deserialize)]
+enum DropImportReply {
+    DroppedImportStaged(hex_protocol::StageDroppedImportResult),
+    DroppedImportCommitted(hex_protocol::CommitDroppedImportResult),
+    Unsupported,
+    Rejected,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CommitDroppedImportArgs {
+    #[serde(alias = "batch_id")]
+    pub batch_id: hex_protocol::ImportBatchId,
+    #[serde(alias = "session_id")]
+    pub session_id: hex_protocol::SessionId,
+    #[serde(alias = "scope_id")]
+    pub scope_id: hex_protocol::WorkspaceScopeId,
+    #[serde(default, alias = "default_action")]
+    pub default_action: Option<hex_protocol::DropConflictResolution>,
+    #[serde(default)]
+    pub overrides: Vec<hex_protocol::CommitDroppedImportDecision>,
+}
+
+pub(crate) fn validate_commit_dropped_import(args: &CommitDroppedImportArgs) -> Result<()> {
+    if !crate::v3::id(args.batch_id.as_str())
+        || args.batch_id.as_str().len() > 128
+        || !crate::approval::v7(args.session_id.as_str())
+        || !matches!(
+            args.scope_id.as_str().split_once('-'),
+            Some(("dir" | "git", hash)) if crate::pair::sha256_hex(hash)
+        )
+        || (args.default_action.is_none() && args.overrides.is_empty())
+        || args.overrides.len() > hex_protocol::MAX_DROP_IMPORT_FILES as usize
+    {
+        return Err(denied());
+    }
+    for d in &args.overrides {
+        if d.rel_path.is_empty()
+            || d.rel_path.len() > 1024
+            || d.rel_path.starts_with('/')
+            || d.rel_path.ends_with('/')
+            || d.rel_path.contains('\\')
+            || d.rel_path.chars().any(char::is_control)
+            || !d.rel_path.split('/').all(crate::files::safe)
+            || !d
+                .expected_sha256
+                .as_ref()
+                .is_none_or(|sha| crate::pair::sha256_hex(sha.as_str()))
+        {
+            return Err(denied());
+        }
+    }
+    let wire_req = DropImportRequest::CommitDroppedImport {
+        batch_id: args.batch_id.clone(),
+        session_id: args.session_id.clone(),
+        scope_id: args.scope_id.clone(),
+        default_action: args.default_action,
+        overrides: args.overrides.clone(),
+    };
+    let encoded = crate::wire::encode(&wire_req)?;
+    if encoded.len() > 52 * 1024 {
+        return Err(crate::invalid());
+    }
+    Ok(())
+}
+
+pub async fn commit_dropped_import(
+    view: tauri::WebviewWindow,
+    page: u64,
+    args: CommitDroppedImportArgs,
+) -> Result<hex_protocol::CommitDroppedImportResult> {
+    validate_commit_dropped_import(&args)?;
+    let state = view.state::<Desktop>();
+    if state.page() != page || !workspace::valid_document(&view, &state, page) {
+        return Err(denied());
+    }
+    let peer = state.host.current()?;
+    let mut link = peer.private_link().await?;
+    let reply = link
+        .private_with_timeout(
+            &DropImportRequest::CommitDroppedImport {
+                batch_id: args.batch_id,
+                session_id: args.session_id,
+                scope_id: args.scope_id,
+                default_action: args.default_action,
+                overrides: args.overrides,
+            },
+            &|| peer.live() && workspace::valid_document(&view, &state, page),
+            crate::links::DROP_COMMIT_LIMIT,
+        )
+        .await?;
+    link.park();
+    match reply {
+        DropImportReply::DroppedImportCommitted(res) => Ok(res),
+        DropImportReply::Unsupported => Err(hex_protocol::ProtocolError::new(
+            hex_protocol::ErrorCode::Unsupported,
+            "Dropped import commit unsupported",
+        )),
+        DropImportReply::Rejected | DropImportReply::DroppedImportStaged(_) => Err(denied()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn drain_hover_events(app: &AppHandle, state: &Desktop) {
+    let Some(view) = app.get_webview_window("main") else {
+        let mut slot = [0i32; 3];
+        while Picker::take_hover(&mut slot) == 1 {}
+        return;
+    };
+    let page = state.page();
+    let valid = workspace::valid_document(&view, state, page);
+    let audience = if valid {
+        state.listeners.audience(page, events::NATIVE_DRAG_HOVER).ok()
+    } else {
+        None
+    };
+    let mut slot = [0i32; 3];
+    while Picker::take_hover(&mut slot) == 1 {
+        let phase = match slot[0] {
+            1 => "enter",
+            2 => "over",
+            3 => "leave",
+            _ => continue,
+        };
+        if valid
+            && let Some(ref aud) = audience
+        {
+            let payload = events::NativeDragHoverEvent {
+                phase,
+                x: slot[1],
+                y: slot[2],
+            };
+            let _ = state
+                .listeners
+                .emit_held(&view, page, aud, &payload, None);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -163,6 +354,7 @@ pub fn drain(app: &AppHandle) {
     // Only gestures bracketed by ticks of the same authenticated Peer can run.
     thread_local! {static ARMED: std::cell::Cell<Weak<crate::wire::Peer>> = const { std::cell::Cell::new(Weak::new()) };}
     let state = app.state::<Desktop>();
+    drain_hover_events(app, &state);
     let peer = state.host.current().ok();
     let armed = ARMED.replace(peer.as_ref().map(Arc::downgrade).unwrap_or_default());
     if Picker::waiting() == 0 {
@@ -200,6 +392,13 @@ pub fn drain(app: &AppHandle) {
             const session_id=el.dataset.hexSessionId||null;
             return session_id?.length>36 ? null : {{zone,session_id}};
         }}
+        if(zone==='ide_tree'){{
+            const session_id=el.dataset.hexSessionId||'';
+            const scope_id=el.dataset.hexScopeId||'';
+            const target_rel_dir=el.dataset.hexTargetRelDir||'';
+            if(!session_id||session_id.length>36||!scope_id||scope_id.length>80||target_rel_dir.length>1024)return null;
+            return {{zone,session_id,scope_id,target_rel_dir}};
+        }}
         return zone==='workspace'?{{zone}}:null;
     }})()"#
     );
@@ -207,6 +406,9 @@ pub fn drain(app: &AppHandle) {
         return;
     };
     let Ok(items) = state.listeners.audience(page, events::ATTACHMENTS) else {
+        return;
+    };
+    let Ok(ide_drop) = state.listeners.audience(page, events::IDE_DROP_STAGED) else {
         return;
     };
     let (tx, rx) = tokio::sync::mpsc::channel(1);
@@ -288,6 +490,44 @@ pub fn drain(app: &AppHandle) {
                     let _ = state
                         .listeners
                         .emit_held(&view, page, &items, &batch, Some(source));
+                }
+            }
+            Landing::IdeTree {
+                session_id,
+                scope_id,
+                target_rel_dir,
+            } => {
+                // INV-V38-DROP-02: Drop `source` (DropSource) immediately after reading paths
+                // so NSPasteboard is NEVER held across conflict confirmation modals or UDS I/O.
+                drop(source);
+                if validate_ide_tree_landing(&session_id, &scope_id, &target_rel_dir).is_err() {
+                    return;
+                }
+                let Ok(mut link) = peer.private_link().await else {
+                    return;
+                };
+                let Ok(reply) = link
+                    .private_with_timeout(
+                        &DropImportRequest::StageDroppedImport {
+                            session_id,
+                            scope_id,
+                            target_rel_dir,
+                            source_paths: paths,
+                        },
+                        &live,
+                        crate::links::DROP_STAGE_LIMIT,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                link.park();
+                if let DropImportReply::DroppedImportStaged(staged) = reply
+                    && live()
+                {
+                    let _ = state
+                        .listeners
+                        .emit_held(&view, page, &ide_drop, &staged, None);
                 }
             }
             _ => {}

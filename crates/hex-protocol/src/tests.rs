@@ -8818,3 +8818,535 @@ fn d81_delete_speech_credential_wire_format_and_roundtrip() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn v38_git_ide_protocol_roundtrip_defaults_and_bounds() -> TestResult {
+    assert_eq!(PROTOCOL_VERSION, 1);
+
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e91");
+    let scope_id = WorkspaceScopeId::new(format!("git-{}", "a".repeat(64)));
+    let receipt_id = ApprovalReceiptId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e92");
+    let sha = Sha256Hex::new("b".repeat(64));
+    let ts = SafeU64::new(1_766_000_000_000)?;
+    let batch_id = ImportBatchId::new("01960c1a-7b2e-7a11-8f30-1a2b3c4d5e93");
+
+    // 1. Minimal legacy/default JSON deserialization (`#[serde(default)]` compatibility).
+    let minimal_status: GitWorkingStatus =
+        from_str(&format!(r#"{{"workspace_scope_id":"{}"}}"#, scope_id.as_str()))?;
+    assert_eq!(minimal_status.repo_state, GitRepoState::Clean);
+    assert!(minimal_status.entries.is_empty());
+    assert!(!minimal_status.truncated);
+
+    let minimal_diag: WorkspaceDiagnosticsSnapshot =
+        from_str(&format!(r#"{{"workspace_scope_id":"{}"}}"#, scope_id.as_str()))?;
+    assert_eq!(minimal_diag.revision, SafeU64::ZERO);
+    assert!(minimal_diag.diagnostics.is_empty());
+
+    let minimal_switch: CommandRequest = from_str(&format!(
+        r#"{{"op":"switch_git_branch","session_id":"{}","workspace_scope_id":"{}","branch_name":"main"}}"#,
+        session_id.as_str(),
+        scope_id.as_str()
+    ))?;
+    assert_eq!(
+        minimal_switch,
+        CommandRequest::SwitchGitBranch {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            branch_name: "main".to_owned(),
+            stash_dirty: false,
+        }
+    );
+
+    // 2. Queries + QueryResponses roundtrip (`< 48 KiB`).
+    let queries = [
+        QueryRequest::GetGitWorkingStatus {
+            workspace_scope_id: scope_id.clone(),
+        },
+        QueryRequest::GetGitWorkingDiff {
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/lib.rs".to_owned(),
+            staged: true,
+        },
+        QueryRequest::ListGitBranches {
+            workspace_scope_id: scope_id.clone(),
+            limit: Some(50),
+        },
+        QueryRequest::GetGitCommitLog {
+            workspace_scope_id: scope_id.clone(),
+            cursor: None,
+            limit: Some(25),
+        },
+        QueryRequest::ListGitStashes {
+            workspace_scope_id: scope_id.clone(),
+        },
+        QueryRequest::QuickOpenFiles {
+            workspace_scope_id: scope_id.clone(),
+            query: "lib.rs".to_owned(),
+            limit: Some(20),
+            active_session_id: Some(session_id.clone()),
+        },
+        QueryRequest::SearchWorkspaceCode {
+            workspace_scope_id: scope_id.clone(),
+            query: "fn main".to_owned(),
+            is_regex: false,
+            case_sensitive: true,
+            include_glob: Some("src/**".to_owned()),
+            exclude_glob: None,
+            max_matches: Some(100),
+        },
+        QueryRequest::GetWorkspaceDiagnostics {
+            workspace_scope_id: scope_id.clone(),
+        },
+        QueryRequest::InspectWorkspaceEntryForTrash {
+            session_id: session_id.clone(),
+            scope_id: scope_id.clone(),
+            rel_path: "src/old.rs".to_owned(),
+        },
+    ];
+    for q in &queries {
+        let wire = roundtrip(&ClientFrame::Query {
+            request_id: RequestId::new("req-v38-q"),
+            query: q.clone(),
+        })?;
+        assert!(wire.len() <= MAX_V38_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    let query_responses = [
+        QueryResponse::GitWorkingStatus {
+            status: GitWorkingStatus {
+                workspace_scope_id: scope_id.clone(),
+                branch: Some("main".to_owned()),
+                head_oid: Some("1234567890abcdef".to_owned()),
+                upstream: Some("origin/main".to_owned()),
+                ahead: 1,
+                behind: 0,
+                repo_state: GitRepoState::Clean,
+                entries: vec![GitStatusEntry {
+                    rel_path: "src/lib.rs".to_owned(),
+                    orig_rel_path: None,
+                    staged: Some(GitFileStatusKind::Modified),
+                    unstaged: None,
+                    untracked: false,
+                }],
+                truncated: false,
+                observed_at_ms: ts,
+            },
+        },
+        QueryResponse::GitWorkingDiff {
+            workspace_scope_id: scope_id.clone(),
+            staged: true,
+            entry: DiffFileEntry {
+                relative_path: "src/lib.rs".to_owned(),
+                added_lines: 2,
+                removed_lines: 1,
+                binary: false,
+                hunks: Vec::new(),
+                current_sha256: Some(sha.clone()),
+            },
+            truncated: false,
+        },
+        QueryResponse::GitBranchList {
+            workspace_scope_id: scope_id.clone(),
+            branches: vec![GitBranchEntry {
+                name: "main".to_owned(),
+                is_current: true,
+                is_remote: false,
+                head_oid: Some("1234567".to_owned()),
+                upstream: Some("origin/main".to_owned()),
+                ahead: 0,
+                behind: 0,
+                worktree_label: None,
+            }],
+            truncated: false,
+        },
+        QueryResponse::GitCommitLog {
+            workspace_scope_id: scope_id.clone(),
+            commits: vec![GitCommitEntry {
+                oid: "a".repeat(40),
+                short_oid: "aaaaaaa".to_owned(),
+                subject: "feat: initial".to_owned(),
+                author_name: "Dev".to_owned(),
+                committed_at_ms: ts,
+                parent_oids: Vec::new(),
+            }],
+            next_cursor: None,
+            has_more: false,
+        },
+        QueryResponse::GitStashList {
+            workspace_scope_id: scope_id.clone(),
+            stashes: vec![GitStashEntry {
+                index: 0,
+                stash_ref: "stash@{0}".to_owned(),
+                message: "hexagon-auto-stash".to_owned(),
+                branch: Some("main".to_owned()),
+                created_at_ms: ts,
+            }],
+        },
+        QueryResponse::QuickOpenFileList {
+            workspace_scope_id: scope_id.clone(),
+            hits: vec![QuickOpenFileHit {
+                rel_path: "src/lib.rs".to_owned(),
+                score: 95,
+                highlight_ranges: vec![TextHighlightRange {
+                    start_utf16: 4,
+                    end_utf16: 10,
+                }],
+                in_active_turn: true,
+            }],
+            indexed_files: 42,
+            elapsed_ms: SafeU64::from_u32(3),
+        },
+        QueryResponse::WorkspaceCodeSearchResults {
+            workspace_scope_id: scope_id.clone(),
+            matches: vec![WorkspaceCodeMatch {
+                rel_path: "src/main.rs".to_owned(),
+                line_number: 1,
+                column_utf16: 0,
+                line_text: "fn main() {}".to_owned(),
+                highlight_ranges: vec![TextHighlightRange {
+                    start_utf16: 0,
+                    end_utf16: 7,
+                }],
+            }],
+            truncated: false,
+            elapsed_ms: SafeU64::from_u32(12),
+        },
+        QueryResponse::WorkspaceDiagnostics {
+            snapshot: WorkspaceDiagnosticsSnapshot {
+                workspace_scope_id: scope_id.clone(),
+                revision: SafeU64::from_u32(1),
+                diagnostics: vec![WorkspaceDiagnosticEntry {
+                    rel_path: "src/lib.rs".to_owned(),
+                    line: 10,
+                    column: 5,
+                    end_line: Some(10),
+                    end_column: Some(12),
+                    severity: WorkspaceDiagSeverity::Error,
+                    toolchain: WorkspaceDiagToolchain::Rust,
+                    code: Some("E0308".to_owned()),
+                    message: "mismatched types".to_owned(),
+                }],
+                error_count: 1,
+                warning_count: 0,
+                truncated: false,
+                root_cause_summary: None,
+                updated_at_ms: ts,
+            },
+        },
+        QueryResponse::WorkspaceEntryTrashInfo {
+            scope_id: scope_id.clone(),
+            info: TrashInspectResult {
+                rel_path: "src/old.rs".to_owned(),
+                is_dir: false,
+                is_symlink: false,
+                descendant_count: 0,
+                count_capped: false,
+            },
+        },
+    ];
+    for qr in &query_responses {
+        let wire = roundtrip(&ServerFrame::QueryResult {
+            request_id: RequestId::new("req-v38-qr"),
+            result: qr.clone(),
+        })?;
+        assert!(wire.len() <= MAX_V38_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    // 3. Commands + CommandResponses roundtrip.
+    let commands = [
+        CommandRequest::StageGitPaths {
+            workspace_scope_id: scope_id.clone(),
+            rel_paths: vec!["src/lib.rs".to_owned()],
+        },
+        CommandRequest::UnstageGitPaths {
+            workspace_scope_id: scope_id.clone(),
+            rel_paths: vec!["src/lib.rs".to_owned()],
+        },
+        CommandRequest::ApplyGitHunkIndex {
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/lib.rs".to_owned(),
+            hunk_patch: "@@ -1,1 +1,1 @@\n-a\n+b\n".to_owned(),
+            reverse: false,
+            expected_file_sha256: sha.clone(),
+        },
+        CommandRequest::DiscardGitWorkingPaths {
+            workspace_scope_id: scope_id.clone(),
+            rel_paths: vec!["src/lib.rs".to_owned()],
+            include_untracked: false,
+            host_approval_receipt_id: Some(receipt_id.clone()),
+        },
+        CommandRequest::CreateGitCommit {
+            workspace_scope_id: scope_id.clone(),
+            message: "feat: add v3.8 protocol".to_owned(),
+            amend: false,
+            skip_hooks: false,
+            hook_approval_receipt_id: Some(receipt_id.clone()),
+        },
+        CommandRequest::RunGitStashOp {
+            workspace_scope_id: scope_id.clone(),
+            stash_op: GitStashOp::Push {
+                message: Some("wip".to_owned()),
+                include_untracked: true,
+            },
+        },
+        CommandRequest::RunGitStashOp {
+            workspace_scope_id: scope_id.clone(),
+            stash_op: GitStashOp::Drop {
+                index: 0,
+                host_approval_receipt_id: Some(receipt_id.clone()),
+            },
+        },
+        CommandRequest::RunGitSyncOp {
+            workspace_scope_id: scope_id.clone(),
+            sync_op: GitSyncOp::Push {
+                force_with_lease: true,
+                set_upstream: false,
+            },
+            host_approval_receipt_id: Some(receipt_id),
+        },
+        CommandRequest::DraftGitCommitIntent {
+            workspace_scope_id: scope_id.clone(),
+        },
+        CommandRequest::SwitchGitBranch {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            branch_name: "feature/v38".to_owned(),
+            stash_dirty: true,
+        },
+        CommandRequest::CreateGitBranch {
+            session_id: session_id.clone(),
+            workspace_scope_id: scope_id.clone(),
+            branch_name: "feature/new".to_owned(),
+            start_point: Some("main".to_owned()),
+            checkout: true,
+        },
+        CommandRequest::CreateWorkspaceEntry {
+            session_id: session_id.clone(),
+            scope_id: scope_id.clone(),
+            rel_path: "src/new.rs".to_owned(),
+            kind: WorkspaceEntryKind::File,
+        },
+        CommandRequest::RenameWorkspaceEntry {
+            session_id: session_id.clone(),
+            scope_id: scope_id.clone(),
+            from_rel_path: "src/new.rs".to_owned(),
+            to_rel_path: "src/renamed.rs".to_owned(),
+        },
+    ];
+    for c in &commands {
+        let wire = roundtrip(&ClientFrame::Command {
+            request_id: RequestId::new("req-v38-c"),
+            command: c.clone(),
+        })?;
+        assert!(wire.len() <= MAX_V38_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    let command_responses = [
+        CommandResponse::GitPathsStaged {
+            workspace_scope_id: scope_id.clone(),
+            affected_paths: vec!["src/lib.rs".to_owned()],
+        },
+        CommandResponse::GitPathsUnstaged {
+            workspace_scope_id: scope_id.clone(),
+            affected_paths: vec!["src/lib.rs".to_owned()],
+        },
+        CommandResponse::GitHunkIndexApplied {
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/lib.rs".to_owned(),
+            reverse: false,
+            new_file_sha256: sha.clone(),
+        },
+        CommandResponse::GitWorkingPathsDiscarded {
+            workspace_scope_id: scope_id.clone(),
+            discarded_paths: vec!["src/lib.rs".to_owned()],
+        },
+        CommandResponse::GitCommitCreated {
+            workspace_scope_id: scope_id.clone(),
+            commit: GitCommitEntry {
+                oid: "c".repeat(40),
+                short_oid: "ccccccc".to_owned(),
+                subject: "feat: add v3.8 protocol".to_owned(),
+                author_name: "Dev".to_owned(),
+                committed_at_ms: ts,
+                parent_oids: Vec::new(),
+            },
+        },
+        CommandResponse::GitStashOpCompleted {
+            workspace_scope_id: scope_id.clone(),
+            stash_ref: Some("stash@{0}".to_owned()),
+            remaining_count: 1,
+        },
+        CommandResponse::GitSyncOpCompleted {
+            workspace_scope_id: scope_id.clone(),
+            sync_op: GitSyncOp::Fetch,
+            summary: "Fetched origin".to_owned(),
+            completed_at_ms: ts,
+        },
+        CommandResponse::GitCommitIntentDrafted {
+            draft: GitCommitDraft {
+                workspace_scope_id: scope_id.clone(),
+                subject: "feat(v38): wire protocol".to_owned(),
+                body: String::new(),
+                clusters: vec![GitCommitHunkCluster {
+                    label: "protocol".to_owned(),
+                    rel_paths: vec!["crates/hex-protocol/src/v38_git_ide.rs".to_owned()],
+                    rationale: "Additive DTOs".to_owned(),
+                }],
+                diagnostics_passed: true,
+                generated_at_ms: ts,
+            },
+        },
+        CommandResponse::GitBranchSwitched {
+            result: GitBranchSwitchResult {
+                workspace_scope_id: scope_id.clone(),
+                branch_name: "feature/v38".to_owned(),
+                head_oid: Some("1234567".to_owned()),
+                stash_ref: Some("stash@{0}".to_owned()),
+            },
+        },
+        CommandResponse::GitBranchCreated {
+            workspace_scope_id: scope_id.clone(),
+            branch: GitBranchEntry {
+                name: "feature/new".to_owned(),
+                is_current: true,
+                is_remote: false,
+                head_oid: Some("1234567".to_owned()),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                worktree_label: None,
+            },
+            checked_out: true,
+        },
+        CommandResponse::WorkspaceEntryCreated {
+            scope_id: scope_id.clone(),
+            rel_path: "src/new.rs".to_owned(),
+            kind: WorkspaceEntryKind::File,
+        },
+        CommandResponse::WorkspaceEntryRenamed {
+            scope_id: scope_id.clone(),
+            from_rel_path: "src/new.rs".to_owned(),
+            to_rel_path: "src/renamed.rs".to_owned(),
+        },
+    ];
+    for cr in &command_responses {
+        let wire = roundtrip(&ServerFrame::CommandAck {
+            request_id: RequestId::new("req-v38-cr"),
+            result: cr.clone(),
+        })?;
+        assert!(wire.len() <= MAX_V38_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    // 4. StreamTopic::WorkspaceDiagnostics (Snapshot) + private TrashProof + Drop Import DTOs.
+    let diag_topic = StreamTopic::WorkspaceDiagnostics {
+        workspace_scope_id: scope_id.clone(),
+    };
+    assert_eq!(diag_topic.delivery_mode(), StreamDeliveryMode::Snapshot);
+    let _ = roundtrip(&ClientFrame::Subscribe {
+        subscription_id: SubscriptionId::new("sub-v38-diag"),
+        topic: diag_topic,
+        since_seq: None,
+    })?;
+    let _ = roundtrip(&ServerFrame::StreamEvent {
+        subscription_id: SubscriptionId::new("sub-v38-diag"),
+        daemon_instance_epoch: SafeU64::from_u32(1),
+        seq: SafeU64::from_u32(1),
+        payload: StreamPayload::WorkspaceDiagnostics {
+            snapshot: minimal_diag,
+        },
+    })?;
+
+    let _ = roundtrip(&TrashProof {
+        canonical_path: "/tmp/example/file.txt".to_owned(),
+        dev: SafeU64::from_u32(1),
+        ino: SafeU64::from_u32(2),
+        parent_dev: SafeU64::from_u32(1),
+        parent_ino: SafeU64::from_u32(3),
+        is_dir: false,
+        is_symlink: true,
+    })?;
+    let _ = roundtrip(&StageDroppedImportResult {
+        batch_id: batch_id.clone(),
+        session_id: session_id.clone(),
+        scope_id: scope_id.clone(),
+        target_rel_dir: "src".to_owned(),
+        auto_committed: false,
+        imported_count: 1,
+        conflicts: vec![StagedDropConflict {
+            rel_path: "src/a.txt".to_owned(),
+            expected_sha256: sha.clone(),
+            is_dir: false,
+        }],
+        skipped_protected_count: 1,
+        skipped_symlink_count: 1,
+        expires_at_ms: ts,
+    })?;
+    let decision = CommitDroppedImportDecision {
+        rel_path: "src/a.txt".to_owned(),
+        resolution: DropConflictResolution::KeepBoth,
+        expected_sha256: Some(sha),
+    };
+    let _ = roundtrip(&decision)?;
+    let _ = roundtrip(&CommitDroppedImportRequest {
+        batch_id: batch_id.clone(),
+        session_id,
+        scope_id,
+        default_action: Some(DropConflictResolution::Skip),
+        overrides: vec![decision],
+    })?;
+    let _ = roundtrip(&CommitDroppedImportResult {
+        batch_id,
+        imported_count: 2,
+        skipped_protected_count: 1,
+        skipped_symlink_count: 1,
+        conflict_aborted_paths: Vec::new(),
+    })?;
+
+    // 5. SafeU64 overflow rejection.
+    assert!(
+        from_str::<GitWorkingStatus>(
+            r#"{"workspace_scope_id":"git-1","observed_at_ms":9007199254740992}"#
+        )
+        .is_err()
+    );
+    assert!(
+        from_str::<TrashProof>(
+            r#"{"canonical_path":"/a","dev":9007199254740992,"ino":1,"parent_dev":1,"parent_ino":2}"#
+        )
+        .is_err()
+    );
+
+    // 6. TypeScript export contains all v3.8 renderer symbols, NEVER leaks TrashProof/canonical_path.
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.contains("export type TrashProof"),
+        "TrashProof carries canonical_path and MUST NOT enter renderer TS bindings"
+    );
+    for symbol in [
+        "export type GitWorkingStatus =",
+        "export type GitBranchSwitchResult =",
+        "export type QuickOpenFileHit =",
+        "export type WorkspaceCodeMatch =",
+        "export type WorkspaceDiagnosticsSnapshot =",
+        "export type WorkspaceEntryKind =",
+        "export type TrashInspectResult =",
+        "export type ImportBatchId = string;",
+        "export type DropConflictResolution =",
+        "export type StageDroppedImportResult =",
+        "export type CommitDroppedImportResult =",
+        r#"op: "switch_git_branch""#,
+        r#"op: "create_git_branch""#,
+        r#"op: "create_workspace_entry""#,
+        r#"op: "rename_workspace_entry""#,
+        r#"op: "inspect_workspace_entry_for_trash""#,
+        r#"kind: "workspace_diagnostics""#,
+        r#"channel: "workspace_diagnostics""#,
+    ] {
+        assert!(
+            ts_bindings.contains(symbol),
+            "generated TypeScript bindings missing v3.8 symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}

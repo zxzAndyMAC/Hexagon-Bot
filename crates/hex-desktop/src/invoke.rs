@@ -920,6 +920,30 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                         .await
                 })
             }
+            "trash_workspace_entry" => {
+                let target: files::Target = match invoke_args(body) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    files::trash_target(window, page, target).await
+                })
+            }
+            "commit_dropped_import" => {
+                let args: media::picker::CommitDroppedImportArgs = match invoke_args(body) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    media::picker::commit_dropped_import(window, page, args).await
+                })
+            }
             "hex_restart_daemon" => {
                 if empty(body).is_err() {
                     invoke.resolver.reject(denied());

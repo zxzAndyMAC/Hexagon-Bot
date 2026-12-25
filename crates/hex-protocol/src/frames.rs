@@ -52,7 +52,7 @@ use crate::scm_github::{
 };
 use crate::search_policy::{HistorySearchHit, WorkspaceContextPolicySnapshot};
 use crate::session::{
-    CanonicalSessionSnapshot, ContextUsage, DiffAnnotationRef, MessageAttachment,
+    CanonicalSessionSnapshot, ContextUsage, DiffAnnotationRef, DiffFileEntry, MessageAttachment,
     MidTurnSwitchPolicy, ProposedPlanCard, ReplyReference, ReplyTarget, SessionDraft,
     SessionPermissionMode, SessionSummary, SessionTarget, SteerDisposition, StreamDeltaEvent,
     ToolApprovalResolution, TurnDiffSnapshot, WorkspaceScope,
@@ -63,6 +63,11 @@ use crate::settings::{
 use crate::upgrade_recovery::{
     RecoveryCheckpointSummary, RecoveryHumanDecision, RecoveryQueueSnapshot,
     UpgradeSnapshotPrecheckSummary, UpgradeStatusSnapshot,
+};
+use crate::v38_git_ide::{
+    GitBranchEntry, GitBranchSwitchResult, GitCommitDraft, GitCommitEntry, GitStashEntry,
+    GitStashOp, GitSyncOp, GitWorkingStatus, QuickOpenFileHit, TrashInspectResult,
+    WorkspaceCodeMatch, WorkspaceDiagnosticsSnapshot, WorkspaceEntryKind,
 };
 use crate::w34_ops::{
     AppUpdateAvailability, AppUpdateProgressEvent, AuditLogEntry, AuditLogFilter,
@@ -406,6 +411,62 @@ pub enum QueryRequest {
     // Wave 3.5: AI virtual employee hiring & speech synthesis configuration (`10s` read bucket)
     GetActiveHiringSession,
     GetSpeechConfig,
+
+    // Demo v3.8 / ADE-CORE-P1A: Working-Tree Git, Quick Open, Workspace Search, Diagnostics, Trash Inspect
+    GetGitWorkingStatus {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    GetGitWorkingDiff {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        #[serde(default)]
+        staged: bool,
+    },
+    ListGitBranches {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    GetGitCommitLog {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ListGitStashes {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    QuickOpenFiles {
+        workspace_scope_id: WorkspaceScopeId,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_session_id: Option<SessionId>,
+    },
+    SearchWorkspaceCode {
+        workspace_scope_id: WorkspaceScopeId,
+        query: String,
+        #[serde(default)]
+        is_regex: bool,
+        #[serde(default)]
+        case_sensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_glob: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_matches: Option<u32>,
+    },
+    GetWorkspaceDiagnostics {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    InspectWorkspaceEntryForTrash {
+        session_id: SessionId,
+        scope_id: WorkspaceScopeId,
+        rel_path: String,
+    },
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -705,6 +766,65 @@ pub enum QueryResponse {
     },
     SpeechConfig {
         config: SpeechConfigView,
+    },
+
+    // Demo v3.8 / ADE-CORE-P1A Query Responses
+    GitWorkingStatus {
+        status: GitWorkingStatus,
+    },
+    GitWorkingDiff {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        staged: bool,
+        entry: DiffFileEntry,
+        #[serde(default)]
+        truncated: bool,
+    },
+    GitBranchList {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        branches: Vec<GitBranchEntry>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    GitCommitLog {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        commits: Vec<GitCommitEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default)]
+        has_more: bool,
+    },
+    GitStashList {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        stashes: Vec<GitStashEntry>,
+    },
+    QuickOpenFileList {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        hits: Vec<QuickOpenFileHit>,
+        #[serde(default)]
+        indexed_files: u32,
+        #[serde(default)]
+        elapsed_ms: SafeU64,
+    },
+    WorkspaceCodeSearchResults {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        matches: Vec<WorkspaceCodeMatch>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        elapsed_ms: SafeU64,
+    },
+    WorkspaceDiagnostics {
+        snapshot: WorkspaceDiagnosticsSnapshot,
+    },
+    WorkspaceEntryTrashInfo {
+        scope_id: WorkspaceScopeId,
+        info: TrashInspectResult,
     },
 }
 
@@ -1689,6 +1809,85 @@ pub enum CommandRequest {
     DeleteSpeechCredential {
         provider: SpeechCredentialProvider,
     },
+
+    // Demo v3.8 / ADE-CORE-P1A: Working-Tree Git & Directory Tree CRUD Commands
+    StageGitPaths {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_paths: Vec<String>,
+    },
+    UnstageGitPaths {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_paths: Vec<String>,
+    },
+    ApplyGitHunkIndex {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        hunk_patch: String,
+        #[serde(default)]
+        reverse: bool,
+        expected_file_sha256: Sha256Hex,
+    },
+    /// Destructively discards working-tree changes; daemon requires host-minted `Some(receipt)`.
+    DiscardGitWorkingPaths {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_paths: Vec<String>,
+        #[serde(default)]
+        include_untracked: bool,
+        #[serde(default)]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    CreateGitCommit {
+        workspace_scope_id: WorkspaceScopeId,
+        message: String,
+        #[serde(default)]
+        amend: bool,
+        #[serde(default)]
+        skip_hooks: bool,
+        #[serde(default)]
+        hook_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    RunGitStashOp {
+        workspace_scope_id: WorkspaceScopeId,
+        stash_op: GitStashOp,
+    },
+    RunGitSyncOp {
+        workspace_scope_id: WorkspaceScopeId,
+        sync_op: GitSyncOp,
+        #[serde(default)]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    DraftGitCommitIntent {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    /// Non-destructive branch switch (`INV-V38-GIT-01`: NEVER supports `--force`).
+    SwitchGitBranch {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        branch_name: String,
+        #[serde(default)]
+        stash_dirty: bool,
+    },
+    CreateGitBranch {
+        session_id: SessionId,
+        workspace_scope_id: WorkspaceScopeId,
+        branch_name: String,
+        #[serde(default)]
+        start_point: Option<String>,
+        #[serde(default)]
+        checkout: bool,
+    },
+    CreateWorkspaceEntry {
+        session_id: SessionId,
+        scope_id: WorkspaceScopeId,
+        rel_path: String,
+        kind: WorkspaceEntryKind,
+    },
+    RenameWorkspaceEntry {
+        session_id: SessionId,
+        scope_id: WorkspaceScopeId,
+        from_rel_path: String,
+        to_rel_path: String,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -2217,6 +2416,71 @@ pub enum CommandResponse {
     SpeechCredentialDeleted {
         config: SpeechConfigView,
     },
+
+    // Demo v3.8 / ADE-CORE-P1A Command Responses
+    GitPathsStaged {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        affected_paths: Vec<String>,
+    },
+    GitPathsUnstaged {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        affected_paths: Vec<String>,
+    },
+    GitHunkIndexApplied {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        #[serde(default)]
+        reverse: bool,
+        new_file_sha256: Sha256Hex,
+    },
+    GitWorkingPathsDiscarded {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        discarded_paths: Vec<String>,
+    },
+    GitCommitCreated {
+        workspace_scope_id: WorkspaceScopeId,
+        commit: GitCommitEntry,
+    },
+    GitStashOpCompleted {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stash_ref: Option<String>,
+        #[serde(default)]
+        remaining_count: u32,
+    },
+    GitSyncOpCompleted {
+        workspace_scope_id: WorkspaceScopeId,
+        sync_op: GitSyncOp,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        completed_at_ms: SafeU64,
+    },
+    GitCommitIntentDrafted {
+        draft: GitCommitDraft,
+    },
+    GitBranchSwitched {
+        result: GitBranchSwitchResult,
+    },
+    GitBranchCreated {
+        workspace_scope_id: WorkspaceScopeId,
+        branch: GitBranchEntry,
+        #[serde(default)]
+        checked_out: bool,
+    },
+    WorkspaceEntryCreated {
+        scope_id: WorkspaceScopeId,
+        rel_path: String,
+        kind: WorkspaceEntryKind,
+    },
+    WorkspaceEntryRenamed {
+        scope_id: WorkspaceScopeId,
+        from_rel_path: String,
+        to_rel_path: String,
+    },
 }
 
 /// Delivery semantics for a [`StreamTopic`], preventing silent frame drops on desync.
@@ -2277,6 +2541,9 @@ pub enum StreamTopic {
     Hiring {
         hiring_id: HiringId,
     },
+    WorkspaceDiagnostics {
+        workspace_scope_id: WorkspaceScopeId,
+    },
 }
 
 impl StreamTopic {
@@ -2302,7 +2569,8 @@ impl StreamTopic {
             | Self::KeepAwake
             | Self::AppUpdate
             | Self::SttModelDownload
-            | Self::ActiveRuns => StreamDeliveryMode::Snapshot,
+            | Self::ActiveRuns
+            | Self::WorkspaceDiagnostics { .. } => StreamDeliveryMode::Snapshot,
         }
     }
 }
@@ -2368,6 +2636,9 @@ pub enum StreamPayload {
     },
     HiringEvent {
         event: HiringStreamEvent,
+    },
+    WorkspaceDiagnostics {
+        snapshot: WorkspaceDiagnosticsSnapshot,
     },
 }
 

@@ -81,7 +81,7 @@ pub(super) fn check_write_path(
     check_shield(shield, path, false)
 }
 
-fn open(parent: &File, name: &str, flags: OFlag) -> Result<File> {
+pub(super) fn open(parent: &File, name: &str, flags: OFlag) -> Result<File> {
     openat(
         parent,
         name,
@@ -755,7 +755,7 @@ fn acquire_workspace_lease_slot(key: &str) -> Result<WorkspaceWriteLeaseGuard> {
     Ok(WorkspaceWriteLeaseGuard { _guard: guard })
 }
 
-fn sync_dir_best_effort(dir: &File) -> Result<()> {
+pub(super) fn sync_dir_best_effort(dir: &File) -> Result<()> {
     match dir.sync_all() {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(()),
@@ -819,7 +819,7 @@ fn read_optional_file_pinned(
     }
 }
 
-fn check_ancestors_shield(shield: &hex_core::PrivacyShield, rel_path: &str) -> Result<()> {
+pub(super) fn check_ancestors_shield(shield: &hex_core::PrivacyShield, rel_path: &str) -> Result<()> {
     if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
         return Err(Error::Denied);
     }
@@ -836,7 +836,7 @@ fn check_ancestors_shield(shield: &hex_core::PrivacyShield, rel_path: &str) -> R
     Ok(())
 }
 
-fn is_protected_patch_path(rel_path: &str) -> bool {
+pub(super) fn is_protected_patch_path(rel_path: &str) -> bool {
     rel_path
         .split('/')
         .any(|seg| seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".hexignore"))

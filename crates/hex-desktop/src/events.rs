@@ -16,8 +16,17 @@ pub const NAVIGATE: &str = "hex://navigate";
 pub const BOUND: &str = "hex://workspace-bound";
 pub const VOICE_LEVEL: &str = "hex://voice-level";
 pub const VOICE_TTS_STATE: &str = "hex://voice-tts-state";
+pub const NATIVE_DRAG_HOVER: &str = "hex://native-drag-hover";
+pub const IDE_DROP_STAGED: &str = "hex://ide-drop-staged";
 pub(crate) const BACKEND_LOGIN_OUTPUT: &str = "hex://backend-login-output";
 pub(crate) const BACKEND_LOGIN_EXIT: &str = "hex://backend-login-exit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NativeDragHoverEvent {
+    pub phase: &'static str,
+    pub x: i32,
+    pub y: i32,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BackendLoginOutputEvent {
@@ -367,6 +376,8 @@ pub(crate) fn allowed(event: &str, target: &EventTarget) -> bool {
             | MEDIA_START
             | VOICE_LEVEL
             | VOICE_TTS_STATE
+            | NATIVE_DRAG_HOVER
+            | IDE_DROP_STAGED
             | BACKEND_LOGIN_OUTPUT
             | BACKEND_LOGIN_EXIT
     ) && (target == &EventTarget::Any

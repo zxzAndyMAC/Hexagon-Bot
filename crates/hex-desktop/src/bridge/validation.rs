@@ -59,7 +59,26 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         // ADE-P0 (P0-8, INV-ADE-02): CreateGitHubPullRequest ALWAYS requires a host-minted
         // human approval receipt via `hex_native_command`; renderer callers must never bypass
         // native confirmation or forge `host_approval_receipt_id`.
-        | CreateGitHubPullRequest { .. } => Err(crate::denied()),
+        | CreateGitHubPullRequest { .. }
+        // Demo v3.8 / P1-1: Destructive Git discards, stash drops, pushes, and forged hook/host
+        // approval receipts are strictly forbidden from unreviewed renderer commands.
+        | DiscardGitWorkingPaths { .. }
+        | RunGitStashOp {
+            stash_op: hex_protocol::GitStashOp::Drop { .. },
+            ..
+        }
+        | CreateGitCommit {
+            hook_approval_receipt_id: Some(_),
+            ..
+        }
+        | RunGitSyncOp {
+            sync_op: hex_protocol::GitSyncOp::Push { .. },
+            ..
+        }
+        | RunGitSyncOp {
+            host_approval_receipt_id: Some(_),
+            ..
+        } => Err(crate::denied()),
         _ => wire_command(command),
     }
 }
@@ -882,6 +901,147 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         C::CancelVoiceSynthesis { session_id, .. } => valid_bounded_id(session_id)
             .then_some(())
             .ok_or_else(invalid),
+        C::StageGitPaths {
+            workspace_scope_id,
+            rel_paths,
+        }
+        | C::UnstageGitPaths {
+            workspace_scope_id,
+            rel_paths,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && !rel_paths.is_empty()
+            && rel_paths.len() <= hex_protocol::MAX_GIT_BATCH_PATHS
+            && rel_paths.iter().all(|p| valid_safe_rel_path(p)))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ApplyGitHunkIndex {
+            workspace_scope_id,
+            rel_path,
+            hunk_patch,
+            expected_file_sha256,
+            ..
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && valid_safe_rel_path(rel_path)
+            && !hunk_patch.trim().is_empty()
+            && hunk_patch.len() <= hex_protocol::MAX_V38_RESPONSE_PAYLOAD_BYTES
+            && crate::pair::sha256_hex(expected_file_sha256.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DiscardGitWorkingPaths {
+            workspace_scope_id,
+            rel_paths,
+            host_approval_receipt_id,
+            ..
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && !rel_paths.is_empty()
+            && rel_paths.len() <= hex_protocol::MAX_GIT_BATCH_PATHS
+            && rel_paths.iter().all(|p| valid_safe_rel_path(p))
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CreateGitCommit {
+            workspace_scope_id,
+            message,
+            hook_approval_receipt_id,
+            ..
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && !message.trim().is_empty()
+            && crate::workspace::source_safe_text(message, 16_384)
+            && hook_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RunGitStashOp {
+            workspace_scope_id,
+            stash_op,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && match stash_op {
+                hex_protocol::GitStashOp::Push { message, .. } => message.as_deref().is_none_or(|m| {
+                    !m.trim().is_empty()
+                        && m.len() <= 256
+                        && !m.chars().any(char::is_control)
+                        && crate::workspace::source_safe_text(m, 256)
+                }),
+                hex_protocol::GitStashOp::Pop { .. } | hex_protocol::GitStashOp::Apply { .. } => {
+                    true
+                }
+                hex_protocol::GitStashOp::Drop {
+                    host_approval_receipt_id,
+                    ..
+                } => host_approval_receipt_id
+                    .as_ref()
+                    .is_none_or(|r| valid_bounded_id(r.as_str())),
+            })
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RunGitSyncOp {
+            workspace_scope_id,
+            host_approval_receipt_id,
+            ..
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DraftGitCommitIntent { workspace_scope_id } => {
+            valid_bounded_id(workspace_scope_id.as_str())
+                .then_some(())
+                .ok_or_else(invalid)
+        }
+        C::SwitchGitBranch {
+            session_id,
+            workspace_scope_id,
+            branch_name,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(workspace_scope_id.as_str())
+            && crate::workspace::branch(branch_name))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CreateGitBranch {
+            session_id,
+            workspace_scope_id,
+            branch_name,
+            start_point,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(workspace_scope_id.as_str())
+            && crate::workspace::branch(branch_name)
+            && start_point.as_deref().is_none_or(|sp| {
+                !sp.is_empty()
+                    && sp.len() <= 256
+                    && !sp.starts_with('-')
+                    && !sp.chars().any(char::is_control)
+                    && crate::workspace::branch(sp)
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CreateWorkspaceEntry {
+            session_id,
+            scope_id,
+            rel_path,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(scope_id.as_str())
+            && valid_safe_rel_path(rel_path))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RenameWorkspaceEntry {
+            session_id,
+            scope_id,
+            from_rel_path,
+            to_rel_path,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(scope_id.as_str())
+            && valid_safe_rel_path(from_rel_path)
+            && valid_safe_rel_path(to_rel_path)
+            && from_rel_path != to_rel_path)
+        .then_some(())
+        .ok_or_else(invalid),
     }
 }
 
@@ -1156,6 +1316,116 @@ impl Lane {
                         || !max_bytes.is_none_or(|n| {
                             (1..=hex_protocol::MAX_MANAGED_PROCESS_LOG_READ_BYTES).contains(&n)
                         })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetGitWorkingStatus { workspace_scope_id }
+                | Q::ListGitStashes { workspace_scope_id }
+                | Q::GetWorkspaceDiagnostics { workspace_scope_id } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetGitWorkingDiff {
+                    workspace_scope_id,
+                    rel_path,
+                    ..
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || !valid_safe_rel_path(rel_path)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListGitBranches {
+                    workspace_scope_id,
+                    limit,
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || !limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_GIT_BRANCH_LIST_LIMIT).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetGitCommitLog {
+                    workspace_scope_id,
+                    cursor,
+                    limit,
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || !cursor
+                            .as_deref()
+                            .is_none_or(|c| !c.is_empty() && c.len() <= 64 && !c.chars().any(char::is_control))
+                        || !limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_GIT_COMMIT_LOG_LIMIT).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::QuickOpenFiles {
+                    workspace_scope_id,
+                    query,
+                    limit,
+                    active_session_id,
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || query.chars().count() > hex_protocol::MAX_QUICK_OPEN_QUERY_CHARS
+                        || query.chars().any(char::is_control)
+                        || !limit
+                            .is_none_or(|n| (1..=hex_protocol::MAX_QUICK_OPEN_LIMIT).contains(&n))
+                        || !active_session_id
+                            .as_ref()
+                            .is_none_or(|s| crate::approval::v7(s.as_str()))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::SearchWorkspaceCode {
+                    workspace_scope_id,
+                    query,
+                    include_glob,
+                    exclude_glob,
+                    max_matches,
+                    ..
+                } => {
+                    let valid_glob = |g: &str| {
+                        !g.trim().is_empty()
+                            && g.len() <= 256
+                            && !g.chars().any(char::is_control)
+                            && !g.contains("..")
+                    };
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || query.is_empty()
+                        || query.chars().count() > 256
+                        || query.chars().any(char::is_control)
+                        || !include_glob.as_deref().is_none_or(valid_glob)
+                        || !exclude_glob.as_deref().is_none_or(valid_glob)
+                        || !max_matches.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_CODE_SEARCH_MATCHES).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::InspectWorkspaceEntryForTrash {
+                    session_id,
+                    scope_id,
+                    rel_path,
+                } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !valid_bounded_id(scope_id.as_str())
+                        || !valid_safe_rel_path(rel_path)
                     {
                         return Err(invalid());
                     }
