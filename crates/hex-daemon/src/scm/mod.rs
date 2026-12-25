@@ -167,6 +167,7 @@ pub(crate) struct Registry {
     state: WorktreeLeaseMutex<State>,
     checkout: CheckoutMutex<()>,
     pub(crate) admission: std::sync::RwLock<()>,
+    cat_file_pool: cat_file_pool::CatFileBatchPool,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -180,7 +181,20 @@ impl Default for Registry {
                 active: ActiveTurnGuard::new(),
             }),
             checkout: CheckoutMutex::new(()),
+            cat_file_pool: cat_file_pool::CatFileBatchPool::default(),
         }
+    }
+}
+impl Registry {
+    pub(crate) fn cat_file_pool(&self) -> &cat_file_pool::CatFileBatchPool {
+        &self.cat_file_pool
+    }
+    pub(crate) fn acquire_leases(
+        &self,
+        targets: &[hex_core::scm_worktree::WorktreeLeaseTarget],
+        include_checkout: bool,
+    ) -> Result<lease_order::ScmLeaseGuard<'_>> {
+        lease_order::acquire_multi_root_leases(self, targets, include_checkout)
     }
 }
 pub(crate) enum ManagedChild {
@@ -843,3 +857,1069 @@ pub use shadow_checkpoint::{
     ShadowPostTurnCapture, ShadowPreTurnCapture,
 };
 pub use shadow_diff::ParsedFileDiff;
+pub mod branch_ops;
+pub mod cat_file_pool;
+pub mod lease_order;
+pub mod working_tree;
+pub(crate) mod wt_guard;
+pub(crate) use hooks::audit_wt_git_config;
+pub use wt_guard::validate_wt_rel_path;
+
+pub(crate) const WT_HARDENED_ARGS: [&str; 24] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.autocrlf=false",
+    "-c",
+    "core.symlinks=false",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "gc.auto=0",
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.fd.allow=never",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
+];
+
+pub(crate) struct GitOut {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) success: bool,
+    pub(crate) stdout_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHookScope {
+    Commit,
+    Push,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedHookBundle {
+    pub inventory: hex_core::autonomy_hooks::HookInventory,
+    pub combined_digest: String,
+    pub git_hooks: Vec<(String, Vec<u8>)>,
+    pub custom_hooks: Vec<(String, Vec<u8>)>,
+}
+
+impl VerifiedHookBundle {
+    #[must_use]
+    pub fn has_hooks(&self) -> bool {
+        !self.git_hooks.is_empty() || !self.custom_hooks.is_empty()
+    }
+}
+
+pub(crate) fn reap_pgid(child: &mut std::process::Child, group: nix::unistd::Pid) {
+    use nix::{
+        errno::Errno,
+        sys::signal::{Signal, killpg},
+    };
+    let _ = killpg(group, Signal::SIGKILL);
+    let _ = child.kill();
+    let _ = child.wait();
+    let until = std::time::Instant::now() + Duration::from_millis(200);
+    while killpg(group, None) != Err(Errno::ESRCH) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) struct GitExecSpec<'a> {
+    pub(crate) repo: &'a Path,
+    pub(crate) cfg: &'a [String],
+    pub(crate) env: &'a std::collections::BTreeMap<String, String>,
+    pub(crate) home: Option<&'a Path>,
+    pub(crate) args: &'a [&'a str],
+    pub(crate) stdin_payload: Option<&'a [u8]>,
+    pub(crate) timeout: Duration,
+    pub(crate) fallback_identity: bool,
+}
+
+pub(crate) fn run_git_bounded(
+    repo: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOut> {
+    hooks::audit_wt_git_config(repo)?;
+    let cfg: Vec<String> = WT_HARDENED_ARGS
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| pair[1].to_owned())
+        .collect();
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+    env.insert("LC_ALL".to_owned(), "C".to_owned());
+    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash"));
+    run_git_exec(&GitExecSpec {
+        repo,
+        cfg: &cfg,
+        env: &env,
+        home: None,
+        args,
+        stdin_payload: stdin,
+        timeout,
+        fallback_identity,
+    })
+}
+
+pub(crate) fn run_git_env_bounded(
+    repo: &Path,
+    cfg: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    home: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOut> {
+    hooks::audit_wt_git_config(repo)?;
+    let fallback_identity = matches!(args.first(), Some(&"commit" | &"stash"));
+    run_git_exec(&GitExecSpec {
+        repo,
+        cfg,
+        env,
+        home: Some(home),
+        args,
+        stdin_payload: stdin,
+        timeout,
+        fallback_identity,
+    })
+}
+
+pub(crate) fn run_git_exec(spec: &GitExecSpec<'_>) -> Result<GitOut> {
+    let GitExecSpec {
+        repo,
+        cfg,
+        env,
+        home,
+        args,
+        stdin_payload,
+        timeout,
+        fallback_identity,
+    } = *spec;
+    use nix::{
+        errno::Errno,
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+        unistd::{Pid, getpgid},
+    };
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsFd, unix::process::CommandExt},
+        time::Instant,
+    };
+
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .current_dir(repo);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    if let Some(h) = home {
+        cmd.env("HOME", h);
+    }
+    if fallback_identity {
+        let has_name = command(repo)
+            .args(["config", "--local", "--get", "user.name"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+        let has_email = command(repo)
+            .args(["config", "--local", "--get", "user.email"])
+            .output()
+            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+        if !has_name {
+            cmd.env("GIT_AUTHOR_NAME", "Hexagon")
+                .env("GIT_COMMITTER_NAME", "Hexagon");
+        }
+        if !has_email {
+            cmd.env("GIT_AUTHOR_EMAIL", "local@hexagon.local")
+                .env("GIT_COMMITTER_EMAIL", "local@hexagon.local");
+        }
+    }
+    for kv in cfg {
+        cmd.arg("-c").arg(kv);
+    }
+    cmd.args(args)
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let group = Pid::from_raw(child.id() as i32);
+    if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
+        reap_pgid(&mut child, group);
+        return Err(Error::Denied);
+    }
+    if let Some(payload) = stdin_payload
+        && let Some(mut pipe) = child.stdin.take()
+        && pipe.write_all(payload).is_err()
+    {
+        reap_pgid(&mut child, group);
+        return Err(Error::Io(std::io::Error::other("git stdin write failed")));
+    }
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let mut stdout_truncated = false;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 8192];
+    const MAX_OUT: usize = 4 * 1024 * 1024;
+    const MAX_ERR: usize = 64 * 1024;
+
+    while out_pipe.is_some() || err_pipe.is_some() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            reap_pgid(&mut child, group);
+            return Err(Error::Timeout);
+        }
+        let ms = (rem.as_nanos().div_ceil(1_000_000).min(50) as u16).max(1);
+        let ready = match (&out_pipe, &err_pipe) {
+            (Some(o), Some(e)) => {
+                let mut fds = [
+                    PollFd::new(o.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(e.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (fds[0].revents(), fds[1].revents()),
+                }
+            }
+            (Some(o), None) => {
+                let mut fds = [PollFd::new(o.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (fds[0].revents(), None),
+                }
+            }
+            (None, Some(e)) => {
+                let mut fds = [PollFd::new(e.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fds, PollTimeout::from(ms)) {
+                    Err(Errno::EINTR) | Ok(0) => continue,
+                    Err(_) => break,
+                    Ok(_) => (None, fds[0].revents()),
+                }
+            }
+            (None, None) => break,
+        };
+        if let (Some(rev), Some(p)) = (ready.0, out_pipe.as_mut()) {
+            if rev.contains(PollFlags::POLLIN) {
+                match p.read(&mut buf) {
+                    Ok(0) => out_pipe = None,
+                    Ok(n) => {
+                        let room = MAX_OUT.saturating_sub(stdout.len());
+                        if n > room {
+                            stdout_truncated = true;
+                        }
+                        stdout.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => out_pipe = None,
+                }
+            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            {
+                out_pipe = None;
+            }
+        }
+        if let (Some(rev), Some(p)) = (ready.1, err_pipe.as_mut()) {
+            if rev.contains(PollFlags::POLLIN) {
+                match p.read(&mut buf) {
+                    Ok(0) => err_pipe = None,
+                    Ok(n) => {
+                        let room = MAX_ERR.saturating_sub(stderr.len());
+                        stderr.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => err_pipe = None,
+                }
+            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            {
+                err_pipe = None;
+            }
+        }
+    }
+    drop(out_pipe);
+    drop(err_pipe);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            reap_pgid(&mut child, group);
+            return Ok(GitOut {
+                stdout,
+                stderr,
+                success: status.success(),
+                stdout_truncated,
+            });
+        }
+        if Instant::now() >= deadline {
+            reap_pgid(&mut child, group);
+            return Err(Error::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub fn scan_git_hooks(
+    repo: &Path,
+    common_dir: &Path,
+    scope: GitHookScope,
+) -> Result<VerifiedHookBundle> {
+    use hex_core::{
+        autonomy_hooks::{
+            FileIdentity, HookGateDecision, HookInventory, HookKind, HookSnapshot, PushHookGate,
+        },
+        sha256,
+    };
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    let audited = hooks::audit_wt_git_config(repo)?;
+    let mut dirs = audited.hook_dirs;
+    dirs.push(common_dir.join("hooks"));
+    let names: &[(&str, HookKind)] = match scope {
+        GitHookScope::Commit => &[
+            ("pre-commit", HookKind::CustomConfigHook),
+            ("commit-msg", HookKind::CustomConfigHook),
+        ],
+        GitHookScope::Push => &[
+            ("pre-push", HookKind::PrePush),
+            ("reference-transaction", HookKind::ReferenceTransaction),
+        ],
+    };
+    let snap_file = |p: &Path,
+                     kind: HookKind,
+                     label: String|
+     -> Result<Option<(HookSnapshot, Vec<u8>, bool)>> {
+        let meta = match p.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !meta.is_file() || p.canonicalize()? != p {
+            return Err(Error::Denied);
+        }
+        let file = fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(p)?;
+        let opened = file.metadata()?;
+        if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) || !opened.is_file() {
+            return Err(Error::Denied);
+        }
+        let mut bytes = Vec::new();
+        file.take(1_048_577).read_to_end(&mut bytes)?;
+        if bytes.len() > 1_048_576 {
+            return Err(Error::Invalid);
+        }
+        let exec = (opened.mode() & 0o111) != 0;
+        Ok(Some((
+            HookSnapshot {
+                kind,
+                relative_label: label,
+                identity: FileIdentity {
+                    device_id: meta.dev(),
+                    inode: meta.ino(),
+                    sha256: sha256(&bytes),
+                },
+                preview_summary: String::new(),
+            },
+            bytes,
+            exec,
+        )))
+    };
+    let (mut snapshots, mut git_hooks) = (Vec::new(), Vec::new());
+    dirs.sort();
+    dirs.dedup();
+    for (idx, dir) in dirs.iter().enumerate() {
+        match dir.symlink_metadata() {
+            Ok(m) if m.is_dir() && dir.canonicalize()? == *dir => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return Err(Error::Denied),
+        }
+        for &(name, kind) in names {
+            if let Some((snap, bytes, exec)) =
+                snap_file(&dir.join(name), kind, format!("{idx}/{name}"))?
+                && exec
+            {
+                snapshots.push(snap);
+                if !git_hooks.iter().any(|(n, _)| n == name) {
+                    git_hooks.push((name.to_owned(), bytes));
+                }
+            }
+        }
+    }
+    let inventory = HookInventory::new(snapshots).map_err(|_| Error::Denied)?;
+    let combined_digest = match PushHookGate::evaluate_inventory(&inventory, true) {
+        HookGateDecision::PendingHumanApproval { combined_digest } => combined_digest.to_hex(),
+        HookGateDecision::RunWithHooksDisabled { .. } => "none".to_owned(),
+    };
+    Ok(VerifiedHookBundle {
+        inventory,
+        combined_digest,
+        git_hooks,
+        custom_hooks: Vec::new(),
+    })
+}
+
+pub(crate) fn sanitize_source_text(
+    redactor: &hex_core::SecretRedactor,
+    raw: &str,
+    max_len: usize,
+) -> String {
+    let safe = if redactor.inspect(raw).is_ok() {
+        raw.to_owned()
+    } else {
+        redactor.redact_for_diagnostic(raw)
+    };
+    safe.chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .take(max_len)
+        .collect()
+}
+
+pub(crate) fn parse_commit_records(raw: &[u8]) -> Result<Vec<hex_protocol::GitCommitEntry>> {
+    let red = hex_core::SecretRedactor::new();
+    let mut out = Vec::new();
+    for rec in String::from_utf8_lossy(raw).split('\x1e') {
+        let p: Vec<&str> = rec.trim_matches(['\n', '\r']).split('\x1f').collect();
+        if p.len() < 6 || p[0].is_empty() {
+            continue;
+        }
+        let secs = p[4].parse::<u64>().unwrap_or(0);
+        out.push(hex_protocol::GitCommitEntry {
+            oid: p[0].to_owned(),
+            short_oid: p[1].to_owned(),
+            subject: sanitize_source_text(&red, p[2], 4_000),
+            author_name: sanitize_source_text(&red, p[3], 256),
+            committed_at_ms: hex_protocol::SafeU64::new(secs.saturating_mul(1_000))
+                .map_err(|_| Error::Invalid)?,
+            parent_oids: p[5].split_whitespace().map(str::to_owned).collect(),
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn build_deterministic_commit_draft(
+    status: &hex_protocol::GitWorkingStatus,
+    generated_at_ms: hex_protocol::SafeU64,
+) -> hex_protocol::GitCommitDraft {
+    let staged: Vec<&hex_protocol::GitStatusEntry> = status
+        .entries
+        .iter()
+        .filter(|e| e.staged.is_some())
+        .collect();
+    let mut by_dir: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for e in &staged {
+        let group = e
+            .rel_path
+            .split_once('/')
+            .map_or("root", |(d, _)| d)
+            .to_owned();
+        by_dir.entry(group).or_default().push(e.rel_path.clone());
+    }
+    let clusters = by_dir
+        .into_iter()
+        .take(16)
+        .map(|(label, rel_paths)| hex_protocol::GitCommitHunkCluster {
+            rationale: format!("{} staged file(s) under {label}", rel_paths.len()),
+            label,
+            rel_paths,
+        })
+        .collect();
+    let subject = match staged.len() {
+        0 => "chore: working tree clean".to_owned(),
+        1 => format!("chore: update {}", staged[0].rel_path),
+        n => format!("chore: update {n} staged files"),
+    };
+    let body_raw = staged
+        .iter()
+        .take(20)
+        .map(|e| format!("- {}", e.rel_path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let red = hex_core::SecretRedactor::new();
+    hex_protocol::GitCommitDraft {
+        workspace_scope_id: status.workspace_scope_id.clone(),
+        subject: sanitize_source_text(&red, &subject, 256),
+        body: sanitize_source_text(&red, &body_raw, 4_096),
+        clusters,
+        diagnostics_passed: true,
+        generated_at_ms,
+    }
+}
+
+pub(crate) fn synth_untracked_diff(
+    repo: &Path,
+    rel_path: &str,
+) -> Result<hex_protocol::DiffFileEntry> {
+    let bytes = wt_guard::read_rel_file_nofollow_bounded(
+        repo,
+        rel_path,
+        cat_file_pool::MAX_CAT_FILE_BLOB_BYTES,
+    )?;
+    let digest = Some(hex_protocol::Sha256Hex::new(
+        hex_core::sha256(&bytes).to_hex(),
+    ));
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        return Ok(hex_protocol::DiffFileEntry {
+            relative_path: rel_path.to_owned(),
+            added_lines: 0,
+            removed_lines: 0,
+            binary: true,
+            hunks: Vec::new(),
+            current_sha256: digest,
+        });
+    }
+    let lines: Vec<hex_protocol::DiffLine> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .enumerate()
+        .map(|(i, l)| hex_protocol::DiffLine {
+            kind: hex_protocol::DiffLineKind::Added,
+            old_line: None,
+            new_line: Some((i + 1) as u32),
+            text: l.to_owned(),
+        })
+        .collect();
+    let n = lines.len() as u32;
+    let hunks = if n > 0 {
+        vec![hex_protocol::DiffHunk {
+            hunk_id: format!("wt:{rel_path}:0"),
+            header: format!("@@ -0,0 +1,{n} @@"),
+            lines,
+        }]
+    } else {
+        Vec::new()
+    };
+    Ok(hex_protocol::DiffFileEntry {
+        relative_path: rel_path.to_owned(),
+        added_lines: n,
+        removed_lines: 0,
+        binary: false,
+        hunks,
+        current_sha256: digest,
+    })
+}
+
+pub(crate) fn poll_read_fd(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut Vec<u8>,
+    dl: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<usize> {
+    use nix::{
+        errno::Errno,
+        poll::{PollFd, PollFlags, PollTimeout, poll},
+    };
+    use std::{io::Read, os::fd::AsFd, sync::atomic::Ordering, time::Instant};
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Error::Stopped);
+        }
+        let rem = dl.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let ms = (rem.as_nanos().div_ceil(1_000_000).min(50) as u16).max(1);
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(ms)) {
+            Err(Errno::EINTR) | Ok(0) => continue,
+            Err(_) => return Err(Error::Io(std::io::Error::other("poll failed"))),
+            Ok(_) => {}
+        }
+        let rev = fds[0].revents().ok_or(Error::Eof)?;
+        if rev.contains(PollFlags::POLLIN) {
+            let mut tmp = [0u8; 8192];
+            match stdout.read(&mut tmp) {
+                Ok(0) => return Err(Error::Eof),
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
+            return Err(Error::Eof);
+        }
+    }
+}
+
+pub(crate) fn parse_porcelain_entry<'a>(
+    rec: &str,
+    iter: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<hex_protocol::GitStatusEntry> {
+    use hex_protocol::{GitFileStatusKind as K, GitStatusEntry};
+    let map = |ch| match ch {
+        'M' => Some(K::Modified),
+        'A' => Some(K::Added),
+        'D' => Some(K::Deleted),
+        'R' => Some(K::Renamed),
+        'C' => Some(K::Copied),
+        'T' => Some(K::TypeChanged),
+        'U' => Some(K::Unmerged),
+        _ => None,
+    };
+    let xy_entry = |xy: &str, rel: &str, orig: Option<String>| {
+        let mut c = xy.chars();
+        GitStatusEntry {
+            rel_path: rel.to_owned(),
+            orig_rel_path: orig,
+            staged: c.next().and_then(map),
+            unstaged: c.next().and_then(map),
+            untracked: false,
+        }
+    };
+    if let Some(rel) = rec.strip_prefix("? ") {
+        return Some(GitStatusEntry {
+            rel_path: rel.to_owned(),
+            orig_rel_path: None,
+            staged: None,
+            unstaged: Some(K::Untracked),
+            untracked: true,
+        });
+    }
+    if let Some(rest) = rec.strip_prefix("1 ") {
+        let mut f = rest.splitn(8, ' ');
+        return Some(xy_entry(f.next()?, f.nth(6)?, None));
+    }
+    if let Some(rest) = rec.strip_prefix("2 ") {
+        let mut f = rest.splitn(9, ' ');
+        let (xy, rel) = (f.next()?, f.nth(7)?);
+        let orig = iter.next().map(|b| String::from_utf8_lossy(b).into_owned());
+        return Some(xy_entry(xy, rel, orig));
+    }
+    let rel = rec.strip_prefix("u ")?.splitn(10, ' ').nth(9)?;
+    Some(GitStatusEntry {
+        rel_path: rel.to_owned(),
+        orig_rel_path: None,
+        staged: Some(K::Unmerged),
+        unstaged: Some(K::Unmerged),
+        untracked: false,
+    })
+}
+
+pub(crate) fn bound_diff_entry(entry: &mut hex_protocol::DiffFileEntry, max_bytes: usize) -> bool {
+    let fits =
+        |e: &hex_protocol::DiffFileEntry| serde_json::to_vec(e).is_ok_and(|v| v.len() <= max_bytes);
+    if fits(entry) {
+        return false;
+    }
+    let (mut lo, mut hi) = (0usize, entry.hunks.len());
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let probe = hex_protocol::DiffFileEntry {
+            relative_path: entry.relative_path.clone(),
+            added_lines: entry.added_lines,
+            removed_lines: entry.removed_lines,
+            binary: entry.binary,
+            hunks: entry.hunks[..mid].to_vec(),
+            current_sha256: entry.current_sha256.clone(),
+        };
+        if fits(&probe) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo < entry.hunks.len() {
+        let mut partial = entry.hunks[lo].clone();
+        entry.hunks.truncate(lo);
+        let (mut l_lo, mut l_hi) = (0usize, partial.lines.len());
+        while l_lo < l_hi {
+            let mid = l_lo + (l_hi - l_lo).div_ceil(2);
+            let mut probe = entry.clone();
+            let mut hunk = partial.clone();
+            hunk.lines.truncate(mid);
+            probe.hunks.push(hunk);
+            if fits(&probe) {
+                l_lo = mid;
+            } else {
+                l_hi = mid - 1;
+            }
+        }
+        if l_lo > 0 {
+            partial.lines.truncate(l_lo);
+            entry.hunks.push(partial);
+        }
+    }
+    true
+}
+
+pub(crate) fn read_pipe_line(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    max_len: usize,
+    dl: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String> {
+    let mut line = Vec::with_capacity(128);
+    loop {
+        let avail = &buf[*pos..];
+        if let Some(i) = avail.iter().position(|&b| b == b'\n') {
+            if line.len() + i > max_len {
+                return Err(Error::Invalid);
+            }
+            line.extend_from_slice(&avail[..i]);
+            *pos += i + 1;
+            return String::from_utf8(line).map_err(|_| Error::Invalid);
+        }
+        if line.len() + avail.len() > max_len {
+            return Err(Error::Invalid);
+        }
+        line.extend_from_slice(avail);
+        *pos = buf.len();
+        buf.clear();
+        *pos = 0;
+        poll_read_fd(stdout, buf, dl, cancel)?;
+    }
+}
+
+pub(crate) fn read_pipe_exact(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut Vec<u8>,
+    pos: &mut usize,
+    len: usize,
+    dl: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let avail = &buf[*pos..];
+        if avail.is_empty() {
+            buf.clear();
+            *pos = 0;
+            poll_read_fd(stdout, buf, dl, cancel)?;
+        } else {
+            let n = avail.len().min(len - out.len());
+            out.extend_from_slice(&avail[..n]);
+            *pos += n;
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn detect_repo_state(gd: &Path, detached: bool) -> hex_protocol::GitRepoState {
+    use hex_protocol::GitRepoState as S;
+    if gd.join("MERGE_HEAD").exists() {
+        S::Merging
+    } else if gd.join("rebase-merge").exists() || gd.join("rebase-apply").exists() {
+        S::Rebasing
+    } else if gd.join("CHERRY_PICK_HEAD").exists() {
+        S::CherryPicking
+    } else if detached {
+        S::Detached
+    } else {
+        S::Clean
+    }
+}
+
+pub(crate) fn parse_stash_records(raw: &[u8]) -> Result<Vec<hex_protocol::GitStashEntry>> {
+    let red = hex_core::SecretRedactor::new();
+    let mut stashes = Vec::new();
+    for rec in String::from_utf8_lossy(raw).split('\x1e') {
+        let p: Vec<&str> = rec.trim_matches(['\n', '\r']).split('\x1f').collect();
+        let idx = p
+            .first()
+            .and_then(|s| s.strip_prefix("stash@{"))
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|n| n.parse::<u32>().ok());
+        let (Some(idx), true) = (idx, p.len() >= 3) else {
+            continue;
+        };
+        let br = p[1]
+            .strip_prefix("WIP on ")
+            .or_else(|| p[1].strip_prefix("On "))
+            .and_then(|s| s.split(':').next())
+            .map(str::to_owned);
+        let ms = p[2].parse::<u64>().unwrap_or(0).saturating_mul(1_000);
+        stashes.push(hex_protocol::GitStashEntry {
+            index: idx,
+            stash_ref: format!("stash@{{{idx}}}"),
+            message: sanitize_source_text(&red, p[1], 1_024),
+            branch: br,
+            created_at_ms: hex_protocol::SafeU64::new(ms).map_err(|_| Error::Invalid)?,
+        });
+    }
+    Ok(stashes)
+}
+
+pub(crate) fn spawn_cat_file_child(
+    common_dir: &Path,
+    flag: &str,
+) -> Result<(
+    std::process::Child,
+    nix::unistd::Pid,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+)> {
+    use nix::unistd::{Pid, getpgid};
+    use std::os::unix::process::CommandExt;
+    const ENV: [(&str, &str); 5] = [
+        ("PATH", "/usr/bin:/bin"),
+        ("LC_ALL", "C"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ];
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.env_clear()
+        .envs(ENV)
+        .args(WT_HARDENED_ARGS)
+        .arg("--git-dir")
+        .arg(common_dir)
+        .args(["cat-file", flag])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn()?;
+    let group = Pid::from_raw(child.id() as i32);
+    if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
+        reap_pgid(&mut child, group);
+        return Err(Error::Denied);
+    }
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        reap_pgid(&mut child, group);
+        return Err(Error::Invalid);
+    };
+    Ok((child, group, stdin, stdout))
+}
+
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<fs::File> {
+    use nix::{
+        fcntl::{OFlag, openat},
+        sys::stat::Mode,
+    };
+    let fl = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut dir = fs::File::open("/")?;
+    for part in path.strip_prefix("/").map_err(|_| Error::Denied)?.iter() {
+        let name = part.to_str().ok_or(Error::Denied)?;
+        dir = fs::File::from(openat(&dir, name, fl, Mode::empty()).map_err(|_| Error::Denied)?);
+    }
+    Ok(dir)
+}
+
+pub(crate) fn resolve_git_dir(repo: &Path) -> Result<PathBuf> {
+    let out = run_git_bounded(
+        repo,
+        &["rev-parse", "--absolute-git-dir"],
+        None,
+        Duration::from_secs(15),
+    )?;
+    if !out.success {
+        return Err(Error::Denied);
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+pub(crate) fn git_nul_list(repo: &Path, prefix: &[&str], paths: &[String]) -> Result<Vec<String>> {
+    let mut args = prefix.to_vec();
+    args.extend(paths.iter().map(String::as_str));
+    let out = run_git_bounded(repo, &args, None, Duration::from_secs(15))?;
+    if !out.success || out.stdout_truncated {
+        return Err(Error::Denied);
+    }
+    Ok(out
+        .stdout
+        .split(|&x| x == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
+}
+
+pub(crate) fn exec_git_mutation(
+    repo: &Path,
+    scope_id: hex_protocol::WorkspaceScopeId,
+    shield: &hex_core::PrivacyShield,
+    c: hex_protocol::CommandRequest,
+    hooks: Option<&VerifiedHookBundle>,
+    busy: bool,
+    now_ms: hex_protocol::SafeU64,
+) -> Result<hex_protocol::CommandResponse> {
+    use hex_protocol::{CommandRequest as C, CommandResponse as A};
+    Ok(match c {
+        C::StageGitPaths { rel_paths, .. } => A::GitPathsStaged {
+            workspace_scope_id: scope_id,
+            affected_paths: working_tree::stage_paths(repo, &rel_paths, shield)?,
+        },
+        C::UnstageGitPaths { rel_paths, .. } => A::GitPathsUnstaged {
+            workspace_scope_id: scope_id,
+            affected_paths: working_tree::unstage_paths(repo, &rel_paths, shield)?,
+        },
+        C::ApplyGitHunkIndex {
+            rel_path,
+            hunk_patch,
+            reverse,
+            expected_file_sha256,
+            ..
+        } => {
+            let new_file_sha256 = working_tree::apply_hunk_index(
+                repo,
+                &rel_path,
+                &hunk_patch,
+                reverse,
+                &expected_file_sha256,
+                shield,
+            )?;
+            A::GitHunkIndexApplied {
+                workspace_scope_id: scope_id,
+                rel_path,
+                reverse,
+                new_file_sha256,
+            }
+        }
+        C::DiscardGitWorkingPaths {
+            rel_paths,
+            include_untracked,
+            ..
+        } => A::GitWorkingPathsDiscarded {
+            workspace_scope_id: scope_id,
+            discarded_paths: working_tree::discard_working_paths(
+                repo,
+                &rel_paths,
+                include_untracked,
+                shield,
+            )?,
+        },
+        C::CreateGitCommit {
+            message,
+            amend,
+            skip_hooks,
+            ..
+        } => A::GitCommitCreated {
+            workspace_scope_id: scope_id,
+            commit: working_tree::create_commit(repo, &message, amend, skip_hooks, hooks, shield)?,
+        },
+        C::RunGitStashOp { stash_op, .. } => {
+            let (stash_ref, remaining_count) = branch_ops::run_stash_op(repo, &stash_op)?;
+            A::GitStashOpCompleted {
+                workspace_scope_id: scope_id,
+                stash_ref,
+                remaining_count,
+            }
+        }
+        C::RunGitSyncOp { sync_op, .. } => A::GitSyncOpCompleted {
+            workspace_scope_id: scope_id,
+            sync_op,
+            summary: working_tree::run_sync_op(repo, sync_op, hooks)?,
+            completed_at_ms: now_ms,
+        },
+        C::SwitchGitBranch {
+            branch_name,
+            stash_dirty,
+            ..
+        } => A::GitBranchSwitched {
+            result: branch_ops::switch_branch(
+                repo,
+                scope_id,
+                &branch_name,
+                stash_dirty,
+                busy,
+                false,
+            )?,
+        },
+        C::CreateGitBranch {
+            branch_name,
+            start_point,
+            checkout,
+            ..
+        } => A::GitBranchCreated {
+            workspace_scope_id: scope_id,
+            branch: branch_ops::create_branch(
+                repo,
+                &branch_name,
+                start_point.as_deref(),
+                checkout,
+                busy,
+            )?,
+            checked_out: checkout,
+        },
+        _ => return Err(Error::Invalid),
+    })
+}
+
+pub(crate) fn run_git_staged_hooks(
+    repo: &Path,
+    bundle: &VerifiedHookBundle,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOut> {
+    use std::{
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+    let staged = tempfile::Builder::new()
+        .prefix("hex-wt-hooks-")
+        .tempdir_in("/tmp")?;
+    fs::set_permissions(staged.path(), fs::Permissions::from_mode(0o700))?;
+    let mut cfg: Vec<String> = WT_HARDENED_ARGS
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| pair[1] != "core.hooksPath=/dev/null")
+        .map(|pair| pair[1].to_owned())
+        .collect();
+    if bundle.git_hooks.is_empty() {
+        cfg.push("core.hooksPath=/dev/null".to_owned());
+    } else {
+        for (name, bytes) in &bundle.git_hooks {
+            let target = staged.path().join(name);
+            let mut f = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(&target)?;
+            f.write_all(bytes)?;
+            drop(f);
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o500))?;
+        }
+        cfg.push(format!(
+            "core.hooksPath={}",
+            staged.path().to_str().ok_or(Error::Invalid)?
+        ));
+    }
+    for (idx, (key, bytes)) in bundle.custom_hooks.iter().enumerate() {
+        let target = staged.path().join(format!("custom_{idx}"));
+        let mut f = fs::File::options()
+            .create_new(true)
+            .write(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&target)?;
+        f.write_all(bytes)?;
+        drop(f);
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o500))?;
+        cfg.push(format!("{key}={}", target.to_str().ok_or(Error::Invalid)?));
+    }
+    let home = tempfile::Builder::new()
+        .prefix("hex-wt-home-")
+        .tempdir_in("/tmp")?;
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))?;
+    let env = build_hook_env(
+        &[("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")],
+        &[],
+    )?;
+    run_git_env_bounded(repo, &cfg, &env, home.path(), args, stdin, timeout)
+}

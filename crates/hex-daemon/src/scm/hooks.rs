@@ -371,6 +371,321 @@ fn snapshot(
         executable,
     )))
 }
+pub(crate) struct AuditedGitConfig {
+    pub(crate) raw: String,
+    pub(crate) hook_dirs: Vec<PathBuf>,
+    pub(crate) custom_hooks: Vec<(String, PathBuf)>,
+    pub(crate) custom_hook_disables: Vec<String>,
+}
+
+fn has_bad_transport(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ext::"))
+        || trimmed
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("fd::"))
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    let Some((_, rest)) = text.trim().split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+fn resolve_local_git_dirs(target: &Path, is_bare_git_dir: bool) -> Result<(PathBuf, PathBuf)> {
+    let git_dir = if is_bare_git_dir {
+        let meta = target.symlink_metadata().map_err(|_| Error::Denied)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(Error::Denied);
+        }
+        target.to_path_buf()
+    } else {
+        let dot_git = target.join(".git");
+        let meta = dot_git.symlink_metadata().map_err(|_| Error::Denied)?;
+        if meta.file_type().is_symlink() {
+            return Err(Error::Denied);
+        }
+        if meta.is_dir() {
+            dot_git
+        } else if meta.is_file() {
+            let text = fs::read_to_string(&dot_git).map_err(|_| Error::Denied)?;
+            let raw = text
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::Denied)?;
+            let p = Path::new(raw);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                target.join(p)
+            };
+            let canonical = joined.canonicalize().map_err(|_| Error::Denied)?;
+            if !canonical.is_dir() {
+                return Err(Error::Denied);
+            }
+            canonical
+        } else {
+            return Err(Error::Denied);
+        }
+    };
+    let commondir_file = git_dir.join("commondir");
+    let common_dir = match commondir_file.symlink_metadata() {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+            let rel = fs::read_to_string(&commondir_file).map_err(|_| Error::Denied)?;
+            let raw = rel.trim();
+            if raw.is_empty() {
+                return Err(Error::Denied);
+            }
+            let p = Path::new(raw);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                git_dir.join(p)
+            };
+            let canonical = joined.canonicalize().map_err(|_| Error::Denied)?;
+            if !canonical.is_dir() {
+                return Err(Error::Denied);
+            }
+            canonical
+        }
+        Ok(_) => return Err(Error::Denied),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Err(_) => return Err(Error::Denied),
+    };
+    Ok((git_dir, common_dir))
+}
+
+const MAX_GIT_CONFIG_BYTES: u64 = 1_048_576;
+
+fn verify_config_file_meta(path: &Path, required: bool) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => return Ok(false),
+        Err(_) => return Err(Error::Denied),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+        return Err(Error::Denied);
+    }
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Denied)?;
+    let opened = file.metadata().map_err(|_| Error::Denied)?;
+    if !opened.is_file()
+        || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino())
+        || opened.len() > MAX_GIT_CONFIG_BYTES
+    {
+        return Err(Error::Denied);
+    }
+    Ok(true)
+}
+
+fn read_git_config_list(
+    target: &Path,
+    is_bare_git_dir: bool,
+    file: Option<&Path>,
+    no_includes: bool,
+) -> Result<String> {
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+    env.insert("LC_ALL".to_owned(), "C".to_owned());
+    let mut owned_args: Vec<String> = Vec::new();
+    if is_bare_git_dir && file.is_none() {
+        owned_args.push("--git-dir".to_owned());
+        owned_args.push(target.to_str().ok_or(Error::Denied)?.to_owned());
+    }
+    owned_args.push("config".to_owned());
+    if let Some(cfg_file) = file {
+        owned_args.push("--file".to_owned());
+        owned_args.push(cfg_file.to_str().ok_or(Error::Denied)?.to_owned());
+    }
+    owned_args.push(if no_includes {
+        "--no-includes".to_owned()
+    } else {
+        "--includes".to_owned()
+    });
+    owned_args.push("--list".to_owned());
+    owned_args.push("--null".to_owned());
+    let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+    let out = super::run_git_exec(&super::GitExecSpec {
+        repo: target,
+        cfg: &[],
+        env: &env,
+        home: None,
+        args: &arg_refs,
+        stdin_payload: None,
+        timeout: Duration::from_secs(10),
+        fallback_identity: false,
+    })?;
+    if !out.success || out.stdout_truncated || !out.stderr.is_empty() {
+        return Err(Error::Denied);
+    }
+    String::from_utf8(out.stdout).map_err(|_| Error::Denied)
+}
+
+fn validate_config_rows(
+    root: &Path,
+    data: &str,
+    allow_pinned_hooks: bool,
+    forbid_includes: bool,
+    hook_dirs: &mut Vec<PathBuf>,
+    custom_hooks: &mut Vec<(String, PathBuf)>,
+    custom_hook_disables: &mut Vec<String>,
+) -> Result<()> {
+    for row in data.split_terminator('\0') {
+        let (key, value) = row.split_once('\n').unwrap_or((row, ""));
+        // Git folds section and variable names. Subsections may contain
+        // dots and retain case. In url.<base>.insteadOf the replacement
+        // target is in the key, not the value.
+        let lower = key.to_ascii_lowercase();
+        let (section, rest) = lower.split_once('.').ok_or(Error::Denied)?;
+        let (sub, field) = rest.rsplit_once('.').unwrap_or(("", rest));
+        let forbidden = matches!(
+            lower.as_str(),
+            "core.sshcommand"
+                | "core.askpass"
+                | "core.gitproxy"
+                | "core.fsmonitor"
+                | "core.pager"
+                | "core.editor"
+                | "core.attributesfile"
+                | "commit.gpgsign"
+                | "tag.gpgsign"
+                | "diff.external"
+        ) || matches!(
+            section,
+            "credential" | "filter" | "alias" | "uploadpack" | "gpg"
+        ) || (forbid_includes && matches!(section, "include" | "includeif"))
+            || (section == "diff" && matches!(field, "external" | "textconv" | "command"))
+            || (section == "merge" && matches!(field, "driver" | "tool"))
+            || (section == "protocol"
+                && (sub.is_empty()
+                    || matches!(sub, "ext" | "fd")
+                    || sub.starts_with("ext.")
+                    || sub.starts_with("fd.")))
+            || (section == "remote"
+                && (matches!(field, "receivepack" | "uploadpack" | "proxy")
+                    || (matches!(field, "url" | "pushurl")
+                        && (has_bad_transport(value) || has_url_userinfo(value)))))
+            || (section == "submodule" && field == "update")
+            || (section == "url"
+                && matches!(field, "insteadof" | "pushinsteadof")
+                && (has_bad_transport(sub)
+                    || has_bad_transport(value)
+                    || has_url_userinfo(sub)
+                    || has_url_userinfo(value)));
+        if forbidden {
+            return Err(Error::Denied);
+        }
+        if lower == "core.hookspath" {
+            if value.is_empty() || value.starts_with(['~', '%']) {
+                return Err(Error::Denied);
+            }
+            if value != "/dev/null" {
+                hook_dirs.push(root.join(value));
+            }
+        } else if section == "hook" {
+            if !allow_pinned_hooks {
+                return Err(Error::Denied);
+            }
+            let suffix = key.strip_prefix("hook.").ok_or(Error::Denied)?;
+            let (name, hfield) = suffix.rsplit_once('.').ok_or(Error::Denied)?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            {
+                return Err(Error::Denied);
+            }
+            match hfield {
+                "command" => {
+                    // Shell fragments cannot be pinned as a file. Never delegate their
+                    // interpretation to an executor, even after an inventory approval.
+                    if value.is_empty()
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+                        || !value.contains('/')
+                    {
+                        return Err(Error::Denied);
+                    }
+                    custom_hooks.push((key.to_owned(), root.join(value)));
+                }
+                "event" | "enabled" => (),
+                _ => return Err(Error::Denied),
+            }
+            custom_hook_disables.push(format!("hook.{name}.enabled=false"));
+        }
+    }
+    Ok(())
+}
+
+/// Single-source `.git/config` + `config.worktree` policy validator.
+pub(crate) fn audit_git_config_at(
+    target: &Path,
+    is_bare_git_dir: bool,
+    allow_pinned_hooks: bool,
+) -> Result<AuditedGitConfig> {
+    let (git_dir, common_dir) = resolve_local_git_dirs(target, is_bare_git_dir)?;
+    let common_cfg = common_dir.join("config");
+    verify_config_file_meta(&common_cfg, true)?;
+    let wt_cfg = git_dir.join("config.worktree");
+    let has_wt_cfg = verify_config_file_meta(&wt_cfg, false)?;
+
+    let mut hook_dirs = vec![common_dir.join("hooks")];
+    let mut custom_hooks = Vec::new();
+    let mut custom_hook_disables = Vec::new();
+    let forbid_includes = !allow_pinned_hooks;
+    let raw = if forbid_includes {
+        read_git_config_list(target, is_bare_git_dir, Some(&common_cfg), true)?
+    } else {
+        read_git_config_list(target, is_bare_git_dir, None, false)?
+    };
+    validate_config_rows(
+        target,
+        &raw,
+        allow_pinned_hooks,
+        forbid_includes,
+        &mut hook_dirs,
+        &mut custom_hooks,
+        &mut custom_hook_disables,
+    )?;
+    if has_wt_cfg {
+        let wt_raw = read_git_config_list(target, is_bare_git_dir, Some(&wt_cfg), forbid_includes)?;
+        validate_config_rows(
+            target,
+            &wt_raw,
+            allow_pinned_hooks,
+            forbid_includes,
+            &mut hook_dirs,
+            &mut custom_hooks,
+            &mut custom_hook_disables,
+        )?;
+    }
+    Ok(AuditedGitConfig {
+        raw,
+        hook_dirs,
+        custom_hooks,
+        custom_hook_disables,
+    })
+}
+
+pub(crate) fn audit_wt_git_config(repo: &Path) -> Result<AuditedGitConfig> {
+    audit_git_config_at(repo, false, false)
+}
+
+pub(crate) fn audit_git_dir_config(common_dir: &Path) -> Result<()> {
+    audit_git_config_at(common_dir, true, false).map(|_| ())
+}
+
 fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
     let mut hooks = vec![];
     let root = &c.path;
@@ -391,85 +706,11 @@ fn scan(c: &Checkout, action: &Action) -> Result<(HookInventory, Invocation)> {
         verified_git_hooks: vec![],
         verified_custom_hooks: vec![],
     };
-    let common = PathBuf::from(git(
-        root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?);
-    let config = command(root)
-        .args(["config", "--includes", "--null", "--list"])
-        .output()?;
-    if !config.status.success() || !config.stderr.is_empty() {
-        return Err(Error::Denied);
-    }
-    let data = String::from_utf8(config.stdout).map_err(|_| Error::Denied)?;
-    let mut dirs = vec![common.join("hooks")];
-    let mut custom = vec![];
-
-    for row in data.split_terminator('\0') {
-        let (key, value) = row.split_once('\n').unwrap_or((row, ""));
-        // Git folds section and variable names. Subsections may contain
-        // dots and retain case. In url.<base>.insteadOf the replacement
-        // target is in the key, not the value.
-        let lower = key.to_ascii_lowercase();
-        let (section, rest) = lower.split_once('.').ok_or(Error::Denied)?;
-        let (sub, field) = rest.rsplit_once('.').unwrap_or(("", rest));
-        let external = |text: &str| {
-            text.trim_start()
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("ext::"))
-        };
-        if matches!(
-            lower.as_str(),
-            "core.sshcommand" | "core.askpass" | "core.fsmonitor" | "core.pager" | "diff.external"
-        ) || matches!(section, "credential" | "filter" | "alias")
-            || (section == "protocol" && (sub == "ext" || sub.starts_with("ext.")))
-            || (section == "remote"
-                && (matches!(field, "receivepack" | "uploadpack")
-                    || matches!(field, "url" | "pushurl") && external(value)))
-            || (section == "submodule" && field == "update")
-            || (section == "url"
-                && matches!(field, "insteadof" | "pushinsteadof")
-                && (external(sub) || external(value)))
-        {
-            return Err(Error::Denied);
-        }
-        if key == "core.hookspath" {
-            if value.is_empty() || value.starts_with(['~', '%']) {
-                return Err(Error::Denied);
-            }
-            if value != "/dev/null" {
-                dirs.push(root.join(value))
-            }
-        } else if let Some(suffix) = key.strip_prefix("hook.") {
-            let (name, field) = suffix.rsplit_once('.').ok_or(Error::Denied)?;
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            {
-                return Err(Error::Denied);
-            }
-
-            match field {
-                "command" => {
-                    // Shell fragments cannot be pinned as a file. Never delegate their
-                    // interpretation to an executor, even after an inventory approval.
-                    if value.is_empty()
-                        || !value
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
-                        || !value.contains('/')
-                    {
-                        return Err(Error::Denied);
-                    }
-                    custom.push((key, root.join(value)));
-                }
-                "event" | "enabled" => (),
-                _ => return Err(Error::Denied),
-            }
-            cmd.config.push(format!("hook.{name}.enabled=false"));
-        }
-    }
+    let audited = audit_git_config_at(root, false, true)?;
+    let data = audited.raw;
+    let mut dirs = audited.hook_dirs;
+    let custom = audited.custom_hooks;
+    cmd.config.extend(audited.custom_hook_disables);
     // The same remote alias can point somewhere else by the time the
     // human responds. Bind the entire effective configuration (including
     // URL rewrites) without ever copying raw remote values into previews.
@@ -770,6 +1011,7 @@ impl Checkout {
         for (k, v) in &sanitized_env {
             process.env(k, v);
         }
+        const EXTRA_RUNTIME_CONFIG: [&str; 1] = ["protocol.fd.allow=never"];
         process
             .env("HOME", isolated_home.path())
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -777,7 +1019,8 @@ impl Checkout {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env(
                 "GIT_CONFIG_COUNT",
-                (cmd.mandatory_config.len() + cmd.config.len()).to_string(),
+                (cmd.mandatory_config.len() + cmd.config.len() + EXTRA_RUNTIME_CONFIG.len())
+                    .to_string(),
             )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -786,6 +1029,7 @@ impl Checkout {
             .iter()
             .map(String::as_str)
             .chain(cmd.mandatory_config.iter().copied())
+            .chain(EXTRA_RUNTIME_CONFIG.iter().copied())
             .enumerate()
         {
             let (k, v) = pair.split_once('=').ok_or(Error::Invalid)?;
