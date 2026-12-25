@@ -221,11 +221,14 @@ impl Host {
             .providers
             .pick_internal_route(None, providers::InternalRoutePolicy::HttpOnly)
             .is_some();
-        let _session_mcp_guard = if channel.direct_home().is_some() && !has_http_utility {
+        let _session_mcp_guard = if let Some(direct_home) = channel.direct_home()
+            && !has_http_utility
+        {
             crate::mcp::ade_server::SessionControlLauncherGuard::start(
                 self.rt.store.clone(),
                 self.lane.active.session_id.clone(),
                 Some(self.lane.active.summary.bot_id.clone()),
+                direct_home,
             )
             .ok()
         } else {

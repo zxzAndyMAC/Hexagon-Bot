@@ -2815,3 +2815,390 @@ fn r3_handoff_child_keeps_through_zero_in_epoch1_and_isolates_in_epoch2() -> Tes
 
     Ok(())
 }
+
+// ===========================================================================
+// D57 P0 Regression: SessionControlLauncherGuard Trust-Root Placement,
+// Native `hex-daemon --ade-mcp-stdio` Bridge, Concurrent Drop Isolation,
+// Spaces in Home/Socket Paths, and Symlink / Mode Fail-Closed Guards
+// ===========================================================================
+#[test]
+fn d57_p0_session_control_launcher_trust_bridge_concurrency_and_fail_closed() -> Test {
+    use hex_daemon::{
+        Error,
+        mcp::{SessionControlLauncherGuard, is_verified_session_control_launcher},
+    };
+    use std::os::unix::{fs::symlink, net::UnixListener};
+    use std::process::{Command, Stdio};
+
+    let mock = MockOpenAiServer::start()?;
+    let be_id = BackendId::new(fresh_id());
+    let daemon = LiveDaemon::start(json!([mock.route_json(be_id.as_str())?]))?;
+    let mut c = daemon.client()?;
+    let bot_id = configure_default_bot(&mut c, &be_id)?;
+    let A::SessionCreated { session } = send_cmd(
+        &mut c,
+        C::CreateSession {
+            target: SessionTarget::DirectBot {
+                bot_id: bot_id.clone(),
+            },
+            workspace: WorkspaceScope::Unbound,
+            title: Some("D57 Launcher Trust & Bridge".into()),
+            is_instant: false,
+        },
+    )?
+    else {
+        return Err("CreateSession failed".into());
+    };
+    let sid = session.session_id;
+    drop(c);
+    let (_tmp_guard, data_root) = daemon.shutdown_keep_tmp()?;
+    let store = Store::open(&data_root.join("run"))?;
+
+    let tmp_root = tempfile::Builder::new()
+        .prefix("d57-")
+        .tempdir_in("/private/tmp")?;
+    let base = tmp_root.path().canonicalize()?;
+    let home_spaces = private_dir(&base, "home with spaces")?;
+    let bin_dir = home_spaces.join(".local/bin");
+
+    // 1. Start two concurrent guards in the same `<home with spaces>/.local/bin`
+    //    (auto-creating missing `.local` and `.local/bin` with 0o700).
+    let guard_a = SessionControlLauncherGuard::start(
+        store.clone(),
+        sid.clone(),
+        Some(bot_id.clone()),
+        &home_spaces,
+    )?;
+    let guard_b = SessionControlLauncherGuard::start(
+        store.clone(),
+        sid.clone(),
+        Some(bot_id.clone()),
+        &home_spaces,
+    )?;
+
+    let (path_a, digest_a) = guard_a.binding_pair();
+    let (path_b, digest_b) = guard_b.binding_pair();
+    assert_ne!(path_a, path_b, "concurrent guards must get distinct dirs");
+
+    for (path, digest) in [(&path_a, digest_a), (&path_b, digest_b)] {
+        assert!(
+            path.starts_with(&bin_dir),
+            "launcher must live under <home>/.local/bin, got: {}",
+            path.display()
+        );
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("session-mcp")
+        );
+        let dir_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .ok_or("missing launcher parent dir")?;
+        assert!(
+            dir_name.starts_with(".hx-sc-") && dir_name.len() == ".hx-sc-".len() + 32,
+            "launcher dir must be .hx-sc-<32hex>, got: {dir_name}"
+        );
+        let body = fs::read_to_string(path)?;
+        assert!(
+            body.starts_with("#!/bin/sh\n"),
+            "launcher must use #!/bin/sh shebang, got: {body}"
+        );
+        assert!(
+            body.contains("--ade-mcp-stdio"),
+            "launcher should resolve native hex-daemon --ade-mcp-stdio bridge, got: {body}"
+        );
+        assert!(
+            is_verified_session_control_launcher(path, &digest),
+            "launcher must be registered in verified_session_launchers"
+        );
+        // Directly exercises `hex_agent::live::native::trust::verify_path`.
+        let verified = hex_agent::live::Installation::from_verified_path_with_home(
+            "agy",
+            home_spaces.clone(),
+            path.clone(),
+            digest,
+            None,
+        );
+        assert!(
+            verified.is_ok(),
+            "launcher must pass hex_agent trust::verify_path, err: {:?}",
+            verified.err()
+        );
+    }
+
+    // 2. End-to-end stdio bridge round-trip by executing the real launcher script in
+    //    `home with spaces` (clearing env so the wrapper script supplies socket + token).
+    let mut child = Command::new(&path_a)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = child.stdin.take().ok_or("missing launcher stdin")?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0",
+                "id":3,
+                "method":"tools/call",
+                "params":{
+                    "name": TOOL_HEX_SESSION_ROTATE,
+                    "arguments":{"inherit_mode":"handoff_capsule","reason":"d57 bridge test"}
+                }
+            })
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"tools/call",
+                "params":{
+                    "name":"browser_open",
+                    "arguments":{"url":"http://127.0.0.1:8080"}
+                }
+            })
+        )?;
+        stdin.flush()?;
+    }
+    let out = child.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "launcher bridge exited non-zero: status={:?} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let resp_lines: Vec<Value> = String::from_utf8(out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(resp_lines.len(), 4, "expected 4 JSON-RPC responses");
+    assert_eq!(resp_lines[0]["id"], 1);
+    assert_eq!(
+        resp_lines[0]["result"]["serverInfo"]["name"],
+        "hexagon-ade-mcp"
+    );
+    let listed: Vec<&str> = resp_lines[1]["result"]["tools"]
+        .as_array()
+        .ok_or("tools array missing")?
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(listed, SESSION_CONTROL_MCP_TOOLS);
+    assert_eq!(resp_lines[2]["result"]["isError"], false);
+    assert!(
+        resp_lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("confirm_suggested"),
+        "expected hex_session_rotate confirm response, got: {}",
+        resp_lines[2]
+    );
+    assert_eq!(resp_lines[3]["error"]["code"], -32003);
+
+    // 3. Direct `CARGO_BIN_EXE_hex-daemon --ade-mcp-stdio` round-trip over a socket path
+    //    containing spaces, plus fail-closed rejection of > 64 KiB stdin frames.
+    let sock_space_dir = private_dir(&base, "sock with spaces")?;
+    let sock_space_path = sock_space_dir.join("s");
+    let space_server = Arc::new(AdeMcpServer::new_session_control(
+        store.clone(),
+        sid.clone(),
+        Some(bot_id.clone()),
+    )?);
+    let space_token = space_server.auth_token().to_owned();
+    let space_listener = UnixListener::bind(&sock_space_path)?;
+    let srv_bg = Arc::clone(&space_server);
+    let accept_h = thread::spawn(move || {
+        if let Ok((stream, _)) = space_listener.accept()
+            && let Ok(reader_stream) = stream.try_clone()
+        {
+            let _ = srv_bg.serve_stdio(BufReader::new(reader_stream), stream);
+        }
+    });
+    let daemon_bin = env!("CARGO_BIN_EXE_hex-daemon");
+    let mut direct_bridge = Command::new(daemon_bin)
+        .arg("--ade-mcp-stdio")
+        .env_clear()
+        .env("HEX_ADE_MCP_SOCKET", &sock_space_path)
+        .env("HEX_ADE_MCP_TOKEN", &space_token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = direct_bridge.stdin.take().ok_or("missing bridge stdin")?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/list"})
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc":"2.0",
+                "id":11,
+                "method":"tools/call",
+                "params":{"name":"hex_proc_start","arguments":{"cmd":"id"}}
+            })
+        )?;
+        stdin.flush()?;
+    }
+    let direct_out = direct_bridge.wait_with_output()?;
+    let _ = accept_h.join();
+    assert!(
+        direct_out.status.success(),
+        "direct --ade-mcp-stdio over space socket failed: stderr={}",
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    let direct_resps: Vec<Value> = String::from_utf8(direct_out.stdout)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(direct_resps.len(), 2);
+    assert_eq!(direct_resps[0]["id"], 10);
+    assert_eq!(direct_resps[1]["error"]["code"], -32003);
+
+    // Oversized > 64 KiB stdin frame must fail closed without OOM.
+    let sock_over_path = sock_space_dir.join("o");
+    let over_listener = UnixListener::bind(&sock_over_path)?;
+    let over_h = thread::spawn(move || {
+        let _ = over_listener.accept();
+    });
+    let mut over_bridge = Command::new(daemon_bin)
+        .arg("--ade-mcp-stdio")
+        .env_clear()
+        .env("HEX_ADE_MCP_SOCKET", &sock_over_path)
+        .env("HEX_ADE_MCP_TOKEN", &space_token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = over_bridge.stdin.take().ok_or("missing over stdin")?;
+        let oversized = "x".repeat(70 * 1024);
+        let _ = writeln!(stdin, "{oversized}");
+        let _ = stdin.flush();
+    }
+    let over_out = over_bridge.wait_with_output()?;
+    let _ = over_h.join();
+    assert!(
+        !over_out.status.success(),
+        "oversized >64 KiB bridge input must fail closed"
+    );
+
+    // 4. Independent Drop of concurrent guards leaves zero residual `.hx-sc-*` dirs
+    //    and keeps `<home>/.local/bin` intact.
+    drop(guard_a);
+    assert!(
+        !path_a.exists()
+            && !path_a.parent().is_some_and(Path::exists)
+            && !is_verified_session_control_launcher(&path_a, &digest_a),
+        "dropped guard_a must remove its own launcher, dir, and registry entry"
+    );
+    assert!(
+        path_b.exists() && is_verified_session_control_launcher(&path_b, &digest_b),
+        "dropping guard_a must never disturb concurrent sibling guard_b"
+    );
+    drop(guard_b);
+    assert!(
+        !path_b.exists()
+            && !path_b.parent().is_some_and(Path::exists)
+            && !is_verified_session_control_launcher(&path_b, &digest_b),
+        "dropped guard_b must remove its own launcher, dir, and registry entry"
+    );
+    assert!(
+        bin_dir.is_dir(),
+        "<home>/.local/bin must remain intact after guards drop"
+    );
+    let leftover: Vec<String> = fs::read_dir(&bin_dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".hx-sc-"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "zero residual .hx-sc-* dirs may remain, found: {leftover:?}"
+    );
+
+    // 5. Fail-closed checks: symlinked or group/world-writable `.local/bin` / `direct_home`
+    //    must return Err(Error::Denied).
+    let real_target = private_dir(&base, "real_target")?;
+
+    let home_sym_bin = private_dir(&base, "home_sym_bin")?;
+    let local_sym_bin = private_dir(&home_sym_bin, ".local")?;
+    symlink(&real_target, local_sym_bin.join("bin"))?;
+    assert!(matches!(
+        SessionControlLauncherGuard::start(
+            store.clone(),
+            sid.clone(),
+            Some(bot_id.clone()),
+            &home_sym_bin
+        ),
+        Err(Error::Denied)
+    ));
+
+    let home_sym_local = private_dir(&base, "home_sym_local")?;
+    symlink(&real_target, home_sym_local.join(".local"))?;
+    assert!(matches!(
+        SessionControlLauncherGuard::start(
+            store.clone(),
+            sid.clone(),
+            Some(bot_id.clone()),
+            &home_sym_local
+        ),
+        Err(Error::Denied)
+    ));
+
+    let home_gwrite = private_dir(&base, "home_gwrite")?;
+    private_dir(&home_gwrite, ".local")?;
+    let gwrite_bin = private_dir(&home_gwrite, ".local/bin")?;
+    fs::set_permissions(&gwrite_bin, fs::Permissions::from_mode(0o775))?;
+    assert!(matches!(
+        SessionControlLauncherGuard::start(
+            store.clone(),
+            sid.clone(),
+            Some(bot_id.clone()),
+            &home_gwrite
+        ),
+        Err(Error::Denied)
+    ));
+
+    let home_wwrite = private_dir(&base, "home_wwrite")?;
+    private_dir(&home_wwrite, ".local")?;
+    let wwrite_bin = private_dir(&home_wwrite, ".local/bin")?;
+    fs::set_permissions(&wwrite_bin, fs::Permissions::from_mode(0o757))?;
+    assert!(matches!(
+        SessionControlLauncherGuard::start(
+            store.clone(),
+            sid.clone(),
+            Some(bot_id.clone()),
+            &home_wwrite
+        ),
+        Err(Error::Denied)
+    ));
+
+    let bad_home = private_dir(&base, "home_bad_mode")?;
+    fs::set_permissions(&bad_home, fs::Permissions::from_mode(0o775))?;
+    assert!(matches!(
+        SessionControlLauncherGuard::start(store, sid, Some(bot_id), &bad_home),
+        Err(Error::Denied)
+    ));
+
+    Ok(())
+}

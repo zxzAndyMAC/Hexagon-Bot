@@ -3,6 +3,10 @@ use hex_daemon::{Error, Result, platform::Release, transport::serve_with_release
 use std::{io::Read, process::ExitCode};
 
 fn run() -> Result<()> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.len() == 2 && args[1] == "--ade-mcp-stdio" {
+        return hex_daemon::mcp::run_ade_mcp_stdio_bridge();
+    }
     let root = std::env::args_os().nth(1).ok_or(Error::Invalid)?;
     // The launching shell passes a fresh 256-bit application key via a
     // private pipe. Never accept credentials via argv, env or disk.

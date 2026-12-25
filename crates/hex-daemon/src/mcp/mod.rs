@@ -1268,15 +1268,264 @@ impl Credential {
     }
 }
 
+const SESSION_CONTROL_LAUNCHER_PREFIX: &str = ".hx-sc-";
+const SESSION_CONTROL_LAUNCHER_LEAF: &str = "session-mcp";
+const ENV_ADE_MCP_SOCKET: &str = "HEX_ADE_MCP_SOCKET";
+const ENV_ADE_MCP_TOKEN: &str = "HEX_ADE_MCP_TOKEN";
+const ADE_MCP_PYTHON_BRIDGE: &str = r#"import json,os,socket,sys;exec("M=65536\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect(os.environ['HEX_ADE_MCP_SOCKET'])\nt=os.environ['HEX_ADE_MCP_TOKEN']\nf=s.makefile('rwb',buffering=0)\nwhile True:\n l=sys.stdin.buffer.readline(M+2)\n if not l: break\n if len(l)>M: sys.exit(1)\n try:\n  r=json.loads(l)\n  if isinstance(r,dict):\n   p=r.setdefault('params',{})\n   if p is None: p=r['params']={}\n   if isinstance(p,dict):\n    m=p.setdefault('_meta',{})\n    if m is None: m=p['_meta']={}\n    if isinstance(m,dict): m['auth_token']=t\n   l=(json.dumps(r)+chr(10)).encode()\n except Exception:\n  pass\n if len(l)>M: sys.exit(1)\n f.write(l)\n o=f.readline(M+2)\n if not o or len(o)>M: break\n sys.stdout.buffer.write(o)\n sys.stdout.buffer.flush()\n")"#;
+
 fn verified_session_launchers() -> &'static Mutex<HashMap<PathBuf, hex_core::ContentDigest>> {
     static REGISTRY: std::sync::OnceLock<Mutex<HashMap<PathBuf, hex_core::ContentDigest>>> =
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn shell_single_quote(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        return Err(Error::Invalid);
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+fn verify_bridge_executable(path: &std::path::Path, euid: u32) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let canon = path.canonicalize().ok()?;
+    let meta = canon.symlink_metadata().ok()?;
+    let ok = meta.is_file()
+        && (meta.mode() & 0o111) != 0
+        && (meta.uid() == 0 || meta.uid() == euid)
+        && (meta.mode() & 0o002) == 0
+        && canon.canonicalize().ok().as_deref() == Some(canon.as_path());
+    if !ok {
+        return None;
+    }
+    let text = canon.to_str()?;
+    shell_single_quote(text).ok()?;
+    Some(canon)
+}
+
+fn resolve_hex_daemon_bridge_exe(euid: u32) -> Option<PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    if cur.file_name().is_some_and(|n| n == "hex-daemon")
+        && let Some(exe) = verify_bridge_executable(&cur, euid)
+    {
+        return Some(exe);
+    }
+    let dir = cur.parent()?;
+    if let Some(exe) = verify_bridge_executable(&dir.join("hex-daemon"), euid) {
+        return Some(exe);
+    }
+    let parent_dir = dir.parent()?;
+    verify_bridge_executable(&parent_dir.join("hex-daemon"), euid)
+}
+
+fn ensure_verified_subdir(
+    parent_fd: &std::fs::File,
+    name: &str,
+    euid: u32,
+) -> Result<std::fs::File> {
+    use nix::{
+        errno::Errno,
+        fcntl::{AtFlags, OFlag, openat},
+        sys::stat::{Mode, fstatat, mkdirat},
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    match mkdirat(parent_fd, name, Mode::S_IRWXU) {
+        Ok(()) | Err(Errno::EEXIST) => {}
+        Err(_) => return Err(Error::Denied),
+    }
+    let flags = OFlag::O_RDONLY | crate::platform::secure_temp_dir::DIR_OPEN_FLAGS;
+    let fd = openat(parent_fd, name, flags, Mode::empty()).map_err(|_| Error::Denied)?;
+    let dir_file = std::fs::File::from(fd);
+    let meta = dir_file.metadata().map_err(|_| Error::Denied)?;
+    let entry =
+        fstatat(parent_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|_| Error::Denied)?;
+    if !meta.is_dir()
+        || meta.uid() != euid
+        || (meta.mode() & 0o022) != 0
+        || (meta.dev(), meta.ino()) != (entry.st_dev as u64, entry.st_ino)
+    {
+        return Err(Error::Denied);
+    }
+    Ok(dir_file)
+}
+
+fn open_verified_local_bin(
+    direct_home: &std::path::Path,
+    euid: u32,
+) -> Result<(std::fs::File, PathBuf, PathBuf)> {
+    use nix::{
+        fcntl::{OFlag, open},
+        sys::stat::Mode,
+    };
+    use std::os::unix::fs::MetadataExt;
+
+    let canonical_home = direct_home.canonicalize().map_err(|_| Error::Denied)?;
+    let flags = OFlag::O_RDONLY | crate::platform::secure_temp_dir::DIR_OPEN_FLAGS;
+    let home_fd = std::fs::File::from(
+        open(&canonical_home, flags, Mode::empty()).map_err(|_| Error::Denied)?,
+    );
+    let home_meta = home_fd.metadata().map_err(|_| Error::Denied)?;
+    let home_live = canonical_home
+        .symlink_metadata()
+        .map_err(|_| Error::Denied)?;
+    if !home_meta.is_dir()
+        || home_meta.uid() != euid
+        || (home_meta.mode() & 0o022) != 0
+        || (home_meta.dev(), home_meta.ino()) != (home_live.dev(), home_live.ino())
+        || canonical_home.canonicalize().map_err(|_| Error::Denied)? != canonical_home
+    {
+        return Err(Error::Denied);
+    }
+    let local_fd = ensure_verified_subdir(&home_fd, ".local", euid)?;
+    let bin_fd = ensure_verified_subdir(&local_fd, "bin", euid)?;
+    let bin_path = canonical_home.join(".local").join("bin");
+    let bin_meta = bin_fd.metadata().map_err(|_| Error::Denied)?;
+    let bin_live = bin_path.symlink_metadata().map_err(|_| Error::Denied)?;
+    if bin_path.canonicalize().map_err(|_| Error::Denied)? != bin_path
+        || (bin_meta.dev(), bin_meta.ino()) != (bin_live.dev(), bin_live.ino())
+    {
+        return Err(Error::Denied);
+    }
+    Ok((bin_fd, bin_path, canonical_home))
+}
+
+fn build_session_control_wrapper(sock: &str, token: &str, euid: u32) -> Result<Zeroizing<String>> {
+    let quoted_sock = shell_single_quote(sock)?;
+    let quoted_token = Zeroizing::new(shell_single_quote(token)?);
+    let body = if let Some(daemon_exe) = resolve_hex_daemon_bridge_exe(euid) {
+        let daemon_str = daemon_exe.to_str().ok_or(Error::Denied)?;
+        let quoted_daemon = shell_single_quote(daemon_str)?;
+        format!(
+            "#!/bin/sh\n{ENV_ADE_MCP_SOCKET}={quoted_sock} \\\n{ENV_ADE_MCP_TOKEN}={} \\\nexec {quoted_daemon} --ade-mcp-stdio\n",
+            quoted_token.as_str()
+        )
+    } else {
+        let py_exe = verify_bridge_executable(std::path::Path::new("/usr/bin/python3"), euid)
+            .ok_or(Error::Denied)?;
+        let py_str = py_exe.to_str().ok_or(Error::Denied)?;
+        let quoted_py = shell_single_quote(py_str)?;
+        let quoted_code = shell_single_quote(ADE_MCP_PYTHON_BRIDGE)?;
+        format!(
+            "#!/bin/sh\n{ENV_ADE_MCP_SOCKET}={quoted_sock} \\\n{ENV_ADE_MCP_TOKEN}={} \\\nexec {quoted_py} -I -c {quoted_code}\n",
+            quoted_token.as_str()
+        )
+    };
+    Ok(Zeroizing::new(body))
+}
+
+fn inject_ade_auth_token(trimmed: &str, token: &str) -> Result<Zeroizing<String>> {
+    if trimmed.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        return Err(Error::Invalid);
+    }
+    let out = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(mut req)) => {
+            let params = req
+                .entry("params".to_owned())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if params.is_null() {
+                *params = Value::Object(serde_json::Map::new());
+            }
+            if let Value::Object(params_map) = params {
+                let meta = params_map
+                    .entry("_meta".to_owned())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if meta.is_null() {
+                    *meta = Value::Object(serde_json::Map::new());
+                }
+                if let Value::Object(meta_map) = meta {
+                    meta_map.insert("auth_token".to_owned(), Value::String(token.to_owned()));
+                }
+            }
+            serde_json::to_string(&Value::Object(req)).map_err(|_| Error::Invalid)?
+        }
+        _ => trimmed.to_owned(),
+    };
+    let out = Zeroizing::new(out);
+    if out.len() > ade_server::MAX_ADE_MCP_LINE_BYTES {
+        return Err(Error::Invalid);
+    }
+    Ok(out)
+}
+
+/// Native stdio-to-UDS bridge invoked by `hex-daemon --ade-mcp-stdio` (`INV-V38-D05`).
+pub fn run_ade_mcp_stdio_bridge() -> Result<()> {
+    use nix::unistd::{geteuid, getpeereid};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let sock = std::env::var(ENV_ADE_MCP_SOCKET).map_err(|_| Error::Invalid)?;
+    let token = Zeroizing::new(std::env::var(ENV_ADE_MCP_TOKEN).map_err(|_| Error::Invalid)?);
+    let valid = |s: &str| !s.is_empty() && !s.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r'));
+    if !valid(&sock) || !valid(&token) {
+        return Err(Error::Invalid);
+    }
+    let stream = UnixStream::connect(&sock).map_err(|_| Error::Denied)?;
+    if !getpeereid(&stream).is_ok_and(|(uid, _)| uid == geteuid()) {
+        return Err(Error::Denied);
+    }
+    let mut sock_reader = BufReader::new(stream.try_clone().map_err(|_| Error::Denied)?);
+    let mut sock_writer = stream;
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let limit = ade_server::MAX_ADE_MCP_LINE_BYTES;
+
+    loop {
+        let mut in_buf = Vec::new();
+        let n = stdin
+            .by_ref()
+            .take((limit + 2) as u64)
+            .read_until(b'\n', &mut in_buf)?;
+        if n == 0 {
+            break;
+        }
+        if in_buf.len() > limit {
+            return Err(Error::Invalid);
+        }
+        let line = String::from_utf8(in_buf).map_err(|_| Error::Invalid)?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let outbound = inject_ade_auth_token(trimmed, &token)?;
+        sock_writer
+            .write_all(outbound.as_bytes())
+            .map_err(|_| Error::Eof)?;
+        sock_writer.write_all(b"\n").map_err(|_| Error::Eof)?;
+        sock_writer.flush().map_err(|_| Error::Eof)?;
+
+        let mut resp_buf = Vec::new();
+        let rn = sock_reader
+            .by_ref()
+            .take((limit + 2) as u64)
+            .read_until(b'\n', &mut resp_buf)
+            .map_err(|_| Error::Eof)?;
+        if rn == 0 {
+            break;
+        }
+        if resp_buf.len() > limit || !resp_buf.ends_with(b"\n") {
+            return Err(Error::Invalid);
+        }
+        stdout.write_all(&resp_buf)?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
 /// Verifies that `(path, digest)` is an active host-pinned `SessionControlOnly` launcher whose
 /// on-disk bytes match the registered SHA-256 digest (`INV-V38-D05`).
-pub(crate) fn is_verified_session_control_launcher(
+pub fn is_verified_session_control_launcher(
     path: &std::path::Path,
     expected: &hex_core::ContentDigest,
 ) -> bool {
@@ -1294,54 +1543,122 @@ pub(crate) fn is_verified_session_control_launcher(
 }
 
 /// RAII guard owning one host-pinned `SessionControlOnly` UDS server + stdio bridge launcher.
-pub(crate) struct SessionControlLauncherGuard {
+pub struct SessionControlLauncherGuard {
     launcher_path: PathBuf,
     digest: hex_core::ContentDigest,
-    _launcher_dir: tempfile::TempDir,
+    launcher_dir: crate::platform::secure_temp_dir::SecureTempDir,
+    launcher_file_id: (u64, u64),
     _listener: ade_server::AdeMcpUdsListener,
 }
 
 impl SessionControlLauncherGuard {
-    pub(crate) fn start(
+    pub fn start(
         store: Store,
         session_id: hex_protocol::SessionId,
         bot_id: Option<hex_protocol::BotId>,
+        direct_home: &std::path::Path,
     ) -> Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
+        use crate::platform::secure_temp_dir::{
+            MAX_COLLISION_RETRIES, SecureTempDir, format_dir_name, lstat_entry, random_bytes,
+        };
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::{Mode, SFlag},
+            unistd::{UnlinkatFlags, geteuid, unlinkat},
+        };
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+
+        let euid = geteuid().as_raw();
+        let (bin_fd, bin_path, canonical_home) = open_verified_local_bin(direct_home, euid)?;
         let server = Arc::new(ade_server::AdeMcpServer::new_session_control(
             store, session_id, bot_id,
         )?);
-        let listener = server.bind_uds(std::path::Path::new("/tmp"))?;
-        let sock = listener
-            .socket_path()
-            .to_str()
-            .ok_or(Error::Invalid)?
-            .to_owned();
-        let token = listener.auth_token().to_owned();
-        let dir = tempfile::Builder::new()
-            .prefix("hx-sc-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")?;
-        let script_path = dir.path().join("session-mcp");
-        let py = format!(
-            "#!/usr/bin/python3\nimport json,socket,sys\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.connect({sock:?})\nf=s.makefile('rwb',buffering=0)\nfor line in sys.stdin.buffer:\n try:\n  req=json.loads(line)\n  if isinstance(req,dict):\n   p=req.setdefault('params',{{}})\n   if isinstance(p,dict): p.setdefault('_meta',{{}})['auth_token']={token:?}\n   line=(json.dumps(req)+'\\n').encode()\n except Exception:\n  pass\n f.write(line)\n resp=f.readline()\n if not resp: break\n sys.stdout.buffer.write(resp)\n sys.stdout.buffer.flush()\n"
-        );
-        std::fs::write(&script_path, py.as_bytes())?;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
-        let canon = script_path.canonicalize()?;
-        let digest = sha256(&std::fs::read(&canon)?);
+        let listener = server.bind_uds(&canonical_home)?;
+        let sock = listener.socket_path().to_str().ok_or(Error::Invalid)?;
+        let script = build_session_control_wrapper(sock, listener.auth_token(), euid)?;
+
+        let mut launcher_dir = SecureTempDir::mkdir_unique_in(
+            bin_fd,
+            &bin_path,
+            "SESSION-MCP",
+            MAX_COLLISION_RETRIES,
+            |_| {
+                Ok(format_dir_name(
+                    SESSION_CONTROL_LAUNCHER_PREFIX,
+                    random_bytes()?,
+                ))
+            },
+        )
+        .map_err(|_| Error::Denied)?
+        .ok_or(Error::Exhausted)?;
+        launcher_dir.pin().map_err(|_| Error::Denied)?;
+        launcher_dir.open().map_err(|_| Error::Denied)?;
+
+        let dir_fd = launcher_dir.dir_fd().map_err(|_| Error::Denied)?;
+        let create_flags =
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let script_fd = openat(
+            dir_fd,
+            SESSION_CONTROL_LAUNCHER_LEAF,
+            create_flags,
+            Mode::S_IRWXU,
+        )
+        .map_err(|_| Error::Denied)?;
+
+        let write_result = (|| -> Result<(PathBuf, hex_core::ContentDigest, (u64, u64))> {
+            let mut file = std::fs::File::from(script_fd);
+            file.write_all(script.as_bytes())?;
+            file.flush()?;
+            let meta = file.metadata().map_err(|_| Error::Denied)?;
+            if !meta.is_file() || meta.uid() != euid || (meta.mode() & 0o7777) != 0o700 {
+                return Err(Error::Denied);
+            }
+            let file_id = (meta.dev(), meta.ino());
+            drop(file);
+
+            lstat_entry(
+                dir_fd,
+                SESSION_CONTROL_LAUNCHER_LEAF,
+                SFlag::S_IFREG,
+                Some(file_id),
+                Some(0o700),
+            )
+            .map_err(|_| Error::Denied)?;
+            let expected_path = launcher_dir.path().join(SESSION_CONTROL_LAUNCHER_LEAF);
+            let canon = expected_path.canonicalize().map_err(|_| Error::Denied)?;
+            if canon != expected_path {
+                return Err(Error::Denied);
+            }
+            let digest = sha256(script.as_bytes());
+            Ok((canon, digest, file_id))
+        })();
+
+        let (canon, digest, launcher_file_id) = match write_result {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = unlinkat(
+                    dir_fd,
+                    SESSION_CONTROL_LAUNCHER_LEAF,
+                    UnlinkatFlags::NoRemoveDir,
+                );
+                return Err(err);
+            }
+        };
+
         if let Ok(mut map) = verified_session_launchers().lock() {
             map.insert(canon.clone(), digest);
         }
         Ok(Self {
             launcher_path: canon,
             digest,
-            _launcher_dir: dir,
+            launcher_dir,
+            launcher_file_id,
             _listener: listener,
         })
     }
 
-    pub(crate) fn binding_pair(&self) -> (PathBuf, hex_core::ContentDigest) {
+    pub fn binding_pair(&self) -> (PathBuf, hex_core::ContentDigest) {
         (self.launcher_path.clone(), self.digest)
     }
 }
@@ -1350,6 +1667,33 @@ impl Drop for SessionControlLauncherGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = verified_session_launchers().lock() {
             map.remove(&self.launcher_path);
+        }
+        if !self.launcher_dir.is_removed() {
+            let cleanup = (|| -> std::io::Result<()> {
+                self.launcher_dir.verify()?;
+                let dir_fd = self.launcher_dir.dir_fd()?;
+                crate::platform::secure_temp_dir::lstat_entry(
+                    dir_fd,
+                    SESSION_CONTROL_LAUNCHER_LEAF,
+                    nix::sys::stat::SFlag::S_IFREG,
+                    Some(self.launcher_file_id),
+                    None,
+                )?;
+                nix::unistd::unlinkat(
+                    dir_fd,
+                    SESSION_CONTROL_LAUNCHER_LEAF,
+                    nix::unistd::UnlinkatFlags::NoRemoveDir,
+                )?;
+                self.launcher_dir.remove_dir()
+            })();
+            if let Err(err) = cleanup {
+                self.launcher_dir.disarm(false);
+                crate::platform::secure_temp_dir::report_stderr(
+                    "SESSION-MCP",
+                    "drop-failed",
+                    format_args!("{:?}", err.kind()),
+                );
+            }
         }
     }
 }
