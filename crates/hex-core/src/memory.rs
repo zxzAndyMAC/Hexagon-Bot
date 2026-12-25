@@ -1631,14 +1631,67 @@ fn url_contains_high_entropy_secret(url: &str, depth: u8) -> bool {
     false
 }
 
-fn contains_high_entropy_token(text: &str) -> bool {
-    // 1. Inspect every URL (preserving `,`/`;` inside URLs and separating adjacent CJK/non-ASCII text).
-    if for_each_url(text, |url| url_contains_high_entropy_secret(url, 0)) {
-        return true;
+fn is_benign_slash_identifier_list(token: &str) -> bool {
+    if !token.contains('/')
+        || token.contains(['+', '=', '%'])
+        || token.starts_with('/')
+        || token.ends_with('/')
+        || token.contains("//")
+        || detect_known_key_prefix(token).is_some()
+        || contains_jwt_token(token)
+    {
+        return false;
     }
+    let segments: Vec<&str> = token.split('/').collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    let has_code_ext = segments
+        .last()
+        .is_some_and(|s| strip_benign_file_extension(s).is_some());
+    let (mut lower_words, mut total_digits, mut mixed_segs, mut all_short_mixed) = (0, 0, 0, true);
+    for seg in &segments {
+        let b = seg.as_bytes();
+        if seg.is_empty()
+            || seg.len() > 24
+            || !(b[0].is_ascii_alphabetic() || b[0] == b'_')
+            || !b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+            || detect_known_key_prefix(seg).is_some()
+            || contains_jwt_token(seg)
+            || is_high_entropy_candidate(seg, 16, true)
+        {
+            return false;
+        }
+        let uppers = b.iter().filter(|c| c.is_ascii_uppercase()).count();
+        let lowers = b.iter().filter(|c| c.is_ascii_lowercase()).count();
+        let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
+        let non_lead_cluster = b.get(1..).is_some_and(|r| {
+            r.windows(2).any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+        });
+        if uppers > 0 && (lowers == 0 || uppers > 3 || digits > 2 || non_lead_cluster) {
+            return false;
+        }
+        total_digits += digits;
+        if uppers > 0 && lowers > 0 && digits > 0 {
+            if seg.len() >= 10
+                && !(digits == 1
+                    && uppers <= 2
+                    && b.last().is_some_and(u8::is_ascii_digit)
+                    && shannon_entropy_bits(b) < 3.8)
+            {
+                return false;
+            }
+            mixed_segs += 1;
+            all_short_mixed &= seg.len() <= 10 && uppers == 1 && digits == 1;
+        }
+        if b.windows(2).any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_lowercase()) {
+            lower_words += 1;
+        }
+    }
+    lower_words >= 2 && total_digits <= 3 && (has_code_ext || mixed_segs <= 1 || all_short_mixed)
+}
 
-    // 2. Tokenize remaining non-URL candidates by splitting on `!is_ascii_graphic()` so CJK
-    //    punctuation (`：`), curly quotes, and `U+FFFD` never poison adjacent ASCII secrets (P1-1).
+fn contains_high_entropy_in_tokens(text: &str, allow_hex: bool) -> bool {
     for raw in text.split(|c: char| {
         !c.is_ascii_graphic()
             || matches!(
@@ -1647,49 +1700,40 @@ fn contains_high_entropy_token(text: &str) -> bool {
             )
     }) {
         let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '=' | '\\'));
-        if token.contains("://") {
-            continue;
-        }
-        // Only skip explicit filesystem path prefixes (so Base64 secrets containing `/`
-        // like AWS secret access keys ARE inspected and caught; P1-1).
-        if token.starts_with('/')
+        if token.contains("://")
+            || token.starts_with('/')
             || token.starts_with("./")
             || token.starts_with("../")
             || token.starts_with("~/")
+            || (!raw.ends_with('=') && is_benign_slash_identifier_list(token))
         {
             continue;
         }
-        if is_high_entropy_candidate(token, 28, true) {
+        let upper_slash_secret = token.is_ascii()
+            && token.len() >= 28
+            && token.contains('/')
+            && token.bytes().any(|b| b.is_ascii_uppercase())
+            && token.bytes().any(|b| b.is_ascii_digit())
+            && !token.bytes().any(|b| b.is_ascii_lowercase())
+            && shannon_entropy_bits(token.as_bytes()) >= 4.0;
+        if is_high_entropy_candidate(token, 28, allow_hex) || upper_slash_secret {
             return true;
         }
     }
     false
 }
 
-fn contains_high_entropy_workspace_token(text: &str) -> bool {
-    for raw in text.split(|c: char| {
-        !c.is_ascii_graphic()
-            || matches!(
-                c,
-                '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
-            )
-    }) {
-        let token = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '=' | '\\'));
-        if token.contains("://") {
-            continue;
-        }
-        if token.starts_with('/')
-            || token.starts_with("./")
-            || token.starts_with("../")
-            || token.starts_with("~/")
-        {
-            continue;
-        }
-        if is_high_entropy_candidate(token, 28, false) {
-            return true;
-        }
+fn contains_high_entropy_token(text: &str) -> bool {
+    // 1. Inspect every URL (preserving `,`/`;` inside URLs and separating adjacent CJK/non-ASCII text).
+    if for_each_url(text, |url| url_contains_high_entropy_secret(url, 0)) {
+        return true;
     }
-    false
+    // 2. Tokenize remaining non-URL candidates by splitting on `!is_ascii_graphic()` (P1-1).
+    contains_high_entropy_in_tokens(text, true)
+}
+
+fn contains_high_entropy_workspace_token(text: &str) -> bool {
+    contains_high_entropy_in_tokens(text, false)
 }
 
 fn shannon_entropy_bits(bytes: &[u8]) -> f64 {
@@ -2845,5 +2889,61 @@ mod tests {
             redactor.inspect_workspace_source(&format!("const leak = '{hex_canary}';")),
             Err(SecretFinding::CanaryMarker)
         );
+    }
+
+    #[test]
+    fn v38_benign_slash_identifier_list_16_case_matrix() {
+        let redactor = SecretRedactor::new();
+        let positives = [
+            "total/wip/doneCount/completionRate/p0Count",
+            "todo/inProgress/review/doneCount",
+            "p0Count/p1Count/p2Count/totalCount",
+            "src/components/v2/TaskBoardCard.tsx",
+            "crates/hex-daemon/src/transport/wire/mod.rs",
+            "get/post/put/delete/patchHandlerV2",
+            "readFile/writeFile/applyPatch/runShell",
+            "status/priority/assignee/updatedAtMs",
+        ];
+        for sample in positives {
+            assert!(
+                is_benign_slash_identifier_list(sample),
+                "expected benign slash identifier list: {sample}"
+            );
+            assert_eq!(
+                redactor.inspect(sample),
+                Ok(()),
+                "SecretRedactor::inspect must allow benign slash list: {sample}"
+            );
+            assert_eq!(
+                redactor.inspect_workspace_source(sample),
+                Ok(()),
+                "inspect_workspace_source must allow benign slash list: {sample}"
+            );
+        }
+
+        let negatives = [
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "Ab3+Cd9/Ef2gH5iJ8kL1mN4oP7qR0sT3uV6wX9yZ=",
+            "Ab3Cd9Ef2/gH5iJ8kL1/mN4oP7qR0/sT3uV6wX9",
+            "xK9mP2qR7vW4nZ8/aB3cD6eF1gH5jL0mN",
+            "aB9kLm2PqR7vW4nZ8yT1cB6dF/extra",
+            "K7MDENG/X9PQ2R/Z4TV8W/M3NB6C",
+            "sk-live-0123456789abcdef0123456789/foo",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ];
+        for sample in negatives {
+            assert!(
+                !is_benign_slash_identifier_list(sample),
+                "secret must NOT match benign slash identifier list: {sample}"
+            );
+            assert!(
+                redactor.inspect(sample).is_err(),
+                "SecretRedactor::inspect must block secret: {sample}"
+            );
+            assert!(
+                redactor.inspect_workspace_source(sample).is_err(),
+                "inspect_workspace_source must block secret: {sample}"
+            );
+        }
     }
 }

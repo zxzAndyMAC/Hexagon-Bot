@@ -167,13 +167,30 @@ pub(super) fn install_tools(
 
 struct Limits {
     model: Option<u32>,
+    /// Safe input-budget reserve (clamped to `capacity / 2` to prevent false `ContextOverflow`).
     reserve: u32,
+    /// Actual `max_tokens` sent on model requests (uncapped by `HOST_BUDGET / 2` when window unknown).
+    request_max_output_tokens: u32,
     tools: u32,
 }
 impl Limits {
     fn capacity(&self) -> u32 {
         self.model.unwrap_or(HOST_BUDGET)
     }
+}
+
+fn is_reasoning_model(d: &ModelDescriptor) -> bool {
+    if matches!(d.effort_spec, EffortSpec::Levels { .. } | EffortSpec::Budget { .. }) {
+        return true;
+    }
+    let id = d.id.rsplit('/').next().unwrap_or(&d.id).to_ascii_lowercase();
+    matches!(id.as_str(), "o1" | "o3" | "o4")
+        || [
+            "deepseek-", "qwen3", "qwq", "o1-", "o3-", "o4-", "gpt-5", "gemini-2.5", "gemini-3",
+        ]
+        .iter()
+        .any(|p| id.starts_with(p))
+        || (id.starts_with("claude-") && !id.starts_with("claude-3") && (id.contains("-4") || id.contains("-5")))
 }
 
 fn limits(db: &Connection, backend: &BackendId, model: &str) -> Result<Limits> {
@@ -194,25 +211,33 @@ fn limits(db: &Connection, backend: &BackendId, model: &str) -> Result<Limits> {
         .as_ref()
         .and_then(|d| d.context_window)
         .unwrap_or(HOST_BUDGET);
-    let reserve = match descriptor.as_ref() {
-        None => 2048,
-        Some(d) => d
-            .max_output_tokens
-            .unwrap_or(8_192)
-            .min(16_384)
-            .min((capacity / 2).max(1)),
+    let (input_reserve, request_max_output_tokens) = match descriptor.as_ref() {
+        None => (2048, 2048),
+        Some(d) => {
+            let raw_out = match d.max_output_tokens {
+                Some(explicit) => explicit.min(65_536),
+                None if is_reasoning_model(d) => 16_384,
+                None => 8_192,
+            };
+            let req_max = match d.context_window {
+                Some(win) => raw_out.min((win / 2).max(1)),
+                None => raw_out,
+            };
+            (req_max.min((capacity / 2).max(1)), req_max)
+        }
     };
     Ok(Limits {
         tools,
         model: descriptor.as_ref().and_then(|d| d.context_window),
-        reserve,
+        reserve: input_reserve,
+        request_max_output_tokens,
     })
 }
 pub(super) fn window(db: &Connection, backend: &BackendId, model: &str) -> Result<u32> {
     Ok(limits(db, backend, model)?.capacity())
 }
 pub(super) fn reserve(db: &Connection, backend: &BackendId, model: &str) -> Result<u32> {
-    Ok(limits(db, backend, model)?.reserve)
+    Ok(limits(db, backend, model)?.request_max_output_tokens)
 }
 pub(super) fn input_budget(db: &Connection, backend: &BackendId, model: &str) -> Result<u32> {
     let l = limits(db, backend, model)?;
@@ -818,21 +843,50 @@ mod d81_limits_tests {
                     Ok(bid)
                 };
 
-            // 1. deepseek-flash (1_048_576 / 393_216) -> 16_384
+            // 1. deepseek-flash (1_048_576 / 393_216) -> 65_536 (v3.8 removes 16_384 hard cap)
             let b_ds = insert_model("deepseek-flash", Some(1_048_576), Some(393_216))?;
-            assert_eq!(limits(db, &b_ds, "deepseek-flash")?.reserve, 16_384);
+            assert_eq!(
+                limits(db, &b_ds, "deepseek-flash")?.request_max_output_tokens,
+                65_536
+            );
+
+            // 1b. Unknown-limit reasoning model (None / None) -> 16_384 request, 12_288 input_reserve
+            let b_ds_unknown = insert_model("deepseek-v4.1-flash", None, None)?;
+            let l_ds = limits(db, &b_ds_unknown, "deepseek-v4.1-flash")?;
+            assert_eq!(l_ds.request_max_output_tokens, 16_384);
+            assert_eq!(l_ds.reserve, 12_288);
+            assert_eq!(input_budget(db, &b_ds_unknown, "deepseek-v4.1-flash")?, 12_288);
+
+            // 1c. Explicit 32_768 max_output_tokens with unknown window -> 32_768 request, 12_288 input_reserve
+            let b_32k = insert_model("custom-32k", None, Some(32_768))?;
+            let l_32k = limits(db, &b_32k, "custom-32k")?;
+            assert_eq!(l_32k.request_max_output_tokens, 32_768);
+            assert_eq!(l_32k.reserve, 12_288);
 
             // 2. External service with descriptor but max_output_tokens == None -> 8_192
             let b_default = insert_model("gpt-external", Some(128_000), None)?;
-            assert_eq!(limits(db, &b_default, "gpt-external")?.reserve, 8_192);
+            assert_eq!(
+                limits(db, &b_default, "gpt-external")?.request_max_output_tokens,
+                8_192
+            );
 
             // 3. Small window (4096 / None) -> clamped by capacity / 2 == 2_048
             let b_small = insert_model("small-4k", Some(4_096), None)?;
-            assert_eq!(limits(db, &b_small, "small-4k")?.reserve, 2_048);
+            assert_eq!(
+                limits(db, &b_small, "small-4k")?.request_max_output_tokens,
+                2_048
+            );
+            let b_small_8k = insert_model("deepseek-small-8k", Some(8_192), None)?;
+            let l_8k = limits(db, &b_small_8k, "deepseek-small-8k")?;
+            assert_eq!(l_8k.request_max_output_tokens, 4_096);
+            assert_eq!(l_8k.reserve, 4_096);
 
             // 4. Static loopback fixture (descriptor == None) -> 2_048 zero regression!
             let b_loopback = BackendId::new(fresh());
-            assert_eq!(limits(db, &b_loopback, "loopback-chat")?.reserve, 2_048);
+            assert_eq!(
+                limits(db, &b_loopback, "loopback-chat")?.request_max_output_tokens,
+                2_048
+            );
             Ok(())
         })
     }

@@ -196,7 +196,10 @@ impl NativeRun {
                 let b = before.as_deref().unwrap_or("new");
                 let sha = w3_work::files::sha(text);
                 let t = format!("{path} {b} → {sha} [{call_id}/{}]", self.binding.generation);
-                Some(("native_write", t, base_h, true, "Native workspace edit"))
+                let bucket = before
+                    .is_none()
+                    .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive);
+                Some(("native_write", t, base_h, true, "Native workspace edit", bucket))
             }
             Operation::DirectWrite(_, summary, destructive) => {
                 require(eff != Mode::ReadOnlyPlan)?;
@@ -204,24 +207,24 @@ impl NativeRun {
                     "{summary} [{call_id}/{}]",
                     self.binding.generation
                 ));
+                let bucket = (!*destructive)
+                    .then_some(tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive);
                 Some((
                     "native_write",
                     t,
                     base_h || *destructive,
                     true,
                     "Native workspace edit",
+                    bucket,
                 ))
             }
-            Operation::DirectCommand(_, display_cmd, _, risk, hook) => {
+            Operation::DirectCommand(cmd, display_cmd, cwd, risk, hook) => {
                 require(eff != Mode::ReadOnlyPlan && self.policy.allow_shell)?;
                 let high = *risk == Risk::DestructiveMutation || *hook;
-                Some((
-                    "native_command",
-                    clip(display_cmd),
-                    base_h || high,
-                    high,
-                    "Native workspace command",
-                ))
+                let bucket = tools::is_safe_workspace_shell_for_bucket(
+                    root, &[], eff, cmd, cwd.as_deref(), *risk, *hook, false,
+                ).then_some(tools::approval_broker::SessionGrantBucket::WorkspaceSafeCommand);
+                Some(("native_command", clip(display_cmd), base_h || high, high, "Native workspace command", bucket))
             }
         };
         let is_direct_async = matches!(
@@ -229,7 +232,24 @@ impl NativeRun {
             Operation::DirectWrite(..) | Operation::DirectCommand(..)
         );
         let mut settled_receipt = None;
-        if let Some((tool_name, target, human, high_severity, note)) = spec {
+        if let Some((tool_name, target, human, high_severity, note, bucket)) = spec {
+            let reused_grant = if human && let Some(bucket) = bucket {
+                let (sid, bid, scope, generation, tier) = (
+                    self.lane.active.session_id.clone(),
+                    self.lane.active.summary.bot_id.clone(),
+                    root.scope.clone(),
+                    root.generation.clone(),
+                    self.policy.tier,
+                );
+                self.rt.store.db.call(move |db| {
+                    tools::approval_broker::find_reusable_session_grant(
+                        db, &sid, &bid, &scope, &generation, tier, bucket,
+                    )
+                })?
+            } else {
+                None
+            };
+            let needs_prompt = human && reused_grant.is_none();
             let input = guardian::GuardianInput {
                 session_id: &self.lane.active.session_id,
                 turn_id: &self.lane.active.turn_id,
@@ -238,16 +258,14 @@ impl NativeRun {
                 tool_name,
                 command_or_target: &target,
                 workspace_bound_ok: true,
-                requires_host_receipt: human,
+                requires_host_receipt: needs_prompt,
                 secret: &[],
                 parent_cancel: &self.parent,
             };
-            let dec = if human {
-                GuardianVerdictKind::EscalateNeedsYou
-            } else {
-                GuardianVerdictKind::AllowLowRisk
-            };
-            let ann = guardian::record_deterministic(&self.rt.store, &input, dec, note);
+            let dec = if needs_prompt { GuardianVerdictKind::EscalateNeedsYou } else { GuardianVerdictKind::AllowLowRisk };
+            let ann = guardian::record_deterministic(
+                &self.rt.store, &input, dec, if reused_grant.is_some() { "Reused approved session grant" } else { note },
+            );
             let mut approval_payload = None;
             if human {
                 let req = tools::approval_broker::ApprovalRequestSpec {
@@ -263,44 +281,59 @@ impl NativeRun {
                     guardian: Some(ann.clone()),
                     mcp_min_autonomy: None,
                 };
-                let (id, rx) = self.approvals.register(&self.rt, req)?;
-                let res = std::future::poll_fn(move |cx| {
-                    use std::task::Poll;
-                    if Instant::now() >= expires
-                        || self.parent.is_cancelled()
-                        || !self.channel.current()
-                    {
-                        return Poll::Ready(None);
-                    }
-                    match rx.try_recv() {
-                        Ok(v) => Poll::Ready(Some(v)),
-                        Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
-                        Err(mpsc::TryRecvError::Empty) => {
-                            let Ok(mut w) = self.wake.lock() else {
-                                return Poll::Ready(None);
-                            };
-                            *w = Some(cx.waker().clone());
-                            Poll::Pending
+                if let Some(grant_id) = reused_grant {
+                    let receipt = tools::approval_broker::publish_reused_session_grant(
+                        &self.rt,
+                        &req,
+                        call_id.clone(),
+                        grant_id,
+                    );
+                    approval_payload = receipt.payload;
+                    authority = if call.verdict == Verdict::RequireScopedApproval {
+                        NativeAuthority::Scoped
+                    } else {
+                        NativeAuthority::Human
+                    };
+                } else {
+                    let (id, rx) = self.approvals.register_with_bucket(&self.rt, req, bucket)?;
+                    let res = std::future::poll_fn(move |cx| {
+                        use std::task::Poll;
+                        if Instant::now() >= expires
+                            || self.parent.is_cancelled()
+                            || !self.channel.current()
+                        {
+                            return Poll::Ready(None);
                         }
-                    }
-                })
-                .await;
-                self.approvals.remove(&id);
-                let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
-                    return Ok(None);
-                };
-                approval_payload = Some(ToolReceiptPayload::Approval {
-                    approval_id: id,
-                    tool_name: tool_name.to_owned(),
-                    target: target.clone(),
-                    tier: self.policy.tier,
-                    requires_host_approval_receipt: true,
-                    resolution: Some(resolution),
-                    guardian_verdict: Some(ann.verdict),
-                    guardian_source: Some(ann.source),
-                    guardian_risk_note: Some(ann.risk_note),
-                });
-                authority = NativeAuthority::Human;
+                        match rx.try_recv() {
+                            Ok(v) => Poll::Ready(Some(v)),
+                            Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+                            Err(mpsc::TryRecvError::Empty) => {
+                                let Ok(mut w) = self.wake.lock() else {
+                                    return Poll::Ready(None);
+                                };
+                                *w = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        }
+                    })
+                    .await;
+                    self.approvals.remove(&id);
+                    let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
+                        return Ok(None);
+                    };
+                    approval_payload = Some(ToolReceiptPayload::Approval {
+                        approval_id: id,
+                        tool_name: tool_name.to_owned(),
+                        target: target.clone(),
+                        tier: self.policy.tier,
+                        requires_host_approval_receipt: true,
+                        resolution: Some(resolution),
+                        guardian_verdict: Some(ann.verdict),
+                        guardian_source: Some(ann.source),
+                        guardian_risk_note: Some(ann.risk_note),
+                    });
+                    authority = NativeAuthority::Human;
+                }
             }
             if is_direct_async {
                 settled_receipt = Some((

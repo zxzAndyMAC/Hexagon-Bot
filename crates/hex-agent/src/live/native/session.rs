@@ -222,7 +222,9 @@ impl<'a, H: NativeHost> Run<'a, H> {
             return Ok(None);
         }
         let mut verdict = mode.evaluate_tool_risk(risk, hook);
-        if mode == Mode::ControlledApproval && risk != Risk::ReadOnlyProbe {
+        if (mode == Mode::ControlledApproval && risk != Risk::ReadOnlyProbe)
+            || (mode != Mode::ReadOnlyPlan && risk == Risk::ExternalSideEffect)
+        {
             verdict = Verdict::RequireHumanApproval;
         }
         let call = NativeCall {
