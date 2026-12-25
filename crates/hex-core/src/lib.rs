@@ -104,10 +104,13 @@ pub mod capability_resolver;
 pub mod condenser;
 pub mod context_budget;
 pub mod cua;
+pub mod diag_budget;
 pub mod ecosystem_import;
 pub mod effort_policy;
+pub mod epoch_policy;
 pub mod fallback;
 pub mod fts_query;
+pub mod fuzzy_match;
 pub mod gitignore_matcher;
 pub mod group;
 pub mod group_tasks;
@@ -144,6 +147,7 @@ pub mod time;
 pub mod upgrade_manifest;
 pub mod upgrade_recovery;
 pub mod voice_policy;
+pub mod workspace_tree_policy;
 
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
@@ -188,6 +192,12 @@ pub use cua::{
     ContentTrust, CssBoundingBox, CuaRun, CuaState, CuaTarget, ElementAnnotation,
     ElementAnnotationInput, FocusError, FocusGuard, FocusTicket,
 };
+pub use diag_budget::{
+    AI_DIAG_CLUSTER_THRESHOLD, DIAG_CACHE_MAX_BYTES, DIAG_DEBOUNCE_MS, DiagBudgetPolicy,
+    DiagCacheWarmth, DiagRunBudget, DiagTier, DiagToolchainKind, FAST_TIER_BUDGET_MS,
+    INCREMENTAL_COLD_BUDGET_MS, INCREMENTAL_WARM_BUDGET_MS, MAX_DIAG_BUDGET_MS, MIN_DIAG_BUDGET_MS,
+    budget_ms, evict_cache_entries_lru, plan_toolchain_schedule, should_cluster_with_ai, tier_for,
+};
 pub use ecosystem_import::{
     EcosystemCandidate, EcosystemDiffItem, EcosystemDiffStatus, EcosystemImportError,
     EcosystemItemKind, EcosystemSourceKind, ExistingEcosystemItem, MAX_ECOSYSTEM_CONFIG_BYTES,
@@ -199,6 +209,15 @@ pub use effort_policy::{
     EffortLevel, EffortPolicy, EffortSelection, EffortValidationError, ModelCapabilitySpec,
     ModelDescriptor, ModelSwitchEffortDecision, ReasoningEffort, ResolvedEffort, TurnEffortView,
 };
+pub use epoch_policy::{
+    CACHE_TTL_IDLE_MS, ControlIntentAction, ControlIntentInput, DEFAULT_THRESHOLD_PCT,
+    DIRECT_EXECUTE_CONFIDENCE_BPS, EpochInheritMode, EpochPolicyAction, EpochRotationPolicy,
+    EpochTriggerInput, IDLE_MILESTONE_MIN_PCT, IntentDecision, IntentPolarity, IntentTriggerSource,
+    MAX_THRESHOLD_PCT, MIN_AUTO_ROTATE_TURN_GAP, MIN_INTENT_CONFIDENCE_BPS, MIN_THRESHOLD_PCT,
+    PolicyTargetScope, PolicyTriggerOutcome, PolicyTriggerReason, SNOOZE_PCT_CAP, SNOOZE_PCT_STEP,
+    SNOOZE_TURN_STEP, SnoozeWindow, compute_snooze, decide_control_intent, evaluate_policy_trigger,
+    guard_utterance_polarity, resolve_effective_policy,
+};
 pub use fallback::{
     CandidateRequirements, CandidateSelection, ChainConfigState, ChainError, DataEgressScope,
     FailureClassification, FailureGate, FailureKind, FailureSignal, FallbackChain, FallbackSlot,
@@ -209,6 +228,10 @@ pub use fts_query::{
     DEFAULT_SNIPPET_MAX_CHARS, FtsQueryError, MAX_FTS_QUERY_CHARS, MAX_FTS_QUERY_TOKENS,
     SanitizedFtsQuery, TextHighlightRange, build_highlight_snippet, normalize_for_fts_index,
     sanitize_fts5_query,
+};
+pub use fuzzy_match::{
+    FuzzyMatchResult, FuzzyMatcher, FuzzyRankKey, MAX_FUZZY_PATH_CHARS, MAX_FUZZY_QUERY_CHARS,
+    RECENT_TURN_BOOST_SCORE, cmp_fuzzy_rank,
 };
 pub use group::{
     AiRouteDecisionInput, AiRouteValidationError, AssemblyDraft, BotHandoffDecision,
@@ -306,13 +329,16 @@ pub use prompt_trigger::{
     detect_cache_regression,
 };
 pub use scm_worktree::{
-    AccountQuotaSnapshot, AccountScope, ActiveTurnGuard, ActiveTurnGuardError,
-    ApiResponseDisposition, CheckRunSample, CheckRunStatus, CheckoutKind,
-    DEFAULT_RESERVE_RATIO_BPS, GitMutationKind, LeaseError, LeaseLevel, LeaseTarget, LeaseToken,
+    AUTO_STASH_MESSAGE, AccountQuotaSnapshot, AccountScope, ActiveTurnGuard, ActiveTurnGuardError,
+    ApiResponseDisposition, BRANCH_SWITCH_LOCK_ORDER, BranchSwitchPlan, BranchSwitchRequest,
+    CheckRunSample, CheckRunStatus, CheckoutKind, DEFAULT_RESERVE_RATIO_BPS, GitMutationKind,
+    LeaseError, LeaseLevel, LeaseTarget, LeaseToken, MAX_GIT_BRANCH_NAME_BYTES, MAX_SYMLINK_HOPS,
     QuotaDenyReason, QuotaGateDecision, QuotaReserveGate, ReclaimBlockedReason, ReclaimGateFailure,
-    ReclaimPrecheck, RequestPriority, ScmScopeError, WorktreeId, WorktreeLeaseManager,
-    WorktreeLeaseSlot, WorktreeLifecycle, WorktreeSpec, WorktreeStateMachine,
-    dedupe_superseded_check_runs,
+    ReclaimPrecheck, RequestPriority, ScmLockAcquisition, ScmPolicyError, ScmScopeError,
+    WorktreeId, WorktreeLeaseManager, WorktreeLeaseSlot, WorktreeLeaseTarget, WorktreeLifecycle,
+    WorktreeSpec, WorktreeStateMachine, dedupe_superseded_check_runs, evaluate_branch_switch,
+    plan_multi_root_leases, resolve_symlink_chain, validate_cat_file_spec,
+    validate_git_branch_name,
 };
 pub use session::{
     ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
@@ -374,4 +400,11 @@ pub use voice_policy::{
     estimate_pcm_duration_ms, is_fallback_allowed, is_valid_sha256_hex, merge_hotword_sources,
     pinned_local_model, pinned_local_models, resolve_polish_outcome, sanitize_hotwords,
     validate_language_hint, validate_track_engine, validate_wav_16k_mono_pcm, verify_model_sha256,
+};
+pub use workspace_tree_policy::{
+    DROP_STREAM_COPY_CHUNK_BYTES, DropBatchBudgetInput, MAX_DROP_BATCH_TOTAL_BYTES,
+    MAX_DROP_RECURSION_DEPTH, MAX_DROP_SINGLE_FILE_BYTES, MAX_DROP_TOP_LEVEL_ITEMS,
+    MAX_DROP_TOTAL_FILES, MAX_TRASH_DESCENDANT_SCAN, TreePolicyError, check_drop_batch_budget,
+    has_ancestor_inode_cycle, next_keep_both_name, validate_rename_operation,
+    validate_trash_operation, validate_workspace_rel_path,
 };

@@ -8,6 +8,8 @@
 //!   checkout, or exhausting interactive SCM quota): corrupts in-flight user
 //!   work or starves interactive commands.
 
+mod lease_policy;
+pub use lease_policy::*;
 mod reclaim;
 pub use reclaim::*;
 
