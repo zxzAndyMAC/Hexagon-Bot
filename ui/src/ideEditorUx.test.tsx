@@ -8,6 +8,7 @@
 // 4. 7-locale i18n parity for ide.modePreview & ide.modeSource with zero CJK leakage in non-CJK locales.
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { EditorView } from '@codemirror/view'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import i18n from '@/i18n'
 import enLocale from '@/i18n/locales/en.json'
@@ -29,10 +30,9 @@ let host: HTMLDivElement | null = null
 let root: Root | null = null
 let demo: DemoTransport
 
-function setTextareaValue(ta: HTMLTextAreaElement, nextValue: string): void {
-  const proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')
-  proto?.set?.call(ta, nextValue)
-  ta.dispatchEvent(new Event('input', { bubbles: true }))
+function findCm6View(el: HTMLElement): EditorView | null {
+  const cm = el.querySelector<HTMLElement>('.cm-editor')
+  return cm ? EditorView.findFromDOM(cm) : null
 }
 
 async function waitForCondition(check: () => boolean, maxAttempts = 40): Promise<void> {
@@ -205,9 +205,9 @@ describe('D58-UI-IDE-EDITOR: Markdown Preview | Source dual mode', () => {
     expect(previewPane.querySelector('table')).not.toBeNull()
     expect(previewPane.querySelector('th')?.textContent).toBe('Gate')
     expect(previewPane.querySelector('[data-slot="code-block"] .hx-tk-k')).not.toBeNull()
-    expect(el.querySelector('[data-ide-editor-textarea]')).toBeNull()
+    expect(el.querySelector('.cm-editor')).toBeNull()
 
-    // Click Source -> mounts IdeCodeSurface with editable textarea and Shiki overlay
+    // Click Source -> mounts IdeCodeSurface with editable CodeMirror 6 EditorView
     await act(async () => {
       sourceTab.click()
     })
@@ -215,16 +215,14 @@ describe('D58-UI-IDE-EDITOR: Markdown Preview | Source dual mode', () => {
     expect(previewTab.getAttribute('aria-selected')).toBe('false')
     expect(el.querySelector('[data-slot="ide-markdown-preview"]')).toBeNull()
 
-    const ta = el.querySelector<HTMLTextAreaElement>('[data-ide-editor-textarea]')!
-    expect(ta).not.toBeNull()
-    expect(ta.value).toBe(initialMd)
-    expect(ta.getAttribute('data-ide-overlay-active')).toBe('true')
-    expect(el.querySelector('[data-slot="ide-shiki-overlay"]')).not.toBeNull()
+    await waitForCondition(() => findCm6View(el) !== null)
+    const view = findCm6View(el)!
+    expect(view.state.doc.toString()).toBe(initialMd)
 
     // Edit dirty draft in Source
     const editedMd = '# Updated Draft Heading\n\nLive unsaved paragraph.\n'
     await act(async () => {
-      setTextareaValue(ta, editedMd)
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: editedMd } })
     })
     expect(useAppStore.getState().ideDraftsByPath[mdPath]).toBe(editedMd)
 
@@ -243,7 +241,8 @@ describe('D58-UI-IDE-EDITOR: Markdown Preview | Source dual mode', () => {
       previewTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
     })
     expect(sourceTab.getAttribute('aria-selected')).toBe('true')
-    expect(el.querySelector('[data-ide-editor-textarea]')).not.toBeNull()
+    await waitForCondition(() => el.querySelector('.cm-editor') !== null)
+    expect(el.querySelector('.cm-editor')).not.toBeNull()
 
     await act(async () => {
       sourceTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
@@ -284,6 +283,9 @@ describe('D58-UI-IDE-EDITOR: Markdown Preview | Source dual mode', () => {
     })
     expect(sourceTab().getAttribute('aria-selected')).toBe('true')
     expect(previewTab().getAttribute('aria-selected')).toBe('false')
+    await waitForCondition(
+      () => el.querySelector('[data-ide-gutter-line="3"]')?.getAttribute('data-ide-line-highlighted') === 'true',
+    )
     expect(el.querySelector('[data-slot="ide-code-surface"]')).not.toBeNull()
     expect(el.querySelector('[data-ide-gutter-line="3"]')?.getAttribute('data-ide-line-highlighted')).toBe('true')
 
@@ -398,25 +400,28 @@ describe('D58-UI-IDE-EDITOR: All-extension & special-filename pure-JS dynamic Sh
       expect(badge?.textContent, `badge for ${c.relPath}`).toBe(c.expectedLabel)
       expect(el.querySelector('[data-slot="ide-markdown-mode-tabs"]')).toBeNull()
 
-      await waitForCondition(() => el.querySelector('[data-slot="ide-shiki-overlay"]') !== null)
+      await waitForCondition(() => {
+        const cmContent = el.querySelector('.cm-content')
+        return Boolean(cmContent && c.requiredClasses.every((cls) => cmContent.querySelector(cls) !== null))
+      })
 
-      const overlay = el.querySelector<HTMLPreElement>('[data-slot="ide-shiki-overlay"]')!
-      const ta = el.querySelector<HTMLTextAreaElement>('[data-ide-editor-textarea]')!
-      expect(overlay, `overlay for ${c.relPath}`).not.toBeNull()
-      expect(ta.getAttribute('data-ide-overlay-active')).toBe('true')
+      const cmContent = el.querySelector<HTMLElement>('.cm-content')!
+      const cmScroller = el.querySelector<HTMLElement>('.cm-scroller')!
+      expect(cmContent, `cm-content for ${c.relPath}`).not.toBeNull()
+      expect(cmScroller, `cm-scroller for ${c.relPath}`).not.toBeNull()
 
       for (const cls of c.requiredClasses) {
-        expect(overlay.querySelector(cls), `${c.relPath} should emit ${cls}`).not.toBeNull()
+        expect(cmContent.querySelector(cls), `${c.relPath} should emit ${cls}`).not.toBeNull()
       }
 
-      // Verify scrollLeft & scrollTop sync from textarea to overlay
+      // Verify CM6 unified scroller accepts scrollTop & scrollLeft updates cleanly
       await act(async () => {
-        ta.scrollTop = 48
-        ta.scrollLeft = 24
-        ta.dispatchEvent(new Event('scroll'))
+        cmScroller.scrollTop = 48
+        cmScroller.scrollLeft = 24
+        cmScroller.dispatchEvent(new Event('scroll'))
       })
-      expect(overlay.scrollTop).toBe(48)
-      expect(overlay.scrollLeft).toBe(24)
+      expect(cmScroller.scrollTop).toBe(48)
+      expect(cmScroller.scrollLeft).toBe(24)
     }
   })
 })

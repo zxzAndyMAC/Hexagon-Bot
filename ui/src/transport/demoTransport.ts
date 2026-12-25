@@ -16,6 +16,8 @@ import {
   type CanonicalSessionSnapshot,
   type CommandRequest,
   type CommandResponse,
+  type CommitDroppedImportRequest,
+  type CommitDroppedImportResult,
   type ConnectorAuthPlan,
   type ConnectorView,
   type CuaEmergencyStopAck,
@@ -105,7 +107,10 @@ import {
   type HexClient,
   type HostCommandAckHandler,
   type HostErrorHandler,
+  type IdeDropStagedHandler,
   type LocalPreviewFileResult,
+  type NativeDragHoverEvent,
+  type NativeDragHoverHandler,
   type PickWorkspaceResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
@@ -139,6 +144,17 @@ import {
   sha256HexBytes,
   type DemoAdeP0Context,
 } from './demoAdeP0Handlers'
+import {
+  createDemoIdeTreeState,
+  demoCommitDroppedImport,
+  demoStageDroppedImport,
+  demoTrashWorkspaceEntry,
+  emitDemoNativeDragHover,
+  handleDemoIdeTreeCommand,
+  handleDemoIdeTreeQuery,
+  type DemoIdeTreeContext,
+  type DemoIdeTreeState,
+} from './demoIdeTreeHandlers'
 import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 
 interface DemoSubHandleState {
@@ -276,6 +292,7 @@ export class DemoTransport implements HexClient {
   private skillBindings: SkillBindingSummary[]
   private ptySessions = new Map<PtySessionId, PtySessionSummary>()
   private adeP0State = createDemoAdeP0State()
+  private ideTreeState!: DemoIdeTreeState
   private upgradeStatus: UpgradeStatusSnapshot
   private recoveryCheckpoints: RecoveryCheckpointSummary[]
   // Wave 3 state
@@ -1166,6 +1183,7 @@ export class DemoTransport implements HexClient {
     this.lookAroundSuggestions = makeDemoLookAroundSuggestions(DEMO_REPO_SCOPE_ID, baseTs)
     this.needsYouEntries = makeDemoNeedsYou(DEMO_REPO_SCOPE_ID, baseTs)
     this.workspaceFiles = makeDemoWorkspaceFiles()
+    this.ideTreeState = createDemoIdeTreeState(this.workspaceFiles)
     this.w3 = new DemoW3Controller({
       sessions: this.sessions,
       backends: this.backends,
@@ -1282,6 +1300,25 @@ export class DemoTransport implements HexClient {
       schedule: (fn, ms) => this.schedule(fn, ms),
       emit: (predicate, payload) => this.emit(predicate, payload),
     }
+  }
+
+  private ideTreeCtx(): DemoIdeTreeContext {
+    return {
+      state: this.ideTreeState,
+      workspaceFiles: this.workspaceFiles,
+      nextId: (prefix) => this.nextId(prefix),
+      nowMs,
+    }
+  }
+
+  public emitDemoNativeDragHoverForTest(ev: NativeDragHoverEvent): void {
+    emitDemoNativeDragHover(this.ideTreeState, ev)
+  }
+
+  public stageDemoDroppedImportForTest(
+    input: Parameters<typeof demoStageDroppedImport>[1],
+  ) {
+    return demoStageDroppedImport(this.ideTreeCtx(), input)
   }
 
   /** Test helper to seed or externally mutate a demo workspace file (e.g. 2 MiB round-trip or CAS conflict). */
@@ -1406,6 +1443,16 @@ export class DemoTransport implements HexClient {
   async openWith(args: DesktopFileActionArgs): Promise<void> { this.w3.openWith(args) }
   async openInEditor(args: DesktopFileActionArgs): Promise<void> { this.w3.openInEditor(args) }
   async openInTerminal(args: DesktopFileActionArgs): Promise<void> { this.w3.openInTerminal(args) }
+  async trashWorkspaceEntry(args: DesktopFileActionArgs): Promise<void> { demoTrashWorkspaceEntry(this.ideTreeCtx(), args) }
+  async commitDroppedImport(req: CommitDroppedImportRequest): Promise<CommitDroppedImportResult> { return demoCommitDroppedImport(this.ideTreeCtx(), req) }
+  async subscribeNativeDragHover(handler: NativeDragHoverHandler): Promise<() => void> {
+    this.ideTreeState.hoverHandlers.add(handler)
+    return () => { this.ideTreeState.hoverHandlers.delete(handler) }
+  }
+  async subscribeIdeDropStaged(handler: IdeDropStagedHandler): Promise<() => void> {
+    this.ideTreeState.dropStagedHandlers.add(handler)
+    return () => { this.ideTreeState.dropStagedHandlers.delete(handler) }
+  }
   async restartDaemon() { return this.w3.restartDaemon() }
   async applyAppUpdateRestart(args: { targetVersion: string; binaryDigest: string }) { return this.w3.applyAppUpdateRestart(args) }
   async readThirdPartyNotices() { return this.w3.readThirdPartyNotices() }
@@ -2077,6 +2124,8 @@ export class DemoTransport implements HexClient {
         }
 
       default: {
+        const ideTreeRes = handleDemoIdeTreeQuery(this.ideTreeCtx(), req)
+        if (ideTreeRes) return ideTreeRes
         const wbRes = handleDemoWorktreeBrowserQuery(this.worktreeBrowserCtx(), req)
         if (wbRes) return wbRes
         const adeRes = handleDemoAdeP0Query(this.adeP0Ctx(), req)
@@ -3121,6 +3170,8 @@ export class DemoTransport implements HexClient {
       }
 
       default: {
+        const ideTreeRes = handleDemoIdeTreeCommand(this.ideTreeCtx(), req)
+        if (ideTreeRes) return ideTreeRes
         const wbRes = handleDemoWorktreeBrowserCommand(this.worktreeBrowserCtx(), req, ts)
         if (wbRes) return wbRes
         const adeRes = handleDemoAdeP0Command(this.adeP0Ctx(), req, ts)

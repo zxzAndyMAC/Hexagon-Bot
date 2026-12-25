@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+import { EditorView } from '@codemirror/view'
 import type {
   BackendUpdatePlan,
   CommandRequest,
@@ -32,10 +33,16 @@ function wrapDemoClient(demo: DemoTransport, overrides: Partial<HexClient>): Hex
   return Object.assign(Object.create(Object.getPrototypeOf(demo)) as DemoTransport, demo, overrides)
 }
 
-function setTextareaValue(el: HTMLTextAreaElement, value: string): void {
-  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-  setter?.call(el, value)
-  el.dispatchEvent(new Event('input', { bubbles: true }))
+async function waitForCm6View(host: HTMLElement): Promise<EditorView> {
+  for (let i = 0; i < 40; i += 1) {
+    const cm = host.querySelector<HTMLElement>('.cm-editor')
+    const view = cm ? EditorView.findFromDOM(cm) : null
+    if (view) return view
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10))
+    })
+  }
+  throw new Error('CM6 EditorView did not mount in time')
 }
 
 describe('W3-UI-V3-REVIEW-FIX Regression Suite (B1–B5b)', () => {
@@ -101,14 +108,14 @@ describe('W3-UI-V3-REVIEW-FIX Regression Suite (B1–B5b)', () => {
     })
 
     const saveBtn = () => host!.querySelector<HTMLButtonElement>('[data-ide-save-btn]')!
-    const textarea = () => host!.querySelector<HTMLTextAreaElement>('[data-ide-editor-textarea]')!
+    const cmView = await waitForCm6View(host)
 
     // 1. Clean (non-dirty) file must NOT save via click or Cmd+S / Ctrl+S
     expect(saveBtn().getAttribute('aria-disabled')).toBe('true')
     await act(async () => {
       saveBtn().click()
-      textarea().dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
-      textarea().dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }))
+      cmView.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
+      cmView.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }))
     })
     expect(writeCalls).toHaveLength(0)
 
@@ -120,10 +127,10 @@ describe('W3-UI-V3-REVIEW-FIX Regression Suite (B1–B5b)', () => {
       })
     })
     expect(saveBtn().getAttribute('aria-disabled')).toBe('true')
-    expect(textarea().readOnly).toBe(true)
+    expect(cmView.state.readOnly).toBe(true)
     await act(async () => {
       saveBtn().click()
-      textarea().dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
+      cmView.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
     })
     const truncatedRes = await useAppStore.getState().saveWorkspaceFile(sessionId, scopeId, filePath)
     expect(truncatedRes).toBe('failed')
@@ -140,7 +147,7 @@ describe('W3-UI-V3-REVIEW-FIX Regression Suite (B1–B5b)', () => {
     expect(saveBtn().getAttribute('aria-disabled')).toBe('true')
     await act(async () => {
       saveBtn().click()
-      textarea().dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
+      cmView.contentDOM.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true }))
     })
     const missingShaRes = await useAppStore.getState().saveWorkspaceFile(sessionId, scopeId, filePath)
     expect(missingShaRes).toBe('failed')
@@ -175,22 +182,25 @@ describe('W3-UI-V3-REVIEW-FIX Regression Suite (B1–B5b)', () => {
       )
     })
 
-    const ta = host.querySelector<HTMLTextAreaElement>('[data-ide-editor-textarea]')!
+    const cmView = await waitForCm6View(host)
     // Line 2 ("line2 target") starts at index 6 and ends at index 18
-    expect(ta.selectionStart).toBe(6)
-    expect(ta.selectionEnd).toBe(18)
+    expect(cmView.state.selection.main.from).toBe(6)
+    expect(cmView.state.selection.main.to).toBe(18)
 
     // User places caret after line 2 and types characters; effect must NOT re-select line 2
     const nextText = 'line1\nline2 target!\nline3'
     await act(async () => {
-      setTextareaValue(ta, nextText)
-      ta.setSelectionRange(19, 19)
+      cmView.contentDOM.blur()
+      cmView.dispatch({
+        changes: { from: 0, to: cmView.state.doc.length, insert: nextText },
+        selection: { anchor: 19, head: 19 },
+      })
     })
 
-    expect(ta.value).toBe(nextText)
+    expect(cmView.state.doc.toString()).toBe(nextText)
     expect(useAppStore.getState().ideDraftsByPath[filePath]).toBe(nextText)
-    expect(ta.selectionStart).toBe(19)
-    expect(ta.selectionEnd).toBe(19)
+    expect(cmView.state.selection.main.from).toBe(19)
+    expect(cmView.state.selection.main.to).toBe(19)
   })
 
   it('B3 + Cleanup #2: resolves prefixed bot:/group: custom avatar keys and closes GroupChatOverlays on Escape/outside pointerdown', async () => {
