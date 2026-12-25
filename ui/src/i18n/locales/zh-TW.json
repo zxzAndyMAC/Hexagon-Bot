@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} 暫時無回應，請稍後重試或切換其他引擎",
       "transientDesc": "可能是暫時性網路波動或服務忙碌，您可以立即重試或切換至其他就緒引擎。",
       "actionSwitchEngine": "切換引擎",
-      "actionOpenProviders": "模型服務商"
+      "actionOpenProviders": "模型服務商",
+      "outputTruncatedTitle": "本輪輸出達到長度上限，已暫停",
+      "outputTruncatedDesc": "模型在完成前觸及單次輸出上限。點擊下方按鈕即可接著產生剩餘內容。",
+      "actionContinueTruncated": "繼續產生剩餘部分",
+      "continueTruncatedPrompt": "請從上次中斷處繼續，完成剩餘部分。"
     },
     "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。",
     "unknownSideEffectResolvedBadge": "已核查解鎖",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "全自動執行",
     "fullAutonomyDesc": "極少暫停確認 — 請謹慎使用。",
     "readOnlyBotBadge": "唯讀 Bot (L0)",
-    "readOnlyBotTooltip": "目前 Bot 已設定為唯讀工具權限 (L0)，即使已綁定工作目錄，也不會執行檔案寫入或修改指令。"
+    "readOnlyBotTooltip": "目前 Bot 已設定為唯讀工具權限 (L0)，即使已綁定工作目錄，也不會執行檔案寫入或修改指令。",
+    "clampedTooltip": "目前生效：{{effective}}（本對話請求 {{requested}}，受全域 {{ceiling}} 上限限制）",
+    "clampedBanner": "目前實際生效為 {{effective}}。本對話請求 {{requested}}，但全域上限為 {{ceiling}}；選擇更高檔位會先請求提升全域上限。",
+    "requiresGlobalRaise": "需提升全域上限"
   },
   "presence": {
     "idle": "閒置",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "預覽渲染異常或已被安全攔截，已自動切換為原始碼檢視。",
     "fallbackCsvError": "CSV 格式異常，已自動切換為原始碼檢視。",
     "fallbackSvgError": "SVG 清洗後無效或為空，已自動切換為原始碼檢視。",
-    "fallbackMermaidError": "Mermaid 語法錯誤，已自動切換為原始碼檢視。"
+    "fallbackMermaidError": "Mermaid 語法錯誤，已自動切換為原始碼檢視。",
+    "inlineDefaultHtmlTitle": "互動預覽",
+    "inlineDefaultSvgTitle": "SVG 圖形",
+    "inlineFrameTitle": "互動預覽：{{title}}",
+    "inlineOpenWorkbench": "在右側工作台展開",
+    "inlineViewSource": "檢視原始碼",
+    "inlineBackToPreview": "返回預覽",
+    "inlineCollapse": "摺疊預覽",
+    "inlineExpand": "展開預覽",
+    "inlineExportSvg": "匯出 .svg 檔案",
+    "inlineCopySvg": "複製 SVG 程式碼",
+    "inlineLinkedWorkbench": "已在右側工作台開啟",
+    "inlineFocusWorkbench": "聚焦右側",
+    "inlineRestoreHere": "在此恢復內嵌",
+    "inlineEmpty": "暫無可預覽內容",
+    "inlineResume": "點擊恢復預覽",
+    "inlinePausedHint": "已暫停舊預覽以維持流暢",
+    "inlineScrollToLoad": "捲動至此自動載入預覽",
+    "inlineLoading": "正在安全載入預覽…",
+    "inlineLoadFailed": "無法載入預覽內容",
+    "inlineLoadTimeout": "預覽載入逾時",
+    "inlineTooLarge": "預覽內容超出 2 MiB 限制",
+    "inlineLightCanvas": "淺色畫布",
+    "inlineFollowTheme": "跟隨主題",
+    "inlineExpandFullView": "展開完整檢視 ↗",
+    "inlineStreamingHint": "產生完成後自動預覽"
   },
   "plan": {
     "statusPending": "待審核",

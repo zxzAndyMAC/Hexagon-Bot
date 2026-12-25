@@ -1,5 +1,6 @@
 // Wave 3.2A / B5 Session Control, Workspace Binding & Desktop Event Bridge Slice (<= 380 lines).
 import type {
+  AutonomyTier,
   CanonicalSessionSnapshot,
   SessionId,
   SessionPermissionMode,
@@ -62,6 +63,20 @@ export function unbindDesktopClientEventHandlers(client: HexClient): void {
   client.setNavigateHandler?.(null)
   client.setAttachmentsHandler?.(null)
   client.setMediaBatchStartedHandler?.(null)
+}
+
+const PERMISSION_MODE_TO_TIER: Record<SessionPermissionMode, AutonomyTier> = {
+  read_only_plan: 'l0',
+  controlled_approval: 'l1',
+  workspace_auto: 'l2',
+  full_autonomy: 'l3',
+}
+
+const AUTONOMY_TIER_RANK: Record<AutonomyTier, number> = {
+  l0: 0,
+  l1: 1,
+  l2: 2,
+  l3: 3,
 }
 
 export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
@@ -258,7 +273,25 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
     },
 
     setSessionPermissionMode: async (sessionId: SessionId, mode: SessionPermissionMode) => {
+      const initialState = get()
+      const startClient = initialState.client
+      const targetTier = PERMISSION_MODE_TO_TIER[mode]
+      const targetRank = AUTONOMY_TIER_RANK[targetTier]
+      const currentCeiling: AutonomyTier = initialState.appSettings.default_autonomy_tier ?? 'l1'
+      const ceilingRank = AUTONOMY_TIER_RANK[currentCeiling]
+
+      // INV-V38-D09(UI): Elevating session permission above the global D2 ceiling must first raise
+      // `default_autonomy_tier` via native host approval. Abort atomically if cancelled, failed, or client changed.
+      if (targetRank >= 2 && targetRank > ceilingRank) {
+        const updatedSettings = await get().updateAppSettings({ default_autonomy_tier: targetTier })
+        if (get().client !== startClient) return false
+        if (!updatedSettings || AUTONOMY_TIER_RANK[updatedSettings.default_autonomy_tier ?? 'l1'] < targetRank) {
+          return false
+        }
+      }
+
       const state = get()
+      if (state.client !== startClient) return false
       const client = state.client
       const currentMode: SessionPermissionMode =
         state.snapshots[sessionId]?.summary.permission_mode ??
@@ -278,6 +311,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         const res = needsNative
           ? await requireNativeCommand(client, 'set_session_permission_mode')(req)
           : await client.command(req)
+        if (get().client !== startClient) return false
         if (res.op === 'session_permission_mode_updated') {
           const applied = res.mode
           set((s) => {
@@ -297,7 +331,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         }
         return false
       } catch (err) {
-        pushErr(err)
+        if (get().client === startClient) pushErr(err)
         return false
       } finally {
         if (needsNative) get().endNativePrompt()

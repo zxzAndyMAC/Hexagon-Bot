@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} no responde temporalmente",
       "transientDesc": "Vuelve a intentarlo en unos segundos o cambia a otro motor disponible.",
       "actionSwitchEngine": "Cambiar motor",
-      "actionOpenProviders": "Proveedores de modelos"
+      "actionOpenProviders": "Proveedores de modelos",
+      "outputTruncatedTitle": "Respuesta pausada en el límite de salida",
+      "outputTruncatedDesc": "El modelo alcanzó su límite de salida en un turno antes de terminar. Continúa generando el resto abajo.",
+      "actionContinueTruncated": "Continuar el resto",
+      "continueTruncatedPrompt": "Continúa desde donde te detuviste y completa la parte restante."
     },
     "messageTooLargeNotice": "El mensaje ocupa {{size}} y supera el límite de texto en línea de {{max}}. Acorta el texto o envíalo como archivo adjunto.",
     "unknownSideEffectResolvedBadge": "Revisado y desbloqueado",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "Autonomía completa",
     "fullAutonomyDesc": "Ejecuta con pausas mínimas — úsalo con precaución.",
     "readOnlyBotBadge": "Bot de solo lectura (L0)",
-    "readOnlyBotTooltip": "Este Bot tiene permisos de herramientas de solo lectura (L0) y no puede escribir archivos ni ejecutar comandos de modificación aunque haya un espacio de trabajo vinculado."
+    "readOnlyBotTooltip": "Este Bot tiene permisos de herramientas de solo lectura (L0) y no puede escribir archivos ni ejecutar comandos de modificación aunque haya un espacio de trabajo vinculado.",
+    "clampedTooltip": "Activo: {{effective}} (la sesión pidió {{requested}}, limitado por el tope global {{ceiling}})",
+    "clampedBanner": "Actualmente activo en {{effective}}. La sesión pidió {{requested}}, pero el límite global es {{ceiling}}. Elegir un nivel superior pedirá elevar el límite global.",
+    "requiresGlobalRaise": "Eleva límite global"
   },
   "presence": {
     "idle": "Inactivo",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "Vista interrumpida por seguridad; cambiando a Código.",
     "fallbackCsvError": "Error al analizar CSV; cambiando a Código.",
     "fallbackSvgError": "SVG inválido tras saneamiento; cambiando a Código.",
-    "fallbackMermaidError": "Error de sintaxis Mermaid; cambiando a Código."
+    "fallbackMermaidError": "Error de sintaxis Mermaid; cambiando a Código.",
+    "inlineDefaultHtmlTitle": "Vista previa interactiva",
+    "inlineDefaultSvgTitle": "Gráfico SVG",
+    "inlineFrameTitle": "Vista previa interactiva: {{title}}",
+    "inlineOpenWorkbench": "Abrir en el panel derecho",
+    "inlineViewSource": "Ver código",
+    "inlineBackToPreview": "Volver a la vista previa",
+    "inlineCollapse": "Contraer vista previa",
+    "inlineExpand": "Expandir vista previa",
+    "inlineExportSvg": "Exportar archivo .svg",
+    "inlineCopySvg": "Copiar código SVG",
+    "inlineLinkedWorkbench": "Abierto en el panel derecho",
+    "inlineFocusWorkbench": "Enfocar panel derecho",
+    "inlineRestoreHere": "Restaurar aquí",
+    "inlineEmpty": "Nada para previsualizar todavía",
+    "inlineResume": "Clic para reanudar la vista previa",
+    "inlinePausedHint": "Vista previa anterior en pausa para mayor fluidez",
+    "inlineScrollToLoad": "Desplaza aquí para cargar la vista previa",
+    "inlineLoading": "Cargando vista previa…",
+    "inlineLoadFailed": "No se pudo cargar el contenido de la vista previa",
+    "inlineLoadTimeout": "La vista previa tardó demasiado en cargar",
+    "inlineTooLarge": "El contenido supera el límite de 2 MiB",
+    "inlineLightCanvas": "Fondo claro",
+    "inlineFollowTheme": "Seguir tema",
+    "inlineExpandFullView": "Ver vista completa ↗",
+    "inlineStreamingHint": "Vista previa disponible al terminar"
   },
   "plan": {
     "statusPending": "Pendiente de revisión",

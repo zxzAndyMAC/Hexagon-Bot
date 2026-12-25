@@ -283,7 +283,11 @@
       "transientTitle": "{{model}} が一時的に応答していません",
       "transientDesc": "しばらく待ってから再試行するか、別の利用可能なエンジンに切り替えてください。",
       "actionSwitchEngine": "エンジンを切替",
-      "actionOpenProviders": "モデルプロバイダー"
+      "actionOpenProviders": "モデルプロバイダー",
+      "outputTruncatedTitle": "出力上限に達したため一時停止しました",
+      "outputTruncatedDesc": "完了前に1ターンの出力上限に達しました。下のボタンから続きを生成できます。",
+      "actionContinueTruncated": "残りの部分を続ける",
+      "continueTruncatedPrompt": "途中で止まった箇所から続けて、残りの部分を完成させてください。"
     },
     "messageTooLargeNotice": "メッセージ本文は {{size}} で、インライン送信の上限（{{max}}）を超えています。本文を短くするか、ファイル添付として送信してください。",
     "unknownSideEffectResolvedBadge": "確認済み・解除済み",
@@ -1301,7 +1305,10 @@
     "fullAutonomy": "フル自律",
     "fullAutonomyDesc": "確認を最小限にして実行します（注意）。",
     "readOnlyBotBadge": "読み取り専用 Bot (L0)",
-    "readOnlyBotTooltip": "この Bot は読み取り専用ツール権限 (L0) に設定されているため、ワークスペースをバインドしてもファイル書き込みや変更コマンドは実行できません。"
+    "readOnlyBotTooltip": "この Bot は読み取り専用ツール権限 (L0) に設定されているため、ワークスペースをバインドしてもファイル書き込みや変更コマンドは実行できません。",
+    "clampedTooltip": "適用中: {{effective}}（セッション要求: {{requested}}、全体上限 {{ceiling}} で制限）",
+    "clampedBanner": "現在は {{effective}} で動作しています。セッションは {{requested}} を要求していますが全体上限は {{ceiling}} です。上位を選ぶと全体上限の引き上げ確認が表示されます。",
+    "requiresGlobalRaise": "全体上限を引き上げ"
   },
   "presence": {
     "idle": "待機中",
@@ -1890,7 +1897,32 @@
     "fallbackSecurityIntercept": "安全のためプレビューを中断し、ソース表示へ切り替えました。",
     "fallbackCsvError": "CSV の解析に失敗したためソース表示へ切り替えました。",
     "fallbackSvgError": "サニタイズ後の SVG が無効なためソース表示へ切り替えました。",
-    "fallbackMermaidError": "Mermaid 構文エラーのためソース表示へ切り替えました。"
+    "fallbackMermaidError": "Mermaid 構文エラーのためソース表示へ切り替えました。",
+    "inlineDefaultHtmlTitle": "インタラクティブプレビュー",
+    "inlineDefaultSvgTitle": "SVG グラフィック",
+    "inlineFrameTitle": "インタラクティブプレビュー: {{title}}",
+    "inlineOpenWorkbench": "右ワークベンチで開く",
+    "inlineViewSource": "ソースを表示",
+    "inlineBackToPreview": "プレビューに戻る",
+    "inlineCollapse": "プレビューを折りたたむ",
+    "inlineExpand": "プレビューを展開",
+    "inlineExportSvg": ".svg ファイルを書き出す",
+    "inlineCopySvg": "SVG コードをコピー",
+    "inlineLinkedWorkbench": "右ワークベンチで表示中",
+    "inlineFocusWorkbench": "右パネルを表示",
+    "inlineRestoreHere": "ここで再開",
+    "inlineEmpty": "プレビュー可能な内容がありません",
+    "inlineResume": "クリックしてプレビューを再開",
+    "inlinePausedHint": "快適さのため古いプレビューを一時停止中",
+    "inlineScrollToLoad": "表示位置までスクロールすると読み込みます",
+    "inlineLoading": "プレビューを読み込み中…",
+    "inlineLoadFailed": "プレビュー内容を読み込めませんでした",
+    "inlineLoadTimeout": "プレビューの読み込みがタイムアウトしました",
+    "inlineTooLarge": "プレビュー内容が 2 MiB 上限を超えています",
+    "inlineLightCanvas": "明るい背景",
+    "inlineFollowTheme": "テーマに合わせる",
+    "inlineExpandFullView": "全体表示で開く ↗",
+    "inlineStreamingHint": "生成完了後にプレビュー表示"
   },
   "plan": {
     "statusPending": "レビュー待ち",
