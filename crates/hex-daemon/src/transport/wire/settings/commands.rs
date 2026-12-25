@@ -165,7 +165,7 @@ fn metadata(
         valid(
             title.len() <= 256 && !title.trim().is_empty() && !title.chars().any(char::is_control),
         )?;
-        clean(&title)?;
+        clean_display_label(&title, 256)?;
         summary.title = title;
     }
     if let Some(pinned) = pinned {

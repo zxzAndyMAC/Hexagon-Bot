@@ -45,7 +45,7 @@ fn save_project(db: &Connection, mut project: ProjectEntry) -> Result<ProjectEnt
         project.display_name.len() <= 128
             && !project.display_name.contains(['/', '\\', '\n', '\r', '\t']),
     )?;
-    clean(&project.display_name)?;
+    clean_display_label(&project.display_name, 128)?;
     if !project.rules_markdown.is_empty() {
         clean(&project.rules_markdown)?;
         // A pending finding about missing rules is no longer actionable.

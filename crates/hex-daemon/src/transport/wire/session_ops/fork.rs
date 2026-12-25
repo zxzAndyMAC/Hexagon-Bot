@@ -72,7 +72,7 @@ pub(in crate::transport::wire) fn fork_in_tx(
     let child_title = match title {
         Some(t) => {
             valid(!t.trim().is_empty() && t.len() <= 256 && !t.chars().any(char::is_control))?;
-            clean(&t)?;
+            clean_display_label(&t, 256)?;
             t
         }
         None => source.title.clone(),

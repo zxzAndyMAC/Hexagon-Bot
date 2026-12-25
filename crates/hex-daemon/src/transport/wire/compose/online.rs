@@ -4,13 +4,14 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, mpsc},
     thread,
+    time::Duration,
 };
-use turns::live::{Runtime, generate};
+use turns::live::{Runtime, generate, internal_failover};
 type Tokens = Arc<Mutex<HashMap<DraftId, TurnCancel>>>;
 struct Work {
     draft: Draft,
     prompt: String,
-    slot: FallbackSlot,
+    candidates: Vec<Arc<turns::providers::Route>>,
     stop: TurnCancel,
 }
 pub(in crate::transport) struct Online {
@@ -95,55 +96,15 @@ impl Online {
         k: &Kernel,
         mut request: ComposeDraftRequest,
     ) -> Result<A> {
-        let all = k.providers.all();
-        let http_ready = |r: &Arc<turns::providers::Route>| {
-            r.composer
-                && r.native().is_none()
-                && k.providers.valid_now(&r.id).is_ok()
-                && (r.local_service()
-                    || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
-        };
-        let preferred = request.preferred_backend_id.as_ref();
-        let route = preferred
-            .and_then(|id| k.providers.route(id).filter(http_ready))
-            .or_else(|| all.iter().find(|r| http_ready(r)).cloned())
-            .or_else(|| {
-                preferred.and_then(|id| {
-                    k.providers
-                        .route(id)
-                        .filter(|r| r.is_tier2_direct_native_ready())
-                })
-            })
-            .or_else(|| {
-                let priority = |agent: Option<crate::platform::Agent>| match agent {
-                    Some(crate::platform::Agent::Codex) => 0u8,
-                    Some(crate::platform::Agent::Claude) => 1,
-                    Some(crate::platform::Agent::Gemini) => 2,
-                    Some(crate::platform::Agent::Agy) => 3,
-                    _ => 255,
-                };
-                let mut natives: Vec<Arc<turns::providers::Route>> = all
-                    .into_iter()
-                    .filter(|r| r.is_tier2_direct_native_ready())
-                    .collect();
-                natives.sort_by(|a, b| {
-                    priority(a.native())
-                        .cmp(&priority(b.native()))
-                        .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-                });
-                natives.into_iter().next()
-            });
-        let Some(route) = route else {
+        let candidates = k.providers.internal_route_candidates(
+            request.preferred_backend_id.as_ref(),
+            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+            true,
+        );
+        if candidates.is_empty() {
             request.preferred_backend_id = None;
             return k.store.db.write(move |db| start(db, request, &Offline));
-        };
-        let slot = FallbackSlot {
-            backend_id: route.id.clone(),
-            model_id: route.model.clone(),
-            effort: None,
-            permission_profile: None,
-            health: FallbackSlotHealth::Ready,
-        };
+        }
         request.preferred_backend_id = None;
         let stop = TurnCancel::default();
         let mut tokens = self.tokens.lock().map_err(|_| Error::Stopped)?;
@@ -154,7 +115,7 @@ impl Online {
             Ok(Work {
                 draft,
                 prompt,
-                slot,
+                candidates,
                 stop,
             })
         })?;
@@ -185,69 +146,100 @@ impl Work {
     fn run(self, rt: &Runtime) -> Result<()> {
         let id = self.draft.draft_id;
         let kind = self.draft.kind;
-        let attempt = uuid::Uuid::now_v7();
-        let generated = generate(
-            rt.clone(),
-            id.clone(),
-            self.slot.clone(),
-            attempt,
-            self.stop,
-            self.prompt,
-            kind,
-        )?;
-        let response = generated.proposal;
-        let fixture = matches!(generated.source, hex_agent::live::DraftSource::Fixture);
-        let bots = response
-            .members
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| {
-                clean(&m.name)?;
-                clean(&m.soul)?;
-                valid(m.name.len() <= 128)?;
-                Ok(BotDraft {
-                    temp_id: format!("member-{i}"),
-                    display_name: m.name,
-                    color_token: "accent".into(),
-                    soul_markdown: m.soul,
-                    recommended_slots: vec![self.slot.clone()],
-                    tool_permissions: ToolPermissionProfile::ReadOnly,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let title = response.title.unwrap_or_default();
-        clean(&response.rationale)?;
-        if kind == ComposeDraftKind::Group {
-            clean(&title)?;
-        }
-        valid(
-            title.len() <= 128
-                && bots.len() <= 16
-                && if kind == ComposeDraftKind::Bot {
-                    bots.len() == 1
-                } else {
-                    bots.len() >= 2
-                },
-        )?;
-        let group = (kind == ComposeDraftKind::Group).then(|| GroupDraft {
-            display_name: title,
-            color_token: "accent".into(),
-            policy: GroupPolicy {
-                routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
-                max_bot_hops: 3,
-            },
-            member_temp_ids: bots.iter().map(|b| b.temp_id.clone()).collect(),
-        });
-        let full = AssemblyDraft {
-            draft_id: id.clone(),
-            kind,
-            bots,
-            group,
-            rationale: response.rationale,
-            ready_backend_count: 1,
-            complete: true,
+        let has_native = self.candidates.iter().any(|r| r.native().is_some());
+        let total_budget = if has_native {
+            Duration::from_secs(90)
+        } else {
+            Duration::from_secs(45)
         };
-        valid(json(&full)?.len() < MAX_FRAME - 1024)?;
+        let (_winning_route, (winning_slot, attempt, fixture, full)) =
+            internal_failover::infer_with_failover(
+                &self.candidates,
+                &self.stop,
+                total_budget,
+                true,
+                |route, _budget| {
+                    let slot = FallbackSlot {
+                        backend_id: route.id.clone(),
+                        model_id: route.model.clone(),
+                        effort: None,
+                        permission_profile: None,
+                        health: FallbackSlotHealth::Ready,
+                    };
+                    let attempt = uuid::Uuid::now_v7();
+                    let generated = match generate(
+                        rt.clone(),
+                        id.clone(),
+                        slot.clone(),
+                        attempt,
+                        self.stop.clone(),
+                        self.prompt.clone(),
+                        kind,
+                    ) {
+                        Ok(g) => g,
+                        Err(Error::Stopped)
+                            if !self.stop.is_cancelled() && route.native().is_none() =>
+                        {
+                            return Err(Error::Rpc(ErrorCode::BackendUnavailable));
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    let response = generated.proposal;
+                    let fixture = matches!(generated.source, hex_agent::live::DraftSource::Fixture);
+                    let bots = response
+                        .members
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, m)| {
+                            valid(m.name.len() <= 128)?;
+                            clean_display_label(&m.name, 128)?;
+                            clean(&m.soul)?;
+                            Ok(BotDraft {
+                                temp_id: format!("member-{i}"),
+                                display_name: m.name,
+                                color_token: "accent".into(),
+                                soul_markdown: m.soul,
+                                recommended_slots: vec![slot.clone()],
+                                tool_permissions: ToolPermissionProfile::ReadOnly,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let title = response.title.unwrap_or_default();
+                    clean(&response.rationale)?;
+                    if kind == ComposeDraftKind::Group {
+                        clean_display_label(&title, 128)?;
+                    }
+                    valid(
+                        title.len() <= 128
+                            && bots.len() <= 16
+                            && if kind == ComposeDraftKind::Bot {
+                                bots.len() == 1
+                            } else {
+                                bots.len() >= 2
+                            },
+                    )?;
+                    let group = (kind == ComposeDraftKind::Group).then(|| GroupDraft {
+                        display_name: title,
+                        color_token: "accent".into(),
+                        policy: GroupPolicy {
+                            routing_mode: GroupRoutingMode::SmartRoute { max_active_bots: 2 },
+                            max_bot_hops: 3,
+                        },
+                        member_temp_ids: bots.iter().map(|b| b.temp_id.clone()).collect(),
+                    });
+                    let full = AssemblyDraft {
+                        draft_id: id.clone(),
+                        kind,
+                        bots,
+                        group,
+                        rationale: response.rationale,
+                        ready_backend_count: 1,
+                        complete: true,
+                    };
+                    valid(json(&full)?.len() < MAX_FRAME - 1024)?;
+                    Ok(Some((slot, attempt, fixture, full)))
+                },
+            )?;
         // Never stream raw JSON. Each validated member is independently
         // fenced, so a committed cancellation wins over subsequent previews.
         for n in 1..=full.bots.len() {
@@ -265,12 +257,12 @@ impl Work {
             let mut row = check(db, &id)?;
             row.origin = if fixture {
                 DraftOrigin::Fixture {
-                    backend_id: self.slot.backend_id,
+                    backend_id: winning_slot.backend_id,
                     attempt_id: attempt,
                 }
             } else {
                 DraftOrigin::ModelGenerated {
-                    backend_id: self.slot.backend_id,
+                    backend_id: winning_slot.backend_id,
                     attempt_id: attempt,
                 }
             };

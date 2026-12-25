@@ -10,7 +10,7 @@ pub(super) fn validate_service_endpoint(svc: &BackupService) -> Option<String> {
     if svc.name.trim().is_empty()
         || svc.name.len() > 128
         || svc.name.chars().any(char::is_control)
-        || clean(&svc.name).is_err()
+        || clean_service_name(&svc.name, 128).is_err()
         || SecretRedactor::new()
             .inspect(&svc.endpoint_display)
             .is_err()

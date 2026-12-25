@@ -137,7 +137,7 @@ fn prepare(
     target: Option<ServiceId>,
 ) -> Result<A> {
     let app = k.gate.application(s)?;
-    clean(&input.name)?;
+    clean_service_name(&input.name, 128)?;
     hex_core::SecretRedactor::new()
         .inspect(&input.base_url)
         .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
