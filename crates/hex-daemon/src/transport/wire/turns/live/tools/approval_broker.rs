@@ -24,6 +24,13 @@ impl From<&guardian::GuardianAnnotation> for StoredGuardian {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionGrantBucket {
+    WorkspaceWriteNonDestructive,
+    WorkspaceSafeCommand,
+}
+
 #[derive(Serialize, Deserialize)]
 struct LiveTicket {
     entry: NeedsYouEntry,
@@ -36,6 +43,8 @@ struct LiveTicket {
     mcp_min_autonomy: Option<AutonomyTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guardian: Option<StoredGuardian>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grant_bucket: Option<SessionGrantBucket>,
 }
 
 struct PendingWaiter {
@@ -69,6 +78,15 @@ impl ApprovalBroker {
         &self,
         rt: &Runtime,
         spec: ApprovalRequestSpec<'_>,
+    ) -> Result<(ToolApprovalId, mpsc::Receiver<ToolApprovalResolution>)> {
+        self.register_with_bucket(rt, spec, None)
+    }
+
+    pub(in crate::transport::wire::turns::live) fn register_with_bucket(
+        &self,
+        rt: &Runtime,
+        spec: ApprovalRequestSpec<'_>,
+        grant_bucket: Option<SessionGrantBucket>,
     ) -> Result<(ToolApprovalId, mpsc::Receiver<ToolApprovalResolution>)> {
         let approval_id: ToolApprovalId = fresh().into();
         let target_bounded = truncate_utf8(spec.target, 512);
@@ -158,6 +176,7 @@ impl ApprovalBroker {
                 call: call_id,
                 mcp_min_autonomy,
                 guardian: stored_guardian,
+                grant_bucket,
             };
             db.execute(
                 "INSERT INTO tool_approvals(id,session,scope,body) VALUES(?,?,?,?)",
@@ -242,19 +261,20 @@ impl ApprovalBroker {
             if let Some(grant) = grant {
                 grant?.consume(db, &cmd_for_grant)?;
             }
+            let raw_body: String = db.query_row(
+                "SELECT body FROM tool_approvals WHERE id=? AND resolution IS NULL",
+                [aid.as_str()],
+                |r| r.get(0),
+            )?;
+            let ticket = decode::<LiveTicket>(raw_body)?;
+            let persist_reusable = reusable && ticket.grant_bucket.is_some();
             let updated = db.execute(
                 "UPDATE tool_approvals SET resolution=?,reusable=? WHERE id=? AND resolution IS NULL",
-                params![json(&res)?, reusable, aid.as_str()],
+                params![json(&res)?, persist_reusable, aid.as_str()],
             )?;
             require(updated == 1)?;
             w3_bots::refresh_pending(db, &sid)?;
             if let Ok(active) = Active::get(db, &tid)
-                && let Ok(raw) = db.query_row(
-                    "SELECT body FROM tool_approvals WHERE id=?",
-                    [aid.as_str()],
-                    |r| r.get::<_, String>(0),
-                )
-                && let Ok(ticket) = decode::<LiveTicket>(raw)
                 && let Some(receipt) = build_settled_receipt(&ticket, res)
             {
                 let _ = active.publish_tool(db, receipt, None);
@@ -376,6 +396,89 @@ pub(in crate::transport::wire::turns::live) fn settled_receipts_for_turn(
     Ok(receipts)
 }
 
+pub(in crate::transport::wire::turns::live) fn find_reusable_session_grant(
+    db: &Connection,
+    session_id: &SessionId,
+    bot_id: &BotId,
+    scope_id: &WorkspaceScopeId,
+    generation: &str,
+    tier: AutonomyTier,
+    bucket: SessionGrantBucket,
+) -> Result<Option<ToolApprovalId>> {
+    let session = SessionSummary::get(db, session_id)?;
+    if session.archived
+        || session.workspace.scope_id() != Some(scope_id)
+        || workspace::generation(db, scope_id)? != generation
+        || approval::effective(db, &session)? != tier
+    {
+        return Ok(None);
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, body, resolution FROM tool_approvals
+         WHERE session=? AND scope=? AND reusable=1 AND resolution IS NOT NULL
+         ORDER BY rowid DESC",
+    )?;
+    for row in stmt.query_map(params![session_id.as_str(), scope_id.as_str()], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })? {
+        let (raw_id, raw_body, raw_res) = row?;
+        let Ok(ToolApprovalResolution::ApprovedSession) = serde_json::from_str(&raw_res) else {
+            continue;
+        };
+        let Ok(t) = decode::<LiveTicket>(raw_body) else {
+            continue;
+        };
+        if t.grant_bucket == Some(bucket)
+            && t.generation.as_deref() == Some(generation)
+            && t.entry.workspace_scope_id.as_ref() == Some(scope_id)
+            && t.entry.bot_id.as_ref() == Some(bot_id)
+            && t.turn.bot_id == *bot_id
+            && matches!(
+                &t.entry.detail,
+                NeedsYouDetail::ToolApproval { session_id: s, approval_id, tier: tr, .. }
+                    if s == session_id && approval_id.as_str() == raw_id && *tr == tier
+            )
+        {
+            return Ok(Some(ToolApprovalId::from(raw_id)));
+        }
+    }
+    Ok(None)
+}
+
+pub(in crate::transport::wire::turns::live) fn publish_reused_session_grant(
+    rt: &Runtime,
+    spec: &ApprovalRequestSpec<'_>,
+    call_id: String,
+    approval_id: ToolApprovalId,
+) -> ToolReceiptSummary {
+    let target_bounded = truncate_utf8(spec.target, 512);
+    let receipt = ToolReceiptSummary {
+        call_id,
+        tool_name: spec.tool_name.to_owned(),
+        tier: ToolExecutionTier::WriteOrCommandCard,
+        status: ToolExecutionStatus::Committed,
+        summary: format!("{} approved (session)", spec.tool_name),
+        digest: None,
+        affected_target: Some(target_bounded.clone()),
+        payload: Some(ToolReceiptPayload::Approval {
+            approval_id,
+            tool_name: spec.tool_name.to_owned(),
+            target: target_bounded,
+            tier: spec.tier,
+            requires_host_approval_receipt: spec.requires_host_approval_receipt,
+            resolution: Some(ToolApprovalResolution::ApprovedSession),
+            guardian_verdict: spec.guardian.as_ref().map(|g| g.verdict),
+            guardian_source: spec.guardian.as_ref().map(|g| g.source),
+            guardian_risk_note: spec.guardian.as_ref().map(|g| g.risk_note.clone()),
+        }),
+    };
+    let a = spec.active.clone();
+    let r = receipt.clone();
+    let _ = rt.store.db.write(move |db| a.publish_tool(db, r, None));
+    rt.changes.notify();
+    receipt
+}
+
 fn truncate_utf8(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_owned()
@@ -434,6 +537,7 @@ mod tests {
             call: call.into(),
             mcp_min_autonomy: None,
             guardian,
+            grant_bucket: None,
         }
     }
 

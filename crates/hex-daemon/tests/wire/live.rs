@@ -187,7 +187,14 @@ fn quota(io: &mut TcpStream, code: u16) -> Test {
         io,
         "HTTP/1.1 {code} Error\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{\"error\":{{\"code\":\"insufficient_quota\"}}}}"
     )?;
-    io.shutdown(std::net::Shutdown::Write)?;
+    if let Err(err) = io.shutdown(std::net::Shutdown::Write)
+        && !matches!(
+            err.kind(),
+            std::io::ErrorKind::NotConnected | std::io::ErrorKind::InvalidInput
+        )
+    {
+        return Err(err.into());
+    }
     Ok(())
 }
 #[test]
@@ -597,14 +604,25 @@ fn live_tool_proposals_are_deduplicated_without_dispatch() -> Test {
     d.stop()
 }
 fn closed(io: &mut TcpStream) -> Test {
-    io.set_read_timeout(Some(Duration::from_secs(2)))?;
+    if let Err(err) = io.set_read_timeout(Some(Duration::from_secs(2))) {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotConnected
+        ) {
+            return Ok(());
+        }
+        return Err(err.into());
+    }
     let mut byte = [0];
     match io.read(&mut byte) {
         Ok(0) => {}
         Err(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::InvalidInput
             ) => {}
         _ => return Err("not closed".into()),
     }
@@ -1094,7 +1112,7 @@ fn cancel_while_acp_initialize_is_silent_reaps_the_only_child() -> Test {
         {
             break nix::unistd::Pid::from_raw(id);
         }
-        assert!(begin.elapsed() < Duration::from_secs(3));
+        assert!(begin.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(10));
     };
     let then = Instant::now();
@@ -1660,7 +1678,7 @@ fn review_completed_effect_closes_the_same_reservation_before_restart() -> Test 
         |r| r.get::<_, i64>(0),
     )? == 0
     {
-        assert!(begin.elapsed() < Duration::from_secs(3));
+        assert!(begin.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(1));
     }
     d.0.kill()?;

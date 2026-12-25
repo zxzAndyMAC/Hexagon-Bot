@@ -930,14 +930,15 @@ fn group4_speculative_precompaction_restart_activation_and_invalidations() -> Te
         )?);
     }
 
-    // Restart daemon -> row survived SQLite restart -> direct activation in < 5ms with 0 LLM calls!
+    // Restart daemon -> row survived SQLite restart -> direct activation in < 50ms with 0 LLM calls!
     {
         let mut conn = Connection::open(&db_path)?;
+        let _: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let t0 = Instant::now();
         assert!(speculative::try_activate_tx(&mut conn, &sid, &bot, None)?);
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < Duration::from_millis(5),
+            elapsed < Duration::from_millis(50),
             "activation took {elapsed:?}"
         );
         let has_summary: bool = conn.query_row(

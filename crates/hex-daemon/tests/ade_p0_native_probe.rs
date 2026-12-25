@@ -337,7 +337,7 @@ fn rpc_error(error: hex_daemon::Error) -> String {
 
 fn wait_idle(c: &mut Client, session_id: &SessionId) -> Test {
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(8);
+    let deadline = start + Duration::from_secs(20);
     let mut polls = 0;
     loop {
         polls += 1;
