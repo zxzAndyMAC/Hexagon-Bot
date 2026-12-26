@@ -5,6 +5,27 @@ use completion::finish;
 const MAX_REASONING_BUFFER_BYTES: usize = 65_536;
 const MAX_REASONING_FOLD_BYTES: usize = 32_768;
 
+// Use the same UTF-8 cuts for preflight and publication. A new leading
+// byte can change whether a piece is safe to display on its own.
+fn delta_parts(delta: &str) -> Result<impl Iterator<Item = &str>> {
+    const CHUNK: usize = (MAX_FRAME - 4096) / 6;
+    let split = delta.len() > CHUNK && json(&delta)?.len() > MAX_FRAME - 4096;
+    let mut rest = delta;
+    Ok(std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = if split {
+            rest.floor_char_boundary(CHUNK.min(rest.len()))
+        } else {
+            rest.len()
+        };
+        let (part, tail) = rest.split_at(end);
+        rest = tail;
+        Some(part)
+    }))
+}
+
 impl Active {
     pub(super) fn emit_delta(
         &self,
@@ -12,16 +33,8 @@ impl Active {
         delta: String,
         event: impl Fn(SafeU64, String) -> StreamDeltaEvent,
     ) -> Result<()> {
-        // A JSON-escaped control character can occupy six bytes on the wire.
-        const CHUNK: usize = (MAX_FRAME - 4096) / 6;
-        if delta.len() <= CHUNK || json(&delta)?.len() <= MAX_FRAME - 4096 {
-            return self.emit(db, |seq| event(seq, delta));
-        }
-        let mut rest = delta.as_str();
-        while !rest.is_empty() {
-            let (piece, tail) = rest.split_at(rest.floor_char_boundary(CHUNK));
+        for piece in delta_parts(&delta)? {
             self.emit(db, |seq| event(seq, piece.to_owned()))?;
-            rest = tail;
         }
         Ok(())
     }
@@ -70,6 +83,63 @@ impl Lane {
         }))
     }
 }
+// The SQLite writer needs the same canaries and byte-level credential guard
+// when prefix subtraction or the entry budget changes the visible text.
+pub(super) struct VisibleOutput {
+    pub(super) text: String,
+    redactor: core::SecretRedactor,
+    secret: zeroize::Zeroizing<Vec<u8>>,
+}
+
+impl VisibleOutput {
+    pub(super) fn check(&self, text: &str) -> Result<()> {
+        guard_visible(&self.redactor, &self.secret, text)
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(text: &str, marker: &[u8]) -> Self {
+        Self {
+            text: text.to_owned(),
+            redactor: core::SecretRedactor::new(),
+            secret: zeroize::Zeroizing::new(marker.to_vec()),
+        }
+    }
+}
+
+fn guard_secret_bytes(secret: &[u8], text: &str) -> Result<()> {
+    require(secret.is_empty() || !text.as_bytes().windows(secret.len()).any(|v| v == secret))
+}
+
+fn guard_visible(redactor: &core::SecretRedactor, secret: &[u8], text: &str) -> Result<()> {
+    require(
+        text.len() <= 262_144
+            && !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
+    )?;
+    redactor
+        .inspect_workspace_source(text)
+        .map_err(|_| Error::Denied)?;
+    guard_secret_bytes(secret, text)
+}
+
+fn append_visible(
+    output: &mut String,
+    delta: &str,
+    redactor: &core::SecretRedactor,
+    secret: &[u8],
+) -> Result<()> {
+    // Rejection invalidates the entire candidate, including a possible
+    // credential prefix in the previous frame. Never restore just the prefix.
+    let mut candidate = zeroize::Zeroizing::new(std::mem::take(output));
+    if !candidate.is_empty() {
+        guard_visible(redactor, secret, delta)?;
+    }
+    candidate.push_str(delta);
+    guard_visible(redactor, secret, &candidate)?;
+    *output = std::mem::take(&mut *candidate);
+    Ok(())
+}
+
 impl Host {
     pub(super) fn ingest_rate_limit_headers(&self, headers: &[(String, String)]) {
         if headers.is_empty() {
@@ -99,26 +169,26 @@ impl Host {
     pub(super) fn guard(&self, text: &str) -> Result<()> {
         require(text.len() <= 65536 && !text.contains(['\0', '\x1b']))?;
         self.redactor.inspect(text).map_err(|_| Error::Denied)?;
-        self.guard_secret_bytes(text)
+        guard_secret_bytes(&self.secret, text)
     }
-    fn guard_visible(&self, text: &str) -> Result<()> {
-        require(text.len() <= 262_144 && !text.contains(['\0', '\x1b']))?;
-        self.redactor
-            .inspect_workspace_source(text)
-            .map_err(|_| Error::Denied)?;
-        self.guard_secret_bytes(text)
+
+    fn discard_output(&mut self) {
+        use zeroize::Zeroize;
+        self.token.revoke_output();
+        self.output.zeroize();
     }
-    fn guard_secret_bytes(&self, text: &str) -> Result<()> {
-        if !self.secret.is_empty()
-            && text
-                .as_bytes()
-                .windows(self.secret.len())
-                .any(|v| v == self.secret.as_slice())
-        {
-            return Err(Error::Denied);
+
+    pub(super) fn take_visible_output(&mut self) -> VisibleOutput {
+        if self.token.output_revoked() {
+            self.discard_output();
         }
-        Ok(())
+        VisibleOutput {
+            text: std::mem::take(&mut self.output),
+            redactor: self.redactor.clone(),
+            secret: self.secret.clone(),
+        }
     }
+
     pub(super) fn project(
         &mut self,
         state: &core::SwitchoverState,
@@ -127,6 +197,10 @@ impl Host {
     ) -> Result<()> {
         let mailbox = self.control.1.clone();
         let mut owner = mailbox.lock().map_err(|_| Error::Stopped)?;
+        if self.token.output_revoked() {
+            self.discard_output();
+            self.coalescer.reset();
+        }
         let tool = self.tool(event)?;
         require(self.lane.utility.is_none() || tool.is_none())?;
         let clock = self.now();
@@ -138,9 +212,15 @@ impl Host {
             self.meter.effect(clock, effect);
             match effect {
                 Effect::EmitVisibleText { text, .. } => {
-                    self.output.push_str(text);
-                    self.guard_visible(&self.output)?;
-                    delta = Some(text.clone())
+                    require(!self.token.output_revoked())?;
+                    if let Err(err) =
+                        append_visible(&mut self.output, text, &self.redactor, &self.secret)
+                    {
+                        self.discard_output();
+                        self.coalescer.reset();
+                        return Err(err);
+                    }
+                    delta.get_or_insert_with(String::new).push_str(text);
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
                     late = *late_fenced || delta.request_id != self.request_id;
@@ -314,6 +394,22 @@ impl Host {
             || !regular;
         let emit_gate = self.coalescer.gate();
         let _emit_guard = emit_gate.lock().map_err(|_| Error::Stopped)?;
+        if let Some(next) = delta.as_deref()
+            && let Err(err) = self.coalescer.check_next_text(next, |batch| {
+                guard_visible(&self.redactor, &self.secret, batch)?;
+                for part in delta_parts(batch)? {
+                    if part.len() != batch.len() {
+                        guard_visible(&self.redactor, &self.secret, part)?;
+                    }
+                }
+                Ok(())
+            })
+        {
+            self.discard_output();
+            // Do not join a flusher waiting for the emission gate held here.
+            self.coalescer.drain_all(rate)?;
+            return Err(err);
+        }
         let mut flush = if !non_delta && delta.is_some() && thinking.is_none() {
             let f = self.coalescer.buffer_text(
                 &self.rt,
@@ -369,15 +465,15 @@ impl Host {
         }
         let notify = sample.is_some();
         let run = self.run.to_string();
+        let final_rate = metrics.live_tok_s.unwrap_or(0.);
         let direct = self.cwd.is_none();
         let text =
             if completed && direct && self.lane.draft.is_none() && self.lane.utility.is_none() {
-                Some(std::mem::take(&mut self.output))
+                Some(self.take_visible_output())
             } else {
                 None
             };
         let through = self.through;
-        let final_rate = metrics.live_tok_s.unwrap_or(0.);
         let stop = self.token.clone();
         let actual = self.actual;
         let self_is_dispatched = self.dispatched;
@@ -560,6 +656,54 @@ impl Host {
         if notify {
             usage::notify(&self.rt.store, &self.rt.ledger)
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod visible_output_tests {
+    use super::*;
+    use proptest::{
+        prelude::*,
+        test_runner::{RngSeed, TestRunner},
+    };
+
+    #[test]
+    fn r5_visible_output_checks_every_boundary_and_empties_on_rejection() -> Result<()> {
+        let mut redactor = core::SecretRedactor::new();
+        redactor.register_canary("offline-canary");
+        let secret = b"offline-host-marker";
+        let mut output = String::new();
+        append_visible(&mut output, &"a".repeat(262_144), &redactor, secret)?;
+        assert!(append_visible(&mut output, "b", &redactor, secret).is_err());
+        assert!(output.is_empty());
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0xd850_0101),
+            failure_persistence: None,
+            ..Default::default()
+        });
+        let result = runner.run(&(0..32usize, 0..32usize, 0..64usize), |(a, b, leading)| {
+            for marker in [
+                "offline-host-marker",
+                "offline-canary",
+                "AKIAIOSFODNN7EXAMPLE",
+            ] {
+                let left = a.min(b).min(marker.len());
+                let right = a.max(b).min(marker.len());
+                let mut text = "前文 ".repeat(leading);
+                let mut denied = false;
+                for piece in [&marker[..left], &marker[left..right], &marker[right..]] {
+                    if append_visible(&mut text, piece, &redactor, secret).is_err() {
+                        denied = true;
+                        break;
+                    }
+                }
+                prop_assert!(denied && text.is_empty());
+            }
+            Ok(())
+        });
+        assert!(result.is_ok(), "{result:?}");
         Ok(())
     }
 }

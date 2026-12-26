@@ -386,10 +386,11 @@ struct Host {
     work_root: Option<w3_work::files::Root>,
     mcp_lazy: bool,
     emitted_tool_receipts: std::sync::Arc<std::sync::Mutex<Vec<ToolReceiptSummary>>>,
-    failure_receipts_preserved: bool,
     shadow: tools::patch_tool::TurnShadowTracker,
     shadow_boundary: Option<TurnShadowBoundary>,
     round_index: u32,
+    direct_call_ids: std::collections::HashSet<String>,
+    projected_calls: std::collections::HashMap<String, String>,
     images: Option<port::StagedImages>,
     counts: core::TokenCounts,
     completed: bool,
@@ -1761,11 +1762,12 @@ impl Host {
             work_root: None,
             mcp_lazy: false,
             emitted_tool_receipts: Default::default(),
-            failure_receipts_preserved: false,
             shadow: Default::default(),
             shadow_boundary: None,
             native_spawn_attempted: false,
             round_index: 0,
+            direct_call_ids: Default::default(),
+            projected_calls: Default::default(),
             images: None,
             rt,
             services,
@@ -1854,7 +1856,6 @@ impl Host {
             if let Ok(mut list) = self.emitted_tool_receipts.lock() {
                 list.clear();
             }
-            self.failure_receipts_preserved = false;
             self.finish_turn_shadow_checkpoint(false, "attempt_reset")?;
             self.round_index = 0;
             self.images = None;
@@ -2594,6 +2595,9 @@ impl Host {
         if native {
             self.native_spawn_attempted = true;
         }
+        if observed.redaction_blocked {
+            self.token.revoke_output();
+        }
         self.coalescer.close();
         self.lease.take();
         self.refund_unsent(native, &observed)?;
@@ -2696,70 +2700,191 @@ impl Host {
     /// `WriteOrCommandCard`) plus any already-generated partial text into `wire_timeline`
     /// BEFORE `fail_with_message` appends the error `SystemNotice` (`INV-D81-06`).
     fn preserve_direct_failure_receipts(&mut self) {
-        if self.failure_receipts_preserved
-            || !self.dispatched
+        if !self.dispatched
             || self.cwd.is_some()
             || self.lane.draft.is_some()
             || self.lane.utility.is_some()
         {
             return;
         }
-        self.failure_receipts_preserved = true;
         let collected = self
             .emitted_tool_receipts
             .lock()
             .map(|list| list.clone())
             .unwrap_or_default();
         let lane_receipt = self.lane.receipt.clone();
-        let preserved_output = self.output.clone();
-        let session_id = self.lane.active.session_id.clone();
+        let preserved_output = self.take_visible_output();
         let turn_id = self.lane.active.turn_id.clone();
+        let through = self.through;
         let wrote = self.rt.store.db.write(move |db| {
             let Ok(active) = Active::get(db, &turn_id) else {
                 return Ok(false);
             };
-            // Idempotency guard: never duplicate if an AssistantMessage already exists for this turn.
-            let mut stmt =
-                db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq")?;
-            let rows = stmt
-                .query_map([session_id.as_str()], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for raw in rows {
-                if let Ok(entry) = decode::<TimelineEntry>(raw)
-                    && matches!(
-                        entry.kind,
-                        TimelineEntryKind::AssistantMessage { turn_id: tid, .. } if tid == turn_id
-                    )
-                {
-                    return Ok(false);
-                }
-            }
-            let mut emitted = emitted_tool_receipts_for_turn(db, &session_id, &turn_id)?;
-            for receipt in collected {
-                if let Some(slot) = emitted.iter_mut().find(|r| r.call_id == receipt.call_id) {
-                    *slot = receipt;
-                } else {
-                    emitted.push(receipt);
-                }
-            }
-            let settled =
-                tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn_id)?;
-            let merged = merge_emitted_and_settled(emitted, settled, lane_receipt);
-            if merged.is_empty() && preserved_output.trim().is_empty() {
-                return Ok(false);
-            }
-            let (bounded, bounded_output) =
-                bound_failure_receipts(db, &active, merged, &preserved_output)?;
-            if bounded.is_empty() && bounded_output.trim().is_empty() {
-                return Ok(false);
-            }
-            active.publish_tools_batch(db, bounded, Some(bounded_output))?;
-            Ok(true)
+            recover_direct_projection(
+                db,
+                &active,
+                through,
+                collected,
+                lane_receipt,
+                &preserved_output,
+            )
         });
         if matches!(wrote, Ok(true)) {
             self.rt.changes.notify();
         }
     }
+}
+
+fn recover_direct_projection(
+    db: &Connection,
+    active: &Active,
+    through: SafeU64,
+    collected: Vec<ToolReceiptSummary>,
+    lane: Option<ToolReceiptSummary>,
+    output: &project::VisibleOutput,
+) -> Result<bool> {
+    let mut emitted = emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
+    let seen: std::collections::HashSet<_> = emitted.iter().map(|r| r.call_id.clone()).collect();
+    emitted.extend(collected);
+    let (content, prior, _) =
+        pending_projection(db, active, through, emitted, lane.as_ref(), output, None)?;
+    if content.is_empty() {
+        return Ok(false);
+    }
+    let TerminalContent { text, receipts, .. } = content;
+    // A standalone failed probe already has its one ToolEvent.
+    if prior.is_none()
+        && text.trim().is_empty()
+        && let [only] = receipts.as_slice()
+        && only.tool_name == "count"
+        && only.status == ToolExecutionStatus::Failed
+        && seen.len() == 1
+        && seen.contains(&only.call_id)
+    {
+        return Ok(false);
+    }
+    // Publishing a batch would replay events already visible to live subscribers.
+    for receipt in &receipts {
+        if !seen.contains(&receipt.call_id) {
+            active.publish_tool(db, receipt.clone(), None)?;
+        }
+    }
+    let t = &active.summary;
+    let mut session = SessionSummary::get(db, &active.session_id)?;
+    sessions::append(
+        db,
+        &mut session,
+        TimelineEntryKind::AssistantMessage {
+            bot_id: t.bot_id.clone(),
+            turn_id: t.turn_id.clone(),
+            attempt_epoch: t.attempt_epoch,
+            backend_id: t.backend_id.clone(),
+            model_id: t.model_id.clone(),
+            text,
+            reasoning_summary: None,
+            tool_receipts: receipts,
+            routing_rationale: None,
+        },
+    )?;
+    Ok(true)
+}
+
+// Approval cards can commit before the model's terminal frame. Both terminal
+// paths subtract durable call IDs and visible text independently, before capping.
+fn pending_projection<'a>(
+    db: &Connection,
+    active: &Active,
+    through: SafeU64,
+    mut emitted: Vec<ToolReceiptSummary>,
+    lane: Option<&ToolReceiptSummary>,
+    visible: &'a project::VisibleOutput,
+    completion: Option<&Lane>,
+) -> Result<(TerminalContent, Option<SafeU64>, &'a str)> {
+    // A completion must fail if validation is lost. A recovery must still
+    // persist its sibling receipts without including the rejected body.
+    let validate = |text: &str| -> Result<bool> {
+        match visible.check(text) {
+            Ok(()) => Ok(true),
+            Err(_) if completion.is_none() => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let mut output = if validate(&visible.text)? {
+        visible.text.as_str()
+    } else {
+        ""
+    };
+    let mut prior = None;
+    let mut written = std::collections::HashSet::new();
+    let mut stmt =
+        db.prepare("SELECT body FROM wire_timeline WHERE session=? AND seq>? ORDER BY seq")?;
+    for body in stmt.query_map(
+        rusqlite::params![active.session_id.as_str(), through.get() as i64],
+        |row| row.get::<_, String>(0),
+    )? {
+        let entry = decode::<TimelineEntry>(body?)?;
+        if let TimelineEntryKind::AssistantMessage {
+            turn_id,
+            attempt_epoch,
+            text,
+            tool_receipts,
+            ..
+        } = entry.kind
+            && turn_id == active.turn_id
+        {
+            if attempt_epoch == active.summary.attempt_epoch
+                && (!text.trim().is_empty() || !tool_receipts.is_empty())
+            {
+                prior = Some(entry.seq);
+            }
+            written.extend(tool_receipts.into_iter().map(|r| r.call_id));
+            if attempt_epoch == active.summary.attempt_epoch && !text.is_empty() {
+                if let Some(rest) = output.strip_prefix(&text) {
+                    output = rest;
+                } else if text
+                    .strip_suffix("… [truncated]")
+                    .is_some_and(|prefix| output.starts_with(prefix))
+                {
+                    output = "";
+                }
+            }
+        }
+    }
+    let mut settled =
+        tools::approval_broker::settled_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
+    let pending = |r: &ToolReceiptSummary| !written.contains(&r.call_id);
+    emitted.retain(pending);
+    settled.retain(pending);
+    let remaining = MAX_TERMINAL_RECEIPTS.saturating_sub(written.len());
+    let lane = lane.filter(|r| pending(r));
+    let merged = merge_receipts(emitted, settled, lane.cloned(), remaining);
+    if output.trim().is_empty() || (output.len() != visible.text.len() && !validate(output)?) {
+        output = "";
+    }
+    let mut content = bound_content(
+        active,
+        merged,
+        output,
+        lane.map(|r| r.call_id.as_str()),
+        completion,
+    )?;
+    if let Some(fold) = &content.reasoning
+        && (visible.check(&fold.summary_text).is_err()
+            || w3_work::inspect(&fold.summary_text).is_err())
+    {
+        content.reasoning = None;
+    }
+    if content.text != output {
+        // sessions::encode_entry also applies the strict scanner to clipped
+        // bodies. Keep that protection as well as the active host credential.
+        if !validate(&content.text)? || w3_work::inspect(&content.text).is_err() {
+            if completion.is_some() {
+                return Err(Error::Denied);
+            }
+            content.text.clear();
+        }
+    }
+    Ok((content, prior, output))
 }
 
 pub(super) fn emitted_tool_receipts_for_turn(
@@ -2770,26 +2895,26 @@ pub(super) fn emitted_tool_receipts_for_turn(
     let topic = json(&StreamTopic::SessionTimeline {
         session_id: session_id.clone(),
     })?;
-    let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq ASC")?;
-    let rows = stmt
-        .query_map([topic.as_str()], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out: Vec<ToolReceiptSummary> = Vec::new();
-    for raw in rows {
-        let Ok(StreamPayload::SessionDelta {
-            delta:
-                StreamDeltaEvent::ToolEvent {
-                    turn_id: tid,
-                    receipt,
-                    ..
-                },
-        }) = decode::<StreamPayload>(raw)
-        else {
+    // The topic/seq primary key lets us stop at this turn's start instead
+    // of materializing the session's history in the terminal write transaction.
+    let mut stmt = db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq DESC")?;
+    let mut events = Vec::new();
+    for raw in stmt.query_map([topic], |row| row.get::<_, String>(0))? {
+        let Ok(StreamPayload::SessionDelta { delta }) = decode::<StreamPayload>(raw?) else {
             continue;
         };
-        if tid != *turn_id {
-            continue;
+        match delta {
+            StreamDeltaEvent::TurnStarted { turn_id: tid, .. } if tid == *turn_id => break,
+            StreamDeltaEvent::ToolEvent {
+                turn_id: tid,
+                receipt,
+                ..
+            } if tid == *turn_id => events.push(receipt),
+            _ => {}
         }
+    }
+    let mut out: Vec<ToolReceiptSummary> = Vec::new();
+    for receipt in events.into_iter().rev() {
         if let Some(slot) = out.iter_mut().find(|r| r.call_id == receipt.call_id) {
             *slot = receipt;
         } else {
@@ -2799,12 +2924,22 @@ pub(super) fn emitted_tool_receipts_for_turn(
     Ok(out)
 }
 
+const MAX_TERMINAL_RECEIPTS: usize = 16;
+
 pub(super) fn merge_emitted_and_settled(
     emitted: Vec<ToolReceiptSummary>,
     settled: Vec<ToolReceiptSummary>,
     lane_receipt: Option<ToolReceiptSummary>,
 ) -> Vec<ToolReceiptSummary> {
-    const MAX_RECEIPTS: usize = 16;
+    merge_receipts(emitted, settled, lane_receipt, MAX_TERMINAL_RECEIPTS)
+}
+
+fn merge_receipts(
+    emitted: Vec<ToolReceiptSummary>,
+    settled: Vec<ToolReceiptSummary>,
+    lane_receipt: Option<ToolReceiptSummary>,
+    limit: usize,
+) -> Vec<ToolReceiptSummary> {
     let settled_ids: std::collections::HashSet<String> =
         settled.iter().map(|r| r.call_id.clone()).collect();
     let lane_call_id = lane_receipt.as_ref().map(|r| r.call_id.clone());
@@ -2818,7 +2953,14 @@ pub(super) fn merge_emitted_and_settled(
     }
     for receipt in settled {
         if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            *slot = receipt;
+            // An approval row predates the engine's correlated completion.
+            if receipt.status != ToolExecutionStatus::Committed
+                || slot.tool_name != receipt.tool_name
+                || slot.status != ToolExecutionStatus::Committed
+                || slot.digest.as_ref().is_none_or(|d| d.as_str() != "settled")
+            {
+                *slot = receipt;
+            }
         } else {
             merged.push(receipt);
         }
@@ -2830,7 +2972,7 @@ pub(super) fn merge_emitted_and_settled(
             merged.push(lr);
         }
     }
-    while merged.len() > MAX_RECEIPTS {
+    while merged.len() > limit {
         // Evict oldest non-settled ReadChip receipts first so WriteOrCommandCard / approval
         // receipts and lane_receipt are never pushed out by exploration reads.
         if let Some(idx) = merged.iter().position(|r| {
@@ -2873,7 +3015,7 @@ fn truncate_opt_receipt_field(opt: &mut Option<String>, cap: usize, drop: bool) 
     }
 }
 
-fn shrink_receipt_for_failure(r: &mut ToolReceiptSummary, cap: usize, drop_optional: bool) {
+fn shrink_receipt(r: &mut ToolReceiptSummary, cap: usize, drop_optional: bool) {
     truncate_utf8_receipt_field(&mut r.summary, cap);
     if let Some(t) = &mut r.affected_target {
         truncate_utf8_receipt_field(t, cap);
@@ -2936,109 +3078,160 @@ fn shrink_receipt_for_failure(r: &mut ToolReceiptSummary, cap: usize, drop_optio
     }
 }
 
-fn bound_failure_receipts(
-    db: &Connection,
+// The receipt cap applies to the merged terminal list. Pending approvals
+// already have individually admitted, actionable cards and are never evicted.
+struct TerminalContent {
+    text: String,
+    receipts: Vec<ToolReceiptSummary>,
+    reasoning: Option<ReasoningFold>,
+}
+
+impl TerminalContent {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.receipts.is_empty()
+    }
+}
+
+const ENTRY_LIMIT: usize = 32 * 1024;
+const MIN_RECEIPT_BUDGET_BYTES: usize = 4 * 1024;
+const ENTRY_SAFETY_MARGIN_BYTES: usize = 1024;
+const TRUNCATED: &str = "… [truncated]";
+
+// Count JSON bytes, not Unicode scalar values. Reserve the marker before
+// choosing a boundary so the exact string can be checked before indexing.
+fn clip_text(text: &str, budget: usize) -> Result<String> {
+    if json(&text)?.len() <= budget + 2 {
+        return Ok(text.to_owned());
+    }
+    let Some(mut left) = budget.checked_sub(TRUNCATED.len()) else {
+        return Ok(String::new());
+    };
+    let mut end = 0;
+    for c in text.chars() {
+        let bytes = match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if c < ' ' => 6,
+            _ => c.len_utf8(),
+        };
+        if bytes > left {
+            break;
+        }
+        left -= bytes;
+        end += c.len_utf8();
+    }
+    Ok(format!("{}{TRUNCATED}", &text[..end]))
+}
+
+fn bound_content(
     active: &Active,
-    mut receipts: Vec<ToolReceiptSummary>,
-    preserved_output: &str,
-) -> Result<(Vec<ToolReceiptSummary>, String)> {
-    const ENTRY_LIMIT: usize = 32 * 1024;
-    const MIN_RECEIPT_BUDGET_BYTES: usize = 4 * 1024;
-    const ENTRY_SAFETY_MARGIN_BYTES: usize = 1024;
-    const TRUNCATED: &str = "… [truncated]";
-    let s = SessionSummary::get(db, &active.session_id)?;
-    let next_seq = s.last_seq.checked_add(1).ok_or(Error::Invalid)?;
+    receipts: Vec<ToolReceiptSummary>,
+    text: &str,
+    lane_call_id: Option<&str>,
+    completion: Option<&Lane>,
+) -> Result<TerminalContent> {
     let t = &active.summary;
-    let measure = |body_text: &str, cur_receipts: &[ToolReceiptSummary]| -> Result<usize> {
+    let mut reasoning = completion.and_then(|lane| lane.reasoning.clone());
+    let probe = |fold: Option<ReasoningFold>| -> Result<usize> {
+        // Both values are upper bounds. sessions::append must not need a
+        // second, unchecked text truncation when it assigns the real values.
         Ok(json(&TimelineEntry {
-            seq: next_seq,
-            session_id: s.session_id.clone(),
-            timestamp_ms: s.updated_at_ms,
+            seq: SafeU64::MAX,
+            session_id: active.session_id.clone(),
+            timestamp_ms: SafeU64::MAX,
             kind: TimelineEntryKind::AssistantMessage {
                 bot_id: t.bot_id.clone(),
                 turn_id: t.turn_id.clone(),
                 attempt_epoch: t.attempt_epoch,
                 backend_id: t.backend_id.clone(),
                 model_id: t.model_id.clone(),
-                text: body_text.to_owned(),
-                reasoning_summary: None,
-                tool_receipts: cur_receipts.to_vec(),
-                routing_rationale: None,
+                text: String::new(),
+                reasoning_summary: fold,
+                tool_receipts: Vec::new(),
+                routing_rationale: completion.and_then(|lane| lane.rationale.clone()),
             },
         })?
         .len())
     };
-    if measure(preserved_output, &receipts)? <= ENTRY_LIMIT {
-        return Ok((receipts, preserved_output.to_owned()));
+    let base = probe(reasoning.clone())?;
+    let text_bytes = json(&text)?.len() - 2;
+    let mut short = reasoning.clone();
+    if let Some(fold) = short.as_mut() {
+        // Public summaries follow the same truncation contract as answers.
+        // Preserve the opening on a scalar boundary, with room for the full marker.
+        let summary = &fold.summary_text;
+        let end = summary.ceil_char_boundary(256.min(summary.len()));
+        let budget = json(&&summary[..end])?.len() - 2 + TRUNCATED.len();
+        fold.summary_text = clip_text(summary, budget)?;
     }
-    if !receipts.is_empty() {
-        let base_bytes = measure(preserved_output, &[])?;
-        let min_bytes = measure("x… [truncated]", &[])?;
-        let hard_ceiling = ENTRY_LIMIT.saturating_sub(min_bytes + ENTRY_SAFETY_MARGIN_BYTES);
-        let receipt_budget = ENTRY_LIMIT
-            .saturating_sub(base_bytes)
-            .max(MIN_RECEIPT_BUDGET_BYTES)
-            .min(hard_ceiling);
-        if json(&receipts)?.len() > receipt_budget {
-            for &(cap, drop_optional) in &[(512, false), (160, false), (64, true)] {
-                for r in &mut receipts {
-                    shrink_receipt_for_failure(r, cap, drop_optional);
-                }
-                if json(&receipts)?.len() <= receipt_budget {
-                    break;
-                }
-            }
-            while !receipts.is_empty() && json(&receipts)?.len() > receipt_budget {
-                if let Some(idx) = receipts
-                    .iter()
-                    .position(|r| r.tier == ToolExecutionTier::ReadChip)
-                {
-                    receipts.remove(idx);
-                } else {
-                    receipts.remove(0);
-                }
-            }
+    let receipts = bound_persisted_receipts(
+        receipts,
+        lane_call_id,
+        base + text_bytes,
+        probe(short.clone())? + TRUNCATED.len() + 1,
+    )?;
+    let receipt_bytes = json(&receipts)?.len() - 2;
+    let excess = (base + text_bytes + receipt_bytes).saturating_sub(ENTRY_LIMIT);
+    if excess > 0
+        && let (Some(fold), Some(minimum)) = (reasoning.as_mut(), short)
+    {
+        let minimum_bytes = json(&minimum.summary_text)?.len() - 2;
+        let budget = (json(&fold.summary_text)?.len() - 2)
+            .saturating_sub(excess)
+            .max(minimum_bytes);
+        fold.summary_text = clip_text(&fold.summary_text, budget)?;
+    }
+    let budget = ENTRY_LIMIT.saturating_sub(probe(reasoning.clone())? + receipt_bytes);
+    let text = clip_text(text, budget)?;
+    Ok(TerminalContent {
+        text,
+        receipts,
+        reasoning,
+    })
+}
+
+fn bound_persisted_receipts(
+    mut receipts: Vec<ToolReceiptSummary>,
+    lane_call_id: Option<&str>,
+    entry_base_bytes: usize,
+    entry_min_bytes: usize,
+) -> Result<Vec<ToolReceiptSummary>> {
+    if receipts.is_empty() {
+        return Ok(receipts);
+    }
+    let hard_ceiling = ENTRY_LIMIT.saturating_sub(entry_min_bytes + ENTRY_SAFETY_MARGIN_BYTES);
+    let budget = ENTRY_LIMIT
+        .saturating_sub(entry_base_bytes)
+        .max(MIN_RECEIPT_BUDGET_BYTES)
+        .min(hard_ceiling);
+    if json(&receipts)?.len() <= budget {
+        return Ok(receipts);
+    }
+    for &(cap, drop_optional) in &[(512, false), (160, false), (64, true)] {
+        for r in &mut receipts {
+            shrink_receipt(r, cap, drop_optional);
+        }
+        if json(&receipts)?.len() <= budget {
+            return Ok(receipts);
         }
     }
-    let mut text = preserved_output.to_owned();
-    if measure(&text, &receipts)? > ENTRY_LIMIT {
-        if !preserved_output.is_empty() && measure(TRUNCATED, &receipts)? <= ENTRY_LIMIT {
-            let mut lo = 0usize;
-            let mut hi = preserved_output.len();
-            while lo < hi {
-                let raw_mid = lo + (hi - lo).div_ceil(2);
-                let mut mid = preserved_output.floor_char_boundary(raw_mid);
-                if mid <= lo {
-                    mid = preserved_output
-                        .ceil_char_boundary(lo.saturating_add(1))
-                        .min(hi);
-                }
-                let candidate = format!("{}{TRUNCATED}", &preserved_output[..mid]);
-                if measure(&candidate, &receipts)? <= ENTRY_LIMIT {
-                    lo = mid;
-                } else {
-                    hi = mid.saturating_sub(1);
-                    if hi > lo {
-                        hi = preserved_output.floor_char_boundary(hi);
-                    }
-                }
-            }
-            text = format!("{}{TRUNCATED}", &preserved_output[..lo]);
-        } else {
-            text.clear();
-        }
-    }
-    while !receipts.is_empty() && measure(&text, &receipts)? > ENTRY_LIMIT {
+    while !receipts.is_empty() && json(&receipts)?.len() > budget {
         if let Some(idx) = receipts
             .iter()
-            .position(|r| r.tier == ToolExecutionTier::ReadChip)
+            .position(|r| {
+                r.tier == ToolExecutionTier::ReadChip && lane_call_id != Some(r.call_id.as_str())
+            })
+            .or_else(|| {
+                receipts
+                    .iter()
+                    .position(|r| lane_call_id != Some(r.call_id.as_str()))
+            })
         {
             receipts.remove(idx);
         } else {
-            receipts.remove(0);
+            receipts.pop();
         }
     }
-    Ok((receipts, text))
+    Ok(receipts)
 }
 
 fn turn_deadline_budget_ms(regular: bool) -> u64 {
@@ -3961,7 +4154,7 @@ mod shadow_publish_recheck_tests {
         assert_eq!(merged[14].call_id, "w-0");
         assert_eq!(merged[15].call_id, "w-1");
 
-        // 4. bound_failure_receipts: 40 KiB multibyte UTF-8 output with 0 receipts AND with 10 receipts
+        // 4. bound_content: 40 KiB multibyte UTF-8 output with 0 receipts AND with 10 receipts
         // MUST both fit strictly <= 32 KiB with valid UTF-8 "… [truncated]" suffix!
         let home = tempfile::tempdir()?;
         let store = Store::open(home.path())?;
@@ -3995,7 +4188,11 @@ mod shadow_publish_recheck_tests {
             let big = "你好世界-d81-40kib-".repeat(2_000);
             assert!(big.len() > 40 * 1024);
 
-            let (r0, t0) = bound_failure_receipts(db, &active, Vec::new(), &big)?;
+            let TerminalContent {
+                receipts: r0,
+                text: t0,
+                ..
+            } = bound_content(&active, Vec::new(), &big, None, None)?;
             assert!(r0.is_empty());
             assert!(t0.ends_with("… [truncated]"));
             assert!(t0.len() < 32 * 1024);
@@ -4012,7 +4209,11 @@ mod shadow_publish_recheck_tests {
                     payload: None,
                 })
                 .collect();
-            let (r10, t10) = bound_failure_receipts(db, &active, ten, &big)?;
+            let TerminalContent {
+                receipts: r10,
+                text: t10,
+                ..
+            } = bound_content(&active, ten, &big, None, None)?;
             assert_eq!(r10.len(), 10);
             assert!(t10.ends_with("… [truncated]"));
             let entry = TimelineEntry {
@@ -4034,5 +4235,279 @@ mod shadow_publish_recheck_tests {
             assert!(json(&entry)?.len() <= 32 * 1024);
             Ok(())
         })
+    }
+
+    #[test]
+    fn r4_recover_missing_projection_is_idempotent() -> Result<()> {
+        use proptest::{
+            prelude::*,
+            test_runner::{RngSeed, TestRunner},
+        };
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let s = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                None,
+            )?;
+            let mut runner = TestRunner::new(ProptestConfig {
+                cases: 64,
+                rng_seed: RngSeed::Fixed(0xd84_0401),
+                failure_persistence: None,
+                ..Default::default()
+            });
+            let now = now()?;
+            let result = runner.run(
+                &(1..24usize, any::<u16>(), any::<bool>()),
+                |(count, mask, huge)| {
+                    let tid = TurnId::new(fresh());
+                    let active = Active {
+                        sent_effort: None,
+                        online: true,
+                        turn_id: tid.clone(),
+                        session_id: s.session_id.clone(),
+                        summary: TurnSummary {
+                            turn_id: tid,
+                            bot_id: bot.bot_id.clone(),
+                            attempt_epoch: SafeU64::ZERO,
+                            backend_id: BackendId::new(fresh()),
+                            model_id: "fixture".into(),
+                            state: TurnState::Streaming,
+                            started_at_ms: now,
+                            finished_at_ms: None,
+                        },
+                    };
+                    let exercise = || -> Result<()> {
+                        let through = SessionSummary::get(db, &s.session_id)?.last_seq;
+                        let receipts: Vec<_> = (0..count)
+                            .map(|i| ToolReceiptSummary {
+                                call_id: format!("i{i}"),
+                                tool_name: "read_file".into(),
+                                tier: ToolExecutionTier::ReadChip,
+                                status: ToolExecutionStatus::Committed,
+                                summary: "read".into(),
+                                digest: None,
+                                affected_target: None,
+                                payload: None,
+                            })
+                            .collect();
+                        let prewritten: Vec<_> = receipts
+                            .iter()
+                            .take(12)
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .map(|(_, r)| r.clone())
+                            .collect();
+                        active.publish_tools_batch(db, prewritten, Some("已有".into()))?;
+                        let tail = if huge {
+                            "后文".repeat(7000)
+                        } else {
+                            "后文".into()
+                        };
+                        let all = format!("已有{tail}");
+                        let output = project::VisibleOutput::fixture(&all, &[]);
+                        let recover = || {
+                            recover_direct_projection(
+                                db,
+                                &active,
+                                through,
+                                receipts.clone(),
+                                receipts.last().cloned(),
+                                &output,
+                            )
+                        };
+                        assert!(recover()?);
+                        assert!(!recover()?);
+                        assert!(!recover()?);
+                        let mut rows = db.prepare(
+                            "SELECT body FROM wire_timeline WHERE session=? AND seq>? ORDER BY seq",
+                        )?;
+                        let mut ids = std::collections::HashSet::new();
+                        let mut body = String::new();
+                        for raw in rows.query_map(
+                            rusqlite::params![s.session_id.as_str(), through.get() as i64],
+                            |r| r.get::<_, String>(0),
+                        )? {
+                            let raw = raw?;
+                            assert!(raw.len() <= 32 * 1024);
+                            if let TimelineEntryKind::AssistantMessage {
+                                tool_receipts,
+                                text,
+                                ..
+                            } = decode::<TimelineEntry>(raw)?.kind
+                            {
+                                for r in tool_receipts {
+                                    assert!(ids.insert(r.call_id));
+                                }
+                                body += &text;
+                            }
+                        }
+                        assert_eq!(ids.len(), count.min(16));
+                        assert!(ids.contains(&format!("i{}", count - 1)));
+                        if huge {
+                            assert!(
+                                body.starts_with("已有后文") && body.ends_with("… [truncated]")
+                            );
+                        } else {
+                            assert_eq!(body, all);
+                        }
+                        if count == 1 {
+                            // Once the sibling is durable, the probe is still part
+                            // of a mixed turn. Only a standalone probe is event-only.
+                            let mut probe = receipts[0].clone();
+                            probe.call_id = "probe".into();
+                            probe.tool_name = "count".into();
+                            probe.status = ToolExecutionStatus::Failed;
+                            active.publish_tool(db, probe.clone(), None)?;
+                            assert!(recover_direct_projection(
+                                db,
+                                &active,
+                                through,
+                                vec![],
+                                Some(probe.clone()),
+                                &output
+                            )?);
+                            assert!(!recover_direct_projection(
+                                db,
+                                &active,
+                                through,
+                                vec![],
+                                Some(probe),
+                                &output
+                            )?);
+                        }
+                        Ok(())
+                    };
+                    let run = exercise();
+                    prop_assert!(run.is_ok(), "{run:?}");
+                    Ok(())
+                },
+            );
+            assert!(result.is_ok(), "{result:?}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn r5_recheck_after_subtracting_a_prefix_or_clipping_the_body() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let s = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                None,
+            )?;
+            for (source, marker) in [
+                ("xAKIAIOSFODNN7EXAMPLE".to_owned(), ""),
+                ("x".repeat(40 * 1024), TRUNCATED),
+            ] {
+                let tid = TurnId::new(fresh());
+                let active = Active {
+                    sent_effort: None,
+                    online: true,
+                    turn_id: tid.clone(),
+                    session_id: s.session_id.clone(),
+                    summary: TurnSummary {
+                        turn_id: tid,
+                        bot_id: bot.bot_id.clone(),
+                        attempt_epoch: SafeU64::ZERO,
+                        backend_id: BackendId::new(fresh()),
+                        model_id: "fixture".into(),
+                        state: TurnState::Streaming,
+                        started_at_ms: now()?,
+                        finished_at_ms: None,
+                    },
+                };
+                let output = project::VisibleOutput::fixture(&source, marker.as_bytes());
+                assert!(output.check(&source).is_ok());
+                // A non-boundary prefix prevents an independent key match.
+                // In the other case clipping introduces a synthetic host marker.
+                let through = SessionSummary::get(db, &s.session_id)?.last_seq;
+                active.publish_tools_batch(db, vec![], Some("x".into()))?;
+                let receipt = ToolReceiptSummary {
+                    call_id: "sibling".into(),
+                    tool_name: "read_file".into(),
+                    tier: ToolExecutionTier::ReadChip,
+                    status: ToolExecutionStatus::Committed,
+                    summary: "read".into(),
+                    digest: None,
+                    affected_target: None,
+                    payload: None,
+                };
+                let recover = || {
+                    recover_direct_projection(
+                        db,
+                        &active,
+                        through,
+                        vec![receipt.clone()],
+                        None,
+                        &output,
+                    )
+                };
+                assert!(recover()?);
+                assert!(!recover()?);
+                let raw: String = db.query_row(
+                    "SELECT body FROM wire_timeline WHERE session=? ORDER BY seq DESC LIMIT 1",
+                    [s.session_id.as_str()],
+                    |r| r.get(0),
+                )?;
+                let TimelineEntryKind::AssistantMessage {
+                    text,
+                    tool_receipts,
+                    ..
+                } = decode::<TimelineEntry>(raw)?.kind
+                else {
+                    return Err(Error::Invalid);
+                };
+                assert!(text.is_empty());
+                assert_eq!(tool_receipts, [receipt]);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn r5_escaped_utf8_text_is_bounded_by_the_final_json_size() {
+        use proptest::{
+            prelude::*,
+            test_runner::{RngSeed, TestRunner},
+        };
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0xd850_0102),
+            failure_persistence: None,
+            ..Default::default()
+        });
+        let result = runner.run(
+            &("[中🙂a\\n\\t\\r\\\\\"]{0,400}", 0..1300usize),
+            |(s, budget)| {
+                let output =
+                    clip_text(&s, budget).map_err(|_| TestCaseError::fail("clip failed"))?;
+                prop_assert!(serde_json::json!(output).to_string().len() <= budget + 2);
+                if serde_json::json!(s).to_string().len() <= budget + 2 {
+                    prop_assert_eq!(output, s);
+                } else if budget >= TRUNCATED.len() {
+                    prop_assert!(
+                        output
+                            .strip_suffix(TRUNCATED)
+                            .is_some_and(|prefix| s.starts_with(prefix))
+                    );
+                } else {
+                    prop_assert!(output.is_empty());
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
     }
 }

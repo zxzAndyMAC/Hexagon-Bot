@@ -1840,6 +1840,92 @@ fn mcp_invoke_enforces_autonomy_gating_readonly_deny_and_approval_before_wake() 
     assert_eq!(after_ro[0].spawn_count, SafeU64::ZERO);
     assert_eq!(after_ro[0].state, McpServerState::Dormant);
 
+    // A registered L0 tool still requires a binding and a non-plan session.
+    let ws = private_dir(tmp.path(), "gated-repo")?.canonicalize()?;
+    let ServerFrame::CommandAck {
+        result: A::WorkspaceBound { scope },
+        ..
+    } = c.ping(cmd_frame(C::BindWorkspacePath {
+        raw_path: ws.to_str().ok_or("ws")?.into(),
+    }))?
+    else {
+        return Err("BindWorkspacePath failed".into());
+    };
+    let ServerFrame::CommandAck {
+        result: A::SessionCreated { session: bound },
+        ..
+    } = c.ping(cmd_frame(C::CreateSession {
+        target: session.target,
+        workspace: scope,
+        title: None,
+        is_instant: false,
+    }))?
+    else {
+        return Err("bound session missing".into());
+    };
+    for (id, mode, call_id) in [
+        (
+            &sid,
+            SessionPermissionMode::ControlledApproval,
+            "unbound-deny-l0",
+        ),
+        (
+            &bound.session_id,
+            SessionPermissionMode::ReadOnlyPlan,
+            "plan-deny-l0",
+        ),
+    ] {
+        set_session_mode(&mut c, id, mode)?;
+        send_msg(&mut c, id, "try registered tool")?;
+        let (mut search, _) = accept_http_json(&primary)?;
+        send_sse_tool_call(
+            &mut search,
+            "anchor",
+            TOOL_SEARCH_NAME,
+            &json!({"query":"special_target","limit":5}),
+            120,
+        )?;
+        let (mut invoke, req) = accept_http_json(&primary)?;
+        let hits: Vec<Value> = serde_json::from_str(&last_tool_result(&req))?;
+        for name in ["gated_ro_00", "gated_write_01", "gated_ext_02"] {
+            assert!(
+                hits.iter()
+                    .any(|hit| hit["server_id"] == safe_sid && hit["tool_name"] == name)
+            );
+        }
+        send_sse_tool_call(
+            &mut invoke,
+            call_id,
+            MCP_INVOKE_NAME,
+            &json!({
+                "server_id":safe_sid,"tool_name":"gated_ro_00","arguments":{"id":"forbidden"}
+            }),
+            160,
+        )?;
+        let (mut end, req) = accept_http_json(&primary)?;
+        assert!(last_tool_result(&req).contains("Denied"));
+        send_sse_text(&mut end, "blocked", 180)?;
+        wait_idle(&mut c, id)?;
+        assert!(
+            guardian_rows(&daemon.db_path, id)?
+                .iter()
+                .any(|r| r.0 == call_id && r.1 == "deterministic_rule" && r.2 == "deny_policy")
+        );
+        assert!(!marker.exists());
+        let ServerFrame::QueryResult {
+            result: R::McpServerList { servers },
+            ..
+        } = c.ping(query_frame(Q::ListMcpServers {
+            workspace_scope_id: None,
+        }))?
+        else {
+            return Err("no server list".into());
+        };
+        assert_eq!(servers[0].spawn_count, SafeU64::ZERO);
+        assert_eq!(servers[0].state, McpServerState::Dormant);
+    }
+    let sid = bound.session_id;
+
     // 2. ControlledApproval (L1): L1/L2 suspend for ToolApproval (0 wake before/after reject),
     //    L2 requires host_approval_receipt_id, approved L2 lazily wakes server, L0 auto-allows!
     set_session_mode(&mut c, &sid, SessionPermissionMode::ControlledApproval)?;

@@ -216,6 +216,14 @@ impl Host {
                 let verdict = core_mode.evaluate_tool_risk(risk, false);
                 let bot_readonly_denied = bot.tool_permissions == ToolPermissionProfile::ReadOnly
                     && min_autonomy != AutonomyTier::L0;
+                // Authorization only resolves the anchored handle. Policy must run
+                // before approval or client.call, including for an L0 MCP tool.
+                let bound = self.work_root.as_ref().is_some_and(|root| {
+                    root.session == self.lane.active.session_id
+                        && scope_id.as_ref() == Some(&root.scope)
+                        && generation.as_ref() == Some(&root.generation)
+                });
+                let plan = core_mode == core::SessionPermissionMode::ReadOnlyPlan;
                 let g_input = guardian::GuardianInput {
                     session_id: &self.lane.active.session_id,
                     turn_id: &self.lane.active.turn_id,
@@ -223,26 +231,30 @@ impl Host {
                     mode: guardian::to_guardian_mode(effective_mode),
                     tool_name: MCP_INVOKE_NAME,
                     command_or_target: &target,
-                    workspace_bound_ok: true,
+                    workspace_bound_ok: bound,
                     requires_host_receipt: verdict
                         == hex_core::ToolPermissionVerdict::RequireHumanApproval,
                     secret: &self.secret,
                     parent_cancel: &self.token,
                 };
-                if bot_readonly_denied
+                if !bound
+                    || plan
+                    || bot_readonly_denied
                     || verdict == hex_core::ToolPermissionVerdict::DenyReadOnlyPlan
                 {
                     let _ = guardian::record_deterministic(
                         &self.rt.store,
                         &g_input,
                         GuardianVerdictKind::DenyPolicy,
-                        "mcp_invoke forbidden in ReadOnlyPlan or read-only bot profile",
+                        "mcp_invoke requires a bound workspace and sufficient permissions",
                     );
                     self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
                     return Ok(agent::live::ToolCallExecution {
-                        content: format!(
-                            "Denied by read-only autonomy policy (L0): '{target}' requires {min_autonomy:?}"
-                        ),
+                        content: if !bound && !plan {
+                            "Denied: mcp_invoke requires a bound workspace".into()
+                        } else {
+                            format!("Denied by read-only autonomy policy (L0): '{target}'")
+                        },
                         is_error: true,
                     });
                 }
@@ -981,16 +993,23 @@ impl LiveHost for Host {
     fn execute_tool(
         &mut self,
         f: &agent::TurnDispatch,
-        call: agent::live::ToolCallIntent,
+        mut call: agent::live::ToolCallIntent,
     ) -> agent::Result<agent::live::ToolCallExecution> {
         if self.bound.as_ref() != Some(f) || !self.current(f) {
             return Err(Denied);
         }
+        call.call_id = self.projected_calls.remove(&call.call_id).ok_or(Denied)?;
         let is_mcp_meta = crate::mcp::exposure::is_mcp_meta_tool(&call.name);
         let is_session_ctrl = tools::is_session_control_tool(&call.name);
-        if !tools::is_coding_tool(&call.name) && !is_mcp_meta && !is_session_ctrl {
-            // Preserve legacy single-round behavior for `ask_user`, `request_approval`, and `count`.
+        let is_coding = tools::is_coding_tool(&call.name);
+        if matches!(
+            call.name.as_str(),
+            "ask_user" | "request_approval" | "count"
+        ) {
             return Err(agent::AgentError::Incompatible);
+        }
+        if !is_coding && !is_mcp_meta && !is_session_ctrl {
+            return Err(Denied);
         }
         if self.lane.draft.is_some() || self.lane.utility.is_some() {
             return Err(Denied);
@@ -998,15 +1017,30 @@ impl LiveHost for Host {
         if is_mcp_meta && !self.mcp_lazy {
             return Err(Denied);
         }
-        if !is_mcp_meta && !is_session_ctrl && self.work_root.is_none() {
+        if is_coding && self.work_root.is_none() {
             return Err(Denied);
         }
+        // These three tools already return structured L0 errors. Patch and
+        // shell also record guardian decisions with the validated target.
+        let check_mode = is_coding
+            && !matches!(
+                call.name.as_str(),
+                tools::TOOL_APPLY_PATCH
+                    | tools::TOOL_RUN_SHELL
+                    | tools::browser_tools::TOOL_BROWSER_INTERACT
+            );
         let mut lane = self.lane.clone();
         let allowed = self
             .rt
             .store
             .db
             .write(move |db| {
+                if check_mode
+                    && approval::effective_session_permission(db, &lane.active.session_id)?
+                        == core::SessionPermissionMode::ReadOnlyPlan
+                {
+                    return Err(Error::Denied);
+                }
                 let ok = lane.step_allowed(db)?;
                 Ok((ok, lane))
             })
@@ -1155,7 +1189,18 @@ impl agent::RuntimeHost for Host {
             self.finish_turn_shadow_checkpoint(true, "direct_completed")
                 .map_err(|_| Denied)?;
         }
-        self.project(state, effects, event).map_err(|_| Denied)
+        self.project(state, effects, event)
+            .map_err(|err| match err {
+                Error::Invalid
+                    if matches!(
+                        event.map(|e| &e.payload),
+                        Some(agent::Payload::Intent { .. })
+                    ) =>
+                {
+                    agent::AgentError::InvalidFrame
+                }
+                _ => Denied,
+            })
     }
 }
 

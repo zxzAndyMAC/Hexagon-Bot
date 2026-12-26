@@ -2,7 +2,7 @@
 //! synthetic success receipt can be issued from this callback.
 use super::*;
 pub(super) enum Tool {
-    Count,
+    Count(String),
     Approval(String, serde_json::Value),
     Question(serde_json::Value),
     Native(String, Option<Box<agent::ToolRichEvent>>),
@@ -47,15 +47,44 @@ impl Host {
         }
     }
 
-    pub(super) fn tool(&self, event: Option<&agent::Event>) -> Result<Option<Tool>> {
-        match event.map(|e| &e.payload) {
+    pub(super) fn tool(&mut self, event: Option<&agent::Event>) -> Result<Option<Tool>> {
+        let payload = event.map(|e| &e.payload);
+        // The provider owns the round-local ID. Reserve its turn-local counterpart
+        // before any projection, including approvals that publish immediately.
+        if let Some(agent::Payload::Intent { call, name, .. }) = payload {
+            let mut id = call.clone();
+            if !self.direct_call_ids.insert(id.clone()) {
+                if name == "request_approval" {
+                    valid(call.len() <= 128)?;
+                    clean(call)?;
+                }
+                // Approval identifiers pass through the same text checks as
+                // provider input. Use a short, collision-checked local ordinal.
+                let mut ordinal = self.direct_call_ids.len();
+                loop {
+                    id = format!("local-{ordinal}");
+                    if self.direct_call_ids.insert(id.clone()) {
+                        break;
+                    }
+                    ordinal += 1;
+                }
+            }
+            self.projected_calls.insert(call.clone(), id);
+        }
+        let id = |call: &str| {
+            self.projected_calls
+                .get(call)
+                .cloned()
+                .ok_or(Error::Invalid)
+        };
+        match payload {
             Some(agent::Payload::Intent { call, name, args }) if name == "request_approval" => {
                 require(self.lane.draft.is_none() && self.lane.utility.is_none())?;
                 self.rt
                     .providers
                     .allow_count(&self.lane.active.summary.backend_id)?;
                 self.guard_redacted(&json(args)?)?;
-                Ok(Some(Tool::Approval(call.clone(), args.clone())))
+                Ok(Some(Tool::Approval(id(call)?, args.clone())))
             }
             Some(agent::Payload::Intent { name, args, .. }) if name == "ask_user" => {
                 require(self.lane.draft.is_none())?;
@@ -133,14 +162,15 @@ impl Host {
                 }
                 Ok(None)
             }
-            Some(agent::Payload::Intent { name, args, .. }) => {
+            Some(agent::Payload::Intent { call, name, args }) => {
                 require(
                     self.lane.draft.is_none() && name == "count" && args == &serde_json::json!({}),
                 )?;
                 self.rt
                     .providers
                     .allow_count(&self.lane.active.summary.backend_id)?;
-                Ok(Some(Tool::Count))
+                self.guard_redacted(call)?;
+                Ok(Some(Tool::Count(id(call)?)))
             }
             Some(agent::Payload::ToolRichEvent(e)) => {
                 Ok(Some(Tool::Native(e.original_call.clone(), Some(e.clone()))))
@@ -199,7 +229,10 @@ impl Lane {
             }
             return Ok(());
         }
-        if self.receipt.is_some() && matches!(tool, Tool::Count) {
+        let Tool::Count(call_id) = tool else {
+            return Err(Error::Invalid);
+        };
+        if self.receipt.is_some() {
             return Ok(());
         }
         let turn = parse::<Uuid>(self.active.turn_id.as_str())?;
@@ -210,7 +243,7 @@ impl Lane {
             rusqlite::params![action, turn, attempt, turn],
         )?;
         let receipt = ToolReceiptSummary {
-            call_id: action.to_string(),
+            call_id,
             tool_name: "count".into(),
             tier: ToolExecutionTier::ReadChip,
             status: ToolExecutionStatus::Failed,
@@ -230,12 +263,12 @@ pub(super) fn question_tool() -> agent::ToolDefinition {
         name: "ask_user".into(),
         schema: serde_json::json!({
             "type":"object","additionalProperties":false,
-            "required":["question","options","allow_multiple"],
+            "required":["question","options"],
             "properties":{
                 "question":{"type":"string"},"allow_multiple":{"type":"boolean"},
                 "options":{"type":"array","items":{
                     "type":"object","additionalProperties":false,
-                    "required":["option_id","label","description","recommended"],
+                    "required":["option_id","label"],
                     "properties":{
                         "option_id":{"type":"string"},"label":{"type":"string"},
                         "description":{"type":"string"},"recommended":{"type":"boolean"}

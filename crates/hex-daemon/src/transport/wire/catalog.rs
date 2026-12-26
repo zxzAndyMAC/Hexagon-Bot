@@ -8,48 +8,54 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS wire_drivers(name TEXT PRIMARY KEY,id TEXT UNIQUE NOT NULL);")?;
     Ok(())
 }
+pub(in crate::transport::wire) const DEFAULT_BOT_DISPLAY_NAME: &str = "Hexagon";
+
 pub(super) fn seed(db: &Connection) -> Result<()> {
-    if db.query_row("SELECT count(*) FROM wire_drivers", [], |r| {
-        r.get::<_, i64>(0)
-    })? == 0
-    {
-        let mut slots = vec![];
-        for name in ["offline", "backup"] {
-            let backend_id = BackendId::new(fresh());
-            db.execute(
-                "INSERT INTO wire_drivers VALUES(?,?)",
-                [name, backend_id.as_str()],
-            )?;
-            slots.push(FallbackSlot {
-                backend_id,
-                model_id: format!("demo-{name}"),
-                effort: None,
-                permission_profile: None,
-                health: FallbackSlotHealth::Ready,
-            });
-        }
-        let chain_id = save_chain(db, None, "Offline demo".into(), true, slots)?.chain_id;
-        save_bot(
-            db,
-            None,
-            ("Offline demo".into(), "accent".into()),
-            "Offline local text analysis".into(),
-            chain_id,
-            ToolPermissionProfile::StandardWorkspace,
-            Default::default(),
+    // Legacy databases have no independent factory identity. Even a matching
+    // ID, row and creation time can belong to a user bot after clock rollback.
+    let initialized: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM wire_drivers)
+             OR EXISTS(SELECT 1 FROM wire_records WHERE kind IN ('FactorySeed','Bot','FallbackChain'))",
+        [],
+        |row| row.get(0),
+    )?;
+    if initialized {
+        return Ok(());
+    }
+    let mut slots = vec![];
+    for name in ["offline", "backup"] {
+        let backend_id = BackendId::new(fresh());
+        db.execute(
+            "INSERT INTO wire_drivers VALUES(?,?)",
+            [name, backend_id.as_str()],
         )?;
+        slots.push(FallbackSlot {
+            backend_id,
+            model_id: format!("demo-{name}"),
+            effort: None,
+            permission_profile: None,
+            health: FallbackSlotHealth::Ready,
+        });
     }
-    for mut bot in Bot::all(db)? {
-        if bot.display_name == "Offline demo"
-            && bot.soul.markdown == "Offline local text analysis"
-            && bot.tool_permissions == ToolPermissionProfile::ReadOnly
-        {
-            bot.tool_permissions = ToolPermissionProfile::StandardWorkspace;
-            bot.save(db)?;
-        }
-    }
+    let chain_id = save_chain(db, None, "Offline demo".into(), true, slots)?.chain_id;
+    let bot = save_bot(
+        db,
+        None,
+        (DEFAULT_BOT_DISPLAY_NAME.into(), "accent".into()),
+        "Offline local text analysis".into(),
+        chain_id,
+        ToolPermissionProfile::StandardWorkspace,
+        Default::default(),
+    )?;
+    // Only this first-run transaction writes provenance. It attests creation,
+    // never consent to roll back later profile or permission edits.
+    db.execute(
+        "INSERT INTO wire_records(kind,id,body) VALUES('FactorySeed','v1',?)",
+        [json(&bot.bot_id)?],
+    )?;
     Ok(())
 }
+
 pub(super) fn query(db: &Connection, q: Q) -> Result<R> {
     Ok(match q {
         Q::ListBots => R::BotList {
@@ -399,4 +405,31 @@ pub(super) fn demo_slots(db: &Connection) -> Result<Vec<FallbackSlot>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn d84_seed_identity_is_created_once_and_never_reassigned() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    turns::prepare(&db)?;
+    seed(&db)?;
+    let mut old = Bot::all(&db)?.pop().ok_or(Error::Invalid)?;
+    let identity = || {
+        db.query_row(
+            "SELECT body FROM wire_records WHERE kind='FactorySeed' AND id='v1'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    assert_eq!(identity()?, json(&old.bot_id)?);
+    old.display_name = "Offline demo".into();
+    old.tool_permissions = ToolPermissionProfile::ReadOnly;
+    old.save(&db)?;
+    seed(&db)?;
+    assert_eq!(Bot::get(&db, &old.bot_id)?, old);
+    Bot::remove(&db, &old.bot_id)?;
+    seed(&db)?;
+    assert!(Bot::all(&db)?.is_empty());
+    assert_eq!(identity()?, json(&old.bot_id)?);
+    Ok(())
 }

@@ -347,7 +347,7 @@ case "$row" in *'"cwd":"'"$PWD"'"'*) ;; *) exit 78 ;; esac
 emit '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"bound1"}}'
 while :; do
     recv session/prompt
-    emit '{"jsonrpc":"2.0","id":"req'"$i"'","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"update","rawInput":{"file":"approved"}},"options":[{"kind":"allow_always","optionId":"never"},{"kind":"allow_once","optionId":"once"}]}}'
+    emit '{"jsonrpc":"2.0","id":"req'"$i"'","method":"session/request_permission","params":{"sessionId":"bound1","toolCall":{"kind":"edit","toolCallId":"update'"$i"'","rawInput":{"file":"approved"}},"options":[{"kind":"allow_always","optionId":"never"},{"kind":"allow_once","optionId":"once"}]}}'
     effect
     emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"sourceOK fixture-"}}}}'
     emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"bound1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\u001b[0mmarker done"}}}}'

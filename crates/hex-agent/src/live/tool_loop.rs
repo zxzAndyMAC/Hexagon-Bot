@@ -206,7 +206,8 @@ impl<H: LiveHost> LiveTurn<'_, H> {
 
             let fence = self.session.dispatch().clone();
             let mut results = Vec::with_capacity(capture.calls.len());
-            for (idx, call) in capture.calls.iter().enumerate() {
+            let mut saw_terminal = false;
+            for call in &capture.calls {
                 self.check()?;
                 let intent = ToolCallIntent {
                     call_id: call.call_id.clone(),
@@ -215,10 +216,16 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 };
                 let outcome = match self.host.begin_tool_execution(&fence, intent) {
                     Ok(outcome) => outcome,
-                    // Legacy hosts (before W33A-DAEMON-LIVE) do not implement multi-tool
-                    // execution and return `Incompatible` on the first call of round 0.
-                    Err(AgentError::Incompatible) if round_index == 0 && idx == 0 => {
-                        return self.commit_terminal(Stop::Completed);
+                    // The host already projected these intents. Finish executable siblings
+                    // in either order, but never send a partial result set to the provider.
+                    Err(AgentError::Incompatible)
+                        if matches!(
+                            call.name.as_str(),
+                            "ask_user" | "request_approval" | "count"
+                        ) =>
+                    {
+                        saw_terminal = true;
+                        continue;
                     }
                     Err(err) => return Err(err),
                 };
@@ -251,6 +258,9 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                 });
             }
 
+            if saw_terminal {
+                return self.commit_terminal(Stop::Completed);
+            }
             self.check()?;
             let steer = self.host.poll_steer(&fence)?;
             let steer_id = steer.as_ref().map(|s| s.steer_id.clone());
@@ -288,6 +298,7 @@ impl<H: LiveHost> LiveTurn<'_, H> {
         if let Err(err) = append_tool_round_to_body(api, &mut req.body, round, self.host.redactor())
         {
             if err == Denied {
+                self.cancel.revoke_output();
                 observed.redaction_blocked = true;
             }
             return Err(err);

@@ -282,7 +282,7 @@ pub(in crate::transport::wire) fn prepare_with_intent(
     {
         return Ok((None, None));
     }
-    const GROUP_INTENT_MAX_OUTPUT_TOKENS: u32 = 384;
+    const GROUP_INTENT_MAX_OUTPUT_TOKENS: u32 = 1024;
     let raw = if k.providers.dynamic() {
         let cancel = hex_agent::live::TurnCancel::default();
         let c2 = cancel.clone();
