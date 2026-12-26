@@ -287,3 +287,133 @@ pub fn decide_control_intent(i: &ControlIntentInput<'_>) -> IntentDecision {
         _ => SuggestInlineConfirm,
     }
 }
+
+/// The long OpenAI profiles share an evaluation horizon, not an expiry time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderCacheProfile {
+    Anthropic5m,
+    Anthropic1h,
+    OpenAiInMemory,
+    OpenAi30m,
+    OpenAi12h,
+    OpenAi24h,
+    GeminiImplicit5m,
+    GeminiExplicit60m,
+}
+
+impl ProviderCacheProfile {
+    pub const fn effective_ttl_ms(self) -> u64 {
+        use ProviderCacheProfile::*;
+        match self {
+            Anthropic5m | OpenAiInMemory | GeminiImplicit5m => CACHE_TTL_IDLE_MS,
+            OpenAi30m => 1_800_000,
+            Anthropic1h | GeminiExplicit60m => 3_600_000,
+            OpenAi12h => 43_200_000,
+            OpenAi24h => 86_400_000,
+        }
+    }
+
+    pub const fn read_multiplier_bps(self) -> u16 {
+        1_000
+    }
+
+    pub fn trigger_at_ms(self) -> u64 {
+        self.effective_ttl_ms()
+            .min(Self::OpenAi12h.effective_ttl_ms())
+            * 9
+            / 10
+    }
+}
+
+/// Compared within the same session and bot at enqueue, write and promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowAnchor {
+    pub source_through_seq: u64,
+    pub workspace_generation: u64,
+    pub approved_plan_fp: crate::ContentDigest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreCompactClockInput {
+    pub profile: ProviderCacheProfile,
+    pub idle_ms: u64,
+    pub cached_prefix_tokens: u64,
+    pub used_pct: u8,
+    pub session_archived: bool,
+    pub has_unfinished_plan: bool,
+    pub workspace_window_open: bool,
+    pub last_user_activity_age_ms: u64,
+    pub is_turn_idle: bool,
+    pub has_unknown_side_effect: bool,
+    pub has_pending_approval: bool,
+    pub spend_guard_triggered: bool,
+    pub preempted: bool,
+    pub expected: ShadowAnchor,
+    pub current: ShadowAnchor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowClockDecision {
+    Skip,
+    Cancel,
+    DiscardDrift,
+    Allow,
+}
+
+/// Re-evaluate under the host's write transaction before storing a draft.
+#[must_use]
+pub fn evaluate_shadow_precompact_clock(i: &PreCompactClockInput) -> ShadowClockDecision {
+    use ShadowClockDecision::*;
+    if i.preempted || !i.is_turn_idle {
+        return Cancel;
+    }
+    if i.expected != i.current {
+        return DiscardDrift;
+    }
+    let ttl = i.profile.effective_ttl_ms();
+    let eligible = match i.profile {
+        ProviderCacheProfile::OpenAi12h | ProviderCacheProfile::OpenAi24h => {
+            i.cached_prefix_tokens >= 64_000
+        }
+        _ => (CACHE_TTL_IDLE_MS..=7_200_000).contains(&ttl),
+    };
+    let returning = !i.session_archived
+        && (i.has_unfinished_plan
+            || i.workspace_window_open
+            || i.last_user_activity_age_ms <= 86_400_000);
+    if eligible
+        && (i.profile.trigger_at_ms()..ttl).contains(&i.idle_ms)
+        && (i.cached_prefix_tokens >= 32_000 || (55..=100).contains(&i.used_pct))
+        && returning
+        && !i.has_unknown_side_effect
+        && !i.has_pending_approval
+        && !i.spend_guard_triggered
+    {
+        Allow
+    } else {
+        Skip
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowResume {
+    KeepHotPrefix,
+    DiscardDrift,
+    Promote,
+}
+
+#[must_use]
+pub fn resume_shadow_draft(
+    now_ms: u64,
+    cache_expires_at_ms: u64,
+    draft: ShadowAnchor,
+    current: ShadowAnchor,
+) -> ShadowResume {
+    if now_ms < cache_expires_at_ms {
+        ShadowResume::KeepHotPrefix
+    } else if draft != current {
+        ShadowResume::DiscardDrift
+    } else {
+        ShadowResume::Promote
+    }
+}

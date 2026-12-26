@@ -2005,3 +2005,31 @@ fn dev_dom_snapshot_redaction_12kib_utf8_stale_epoch_and_degenerate_box() -> Res
     sess.close()?;
     Ok(())
 }
+
+#[test]
+fn visual_edits_are_dev_only_even_with_a_current_frame() -> Result<()> {
+    let (mut public, trace) = open(Mode::Normal)?;
+    let frame = public.capture()?.id;
+    assert_eq!(public.pick_element_at(point()).err(), Some(Error::Denied));
+    assert_eq!(
+        public.preview_css_edits(frame.document_epoch(), &[]).err(),
+        Some(Error::Denied)
+    );
+    assert_eq!(
+        public.revert_css_edits(frame.document_epoch(), CssRevertTarget::All),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        public.visual_draft(frame, None, None).err(),
+        Some(Error::Denied)
+    );
+    assert!(
+        !trace
+            .methods
+            .lock()
+            .map_err(|_| Error::Protocol)?
+            .iter()
+            .any(|m| m.starts_with("CSS."))
+    );
+    public.close()
+}

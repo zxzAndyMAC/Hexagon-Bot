@@ -97,6 +97,7 @@
 //! assert_eq!(finalized.outcome(), TurnTerminalOutcome::Completed);
 //! ```
 
+pub mod account_health;
 pub mod ask_wizard;
 pub mod auth;
 pub mod autonomy_hooks;
@@ -108,6 +109,7 @@ pub mod connection_supervisor;
 pub mod context_budget;
 pub mod cua;
 pub mod diag_budget;
+pub mod doctor;
 pub mod ecosystem_import;
 pub mod effort_policy;
 pub mod epoch_policy;
@@ -137,7 +139,9 @@ pub mod plan_anchor;
 pub mod privacy_shield;
 pub mod prompt_engine;
 pub mod prompt_trigger;
+pub mod repomap;
 pub mod scm_worktree;
+pub mod secret_ref;
 mod semver;
 pub mod session;
 pub mod shell_env_policy;
@@ -152,8 +156,11 @@ pub mod upgrade_manifest;
 pub mod upgrade_recovery;
 pub mod user_hooks;
 pub mod voice_policy;
+pub mod workspace_set;
 pub mod workspace_tree_policy;
+pub mod worktree_pool;
 
+pub use account_health::{AccountCandidate, AccountHealth, AccountSwitchDecision, EpochAccount};
 pub use ask_wizard::{
     AskWizard, BubbleActor, BubbleKey, DraftAnswer, Question, QuestionBubble, QuestionBubbleKind,
     QuestionOption, Withdrawal, WizardError, WizardState,
@@ -206,15 +213,22 @@ pub use context_budget::{
     MIN_AUTO_COMPACT_THRESHOLD_PCT, resolve_model_context_window,
 };
 pub use cua::{
-    ContentTrust, CssBoundingBox, CuaRun, CuaState, CuaTarget, ElementAnnotation,
-    ElementAnnotationInput, FocusError, FocusGuard, FocusTicket,
+    BrushAnnotationLayer, BrushKind, BrushStroke, ContentTrust, CssBoundingBox, CssDiffEntry,
+    CssDiffPatch, CuaRun, CuaState, CuaTarget, CursorKind, CursorSample, ElementAnnotation,
+    ElementAnnotationInput, FocusError, FocusGuard, FocusTicket, KeyframeReason,
+    MAX_SELECTED_ELEMENTS, MultiElementAnnotationBundle, SelectedElement, SemanticKeyframe,
+    SparseCursorTrace,
 };
 pub use diag_budget::{
-    AI_DIAG_CLUSTER_THRESHOLD, DIAG_CACHE_MAX_BYTES, DIAG_DEBOUNCE_MS, DiagBudgetPolicy,
-    DiagCacheWarmth, DiagRunBudget, DiagTier, DiagToolchainKind, FAST_TIER_BUDGET_MS,
-    INCREMENTAL_COLD_BUDGET_MS, INCREMENTAL_WARM_BUDGET_MS, MAX_DIAG_BUDGET_MS, MIN_DIAG_BUDGET_MS,
-    budget_ms, evict_cache_entries_lru, plan_toolchain_schedule, should_cluster_with_ai, tier_for,
+    AI_DIAG_CLUSTER_THRESHOLD, CircuitBreakerTripped, DIAG_CACHE_MAX_BYTES, DIAG_DEBOUNCE_MS,
+    DiagBudgetPolicy, DiagCacheWarmth, DiagRunBudget, DiagTier, DiagToolchainKind,
+    FAST_TIER_BUDGET_MS, INCREMENTAL_COLD_BUDGET_MS, INCREMENTAL_WARM_BUDGET_MS,
+    MAX_DIAG_BUDGET_MS, MAX_VERIFY_PULSE_BYTES, MIN_DIAG_BUDGET_MS, NormalizedDiagFingerprint,
+    PulseDiagnostic, PulseError, PulseLayer, RootCauseCard, VERIFY_STEADY_WINDOW_MS,
+    VerifyPulseCircuitBreaker, VerifyPulseEnvelope, budget_ms, collapse_verify_pulse_causes,
+    evict_cache_entries_lru, plan_toolchain_schedule, should_cluster_with_ai, tier_for,
 };
+pub use doctor::{AllowlistedFixId, DoctorCheck, DoctorDomain, DoctorSeverity};
 pub use ecosystem_import::{
     EcosystemCandidate, EcosystemDiffItem, EcosystemDiffStatus, EcosystemImportError,
     EcosystemItemKind, EcosystemSourceKind, ExistingEcosystemItem, MAX_ECOSYSTEM_CONFIG_BYTES,
@@ -231,9 +245,11 @@ pub use epoch_policy::{
     DIRECT_EXECUTE_CONFIDENCE_BPS, EpochInheritMode, EpochPolicyAction, EpochRotationPolicy,
     EpochTriggerInput, IDLE_MILESTONE_MIN_PCT, IntentDecision, IntentPolarity, IntentTriggerSource,
     MAX_THRESHOLD_PCT, MIN_AUTO_ROTATE_TURN_GAP, MIN_INTENT_CONFIDENCE_BPS, MIN_THRESHOLD_PCT,
-    PolicyTargetScope, PolicyTriggerOutcome, PolicyTriggerReason, SNOOZE_PCT_CAP, SNOOZE_PCT_STEP,
-    SNOOZE_TURN_STEP, SnoozeWindow, compute_snooze, decide_control_intent, evaluate_policy_trigger,
-    guard_utterance_polarity, resolve_effective_policy,
+    PolicyTargetScope, PolicyTriggerOutcome, PolicyTriggerReason, PreCompactClockInput,
+    ProviderCacheProfile, SNOOZE_PCT_CAP, SNOOZE_PCT_STEP, SNOOZE_TURN_STEP, ShadowAnchor,
+    ShadowClockDecision, ShadowResume, SnoozeWindow, compute_snooze, decide_control_intent,
+    evaluate_policy_trigger, evaluate_shadow_precompact_clock, guard_utterance_polarity,
+    resolve_effective_policy, resume_shadow_draft,
 };
 pub use fallback::{
     CandidateRequirements, CandidateSelection, ChainConfigState, ChainError, DataEgressScope,
@@ -338,9 +354,9 @@ pub use privacy_shield::{
 pub use prompt_engine::{
     CODEX_ADDITIONAL_CONTEXT_MAX_BYTES, CodexContextChunk, CompiledPrompt, MEMORY_FENCE_HEADER,
     PromptCompileAudit, PromptCompileInput, PromptScenario, RoomHistoryMessage, UntrustedFragment,
-    chunk_codex_additional_context, compile_prompt, format_completed_receipts,
-    format_fenced_memory, format_quoted_room_history, is_placeholder_soul,
-    render_fallback_markdown,
+    chunk_codex_additional_context, compile_prompt, compile_prompt_with_context, estimate_tokens,
+    format_completed_receipts, format_fenced_memory, format_quoted_room_history,
+    is_placeholder_soul, render_fallback_markdown,
 };
 pub use prompt_trigger::{
     AppendOnlyEntry, CacheRegressionSignal, CitationError, CompactionAnchor, ComposerCitation,
@@ -351,6 +367,7 @@ pub use prompt_trigger::{
     Trigger, TriggerDecision, TriggerError, TriggerScheduler, TriggerSource, TriggerTarget,
     detect_cache_regression,
 };
+pub use repomap::{RepoFile, RepoLanguage, RepoMap};
 pub use scm_worktree::{
     AUTO_STASH_MESSAGE, AccountQuotaSnapshot, AccountScope, ActiveTurnGuard, ActiveTurnGuardError,
     ApiResponseDisposition, BRANCH_SWITCH_LOCK_ORDER, BranchSwitchPlan, BranchSwitchRequest,
@@ -362,6 +379,9 @@ pub use scm_worktree::{
     WorktreeSpec, WorktreeStateMachine, dedupe_superseded_check_runs, evaluate_branch_switch,
     plan_multi_root_leases, resolve_symlink_chain, validate_cat_file_spec,
     validate_git_branch_name,
+};
+pub use secret_ref::{
+    LeaseInvalidation, SECRET_LEASE_MS, SecretLease, SecretLeaseEpoch, SecretRefUri,
 };
 pub use session::{
     ActiveTurn, BackendBinding, CAPSULE_SCHEMA_VERSION, CanonicalSession, CapsuleBudgetError,
@@ -429,10 +449,17 @@ pub use voice_policy::{
     pinned_local_model, pinned_local_models, resolve_polish_outcome, sanitize_hotwords,
     validate_language_hint, validate_track_engine, validate_wav_16k_mono_pcm, verify_model_sha256,
 };
+pub use workspace_set::{
+    CheckedRoot, ResolvedWorkspacePath, RootAccess, RootFingerprint, WorkspaceSetSpec,
+};
 pub use workspace_tree_policy::{
     DROP_STREAM_COPY_CHUNK_BYTES, DropBatchBudgetInput, MAX_DROP_BATCH_TOTAL_BYTES,
     MAX_DROP_RECURSION_DEPTH, MAX_DROP_SINGLE_FILE_BYTES, MAX_DROP_TOP_LEVEL_ITEMS,
     MAX_DROP_TOTAL_FILES, MAX_TRASH_DESCENDANT_SCAN, TreePolicyError, check_drop_batch_budget,
     has_ancestor_inode_cycle, next_keep_both_name, validate_rename_operation,
     validate_trash_operation, validate_workspace_rel_path,
+};
+pub use worktree_pool::{
+    CowSeedDecision, CowSeedInput, MIN_COW_FREE_BYTES, PoolCleanCheck, PoolReturn, PoolSlot,
+    SafeCloneUrlPolicy, WorktreePoolStateMachine, plan_cow_seed,
 };

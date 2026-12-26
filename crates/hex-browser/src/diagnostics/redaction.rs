@@ -118,7 +118,7 @@ impl Filter {
         raw.into()
     }
 
-    pub(super) fn diagnostic_url(&self, raw: &str) -> String {
+    pub(crate) fn diagnostic_url(&self, raw: &str) -> String {
         if raw.len() > 16384 || raw.contains('\\') || raw.chars().any(char::is_control) {
             return MASK.into();
         }

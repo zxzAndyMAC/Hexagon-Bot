@@ -46,7 +46,7 @@ pub struct Diagnostics {
 pub(super) struct Filter(pub SecretRedactor);
 impl Filter {
     // Conservative input/annotation checks are separate from diagnostic rendering.
-    fn allowed_input(&self, raw: &str) -> bool {
+    pub(super) fn allowed_input(&self, raw: &str) -> bool {
         if self.0.inspect(raw).is_err() || raw.chars().any(char::is_control) {
             return false;
         }

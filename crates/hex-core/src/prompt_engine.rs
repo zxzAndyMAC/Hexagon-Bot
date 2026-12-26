@@ -179,13 +179,34 @@ pub fn chunk_codex_additional_context(prefix: &str, text: &str) -> Vec<CodexCont
 /// Compiles a 3-scenario graded prompt IR without machine JSON or empty placeholder sections.
 #[must_use]
 pub fn compile_prompt(input: &PromptCompileInput) -> CompiledPrompt {
-    compile_prompt_with_skills(input, &[])
+    compile_prompt_full(input, &[], None, None)
 }
 
 #[must_use]
 pub fn compile_prompt_with_skills(
     input: &PromptCompileInput,
     active_skills: &[String],
+) -> CompiledPrompt {
+    compile_prompt_full(input, active_skills, None, None)
+}
+
+#[must_use]
+pub fn compile_prompt_with_context(
+    input: &PromptCompileInput,
+    map: Option<&crate::RepoMap>,
+    pulse: Option<&crate::VerifyPulseEnvelope>,
+) -> CompiledPrompt {
+    compile_prompt_full(input, &[], map, pulse)
+}
+
+/// Stable tracked symbols join quoted memory. Live context uses the same
+/// untrusted tail as external attachments, including on native resume.
+#[must_use]
+pub fn compile_prompt_full(
+    input: &PromptCompileInput,
+    active_skills: &[String],
+    map: Option<&crate::RepoMap>,
+    pulse: Option<&crate::VerifyPulseEnvelope>,
 ) -> CompiledPrompt {
     let raw_soul = input.soul_markdown.as_deref().unwrap_or("");
     let placeholder_soul_stripped = !raw_soul.trim().is_empty() && is_placeholder_soul(raw_soul);
@@ -224,6 +245,9 @@ pub fn compile_prompt_with_skills(
     if let Some(mem) = format_fenced_memory(&input.memory_snippets) {
         sections.push(mem);
     }
+    if let Some(map) = map.filter(|m| !m.l1().is_empty()) {
+        sections.push(map.l1().to_owned());
+    }
     if let Some(persona) = non_empty(input.persona_overlay.as_deref()) {
         sections.push(format!("## Communication Style\n{persona}"));
     }
@@ -249,12 +273,30 @@ pub fn compile_prompt_with_skills(
         Some(quoted) => format!("{}\n\n{quoted}", input.user_message),
         None => input.user_message.clone(),
     };
-    let untrusted_fragments: Vec<UntrustedFragment> = input
+    let mut untrusted_fragments: Vec<UntrustedFragment> = input
         .untrusted_fragments
         .iter()
         .filter(|f| !f.content.trim().is_empty())
-        .cloned()
+        .map(|f| UntrustedFragment {
+            label: f.label.replace(['"', '<', '>', '\r', '\n'], "_"),
+            content: f
+                .content
+                .replace("</untrusted_context", "‹/untrusted_context")
+                .replace("<untrusted_context", "‹untrusted_context"),
+        })
         .collect();
+    if let Some(map) = map.filter(|m| !m.l3().is_empty()) {
+        untrusted_fragments.push(UntrustedFragment {
+            label: "repo_map".into(),
+            content: map.l3().to_owned(),
+        });
+    }
+    if let Some(pulse) = pulse.filter(|p| !p.cards().is_empty()) {
+        untrusted_fragments.push(UntrustedFragment {
+            label: "verify_pulse".into(),
+            content: pulse.render(),
+        });
+    }
     let sys_str = system_instructions.as_deref().unwrap_or("");
     let untrusted_toks: u32 = untrusted_fragments
         .iter()
@@ -288,9 +330,7 @@ pub fn render_fallback_markdown(compiled: &CompiledPrompt) -> String {
     for frag in &compiled.untrusted_fragments {
         if let Some(content) = non_empty(Some(&frag.content)) {
             let label = non_empty(Some(&frag.label)).unwrap_or("external");
-            body.push_str(&format!(
-                "\n\n<untrusted_context label=\"{label}\">\n{content}\n</untrusted_context>"
-            ));
+            body.push_str(&render_untrusted(label, content));
         }
     }
     match non_empty(compiled.system_instructions.as_deref()) {
@@ -303,7 +343,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn estimate_tokens(text: &str) -> u32 {
+pub fn estimate_tokens(text: &str) -> u32 {
     let units = text.chars().fold(0u32, |acc, ch| {
         acc.saturating_add(if ch.is_ascii() { 1 } else { 4 })
     });
@@ -325,4 +365,56 @@ fn bound_instructions_precede_untrusted_memory() {
         compile_prompt(&input).system_instructions,
         compile_prompt_with_skills(&input, &[]).system_instructions
     );
+}
+
+fn render_untrusted(label: &str, content: &str) -> String {
+    format!("\n\n<untrusted_context label=\"{label}\">\n{content}\n</untrusted_context>")
+}
+
+/// Pack whole declarations. Count the actual fallback fences in both budgets.
+pub(crate) fn pack_repo_lines(lines: impl Iterator<Item = String>, dynamic: bool) -> String {
+    let limit = if dynamic {
+        400 - estimate_tokens(&render_untrusted("repo_map", ""))
+    } else {
+        600
+    };
+    let render = |body| {
+        if dynamic {
+            body
+        } else {
+            format_fenced_memory(&[body]).unwrap_or_default()
+        }
+    };
+    let lines: Vec<_> = lines
+        .filter(|line| estimate_tokens(&render(line.clone())) <= limit)
+        .take(limit as usize)
+        .collect();
+    let pack = |n: usize| render(lines[..n].join("\n"));
+    let (mut lo, mut hi) = (0, lines.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if estimate_tokens(&pack(mid)) <= limit {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    pack(lo)
+}
+
+pub(crate) fn repo_memory_version(
+    head: &str,
+    tracked_tree_digest: crate::ContentDigest,
+) -> Option<(crate::MemoryId, crate::Revision, crate::ContentDigest)> {
+    let mut version = crate::Sha256::new();
+    version.update(b"hex-repo-map-v1\0");
+    version.update_len_prefixed(head.as_bytes());
+    version.update(tracked_tree_digest.as_bytes());
+    let key = version.finalize();
+    let mut b = [0; 16];
+    b.copy_from_slice(&key.as_bytes()[..16]);
+    b[6] = b[6] & 15 | 0x70;
+    b[8] = b[8] & 63 | 0x80;
+    let id = crate::MemoryId::from_uuid(crate::UuidV7::try_from_bytes(b).ok()?);
+    Some((id, crate::Revision::initial(), key))
 }
