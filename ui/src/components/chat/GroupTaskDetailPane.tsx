@@ -82,6 +82,7 @@ export function GroupTaskDetailPane({
 
   const statusOptions = [
     { value: 'in_progress', label: t('group.taskStatus.in_progress') },
+    { value: 'waiting', label: t('group.taskStatus.waiting') },
     { value: 'needs_you', label: t('group.taskStatus.needs_you') },
     { value: 'planned', label: t('group.taskStatus.planned') },
     { value: 'done', label: t('group.taskStatus.done') },

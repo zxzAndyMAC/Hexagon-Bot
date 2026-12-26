@@ -413,6 +413,7 @@
     "cadence24h": "毎日",
     "lookAroundRunNow": "今すぐ巡回",
     "lookAroundSaved": "パトロール設定を保存しました",
+    "lookAroundSaveError": "パトロール設定を更新できませんでした。",
     "lookAroundTriggered": "自主パトロールを開始しました",
     "lookAroundSuggestionsTitle": "保留中の提案（{{count}}）",
     "lookAroundDispatch": "セッションへ送る",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "システム",
     "taskBucket": {
       "in_progress": "進行中",
+      "waiting": "待機中",
       "needs_you": "要確認",
       "planned": "予定",
       "closed": "完了"
@@ -1393,6 +1395,7 @@
     "newFolder": "新規フォルダ",
     "newFolderPlaceholder": "フォルダ名",
     "nonGitRepo": "Gitリポジトリ外",
+    "unbornBranchHint": "{{branch}}（コミットなし）",
     "pathCopiedToast": "パスをコピーしました",
     "protectedEntryHint": "保護された項目やルートは変更・削除できません",
     "refreshTree": "ツリーを更新",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "価格不明 · トークンのみ",
     "signedOutHint": "未ログイン — ログインで枠を表示",
     "apiUnavailableHint": "枠 API 未公開",
+    "cliQueryUnsupportedHint": "このエンジンでは使用量照会を利用できません",
     "signInLink": "ログイン →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "拒否",
     "rejected": "拒否済み",
     "rejectedByUser": "ユーザーにより拒否されました",
+    "showAllPaths": "すべてのパスを表示（他 {{count}} 件）",
+    "showFewerPaths": "パス一覧を折りたたむ",
     "guardianSourceDeterministic": "決定論的ルール",
     "guardianSourcePrewarmed": "プリウォーム Guardian",
     "guardianSourceFallback": "安全フォールバック手動承認"

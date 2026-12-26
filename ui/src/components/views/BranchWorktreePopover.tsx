@@ -49,6 +49,7 @@ export function BranchWorktreePopover({
 }: BranchWorktreePopoverProps) {
   const { t } = useTranslation()
   const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
+  const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
   const worktreesByScope = useAppStore((s) => s.worktreesByScope)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const listGitBranches = useAppStore((s) => s.listGitBranches)
@@ -61,11 +62,20 @@ export function BranchWorktreePopover({
   const bindWorkspace = useAppStore((s) => s.bindWorkspace)
 
   const bucket = selectGitSearchBucket(gitSearchByScope, scopeId)
-  const gitStatus = bucket.gitStatus
+  const gitStatus = bucket.gitStatus ?? (scopeId ? (ideGitStatusByScope[scopeId] ?? null) : null)
   const isGitRepo = workspace.kind === 'git_repo' || Boolean(gitStatus?.branch || gitStatus?.head_oid)
   const branchName = gitStatus?.branch ?? (workspace.kind === 'git_repo' ? (workspace.branch ?? null) : null)
   const headOid = gitStatus?.head_oid ?? null
-  const displayBranch = branchName ?? (headOid ? headOid.slice(0, 7) : null)
+  const isUnbornRepo = isGitRepo && gitStatus != null && headOid == null
+  const displayBranch = branchName
+    ? isUnbornRepo
+      ? t('ide.unbornBranchHint', { branch: branchName })
+      : branchName
+    : headOid
+      ? headOid.slice(0, 7)
+      : isGitRepo
+        ? 'HEAD'
+        : null
 
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState('')

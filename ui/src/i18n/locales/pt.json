@@ -413,6 +413,7 @@
     "cadence24h": "Diário",
     "lookAroundRunNow": "Inspecionar agora",
     "lookAroundSaved": "Configuração salva",
+    "lookAroundSaveError": "Não foi possível atualizar a verificação periódica.",
     "lookAroundTriggered": "Patrulha iniciada",
     "lookAroundSuggestionsTitle": "Sugestões pendentes ({{count}})",
     "lookAroundDispatch": "Enviar à sessão",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "Sistema",
     "taskBucket": {
       "in_progress": "Em andamento",
+      "waiting": "Aguardando",
       "needs_you": "Requer atenção",
       "planned": "Planejadas",
       "closed": "Fechadas"
@@ -1393,6 +1395,7 @@
     "newFolder": "Nova pasta",
     "newFolderPlaceholder": "nova-pasta",
     "nonGitRepo": "Não é repositório Git",
+    "unbornBranchHint": "{{branch}} (sem commits)",
     "pathCopiedToast": "Caminho copiado",
     "protectedEntryHint": "Este item protegido não pode ser renomeado nem removido",
     "refreshTree": "Atualizar árvore",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "Preço desconhecido · Só tokens",
     "signedOutHint": "Desconectado — entre para ver cota",
     "apiUnavailableHint": "API de cota indisponível",
+    "cliQueryUnsupportedHint": "Este mecanismo não expõe consulta de cota",
     "signInLink": "Entrar →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "Rejeitar",
     "rejected": "Rejeitado",
     "rejectedByUser": "Recusado por você",
+    "showAllPaths": "Mostrar todos os caminhos (+{{count}} mais)",
+    "showFewerPaths": "Mostrar menos caminhos",
     "guardianSourceDeterministic": "Regra determinística",
     "guardianSourcePrewarmed": "Guardian pré-aquecido",
     "guardianSourceFallback": "Fallback seguro para aprovação manual"

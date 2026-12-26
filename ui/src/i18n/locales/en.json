@@ -413,6 +413,7 @@
     "cadence24h": "Daily",
     "lookAroundRunNow": "Look Around Now",
     "lookAroundSaved": "Look-Around settings saved",
+    "lookAroundSaveError": "Could not update Look-Around patrol.",
     "lookAroundTriggered": "Look-Around patrol started",
     "lookAroundSuggestionsTitle": "Pending suggestions ({{count}})",
     "lookAroundDispatch": "Dispatch to session",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "System",
     "taskBucket": {
       "in_progress": "In Progress",
+      "waiting": "Waiting",
       "needs_you": "Needs You",
       "planned": "Planned",
       "closed": "Closed"
@@ -1393,6 +1395,7 @@
     "newFolder": "New folder",
     "newFolderPlaceholder": "folder-name",
     "nonGitRepo": "Not a Git repo",
+    "unbornBranchHint": "{{branch}} (no commits)",
     "pathCopiedToast": "Path copied",
     "protectedEntryHint": "Protected workspace entry cannot be renamed or removed",
     "refreshTree": "Refresh files",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "Price unknown · Tokens only",
     "signedOutHint": "Signed out — sign in to view quota",
     "apiUnavailableHint": "Quota API unavailable",
+    "cliQueryUnsupportedHint": "Quota query not exposed by this engine",
     "signInLink": "Sign in →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "Reject",
     "rejected": "Rejected",
     "rejectedByUser": "Declined by you",
+    "showAllPaths": "Show all paths (+{{count}} more)",
+    "showFewerPaths": "Show fewer paths",
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
     "guardianSourceFallback": "Fail-closed fallback"

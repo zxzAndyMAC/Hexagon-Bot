@@ -413,6 +413,7 @@
     "cadence24h": "Diario",
     "lookAroundRunNow": "Inspeccionar ahora",
     "lookAroundSaved": "Configuración guardada",
+    "lookAroundSaveError": "No se pudo actualizar la revisión periódica.",
     "lookAroundTriggered": "Patrulla iniciada",
     "lookAroundSuggestionsTitle": "Sugerencias pendientes ({{count}})",
     "lookAroundDispatch": "Enviar a sesión",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "Sistema",
     "taskBucket": {
       "in_progress": "En progreso",
+      "waiting": "Esperando",
       "needs_you": "Requiere atención",
       "planned": "Planificadas",
       "closed": "Cerradas"
@@ -1393,6 +1395,7 @@
     "newFolder": "Nueva carpeta",
     "newFolderPlaceholder": "nueva-carpeta",
     "nonGitRepo": "Sin repositorio Git",
+    "unbornBranchHint": "{{branch}} (sin confirmaciones)",
     "pathCopiedToast": "Ruta copiada",
     "protectedEntryHint": "No se puede renombrar ni eliminar esta entrada protegida",
     "refreshTree": "Actualizar árbol",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "Precio desconocido · Solo tokens",
     "signedOutHint": "Sin sesión — inicia sesión para ver cuota",
     "apiUnavailableHint": "API de cuota no disponible",
+    "cliQueryUnsupportedHint": "Este motor no expone consultas de cuota",
     "signInLink": "Iniciar sesión →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "Rechazar",
     "rejected": "Rechazado",
     "rejectedByUser": "Rechazado por ti",
+    "showAllPaths": "Mostrar todas las rutas (+{{count}} más)",
+    "showFewerPaths": "Mostrar menos rutas",
     "guardianSourceDeterministic": "Regla determinista",
     "guardianSourcePrewarmed": "Guardian precalentado",
     "guardianSourceFallback": "Respaldo seguro con aprobación manual"

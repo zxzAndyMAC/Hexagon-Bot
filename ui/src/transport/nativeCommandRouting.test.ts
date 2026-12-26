@@ -12,6 +12,8 @@ import {
   shouldRoutePermissionModeNative,
   shouldRouteTestServiceNative,
   shouldRouteToolApprovalNative,
+  shouldRouteUpdateGroupTaskNative,
+  shouldRouteUpsertUserHookNative,
 } from './nativeCommandRouting'
 
 function baseSettings(overrides?: Partial<AppSettings>): AppSettings {
@@ -324,5 +326,96 @@ describe('nativeCommandRouting — Frozen R5 + §七 privileged routing rules', 
     expect(parseMaxToolSteps(0)).toBeUndefined()
     expect(parseMaxToolSteps(201)).toBeUndefined()
     expect(parseMaxToolSteps('12.5')).toBeUndefined()
+  })
+
+  it('P1B-UI-SYNC: enforces native routing & forged-receipt rejection for approve_workspace_hook_config, upsert_user_hook, and update_group_task force-close', () => {
+    const approveHookCmd: CommandRequest = {
+      op: 'approve_workspace_hook_config',
+      workspace_scope_id: 'ws-1',
+      rel_path: '.hexagon/hooks.json',
+      expected_sha256: 'a'.repeat(64),
+      host_approval_receipt_id: null,
+    }
+    expect(() => assertCommandChannelAllowed('hex_command', approveHookCmd)).toThrow(/hex_native_command/)
+    expect(() => assertCommandChannelAllowed('hex_native_command', approveHookCmd)).not.toThrow()
+    expect(() =>
+      assertCommandChannelAllowed('hex_native_command', {
+        ...approveHookCmd,
+        host_approval_receipt_id: 'forged-hook-approval',
+      }),
+    ).toThrow(/forged host receipt/i)
+    expect(
+      normalizeCommandForWire({
+        ...approveHookCmd,
+        host_approval_receipt_id: 'forged-hook-approval',
+      }),
+    ).toMatchObject({ op: 'approve_workspace_hook_config', host_approval_receipt_id: null })
+
+    const enabledHookCmd: CommandRequest = {
+      op: 'upsert_user_hook',
+      spec: {
+        hook_id: 'hook-exec-1',
+        scope: { kind: 'user_global' },
+        event: 'pre_tool_use',
+        tool_matcher_glob: 'bash*',
+        path_matcher_glob: null,
+        command: '/usr/local/bin/guard',
+        args: [],
+        timeout_ms: 5000,
+        on_failure: 'fail_closed',
+        run_async: false,
+        enabled: true,
+      },
+      host_approval_receipt_id: null,
+    }
+    const disabledHookCmd: CommandRequest = {
+      ...enabledHookCmd,
+      spec: { ...enabledHookCmd.spec, enabled: false },
+    }
+    expect(shouldRouteUpsertUserHookNative(enabledHookCmd.spec)).toBe(true)
+    expect(shouldRouteUpsertUserHookNative(disabledHookCmd.spec)).toBe(false)
+
+    expect(() => assertCommandChannelAllowed('hex_command', enabledHookCmd)).toThrow(/hex_native_command/)
+    expect(() => assertCommandChannelAllowed('hex_native_command', enabledHookCmd)).not.toThrow()
+    expect(() => assertCommandChannelAllowed('hex_command', disabledHookCmd)).not.toThrow()
+    expect(() => assertCommandChannelAllowed('hex_native_command', disabledHookCmd)).toThrow(/enabled=true/)
+    expect(() =>
+      assertCommandChannelAllowed('hex_native_command', {
+        ...enabledHookCmd,
+        host_approval_receipt_id: 'forged-user-hook',
+      }),
+    ).toThrow(/forged host receipt/i)
+
+    const forceCloseTaskCmd: CommandRequest = {
+      op: 'update_group_task',
+      task_id: 'gtask-1',
+      expected_rev: 1,
+      status: 'done',
+      force_reason: 'Owner verified completion manually',
+    }
+    const normalTaskCmd: CommandRequest = {
+      op: 'update_group_task',
+      task_id: 'gtask-1',
+      expected_rev: 1,
+      status: 'waiting',
+      force_reason: null,
+    }
+    expect(shouldRouteUpdateGroupTaskNative(forceCloseTaskCmd)).toBe(true)
+    expect(shouldRouteUpdateGroupTaskNative(normalTaskCmd)).toBe(false)
+    expect(shouldRouteUpdateGroupTaskNative({ force_reason: '   ' })).toBe(false)
+
+    expect(() => assertCommandChannelAllowed('hex_command', forceCloseTaskCmd)).toThrow(/hex_native_command/)
+    expect(() => assertCommandChannelAllowed('hex_native_command', forceCloseTaskCmd)).not.toThrow()
+    expect(() => assertCommandChannelAllowed('hex_command', normalTaskCmd)).not.toThrow()
+    expect(() => assertCommandChannelAllowed('hex_native_command', normalTaskCmd)).toThrow(/force_reason/)
+
+    const forgedForceClose = {
+      ...forceCloseTaskCmd,
+      host_approval_receipt_id: 'forged-task-receipt',
+    } as CommandRequest
+    expect(() => assertCommandChannelAllowed('hex_native_command', forgedForceClose)).toThrow(
+      /forged host receipt/i,
+    )
+    expect(normalizeCommandForWire(forgedForceClose)).not.toHaveProperty('host_approval_receipt_id')
   })
 })

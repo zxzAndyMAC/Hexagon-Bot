@@ -143,6 +143,8 @@ export function QuotaHoverCardPortal({
                   </span>
                 ) : card.state === 'payg' ? (
                   <span className="shrink-0 text-[10px] text-ink-3">{t('quota.paygBadge')}</span>
+                ) : card.state === 'unsupported_local' ? (
+                  <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden="true" />
                 ) : (
                   <span className="size-1.5 shrink-0 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
                 )}
@@ -184,6 +186,14 @@ export function QuotaHoverCardPortal({
 
               {card.state === 'payg' && (
                 <div className="text-[11px] text-ink-2">{formatHonestPaygText(card, t)}</div>
+              )}
+
+              {card.state === 'unsupported_local' && (
+                <div className="mt-1 flex flex-col gap-1" data-quota-unsupported-local>
+                  <div className="text-[10.5px] text-ink-3">
+                    {t('quota.cliQueryUnsupportedHint')}
+                  </div>
+                </div>
               )}
 
               {card.state === 'unknown' && (

@@ -413,6 +413,7 @@
     "cadence24h": "Quotidien",
     "lookAroundRunNow": "Inspecter maintenant",
     "lookAroundSaved": "Configuration enregistrée",
+    "lookAroundSaveError": "Impossible de mettre à jour la veille périodique.",
     "lookAroundTriggered": "Patrouille lancée",
     "lookAroundSuggestionsTitle": "Suggestions en attente ({{count}})",
     "lookAroundDispatch": "Envoyer en session",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "Système",
     "taskBucket": {
       "in_progress": "En cours",
+      "waiting": "En attente",
       "needs_you": "Action requise",
       "planned": "Planifiées",
       "closed": "Fermées"
@@ -1393,6 +1395,7 @@
     "newFolder": "Nouveau dossier",
     "newFolderPlaceholder": "nouveau-dossier",
     "nonGitRepo": "Hors dépôt Git",
+    "unbornBranchHint": "{{branch}} (aucun commit)",
     "pathCopiedToast": "Chemin copié",
     "protectedEntryHint": "Cette entrée protégée ne peut pas être renommée ni supprimée",
     "refreshTree": "Actualiser",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "Prix inconnu · Tokens seuls",
     "signedOutHint": "Déconnecté — connectez-vous",
     "apiUnavailableHint": "API de quota indisponible",
+    "cliQueryUnsupportedHint": "Ce moteur n’expose pas de requête de quota",
     "signInLink": "Connexion →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "Rejeter",
     "rejected": "Rejeté",
     "rejectedByUser": "Refusé par vous",
+    "showAllPaths": "Afficher tous les chemins (+{{count}} de plus)",
+    "showFewerPaths": "Afficher moins de chemins",
     "guardianSourceDeterministic": "Règle déterministe",
     "guardianSourcePrewarmed": "Guardian préchauffé",
     "guardianSourceFallback": "Repli sécurisé vers approbation manuelle"

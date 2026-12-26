@@ -362,6 +362,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
   mcpControllingId: McpServerId | null
   skillManifests: SkillManifestSummary[]
   skillBindings: SkillBindingSummary[]
+  skillBindingsByBot: Record<string, SkillBindingSummary[]>
   skillUpdatingKey: string | null
 
   // D18 + P0-4 Multi-Tab Managed Terminal PTY + OSC 7501 state (collapsed by default)
@@ -457,7 +458,11 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
   // D18/D19 Centralized MCP Multiplexer & Skills actions
   refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
   controlMcpServer: (serverId: McpServerId, action: McpServerControlAction) => Promise<McpServerSummary | null>
-  refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
+  refreshSkills: (
+    workspaceScopeId?: WorkspaceScopeId | null,
+    botId?: BotId | null,
+    opts?: { preserveManifests?: boolean },
+  ) => Promise<void>
   bindBotSkill: (
     botId: BotId,
     skillName: string,
@@ -930,6 +935,7 @@ export const useAppStore = create<AppState>((set, get) => {
     mcpControllingId: null,
     skillManifests: [],
     skillBindings: [],
+    skillBindingsByBot: {},
     skillUpdatingKey: null,
 
     ptyDrawerOpen: false,
@@ -1120,6 +1126,7 @@ export const useAppStore = create<AppState>((set, get) => {
         mcpControllingId: null,
         skillManifests: [],
         skillBindings: [],
+        skillBindingsByBot: {},
         skillUpdatingKey: null,
         ptyDrawerOpen: false,
         ptyTabs: [],
@@ -1351,6 +1358,12 @@ export const useAppStore = create<AppState>((set, get) => {
         const mcpServers = mcpRes && mcpRes.op === 'mcp_server_list' ? mcpRes.servers : []
         const skillManifests = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.manifests : []
         const skillBindings = skillsRes && skillsRes.op === 'skill_catalog' ? skillsRes.bindings : []
+        const skillBindingsByBot: Record<string, SkillBindingSummary[]> = {}
+        for (const binding of skillBindings) {
+          if (binding.target.kind === 'bot') {
+            ;(skillBindingsByBot[binding.target.bot_id] ??= []).push(binding)
+          }
+        }
         const upgradeStatus = upgradeRes && upgradeRes.op === 'upgrade_status' ? upgradeRes.status : null
         const recoveryQueue = recoveryRes && recoveryRes.op === 'recovery_checkpoint_list' ? recoveryRes.queue : null
         const cuaGlobalSnapshot =
@@ -1379,6 +1392,7 @@ export const useAppStore = create<AppState>((set, get) => {
           mcpServers,
           skillManifests,
           skillBindings,
+          skillBindingsByBot,
           upgradeStatus,
           recoveryQueue,
           selectedBotId: bots[0]?.bot_id ?? null,
@@ -1534,7 +1548,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   },
 
-  refreshSkills: async (workspaceScopeId = null, botId = null) => {
+  refreshSkills: async (workspaceScopeId = null, botId = null, opts) => {
     try {
       const res = await get().client.query({
         op: 'list_skills',
@@ -1542,7 +1556,15 @@ export const useAppStore = create<AppState>((set, get) => {
         bot_id: botId,
       })
       if (res.op === 'skill_catalog') {
-        set({ skillManifests: res.manifests, skillBindings: res.bindings })
+        if (botId == null) {
+          set({ skillManifests: res.manifests })
+        } else {
+          set((s) => ({
+            ...(opts?.preserveManifests ? {} : { skillManifests: res.manifests }),
+            skillBindings: res.bindings,
+            skillBindingsByBot: { ...s.skillBindingsByBot, [botId]: res.bindings },
+          }))
+        }
       }
     } catch (err) {
       const error = normalizeProtocolError(err)
@@ -1564,10 +1586,16 @@ export const useAppStore = create<AppState>((set, get) => {
       })
       if (res.op === 'bot_skill_binding_updated') {
         set((s) => {
-          const rest = s.skillBindings.filter(
-            (b) => !(b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName),
-          )
-          return { skillUpdatingKey: null, skillBindings: [...rest, res.binding] }
+          const isSame = (b: SkillBindingSummary) =>
+            b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName
+          const prevBot =
+            s.skillBindingsByBot[botId] ??
+            s.skillBindings.filter((b) => b.target.kind === 'bot' && b.target.bot_id === botId)
+          return {
+            skillUpdatingKey: null,
+            skillBindings: [...s.skillBindings.filter((b) => !isSame(b)), res.binding],
+            skillBindingsByBot: { ...s.skillBindingsByBot, [botId]: [...prevBot.filter((b) => !isSame(b)), res.binding] },
+          }
         })
         get().pushToast({ tone: 'ok', text: i18n.t('skills.boundToast', { name: skillName }) })
         return true
@@ -1594,10 +1622,16 @@ export const useAppStore = create<AppState>((set, get) => {
       })
       if (res.op === 'bot_skill_binding_updated') {
         set((s) => {
-          const rest = s.skillBindings.filter(
-            (b) => !(b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName),
-          )
-          return { skillUpdatingKey: null, skillBindings: [...rest, res.binding] }
+          const isSame = (b: SkillBindingSummary) =>
+            b.target.kind === 'bot' && b.target.bot_id === botId && b.skill_name === skillName
+          const prevBot =
+            s.skillBindingsByBot[botId] ??
+            s.skillBindings.filter((b) => b.target.kind === 'bot' && b.target.bot_id === botId)
+          return {
+            skillUpdatingKey: null,
+            skillBindings: [...s.skillBindings.filter((b) => !isSame(b)), res.binding],
+            skillBindingsByBot: { ...s.skillBindingsByBot, [botId]: [...prevBot.filter((b) => !isSame(b)), res.binding] },
+          }
         })
         get().pushToast({ tone: 'ok', text: i18n.t('skills.unboundToast', { name: skillName }) })
         return true

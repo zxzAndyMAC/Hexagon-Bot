@@ -413,6 +413,7 @@
     "cadence24h": "每天一次",
     "lookAroundRunNow": "立即巡檢",
     "lookAroundSaved": "巡檢設定已儲存",
+    "lookAroundSaveError": "無法更新巡檢設定。",
     "lookAroundTriggered": "已觸發自主巡檢",
     "lookAroundSuggestionsTitle": "待處理建議（{{count}}）",
     "lookAroundDispatch": "派發到工作階段",
@@ -1284,6 +1285,7 @@
     "commentAuthorSystem": "系統",
     "taskBucket": {
       "in_progress": "進行中",
+      "waiting": "等待中",
       "needs_you": "待決策",
       "planned": "已計畫",
       "closed": "已關閉"
@@ -1393,6 +1395,7 @@
     "newFolder": "新增資料夾",
     "newFolderPlaceholder": "資料夾名稱",
     "nonGitRepo": "非 Git 儲存庫",
+    "unbornBranchHint": "{{branch}}（尚無提交）",
     "pathCopiedToast": "已複製路徑",
     "protectedEntryHint": "受保護項目或根目錄無法重新命名或移除",
     "refreshTree": "重新整理目錄樹",
@@ -1605,6 +1608,7 @@
     "priceUnknownTokensOnly": "價格未知 · 僅計 Token",
     "signedOutHint": "未登入 — 登入後顯示額度",
     "apiUnavailableHint": "供應商未開放額度介面",
+    "cliQueryUnsupportedHint": "此引擎暫不支援用量查詢",
     "signInLink": "前往登入 →"
   },
   "reasoning": {
@@ -1831,6 +1835,8 @@
     "rejectBtn": "拒絕",
     "rejected": "已拒絕",
     "rejectedByUser": "已由你拒絕執行",
+    "showAllPaths": "顯示全部路徑（另 {{count}} 項）",
+    "showFewerPaths": "收合路徑列表",
     "guardianSourceDeterministic": "確定性規則",
     "guardianSourcePrewarmed": "預熱 Guardian",
     "guardianSourceFallback": "安全回退人工審批"

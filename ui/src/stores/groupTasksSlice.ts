@@ -21,8 +21,19 @@ import {
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
-import { normalizeProtocolError, type StreamSubscriptionHandle } from '@/transport'
+import {
+  normalizeProtocolError,
+  requireNativeCommand,
+  shouldRouteUpdateGroupTaskNative,
+  type StreamSubscriptionHandle,
+} from '@/transport'
 import type { W3Slice, W3SliceHost } from './w3Types'
+
+export type GroupTasksSliceHost = W3Slice &
+  W3SliceHost & {
+    beginNativePrompt: () => void
+    endNativePrompt: () => void
+  }
 
 export const EMPTY_GROUP_TASK_IDS: readonly GroupTaskId[] = Object.freeze([])
 export const EMPTY_GROUP_TASK_COMMENTS: readonly GroupTaskComment[] = Object.freeze([])
@@ -192,7 +203,7 @@ function mergeTaskIntoGroupList(
   return merged
 }
 
-export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
+export function createGroupTasksSlice<T extends GroupTasksSliceHost>(
   set: (partial: Partial<T> | ((state: T) => Partial<T>)) => void,
   get: () => T,
 ): GroupTasksSlice {
@@ -393,13 +404,14 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
 
     updateGroupTask: async (args) => {
       const client = get().client
+      let acquiredPrompt = false
       try {
         const trimmedForceReason =
           args.forceReason != null && args.forceReason.trim().length > 0
             ? args.forceReason.trim()
             : null
-        const res = await client.command({
-          op: 'update_group_task',
+        const payload = {
+          op: 'update_group_task' as const,
           task_id: args.taskId,
           expected_rev: args.expectedRev,
           title: args.title ?? null,
@@ -410,7 +422,15 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           linked_turn_id: args.linkedTurnId ?? null,
           linked_rel_paths: args.linkedRelPaths ?? null,
           force_reason: trimmedForceReason,
-        })
+        }
+        const res = shouldRouteUpdateGroupTaskNative(payload)
+          ? await (() => {
+              const nativeCmd = requireNativeCommand(client, 'update_group_task')
+              get().beginNativePrompt()
+              acquiredPrompt = true
+              return nativeCmd(payload)
+            })()
+          : await client.command(payload)
         if (get().client !== client) return null
         if (res.op === 'group_task_saved') {
           const task = res.task
@@ -454,6 +474,8 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         }
         pushErr(err)
         return null
+      } finally {
+        if (acquiredPrompt) get().endNativePrompt()
       }
     },
 
@@ -481,9 +503,13 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
       }
       if (get().groupTaskForceCloseBusy) return null
       const client = get().client
+      let acquiredPrompt = false
       set({ groupTaskForceCloseBusy: true, groupTaskCloseGuardError: null } as Partial<T>)
       try {
-        const res = await client.command({
+        const nativeCmd = requireNativeCommand(client, 'update_group_task')
+        get().beginNativePrompt()
+        acquiredPrompt = true
+        const res = await nativeCmd({
           op: 'update_group_task',
           task_id: taskId,
           expected_rev: expectedRev,
@@ -531,11 +557,13 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           } else {
             set({
               groupTaskForceCloseBusy: false,
-              groupTaskCloseGuardError: pe.message,
+              groupTaskCloseGuardError: pe.code === 'user_cancelled' ? null : pe.message,
             } as Partial<T>)
           }
         }
         return null
+      } finally {
+        if (acquiredPrompt) get().endNativePrompt()
       }
     },
 
