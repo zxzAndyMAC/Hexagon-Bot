@@ -85,10 +85,12 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
             host_approval_receipt_id: Some(_),
             ..
         }
-        | ApproveWorkspaceMcpConfig {
-            host_approval_receipt_id: Some(_),
-            ..
+        | UpsertExternalMcpServer {
+            input: hex_protocol::McpServerDraftInput {
+                transport_kind: hex_protocol::McpTransportKind::Stdio, enabled: true, ..
+            }, ..
         }
+        | ApproveWorkspaceMcpConfig { .. }
         | UpsertUserHook {
             host_approval_receipt_id: Some(_),
             ..
@@ -1203,6 +1205,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             }))
         .then_some(())
         .ok_or_else(invalid),
+        C::ApproveWorkspaceMcpConfig { rel_path, .. } if rel_path != ".mcp.json" => Err(invalid()),
         C::ApproveWorkspaceMcpConfig {
             workspace_scope_id,
             rel_path,

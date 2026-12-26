@@ -221,20 +221,53 @@ impl Host {
             .providers
             .pick_internal_route(None, providers::InternalRoutePolicy::HttpOnly)
             .is_some();
-        let _session_mcp_guard = if let Some(direct_home) = channel.direct_home()
-            && !has_http_utility
-        {
+        use crate::mcp::{
+            AdeMcpLauncherGuard,
+            ade_server::{AdeMcpServer, AdeMcpSessionBinding},
+        };
+        let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<NativeRun>>::new());
+        let launcher = channel.direct_home().and_then(|home| {
+            let bot = self.lane.active.summary.bot_id.clone();
+            if let Some(root) = root.as_ref()
+                && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
+            {
+                let slot = owner.clone();
+                let binding = AdeMcpSessionBinding {
+                    session_id: root.session.clone(),
+                    workspace_scope_id: root.scope.clone(),
+                    generation: root.generation.clone(),
+                    workspace_path: root.path().to_owned(),
+                };
+                let approval = Arc::new(
+                    move |target: &str, review: bool, mode, revoked: &AtomicBool| {
+                        let run = slot
+                            .get()
+                            .and_then(std::sync::Weak::upgrade)
+                            .ok_or(Error::Denied)?;
+                        run.approve_mcp(target, review, mode, revoked)
+                    },
+                );
+                if let Ok(server) = AdeMcpServer::for_launcher(
+                    self.rt.store.clone(),
+                    binding,
+                    bot.clone(),
+                    approval,
+                ) {
+                    return AdeMcpLauncherGuard::bind(server, home).ok();
+                }
+            }
+            if has_http_utility {
+                return None;
+            }
             crate::mcp::ade_server::SessionControlLauncherGuard::start(
                 self.rt.store.clone(),
                 self.lane.active.session_id.clone(),
-                Some(self.lane.active.summary.bot_id.clone()),
-                direct_home,
+                Some(bot),
+                home,
             )
             .ok()
-        } else {
-            None
-        };
-        let ade = _session_mcp_guard.as_ref().map(|g| g.binding_pair());
+        });
+        let ade = launcher.as_ref().map(|g| g.binding_pair());
         let binding = NativeBinding {
             subject: fence.token.bot_id,
             session: fence.token.session_id,
@@ -318,7 +351,7 @@ impl Host {
         let prompt_digest = payload.turn_digest();
         let prompt_text = payload.user_message;
         let (delta_tx, delta_rx) = std::sync::mpsc::channel();
-        let bridge = NativeRun {
+        let bridge = Arc::new(NativeRun {
             channel,
             rt: self.rt.clone(),
             lane: self.lane.clone(),
@@ -351,7 +384,10 @@ impl Host {
             steer: self.control.steer(),
             wake: Mutex::new(None),
             delta_tx,
-        };
+        });
+        owner
+            .set(Arc::downgrade(&bridge))
+            .map_err(|_| Error::Stopped)?;
         let mut seq: u64 = 0;
         let result = bridge.serve(install, prompt_text, || {
             while let Ok(chunk) = delta_rx.try_recv() {
@@ -369,6 +405,8 @@ impl Host {
             }
             Ok(())
         });
+        drop(launcher);
+        let bridge = Arc::try_unwrap(bridge).map_err(|_| Error::Stopped)?;
         if bridge.registered.load(Ordering::Acquire) {
             self.native_spawn_attempted = true;
         }
@@ -734,6 +772,91 @@ fn load_group_room_history(
 }
 
 impl NativeRun {
+    fn approve_mcp(
+        &self,
+        target: &str,
+        hook_review: bool,
+        mode: core::SessionPermissionMode,
+        revoked: &AtomicBool,
+    ) -> Result<()> {
+        use hex_core::{ToolPermissionVerdict as Verdict, ToolRiskClass};
+        let root = self.root.as_ref().ok_or(Error::Denied)?;
+        let live = || {
+            self.active.load(Ordering::Acquire)
+                && !revoked.load(Ordering::Acquire)
+                && self.channel.current()
+                && !self.parent.is_cancelled()
+                && !self.guard.is_cancelled()
+        };
+        require(live() && self.binding.mode() == mode && self.registered.load(Ordering::Acquire))?;
+        self.current()?;
+        let verdict = mode.evaluate_tool_risk(ToolRiskClass::ExternalSideEffect, false);
+        require(matches!(
+            verdict,
+            Verdict::RequireScopedApproval | Verdict::RequireHumanApproval
+        ))?;
+        let human = hook_review || verdict == Verdict::RequireHumanApproval;
+        let tier = match mode {
+            core::SessionPermissionMode::ControlledApproval => AutonomyTier::L1,
+            core::SessionPermissionMode::WorkspaceAuto => AutonomyTier::L2,
+            core::SessionPermissionMode::FullAutonomy => AutonomyTier::L3,
+            _ => return Err(Error::Denied),
+        };
+        let active = &self.lane.active;
+        let call_id = fresh();
+        let input = guardian::GuardianInput {
+            session_id: &active.session_id,
+            turn_id: &active.turn_id,
+            tool_call_id: &call_id,
+            mode: mode.into(),
+            tool_name: "mcp_invoke",
+            command_or_target: target,
+            workspace_bound_ok: true,
+            requires_host_receipt: human,
+            secret: &[],
+            parent_cancel: &self.parent,
+        };
+        let review = guardian::review_live_tool(&self.rt, &input);
+        require(
+            live()
+                && !review.deny_hard
+                && review.annotation.verdict != GuardianVerdictKind::DenyPolicy,
+        )?;
+        let (id, rx) = self.approvals.register(
+            &self.rt,
+            tools::approval_broker::ApprovalRequestSpec {
+                active,
+                scope_id: Some(&root.scope),
+                generation: Some(&root.generation),
+                call_id: &call_id,
+                tool_name: "mcp_invoke",
+                target,
+                tier,
+                requires_host_approval_receipt: human,
+                high_severity: human,
+                guardian: Some(review.annotation),
+                mcp_min_autonomy: Some(AutonomyTier::L2),
+            },
+        )?;
+        let approved = loop {
+            if !live() {
+                break false;
+            }
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Ok(
+                    ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession,
+                ) => break true,
+                _ => break false,
+            }
+        };
+        self.approvals.remove(&id);
+        require(approved && live())?;
+        self.current()?;
+        self.effect_dispatched.store(true, Ordering::Release);
+        Ok(())
+    }
+
     fn serve(
         &self,
         install: agent::live::Installation,

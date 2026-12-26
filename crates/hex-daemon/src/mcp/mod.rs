@@ -6,7 +6,9 @@ pub use ade_server::{
     AdeToolSurface, SESSION_CONTROL_MCP_TOOLS, TOOL_HEX_SESSION_POLICY_SET, TOOL_HEX_SESSION_ROTATE,
 };
 mod ade_socket;
+mod cred_free_bridge;
 pub mod exposure;
+pub(crate) mod registry;
 mod stdio;
 use crate::{
     Error, Result,
@@ -342,7 +344,12 @@ impl Pool {
     }
 }
 #[derive(Clone)]
-pub(crate) struct OwnedClient {
+pub(crate) enum OwnedClient {
+    Registered(Box<RegisteredClient>),
+    External(Box<ExternalCall>),
+}
+#[derive(Clone)]
+pub(crate) struct RegisteredClient {
     idle_timeout_ms: u64,
     workspace: Option<WorkspaceGrant>,
     store: Store,
@@ -398,11 +405,16 @@ fn build_server_aliases(invokers: &HashMap<String, LiveServerHandle>) -> HashMap
     aliases
 }
 
+type Catalogs = Mutex<HashMap<registry::Route, exposure::ExternalCatalog>>;
 type Monitor = (mpsc::Sender<()>, thread::JoinHandle<()>);
 pub(crate) struct Hub {
     pub(crate) boundary: Arc<std::sync::RwLock<()>>,
     pub(crate) definitions: Arc<exposure::SharedMcpDefinitions>,
     live_sessions: Mutex<HashMap<String, LiveMcpSession>>,
+    external: Arc<Catalogs>,
+    accounts: cred_free_bridge::Accounts,
+    pub(crate) secrets: Arc<dyn crate::platform::SecretStore + Send + Sync>,
+    mcp_db: std::sync::OnceLock<crate::store::actor::Actor>,
     pool: Arc<Mutex<Pool>>,
     monitor: Mutex<Option<Monitor>>,
 }
@@ -412,6 +424,10 @@ impl Default for Hub {
             boundary: Default::default(),
             definitions: Arc::new(exposure::SharedMcpDefinitions::default()),
             live_sessions: Mutex::new(HashMap::new()),
+            external: Default::default(),
+            accounts: Default::default(),
+            secrets: Arc::new(crate::platform::Protected),
+            mcp_db: Default::default(),
             pool: Arc::new(Mutex::new(Pool {
                 slots: BTreeMap::new(),
                 metrics: Arc::new(Real(Instant::now())),
@@ -423,10 +439,36 @@ impl Default for Hub {
     }
 }
 impl Hub {
-    fn watch(&self) -> Result<()> {
+    fn prune_routes(
+        db: &crate::store::actor::Actor,
+        routes: &Catalogs,
+        threshold: usize,
+    ) -> Result<()> {
+        let keys = {
+            let map = routes.lock().map_err(|_| Error::Stopped)?;
+            if map.len() < threshold {
+                return Ok(());
+            }
+            map.keys().cloned().collect::<Vec<_>>()
+        };
+        let retired = db.call(move |db| {
+            Ok(keys
+                .into_iter()
+                .filter(|r| r.check(db).is_err())
+                .collect::<Vec<_>>())
+        })?;
+        let mut map = routes.lock().map_err(|_| Error::Stopped)?;
+        for retired in retired {
+            map.remove(&retired);
+        }
+        Ok(())
+    }
+    fn watch(&self, db: &crate::store::actor::Actor) -> Result<()> {
         let mut watch = self.monitor.lock().map_err(|_| Error::Stopped)?;
         if watch.is_none() {
             let pool = self.pool.clone();
+            let routes = self.external.clone();
+            let actor = db.clone();
             let (tx, rx) = mpsc::channel();
             let h = thread::Builder::new()
                 .name("mcp-monitor".into())
@@ -435,7 +477,9 @@ impl Hub {
                         rx.recv_timeout(Duration::from_secs(1)),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
-                        if Pool::sample(&pool).is_err() {
+                        if Self::prune_routes(&actor, &routes, 1).is_err()
+                            || Pool::sample(&pool).is_err()
+                        {
                             break;
                         }
                     }
@@ -460,11 +504,16 @@ impl Drop for Hub {
 }
 #[derive(Clone, serde::Serialize)]
 struct WorkspaceGrant {
+    #[serde(skip)]
+    external: Option<Arc<ExternalGrant>>,
     scope: String,
     generation: String,
 }
 impl WorkspaceGrant {
     fn check(&self, db: &rusqlite::Connection) -> Result<()> {
+        if let Some(g) = &self.external {
+            g.check(db)?;
+        }
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM workspace_bindings WHERE scope=? AND generation=?)",
             [&self.scope, &self.generation],
@@ -477,6 +526,10 @@ impl WorkspaceGrant {
 }
 impl Hub {
     pub(crate) fn evict_workspace(&self, scope: &str, generation: &str) -> Result<()> {
+        self.external
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .retain(|r, _| r.scope.as_str() != scope || r.generation != generation);
         let (entries, metrics) = {
             let mut pool = self.pool.lock().map_err(|_| Error::Stopped)?;
             let keys = pool
@@ -497,7 +550,7 @@ impl Hub {
             )
         };
         // No pool lock while invalidating a worker or waiting for its group.
-        let mut result = Ok(());
+        let mut result = self.drain_retired();
         for entry in entries {
             result = result.and(entry.invalidate(LogicalTime::new(metrics.now_ms())));
         }
@@ -564,6 +617,13 @@ impl Store {
         }
     }
     pub(crate) fn mcp_session_is_lazy(&self, session_id: &str) -> bool {
+        if self
+            .external_route(session_id, None)
+            .and_then(|r| self.external_rows(&r))
+            .is_ok_and(|rows| !rows.is_empty())
+        {
+            return true;
+        }
         self.mcp
             .live_sessions
             .lock()
@@ -577,13 +637,15 @@ impl Store {
         query: &str,
         limit: Option<usize>,
     ) -> Result<String> {
-        let mut map = self
-            .mcp
-            .live_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let session = map.get_mut(session_id).ok_or(Error::Denied)?;
-        let hits = session.exposure.search(query, limit);
+        let mut hits = match self.external_route(session_id, None) {
+            Ok(route) => self.external_search(&route, query, limit)?,
+            Err(_) => Vec::new(),
+        };
+        let mut map = self.mcp.live_sessions.lock().map_err(|_| Error::Stopped)?;
+        if let Some(session) = map.get_mut(session_id) {
+            hits.extend(session.exposure.search(query, limit));
+        }
+        hits.truncate(limit.unwrap_or(5).min(5));
         Ok(exposure::SessionMcpExposure::format_search_result_json(
             &hits,
         ))
@@ -596,6 +658,10 @@ impl Store {
         args: &Value,
         overrides: &BTreeMap<hex_core::CapabilityTarget, hex_core::CapabilityOverride>,
     ) -> Result<(exposure::InvokeAuthorization, LiveServerHandle)> {
+        if server_id.starts_with("ext-") || server_id.starts_with("ws-") {
+            let route = self.external_route(session_id, None)?;
+            return self.external_authorize(&route, server_id, tool_name, args, overrides);
+        }
         let map = self
             .mcp
             .live_sessions
@@ -708,6 +774,7 @@ impl Store {
                     let mut rows = q.query([format!("git-{digest}"), format!("dir-{digest}")])?;
                     let row = rows.next()?.ok_or(Error::Denied)?;
                     let g = WorkspaceGrant {
+                        external: None,
                         scope: row.get(0)?,
                         generation: row.get(1)?,
                     };
@@ -849,7 +916,7 @@ impl Client<'_> {
         self.call_ctx(&verify).tools()
     }
     pub(crate) fn owned(&self) -> OwnedClient {
-        OwnedClient {
+        OwnedClient::Registered(Box::new(RegisteredClient {
             idle_timeout_ms: self.idle_timeout_ms,
             workspace: self.workspace.clone(),
             store: self.store.clone(),
@@ -859,7 +926,7 @@ impl Client<'_> {
             server: self.server.clone(),
             mux: self.mux,
             business: self.business.clone(),
-        }
+        }))
     }
     fn call_ctx<'b>(&'b self, verify: &'b dyn Fn() -> Result<()>) -> CallContext<'b> {
         CallContext {
@@ -994,6 +1061,14 @@ impl Client<'_> {
 }
 
 impl OwnedClient {
+    pub(crate) fn call(&self, name: &str, args: Value) -> Result<Value> {
+        match self {
+            Self::Registered(client) => client.call(name, args),
+            Self::External(call) => call.invoke(name, args),
+        }
+    }
+}
+impl RegisteredClient {
     fn check(&self) -> Result<()> {
         if let Some(g) = self.workspace.clone() {
             self.store.db.call(move |db| g.check(db))?;
@@ -1045,6 +1120,9 @@ struct CallContext<'a> {
 impl CallContext<'_> {
     fn tools(&self) -> Result<Vec<Tool>> {
         (self.verify)()?;
+        if let Some(g) = self.workspace.as_ref().and_then(|w| w.external.as_ref()) {
+            return Ok(g.tool.iter().cloned().collect());
+        }
         let key = self.key.to_owned();
         let scope = self.workspace.clone();
         let body: String = self.store.db.call(move |db| {
@@ -1129,7 +1207,7 @@ impl CallContext<'_> {
             return Err(Error::Denied);
         }
         let hub = &self.store.mcp;
-        hub.watch()?;
+        hub.watch(&self.store.db)?;
         let spec = McpServerSpec {
             name: "stdio".into(),
             multiplex_key: self.mux,
@@ -1542,8 +1620,8 @@ pub fn is_verified_session_control_launcher(
             .is_some_and(|bytes| sha256(&bytes) == *expected)
 }
 
-/// RAII guard owning one host-pinned `SessionControlOnly` UDS server + stdio bridge launcher.
-pub struct SessionControlLauncherGuard {
+/// Owns a host-pinned ADE UDS server and its verified stdio bridge launcher.
+pub struct AdeMcpLauncherGuard {
     launcher_path: PathBuf,
     digest: hex_core::ContentDigest,
     launcher_dir: crate::platform::secure_temp_dir::SecureTempDir,
@@ -1551,11 +1629,21 @@ pub struct SessionControlLauncherGuard {
     _listener: ade_server::AdeMcpUdsListener,
 }
 
-impl SessionControlLauncherGuard {
+pub use AdeMcpLauncherGuard as SessionControlLauncherGuard;
+impl AdeMcpLauncherGuard {
     pub fn start(
         store: Store,
         session_id: hex_protocol::SessionId,
         bot_id: Option<hex_protocol::BotId>,
+        direct_home: &std::path::Path,
+    ) -> Result<Self> {
+        Self::bind(
+            ade_server::AdeMcpServer::new_session_control(store, session_id, bot_id)?,
+            direct_home,
+        )
+    }
+    pub(crate) fn bind(
+        server: ade_server::AdeMcpServer,
         direct_home: &std::path::Path,
     ) -> Result<Self> {
         use crate::platform::secure_temp_dir::{
@@ -1571,10 +1659,7 @@ impl SessionControlLauncherGuard {
 
         let euid = geteuid().as_raw();
         let (bin_fd, bin_path, canonical_home) = open_verified_local_bin(direct_home, euid)?;
-        let server = Arc::new(ade_server::AdeMcpServer::new_session_control(
-            store, session_id, bot_id,
-        )?);
-        let listener = server.bind_uds(&canonical_home)?;
+        let listener = Arc::new(server).bind_uds(&canonical_home)?;
         let sock = listener.socket_path().to_str().ok_or(Error::Invalid)?;
         let script = build_session_control_wrapper(sock, listener.auth_token(), euid)?;
 
@@ -1663,7 +1748,7 @@ impl SessionControlLauncherGuard {
     }
 }
 
-impl Drop for SessionControlLauncherGuard {
+impl Drop for AdeMcpLauncherGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = verified_session_launchers().lock() {
             map.remove(&self.launcher_path);
@@ -1804,5 +1889,737 @@ pub(super) fn dispatch_session_control_mcp(
             crate::transport::wire::turns::invoke_session_policy_set_tool(store, session_id, args)
         }
         _ => Err((-32003, "Denied".into())),
+    }
+}
+
+#[derive(Clone)]
+struct ExternalGrant {
+    route: registry::Route,
+    config: hex_protocol::McpServerConfig,
+    tool: Option<Tool>,
+}
+impl ExternalGrant {
+    fn check(&self, db: &rusqlite::Connection) -> Result<()> {
+        self.route.allows(
+            db,
+            &self.config,
+            self.tool.as_ref().map(|t| t.name.as_str()),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ExternalCall {
+    store: Store,
+    route: registry::Route,
+    row: registry::Row,
+    tool: Tool,
+    args: Arc<Mutex<Option<Value>>>,
+}
+impl ExternalCall {
+    fn invoke(&self, name: &str, args: Value) -> Result<Value> {
+        let bound = self.args.lock().map_err(|_| Error::Stopped)?.take();
+        if name != self.tool.name || bound.as_ref() != Some(&args) {
+            return Err(Error::Denied);
+        }
+        self.store
+            .recheck_anchor(&self.route, &self.row, name, &args)?;
+        self.store
+            .external_execute(&self.route, &self.row, Some(self.tool.clone()), args)
+    }
+}
+
+impl Hub {
+    fn drain_retired(&self) -> Result<()> {
+        let Some(db) = self.mcp_db.get() else {
+            return Ok(());
+        };
+        let vault = self.secrets.clone();
+        db.call(move |db| {
+            let keys = db
+                .prepare("SELECT key FROM mcp_retired")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for key in keys {
+                vault.remove(Uuid::parse_str(&key).map_err(|_| Error::Invalid)?)?;
+                db.execute("DELETE FROM mcp_retired WHERE key=?", [key])?;
+            }
+            Ok(())
+        })
+    }
+    pub(crate) fn invalidate_external(&self, id: &str) -> Result<()> {
+        self.external
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .retain(|_, catalog| !catalog.contains(id));
+        let prefix = format!("{id}:");
+        let (entries, now) = {
+            let mut p = self.pool.lock().map_err(|_| Error::Stopped)?;
+            let mut entries = vec![];
+            p.slots.retain(|key, e| {
+                if key.starts_with(&prefix) {
+                    entries.push(e.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            (entries, LogicalTime::new(p.metrics.now_ms()))
+        };
+        for e in entries {
+            e.invalidate(now)?;
+        }
+        Ok(())
+    }
+}
+impl Store {
+    pub(crate) fn drain_mcp_keys(&self) -> Result<()> {
+        self.mcp.mcp_db.get_or_init(|| self.db.clone());
+        self.mcp.drain_retired()
+    }
+    fn external_rows(&self, route: &registry::Route) -> Result<Vec<registry::Row>> {
+        let r = route.clone();
+        let rows = self.db.write(move |db| {
+            let bot = r.check(db)?;
+            registry::discover(db, &r.scope, &r.path, None)?;
+            let mut rows = registry::rows(db, Some(r.scope.as_str()))?;
+            rows.retain(|row| {
+                row.config.enabled
+                    && registry::Route::permitted(&bot, &row.config.server_id, None)
+                    && matches!(
+                        row.config.oauth_status,
+                        hex_protocol::McpOAuthStatus::NotRequired
+                            | hex_protocol::McpOAuthStatus::Authorized { .. }
+                    )
+            });
+            Ok(rows)
+        })?;
+        self.drain_mcp_keys()?;
+        Ok(rows)
+    }
+    fn external_search(
+        &self,
+        route: &registry::Route,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<Arc<hex_core::CompactedMcpToolSpec>>> {
+        if query.trim().is_empty() || query.len() > 1024 {
+            return Err(Error::Invalid);
+        }
+        Hub::prune_routes(&self.db, &self.mcp.external, 128)?;
+        let mut results = vec![];
+        let mut failure = None;
+        for mut row in self.external_rows(route)? {
+            if row.config.transport_kind == hex_protocol::McpTransportKind::StreamableHttp {
+                self.mcp.watch(&self.db)?;
+                let c = &row.config;
+                let prior = self
+                    .mcp
+                    .external
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .get(route)
+                    .and_then(|catalog| {
+                        catalog.connection(c.server_id.as_str(), c.revocation_epoch)
+                    });
+                row.link = Some(match prior {
+                    Some(link) => link,
+                    None => Arc::new(
+                        hex_agent::live::mcp_http::Http::default()
+                            .connect(&c.endpoint_or_cmd)
+                            .map_err(|_| Error::Denied)?,
+                    ),
+                });
+            }
+            match self.external_execute(route, &row, None, Value::Null) {
+                Ok(value) => results.push((row, value)),
+                Err(e) => failure = Some(e),
+            }
+        }
+        if results.is_empty()
+            && let Some(e) = failure
+        {
+            self.mcp
+                .external
+                .lock()
+                .map_err(|_| Error::Stopped)?
+                .remove(route);
+            return Err(e);
+        }
+        let r = route.clone();
+        let bot = self.db.call(move |db| r.check(db))?;
+        let mut catalog = exposure::ExternalCatalog::build(&self.mcp.definitions, results, &bot)?;
+        let mut map = self.mcp.external.lock().map_err(|_| Error::Stopped)?;
+        let hits = catalog.search(map.get(route), query, limit);
+        if !map.contains_key(route) && map.len() >= 128 {
+            return Err(Error::Exhausted);
+        }
+        map.insert(route.clone(), catalog);
+        Ok(hits)
+    }
+    fn recheck_anchor(
+        &self,
+        route: &registry::Route,
+        row: &registry::Row,
+        name: &str,
+        args: &Value,
+    ) -> Result<()> {
+        let (_, current) = self
+            .mcp
+            .external
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(route)
+            .ok_or(Error::Stale)?
+            .authorize(
+                row.config.server_id.as_str(),
+                name,
+                args,
+                &Default::default(),
+            )?;
+        if !Arc::ptr_eq(&row.lease, &current.lease) {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    fn external_authorize(
+        &self,
+        route: &registry::Route,
+        id: &str,
+        name: &str,
+        args: &Value,
+        overrides: &BTreeMap<hex_core::CapabilityTarget, hex_core::CapabilityOverride>,
+    ) -> Result<(exposure::InvokeAuthorization, LiveServerHandle)> {
+        SecretRedactor::new()
+            .inspect_workspace_source(&args.to_string())
+            .map_err(|_| Error::Denied)?;
+        let (auth, row) = self
+            .mcp
+            .external
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(route)
+            .ok_or(Error::Denied)?
+            .authorize(id, name, args, overrides)?;
+        let tool = Tool {
+            name: name.to_owned(),
+            description: auth.spec.description.clone(),
+            schema_sha256: auth.spec.schema_sha256.to_hex(),
+            minimum_tier: 2,
+        };
+        let g = ExternalGrant {
+            route: route.clone(),
+            config: row.config.clone(),
+            tool: Some(tool.clone()),
+        };
+        self.db.call(move |db| g.check(db))?;
+        let enabled = Arc::new(Mutex::new(Some(row.config.server_id.clone())));
+        let client = OwnedClient::External(Box::new(ExternalCall {
+            store: self.clone(),
+            route: route.clone(),
+            row,
+            tool,
+            args: Arc::new(Mutex::new(Some(args.clone()))),
+        }));
+        Ok((
+            auth,
+            LiveServerHandle {
+                server_id: id.into(),
+                enabled,
+                client,
+            },
+        ))
+    }
+    fn external_execute(
+        &self,
+        route: &registry::Route,
+        row: &registry::Row,
+        tool: Option<Tool>,
+        args: Value,
+    ) -> Result<Value> {
+        let c = &row.config;
+        let grant = Arc::new(ExternalGrant {
+            route: route.clone(),
+            config: c.clone(),
+            tool: tool.clone(),
+        });
+        let verify = || {
+            let grant = grant.clone();
+            self.db.call(move |db| grant.check(db))
+        };
+        verify()?;
+        let name = tool.as_ref().map(|t| t.name.as_str());
+        if c.transport_kind == hex_protocol::McpTransportKind::StreamableHttp {
+            let db = self.db.clone();
+            let check = grant.clone();
+            let result =
+                self.mcp
+                    .account(row)?
+                    .remote(self, row, name.map(|n| (n, args)), move || {
+                        let check = check.clone();
+                        db.call(move |db| check.check(db)).is_ok()
+                    })?;
+            verify()?;
+            return Ok(result);
+        }
+        let scope = route.scope.as_str().split_once('-').ok_or(Error::Denied)?.1;
+        let ws = WorkspaceScopeId::from_digest(scope.parse().map_err(|_| Error::Invalid)?);
+        let server = Server {
+            program: PathBuf::from(&c.endpoint_or_cmd),
+            args: c.args.clone(),
+            workspace: Some(ws),
+            policy: AutonomyPolicy::new(hex_core::AutonomyLevel::L2, hex_core::AutonomyLevel::L2),
+            rss_limit: 256 * 1024 * 1024,
+            credential: None,
+        };
+        // Only the credential-free child is multiplexed. Each pipe delivery
+        // revalidates its own session, principal, generation and approved file.
+        let key = format!(
+            "{}:{}:{}:{}:{}",
+            c.server_id,
+            route.scope,
+            route.generation,
+            route.principal,
+            c.revocation_epoch.get()
+        );
+        let workspace = Some(WorkspaceGrant {
+            scope: route.scope.to_string(),
+            generation: route.generation.clone(),
+            external: Some(grant.clone()),
+        });
+        let ctx = CallContext {
+            idle_timeout_ms: DEFAULT_MCP_IDLE_TIMEOUT_MS,
+            workspace: &workspace,
+            store: self,
+            subject: Uuid::now_v7(),
+            grant: Grant {
+                lifetime: Arc::downgrade(&row.lease),
+                generation: 0,
+            },
+            key: &key,
+            server: &server,
+            mux: McpMultiplexKey {
+                server_fingerprint: sha256(key.as_bytes()),
+                workspace_scope_id: Some(ws),
+            },
+            business: &None,
+            verify: &verify,
+        };
+        ctx.execute(name, args)
+    }
+}
+
+// Matches the live broker's McpTarget wire format. The card never carries argument plaintext.
+fn approval_target(
+    auth: &exposure::InvokeAuthorization,
+    arguments: &Value,
+    hook_review: bool,
+) -> Result<String> {
+    #[derive(Serialize)]
+    struct McpTarget<'a> {
+        server_id: &'a str,
+        tool_name: &'a str,
+        schema_sha256: String,
+        arguments_sha256: String,
+        minimum_autonomy: hex_protocol::AutonomyTier,
+        hook_review: bool,
+    }
+    let target = registry::encode(&McpTarget {
+        server_id: &auth.spec.server_id,
+        tool_name: &auth.spec.tool_name,
+        schema_sha256: auth.spec.schema_sha256.to_hex(),
+        arguments_sha256: sha256(registry::encode(arguments)?.as_bytes()).to_hex(),
+        minimum_autonomy: auth.minimum_autonomy,
+        hook_review,
+    })?;
+    if target.len() > 512 {
+        return Err(Error::Denied);
+    }
+    Ok(target)
+}
+impl registry::Route {
+    fn external_tool(
+        &self,
+        store: &Store,
+        name: &str,
+        (original, args): (&Value, &Value),
+        mode: hex_core::SessionPermissionMode,
+        approve: Option<&ade_server::ApproveMcp>,
+        revoked: &std::sync::atomic::AtomicBool,
+    ) -> Result<String> {
+        if !exposure::lazy_meta_tools()
+            .iter()
+            .any(|t| t.name == name && hex_agent::live::mcp_http::valid_arguments(&t.schema, args))
+        {
+            return Err(Error::Denied);
+        }
+        if name == exposure::TOOL_SEARCH_NAME {
+            let query = args["query"].as_str().ok_or(Error::Invalid)?;
+            let limit = args["limit"].as_u64().map(|n| n.clamp(1, 5) as usize);
+            let hits = store.external_search(self, query, limit)?;
+            return Ok(exposure::SessionMcpExposure::format_search_result_json(
+                &hits,
+            ));
+        }
+        let id = args["server_id"].as_str().ok_or(Error::Invalid)?;
+        let tool = args["tool_name"].as_str().ok_or(Error::Invalid)?;
+        let input = &args["arguments"];
+        if args["server_id"] != original["server_id"] || args["tool_name"] != original["tool_name"]
+        {
+            return Err(Error::Denied);
+        }
+        let (auth, handle) =
+            store.external_authorize(self, id, tool, input, &Default::default())?;
+        let review = args != original;
+        let target = approval_target(&auth, input, review)?;
+        let approve = approve.ok_or(Error::Denied)?;
+        approve(&target, review, mode, revoked)?;
+        if revoked.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        Ok(handle.client.call(tool, input.clone())?.to_string())
+    }
+}
+
+pub struct AdeMcpUdsListener {
+    guard: ade_socket::SocketDirGuard,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    server: Arc<ade_server::AdeMcpServer>,
+    accept_thread: Option<thread::JoinHandle<()>>,
+}
+
+impl AdeMcpUdsListener {
+    pub fn socket_path(&self) -> &std::path::Path {
+        self.guard.socket_path()
+    }
+    pub fn auth_token(&self) -> &str {
+        self.server.auth_token()
+    }
+    pub fn revoke(&self) {
+        self.server.revoke();
+    }
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.stop.store(true, Ordering::Release);
+        self.server.revoke();
+        if let Some(h) = self.accept_thread.take() {
+            let _ = h.join();
+        }
+        self.guard.cleanup()
+    }
+}
+
+impl Drop for AdeMcpUdsListener {
+    fn drop(&mut self) {
+        if let Err(err) = self.shutdown() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "ade-mcp-uds cleanup failed: {err}");
+        }
+    }
+}
+
+impl ade_server::AdeMcpServer {
+    /// Binds a private `0o700` short-root dir + `0o600` Unix domain socket on demand.
+    pub fn bind_uds(self: Arc<Self>, _base_dir: &std::path::Path) -> Result<AdeMcpUdsListener> {
+        let (listener, guard) = ade_socket::bind_ade_mcp_socket()?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stop_bg, srv_bg) = (Arc::clone(&stop), Arc::clone(&self));
+        let accept_thread = thread::Builder::new()
+            .name("ade-mcp-uds".into())
+            .spawn(move || ade_accept_loop(listener, srv_bg, stop_bg))?;
+        Ok(AdeMcpUdsListener {
+            guard,
+            stop,
+            server: self,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn serve_stdio<R: std::io::BufRead, W: std::io::Write>(
+        &self,
+        mut reader: R,
+        mut writer: W,
+    ) -> Result<()> {
+        use std::io::{BufRead, Read};
+        while !self.is_revoked() {
+            let mut buf = Vec::new();
+            let n = reader
+                .by_ref()
+                .take((ade_server::MAX_ADE_MCP_LINE_BYTES + 2) as u64)
+                .read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let line = match (
+                buf.len() <= ade_server::MAX_ADE_MCP_LINE_BYTES,
+                String::from_utf8(buf),
+            ) {
+                (true, Ok(s)) => s,
+                _ => {
+                    writeln!(
+                        writer,
+                        "{}",
+                        ade_server::rpc_err(Value::Null, -32600, "Invalid frame")
+                    )?;
+                    writer.flush()?;
+                    break;
+                }
+            };
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                writeln!(writer, "{}", self.handle_jsonrpc_line(trimmed))?;
+                writer.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod p1b_r2 {
+    use super::*;
+    use crate::{
+        auth::{AppKey, workspace},
+        platform::SecretStore,
+    };
+    use hex_protocol::{McpOAuthStatus as Status, SafeU64, WorkspaceScope};
+    use serde_json::json;
+    use std::{collections::HashSet, fs, path::Path};
+
+    #[derive(Default)]
+    struct FakeKeys {
+        puts: AtomicUsize,
+        ids: Mutex<HashSet<Uuid>>,
+    }
+    impl SecretStore for FakeKeys {
+        fn read(&self, _: Uuid) -> Result<Zeroizing<Vec<u8>>> {
+            Err(Error::Denied)
+        }
+        fn put(&self, id: Uuid, bytes: &[u8]) -> Result<()> {
+            assert_eq!(bytes, b"isolated-fixture");
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            assert!(self.ids.lock().map_err(|_| Error::Stopped)?.insert(id));
+            Ok(())
+        }
+        fn remove(&self, id: Uuid) -> Result<()> {
+            assert!(self.ids.lock().map_err(|_| Error::Stopped)?.remove(&id));
+            Ok(())
+        }
+    }
+    fn setup(root: &Path, keys: Arc<FakeKeys>) -> Result<(Store, WorkspaceScope)> {
+        let data = tempfile::tempdir_in(root)?;
+        let mut store = Store::open(data.keep().as_path())?;
+        Arc::get_mut(&mut store.mcp).ok_or(Error::Stopped)?.secrets = keys;
+        let gate = AuthGate::new([5; 32]);
+        let challenge = gate.challenge()?;
+        let proof = AppKey::new([5; 32]).prove(challenge.bytes());
+        let session = gate.accept(challenge, &proof)?;
+        let repo = root.join("project");
+        fs::create_dir(&repo)?;
+        let scope = store.bind_directory(&gate, &session, &repo)?;
+        Ok((store, scope))
+    }
+    fn inspect(
+        store: &Store,
+        ws: &WorkspaceScope,
+        root: &Path,
+        approve: bool,
+    ) -> Result<Option<registry::Row>> {
+        let path = root.join("project").canonicalize()?;
+        let scope = ws.scope_id().ok_or(Error::Invalid)?.clone();
+        let row = store.db.write(move |db| {
+            let pin = registry::discover(db, &scope, &path, None)?.ok_or(Error::Invalid)?;
+            if !approve {
+                return Ok(None);
+            }
+            registry::discover(
+                db,
+                &scope,
+                &path,
+                Some((pin.sha256.as_str(), 1, Uuid::now_v7().to_string().into())),
+            )?;
+            Ok(registry::rows(db, Some(scope.as_str()))?.pop())
+        })?;
+        store.drain_mcp_keys()?;
+        Ok(row)
+    }
+
+    #[test]
+    fn direct_authorized_handle_binds_once_to_final_arguments_and_live_route() -> Result<()> {
+        let root = tempfile::tempdir_in("/private/tmp")?;
+        let dir = root.path();
+        let (store, scope) = setup(dir, Default::default())?;
+        let log = dir.join("calls");
+        let script = dir.join("offline.py");
+        fs::write(
+            &script,
+            r#"import json,sys
+for line in sys.stdin:
+ q=json.loads(line)
+ if "id" not in q: continue
+ if q["method"]=="tools/call":
+  with open(sys.argv[1],"a") as f: print(q["params"]["arguments"]["n"],file=f)
+ result={"initialize":{"capabilities":{}},"tools/list":{"tools":[{"name":"count","description":"Count","inputSchema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}}]},"tools/call":{"content":[{"type":"text","text":"ok"}]}}[q["method"]]
+ print(json.dumps({"jsonrpc":"2.0","id":q["id"],"result":result}),flush=True)
+"#,
+        )?;
+        let config = dir.join("project/.mcp.json");
+        let doc=json!({"mcpServers":{"offline":{"command":"/usr/bin/python3","args":["-I",script,log]}}}).to_string();
+        fs::write(&config, &doc)?;
+        let row = inspect(&store, &scope, dir, true)?.ok_or(Error::Invalid)?;
+        let id = row.config.server_id.as_str();
+        let sid = store.offline_mcp_session(scope.clone())?;
+        let final_args = json!({"n":2});
+        let resolve = || {
+            store
+                .mcp_session_authorize_invoke(
+                    sid.as_str(),
+                    id,
+                    "count",
+                    &final_args,
+                    &Default::default(),
+                )
+                .map(|(_, handle)| handle.client)
+        };
+        assert!(resolve().is_err());
+        assert!(store.mcp_session_is_lazy(sid.as_str()));
+        assert!(
+            store
+                .mcp_session_search(sid.as_str(), "count", None)?
+                .contains("count")
+        );
+        let (auth, handle) = store.mcp_session_authorize_invoke(
+            sid.as_str(),
+            id,
+            "count",
+            &final_args,
+            &Default::default(),
+        )?;
+        assert!(handle.is_enabled() && !auth.spec.truncated);
+        assert_eq!(handle.server_id, auth.spec.server_id);
+        assert_eq!(auth.minimum_autonomy, hex_protocol::AutonomyTier::L2);
+        assert_eq!(
+            hex_core::SessionPermissionMode::FullAutonomy
+                .evaluate_tool_risk(hex_core::ToolRiskClass::ExternalSideEffect, false),
+            hex_core::ToolPermissionVerdict::RequireScopedApproval
+        );
+        let card = approval_target(&auth, &final_args, true)?;
+        let expected = json!({"server_id":id,"tool_name":"count","schema_sha256":auth.spec.schema_sha256.to_hex(),"arguments_sha256":sha256(br#"{"n":2}"#).to_hex(),"minimum_autonomy":auth.minimum_autonomy,"hook_review":true});
+        assert_eq!(registry::decode::<Value>(&card)?, expected);
+        assert_ne!(approval_target(&auth, &json!({"n":1}), true)?, card);
+        drop(handle); // broker declined
+        let changed = resolve()?;
+        assert!(changed.call("count", json!({"n":1})).is_err());
+        assert!(changed.call("count", final_args.clone()).is_err());
+        assert!(!log.exists());
+        let accepted = resolve()?;
+        let clone = accepted.clone();
+        assert!(
+            accepted
+                .call("count", final_args.clone())?
+                .to_string()
+                .contains("ok")
+        );
+        assert!(clone.call("count", final_args.clone()).is_err());
+        let late = resolve()?;
+        fs::write(&config, format!("{doc} "))?;
+        assert!(late.call("count", final_args).is_err());
+        assert_eq!(fs::read_to_string(log)?, "2\n");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_scopes_survive_discard_and_stale_refresh_never_publishes() -> Result<()> {
+        let root = tempfile::tempdir_in("/private/tmp")?;
+        let dir = root.path();
+        let keys = Arc::new(FakeKeys::default());
+        let (store, scope) = setup(dir, keys.clone())?;
+        let config = dir.join("project/.mcp.json");
+        let doc = json!({"mcpServers":{"offline":{"url":"https://example.test/mcp"}}}).to_string();
+        fs::write(&config, &doc)?;
+        let mut row = inspect(&store, &scope, dir, true)?.ok_or(Error::Invalid)?;
+        let stale = |row: &registry::Row| {
+            store.publish_mcp(
+                row,
+                Status::Authorized {
+                    granted_scopes: vec!["read".into()],
+                    expires_at_ms: None,
+                    revocation_epoch: SafeU64::ZERO,
+                },
+                Zeroizing::new(b"isolated-fixture".to_vec()),
+            )
+        };
+        stale(&row)?;
+        let server = row.config.server_id.clone();
+        let get = || {
+            let id = server.clone();
+            store.db.call(move |db| registry::find(db, id.as_str()))
+        };
+        row = get()?;
+        assert_eq!(row.requested(vec!["write".into()])?, ["read", "write"]);
+        row.config.oauth_status = Status::StepUpRequired {
+            required_scopes: vec!["read".into(), "write".into()],
+            revocation_epoch: SafeU64::ZERO,
+        };
+        for _ in 0..2 {
+            let scopes = row.requested(vec![])?;
+            assert_eq!(scopes, ["read", "write"]);
+            row.pending_browser(&store, scopes)?;
+            row = get()?;
+            assert_eq!(row.config.oauth_status, Status::PendingBrowser);
+            let account = store.mcp.account(&row)?;
+            assert!(
+                account
+                    .complete(&store, &row, ("expired", "issuer", "redirect", "code"))
+                    .is_err()
+            );
+            row = get()?;
+            assert_eq!(row.requested(vec![])?, ["read", "write"]);
+        }
+        assert_eq!(keys.puts.load(Ordering::SeqCst), 1);
+        let race = |row: &registry::Row, revoke: &dyn Fn() -> Result<()>| {
+            thread::scope(|threads| -> Result<()> {
+                let (tx, rx) = mpsc::channel();
+                let (sent, seen) = mpsc::channel();
+                let store = &store;
+                let worker = threads.spawn(move || {
+                    let account = store.mcp.account(row)?;
+                    let _flight = account
+                        .refresh_lock
+                        .single_flight()
+                        .map_err(|_| Error::Stopped)?;
+                    sent.send(()).map_err(|_| Error::Stopped)?;
+                    rx.recv().map_err(|_| Error::Stopped)?;
+                    stale(row)
+                });
+                seen.recv().map_err(|_| Error::Stopped)?;
+                revoke()?;
+                tx.send(()).map_err(|_| Error::Stopped)?;
+                assert!(worker.join().map_err(|_| Error::Stopped)?.is_err());
+                Ok(())
+            })
+        };
+        race(&row, &|| {
+            fs::write(&config, format!("{doc} "))?;
+            inspect(&store, &scope, dir, false)?;
+            Ok(())
+        })?;
+        assert!(keys.ids.lock().map_err(|_| Error::Stopped)?.is_empty());
+        let fresh = inspect(&store, &scope, dir, true)?.ok_or(Error::Invalid)?;
+        assert_ne!(fresh.config.server_id, server);
+        assert!(get().is_err());
+        stale(&fresh)?;
+        let scope = scope.scope_id().ok_or(Error::Invalid)?.clone();
+        race(&fresh, &|| {
+            let sc = scope.clone();
+            let generation = store.db.write(move |db| {
+                let g = workspace::generation(db, &sc)?;
+                workspace::revoke(db, &sc)?;
+                Ok(g)
+            })?;
+            store.mcp.evict_workspace(scope.as_str(), &generation)
+        })?;
+        assert_eq!(keys.puts.load(Ordering::SeqCst), 2);
+        assert!(keys.ids.lock().map_err(|_| Error::Stopped)?.is_empty());
+        Ok(())
     }
 }

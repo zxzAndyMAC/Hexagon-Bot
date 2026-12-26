@@ -7,6 +7,8 @@ const TOOL: &str = "ResolveToolApproval";
 const MODE: &str = "SetSessionPermissionMode";
 const SETTINGS: &str = "UpdateAppSettings";
 const MCP: &str = "AddMcpServer";
+const EXTERNAL_MCP: &str = "UpsertExternalMcpServer";
+const WORKSPACE_MCP: &str = "ApproveWorkspaceMcpConfig";
 const SKILL: &str = "CreateSkill";
 const CONFIG_BACKUP: &str = "ApplyConfigBackupImport";
 const ECOSYSTEM_IMPORT: &str = "ApplyEcosystemImport";
@@ -134,7 +136,21 @@ fn authority(
             )?;
             (None, resource)
         }
-        MCP => {
+        WORKSPACE_MCP => {
+            let scope = WorkspaceScopeId::new(target);
+            let root = workspace::persisted_roots(db, &scope)?
+                .into_iter()
+                .next()
+                .ok_or(Error::Denied)?;
+            check(workspace::fingerprint(&root.canonical_path)? == root.directory)?;
+            let (pin, _) = crate::mcp::registry::snapshot(&root.canonical_path, &scope)?;
+            check(pin.sha256.as_str()==expected
+                && digest(&(&scope,&pin.rel_path,pin.dev,pin.ino,&pin.sha256))?==resource
+                && db.query_row("SELECT EXISTS(SELECT 1 FROM mcp_workspace_approvals WHERE workspace_scope_id=? AND rel_path=? AND dev=? AND ino=? AND sha256=? AND status='pending_approval')",
+                    rusqlite::params![target,pin.rel_path,pin.dev.get() as i64,pin.ino.get() as i64,expected], |r|r.get::<_,bool>(0))?)?;
+            (Some(scope), resource)
+        }
+        MCP | EXTERNAL_MCP => {
             check(target == hex(resource))?;
             let scope = (expected != "global").then(|| WorkspaceScopeId::new(expected));
             (scope, resource)
@@ -437,6 +453,32 @@ impl Grant {
             C::UpdateAppSettings { patch, .. } => {
                 check(a.kind == SETTINGS)?;
                 digest(&(SETTINGS, patch))?
+            }
+            C::UpsertExternalMcpServer { input, .. } => {
+                check(
+                    a.kind == EXTERNAL_MCP
+                        && a.resource == digest(input)?
+                        && a.expected
+                            == input
+                                .workspace_scope_id
+                                .as_ref()
+                                .map_or("global", |id| id.as_str()),
+                )?;
+                digest(&(EXTERNAL_MCP, input))?
+            }
+            C::ApproveWorkspaceMcpConfig {
+                workspace_scope_id,
+                rel_path,
+                expected_sha256,
+                ..
+            } => {
+                check(
+                    a.kind == WORKSPACE_MCP
+                        && a.target == workspace_scope_id.as_str()
+                        && rel_path == ".mcp.json"
+                        && a.expected == expected_sha256.as_str(),
+                )?;
+                digest(&(WORKSPACE_MCP, a.resource))?
             }
             C::AddMcpServer {
                 name,
