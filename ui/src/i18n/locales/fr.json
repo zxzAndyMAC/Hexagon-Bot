@@ -2360,6 +2360,8 @@
     "backLabel": "Retour",
     "bannerAdoptProposal": "Accepter et basculer",
     "bannerAgentProposalText": "{{member}} propose d’ouvrir une nouvelle session pour la suite",
+    "bannerCarryOverOffHint": "Basculer uniquement, sans envoyer",
+    "bannerCarryOverToggle": "Envoyer aussi après la bascule",
     "bannerCleanSlateText": "Repartir de zéro sans historique ni mémoire à long terme ?",
     "bannerCompactionMemberText": "{{member}} a compacté le contexte {{count}} fois ; pensez à renouveler",
     "bannerCompactionSingleText": "Contexte compacté {{count}} fois ; ouvrez une nouvelle session pour rester concentré",

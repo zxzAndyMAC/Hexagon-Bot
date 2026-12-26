@@ -2360,6 +2360,8 @@
     "backLabel": "戻る",
     "bannerAdoptProposal": "採用して切替",
     "bannerAgentProposalText": "{{member}}が次の作業に向けた新しいセッションを提案しています",
+    "bannerCarryOverOffHint": "切替のみ（送信しない）",
+    "bannerCarryOverToggle": "切替後に続けて送信",
     "bannerCleanSlateText": "履歴と長期メモリを引き継がず白紙から開始しますか？",
     "bannerCompactionMemberText": "{{member}}のコンテキスト圧縮が{{count}}回に達しました",
     "bannerCompactionSingleText": "コンテキストを{{count}}回圧縮しました。集中を保つため新しいセッションを開きますか？",

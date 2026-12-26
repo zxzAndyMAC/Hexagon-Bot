@@ -2360,6 +2360,8 @@
     "backLabel": "Voltar",
     "bannerAdoptProposal": "Aceitar e trocar",
     "bannerAgentProposalText": "{{member}} sugere iniciar uma nova sessão para a próxima tarefa",
+    "bannerCarryOverOffHint": "Apenas trocar, sem enviar",
+    "bannerCarryOverToggle": "Enviar também após trocar",
     "bannerCleanSlateText": "Começar do zero sem histórico anterior nem memória de longo prazo?",
     "bannerCompactionMemberText": "{{member}} compactou o contexto {{count}} vezes; vale renovar",
     "bannerCompactionSingleText": "Contexto compactado {{count}} vezes; inicie uma nova sessão para manter o foco",

@@ -2360,6 +2360,8 @@
     "backLabel": "Back",
     "bannerAdoptProposal": "Adopt & switch",
     "bannerAgentProposalText": "{{member}} suggests starting a fresh session for the next task",
+    "bannerCarryOverOffHint": "Will switch only",
+    "bannerCarryOverToggle": "Send follow-up after switching",
     "bannerCleanSlateText": "Start a clean-slate session without prior history or long-term memory?",
     "bannerCompactionMemberText": "{{member}} compacted context {{count}} times; consider refreshing",
     "bannerCompactionSingleText": "Context compacted {{count}} times; start a new session to stay focused",

@@ -18,6 +18,7 @@ import type {
   WorkspaceEntryKind,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { readExplicitStoredIdeTreeCollapsed } from '@/stores/ideWorkspaceSlice'
 import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
 import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
 import { formatBytes } from '@/lib/formatBytes'
@@ -47,7 +48,6 @@ import { ResizeHandle } from '@/components/ui/resize-handle'
 const LazyIdeDiffSurface = lazy(() => import('./ide/IdeDiffSurface'))
 
 const TREE_WIDTH_KEY = 'hexagon.ide.treeWidth'
-const TREE_COLLAPSED_KEY = 'hexagon.ide.treeCollapsed'
 const WORD_WRAP_KEY = 'hexagon.ide.wordWrap'
 
 const IDE_TREE_DEFAULT_WIDTH = 220
@@ -109,6 +109,10 @@ export default function IdeEditorPane() {
   const ideJumpColTarget = useAppStore((s) => s.ideJumpColTarget)
   const ideExpandedDirs = useAppStore((s) => s.ideExpandedDirs)
   const ideDiffMode = useAppStore((s) => s.ideDiffMode)
+  const ideTreeCollapsed = useAppStore((s) => s.ideTreeCollapsed)
+  const ideSidebarTab = useAppStore((s) => s.ideSidebarTab)
+  const ideTreeFocusNonce = useAppStore((s) => s.ideTreeFocusNonce)
+  const ideConsumedTreeFocusNonce = useAppStore((s) => s.ideConsumedTreeFocusNonce)
   const ideSearchFocusNonce = useAppStore((s) => s.ideSearchFocusNonce)
   const ideQuickOpenNonce = useAppStore((s) => s.ideQuickOpenNonce)
   const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
@@ -149,6 +153,9 @@ export default function IdeEditorPane() {
   const toggleIdeExpandedDir = useAppStore((s) => s.toggleIdeExpandedDir)
   const collapseAllIdeDirs = useAppStore((s) => s.collapseAllIdeDirs)
   const setIdeDiffMode = useAppStore((s) => s.setIdeDiffMode)
+  const setIdeTreeCollapsed = useAppStore((s) => s.setIdeTreeCollapsed)
+  const setIdeSidebarTab = useAppStore((s) => s.setIdeSidebarTab)
+  const markIdeTreeFocusConsumed = useAppStore((s) => s.markIdeTreeFocusConsumed)
   const requestIdeWorkspaceSearch = useAppStore((s) => s.requestIdeWorkspaceSearch)
   const requestIdeQuickOpen = useAppStore((s) => s.requestIdeQuickOpen)
   const loadIdeGitStatus = useAppStore((s) => s.loadIdeGitStatus)
@@ -166,7 +173,6 @@ export default function IdeEditorPane() {
   const [treeWidth, setTreeWidth] = useState<number>(() =>
     readStoredNumber(TREE_WIDTH_KEY, IDE_TREE_DEFAULT_WIDTH, IDE_TREE_LIMITS.min, IDE_TREE_LIMITS.max),
   )
-  const [treeCollapsed, setTreeCollapsed] = useState<boolean>(() => readStoredBool(TREE_COLLAPSED_KEY, false))
   const [wordWrap, setWordWrap] = useState<boolean>(() => readStoredBool(WORD_WRAP_KEY, false))
   const [filterText, setFilterText] = useState('')
   const [refreshingTree, setRefreshingTree] = useState(false)
@@ -176,19 +182,12 @@ export default function IdeEditorPane() {
   const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
   const [largeFileGuardActive, setLargeFileGuardActive] = useState(false)
   const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
-  const [sidebarTab, setSidebarTab] = useState<'files' | 'search'>('files')
   const [problemsOpen, setProblemsOpen] = useState(false)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{ path: string; nonce: number } | null>(null)
   const [viewReadyTick, setViewReadyTick] = useState(0)
-  const [seenSearchNonce, setSeenSearchNonce] = useState(ideSearchFocusNonce)
   const [seenQuickOpenNonce, setSeenQuickOpenNonce] = useState(ideQuickOpenNonce)
 
-  if (ideSearchFocusNonce !== seenSearchNonce) {
-    setSeenSearchNonce(ideSearchFocusNonce)
-    setSidebarTab('search')
-    if (treeCollapsed) setTreeCollapsed(false)
-  }
   if (ideQuickOpenNonce !== seenQuickOpenNonce) {
     setSeenQuickOpenNonce(ideQuickOpenNonce)
     setQuickOpenVisible(true)
@@ -222,6 +221,7 @@ export default function IdeEditorPane() {
   const sourceTabRef = useRef<HTMLButtonElement | null>(null)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
+  const treeContainerRef = useRef<HTMLElement | null>(null)
   const markdownPreviewRef = useRef<HTMLDivElement | null>(null)
   const nonEditablePlaceholderRef = useRef<HTMLDivElement | null>(null)
   const surfaceRef = useRef<Cm6SurfaceHandle | null>(null)
@@ -259,10 +259,38 @@ export default function IdeEditorPane() {
     if (typeof localStorage !== 'undefined') localStorage.setItem(TREE_WIDTH_KEY, String(clamped))
   }, [])
 
-  const persistTreeCollapsed = useCallback((next: boolean) => {
-    setTreeCollapsed(next)
-    if (typeof localStorage !== 'undefined') localStorage.setItem(TREE_COLLAPSED_KEY, String(next))
+  // Hydrate explicit localStorage preference on mount when no programmatic tree-focus nonce is pending.
+  useEffect(() => {
+    const stored = readExplicitStoredIdeTreeCollapsed()
+    const cur = useAppStore.getState()
+    if (stored !== null && stored !== cur.ideTreeCollapsed && cur.ideTreeFocusNonce === cur.ideConsumedTreeFocusNonce) {
+      cur.setIdeTreeCollapsed(stored)
+    }
   }, [])
+
+  // INV-D84-06: Deterministic file-tree focus transfer after ⇧⌘E opens/switches/expands Files (zero timer guesses).
+  useEffect(() => {
+    if (
+      ideTreeFocusNonce <= ideConsumedTreeFocusNonce ||
+      ideTreeCollapsed ||
+      ideSidebarTab !== 'files'
+    ) {
+      return
+    }
+    const target = treeContainerRef.current
+    if (!target) return
+    setPendingFocusTarget(null)
+    target.focus({ preventScroll: true })
+    if (document.activeElement === target || target.contains(document.activeElement)) {
+      markIdeTreeFocusConsumed(ideTreeFocusNonce)
+    }
+  }, [
+    ideTreeFocusNonce,
+    ideConsumedTreeFocusNonce,
+    ideTreeCollapsed,
+    ideSidebarTab,
+    markIdeTreeFocusConsumed,
+  ])
 
   const toggleWordWrap = useCallback(() => {
     setWordWrap((prev) => {
@@ -718,8 +746,6 @@ export default function IdeEditorPane() {
         if (isIdeWorkbenchSearchFocus(document.activeElement, hasGlobalModal)) {
           e.preventDefault()
           e.stopPropagation()
-          setSidebarTab('search')
-          if (treeCollapsed) persistTreeCollapsed(false)
           requestIdeWorkspaceSearch()
         }
         return
@@ -747,11 +773,7 @@ export default function IdeEditorPane() {
 
       if (!isIdeWorkbenchSearchFocus(document.activeElement, false)) return
 
-      if (matches(e, bindingFor('ideToggleTree'), isMac)) {
-        e.preventDefault()
-        e.stopPropagation()
-        persistTreeCollapsed(!treeCollapsed)
-      } else if (matches(e, bindingFor('ideToggleDiff'), isMac) && effectiveActivePath && !isVirtual) {
+      if (matches(e, bindingFor('ideToggleDiff'), isMac) && effectiveActivePath && !isVirtual) {
         e.preventDefault()
         e.stopPropagation()
         setIdeDiffMode(!ideDiffMode)
@@ -766,8 +788,6 @@ export default function IdeEditorPane() {
     return () => window.removeEventListener('keydown', onWindowKeyDownCapture, true)
   }, [
     scopeId,
-    treeCollapsed,
-    persistTreeCollapsed,
     effectiveActivePath,
     isVirtual,
     ideDiffMode,
@@ -903,7 +923,8 @@ export default function IdeEditorPane() {
 
   const startInlineCreate = (kind: WorkspaceEntryKind, parentDir: string) => {
     if (!scopeId) return
-    if (treeCollapsed) persistTreeCollapsed(false)
+    if (ideTreeCollapsed) setIdeTreeCollapsed(false)
+    if (ideSidebarTab !== 'files') setIdeSidebarTab('files')
     if (parentDir) {
       setIdeExpandedDirs((prev) => ({ ...prev, [parentDir]: true }))
       if (activeSessionId && !workspaceFilesByKey[`${scopeId}:${parentDir}`]) {
@@ -1256,11 +1277,11 @@ export default function IdeEditorPane() {
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto">
           <IconButton
             data-ide-toggle-tree-btn
-            label={`${treeCollapsed ? t('ide.showTree') : t('ide.hideTree')} ${formatBinding(bindingFor('ideToggleTree'))}`}
+            label={`${ideTreeCollapsed ? t('ide.showTree') : t('ide.hideTree')} ${formatBinding(bindingFor('ideToggleTree'))}`}
             size="sm"
-            onClick={() => persistTreeCollapsed(!treeCollapsed)}
+            onClick={() => setIdeTreeCollapsed(!ideTreeCollapsed)}
           >
-            {treeCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
+            {ideTreeCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
           </IconButton>
 
           {visibleOpenTabs.map((path) => {
@@ -1486,9 +1507,11 @@ export default function IdeEditorPane() {
 
       {/* Split Resizable FileTree + Editor */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {!treeCollapsed && (
+        {!ideTreeCollapsed && (
           <>
             <aside
+              ref={treeContainerRef}
+              tabIndex={-1}
               data-slot="ide-file-tree"
               data-hex-drop={activeSessionId && scopeId ? 'ide_tree' : undefined}
               data-hex-drop-blank="true"
@@ -1508,7 +1531,7 @@ export default function IdeEditorPane() {
                 })
               }}
               className={[
-                'relative flex shrink-0 flex-col bg-page p-2 transition-shadow',
+                'relative flex shrink-0 flex-col bg-page p-2 outline-none transition-shadow',
                 dragHoverState.active && dragHoverState.isBlankArea
                   ? 'ring-1 ring-inset ring-[var(--accent)]'
                   : '',
@@ -1523,12 +1546,12 @@ export default function IdeEditorPane() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={sidebarTab === 'files'}
+                  aria-selected={ideSidebarTab === 'files'}
                   data-ide-sidebar-tab="files"
-                  onClick={() => setSidebarTab('files')}
+                  onClick={() => setIdeSidebarTab('files')}
                   className={[
                     'hx-focus flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] text-[11px] font-medium transition-colors',
-                    sidebarTab === 'files'
+                    ideSidebarTab === 'files'
                       ? 'bg-surface text-ink shadow-[var(--shadow-xs)]'
                       : 'text-ink-3 hover:text-ink',
                   ].join(' ')}
@@ -1539,16 +1562,15 @@ export default function IdeEditorPane() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={sidebarTab === 'search'}
+                  aria-selected={ideSidebarTab === 'search'}
                   data-ide-sidebar-tab="search"
                   onClick={() => {
-                    setSidebarTab('search')
                     // N3: Auto-focus workspace search input when switching to Search tab by click.
                     requestIdeWorkspaceSearch()
                   }}
                   className={[
                     'hx-focus flex h-6 flex-1 cursor-pointer items-center justify-center gap-1 rounded-[5px] text-[11px] font-medium transition-colors',
-                    sidebarTab === 'search'
+                    ideSidebarTab === 'search'
                       ? 'bg-surface text-ink shadow-[var(--shadow-xs)]'
                       : 'text-ink-3 hover:text-ink',
                   ].join(' ')}
@@ -1559,7 +1581,7 @@ export default function IdeEditorPane() {
               </div>
 
               {/* Files Tab Body (kept mounted via CSS hidden to preserve tree state & DOM focus anchors) */}
-              <div className={sidebarTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+              <div className={ideSidebarTab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
               {/* Tree Top Toolbar (28px, 4 x 24px neutral IconButtons) */}
               <div
                 data-slot="ide-tree-toolbar"
@@ -1652,7 +1674,7 @@ export default function IdeEditorPane() {
               </div>
               </div>
 
-              {sidebarTab === 'search' && (
+              {ideSidebarTab === 'search' && (
                 <WorkspaceSearchPane
                   sessionId={activeSessionId}
                   scopeId={scopeId}
@@ -1686,13 +1708,13 @@ export default function IdeEditorPane() {
               onCommit={(r, startWidth) => {
                 if (r.collapsed) {
                   persistTreeWidth(startWidth)
-                  persistTreeCollapsed(true)
+                  setIdeTreeCollapsed(true)
                 } else {
                   persistTreeWidth(r.width)
                 }
               }}
               onDoubleClick={() => persistTreeWidth(IDE_TREE_DEFAULT_WIDTH)}
-              onToggle={() => persistTreeCollapsed(!treeCollapsed)}
+              onToggle={() => setIdeTreeCollapsed(!ideTreeCollapsed)}
             />
           </>
         )}

@@ -38,6 +38,10 @@ export interface IdeWorkspaceSlice {
   ideBucketsByScope: Record<string, IdeScopeBucket>
   ideExpandedDirs: Record<string, boolean>
   ideDiffMode: boolean
+  ideTreeCollapsed: boolean
+  ideSidebarTab: 'files' | 'search'
+  ideTreeFocusNonce: number
+  ideConsumedTreeFocusNonce: number
   ideSearchFocusNonce: number
   ideQuickOpenNonce: number
   ideGitStatusByScope: Record<string, GitWorkingStatus | null>
@@ -53,6 +57,10 @@ export interface IdeWorkspaceSlice {
   toggleIdeExpandedDir: (relDir: string) => boolean
   collapseAllIdeDirs: () => void
   setIdeDiffMode: (open: boolean) => void
+  setIdeTreeCollapsed: (collapsed: boolean) => void
+  setIdeSidebarTab: (tab: 'files' | 'search') => void
+  markIdeTreeFocusConsumed: (nonce: number) => void
+  toggleIdeFileTree: () => void
   requestIdeWorkspaceSearch: () => void
   requestIdeQuickOpen: () => void
   loadIdeGitStatus: (scopeId: WorkspaceScopeId) => Promise<GitWorkingStatus | null>
@@ -100,6 +108,34 @@ export type IdeWorkspaceSliceHost = W3Slice &
   }
 
 const isVirtualPath = (p: string): boolean => p.startsWith('attached/')
+
+export const IDE_TREE_COLLAPSED_KEY = 'hexagon.ide.treeCollapsed'
+
+export function readExplicitStoredIdeTreeCollapsed(): boolean | null {
+  try {
+    if (typeof localStorage === 'undefined') return null
+    const raw = localStorage.getItem(IDE_TREE_COLLAPSED_KEY)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return null
+  } catch {
+    return null
+  }
+}
+
+function readStoredIdeTreeCollapsed(fallback = false): boolean {
+  return readExplicitStoredIdeTreeCollapsed() ?? fallback
+}
+
+function writeStoredIdeTreeCollapsed(collapsed: boolean): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(IDE_TREE_COLLAPSED_KEY, String(collapsed))
+    }
+  } catch {
+    // Ignore storage quota or private-mode access errors.
+  }
+}
 
 function emptyBucket(): IdeScopeBucket {
   return {
@@ -250,6 +286,10 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
     ideBucketsByScope: {},
     ideExpandedDirs: {},
     ideDiffMode: false,
+    ideTreeCollapsed: readStoredIdeTreeCollapsed(false),
+    ideSidebarTab: 'files',
+    ideTreeFocusNonce: 0,
+    ideConsumedTreeFocusNonce: 0,
     ideSearchFocusNonce: 0,
     ideQuickOpenNonce: 0,
     ideGitStatusByScope: {},
@@ -332,6 +372,10 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
         ideBucketsByScope: {},
         ideExpandedDirs: {},
         ideDiffMode: false,
+        ideTreeCollapsed: readStoredIdeTreeCollapsed(false),
+        ideSidebarTab: 'files',
+        ideTreeFocusNonce: 0,
+        ideConsumedTreeFocusNonce: 0,
         ideGitStatusByScope: {},
         ideWorkingDiffByKey: {},
       } as Partial<T>),
@@ -394,8 +438,81 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
 
     setIdeDiffMode: (open) => set({ ideDiffMode: open } as Partial<T>),
 
-    requestIdeWorkspaceSearch: () =>
-      set((s) => ({ ideSearchFocusNonce: s.ideSearchFocusNonce + 1 }) as Partial<T>),
+    setIdeTreeCollapsed: (collapsed) => {
+      writeStoredIdeTreeCollapsed(collapsed)
+      set((s) => ({
+        ideTreeCollapsed: collapsed,
+        ...(collapsed ? { ideConsumedTreeFocusNonce: s.ideTreeFocusNonce } : {}),
+      }) as Partial<T>)
+    },
+
+    setIdeSidebarTab: (tab) =>
+      set((s) => ({
+        ideSidebarTab: tab,
+        ...(tab !== 'files' ? { ideConsumedTreeFocusNonce: s.ideTreeFocusNonce } : {}),
+      }) as Partial<T>),
+
+    markIdeTreeFocusConsumed: (nonce) =>
+      set((s) => {
+        const clamped = Math.min(nonce, s.ideTreeFocusNonce)
+        return clamped > s.ideConsumedTreeFocusNonce
+          ? ({ ideConsumedTreeFocusNonce: clamped } as Partial<T>)
+          : ({} as Partial<T>)
+      }),
+
+    toggleIdeFileTree: () => {
+      const s = get()
+      if (!resolveActiveWorkspaceScopeId(s)) return
+      const activeTab =
+        s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null
+      const isIdeOpen = s.sidecarOpen && activeTab?.kind === 'ide'
+
+      if (!isIdeOpen) {
+        s.openWorkbenchTab('ide')
+        writeStoredIdeTreeCollapsed(false)
+        set((cur) => ({
+          ideTreeCollapsed: false,
+          ideSidebarTab: 'files',
+          ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
+        }) as Partial<T>)
+        return
+      }
+
+      if (s.ideTreeCollapsed) {
+        writeStoredIdeTreeCollapsed(false)
+        set((cur) => ({
+          ideTreeCollapsed: false,
+          ideSidebarTab: 'files',
+          ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
+        }) as Partial<T>)
+        return
+      }
+
+      if (s.ideSidebarTab !== 'files') {
+        set((cur) => ({
+          ideTreeCollapsed: false,
+          ideSidebarTab: 'files',
+          ideTreeFocusNonce: cur.ideTreeFocusNonce + 1,
+        }) as Partial<T>)
+        return
+      }
+
+      writeStoredIdeTreeCollapsed(true)
+      set((cur) => ({
+        ideTreeCollapsed: true,
+        ideConsumedTreeFocusNonce: cur.ideTreeFocusNonce,
+      }) as Partial<T>)
+    },
+
+    requestIdeWorkspaceSearch: () => {
+      if (get().ideTreeCollapsed) writeStoredIdeTreeCollapsed(false)
+      set((s) => ({
+        ideSidebarTab: 'search',
+        ideTreeCollapsed: false,
+        ideConsumedTreeFocusNonce: s.ideTreeFocusNonce,
+        ideSearchFocusNonce: s.ideSearchFocusNonce + 1,
+      }) as Partial<T>)
+    },
 
     requestIdeQuickOpen: () =>
       set((s) => ({ ideQuickOpenNonce: s.ideQuickOpenNonce + 1 }) as Partial<T>),

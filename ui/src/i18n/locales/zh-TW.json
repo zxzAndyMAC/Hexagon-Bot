@@ -2360,6 +2360,8 @@
     "backLabel": "返回",
     "bannerAdoptProposal": "採納並切換",
     "bannerAgentProposalText": "{{member}} 建議：上下文較長，可開新對話繼續下一個任務",
+    "bannerCarryOverOffHint": "僅切換，不送出",
+    "bannerCarryOverToggle": "切換後繼續送出",
     "bannerCleanSlateText": "即將以徹底白板重開（本段不載入歷史與長期記憶）",
     "bannerCompactionMemberText": "{{member}} 上下文已壓縮 {{count}} 次",
     "bannerCompactionSingleText": "上下文已壓縮 {{count}} 次，建議開新對話保持專注",

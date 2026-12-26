@@ -4075,6 +4075,24 @@ useAppStore.subscribe((state, prev) => {
   } else if (nextScopeId !== prevScopeId) {
     state.syncIdeWorkspaceScope(nextScopeId)
   }
+  if (state.ideTreeFocusNonce > state.ideConsumedTreeFocusNonce) {
+    const prevTabKind =
+      (prev.workbenchTabs.find((tb) => tb.id === prev.activeWorkbenchTabId) ?? prev.workbenchTabs[0] ?? null)?.kind ??
+      null
+    const nextTabKind =
+      (state.workbenchTabs.find((tb) => tb.id === state.activeWorkbenchTabId) ?? state.workbenchTabs[0] ?? null)
+        ?.kind ?? null
+    const wasIdeOpen = prev.sidecarOpen && prevTabKind === 'ide'
+    const isIdeOpen = state.sidecarOpen && nextTabKind === 'ide'
+    if (
+      (prev.sidecarOpen && !state.sidecarOpen) ||
+      (wasIdeOpen && !isIdeOpen) ||
+      state.activeSessionId !== prev.activeSessionId ||
+      nextScopeId !== prevScopeId
+    ) {
+      state.markIdeTreeFocusConsumed(state.ideTreeFocusNonce)
+    }
+  }
 })
 
 export const useUiStore = useAppStore

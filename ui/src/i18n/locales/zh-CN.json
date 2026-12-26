@@ -2360,6 +2360,8 @@
     "backLabel": "返回",
     "bannerAdoptProposal": "采纳并切换",
     "bannerAgentProposalText": "{{member}} 建议：上下文较长，可换新会话继续下一任务",
+    "bannerCarryOverOffHint": "仅切换，不发送",
+    "bannerCarryOverToggle": "切换后继续发送",
     "bannerCleanSlateText": "即将以彻底白板重开（本段不加载历史与长期记忆）",
     "bannerCompactionMemberText": "{{member}} 上下文已压缩 {{count}} 次",
     "bannerCompactionSingleText": "上下文已压缩 {{count}} 次，建议开新会话保持专注",
