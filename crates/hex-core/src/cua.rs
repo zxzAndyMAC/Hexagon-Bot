@@ -354,6 +354,392 @@ impl ElementAnnotation {
     }
 }
 
+/// Only validated, immutable payloads may be inserted in the composer.
+macro_rules! web_drafts {
+    ($($draft:ty),+) => {$(
+        impl $draft {
+            pub const fn document_epoch(&self) -> u64 { self.document_epoch }
+            pub const fn valid_for(&self, current: u64) -> bool { self.document_epoch == current }
+            pub const fn trust(&self) -> ContentTrust { ContentTrust::UntrustedWebContent }
+            pub const fn requires_human_confirmation(&self) -> bool { true }
+            pub const fn auto_send_allowed(&self) -> bool { false }
+            pub const fn auto_authorize_allowed(&self) -> bool { false }
+        }
+    )+};
+}
+web_drafts!(
+    MultiElementAnnotationBundle,
+    CssDiffPatch,
+    BrushAnnotationLayer,
+    SparseCursorTrace
+);
+
+pub const MAX_SELECTED_ELEMENTS: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedElement {
+    pub document_epoch: u64,
+    pub annotation: ElementAnnotation,
+    pub source_hint: Option<String>,
+    pub attributes: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssDiffEntry {
+    pub ref_index: u8,
+    pub selector: String,
+    pub source_hint: Option<String>,
+    pub property: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssDiffPatch {
+    document_epoch: u64,
+    entries: Vec<CssDiffEntry>,
+}
+
+fn valid_ref(index: u8) -> bool {
+    (1..=MAX_SELECTED_ELEMENTS).contains(&index)
+}
+
+fn safe_css_value(value: &str) -> bool {
+    let mut depth = 0;
+    for (i, c) in value.char_indices() {
+        match c {
+            '(' => {
+                let name = value[..i]
+                    .split([' ', '(', ','])
+                    .next_back()
+                    .unwrap_or_default();
+                if !matches!(
+                    name,
+                    "rgb" | "rgba" | "hsl" | "hsla" | "calc" | "min" | "max" | "clamp"
+                ) {
+                    return false;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => depth -= 1,
+            ' ' | '.' | '-' | '+' | '%' | '#' | ',' | '*' => {}
+            c if c.is_ascii_alphanumeric() => {}
+            _ => return false,
+        }
+    }
+    depth == 0
+}
+
+impl CssDiffPatch {
+    pub fn new(
+        document_epoch: u64,
+        entries: Vec<CssDiffEntry>,
+        redactor: &crate::SecretRedactor,
+    ) -> Option<Self> {
+        for e in &entries {
+            if !valid_ref(e.ref_index)
+                || e.selector.trim().is_empty()
+                || !matches!(
+                    e.property.as_str(),
+                    "color"
+                        | "background-color"
+                        | "border-color"
+                        | "font-size"
+                        | "font-weight"
+                        | "line-height"
+                        | "width"
+                        | "height"
+                        | "display"
+                        | "opacity"
+                        | "padding"
+                        | "margin"
+                        | "gap"
+                        | "border-radius"
+                )
+                || !safe_css_value(&e.before)
+                || !safe_css_value(&e.after)
+                || [&e.selector, &e.before, &e.after]
+                    .into_iter()
+                    .chain(&e.source_hint)
+                    .any(|s| {
+                        s.len() > 256
+                            || s.chars().any(char::is_control)
+                            || redactor.inspect(s).is_err()
+                    })
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            document_epoch,
+            entries,
+        })
+    }
+
+    pub fn entries(&self) -> &[CssDiffEntry] {
+        &self.entries
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BrushKind {
+    Freehand,
+    Rectangle,
+    Arrow,
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrushStroke {
+    pub kind: BrushKind,
+    pub points: Vec<(u16, u16)>,
+    pub anchored_element_indices: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrushAnnotationLayer {
+    document_epoch: u64,
+    screenshot_ref: crate::ContentDigest,
+    strokes: Vec<BrushStroke>,
+}
+
+impl BrushAnnotationLayer {
+    pub fn new(
+        document_epoch: u64,
+        screenshot_ref: crate::ContentDigest,
+        strokes: Vec<BrushStroke>,
+        redactor: &crate::SecretRedactor,
+    ) -> Option<Self> {
+        if strokes.is_empty() {
+            return None;
+        }
+        for s in &strokes {
+            let n = s.points.len();
+            let shape = match &s.kind {
+                BrushKind::Freehand => n > 0,
+                BrushKind::Rectangle | BrushKind::Arrow => n == 2,
+                BrushKind::Text(text) => {
+                    n == 1 && !text.trim().is_empty() && redactor.inspect(text).is_ok()
+                }
+            };
+            let mut seen = [false; 9];
+            if !shape
+                || s.points.iter().any(|&(x, y)| x > 1000 || y > 1000)
+                || s.anchored_element_indices.is_empty()
+                || s.anchored_element_indices
+                    .iter()
+                    .any(|&i| !valid_ref(i) || std::mem::replace(&mut seen[usize::from(i)], true))
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            document_epoch,
+            screenshot_ref,
+            strokes,
+        })
+    }
+
+    pub fn screenshot_ref(&self) -> crate::ContentDigest {
+        self.screenshot_ref
+    }
+    pub fn strokes(&self) -> &[BrushStroke] {
+        &self.strokes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Move,
+    Click,
+    Hover,
+    Scroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorSample {
+    pub t_ms: u32,
+    pub x_permille: u16,
+    pub y_permille: u16,
+    pub kind: CursorKind,
+    pub target_ref_idx: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyframeReason {
+    Click,
+    ConsoleError,
+    NetworkError,
+    DomChange,
+    RouteChange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemanticKeyframe {
+    pub t_ms: u32,
+    pub reason: KeyframeReason,
+    pub asset_ref: crate::ContentDigest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparseCursorTrace {
+    document_epoch: u64,
+    samples: Box<[CursorSample]>,
+    frames: Box<[SemanticKeyframe]>,
+}
+
+const _: () = assert!(
+    size_of::<SparseCursorTrace>()
+        + 200 * size_of::<CursorSample>()
+        + 6 * size_of::<SemanticKeyframe>()
+        < 8192
+);
+
+impl SparseCursorTrace {
+    /// Times are relative to the start of the ten-second capture.
+    pub fn new(
+        document_epoch: u64,
+        samples: &[CursorSample],
+        frames: Vec<SemanticKeyframe>,
+    ) -> Option<Self> {
+        if !(3..=6).contains(&frames.len())
+            || frames.iter().any(|f| f.t_ms >= 10_000)
+            || frames.windows(2).any(|w| w[0].t_ms >= w[1].t_ms)
+            || samples.is_empty()
+            || samples.windows(2).any(|w| w[0].t_ms > w[1].t_ms)
+        {
+            return None;
+        }
+        let mut kept = Vec::new();
+        let mut next = 0;
+        for &s in samples {
+            if s.t_ms >= 10_000
+                || s.x_permille > 1000
+                || s.y_permille > 1000
+                || s.target_ref_idx.is_some_and(|i| !valid_ref(i))
+            {
+                return None;
+            }
+            if s.t_ms >= next {
+                next = s.t_ms + 50;
+                kept.push(s);
+            }
+        }
+        Some(Self {
+            document_epoch,
+            samples: kept.into(),
+            frames: frames.into(),
+        })
+    }
+
+    pub fn samples(&self) -> &[CursorSample] {
+        &self.samples
+    }
+    pub fn frames(&self) -> &[SemanticKeyframe] {
+        &self.frames
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiElementAnnotationBundle {
+    document_epoch: u64,
+    elements: Vec<SelectedElement>,
+    css_diffs: Option<CssDiffPatch>,
+    brush: Option<BrushAnnotationLayer>,
+    trace: Option<SparseCursorTrace>,
+}
+
+impl MultiElementAnnotationBundle {
+    pub fn new(
+        document_epoch: u64,
+        elements: Vec<SelectedElement>,
+        css_diffs: Option<CssDiffPatch>,
+        brush: Option<BrushAnnotationLayer>,
+        trace: Option<SparseCursorTrace>,
+        redactor: &crate::SecretRedactor,
+    ) -> Option<Self> {
+        if elements.is_empty() || elements.len() > usize::from(MAX_SELECTED_ELEMENTS) {
+            return None;
+        }
+        for e in &elements {
+            let a = &e.annotation;
+            if e.document_epoch != document_epoch
+                || a.css_selector.trim().is_empty()
+                || [
+                    &a.url,
+                    &a.css_selector,
+                    &a.dom_snippet,
+                    &a.cropped_png_ref,
+                    &a.user_note,
+                ]
+                .into_iter()
+                .chain(&a.fallback_locator)
+                .chain(&e.source_hint)
+                .chain(e.attributes.iter().flat_map(|(k, v)| [k, v]))
+                .any(|s| redactor.inspect(s).is_err())
+            {
+                return None;
+            }
+        }
+        let bundle = Self {
+            document_epoch,
+            elements,
+            css_diffs,
+            brush,
+            trace,
+        };
+        if let Some(p) = &bundle.css_diffs {
+            if !p.valid_for(document_epoch) {
+                return None;
+            }
+            for diff in p.entries() {
+                if bundle.element(diff.ref_index)?.annotation.css_selector != diff.selector {
+                    return None;
+                }
+            }
+        }
+        if let Some(layer) = &bundle.brush {
+            if !layer.valid_for(document_epoch) {
+                return None;
+            }
+            for &i in layer
+                .strokes()
+                .iter()
+                .flat_map(|s| &s.anchored_element_indices)
+            {
+                bundle.element(i)?;
+            }
+        }
+        if let Some(t) = &bundle.trace {
+            if !t.valid_for(document_epoch) {
+                return None;
+            }
+            for i in t.samples().iter().filter_map(|s| s.target_ref_idx) {
+                bundle.element(i)?;
+            }
+        }
+        Some(bundle)
+    }
+
+    /// References are one-based and remain stable for the lifetime of the bundle.
+    pub fn element(&self, index: u8) -> Option<&SelectedElement> {
+        self.elements.get(usize::from(index.checked_sub(1)?))
+    }
+
+    pub fn elements(&self) -> &[SelectedElement] {
+        &self.elements
+    }
+    pub fn css_diffs(&self) -> Option<&CssDiffPatch> {
+        self.css_diffs.as_ref()
+    }
+    pub fn brush(&self) -> Option<&BrushAnnotationLayer> {
+        self.brush.as_ref()
+    }
+    pub fn trace(&self) -> Option<&SparseCursorTrace> {
+        self.trace.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
