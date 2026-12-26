@@ -1,6 +1,6 @@
 // V38-UI-GIT-SEARCH Quick Open Modal (⌘P / Ctrl+P) — D37 neutral fuzzy file jump (0 native <select>).
 // Renders ranked basename + muted relative directory with strictly bounds-checked UTF-16 TextHighlightRange spans.
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Search } from 'lucide-react'
 import type { SessionId, TextHighlightRange, WorkspaceScopeId } from '@hexagon/protocol-ts'
@@ -36,7 +36,23 @@ export interface QuickOpenModalProps {
   onOpenChange: (open: boolean) => void
   sessionId: SessionId | null
   scopeId: WorkspaceScopeId | null
-  onFileOpened?: () => void
+  onFileOpened?: (relPath: string) => void
+}
+
+function QuickOpenContentUnmountSentinel({ onUnmount }: { onUnmount: () => void }) {
+  const onUnmountRef = useRef(onUnmount)
+
+  useLayoutEffect(() => {
+    onUnmountRef.current = onUnmount
+  })
+
+  useEffect(() => {
+    return () => {
+      onUnmountRef.current()
+    }
+  }, [])
+
+  return null
 }
 
 function QuickOpenModalBody({
@@ -45,14 +61,12 @@ function QuickOpenModalBody({
   onClose,
   onDidSelectFile,
   onResetSelectFile,
-  onFileOpened,
 }: {
   sessionId: SessionId | null
   scopeId: WorkspaceScopeId | null
   onClose: () => void
-  onDidSelectFile: () => void
+  onDidSelectFile: (relPath: string) => void
   onResetSelectFile: () => void
-  onFileOpened?: () => void
 }) {
   const { t } = useTranslation()
   const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
@@ -93,13 +107,18 @@ function QuickOpenModalBody({
     onResetSelectFile()
     const prevDiffMode = useAppStore.getState().ideDiffMode
     try {
-      // R2-B2: Exit Diff mode, await file open, and only close + focus editor on success.
+      // R2-B2 + INV-D83-05: Exit Diff mode, await file open, and defer focus handoff until
+      // DialogContent releases FocusScope & #root[aria-hidden] (never synchronously while open).
       setIdeDiffMode(false)
-      const opened = await openWorkspaceFile(sessionId, scopeId, relPath)
+      let opened = false
+      try {
+        opened = await openWorkspaceFile(sessionId, scopeId, relPath)
+      } catch {
+        opened = false
+      }
       if (opened) {
-        onDidSelectFile()
+        onDidSelectFile(relPath)
         onClose()
-        onFileOpened?.()
       } else {
         if (prevDiffMode) setIdeDiffMode(true)
         onResetSelectFile()
@@ -218,11 +237,29 @@ function QuickOpenModalBody({
 
 export function QuickOpenModal({ open, onOpenChange, sessionId, scopeId, onFileOpened }: QuickOpenModalProps) {
   const { t } = useTranslation()
-  const didSelectFileRef = useRef(false)
+  const selectedPathRef = useRef<string | null>(null)
+  const suppressCloseAutoFocusRef = useRef(false)
+  const openRef = useRef(open)
+  const onFileOpenedRef = useRef(onFileOpened)
+
+  useLayoutEffect(() => {
+    openRef.current = open
+    onFileOpenedRef.current = onFileOpened
+  })
 
   useEffect(() => {
-    if (open) didSelectFileRef.current = false
+    if (open) {
+      selectedPathRef.current = null
+      suppressCloseAutoFocusRef.current = false
+    }
   }, [open])
+
+  const flushSelectedPath = useCallback(() => {
+    const path = selectedPathRef.current
+    if (path === null) return
+    selectedPathRef.current = null
+    onFileOpenedRef.current?.(path)
+  }, [])
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -230,12 +267,16 @@ export function QuickOpenModal({ open, onOpenChange, sessionId, scopeId, onFileO
         data-slot="quick-open-modal"
         className="w-[min(560px,calc(100vw-32px))] gap-0 overflow-hidden p-0"
         onCloseAutoFocus={(e) => {
-          if (didSelectFileRef.current) {
-            didSelectFileRef.current = false
+          if (suppressCloseAutoFocusRef.current || selectedPathRef.current !== null) {
+            e.preventDefault()
+            suppressCloseAutoFocusRef.current = false
+            flushSelectedPath()
+          } else if (openRef.current) {
             e.preventDefault()
           }
         }}
       >
+        <QuickOpenContentUnmountSentinel onUnmount={flushSelectedPath} />
         <DialogTitle className="sr-only">{t('ide.quickOpenTitle')}</DialogTitle>
         <DialogDescription className="sr-only">{t('ide.quickOpenPlaceholder')}</DialogDescription>
         {open && (
@@ -243,13 +284,14 @@ export function QuickOpenModal({ open, onOpenChange, sessionId, scopeId, onFileO
             sessionId={sessionId}
             scopeId={scopeId}
             onClose={() => onOpenChange(false)}
-            onDidSelectFile={() => {
-              didSelectFileRef.current = true
+            onDidSelectFile={(relPath) => {
+              selectedPathRef.current = relPath
+              suppressCloseAutoFocusRef.current = true
             }}
             onResetSelectFile={() => {
-              didSelectFileRef.current = false
+              selectedPathRef.current = null
+              suppressCloseAutoFocusRef.current = false
             }}
-            onFileOpened={onFileOpened}
           />
         )}
       </DialogContent>

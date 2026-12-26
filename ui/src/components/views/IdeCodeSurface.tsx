@@ -11,10 +11,11 @@ export type { Cm6SelectionSnippet, Cm6SurfaceHandle } from './ide/Cm6CodeSurface
 export interface IdeCodeSurfaceProps
   extends Omit<Cm6CodeSurfaceProps, 'wordWrap'> {
   wordWrap?: boolean
+  onViewReady?: (stateKey: string) => void
 }
 
 export const IdeCodeSurface = forwardRef<Cm6SurfaceHandle, IdeCodeSurfaceProps>(
-  function IdeCodeSurface({ wordWrap = false, ...rest }, ref) {
+  function IdeCodeSurface({ wordWrap = false, onViewReady, ...rest }, ref) {
     const { t } = useTranslation()
     return (
       <Suspense
@@ -28,7 +29,7 @@ export const IdeCodeSurface = forwardRef<Cm6SurfaceHandle, IdeCodeSurfaceProps>(
           </div>
         }
       >
-        <LazyCm6CodeSurface ref={ref} wordWrap={wordWrap} {...rest} />
+        <LazyCm6CodeSurface ref={ref} wordWrap={wordWrap} onViewReady={onViewReady} {...rest} />
       </Suspense>
     )
   },
