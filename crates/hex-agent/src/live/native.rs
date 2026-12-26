@@ -16,7 +16,9 @@ use std::{
 };
 mod claude_stream;
 mod codex_app_server;
+pub mod devin_acp;
 mod gemini;
+pub mod opencode_acp;
 mod prepare;
 mod process;
 pub mod session;
@@ -31,6 +33,7 @@ enum Engine {
     Claude,
     Gemini,
     Agy,
+    OpenCode,
     #[cfg(test)]
     Fixture(&'static str),
 }
@@ -104,7 +107,7 @@ impl Installation {
         Ok(match self.engine {
             Engine::Codex => DraftSource::Codex,
             Engine::Agy => DraftSource::Agy,
-            Engine::Claude | Engine::Gemini => return Err(Denied),
+            Engine::Claude | Engine::Gemini | Engine::OpenCode => return Err(Denied),
             #[cfg(test)]
             Engine::Fixture(_) => DraftSource::Fixture,
         })
@@ -126,6 +129,9 @@ impl Installation {
     }
     pub fn agy() -> Result<Self> {
         Self::pin(Engine::Agy)
+    }
+    pub fn opencode() -> Result<Self> {
+        Self::pin(Engine::OpenCode)
     }
     /// Bind a daemon-verified executable inside the controlled trust roots.
     /// `engine` must be `"codex"`, `"claude"`, `"gemini"`, or `"agy"`.
@@ -175,6 +181,7 @@ impl Installation {
             "claude" => Engine::Claude,
             "gemini" => Engine::Gemini,
             "agy" => Engine::Agy,
+            "opencode" => Engine::OpenCode,
             _ => return Err(Denied),
         };
         let node_ref = verified_node.as_ref().map(|(p, h)| (p.as_path(), *h));
@@ -204,6 +211,7 @@ impl Installation {
             Engine::Claude => "claude",
             Engine::Gemini => "gemini",
             Engine::Agy => "agy",
+            Engine::OpenCode => "opencode",
             #[cfg(test)]
             Engine::Fixture(_) => "/bin/sh",
         };
@@ -228,6 +236,7 @@ impl Installation {
                             .and_then(|v| v.to_str())
                             .is_some_and(valid_version)
                 }
+                Engine::OpenCode => path.starts_with(home.join(".opencode/bin")),
                 _ => false,
             };
             if !allowed {
@@ -239,7 +248,7 @@ impl Installation {
         if !meta.is_file() || meta.mode() & 0o022 != 0 {
             return Err(Denied);
         }
-        if matches!(engine, Engine::Claude | Engine::Gemini) {
+        if matches!(engine, Engine::Claude | Engine::Gemini | Engine::OpenCode) {
             check_launcher(&mut file, meta.mode())?;
         }
         Ok(Self {
@@ -256,7 +265,7 @@ impl Installation {
     }
     pub fn with_acp_model(mut self, model: impl Into<String>) -> Result<Self> {
         let model = model.into();
-        if self.engine != Engine::Agy
+        if !matches!(self.engine, Engine::Agy | Engine::OpenCode)
             || !valid_id(&model)
             || SecretRedactor::new().inspect(&model).is_err()
         {
@@ -397,6 +406,8 @@ impl Installation {
         let mut policy = None;
         if binding.protocol == CodexAppServer {
             codex_app_server::configure(&mut cmd, &self.selection);
+        } else if binding.protocol == OpenCodeAcp {
+            opencode_acp::configure(&mut cmd, binding)?;
         } else {
             if binding.protocol == ClaudeStream {
                 claude_stream::configure(
@@ -471,6 +482,9 @@ impl Installation {
                     "--log-file",
                     "/dev/null",
                 ]);
+            }
+            (Engine::OpenCode, None, SessionPermissionMode::ReadOnlyPlan) => {
+                cmd.args(["acp", "--cwd"]).arg(cwd).arg("--print-logs");
             }
             #[cfg(test)]
             (

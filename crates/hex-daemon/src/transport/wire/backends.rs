@@ -191,7 +191,7 @@ fn status(
         inspected_at_ms: ts,
     };
     let ui_status = derive_backend_ui_status(&orthogonal, None, false, None);
-    AgentBackendStatus {
+    let mut backend = AgentBackendStatus {
         backend_id: id,
         host_id: ExecutionHostId::local(),
         display_name: if demo {
@@ -237,7 +237,9 @@ fn status(
         steer_capability: SteerCapability::default(),
         dispatch_readiness: None,
         execution_readiness: None,
-    }
+    };
+    apply_driver_support_projection(&mut backend);
+    backend
 }
 impl Drop for DiscoveryCache {
     fn drop(&mut self) {
@@ -312,17 +314,69 @@ fn project_descriptors(report: &probe::ProbeReport) -> (Vec<String>, Vec<ModelDe
     (ids, descriptors)
 }
 
-const OPENCODE_DRIVER_PLANNED_DETAIL: &str = "Native execution driver not yet enabled (planned)";
-
 fn apply_driver_support_projection(b: &mut AgentBackendStatus) {
-    if b.display_name == Agent::OpenCode.binary() {
-        b.orthogonal.protocol = ProtocolState::Incompatible {
-            detail: OPENCODE_DRIVER_PLANNED_DETAIL.into(),
-        };
+    if b.display_name.starts_with("Offline demo · ") {
+        b.execution_readiness = Some(BackendExecutionReadiness::Ready);
+        return;
+    }
+    if b.display_name == Agent::Devin.binary() {
+        let missing = matches!(b.orthogonal.installation, InstallationState::Missing);
+        if !missing {
+            b.orthogonal.protocol = ProtocolState::Incompatible {
+                detail: hex_agent::live::devin_acp::DEVIN_UNSUPPORTED_REASON.into(),
+            };
+        }
         b.capabilities.streaming = false;
         b.capabilities.cancel_inflight = false;
         b.ui_status = derive_backend_ui_status(&b.orthogonal, None, false, None);
+        b.execution_readiness = Some(if missing {
+            BackendExecutionReadiness::InstallRequired
+        } else {
+            BackendExecutionReadiness::UnsupportedUpstream {
+                reason: hex_agent::live::devin_acp::DEVIN_UNSUPPORTED_REASON.into(),
+            }
+        });
+        return;
     }
+    if b.kind == BackendKind::DirectLlm {
+        b.execution_readiness = Some(match b.orthogonal.auth {
+            AuthState::Authenticated | AuthState::NotRequired => BackendExecutionReadiness::Ready,
+            _ => BackendExecutionReadiness::AuthRequired {
+                login_hint: "Configure provider API key in Settings".into(),
+            },
+        });
+        return;
+    }
+    let agent = AGENTS.into_iter().find(|a| a.binary() == b.display_name);
+    let readiness = match &b.orthogonal.installation {
+        InstallationState::Missing
+        | InstallationState::Blocked { .. }
+        | InstallationState::Ambiguous {
+            pinned_path: None, ..
+        } => BackendExecutionReadiness::InstallRequired,
+        InstallationState::Ambiguous {
+            pinned_path: Some(_),
+            ..
+        }
+        | InstallationState::Available { .. } => {
+            if let ProtocolState::Incompatible { detail } = &b.orthogonal.protocol {
+                BackendExecutionReadiness::UnsupportedUpstream {
+                    reason: detail.clone(),
+                }
+            } else if matches!(
+                b.orthogonal.auth,
+                AuthState::SignedOut | AuthState::Expired | AuthState::Unknown
+            ) {
+                let hint = agent.map_or("Authenticate backend", platform::login_hint);
+                BackendExecutionReadiness::AuthRequired {
+                    login_hint: hint.into(),
+                }
+            } else {
+                BackendExecutionReadiness::Ready
+            }
+        }
+    };
+    b.execution_readiness = Some(readiness);
 }
 
 fn should_retain_tier2_route_on_transient_unknown(
@@ -370,7 +424,7 @@ fn build_dynamic_native_route(
     let agent = agent_ref.agent();
     if !matches!(
         agent,
-        Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy
+        Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy | Agent::OpenCode
     ) || !agent_ref.in_controlled_root()
         || agent_ref.trust_tier() == TrustTier::UserLocalUnsigned
         || report.auth != platform::Auth::Authenticated
@@ -381,7 +435,7 @@ fn build_dynamic_native_route(
     let uuid = uuid::Uuid::try_parse(id.as_str()).ok()?;
     let pin = agent_ref.pin();
     let evidence = live.clone();
-    let expected_protocol = if agent == Agent::Agy {
+    let expected_protocol = if matches!(agent, Agent::Agy | Agent::OpenCode) {
         hex_core::ProtocolAxis::Acp
     } else {
         hex_core::ProtocolAxis::Cli
@@ -876,7 +930,7 @@ impl Kernel {
             apply_driver_support_projection(b);
             use BackendDispatchReadiness as D;
             use BackendUiPrimaryState as U;
-            b.dispatch_readiness = Some(if b.display_name == Agent::OpenCode.binary() {
+            b.dispatch_readiness = Some(if b.display_name == Agent::Devin.binary() {
                 D::NotInstalled
             } else {
                 match b.ui_status.primary {
@@ -1276,15 +1330,16 @@ impl Kernel {
                     run_ref_id: plan_id,
                 }
             }
+            GuideAction::StartPtyLogin if a == Agent::Devin => {
+                return Err(Error::Public(
+                    ErrorCode::Unsupported,
+                    hex_agent::live::devin_acp::DEVIN_UNSUPPORTED_REASON,
+                ));
+            }
             GuideAction::StartPtyLogin
                 if matches!(
                     a,
-                    Agent::Codex
-                        | Agent::Claude
-                        | Agent::OpenCode
-                        | Agent::Devin
-                        | Agent::Agy
-                        | Agent::Gemini
+                    Agent::Codex | Agent::Claude | Agent::OpenCode | Agent::Agy | Agent::Gemini
                 ) =>
             {
                 let profile = match self.profile(runtime, &known) {

@@ -342,7 +342,7 @@ fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeRepo
         Agent::Claude => ("auth status --json", Cli, "default sonnet opus haiku"),
         Agent::Agy => ("models", Acp, ""),
         Agent::Gemini => ("", Cli, "default gemini-2.5-pro gemini-2.5-flash"),
-        Agent::OpenCode => ("auth list", Acp, ""),
+        Agent::OpenCode => ("auth list", Acp, "default"),
         Agent::Devin => return rep,
     };
     let timeout = if agent.agent() == Agent::Agy {
@@ -403,7 +403,7 @@ fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeRepo
                 .map(|id| model_probe::claude(id))
                 .collect()
         }
-        Agent::Gemini => {
+        Agent::Gemini | Agent::OpenCode => {
             rep.model_catalog = rep
                 .available_models
                 .iter()
