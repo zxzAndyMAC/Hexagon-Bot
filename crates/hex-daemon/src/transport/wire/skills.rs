@@ -11,8 +11,157 @@ struct Binding {
     id: String,
     scope: SkillScope,
     binding: SkillBindingSummary,
+    // Legacy records lack hook provenance and must remain pinned until rebound.
+    #[serde(default)]
+    had_lifecycle_hook: Option<bool>,
+    #[serde(default)]
+    created: bool,
 }
 record!(Binding, String, id);
+
+impl Binding {
+    fn accepts(&self, digest: &Sha256Hex, has_hook: bool) -> bool {
+        self.binding.content_digest == *digest
+            || (matches!(self.scope, SkillScope::Workspace { .. })
+                && !self.created
+                && !has_hook
+                && self.had_lifecycle_hook == Some(false))
+    }
+}
+
+const MAX_TURN_SKILLS_BYTES: usize = 16 * 1024;
+pub(super) struct ResolvedTurnSkill {
+    pub name: String,
+    pub digest: hex_core::ContentDigest,
+    pub markdown: String,
+}
+
+pub(super) fn resolve_bound_skills_for_turn(
+    db: &Connection,
+    session: &SessionSummary,
+    bot: &Bot,
+    root: Option<&w3_work::files::Root>,
+) -> Result<Vec<ResolvedTurnSkill>> {
+    let scope = session.workspace.scope_id();
+    let generation = scope.map(|id| workspace::generation(db, id)).transpose()?;
+    let mut skills = Vec::new();
+    let mut bytes = "## Active Skills\n".len();
+    let mut q = db.prepare_cached("SELECT body FROM wire_records WHERE kind='Binding'
+        AND json_extract(body,'$.binding.target.bot_id')=?1 AND json_extract(body,'$.binding.enabled')=1")?;
+    let mut rows = q.query([bot.bot_id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let entry: Binding = decode(row.get(0)?)?;
+        let name = &entry.binding.skill_name;
+        if entry.id != key(scope, generation.as_deref(), Some(&bot.bot_id), name)?
+            || !w3_bots::skill_enabled(bot, name, entry.binding.enabled)?
+        {
+            continue;
+        }
+        workspace::check(db, session)?;
+        let (digest, body) = entry.resolve(db, session, bot, generation.as_deref(), root)?;
+        let markdown = format!("### {name}\n{body}");
+        bytes += markdown.len() + if skills.is_empty() { 0 } else { 2 };
+        if bytes > MAX_TURN_SKILLS_BYTES {
+            return Err(Error::Public(
+                ErrorCode::QuotaExhausted,
+                "Bound skills exceed 16 KiB. Shorten or unbind a skill before retrying.",
+            ));
+        }
+        skills.push(ResolvedTurnSkill {
+            name: name.clone(),
+            digest,
+            markdown,
+        });
+    }
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(skills)
+}
+
+impl Binding {
+    fn resolve(
+        &self,
+        db: &Connection,
+        session: &SessionSummary,
+        bot: &Bot,
+        generation: Option<&str>,
+        root: Option<&w3_work::files::Root>,
+    ) -> Result<(hex_core::ContentDigest, String)> {
+        use rusqlite::OptionalExtension;
+        let name = &self.binding.skill_name;
+        let source_generation = match &self.scope {
+            SkillScope::Workspace { workspace_scope_id } => {
+                require(session.workspace.scope_id() == Some(workspace_scope_id))?;
+                generation
+            }
+            SkillScope::Bot { bot_id } => {
+                require(*bot_id == bot.bot_id)?;
+                None
+            }
+            SkillScope::Global => None,
+        };
+        let id =
+            hex_core::sha256(json(&(name, &self.scope, source_generation))?.as_bytes()).to_hex();
+        let created: Option<String> = db.query_row(
+            "SELECT json_extract(body,'$.body') FROM wire_records WHERE kind='CreatedSkill' AND id=?",
+            [id], |r| r.get(0)).optional()?;
+        if let Some(body) = created {
+            let digest = hex_core::sha256(body.as_bytes());
+            require(
+                (self.created || self.had_lifecycle_hook.is_none())
+                    && digest.to_hex() == self.binding.content_digest.as_str(),
+            )?;
+            hex_core::SecretRedactor::new()
+                .inspect_workspace_source(&body)
+                .map_err(|_| Error::Denied)?;
+            return Ok((digest, body));
+        }
+        require(!self.created)?;
+        let SkillScope::Workspace {
+            workspace_scope_id: scope,
+        } = &self.scope
+        else {
+            return Err(Error::Denied);
+        };
+        let (_, raw) = scope.as_str().split_once('-').ok_or(Error::Denied)?;
+        let layer = h::SkillScope::Workspace(hex_core::WorkspaceScopeId::from_digest(
+            raw.parse().map_err(|_| Error::Denied)?,
+        ));
+        let rel = format!(".hexagon/skills/{name}/SKILL.md");
+        let mut selected = None;
+        let mut found_root = root.is_none();
+        for picked in workspace::persisted_roots(db, scope)? {
+            if let Some(root) = root {
+                require(root.scope == *scope && root.generation == picked.generation)?;
+            }
+            let work = w3_work::files::Root::from_verified(
+                session.session_id.clone(),
+                scope.clone(),
+                picked.generation,
+                picked.directory,
+                picked.canonical_path,
+            )?;
+            work.check(db)?;
+            let fd = work.dir(None)?;
+            let shield = workspace_policy::load_shield_at_dir(&fd);
+            let data = crate::skills::read_workspace_skill(&fd, work.path(), &rel, &shield)
+                .map_err(|_| Error::Denied)?;
+            let (summary, body) = crate::skills::parse(&data, layer).map_err(|_| Error::Denied)?;
+            let digest = summary.manifest.content_digest();
+            if summary.manifest.name() != name
+                || !self.accepts(&digest.to_hex().into(), summary.hook.is_some())
+                || selected.as_ref().is_some_and(|(d, _)| *d != digest)
+            {
+                return Err(Error::Denied);
+            }
+            found_root |= root.is_some_and(|r| r.directory == work.directory);
+            selected = Some((digest, body));
+        }
+        if !found_root {
+            return Err(Error::Denied);
+        }
+        selected.ok_or(Error::Denied)
+    }
+}
 
 fn key(
     scope: Option<&WorkspaceScopeId>,
@@ -170,6 +319,20 @@ fn current(db: &Connection, owner: &Owner, bot: Option<&BotId>) -> Result<()> {
     }
     Ok(())
 }
+fn mount_workspace(
+    catalog: &mut Catalog<'_>,
+    w: hex_core::WorkspaceScopeId,
+    path: &std::path::Path,
+) -> Result<()> {
+    let fd = crate::scm::open_dir_nofollow(path)?;
+    let shield = workspace_policy::load_shield_at_dir(&fd);
+    catalog.mount_filtered(
+        h::SkillScope::Workspace(w),
+        &path.join(".hexagon/skills"),
+        Some(shield),
+    )
+}
+
 impl Kernel {
     fn skill_view<'a>(
         &'a self,
@@ -210,20 +373,23 @@ impl Kernel {
                 Ok(())
             };
             add(h::SkillScope::Global, root.join("skills"))?;
+            if let Some(b) = context.target_bot {
+                add(
+                    h::SkillScope::Bot(b),
+                    root.join("bots").join(b.to_string()).join("skills"),
+                )?;
+            }
             if let Some(w) = context.workspace_scope_id {
                 picks = self.skill_paths(&owner)?;
                 if picks.is_empty() {
                     return Err(Error::Denied);
                 }
                 for path in &picks {
-                    add(h::SkillScope::Workspace(w), path.join(".hexagon/skills"))?;
+                    let root = path.join(".hexagon/skills");
+                    if root.try_exists()? {
+                        mount_workspace(&mut catalog, w, path)?;
+                    }
                 }
-            }
-            if let Some(b) = context.target_bot {
-                add(
-                    h::SkillScope::Bot(b),
-                    root.join("bots").join(b.to_string()).join("skills"),
-                )?;
             }
         }
         Ok(View {
@@ -286,9 +452,7 @@ impl Kernel {
                 for path in &paths {
                     let root = path.join(".hexagon/skills");
                     if root.try_exists()? {
-                        local
-                            .catalog
-                            .mount_pick(h::SkillScope::Workspace(w), &root)?;
+                        mount_workspace(&mut local.catalog, w, path)?;
                     }
                 }
                 manifests.extend(local.discover()?);
@@ -299,6 +463,7 @@ impl Kernel {
             }
         }
         let mut bindings = Vec::new();
+        let mut changes = Vec::new();
         if let Some(id) = view.bot.clone() {
             let bot = self.store.db.call(move |db| Bot::get(db, &id))?;
             let keys = manifests
@@ -310,13 +475,33 @@ impl Kernel {
                     .filter_map(|k| Binding::find(db, k).transpose())
                     .collect::<Result<Vec<_>>>()
             })?;
-            for entry in saved {
-                let mut b = entry.binding;
-                b.enabled &= manifests.iter().any(|m| {
-                    m.scope == entry.scope
-                        && m.name == b.skill_name
-                        && m.content_digest == b.content_digest
-                });
+            for mut entry in saved {
+                let manifest = manifests
+                    .iter()
+                    .find(|m| m.scope == entry.scope && m.name == entry.binding.skill_name);
+                let mut b = entry.binding.clone();
+                if let Some(m) = manifest {
+                    let hook = m.lifecycle_hook.is_some();
+                    if !entry.accepts(&m.content_digest, hook) {
+                        b.enabled = false;
+                        if entry.binding.enabled {
+                            let old = json(&entry)?;
+                            entry.binding.enabled = false;
+                            changes.push((old, entry));
+                        }
+                    } else {
+                        b.content_digest = m.content_digest.clone();
+                        // Recover legacy hook provenance only from the originally approved bytes.
+                        if entry.had_lifecycle_hook.is_none() {
+                            let old = json(&entry)?;
+                            entry.had_lifecycle_hook = Some(hook);
+                            entry.created = view.created.contains(m);
+                            changes.push((old, entry));
+                        }
+                    }
+                } else {
+                    b.enabled = false;
+                }
                 b.enabled = w3_bots::skill_enabled(&bot, &b.skill_name, b.enabled)?;
                 if b.enabled && view.apply(&b).is_err() {
                     b.enabled = false;
@@ -331,7 +516,11 @@ impl Kernel {
             require(self.skill_paths(owner)? == *paths)?;
         }
         let View { owner, bot, .. } = view;
-        self.store.db.call(move |db| {
+        self.store.db.write(move |db| {
+            for (old, entry) in changes {
+                require(json(&Binding::get(db, &entry.id)?)? == old)?;
+                entry.save(db)?;
+            }
             for (picked, _) in checked {
                 current(db, &picked, None)?;
             }
@@ -364,15 +553,16 @@ impl Kernel {
         let k = id.clone();
         let prior = self.store.db.call(move |db| Binding::find(db, &k))?;
         let entry = if let Some(content_digest) = digest {
-            let scope = view
+            let manifest = view
                 .discover()?
                 .into_iter()
                 .find(|m| m.name == name && m.content_digest == content_digest)
-                .ok_or(Error::Denied)?
-                .scope;
+                .ok_or(Error::Denied)?;
             Binding {
                 id,
-                scope,
+                created: view.created.contains(&manifest),
+                had_lifecycle_hook: Some(manifest.lifecycle_hook.is_some()),
+                scope: manifest.scope,
                 binding: SkillBindingSummary {
                     target: SkillBindingTarget::Bot {
                         bot_id: bot.clone(),
@@ -389,6 +579,8 @@ impl Kernel {
             Binding {
                 id,
                 scope: prior.as_ref().ok_or(Error::Denied)?.scope.clone(),
+                had_lifecycle_hook: prior.as_ref().and_then(|b| b.had_lifecycle_hook),
+                created: prior.as_ref().is_some_and(|b| b.created),
                 binding: old,
             }
         };

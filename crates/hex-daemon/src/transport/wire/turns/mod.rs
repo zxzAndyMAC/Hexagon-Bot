@@ -574,6 +574,88 @@ pub(super) fn active_all(db: &Connection) -> Result<Vec<(SessionId, TurnSummary)
         .map(|a| (a.session_id, a.summary))
         .collect())
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeTurnActivity {
+    Idle,
+    PausedOrReadOnly,
+    ActivelyMutating,
+}
+
+impl ScopeTurnActivity {
+    pub(super) fn check(self, require_idle: bool) -> Result<()> {
+        match self {
+            Self::Idle => Ok(()),
+            _ if require_idle => Err(Error::Public(
+                ErrorCode::Conflict,
+                "Git operation blocked by an active turn. Resolve or stop the turn first.",
+            )),
+            Self::PausedOrReadOnly => Ok(()),
+            Self::ActivelyMutating => Err(Error::Public(
+                ErrorCode::Conflict,
+                "Workspace busy. Wait for the bot to pause or finish before retrying.",
+            )),
+        }
+    }
+}
+
+pub(super) fn scope_activity(db: &Connection, sc: &WorkspaceScopeId) -> Result<ScopeTurnActivity> {
+    use ScopeTurnActivity::*;
+    // Never infer a safe pause from the absence of a wire record or from an old ticket.
+    let barrier = "SELECT EXISTS(SELECT 1 FROM sessions s WHERE s.workspace_scope_id=?1 AND (
+        EXISTS(SELECT 1 FROM cleanup_barriers WHERE session_id=s.id)
+        OR EXISTS(SELECT 1 FROM turns t WHERE t.session_id=s.id AND (
+            EXISTS(SELECT 1 FROM effects WHERE turn_id=t.id AND status='OutcomeUnknown')
+            OR (t.status='running' AND NOT EXISTS(
+                SELECT 1 FROM wire_records a WHERE a.kind='Active'
+                AND replace(a.id,'-','')=lower(hex(t.id))
+                AND replace(json_extract(a.body,'$.session_id'),'-','')=lower(hex(s.id))))))))";
+    if db.query_row(barrier, [sc.as_str()], |r| r.get::<_, bool>(0))? {
+        return Ok(ActivelyMutating);
+    }
+    let active = active_all(db)?;
+    let mut state = Idle;
+    for session in SessionSummary::all(db)?
+        .into_iter()
+        .filter(|s| s.workspace.scope_id() == Some(sc))
+    {
+        let mut matched = false;
+        for (_, turn) in active.iter().filter(|(sid, _)| sid == &session.session_id) {
+            matched = true;
+            if matches!(turn.state, TurnState::PausedUnknownSideEffect) {
+                return Ok(ActivelyMutating);
+            }
+            let bot = Bot::get(db, &turn.bot_id)?;
+            let read_only = session.permission_mode == SessionPermissionMode::ReadOnlyPlan
+                || matches!(
+                    bot.tool_permissions,
+                    ToolPermissionProfile::ReadOnly
+                        | ToolPermissionProfile::Custom {
+                            allow_write: false,
+                            allow_shell: false,
+                            ..
+                        }
+                );
+            let pending = "SELECT EXISTS(SELECT 1 FROM tool_approvals WHERE session=?1
+                AND resolution IS NULL AND json_extract(body,'$.turn.turn_id')=?2
+                AND json_extract(body,'$.turn.attempt_epoch')=?3 AND json_extract(body,'$.turn.bot_id')=?4)";
+            let ticket = rusqlite::params![
+                session.session_id.as_str(),
+                turn.turn_id.as_str(),
+                i64::try_from(turn.attempt_epoch.get()).map_err(|_| Error::Invalid)?,
+                turn.bot_id.as_str()
+            ];
+            if !read_only && !db.query_row(pending, ticket, |r| r.get::<_, bool>(0))? {
+                return Ok(ActivelyMutating);
+            }
+            state = PausedOrReadOnly;
+        }
+        if session.is_running && !matched {
+            return Ok(ActivelyMutating);
+        }
+    }
+    Ok(state)
+}
+
 // Only a paused native observation or an orphaned unreconciled TurnShadowInterrupted
 // may close/unlock a live turn this way. No general running fence or provider execution
 // right is granted. `effects.status = 'OutcomeUnknown'` is strictly preserved.

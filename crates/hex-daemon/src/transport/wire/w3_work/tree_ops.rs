@@ -2,7 +2,7 @@
 //! and private UDS dispatch for two-stage streaming drop imports.
 
 pub(in crate::transport) use super::import_batch::{commit_dropped_import, stage_dropped_import};
-use super::{files, shadow_facade, *};
+use super::{files, *};
 use crate::transport::Reply as PrivReply;
 use hex_core::lock_hierarchy::{DeletionMutex, LOCK_LEVEL_DELETION, OrderedMutexGuard};
 use hex_core::workspace_tree_policy::{
@@ -74,22 +74,21 @@ fn map_stat_err(e: Errno) -> Error {
         Error::Denied
     }
 }
-pub(super) fn check_workspace_idle(db: &Connection, root: &files::Root) -> Result<()> {
+fn check_workspace(db: &Connection, root: &files::Root, manual: bool) -> Result<()> {
     root.check(db)?;
     allow(!SessionSummary::get(db, &root.session)?.archived)?;
     context::writable(db, &root.session)?;
-    let sc = Some(&root.scope);
-    let busy = shadow_facade::has_active_turn(db, &root.session)?
-        || turns::active_all(db)?.into_iter().any(|(id, _)| {
-            SessionSummary::find(db, &id)
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.workspace.scope_id() == sc)
-        })
-        || SessionSummary::all(db)?
-            .iter()
-            .any(|s| s.workspace.scope_id() == sc && s.is_running);
-    require(!busy)
+    let activity = turns::scope_activity(db, &root.scope)?;
+    if manual {
+        activity.check(false)
+    } else if activity != turns::ScopeTurnActivity::Idle {
+        Err(Error::Public(
+            ErrorCode::Conflict,
+            "Workspace busy. Finish or stop the turn before importing files.",
+        ))
+    } else {
+        Ok(())
+    }
 }
 pub(super) fn load_idle_root(
     k: &Kernel,
@@ -99,7 +98,7 @@ pub(super) fn load_idle_root(
 ) -> Result<(files::Root, PrivacyShield)> {
     let root = files::Root::load(k, s, sid, sc)?;
     let r = root.clone();
-    k.store.db.call(move |db| check_workspace_idle(db, &r))?;
+    k.store.db.call(move |db| check_workspace(db, &r, false))?;
     let sh = load_healthy_shield(&root)?;
     Ok((root, sh))
 }
@@ -144,9 +143,17 @@ pub(super) fn call_locked<T: Send + 'static>(
     root: files::Root,
     f: impl FnOnce(&files::Root) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    locked(k, root, false, f)
+}
+fn locked<T: Send + 'static>(
+    k: &Kernel,
+    root: files::Root,
+    manual: bool,
+    f: impl FnOnce(&files::Root) -> Result<T> + Send + 'static,
+) -> Result<T> {
     k.store.db.call(move |db| {
         let (_del, _lease) = (deletion_lock()?, root.acquire_write_lease()?);
-        check_workspace_idle(db, &root)?;
+        check_workspace(db, &root, manual)?;
         f(&root)
     })
 }
@@ -159,7 +166,7 @@ fn with_locked<T: Send + 'static>(
 ) -> Result<T> {
     let root = files::Root::load(k, s, sid, sc)?;
     let _scm = k.store.scm.admission.try_read().map_err(|_| Error::Stale)?;
-    call_locked(k, root, move |r| f(r, &load_healthy_shield(r)?))
+    locked(k, root, true, move |r| f(r, &load_healthy_shield(r)?))
 }
 fn record_proof(sid: SessionId, sc: WorkspaceScopeId, p: &TrashProof, now: Instant) -> Result<()> {
     let m = PROOFS.get_or_init(Default::default);

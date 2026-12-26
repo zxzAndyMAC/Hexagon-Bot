@@ -155,6 +155,17 @@ pub(crate) fn is_push_or_setup_hook(inner: &str) -> bool {
     hook(inner)
         || shell_lex::split_shell_commands(inner).is_none_or(|s| s.into_iter().any(|(_, g)| hit(g)))
 }
+/// Only a single literal reader with a single workspace operand. No flags, redirects or pipelines.
+pub(crate) fn workspace_skill_reader(cmd: &str) -> bool {
+    let mut words = cmd.split_ascii_whitespace();
+    !cmd.chars().any(char::is_control)
+        && matches!(words.next(), Some("cat" | "head" | "tail" | "wc" | "nl"))
+        && words
+            .next()
+            .is_some_and(|p| hex_core::privacy_shield::is_safe_workspace_skill_path(p, false))
+        && words.next().is_none()
+}
+
 /// Pure lexical read-only command validator + path extractor (`1..=2` single-pipe segments).
 pub(crate) fn extract_readonly_inspection_paths(inner: &str) -> Option<Vec<String>> {
     let t = inner.trim();

@@ -1119,7 +1119,7 @@ async fn v38_destructive_git_approval_dispatch_attests_and_injects_receipt() -> 
     let server_receipt = expected_receipt.clone();
     let server_scope = scope.clone();
     let server = tokio::spawn(async move {
-        // 1) First inspect ListBoundWorkspaces + 2) TOCTOU recheck ListBoundWorkspaces
+        // Inspect and recheck both the attested binding and the live branch.
         let mut query_io = accept_mock_uds(&listener, &key).await?;
         for _ in 0..2 {
             let frame: ClientFrame = read_uds_json(&mut query_io).await?;
@@ -1137,6 +1137,25 @@ async fn v38_destructive_git_approval_dispatch_attests_and_injects_receipt() -> 
                     result: QueryResponse::BoundWorkspaces {
                         workspaces: vec![bound_summary.clone()],
                     },
+                },
+            )
+            .await?;
+            let ClientFrame::Query {
+                request_id,
+                query: QueryRequest::GetGitWorkingStatus { workspace_scope_id },
+            } = read_uds_json(&mut query_io).await?
+            else {
+                return Err(std::io::Error::other("expected GetGitWorkingStatus"));
+            };
+            assert_eq!(workspace_scope_id, server_scope);
+            let status = serde_json::from_value(serde_json::json!({
+                "workspace_scope_id":server_scope, "branch":"main", "head_oid":"a".repeat(40)
+            }))?;
+            write_uds_json(
+                &mut query_io,
+                &ServerFrame::QueryResult {
+                    request_id,
+                    result: QueryResponse::GitWorkingStatus { status },
                 },
             )
             .await?;

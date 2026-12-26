@@ -179,6 +179,14 @@ pub fn chunk_codex_additional_context(prefix: &str, text: &str) -> Vec<CodexCont
 /// Compiles a 3-scenario graded prompt IR without machine JSON or empty placeholder sections.
 #[must_use]
 pub fn compile_prompt(input: &PromptCompileInput) -> CompiledPrompt {
+    compile_prompt_with_skills(input, &[])
+}
+
+#[must_use]
+pub fn compile_prompt_with_skills(
+    input: &PromptCompileInput,
+    active_skills: &[String],
+) -> CompiledPrompt {
     let raw_soul = input.soul_markdown.as_deref().unwrap_or("");
     let placeholder_soul_stripped = !raw_soul.trim().is_empty() && is_placeholder_soul(raw_soul);
     let real_soul = (!is_placeholder_soul(raw_soul)).then_some(raw_soul.trim());
@@ -209,6 +217,9 @@ pub fn compile_prompt(input: &PromptCompileInput) -> CompiledPrompt {
     }
     if let Some(soul) = real_soul.filter(|s| !s.is_empty()) {
         sections.push(format!("## Identity\n{soul}"));
+    }
+    if !active_skills.is_empty() {
+        sections.push(format!("## Active Skills\n{}", active_skills.join("\n\n")));
     }
     if let Some(mem) = format_fenced_memory(&input.memory_snippets) {
         sections.push(mem);
@@ -297,4 +308,21 @@ fn estimate_tokens(text: &str) -> u32 {
         acc.saturating_add(if ch.is_ascii() { 1 } else { 4 })
     });
     units.div_ceil(4)
+}
+
+#[test]
+fn bound_instructions_precede_untrusted_memory() {
+    let input = PromptCompileInput {
+        soul_markdown: Some("Editor".into()),
+        memory_snippets: vec!["old note".into()],
+        ..Default::default()
+    };
+    let prompt = compile_prompt_with_skills(&input, &["Follow style".into()]);
+    assert!(prompt.system_instructions.as_deref().is_some_and(|s| {
+        s.contains("## Identity\nEditor\n\n## Active Skills\nFollow style\n\n## Memory")
+    }));
+    assert_eq!(
+        compile_prompt(&input).system_instructions,
+        compile_prompt_with_skills(&input, &[]).system_instructions
+    );
 }

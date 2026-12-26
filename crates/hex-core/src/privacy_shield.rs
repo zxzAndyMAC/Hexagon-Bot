@@ -174,6 +174,29 @@ pub struct PrivacyShield {
     redactor: SecretRedactor,
 }
 
+/// Only this exact workspace-relative hierarchy can bypass the metadata directory ban.
+#[must_use]
+pub fn is_safe_workspace_skill_path(rel_path: &str, is_dir: bool) -> bool {
+    if is_dir && matches!(rel_path, ".hexagon" | ".hexagon/skills") {
+        return true;
+    }
+    let Some(rest) = rel_path.strip_prefix(".hexagon/skills/") else {
+        return false;
+    };
+    let name = if is_dir {
+        rest
+    } else if let Some(name) = rest.strip_suffix("/SKILL.md") {
+        name
+    } else {
+        return false;
+    };
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && !is_builtin_high_risk_segment(name)
+}
+
 impl PrivacyShield {
     /// Creates a shield with no `.hexignore` rules; the built-in blacklist remains active.
     #[must_use]
@@ -262,16 +285,40 @@ impl PrivacyShield {
     /// Evaluates a workspace-relative POSIX path fail-closed.
     #[must_use]
     pub fn evaluate(&self, rel_path: &str, is_dir: bool) -> PrivacyDecision {
+        self.evaluate_inner(rel_path, is_dir, false)
+    }
+
+    /// Opt in only for reads and human IDE or source control operations.
+    #[must_use]
+    pub fn evaluate_skill_readable(&self, rel_path: &str, is_dir: bool) -> PrivacyDecision {
+        self.evaluate_inner(
+            rel_path,
+            is_dir,
+            is_safe_workspace_skill_path(rel_path, is_dir),
+        )
+    }
+
+    fn evaluate_inner(&self, rel_path: &str, is_dir: bool, skill: bool) -> PrivacyDecision {
         if matches!(self.state, HexignoreState::Error { .. }) {
             return PrivacyDecision::Blocked(PrivacyBlockReason::HexignoreBroken);
         }
         let Some(segs) = split_valid_rel_path(rel_path) else {
             return PrivacyDecision::Blocked(PrivacyBlockReason::InvalidPath);
         };
-        if segs.iter().any(|s| is_builtin_high_risk_segment(s)) {
+        if segs
+            .iter()
+            .skip(usize::from(skill))
+            .any(|s| is_builtin_high_risk_segment(s))
+        {
             return PrivacyDecision::Blocked(PrivacyBlockReason::BuiltinBlacklist);
         }
-        if self.redactor.inspect(rel_path).is_err() {
+        // The fixed skill prefix and suffix can make a short name look like a single long token.
+        let secret = if skill {
+            segs.iter().any(|part| self.redactor.inspect(part).is_err())
+        } else {
+            self.redactor.inspect(rel_path).is_err()
+        };
+        if secret {
             return PrivacyDecision::Blocked(PrivacyBlockReason::SecretInPath);
         }
         if self.is_ignored_by_rules(&segs, is_dir) {
@@ -441,4 +488,45 @@ fn match_wildcard<P, T>(
         pi += 1;
     }
     pi == pat.len()
+}
+
+#[test]
+fn workspace_skill_reads_are_anchored_and_still_obey_ignores() -> Result<(), HexignoreError> {
+    let path = ".hexagon/skills/A_b-3/SKILL.md";
+    let shield = PrivacyShield::absent();
+    for p in [".hexagon", ".hexagon/skills", ".hexagon/skills/A_b-3", path] {
+        assert_eq!(
+            shield.evaluate_skill_readable(p, p != path),
+            PrivacyDecision::Allowed,
+            "{p}"
+        );
+        assert!(shield.evaluate_skill_readable(p, p == path).is_blocked());
+        assert!(shield.evaluate(p, p != path).is_blocked());
+    }
+    for p in [
+        ".hexagon/hooks.json",
+        ".hexagon/v2/a",
+        ".hexagon/skills/../SKILL.md",
+        ".hexagon/skills/.env/SKILL.md",
+        ".hexagon/skills/id_rsa/SKILL.md",
+        ".hexagon/skills/ZX54k1PliRwxz9qyDBUa62CpN8e7rALv/SKILL.md",
+        ".hexagon/skills/a/private.pem",
+        "~/.hexagon/skills/a/SKILL.md",
+        "sub/.hexagon/skills/a/SKILL.md",
+        ".git/config",
+        ".env",
+    ] {
+        assert!(shield.evaluate_skill_readable(p, false).is_blocked());
+    }
+    assert!(
+        PrivacyShield::from_hexignore("skills/")?
+            .evaluate_skill_readable(path, false)
+            .is_blocked()
+    );
+    assert!(
+        PrivacyShield::fail_closed("invalid")
+            .evaluate_skill_readable(path, false)
+            .is_blocked()
+    );
+    Ok(())
 }

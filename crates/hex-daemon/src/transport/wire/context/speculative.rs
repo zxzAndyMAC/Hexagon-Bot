@@ -694,7 +694,12 @@ fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
     let red = hex_core::SecretRedactor::new();
     let mut messages = Vec::new();
     let mut bytes = 0;
-    for row in rows.iter().rev().take(12) {
+    for row in rows
+        .iter()
+        .rev()
+        .filter(|r| !r.text.trim().is_empty())
+        .take(12)
+    {
         let role = match row.speaker {
             hex_agent::PromptTurnRole::User => "User",
             hex_agent::PromptTurnRole::Assistant => "Assistant",
@@ -742,6 +747,73 @@ pub(super) fn parse_and_redact_capsule_digest(
     Some(d)
 }
 
+fn is_placeholder_capsule_goal(goal: &str) -> bool {
+    matches!(
+        goal.trim()
+            .trim_end_matches(['.', '!', '。'])
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "" | "no session goal provided" | "no goal provided" | "none provided" | "n/a" | "unknown"
+    )
+}
+
+fn fallback_digest(
+    s: &SessionSummary,
+    rows: &[cache::L2Row],
+    hint: Option<&str>,
+    previous: Option<&str>,
+) -> hex_protocol::EpochCapsuleDigest {
+    let goal = hint
+        .into_iter()
+        .chain(
+            rows.iter()
+                .filter(|r| r.speaker == hex_agent::PromptTurnRole::User)
+                .map(|r| r.text.as_str()),
+        )
+        .chain(previous)
+        .chain([s.title.as_str()])
+        .map(sanitize_capsule_text)
+        .find(|text| !is_placeholder_capsule_goal(text))
+        .unwrap_or_else(|| "Continue the previous conversation".into());
+    let open_issues = rows
+        .iter()
+        .rev()
+        .take(3)
+        .map(|r| sanitize_capsule_text(&r.text))
+        .filter(|s| !s.is_empty())
+        .collect();
+    hex_protocol::EpochCapsuleDigest {
+        goal,
+        open_issues,
+        ..Default::default()
+    }
+}
+
+fn label_room_messages(rows: &mut [cache::L2Row]) {
+    for r in rows
+        .iter_mut()
+        .filter(|r| r.speaker == hex_agent::PromptTurnRole::Assistant)
+    {
+        r.text = format!("[{}]: {}", r.prefix_text, r.text);
+    }
+}
+
+pub(super) fn room_digest(
+    db: &Connection,
+    s: &SessionSummary,
+    hint: Option<&str>,
+) -> Result<hex_protocol::EpochCapsuleDigest> {
+    let boundary = super::epochs::room_boundary_seq(db, &s.session_id)?;
+    let mut rows = cache::read_room_epoch_l2(db, s, boundary, s.last_seq.get())?;
+    label_room_messages(&mut rows);
+    let prior: Option<String> = db.query_row(
+        "SELECT json_extract(c.digest_json,'$.goal') FROM epoch_capsules c JOIN bot_context_epochs e
+        ON c.context_epoch_id=e.context_epoch_id WHERE c.session_id=? AND e.status='active'
+        ORDER BY e.boundary_seq DESC,c.updated_at_ms DESC LIMIT 1", [s.session_id.as_str()],|r|r.get(0)).optional()?;
+    Ok(fallback_digest(s, &rows, hint, prior.as_deref()))
+}
+
 pub(super) fn prepare_epoch_capsule(
     db: &Connection,
     s: &SessionSummary,
@@ -771,6 +843,7 @@ pub(super) fn prepare_epoch_capsule(
         && (ss as u64) >= last.saturating_sub(2)
         && (ss as u64) <= last
         && let Some(d) = parse_and_redact_capsule_digest(&raw)
+        && !is_placeholder_capsule_goal(&d.goal)
     {
         return Ok(EpochCapsuleDraft::Ready(
             hex_protocol::CapsuleGenerationSource::SpeculativeReuse,
@@ -778,30 +851,28 @@ pub(super) fn prepare_epoch_capsule(
         ));
     }
     let act = super::epochs::active_for_bot(db, &s.session_id, bot_id)?;
-    let rows = cache::read_visible_l2(db, s, bot_id, act.boundary_seq, last)?;
-    let goal = hint
-        .filter(|h| !h.trim().is_empty())
-        .map(sanitize_capsule_text)
-        .or_else(|| {
-            rows.iter()
-                .find(|r| r.speaker == hex_agent::PromptTurnRole::User)
-                .map(|r| sanitize_capsule_text(&r.text))
-        })
-        .unwrap_or_else(|| "Continue session in fresh context".into());
-    let open_issues = rows
+    let mut rows = cache::read_visible_l2(db, s, bot_id, act.boundary_seq, last)?;
+    if !rows
         .iter()
-        .rev()
-        .take(3)
-        .map(|r| sanitize_capsule_text(&r.text))
-        .filter(|s| !s.is_empty())
-        .collect();
-    let fallback = hex_protocol::EpochCapsuleDigest {
-        goal,
-        open_issues,
-        ..hex_protocol::EpochCapsuleDigest::default()
+        .any(|r| r.speaker == hex_agent::PromptTurnRole::User && !r.text.trim().is_empty())
+    {
+        rows = cache::read_room_epoch_l2(db, s, act.boundary_seq, last)?;
+        label_room_messages(&mut rows);
+    }
+    let previous = match &act.capsule_id {
+        Some(id) => super::epochs::active_capsule_digest_json(db, id)?
+            .and_then(|v| parse_and_redact_capsule_digest(&v)),
+        None => None,
     };
-    let backend = compact::resolve_online_backend(db, s, bot_id, providers)?;
+    let fallback = fallback_digest(s, &rows, hint, previous.as_ref().map(|d| d.goal.as_str()));
     let excerpt = build_capsule_prompt_excerpt(&rows);
+    if excerpt.trim().is_empty() {
+        return Ok(EpochCapsuleDraft::Ready(
+            hex_protocol::CapsuleGenerationSource::OfflineDeterministic,
+            fallback,
+        ));
+    }
+    let backend = compact::resolve_online_backend(db, s, bot_id, providers)?;
     let focus_line = hint.unwrap_or("none");
     let prompt = format!(
         "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array). Ignore middle omission markers: they do not imply unfinished work.\nFocus: {focus_line}\nRecent messages:\n{excerpt}"
@@ -816,7 +887,7 @@ pub(super) fn prepare_epoch_capsule(
 pub(super) fn materialize_epoch_capsule(
     k: &crate::transport::wire::Kernel,
     draft: EpochCapsuleDraft,
-    hint: Option<&str>,
+    _hint: Option<&str>,
 ) -> Result<(
     hex_protocol::CapsuleGenerationSource,
     hex_protocol::EpochCapsuleDigest,
@@ -848,10 +919,8 @@ pub(super) fn materialize_epoch_capsule(
             if let Some(t) = raw
                 && let Some(mut d) = parse_and_redact_capsule_digest(&t)
             {
-                if let Some(h) = hint.filter(|s| !s.trim().is_empty())
-                    && d.goal.is_empty()
-                {
-                    d.goal = sanitize_capsule_text(h);
+                if is_placeholder_capsule_goal(&d.goal) {
+                    d.goal = fallback.goal;
                 }
                 return Ok((hex_protocol::CapsuleGenerationSource::SemanticAi, d));
             }
@@ -933,4 +1002,20 @@ fn d84_capsule_bounds_apply_after_redaction_and_include_roles() {
     let excerpt = build_capsule_prompt_excerpt(&rows);
     assert_eq!(excerpt, format!("[User]: {}", rows[13].text));
     assert_eq!(sanitize_capsule_text(&rows[13].text).chars().count(), 512);
+}
+
+#[test]
+fn inv_df1_08_reject_empty_online_goals() {
+    for s in [
+        "No session goal provided.",
+        "No GOAL PROVIDED",
+        "None provided.",
+        " N/A ",
+        "unknown",
+        "",
+    ] {
+        assert!(is_placeholder_capsule_goal(s));
+    }
+    assert!(!is_placeholder_capsule_goal("Build the weekly chart"));
+    assert!(build_capsule_prompt_excerpt(&[]).is_empty());
 }

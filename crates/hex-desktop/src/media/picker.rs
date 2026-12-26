@@ -16,6 +16,11 @@ mod mac {
             // SAFETY: synchronous drag.m selectors. Buffer and PasteImage sizes match.
             #[unsafe(method(pick:))]
             pub(super) fn pick(avatar: i32) -> i32;
+            #[cfg(test)]
+            #[unsafe(method(cpuMicros))]
+            pub(super) fn cpu_micros() -> u64;
+            #[unsafe(method(hasHover))]
+            pub(super) fn has_hover() -> i32;
             #[unsafe(method(waiting))]
             pub(super) fn waiting() -> i32;
             #[unsafe(method(discard))]
@@ -193,6 +198,7 @@ enum DropImportRequest {
 
 #[derive(serde::Deserialize)]
 enum DropImportReply {
+    Conflict(String),
     DroppedImportStaged(hex_protocol::StageDroppedImportResult),
     DroppedImportCommitted(hex_protocol::CommitDroppedImportResult),
     Unsupported,
@@ -284,6 +290,7 @@ pub async fn commit_dropped_import(
         .await?;
     link.park();
     match reply {
+        DropImportReply::Conflict(msg) => Err(crate::files::workspace_conflict(&msg)),
         DropImportReply::DroppedImportCommitted(res) => Ok(res),
         DropImportReply::Unsupported => Err(hex_protocol::ProtocolError::new(
             hex_protocol::ErrorCode::Unsupported,
@@ -295,6 +302,9 @@ pub async fn commit_dropped_import(
 
 #[cfg(target_os = "macos")]
 fn drain_hover_events(app: &AppHandle, state: &Desktop) {
+    if Picker::has_hover() == 0 {
+        return;
+    }
     let Some(view) = app.get_webview_window("main") else {
         let mut slot = [0i32; 3];
         while Picker::take_hover(&mut slot) == 1 {}
@@ -356,19 +366,43 @@ async fn landing(
     serde_json::from_str(&reply).ok()
 }
 
+#[cfg(all(target_os = "macos", test))]
+pub(crate) fn cpu_micros() -> u64 {
+    Picker::cpu_micros()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn pending_drop(generation: u64, hover: impl FnOnce()) -> bool {
+    thread_local! { static ARMED: std::cell::Cell<u64> = const {std::cell::Cell::new(0)}; }
+    let armed = ARMED.replace(generation);
+    if Picker::has_hover() != 0 {
+        hover();
+    }
+    if Picker::waiting() == 0 {
+        return false;
+    }
+    if armed == 0 || generation != armed {
+        Picker::discard();
+        return false;
+    }
+    true
+}
+
 #[cfg(target_os = "macos")]
 pub fn drain(app: &AppHandle) {
-    use std::sync::{Arc, Weak};
+    use std::sync::Arc;
     // Only gestures bracketed by ticks of the same authenticated Peer can run.
-    thread_local! {static ARMED: std::cell::Cell<Weak<crate::wire::Peer>> = const { std::cell::Cell::new(Weak::new()) };}
     let state = app.state::<Desktop>();
-    drain_hover_events(app, &state);
-    let peer = state.host.current().ok();
-    let armed = ARMED.replace(peer.as_ref().map(Arc::downgrade).unwrap_or_default());
-    if Picker::waiting() == 0 {
+    let generation = state.host.peer_generation();
+    if !pending_drop(generation, || drain_hover_events(app, &state)) {
         return;
     }
-    let Some(peer) = peer.filter(|p| armed.ptr_eq(&Arc::downgrade(p))) else {
+    let Some(peer) = state
+        .host
+        .current()
+        .ok()
+        .filter(|_| state.host.peer_generation() == generation)
+    else {
         Picker::discard();
         return;
     };

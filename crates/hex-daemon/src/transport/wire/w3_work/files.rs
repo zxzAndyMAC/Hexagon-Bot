@@ -26,7 +26,13 @@ pub fn sha_bytes(bytes: &[u8]) -> String {
 }
 
 pub fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
-    match shield.evaluate(path, is_dir) {
+    decision(shield.evaluate(path, is_dir))
+}
+fn check_ide_path(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
+    decision(shield.evaluate_skill_readable(path, is_dir))
+}
+fn decision(verdict: hex_core::PrivacyDecision) -> Result<()> {
+    match verdict {
         hex_core::PrivacyDecision::Allowed => Ok(()),
         hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath) => {
             Err(Error::Invalid)
@@ -325,7 +331,7 @@ impl Root {
             return Err(Error::Denied);
         }
         if let Some(path) = rel {
-            validate(path, "")?;
+            check_ide_path(&hex_core::PrivacyShield::absent(), path, true)?;
             for part in path.split('/') {
                 dir = open(&dir, part, OFlag::O_DIRECTORY)?;
             }
@@ -333,7 +339,7 @@ impl Root {
         Ok(dir)
     }
     pub fn parent<'a>(&self, path: &'a str) -> Result<(File, &'a str)> {
-        validate(path, "")?;
+        check_ide_path(&hex_core::PrivacyShield::absent(), path, false)?;
         let (dir, name) = path
             .rsplit_once('/')
             .map_or((None, path), |(dir, n)| (Some(dir), n));
@@ -341,6 +347,9 @@ impl Root {
     }
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+    pub fn read_skill(&self, rel: &str, shield: &hex_core::PrivacyShield) -> Result<String> {
+        crate::skills::read_workspace_skill(&self.dir(None)?, self.path(), rel, shield)
     }
     pub fn shield(&self) -> Result<hex_core::PrivacyShield> {
         let root_fd = self.dir(None)?;
@@ -384,7 +393,7 @@ impl Root {
             }
             let path = rel.as_deref().filter(|v| !v.is_empty());
             if let Some(p) = path {
-                check_shield(&shield, p, true)?;
+                check_ide_path(&shield, p, true)?;
             }
             let dir = self.dir(path)?;
             let mut reader = Dir::openat(
@@ -413,7 +422,10 @@ impl Root {
                     continue;
                 }
                 let rel_path = path.map_or_else(|| name.to_owned(), |p| format!("{p}/{name}"));
-                if !shield.evaluate(&rel_path, is_dir).is_allowed() {
+                if !shield
+                    .evaluate_skill_readable(&rel_path, is_dir)
+                    .is_allowed()
+                {
                     continue;
                 }
                 let entry = WorkspaceFileEntry {
@@ -455,7 +467,7 @@ impl Root {
         k.store.db.call(move |db| {
             self.check(db)?;
             let shield = self.shield()?;
-            check_shield(&shield, &path, false)?;
+            check_ide_path(&shield, &path, false)?;
             let _lease = self.acquire_write_lease()?;
             if matches!(
                 self.recover_journal_locked(&journal_dir)?,
@@ -533,13 +545,13 @@ impl Root {
         k.store.db.write(move |db| {
             self.check(db)?;
             context::writable(db, &self.session)?;
-            validate(&path, &text)?;
+            content(&text)?;
             if path == ".hexignore" {
                 hex_core::PrivacyShield::from_hexignore_bytes(text.as_bytes())
                     .map_err(|_| Error::Invalid)?;
             } else {
                 let shield = self.shield()?;
-                check_shield(&shield, &path, false)?;
+                check_ide_path(&shield, &path, false)?;
             }
             let _write_lease = self.acquire_write_lease()?;
             if matches!(
@@ -552,7 +564,7 @@ impl Root {
                 .as_ref()
                 .map(|v| self.lock(&path, v.as_str()))
                 .transpose()?;
-            self.replace(&path, &text, lock.as_mut())?;
+            self.replace_checked(&path, &text, lock.as_mut())?;
             Ok(A::WorkspaceFileWritten {
                 result: WorkspaceFileWriteResult {
                     rel_path: path,
@@ -614,7 +626,7 @@ impl Root {
     }
     fn stage(&self, path: &str, text: &str, expected: Option<&Locked>) -> Result<Staged> {
         let limit = expected.map_or(LIMIT, |old| old.limit);
-        validate_rel_path(path)?;
+        check_ide_path(&hex_core::PrivacyShield::absent(), path, false)?;
         content_bounded(text, limit)?;
         let (dir, _) = self.parent(path)?;
         let temp = format!(".hex-write-{}", fresh());
@@ -630,6 +642,7 @@ impl Root {
         Ok(staged)
     }
     pub fn prepare(&self, path: &str, text: &str, lock: &mut Locked) -> Result<Version> {
+        validate_rel_path(path)?;
         let stage = self.stage(path, text, Some(lock))?;
         let identity = version(&stage.file.metadata()?);
         lock.staged = Some(stage);
@@ -649,7 +662,16 @@ impl Root {
         }
         lock.check(&parent, target)
     }
-    pub fn replace(&self, path: &str, text: &str, mut expected: Option<&mut Locked>) -> Result<()> {
+    pub fn replace(&self, path: &str, text: &str, expected: Option<&mut Locked>) -> Result<()> {
+        validate_rel_path(path)?;
+        self.replace_checked(path, text, expected)
+    }
+    fn replace_checked(
+        &self,
+        path: &str,
+        text: &str,
+        mut expected: Option<&mut Locked>,
+    ) -> Result<()> {
         let limit = expected.as_ref().map_or(LIMIT, |old| old.limit);
         let mut pending = match expected.as_mut().and_then(|old| old.staged.take()) {
             Some(pending) => pending,
@@ -819,7 +841,10 @@ fn read_optional_file_pinned(
     }
 }
 
-pub(super) fn check_ancestors_shield(shield: &hex_core::PrivacyShield, rel_path: &str) -> Result<()> {
+pub(super) fn check_ancestors_shield(
+    shield: &hex_core::PrivacyShield,
+    rel_path: &str,
+) -> Result<()> {
     if matches!(shield.state(), hex_core::HexignoreState::Error { .. }) {
         return Err(Error::Denied);
     }
@@ -1552,11 +1577,9 @@ impl Root {
         max_bytes: u32,
         track_reader: Option<uuid::Uuid>,
     ) -> Result<QueryResponse> {
-        validate_rel_path(rel_path)?;
         valid((1..=MAX_FILE_CHUNK_BYTES).contains(&max_bytes))?;
         let shield = self.shield()?;
-        check_ancestors_shield(&shield, rel_path)?;
-        check_shield(&shield, rel_path, false)?;
+        check_ide_path(&shield, rel_path, false)?;
         let (parent, name) = self.parent(rel_path)?;
         let mut file = open(&parent, name, OFlag::O_RDONLY)?;
         let meta = file.metadata()?;
@@ -1913,7 +1936,6 @@ impl ChunkedUploadStore {
         if total_bytes > MAX_CHUNKED_FILE_BYTES {
             return Err(Error::Invalid);
         }
-        validate_rel_path(rel_path)?;
         if rel_path == ".hexignore"
             || rel_path
                 .split('/')
@@ -1922,8 +1944,7 @@ impl ChunkedUploadStore {
             return Err(Error::Denied);
         }
         let shield = root.shield()?;
-        check_ancestors_shield(&shield, rel_path)?;
-        check_shield(&shield, rel_path, false)?;
+        check_ide_path(&shield, rel_path, false)?;
 
         let mut state = self.inner.lock().map_err(|_| Error::Stopped)?;
         state.uploads.retain(|_, u| u.expires_at_ms > now_ms);
@@ -2043,9 +2064,7 @@ impl ChunkedUploadStore {
             return Err(err);
         }
         let shield = req.root.shield()?;
-        if let Err(err) = check_ancestors_shield(&shield, &rel_path)
-            .and_then(|()| check_shield(&shield, &rel_path, false))
-        {
+        if let Err(err) = check_ide_path(&shield, &rel_path, false) {
             retire_invalid(self);
             return Err(err);
         }
@@ -2090,7 +2109,12 @@ impl ChunkedUploadStore {
         {
             return Err(retire_conflict(self, &text)?);
         }
-        let (parent, name) = req.root.ensure_parent_dirs(&rel_path, &shield)?;
+        let (parent, name) =
+            if hex_core::privacy_shield::is_safe_workspace_skill_path(&rel_path, false) {
+                req.root.parent(&rel_path)?
+            } else {
+                req.root.ensure_parent_dirs(&rel_path, &shield)?
+            };
 
         let existing = read_optional_file_pinned(&parent, name, MAX_CHUNKED_FILE_BYTES as usize);
         let pinned_old = match (&begin_expected_sha256, existing) {
