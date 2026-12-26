@@ -87,6 +87,8 @@ fn draft_query_result(
                 stashed_text: None,
                 attachments,
                 updated_at_ms: 1000u32.into(),
+                revision: SafeU64::ZERO,
+                writer_window_id: String::new(),
             }),
         },
     }

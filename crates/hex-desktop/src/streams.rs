@@ -904,6 +904,48 @@ pub(crate) fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: S
                     && crate::v3::id(child_task_id.as_str())
                     && bubble_epoch.get() >= 1
             }
+            VerifyPulseUpdated {
+                session_id,
+                envelope,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && &envelope.session_id == session_id
+                    && crate::rpc::valid_verify_pulse_envelope(envelope)
+            }
+            ShadowPrecompactReady {
+                session_id,
+                status,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && &status.session_id == session_id
+                    && crate::rpc::valid_shadow_precompact_status(status)
+            }
+            CloneProgress {
+                session_id,
+                event,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && crate::approval::v7(event.clone_id.as_str())
+                    && event.percent <= 100
+                    && crate::workspace::source_safe_text(&event.message, 512)
+            }
+            SessionDraftUpdated {
+                session_id,
+                writer_window_id,
+                seq: inner,
+                ..
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && writer_window_id.len() <= hex_protocol::MAX_WINDOW_ID_BYTES
+                    && !writer_window_id.chars().any(char::is_control)
+            }
         },
         _ => false,
     }

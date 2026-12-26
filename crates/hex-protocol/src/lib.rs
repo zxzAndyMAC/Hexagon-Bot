@@ -21,6 +21,9 @@ pub mod model_services;
 pub mod p1_collab_resilience;
 pub mod p1_d61_cli_interop;
 pub mod p1_mcp_hooks;
+pub mod p2a_code_intel;
+pub mod p2b_visual_workspace;
+pub mod p2c_accounts_drafts;
 pub mod primitives;
 pub mod pty_terminal;
 pub mod scm_github;
@@ -46,6 +49,9 @@ pub use model_services::*;
 pub use p1_collab_resilience::*;
 pub use p1_d61_cli_interop::*;
 pub use p1_mcp_hooks::*;
+pub use p2a_code_intel::*;
+pub use p2b_visual_workspace::*;
+pub use p2c_accounts_drafts::*;
 pub use primitives::*;
 pub use pty_terminal::*;
 pub use scm_github::*;
@@ -232,6 +238,62 @@ pub fn protocol_types() -> specta::Types {
         .register::<CliInteropReconcileSummary>()
         .register::<CliInteropLeaseView>()
         .register::<CliAdapterManifest>()
+        .register::<LspLanguageId>()
+        .register::<LspInstanceState>()
+        .register::<LspPosition>()
+        .register::<LspRange>()
+        .register::<LspLocation>()
+        .register::<LspHoverResult>()
+        .register::<LspInstanceSummary>()
+        .register::<LspHostStatus>()
+        .register::<RepoMapSegmentKind>()
+        .register::<RepoMapSegment>()
+        .register::<RepoMapSnapshot>()
+        .register::<VerifyPulseLayer>()
+        .register::<VerifyPulseDiagnostic>()
+        .register::<RootCauseCard>()
+        .register::<VerifyPulseCircuitBreakerState>()
+        .register::<VerifyPulseEnvelope>()
+        .register::<ProviderCacheProfile>()
+        .register::<ShadowPrecompactPhase>()
+        .register::<ShadowPrecompactStatus>()
+        .register::<PickedElement>()
+        .register::<CssStyleMutation>()
+        .register::<CssDiffEntry>()
+        .register::<CssDiffPatch>()
+        .register::<CssRevertTarget>()
+        .register::<BrushStrokeKind>()
+        .register::<BrushPoint>()
+        .register::<BrushStroke>()
+        .register::<BrushAnnotationLayer>()
+        .register::<CursorSampleKind>()
+        .register::<CursorSample>()
+        .register::<SemanticKeyframeReason>()
+        .register::<SemanticKeyframe>()
+        .register::<SparseCursorTrace>()
+        .register::<MultiElementAnnotationBundle>()
+        .register::<WorktreePoolSlotState>()
+        .register::<WorktreePoolSlotView>()
+        .register::<CloneProgressStage>()
+        .register::<CloneProgressEvent>()
+        .register::<LinkedWorkspaceRoot>()
+        .register::<WorkspaceSetView>()
+        .register::<ThreadStatusFacet>()
+        .register::<UnifiedThreadRow>()
+        .register::<DoctorDomain>()
+        .register::<DoctorSeverity>()
+        .register::<AllowlistedFixId>()
+        .register::<DoctorCheckItem>()
+        .register::<DoctorReport>()
+        .register::<SecretProviderKind>()
+        .register::<SecretRefView>()
+        .register::<AccountHealth>()
+        .register::<AccountProfileView>()
+        .register::<AccountProfileInput>()
+        .register::<AccountSwitchPreview>()
+        .register::<SecretLeaseZeroizeReason>()
+        .register::<SecretProviderStatusEntry>()
+        .register::<DraftConflict>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

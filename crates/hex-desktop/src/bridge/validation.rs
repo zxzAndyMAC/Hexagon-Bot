@@ -102,6 +102,10 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | UpsertCliAdapterManifest {
             host_approval_receipt_id: Some(_),
             ..
+        }
+        | SwitchSessionAccount {
+            host_approval_receipt_id: Some(_),
+            ..
         } => Err(crate::denied()),
         _ => wire_command(command),
     }
@@ -327,6 +331,7 @@ fn validate_save_session_draft(
     attachment_tokens: &[hex_protocol::AttachmentToken],
     retained_attachment_ids: &[String],
     stashed_text: Option<&str>,
+    window_id: Option<&str>,
 ) -> bool {
     let stashed_len = stashed_text.map_or(0, str::len);
     crate::approval::v7(session_id.as_str())
@@ -345,6 +350,159 @@ fn validate_save_session_draft(
             crate::v3::id(tok.as_str())
                 && tok.as_str().len() <= hex_protocol::MAX_SESSION_DRAFT_TOKEN_BYTES
         })
+        && window_id.is_none_or(|w| {
+            !w.trim().is_empty()
+                && w.len() <= hex_protocol::MAX_WINDOW_ID_BYTES
+                && !w.chars().any(char::is_control)
+        })
+}
+
+fn valid_css_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "color"
+            | "background-color"
+            | "border-color"
+            | "font-size"
+            | "font-weight"
+            | "line-height"
+            | "width"
+            | "height"
+            | "display"
+            | "opacity"
+            | "padding"
+            | "margin"
+            | "gap"
+            | "border-radius"
+    )
+}
+
+fn valid_css_value(value: &str) -> bool {
+    if value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (i, c) in value.char_indices() {
+        match c {
+            '(' => {
+                let name = value[..i]
+                    .split([' ', '(', ','])
+                    .next_back()
+                    .unwrap_or_default();
+                if !matches!(
+                    name,
+                    "rgb" | "rgba" | "hsl" | "hsla" | "calc" | "min" | "max" | "clamp"
+                ) {
+                    return false;
+                }
+                depth += 1;
+            }
+            ')' if depth > 0 => depth -= 1,
+            ' ' | '.' | '-' | '+' | '%' | '#' | ',' | '*' => {}
+            c if c.is_ascii_alphanumeric() => {}
+            _ => return false,
+        }
+    }
+    depth == 0 && crate::workspace::source_safe_text(value, 256)
+}
+
+fn valid_safe_clone_url(url: &str) -> bool {
+    if url.len() > 512 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    fn atom(s: &str) -> bool {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.contains("..")
+            && s != "."
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    }
+    fn host(s: &str) -> bool {
+        s.len() <= 253
+            && s.split('.').all(|part| {
+                atom(part) && part.len() <= 63 && !part.ends_with('-') && !part.contains('_')
+            })
+    }
+    fn authority(s: &str) -> bool {
+        match s.split_once(':') {
+            Some((h, port)) => {
+                host(h)
+                    && port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok_and(|p| p != 0)
+            }
+            None => host(s),
+        }
+    }
+    let path = if let Some((h, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/'))
+    {
+        if !authority(h) {
+            return false;
+        }
+        path
+    } else if let Some((login, path)) = url.strip_prefix("ssh://").and_then(|s| s.split_once('/')) {
+        if !login
+            .split_once('@')
+            .is_some_and(|(user, h)| atom(user) && authority(h))
+        {
+            return false;
+        }
+        path
+    } else if let Some((h, path)) = url.strip_prefix("git@").and_then(|s| s.split_once(':')) {
+        if !host(h) || !path.contains('/') {
+            return false;
+        }
+        path
+    } else {
+        return false;
+    };
+    path.split('/').all(|part| {
+        atom(part)
+            && ![".git", "hooks", ".githooks", "core.hookspath"]
+                .iter()
+                .any(|name| part.eq_ignore_ascii_case(name))
+    })
+}
+
+fn valid_workspace_alias(alias: &str) -> bool {
+    (1..=32).contains(&alias.len())
+        && alias
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+}
+
+fn valid_secret_ref_view(view: &hex_protocol::SecretRefView) -> bool {
+    if view.uri.is_empty()
+        || view.uri.len() > hex_protocol::MAX_SECRET_REF_URI_BYTES
+        || view.uri.chars().any(char::is_control)
+        || !crate::workspace::source_safe_text(&view.redacted_label, 256)
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = view.uri.split_once("://") else {
+        return false;
+    };
+    let valid_op_seg = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with(['-', '.'])
+            && !s.contains("..")
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    match (view.provider, scheme) {
+        (hex_protocol::SecretProviderKind::Keychain, "keychain") => crate::approval::v7(rest),
+        (hex_protocol::SecretProviderKind::OnePasswordCli, "op") => {
+            rest.split('/').count() == 3 && rest.split('/').all(valid_op_seg)
+        }
+        (hex_protocol::SecretProviderKind::EnvAllowlist, "env") => matches!(
+            rest,
+            "OPENAI_API_KEY"
+                | "ANTHROPIC_API_KEY"
+                | "GEMINI_API_KEY"
+                | "OP_SERVICE_ACCOUNT_TOKEN"
+        ),
+        _ => false,
+    }
 }
 
 fn wire_command(command: &CommandRequest) -> Result<()> {
@@ -628,12 +786,15 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             attachment_tokens,
             retained_attachment_ids,
             stashed_text,
+            window_id,
+            ..
         } => validate_save_session_draft(
             session_id,
             text,
             attachment_tokens,
             retained_attachment_ids,
             stashed_text.as_deref(),
+            window_id.as_deref(),
         )
         .then_some(())
         .ok_or_else(invalid),
@@ -1404,6 +1565,221 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         C::DeleteCliAdapterManifest { manifest_id } => valid_bounded_id(manifest_id)
             .then_some(())
             .ok_or_else(invalid),
+        C::PickBrowserElement {
+            session_id,
+            frame_id,
+            ..
+        } => (crate::approval::v7(session_id.as_str()) && session_id == &frame_id.session_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::PreviewBrowserCssEdits {
+            session_id, edits, ..
+        } => (crate::approval::v7(session_id.as_str())
+            && !edits.is_empty()
+            && edits.len() <= hex_protocol::MAX_CSS_MUTATIONS_PER_REQUEST
+            && edits.iter().all(|e| {
+                (1..=hex_protocol::MAX_MULTI_SELECTED_ELEMENTS).contains(&e.ref_index)
+                    && !e.selector.trim().is_empty()
+                    && crate::workspace::source_safe_text(&e.selector, 256)
+                    && e.style_sheet_id
+                        .as_deref()
+                        .is_none_or(valid_bounded_id)
+                    && valid_css_property(&e.property)
+                    && valid_css_value(&e.value)
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::RevertBrowserCssEdits {
+            session_id, target, ..
+        } => (crate::approval::v7(session_id.as_str())
+            && match target {
+                hex_protocol::CssRevertTarget::Single {
+                    ref_index,
+                    property,
+                } => {
+                    (1..=hex_protocol::MAX_MULTI_SELECTED_ELEMENTS).contains(ref_index)
+                        && valid_css_property(property)
+                }
+                hex_protocol::CssRevertTarget::Element { ref_index } => {
+                    (1..=hex_protocol::MAX_MULTI_SELECTED_ELEMENTS).contains(ref_index)
+                }
+                hex_protocol::CssRevertTarget::All => true,
+            })
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SubmitVisualAnnotationBundle {
+            session_id,
+            bundle,
+            human_confirmed,
+        } => {
+            let max_ref = hex_protocol::MAX_MULTI_SELECTED_ELEMENTS;
+            let elem_ok = (1..=usize::from(max_ref)).contains(&bundle.elements.len())
+                && bundle.elements.iter().all(|e| {
+                    e.document_epoch == bundle.document_epoch
+                        && &e.frame_id.session_id == session_id
+                        && e.trust == hex_protocol::ContentTrust::UntrustedWebContent
+                        && e.requires_human_confirmation
+                        && !e.css_selector.trim().is_empty()
+                        && crate::workspace::source_safe_text(&e.css_selector, 256)
+                });
+            let css_ok = bundle.css_diffs.as_ref().is_none_or(|p| {
+                p.document_epoch == bundle.document_epoch
+                    && p.requires_human_confirmation
+                    && p.entries.len() <= hex_protocol::MAX_CSS_MUTATIONS_PER_REQUEST
+                    && p.entries.iter().all(|e| {
+                        (1..=max_ref).contains(&e.ref_index)
+                            && valid_css_property(&e.property)
+                            && valid_css_value(&e.before)
+                            && valid_css_value(&e.after)
+                    })
+            });
+            let brush_ok = bundle.brush.as_ref().is_none_or(|b| {
+                b.document_epoch == bundle.document_epoch
+                    && b.requires_human_confirmation
+                    && crate::pair::sha256_hex(b.screenshot_ref.as_str())
+                    && !b.strokes.is_empty()
+                    && b.strokes.len() <= hex_protocol::MAX_BRUSH_STROKES
+                    && b.strokes.iter().all(|s| {
+                        !s.points.is_empty()
+                            && s.points.len() <= hex_protocol::MAX_BRUSH_POINTS_PER_STROKE
+                            && s.points.iter().all(|pt| {
+                                pt.x_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
+                                    && pt.y_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
+                            })
+                            && !s.anchored_element_indices.is_empty()
+                            && s.anchored_element_indices
+                                .iter()
+                                .all(|&i| (1..=max_ref).contains(&i))
+                    })
+            });
+            let trace_ok = bundle.cursor_trace.as_ref().is_none_or(|t| {
+                t.document_epoch == bundle.document_epoch
+                    && t.requires_human_confirmation
+                    && !t.samples.is_empty()
+                    && t.samples.len() <= hex_protocol::MAX_CURSOR_TRACE_SAMPLES
+                    && t.samples.iter().all(|s| {
+                        s.t_ms < hex_protocol::MAX_CURSOR_TRACE_DURATION_MS
+                            && s.x_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
+                            && s.y_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
+                            && s.target_ref_idx.is_none_or(|i| (1..=max_ref).contains(&i))
+                    })
+                    && (hex_protocol::MIN_SEMANTIC_KEYFRAMES
+                        ..=hex_protocol::MAX_SEMANTIC_KEYFRAMES)
+                        .contains(&t.keyframes.len())
+                    && t.keyframes.iter().all(|k| {
+                        k.t_ms < hex_protocol::MAX_CURSOR_TRACE_DURATION_MS
+                            && crate::pair::sha256_hex(k.asset_ref.as_str())
+                    })
+            });
+            (crate::approval::v7(session_id.as_str())
+                && *human_confirmed
+                && bundle.requires_human_confirmation
+                && bundle.trust == hex_protocol::ContentTrust::UntrustedWebContent
+                && elem_ok
+                && css_ok
+                && brush_ok
+                && trace_ok)
+                .then_some(())
+                .ok_or_else(invalid)
+        }
+        C::WarmWorktreePool {
+            workspace_scope_id,
+            target_slots,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && target_slots.is_none_or(|n| {
+                (hex_protocol::MIN_WORKTREE_POOL_SLOTS..=hex_protocol::MAX_WORKTREE_POOL_SLOTS)
+                    .contains(&n)
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ReleaseWorktreePoolSlot {
+            workspace_scope_id,
+            worktree_id,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && valid_bounded_id(worktree_id.as_str()))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::CloneRepository {
+            clone_id,
+            repository_url,
+            parent_workspace_scope_id,
+            target_dir_name,
+            ..
+        } => (crate::approval::v7(clone_id.as_str())
+            && valid_safe_clone_url(repository_url)
+            && valid_bounded_id(parent_workspace_scope_id.as_str())
+            && crate::files::safe(target_dir_name)
+            && !target_dir_name.starts_with('.'))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::UpsertWorkspaceSet {
+            set_id,
+            display_name,
+            primary_scope_id,
+            linked_roots,
+        } => {
+            let mut aliases = std::collections::HashSet::with_capacity(linked_roots.len());
+            let mut scopes = std::collections::HashSet::with_capacity(linked_roots.len() + 1);
+            scopes.insert(primary_scope_id.as_str());
+            let roots_ok = linked_roots.len() <= hex_protocol::MAX_LINKED_WORKSPACE_ROOTS
+                && linked_roots.iter().all(|r| {
+                    valid_workspace_alias(&r.alias)
+                        && aliases.insert(r.alias.as_str())
+                        && valid_bounded_id(r.workspace_scope_id.as_str())
+                        && scopes.insert(r.workspace_scope_id.as_str())
+                        && crate::workspace::source_safe_text(&r.display_name, 128)
+                });
+            (set_id
+                .as_ref()
+                .is_none_or(|s| crate::approval::v7(s.as_str()))
+                && !display_name.trim().is_empty()
+                && crate::workspace::source_safe_text(display_name, 128)
+                && valid_bounded_id(primary_scope_id.as_str())
+                && roots_ok)
+                .then_some(())
+                .ok_or_else(invalid)
+        }
+        C::DeleteWorkspaceSet { set_id } => crate::approval::v7(set_id.as_str())
+            .then_some(())
+            .ok_or_else(invalid),
+        C::ApplyDoctorFix {
+            workspace_scope_id, ..
+        } => workspace_scope_id
+            .as_ref()
+            .is_none_or(|w| valid_bounded_id(w.as_str()))
+            .then_some(())
+            .ok_or_else(invalid),
+        C::UpsertAccountProfile { profile } => (valid_bounded_id(&profile.account_id)
+            && valid_bounded_id(&profile.provider)
+            && !profile.display_label.trim().is_empty()
+            && crate::workspace::source_safe_text(
+                &profile.display_label,
+                hex_protocol::MAX_ACCOUNT_LABEL_BYTES,
+            )
+            && valid_secret_ref_view(&profile.secret_ref)
+            && profile
+                .cli_home_rel
+                .as_deref()
+                .is_none_or(valid_safe_rel_path))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DeleteAccountProfile { account_id } => valid_bounded_id(account_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::SwitchSessionAccount {
+            session_id,
+            bot_id,
+            target_account_id,
+            host_approval_receipt_id,
+            ..
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(bot_id.as_str())
+            && valid_bounded_id(target_account_id)
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
     }
 }
 
@@ -1850,7 +2226,110 @@ impl Lane {
                     }
                     (Self::Query, request_id)
                 }
-                Q::ListCliAdapterManifests => (Self::Query, request_id),
+                Q::ListCliAdapterManifests
+                | Q::GetLspHostStatus
+                | Q::ListWorkspaceSets
+                | Q::RunDoctorChecks { .. }
+                | Q::GetSecretProviderStatus => (Self::Query, request_id),
+                Q::LspGotoDefinition {
+                    workspace_scope_id,
+                    rel_path,
+                    ..
+                }
+                | Q::LspHover {
+                    workspace_scope_id,
+                    rel_path,
+                    ..
+                }
+                | Q::LspFindReferences {
+                    workspace_scope_id,
+                    rel_path,
+                    ..
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || !valid_safe_rel_path(rel_path)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetRepoMap {
+                    workspace_scope_id,
+                    session_id,
+                    mentioned_paths,
+                } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str())
+                        || !session_id
+                            .as_ref()
+                            .is_none_or(|s| crate::approval::v7(s.as_str()))
+                        || mentioned_paths.len() > hex_protocol::MAX_REPO_MAP_MENTIONED_PATHS
+                        || !mentioned_paths.iter().all(|p| valid_safe_rel_path(p))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetVerifyPulse { session_id } => {
+                    if !crate::approval::v7(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetShadowPrecompactStatus { session_id, bot_id } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !bot_id.as_ref().is_none_or(|b| valid_bounded_id(b.as_str()))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetWorktreePoolStatus { workspace_scope_id } => {
+                    if !valid_bounded_id(workspace_scope_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListUnifiedThreads {
+                    workspace_scope_id,
+                    backend_id,
+                    cursor,
+                    limit,
+                    ..
+                } => {
+                    if !workspace_scope_id
+                        .as_ref()
+                        .is_none_or(|w| valid_bounded_id(w.as_str()))
+                        || !backend_id
+                            .as_ref()
+                            .is_none_or(|b| valid_bounded_id(b.as_str()))
+                        || !cursor.as_deref().is_none_or(valid_bounded_id)
+                        || !limit.is_none_or(|n| {
+                            (1..=hex_protocol::MAX_UNIFIED_THREADS_LIMIT).contains(&n)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListAccountProfiles { provider } => {
+                    if !provider.as_deref().is_none_or(valid_bounded_id) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::PreviewAccountSwitch {
+                    session_id,
+                    bot_id,
+                    target_account_id,
+                } => {
+                    if !crate::approval::v7(session_id.as_str())
+                        || !valid_bounded_id(bot_id.as_str())
+                        || !valid_bounded_id(target_account_id)
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
             },
             _ => return Err(invalid()),
         };

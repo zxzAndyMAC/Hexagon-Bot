@@ -20,7 +20,8 @@ use crate::bot_group::{
 use crate::cua_browser::{
     BrowserAnnotationDraft, BrowserDiagnosticsSnapshot, BrowserFrameSummary, BrowserInputAction,
     BrowserNavigationAction, BrowserSessionLifecycleState, BrowserStatusEvent, BrowserViewport,
-    CuaControlAction, CuaEmergencyStopAck, CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint,
+    CssDiffPatch, CssRevertTarget, CssStyleMutation, CuaControlAction, CuaEmergencyStopAck,
+    CuaGlobalSnapshot, CuaRunSnapshot, FrameId, ImagePoint, PickedElement,
 };
 use crate::group_tasks::{
     GroupTask, GroupTaskChangedEvent, GroupTaskComment, GroupTaskPriority, GroupTaskStatus,
@@ -44,6 +45,18 @@ use crate::p1_d61_cli_interop::{
 use crate::p1_mcp_hooks::{
     HookWorkspaceApproval, McpOAuthStartResult, McpServerConfig, McpServerDraftInput,
     McpWorkspaceApproval, UserHookDraftSynthesisResult, UserToolHookSpec,
+};
+use crate::p2a_code_intel::{
+    LspHostStatus, LspHoverResult, LspLocation, LspPosition, RepoMapSnapshot,
+    ShadowPrecompactStatus, VerifyPulseEnvelope,
+};
+use crate::p2b_visual_workspace::{
+    AllowlistedFixId, DoctorReport, LinkedWorkspaceRoot, MultiElementAnnotationBundle,
+    ThreadStatusFacet, UnifiedThreadRow, WorkspaceSetView, WorktreePoolSlotView,
+};
+use crate::p2c_accounts_drafts::{
+    AccountProfileInput, AccountProfileView, AccountSwitchPreview, DraftConflict,
+    SecretProviderStatusEntry,
 };
 use crate::primitives::{
     ActionId, ApprovalReceiptId, AttachmentToken, BackendId, BackendUpdatePlanId, BotId, CommandId,
@@ -524,6 +537,75 @@ pub enum QueryRequest {
         session_id: SessionId,
     },
     ListCliAdapterManifests,
+
+    // ADE-CORE-P2 Wave P2-A Queries
+    LspGotoDefinition {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        position: LspPosition,
+    },
+    LspHover {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        position: LspPosition,
+    },
+    LspFindReferences {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        position: LspPosition,
+        #[serde(default)]
+        include_declaration: bool,
+    },
+    GetRepoMap {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default)]
+        mentioned_paths: Vec<String>,
+    },
+    GetLspHostStatus,
+    GetVerifyPulse {
+        session_id: SessionId,
+    },
+    GetShadowPrecompactStatus {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<BotId>,
+    },
+
+    // ADE-CORE-P2 Wave P2-B Queries
+    GetWorktreePoolStatus {
+        workspace_scope_id: WorkspaceScopeId,
+    },
+    ListWorkspaceSets,
+    ListUnifiedThreads {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_facet: Option<ThreadStatusFacet>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_id: Option<BackendId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    RunDoctorChecks {
+        #[serde(default)]
+        include_ai_guidance: bool,
+    },
+
+    // ADE-CORE-P2 Wave P2-C Queries
+    ListAccountProfiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+    },
+    PreviewAccountSwitch {
+        session_id: SessionId,
+        bot_id: BotId,
+        target_account_id: String,
+    },
+    GetSecretProviderStatus,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -934,6 +1016,71 @@ pub enum QueryResponse {
     },
     CliAdapterManifestList {
         manifests: Vec<CliAdapterManifest>,
+    },
+
+    // ADE-CORE-P2 Wave P2-A Query Responses
+    LspLocations {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        locations: Vec<LspLocation>,
+        #[serde(default)]
+        truncated: bool,
+    },
+    LspHoverResult {
+        workspace_scope_id: WorkspaceScopeId,
+        result: LspHoverResult,
+    },
+    RepoMapSnapshot {
+        snapshot: RepoMapSnapshot,
+    },
+    LspHostStatus {
+        status: LspHostStatus,
+    },
+    VerifyPulse {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope: Option<VerifyPulseEnvelope>,
+    },
+    ShadowPrecompactStatus {
+        session_id: SessionId,
+        #[serde(default)]
+        statuses: Vec<ShadowPrecompactStatus>,
+    },
+
+    // ADE-CORE-P2 Wave P2-B Query Responses
+    WorktreePoolStatus {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        slots: Vec<WorktreePoolSlotView>,
+        #[serde(default)]
+        low_disk_paused: bool,
+    },
+    WorkspaceSetList {
+        #[serde(default)]
+        sets: Vec<WorkspaceSetView>,
+    },
+    UnifiedThreadList {
+        #[serde(default)]
+        rows: Vec<UnifiedThreadRow>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        #[serde(default)]
+        has_more: bool,
+    },
+    DoctorReport {
+        report: DoctorReport,
+    },
+
+    // ADE-CORE-P2 Wave P2-C Query Responses
+    AccountProfileList {
+        #[serde(default)]
+        profiles: Vec<AccountProfileView>,
+    },
+    AccountSwitchPreview {
+        preview: AccountSwitchPreview,
+    },
+    SecretProviderStatus {
+        #[serde(default)]
+        providers: Vec<SecretProviderStatusEntry>,
     },
 }
 
@@ -1686,6 +1833,10 @@ pub enum CommandRequest {
         retained_attachment_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stashed_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_revision: Option<SafeU64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_id: Option<String>,
     },
 
     // Wave 3.4A: Hot-upgrade control, UI resume persistence, whitelisted storage cleanup,
@@ -2131,6 +2282,79 @@ pub enum CommandRequest {
     DeleteCliAdapterManifest {
         manifest_id: String,
     },
+
+    // ADE-CORE-P2 Wave P2-B Commands
+    PickBrowserElement {
+        session_id: SessionId,
+        frame_id: FrameId,
+        point: ImagePoint,
+    },
+    PreviewBrowserCssEdits {
+        session_id: SessionId,
+        expected_document_epoch: SafeU64,
+        edits: Vec<CssStyleMutation>,
+    },
+    RevertBrowserCssEdits {
+        session_id: SessionId,
+        expected_document_epoch: SafeU64,
+        target: CssRevertTarget,
+    },
+    SubmitVisualAnnotationBundle {
+        session_id: SessionId,
+        bundle: Box<MultiElementAnnotationBundle>,
+        #[serde(default)]
+        human_confirmed: bool,
+    },
+    WarmWorktreePool {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_slots: Option<u8>,
+    },
+    ReleaseWorktreePoolSlot {
+        workspace_scope_id: WorkspaceScopeId,
+        worktree_id: WorktreeId,
+    },
+    CloneRepository {
+        clone_id: UuidV7,
+        repository_url: String,
+        parent_workspace_scope_id: WorkspaceScopeId,
+        target_dir_name: String,
+        #[serde(default)]
+        shallow: bool,
+    },
+    UpsertWorkspaceSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set_id: Option<UuidV7>,
+        display_name: String,
+        primary_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        linked_roots: Vec<LinkedWorkspaceRoot>,
+    },
+    DeleteWorkspaceSet {
+        set_id: UuidV7,
+    },
+    ApplyDoctorFix {
+        fix_id: AllowlistedFixId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+
+    // ADE-CORE-P2 Wave P2-C Commands
+    UpsertAccountProfile {
+        profile: AccountProfileInput,
+    },
+    DeleteAccountProfile {
+        account_id: String,
+    },
+    SwitchSessionAccount {
+        session_id: SessionId,
+        bot_id: BotId,
+        target_account_id: String,
+        #[serde(default)]
+        use_shadow_draft: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
 }
 
 /// Acknowledgements returned on the `Command` channel.
@@ -2515,6 +2739,13 @@ pub enum CommandResponse {
         /// `true` when empty text + empty stashed_text + 0 attachments deleted the SQLite draft row.
         #[serde(default)]
         cleared: bool,
+        #[serde(default)]
+        revision: SafeU64,
+        #[serde(default)]
+        writer_window_id: String,
+    },
+    SessionDraftConflict {
+        conflict: DraftConflict,
     },
 
     // Wave 3.4A Command Responses
@@ -2808,6 +3039,73 @@ pub enum CommandResponse {
     },
     CliAdapterManifestDeleted {
         manifest_id: String,
+    },
+
+    // ADE-CORE-P2 Wave P2-B Command Responses
+    BrowserElementPicked {
+        session_id: SessionId,
+        element: Box<PickedElement>,
+    },
+    BrowserCssEditsPreviewed {
+        session_id: SessionId,
+        patch: CssDiffPatch,
+    },
+    BrowserCssEditsReverted {
+        session_id: SessionId,
+        document_epoch: SafeU64,
+    },
+    VisualAnnotationBundleAccepted {
+        session_id: SessionId,
+        document_epoch: SafeU64,
+        element_count: u8,
+    },
+    WorktreePoolWarmed {
+        workspace_scope_id: WorkspaceScopeId,
+        #[serde(default)]
+        slots: Vec<WorktreePoolSlotView>,
+        #[serde(default)]
+        low_disk_paused: bool,
+    },
+    WorktreePoolSlotReleased {
+        workspace_scope_id: WorkspaceScopeId,
+        worktree_id: WorktreeId,
+        #[serde(default)]
+        reused: bool,
+    },
+    RepositoryCloneStarted {
+        clone_id: UuidV7,
+        #[serde(default)]
+        accepted_at_ms: SafeU64,
+    },
+    WorkspaceSetSaved {
+        set: WorkspaceSetView,
+    },
+    WorkspaceSetDeleted {
+        set_id: UuidV7,
+    },
+    DoctorFixApplied {
+        fix_id: AllowlistedFixId,
+        #[serde(default)]
+        applied: bool,
+        #[serde(default)]
+        summary: String,
+    },
+
+    // ADE-CORE-P2 Wave P2-C Command Responses
+    AccountProfileSaved {
+        profile: AccountProfileView,
+    },
+    AccountProfileDeleted {
+        account_id: String,
+    },
+    SessionAccountSwitched {
+        session_id: SessionId,
+        bot_id: BotId,
+        account_id: String,
+        #[serde(default)]
+        new_epoch_no: u32,
+        #[serde(default)]
+        used_shadow_draft: bool,
     },
 }
 
