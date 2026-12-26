@@ -992,6 +992,13 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "UpsertCliAdapterManifest",
         "DeleteCliAdapterManifest",
         "CliAdapterManifest",
+        // ADE-CORE-P2 contract-mandated DTOs (§3.2, §5.1)
+        "ThreadStatusFacet",
+        "UnifiedThreadRow",
+        "ListUnifiedThreads",
+        "UnifiedThreadList",
+        "createListUnifiedThreadsFrame",
+        "DoctorCheckItem",
     ];
     let strip_approved_tokens = |input: &str| -> String {
         let mut out = input.to_owned();
@@ -1081,6 +1088,9 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "p1_mcp_hooks.rs",
         "p1_collab_resilience.rs",
         "p1_d61_cli_interop.rs",
+        "p2a_code_intel.rs",
+        "p2b_visual_workspace.rs",
+        "p2c_accounts_drafts.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
@@ -6724,6 +6734,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             },
         ],
         updated_at_ms: ts,
+        revision: SafeU64::ZERO,
+        writer_window_id: String::new(),
     };
     let draft_resp_wire = roundtrip(&ServerFrame::QueryResult {
         request_id: RequestId::new("q-draft-hit"),
@@ -6742,6 +6754,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             attachment_tokens: vec![AttachmentToken::new("tok_new_01")],
             retained_attachment_ids: vec![sha_a.clone()],
             stashed_text: Some("Stashed note".to_owned()),
+            base_revision: None,
+            window_id: None,
         },
     };
     let save_wire = roundtrip(&save_cmd)?;
@@ -6755,6 +6769,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             updated_at_ms: ts,
             attachment_count: 2,
             cleared: false,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         },
     })?;
     let cleared_wire = roundtrip(&ServerFrame::CommandAck {
@@ -6764,6 +6780,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             updated_at_ms: ts,
             attachment_count: 0,
             cleared: true,
+            revision: SafeU64::from_u32(2),
+            writer_window_id: String::new(),
         },
     })?;
     assert!(cleared_wire.contains(r#""cleared":true"#));
@@ -6781,6 +6799,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             stashed_text: Some(
                 "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
             ),
+            base_revision: None,
+            window_id: None,
         },
     };
     let full_save_tokens_wire = roundtrip(&full_save_tokens)?;
@@ -6802,6 +6822,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
             stashed_text: Some(
                 "b".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
             ),
+            base_revision: None,
+            window_id: None,
         },
     };
     let full_save_retained_wire = roundtrip(&full_save_retained)?;
@@ -6840,6 +6862,8 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
                     })
                     .collect(),
                 updated_at_ms: ts,
+                revision: SafeU64::from_u32(3),
+                writer_window_id: "win-1".to_owned(),
             }),
         },
     };
@@ -10150,6 +10174,524 @@ fn p1bc_proto_roundtrip_legacy_compat_and_ts_exports() -> TestResult {
         assert!(
             ts.contains(sym),
             "generated TS bindings missing P1BC symbol `{sym}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn ade_core_p2_all_roundtrip_legacy_compat_and_zero_proxy() -> TestResult {
+    let session_id = SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6001");
+    let bot_id = BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6002");
+    let backend_id = BackendId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6003");
+    let scope_id = WorkspaceScopeId::new("ws-p2-main");
+    let linked_scope_id = WorkspaceScopeId::new("ws-p2-shared");
+    let worktree_id = WorktreeId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6004");
+    let clone_id = UuidV7::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6005");
+    let set_id = UuidV7::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d6006");
+    let sha = Sha256Hex::new("c".repeat(64));
+    let ts = SafeU64::new(1_766_500_000_000)?;
+
+    // 1. P2-A: LSP, RepoMap, VerifyPulse, ShadowPrecompact roundtrips & defaults
+    let pos = LspPosition {
+        line: 42,
+        character: 8,
+    };
+    let loc = LspLocation {
+        rel_path: "src/lib.rs".to_owned(),
+        range: LspRange {
+            start: pos,
+            end: LspPosition {
+                line: 42,
+                character: 20,
+            },
+        },
+        preview: Some("pub fn compile()".to_owned()),
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("p2a-def"),
+        query: QueryRequest::LspGotoDefinition {
+            workspace_scope_id: scope_id.clone(),
+            rel_path: "src/main.rs".to_owned(),
+            position: pos,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2a-def"),
+        result: QueryResponse::LspLocations {
+            workspace_scope_id: scope_id.clone(),
+            locations: vec![loc],
+            truncated: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2a-hover"),
+        result: QueryResponse::LspHoverResult {
+            workspace_scope_id: scope_id.clone(),
+            result: LspHoverResult {
+                rel_path: "src/main.rs".to_owned(),
+                position: pos,
+                contents_markdown: Some("`fn main()`".to_owned()),
+                range: None,
+                language_id: Some(LspLanguageId::Rust),
+            },
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2a-lsp-status"),
+        result: QueryResponse::LspHostStatus {
+            status: LspHostStatus {
+                max_live_lsps: MAX_LIVE_LSPS,
+                active_count: 1,
+                instances: vec![LspInstanceSummary {
+                    workspace_scope_id: scope_id.clone(),
+                    language_id: LspLanguageId::Rust,
+                    state: LspInstanceState::Warm,
+                    rss_bytes: SafeU64::from_u32(128_000_000),
+                    effective_ttl_ms: SafeU64::from_u32(180_000),
+                    last_used_at_ms: Some(ts),
+                }],
+                symbol_cache_bytes: SafeU64::from_u32(64_000),
+                updated_at_ms: ts,
+            },
+        },
+    })?;
+    let repo_map = RepoMapSnapshot {
+        workspace_scope_id: scope_id.clone(),
+        head_oid: "deadbeef".to_owned(),
+        tracked_tree_digest: Some(sha.clone()),
+        static_segment: RepoMapSegment {
+            kind: RepoMapSegmentKind::StaticL1,
+            content: "src/lib.rs: pub fn run()".to_owned(),
+            estimated_tokens: 120,
+            file_count: 12,
+        },
+        dynamic_segment: Some(RepoMapSegment {
+            kind: RepoMapSegmentKind::DynamicL3,
+            content: "src/main.rs: fn main()".to_owned(),
+            estimated_tokens: 40,
+            file_count: 2,
+        }),
+        total_estimated_tokens: 160,
+        used_warm_lsp: false,
+        generated_at_ms: ts,
+    };
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2a-map"),
+        result: QueryResponse::RepoMapSnapshot { snapshot: repo_map },
+    })?;
+    let pulse = VerifyPulseEnvelope {
+        session_id: session_id.clone(),
+        workspace_scope_id: Some(scope_id.clone()),
+        workspace_edit_gen: SafeU64::from_u32(7),
+        trust: ContentTrust::UntrustedWebContent,
+        cards: vec![RootCauseCard {
+            trust: ContentTrust::UntrustedWebContent,
+            primary: VerifyPulseDiagnostic {
+                layer: VerifyPulseLayer::Server,
+                at_ms: ts,
+                path: "/api/items/:id".to_owned(),
+                code_or_status: "500".to_owned(),
+                message: "panic in handler".to_owned(),
+                fingerprint: sha.clone(),
+            },
+            correlated_browser_symptoms: vec![VerifyPulseDiagnostic {
+                layer: VerifyPulseLayer::Browser,
+                at_ms: ts,
+                path: "/api/items/:id".to_owned(),
+                code_or_status: "500".to_owned(),
+                message: "HTTP 500".to_owned(),
+                fingerprint: sha.clone(),
+            }],
+        }],
+        circuit_breaker: VerifyPulseCircuitBreakerState::Tripped {
+            repeated_rounds: 2,
+            fingerprints: vec![sha.clone()],
+        },
+        rendered_l3_bytes: 512,
+        updated_at_ms: ts,
+    };
+    let shadow = ShadowPrecompactStatus {
+        session_id: session_id.clone(),
+        bot_id: bot_id.clone(),
+        profile: ProviderCacheProfile::Anthropic1h,
+        phase: ShadowPrecompactPhase::Ready,
+        trigger_at_ms: SafeU64::from_u32(3_240_000),
+        cache_expires_at_ms: SafeU64::from_u32(3_600_000),
+        source_through_seq: SafeU64::from_u32(99),
+        workspace_generation: SafeU64::from_u32(4),
+        capsule_sha256: Some(sha.clone()),
+        updated_at_ms: ts,
+    };
+    let _ = roundtrip(&StreamDeltaEvent::VerifyPulseUpdated {
+        session_id: session_id.clone(),
+        envelope: Box::new(pulse),
+        seq: SafeU64::from_u32(1),
+    })?;
+    let _ = roundtrip(&StreamDeltaEvent::ShadowPrecompactReady {
+        session_id: session_id.clone(),
+        status: Box::new(shadow),
+        seq: SafeU64::from_u32(2),
+    })?;
+
+    // 2. P2-B: Visual closed-loop, Worktree pool, Safe clone, WorkspaceSet, Threads, Doctor
+    let frame_id = FrameId {
+        session_id: session_id.clone(),
+        target_generation: SafeU64::from_u32(1),
+        document_epoch: SafeU64::from_u32(5),
+        sequence: SafeU64::from_u32(9),
+    };
+    let picked = PickedElement {
+        trust: ContentTrust::UntrustedWebContent,
+        frame_id: frame_id.clone(),
+        document_epoch: SafeU64::from_u32(5),
+        css_selector: "button.primary".to_owned(),
+        fallback_locator: Some("role=button[name='Save']".to_owned()),
+        source_hint: Some("src/App.tsx:18".to_owned()),
+        tag: "button".to_owned(),
+        bbox: ViewportBbox {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 36.0,
+        },
+        attributes: vec![BrowserAttributePair {
+            name: "class".to_owned(),
+            value: "primary".to_owned(),
+        }],
+        computed_styles: vec![BrowserAttributePair {
+            name: "color".to_owned(),
+            value: "rgb(255, 255, 255)".to_owned(),
+        }],
+        style_sheet_id: Some("ss-1".to_owned()),
+        requires_human_confirmation: true,
+    };
+    let css_patch = CssDiffPatch {
+        trust: ContentTrust::UntrustedWebContent,
+        document_epoch: SafeU64::from_u32(5),
+        entries: vec![CssDiffEntry {
+            ref_index: 1,
+            selector: "button.primary".to_owned(),
+            source_hint: Some("src/App.tsx:18".to_owned()),
+            property: "border-radius".to_owned(),
+            before: "4px".to_owned(),
+            after: "8px".to_owned(),
+        }],
+        inline_style_fallback: false,
+        requires_human_confirmation: true,
+    };
+    let bundle = MultiElementAnnotationBundle {
+        trust: ContentTrust::UntrustedWebContent,
+        document_epoch: SafeU64::from_u32(5),
+        elements: vec![picked],
+        css_diffs: Some(css_patch.clone()),
+        brush: Some(BrushAnnotationLayer {
+            trust: ContentTrust::UntrustedWebContent,
+            document_epoch: SafeU64::from_u32(5),
+            screenshot_ref: sha.clone(),
+            strokes: vec![BrushStroke {
+                kind: BrushStrokeKind::Arrow,
+                points: vec![
+                    BrushPoint {
+                        x_permille: 100,
+                        y_permille: 120,
+                    },
+                    BrushPoint {
+                        x_permille: 240,
+                        y_permille: 260,
+                    },
+                ],
+                anchored_element_indices: vec![1],
+            }],
+            requires_human_confirmation: true,
+        }),
+        cursor_trace: Some(SparseCursorTrace {
+            trust: ContentTrust::UntrustedWebContent,
+            document_epoch: SafeU64::from_u32(5),
+            samples: vec![CursorSample {
+                t_ms: 0,
+                x_permille: 100,
+                y_permille: 120,
+                kind: CursorSampleKind::Click,
+                target_ref_idx: Some(1),
+            }],
+            keyframes: vec![
+                SemanticKeyframe {
+                    t_ms: 0,
+                    reason: SemanticKeyframeReason::Click,
+                    asset_ref: sha.clone(),
+                },
+                SemanticKeyframe {
+                    t_ms: 500,
+                    reason: SemanticKeyframeReason::DomChange,
+                    asset_ref: sha.clone(),
+                },
+                SemanticKeyframe {
+                    t_ms: 1_000,
+                    reason: SemanticKeyframeReason::RouteChange,
+                    asset_ref: sha.clone(),
+                },
+            ],
+            requires_human_confirmation: true,
+        }),
+        requires_human_confirmation: true,
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("p2b-bundle"),
+        command: CommandRequest::SubmitVisualAnnotationBundle {
+            session_id: session_id.clone(),
+            bundle: Box::new(bundle),
+            human_confirmed: true,
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("p2b-css-revert"),
+        command: CommandRequest::RevertBrowserCssEdits {
+            session_id: session_id.clone(),
+            expected_document_epoch: SafeU64::from_u32(5),
+            target: CssRevertTarget::Single {
+                ref_index: 1,
+                property: "border-radius".to_owned(),
+            },
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2b-pool"),
+        result: QueryResponse::WorktreePoolStatus {
+            workspace_scope_id: scope_id.clone(),
+            slots: vec![WorktreePoolSlotView {
+                slot_id: "slot-0".to_owned(),
+                workspace_scope_id: scope_id.clone(),
+                state: WorktreePoolSlotState::StandbyWarm,
+                leased_worktree_id: Some(worktree_id.clone()),
+                cow_seeded: true,
+                updated_at_ms: ts,
+            }],
+            low_disk_paused: false,
+        },
+    })?;
+    let _ = roundtrip(&StreamDeltaEvent::CloneProgress {
+        session_id: session_id.clone(),
+        event: CloneProgressEvent {
+            clone_id: clone_id.clone(),
+            stage: CloneProgressStage::ReceivingObjects,
+            percent: 45,
+            message: "Receiving objects 45%".to_owned(),
+            workspace: None,
+            updated_at_ms: ts,
+        },
+        seq: SafeU64::from_u32(3),
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2b-sets"),
+        result: QueryResponse::WorkspaceSetList {
+            sets: vec![WorkspaceSetView {
+                set_id: set_id.clone(),
+                display_name: "Core + Shared".to_owned(),
+                primary_scope_id: scope_id.clone(),
+                linked_roots: vec![LinkedWorkspaceRoot {
+                    alias: "shared".to_owned(),
+                    workspace_scope_id: linked_scope_id,
+                    display_name: "shared-lib".to_owned(),
+                    read_only: true,
+                }],
+                created_at_ms: ts,
+                updated_at_ms: ts,
+            }],
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2b-threads"),
+        result: QueryResponse::UnifiedThreadList {
+            rows: vec![UnifiedThreadRow {
+                session_id: session_id.clone(),
+                title: "Refactor auth".to_owned(),
+                workspace_scope_id: Some(scope_id.clone()),
+                workspace_label: "hexagon".to_owned(),
+                worktree_branch: Some("feat/auth".to_owned()),
+                backend_id: Some(backend_id),
+                status_facet: ThreadStatusFacet::Running,
+                has_needs_you: false,
+                has_verify_alert: false,
+                active_epoch_no: 2,
+                updated_at_ms: ts,
+            }],
+            next_cursor: None,
+            has_more: false,
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2b-doctor"),
+        result: QueryResponse::DoctorReport {
+            report: DoctorReport {
+                checks: vec![DoctorCheckItem {
+                    check_id: "connection".to_owned(),
+                    domain: DoctorDomain::NetworkConnectivity,
+                    severity: DoctorSeverity::Ok,
+                    plain_cause_i18n_key: "doctor.ready".to_owned(),
+                    impact_i18n_key: "doctor.noImpact".to_owned(),
+                    suggested_fix_id: Some(AllowlistedFixId::RefreshProbeCache),
+                    detail_redacted: String::new(),
+                }],
+                ai_guidance_markdown: None,
+                generated_at_ms: ts,
+            },
+        },
+    })?;
+
+    // 3. P2-C: Secret providers, Account hot-switch, Multi-window Draft CAS & legacy compat
+    let secret_ref = SecretRefView {
+        provider: SecretProviderKind::OnePasswordCli,
+        uri: "op://Work/Anthropic/credential".to_owned(),
+        redacted_label: "op://Work/Anthropic/credential".to_owned(),
+    };
+    let profile = AccountProfileView {
+        account_id: "acct-anthropic-1".to_owned(),
+        provider: "anthropic".to_owned(),
+        display_label: "Work Org".to_owned(),
+        secret_ref: secret_ref.clone(),
+        cli_home_rel: Some("acct-1".to_owned()),
+        priority: 1,
+        enabled: true,
+        health: AccountHealth::SoftWarn {
+            remaining_bps: 1_500,
+        },
+        cooldown_until_ms: None,
+        updated_at_ms: ts,
+    };
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2c-accts"),
+        result: QueryResponse::AccountProfileList {
+            profiles: vec![profile],
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2c-preview"),
+        result: QueryResponse::AccountSwitchPreview {
+            preview: AccountSwitchPreview {
+                session_id: session_id.clone(),
+                bot_id: bot_id.clone(),
+                from_account_id: "acct-anthropic-1".to_owned(),
+                to_account_id: "acct-anthropic-2".to_owned(),
+                requires_user_confirm: true,
+                est_cache_rebuild_tokens: SafeU64::from_u32(42_000),
+                est_cost_microusd: SafeU64::from_u32(126_000),
+                has_shadow_draft: true,
+                action_digest: Some(sha.clone()),
+            },
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("p2c-secrets"),
+        result: QueryResponse::SecretProviderStatus {
+            providers: vec![SecretProviderStatusEntry {
+                provider: SecretProviderKind::OnePasswordCli,
+                available: true,
+                active_lease_count: 0,
+                lease_epoch: SafeU64::from_u32(3),
+                last_zeroize_reason: Some(SecretLeaseZeroizeReason::ScreenLocked),
+                last_zeroized_at_ms: Some(ts),
+            }],
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("p2c-conflict"),
+        result: CommandResponse::SessionDraftConflict {
+            conflict: DraftConflict {
+                session_id: session_id.clone(),
+                server_revision: SafeU64::from_u32(5),
+                server_text: "Latest text from window B".to_owned(),
+                server_stashed_text: None,
+                server_writer_window_id: "win-b".to_owned(),
+                server_updated_at_ms: ts,
+            },
+        },
+    })?;
+    let _ = roundtrip(&StreamDeltaEvent::SessionDraftUpdated {
+        session_id: session_id.clone(),
+        revision: SafeU64::from_u32(5),
+        writer_window_id: "win-b".to_owned(),
+        updated_at_ms: ts,
+        cleared: false,
+        seq: SafeU64::from_u32(4),
+    })?;
+
+    // 4. Legacy missing-field JSON compatibility for additive P2 fields
+    let legacy_save: CommandRequest = from_str(
+        r#"{"op":"save_session_draft","session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d6001","text":"hi"}"#,
+    )?;
+    match legacy_save {
+        CommandRequest::SaveSessionDraft {
+            base_revision,
+            window_id,
+            ..
+        } => {
+            assert_eq!(base_revision, None);
+            assert_eq!(window_id, None);
+        }
+        other => return Err(format!("unexpected legacy SaveSessionDraft: {other:?}").into()),
+    }
+    let legacy_draft: SessionDraft = from_str(
+        r#"{"session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d6001","text":"hi","updated_at_ms":1000}"#,
+    )?;
+    assert_eq!(legacy_draft.revision, SafeU64::ZERO);
+    assert_eq!(legacy_draft.writer_window_id, "");
+
+    let legacy_saved: CommandResponse = from_str(
+        r#"{"op":"session_draft_saved","session_id":"01960c1a-7b2e-7a11-8f30-aa2b3c4d6001","updated_at_ms":1000,"attachment_count":0}"#,
+    )?;
+    match legacy_saved {
+        CommandResponse::SessionDraftSaved {
+            revision,
+            writer_window_id,
+            ..
+        } => {
+            assert_eq!(revision, SafeU64::ZERO);
+            assert_eq!(writer_window_id, "");
+        }
+        other => return Err(format!("unexpected legacy SessionDraftSaved: {other:?}").into()),
+    }
+
+    let minimal_bundle: MultiElementAnnotationBundle = from_str(r#"{"document_epoch":5}"#)?;
+    assert_eq!(minimal_bundle.trust, ContentTrust::UntrustedWebContent);
+    assert!(minimal_bundle.requires_human_confirmation);
+
+    // 5. TypeScript export coverage + D41 zero-proxy invariant
+    let ts_bindings = export_typescript()?;
+    assert!(
+        !ts_bindings.to_ascii_lowercase().contains("proxy"),
+        "D41 protocol contract forbids any proxy fields"
+    );
+    for sym in [
+        "export type LspLanguageId =",
+        "export type RepoMapSnapshot =",
+        "export type VerifyPulseEnvelope =",
+        "export type ShadowPrecompactStatus =",
+        "export type PickedElement =",
+        "export type CssDiffPatch =",
+        "export type MultiElementAnnotationBundle =",
+        "export type BrushAnnotationLayer =",
+        "export type SparseCursorTrace =",
+        "export type WorktreePoolSlotView =",
+        "export type CloneProgressEvent =",
+        "export type WorkspaceSetView =",
+        "export type UnifiedThreadRow =",
+        "export type DoctorReport =",
+        "export type SecretRefView =",
+        "export type AccountProfileView =",
+        "export type AccountSwitchPreview =",
+        "export type SecretLeaseZeroizeReason =",
+        "export type DraftConflict =",
+        r#"kind: "verify_pulse_updated""#,
+        r#"kind: "shadow_precompact_ready""#,
+        r#"kind: "clone_progress""#,
+        r#"kind: "session_draft_updated""#,
+        r#"op: "session_draft_conflict""#,
+    ] {
+        assert!(
+            ts_bindings.contains(sym),
+            "generated TS bindings missing P2 symbol `{sym}`"
         );
     }
 

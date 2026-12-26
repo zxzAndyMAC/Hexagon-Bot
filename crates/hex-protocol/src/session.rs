@@ -10,6 +10,8 @@ use crate::p1_collab_resilience::{
     AskWizardState, AskWizardView, QuestionBubbleState, QuestionBubbleView,
 };
 use crate::p1_d61_cli_interop::{CliInteropHandoffMode, CliInteropReconcileSummary};
+use crate::p2a_code_intel::{ShadowPrecompactStatus, VerifyPulseEnvelope};
+use crate::p2b_visual_workspace::CloneProgressEvent;
 use crate::primitives::{
     AttachmentToken, BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, GroupTaskId,
     NeedsYouEntryId, ProcessCleanupStatus, ProposedPlanId, ProtocolError, SafeU64, SessionId,
@@ -286,6 +288,10 @@ pub struct SessionDraft {
     #[serde(default)]
     pub attachments: Vec<SessionDraftAttachment>,
     pub updated_at_ms: SafeU64,
+    #[serde(default)]
+    pub revision: SafeU64,
+    #[serde(default)]
+    pub writer_window_id: String,
 }
 
 /// Structured harness tool execution payload rendered inline in View 1 timeline cards (D36-3).
@@ -895,6 +901,33 @@ pub enum StreamDeltaEvent {
         child_task_id: GroupTaskId,
         bubble_epoch: SafeU64,
         state: QuestionBubbleState,
+        seq: SafeU64,
+    },
+    VerifyPulseUpdated {
+        session_id: SessionId,
+        envelope: Box<VerifyPulseEnvelope>,
+        seq: SafeU64,
+    },
+    ShadowPrecompactReady {
+        session_id: SessionId,
+        status: Box<ShadowPrecompactStatus>,
+        seq: SafeU64,
+    },
+    CloneProgress {
+        session_id: SessionId,
+        event: CloneProgressEvent,
+        seq: SafeU64,
+    },
+    SessionDraftUpdated {
+        session_id: SessionId,
+        #[serde(default)]
+        revision: SafeU64,
+        #[serde(default)]
+        writer_window_id: String,
+        #[serde(default)]
+        updated_at_ms: SafeU64,
+        #[serde(default)]
+        cleared: bool,
         seq: SafeU64,
     },
 }

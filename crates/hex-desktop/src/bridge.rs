@@ -69,7 +69,12 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | QueryRequest::RefreshQuotaWindows { .. }
                     | QueryRequest::PreviewConfigBackupImport { .. }
                     | QueryRequest::ScanEcosystemConfigs { .. }
-                    | QueryRequest::FetchGitHubFailedCheckLogs { .. },
+                    | QueryRequest::FetchGitHubFailedCheckLogs { .. }
+                    | QueryRequest::LspGotoDefinition { .. }
+                    | QueryRequest::LspHover { .. }
+                    | QueryRequest::LspFindReferences { .. }
+                    | QueryRequest::GetRepoMap { .. }
+                    | QueryRequest::RunDoctorChecks { .. },
                 ..
             } | ClientFrame::Command {
                 command: ConfirmBackendUpdate { .. }
@@ -107,7 +112,12 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | StartMcpOAuth { .. }
                     | SynthesizeUserHookDraft { .. }
                     | SwitchToCliPty { .. }
-                    | ReconcileCliPtyExit { .. },
+                    | ReconcileCliPtyExit { .. }
+                    | WarmWorktreePool { .. }
+                    | ReleaseWorktreePoolSlot { .. }
+                    | CloneRepository { .. }
+                    | ApplyDoctorFix { .. }
+                    | SwitchSessionAccount { .. },
                 ..
             }
         )
@@ -128,7 +138,7 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
             ..
         } => Duration::from_secs(190),
         ClientFrame::Command {
-            command: CommandRequest::RunGitSyncOp { .. },
+            command: CommandRequest::RunGitSyncOp { .. } | CommandRequest::CloneRepository { .. },
             ..
         } => Duration::from_secs(60),
         ClientFrame::Command {
@@ -156,7 +166,10 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 | CommandRequest::CreateGitBranch { .. }
                 | CommandRequest::UndoEpochRotation { .. }
                 | CommandRequest::StartMcpOAuth { .. }
-                | CommandRequest::RevokeMcpOAuth { .. },
+                | CommandRequest::RevokeMcpOAuth { .. }
+                | CommandRequest::PickBrowserElement { .. }
+                | CommandRequest::PreviewBrowserCssEdits { .. }
+                | CommandRequest::RevertBrowserCssEdits { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),
@@ -1293,6 +1306,8 @@ mod w33b_tests {
             attachment_tokens: Vec::new(),
             retained_attachment_ids: Vec::new(),
             stashed_text: None,
+            base_revision: None,
+            window_id: None,
         });
 
         assert!(!execution(&get));
@@ -1341,6 +1356,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             CommandRequest::SaveSessionDraft {
                 session_id: sid.clone(),
@@ -1350,6 +1367,8 @@ mod w33b_tests {
                 )],
                 retained_attachment_ids: vec![sha_a.clone()],
                 stashed_text: Some("Stashed\tline\r\n2".into()),
+                base_revision: Some(SafeU64::from_u32(2)),
+                window_id: Some("win-a".into()),
             },
             CommandRequest::SaveSessionDraft {
                 session_id: sid.clone(),
@@ -1361,6 +1380,8 @@ mod w33b_tests {
                 stashed_text: Some(
                     "y".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES),
                 ),
+                base_revision: None,
+                window_id: None,
             },
             CommandRequest::SaveSessionDraft {
                 session_id: sid.clone(),
@@ -1368,6 +1389,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: Some("z".repeat(MAX_SESSION_DRAFT_STASHED_BYTES)),
+                base_revision: None,
+                window_id: None,
             },
         ];
         for ok_cmd in &valid_cases {
@@ -1385,6 +1408,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // UUIDv4 session_id
             CommandRequest::SaveSessionDraft {
@@ -1393,6 +1418,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // text > 32 KiB
             CommandRequest::SaveSessionDraft {
@@ -1401,6 +1428,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // stashed_text > 32 KiB
             CommandRequest::SaveSessionDraft {
@@ -1409,6 +1438,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: Some("y".repeat(MAX_SESSION_DRAFT_STASHED_BYTES + 1)),
+                base_revision: None,
+                window_id: None,
             },
             // Combined text (32 KiB) + stashed_text (16 KiB + 1) > 48 KiB
             CommandRequest::SaveSessionDraft {
@@ -1419,6 +1450,8 @@ mod w33b_tests {
                 stashed_text: Some(
                     "y".repeat(MAX_SESSION_DRAFT_COMBINED_BYTES - MAX_SESSION_DRAFT_TEXT_BYTES + 1),
                 ),
+                base_revision: None,
+                window_id: None,
             },
             // NUL byte in text
             CommandRequest::SaveSessionDraft {
@@ -1427,6 +1460,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Illegal C0 ESC in text
             CommandRequest::SaveSessionDraft {
@@ -1435,6 +1470,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // DEL in stashed_text
             CommandRequest::SaveSessionDraft {
@@ -1443,6 +1480,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: Some("stash\x7fbad".into()),
+                base_revision: None,
+                window_id: None,
             },
             // NUL in stashed_text
             CommandRequest::SaveSessionDraft {
@@ -1451,6 +1490,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: Vec::new(),
                 stashed_text: Some("stash\0bad".into()),
+                base_revision: None,
+                window_id: None,
             },
             // Total attachments > 8 (5 tokens + 4 retained = 9)
             CommandRequest::SaveSessionDraft {
@@ -1461,6 +1502,8 @@ mod w33b_tests {
                     .collect(),
                 retained_attachment_ids: (0..4).map(|i| format!("{i:064x}")).collect(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Retained attachment ID not 64-char lowercase hex (uppercase)
             CommandRequest::SaveSessionDraft {
@@ -1469,6 +1512,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: vec![sha_hex('A')],
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Retained attachment ID path traversal
             CommandRequest::SaveSessionDraft {
@@ -1477,6 +1522,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: vec!["../etc/passwd".into()],
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Retained attachment ID wrong length (63 chars)
             CommandRequest::SaveSessionDraft {
@@ -1485,6 +1532,8 @@ mod w33b_tests {
                 attachment_tokens: Vec::new(),
                 retained_attachment_ids: vec!["a".repeat(63)],
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Blank attachment token
             CommandRequest::SaveSessionDraft {
@@ -1493,6 +1542,8 @@ mod w33b_tests {
                 attachment_tokens: vec![AttachmentToken::new("   ")],
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Overlong attachment token (> 128 B)
             CommandRequest::SaveSessionDraft {
@@ -1503,6 +1554,8 @@ mod w33b_tests {
                 )],
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
             // Control char in attachment token
             CommandRequest::SaveSessionDraft {
@@ -1511,6 +1564,8 @@ mod w33b_tests {
                 attachment_tokens: vec![AttachmentToken::new("tok\nbad")],
                 retained_attachment_ids: Vec::new(),
                 stashed_text: None,
+                base_revision: None,
+                window_id: None,
             },
         ];
 
@@ -1578,6 +1633,8 @@ mod w33b_tests {
             stashed_text: Some("Stashed".into()),
             attachments: vec![valid_att.clone(), missing_att],
             updated_at_ms: SafeU64::from_u32(100),
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         assert!(pair::query(
             &get_req,
@@ -1636,36 +1693,48 @@ mod w33b_tests {
             attachment_tokens: vec![AttachmentToken::new("tok_1")],
             retained_attachment_ids: vec![sha_a],
             stashed_text: None,
+            base_revision: None,
+            window_id: None,
         };
         let save_ok = CommandResponse::SessionDraftSaved {
             session_id: sid.clone(),
             updated_at_ms: SafeU64::from_u32(200),
             attachment_count: 2,
             cleared: false,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         let save_deduped = CommandResponse::SessionDraftSaved {
             session_id: sid.clone(),
             updated_at_ms: SafeU64::from_u32(200),
             attachment_count: 1,
             cleared: false,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         let save_wrong_sid = CommandResponse::SessionDraftSaved {
             session_id: other_sid,
             updated_at_ms: SafeU64::from_u32(200),
             attachment_count: 2,
             cleared: false,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         let save_false_cleared = CommandResponse::SessionDraftSaved {
             session_id: sid.clone(),
             updated_at_ms: SafeU64::from_u32(200),
             attachment_count: 0,
             cleared: true,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         let save_too_many = CommandResponse::SessionDraftSaved {
             session_id: sid.clone(),
             updated_at_ms: SafeU64::from_u32(200),
             attachment_count: (MAX_SESSION_DRAFT_ATTACHMENTS as u32) + 1,
             cleared: false,
+            revision: SafeU64::from_u32(1),
+            writer_window_id: String::new(),
         };
         assert!(pair::command(&save_req, &save_ok));
         assert!(pair::command(&save_req, &save_deduped));
@@ -1680,18 +1749,24 @@ mod w33b_tests {
             attachment_tokens: Vec::new(),
             retained_attachment_ids: Vec::new(),
             stashed_text: Some(String::new()),
+            base_revision: None,
+            window_id: None,
         };
         let clear_ok = CommandResponse::SessionDraftSaved {
             session_id: sid.clone(),
             updated_at_ms: SafeU64::from_u32(201),
             attachment_count: 0,
             cleared: true,
+            revision: SafeU64::from_u32(2),
+            writer_window_id: String::new(),
         };
         let clear_not_cleared = CommandResponse::SessionDraftSaved {
             session_id: sid,
             updated_at_ms: SafeU64::from_u32(201),
             attachment_count: 0,
             cleared: false,
+            revision: SafeU64::from_u32(2),
+            writer_window_id: String::new(),
         };
         assert!(pair::command(&clear_req, &clear_ok));
         assert!(!pair::command(&clear_req, &clear_not_cleared));
