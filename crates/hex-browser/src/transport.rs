@@ -68,6 +68,7 @@ pub(super) struct Events {
     pub kind: Commit,
     pub navigating: bool,
     pub rings: Rings,
+    pub styles: std::sync::Weak<Mutex<crate::engine::StyleLedger>>,
     pub dead: bool,
 }
 
@@ -468,6 +469,15 @@ impl Pump {
         }
         let mut events = shared.events()?;
         match method {
+            "CSS.styleSheetAdded" | "CSS.styleSheetRemoved" => {
+                if let Some(ledger) = events.styles.upgrade() {
+                    ledger.lock().map_err(|_| Error::Disconnected)?.sheet_event(
+                        &shared.filter,
+                        method,
+                        params,
+                    );
+                }
+            }
             "Inspector.targetCrashed" | "Inspector.detached" => return Err(Error::Disconnected),
             "Page.frameStartedNavigating"
             | "Page.frameNavigated"
@@ -476,6 +486,9 @@ impl Pump {
             | "DOM.documentUpdated"
             | "Page.frameResized" => {
                 events.epoch = events.epoch.checked_add(1).ok_or(Error::Protocol)?;
+                if let Some(ledger) = events.styles.upgrade() {
+                    *ledger.lock().map_err(|_| Error::Disconnected)? = Default::default();
+                }
                 let main =
                     events.main.is_some() && params["frameId"].as_str() == events.main.as_deref();
                 match method {

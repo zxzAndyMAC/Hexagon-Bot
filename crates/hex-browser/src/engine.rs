@@ -1,5 +1,15 @@
+mod css_edit;
 mod dom;
 mod input;
+mod pick;
+mod style;
+mod visual;
+
+pub use css_edit::{CssRevertTarget, CssStyleMutation};
+pub(crate) use pick::StyleLedger;
+pub use pick::{MatchedStyle, PickedElement, StyleTarget};
+pub use style::StyleRange;
+pub use visual::{BrushInput, TraceInput, VisualDraft};
 
 pub use dom::MAX_DOM_SNAPSHOT_BYTES;
 
@@ -18,7 +28,7 @@ use hex_core::{
 use serde_json::{Value, json};
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -32,6 +42,7 @@ struct Document {
     frame: String,
     loader: String,
     origin: String,
+    route: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -80,6 +91,7 @@ pub(super) struct DevState {
     pub(super) proxy: DevProxy,
     pub(super) refs: std::collections::HashMap<String, (u64, u64)>,
     pub(super) next_ref_seq: u64,
+    style_ledger: Arc<Mutex<StyleLedger>>,
 }
 
 impl DevState {
@@ -88,10 +100,12 @@ impl DevState {
             proxy,
             refs: std::collections::HashMap::new(),
             next_ref_seq: 1,
+            style_ledger: Arc::default(),
         }
     }
     fn revoke(&mut self) {
         self.refs.clear();
+        *self.style_ledger.lock().unwrap_or_else(|p| p.into_inner()) = StyleLedger::default();
         self.proxy.revoke();
     }
 }
@@ -199,6 +213,9 @@ impl BrowserSession {
         let initial = session.document()?;
         {
             let mut events = session.link.shared.events()?;
+            if let Some(dev) = &session.dev {
+                events.styles = Arc::downgrade(&dev.style_ledger);
+            }
             if events.main.is_none() {
                 events.main = Some(initial.frame);
                 events.loader = Some(initial.loader);
@@ -474,6 +491,16 @@ impl BrowserSession {
             frame: field(&frame["id"])?.to_owned(),
             loader: field(&frame["loaderId"])?.to_owned(),
             origin: self.link.shared.filter.origin(field(&frame["url"])?),
+            route: if self.dev.is_some() {
+                self.link.shared.filter.diagnostic_url(
+                    field(&frame["url"])?
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or_default(),
+                )
+            } else {
+                String::new()
+            },
         })
     }
 

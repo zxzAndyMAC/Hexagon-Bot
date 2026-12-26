@@ -1,5 +1,5 @@
 //! Read-only CDP DOM/AXTree snapshot (`<= 12 KiB`) and epoch-pinned monotonic ref interaction
-//! (`INV-ADE-14, 15, 16, 17`). Zero `Runtime.evaluate` / zero untrusted page JS execution.
+//! (`INV-ADE-14, 15, 16, 17`). No page script execution.
 
 use super::*;
 use crate::{DomNodeSummary, DomSnapshot};
@@ -42,7 +42,7 @@ fn stale(e: Error) -> Error {
 }
 
 impl BrowserSession {
-    fn epoch(&self) -> Result<u64> {
+    pub(super) fn epoch(&self) -> Result<u64> {
         let ev = self.link.shared.events()?;
         (!ev.navigating)
             .then_some(ev.epoch)

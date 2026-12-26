@@ -1,13 +1,12 @@
 use super::*;
 
 impl BrowserSession {
-    /// Host overlay hit test. Never dispatches input, changes focus, or injects
-    /// markup. Reject cross-frame hits instead of mixing coordinate spaces.
-    pub fn annotate(&mut self, id: FrameId, point: ImagePoint, note: &str) -> Result<Annotation> {
-        let (x, y) = point.css(self.viewport)?;
-        let note = self.link.shared.filter.text(note).ok_or(Error::Denied)?;
-        let obs = self.validate(id)?;
-        let epoch = Some(obs.epoch);
+    pub(super) fn hit_at(
+        &mut self,
+        obs: &Observation,
+        x: i64,
+        y: i64,
+    ) -> Result<(u64, Option<u64>, i64, i64)> {
         // Blink converts document coordinates to frame coordinates internally.
         // Input events and DOM box quads instead use viewport CSS pixels.
         let page_x = obs.x.checked_add(x).ok_or(Error::Protocol)?;
@@ -15,15 +14,29 @@ impl BrowserSession {
         let hit = self.link.call(
             "DOM.getNodeForLocation",
             json!({"x":page_x,"y":page_y}),
-            epoch,
+            Some(obs.epoch),
         )?;
         if hit["frameId"] != obs.document.frame {
             return Err(Error::StaleFrame);
         }
-        let backend = hit["backendNodeId"].as_u64().ok_or(Error::Protocol)?;
+        let backend = hit["backendNodeId"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Protocol)?;
+        Ok((backend, hit["nodeId"].as_u64(), page_x, page_y))
+    }
+
+    /// Host overlay hit test. Never dispatches input, changes focus, or injects
+    /// markup. Reject cross-frame hits instead of mixing coordinate spaces.
+    pub fn annotate(&mut self, id: FrameId, point: ImagePoint, note: &str) -> Result<Annotation> {
+        let (x, y) = point.css(self.viewport)?;
+        let note = self.link.shared.filter.text(note).ok_or(Error::Denied)?;
+        let obs = self.validate(id)?;
+        let epoch = Some(obs.epoch);
+        let (backend, _, page_x, page_y) = self.hit_at(&obs, x, y)?;
         let node = json!({"backendNodeId":backend});
         let model = self.link.call("DOM.getBoxModel", node.clone(), epoch)?;
-        let bbox = bounds(&model["model"]["border"], x, y)?;
+        let bbox = bounds(&model["model"]["border"], Some((x, y)))?;
         let desc = self.link.call("DOM.describeNode", node, epoch)?;
         let ax = self.link.call(
             "Accessibility.getPartialAXTree",
@@ -205,7 +218,7 @@ fn check_control(f: &Filter, node: &Value) -> Result<()> {
     Ok(())
 }
 
-fn attrs(node: &Value) -> Result<Vec<(&str, &str)>> {
+pub(super) fn attrs(node: &Value) -> Result<Vec<(&str, &str)>> {
     let values = node["attributes"].as_array().ok_or(Error::Protocol)?;
     if !values.len().is_multiple_of(2) || values.len() > 512 {
         return Err(Error::Denied);
@@ -219,7 +232,7 @@ fn attrs(node: &Value) -> Result<Vec<(&str, &str)>> {
 }
 
 impl ImagePoint {
-    fn css(self, viewport: Viewport) -> Result<(i64, i64)> {
+    pub(super) fn css(self, viewport: Viewport) -> Result<(i64, i64)> {
         fn axis(value: f64, extent: f64, size: u32) -> Result<i64> {
             if !extent.is_finite() || !(0.0..extent).contains(&value) {
                 return Err(Error::InvalidInput);
@@ -237,12 +250,12 @@ impl ImagePoint {
     }
 }
 
-fn bounds(quad: &Value, x: i64, y: i64) -> Result<CssBoundingBox> {
+pub(super) fn bounds(quad: &Value, hit: Option<(i64, i64)>) -> Result<CssBoundingBox> {
     let coords = quad
         .as_array()
         .filter(|a| a.len() == 8)
         .ok_or(Error::Protocol)?;
-    let axis = |i: usize, point: i64| -> Result<(i64, u64)> {
+    let axis = |i: usize, point: Option<i64>| -> Result<(i64, u64)> {
         let mut min = i64::MAX;
         let mut max = i64::MIN;
         for v in coords.iter().skip(i).step_by(2) {
@@ -254,13 +267,13 @@ fn bounds(quad: &Value, x: i64, y: i64) -> Result<CssBoundingBox> {
             min = min.min(px);
             max = max.max(px);
         }
-        if !(min..max).contains(&(point * 1000)) {
+        if min >= max || point.is_some_and(|p| !(min..max).contains(&(p * 1000))) {
             return Err(Error::StaleFrame);
         }
         Ok((min, (max - min) as u64))
     };
-    let (x_milli_px, width_milli_px) = axis(0, x)?;
-    let (y_milli_px, height_milli_px) = axis(1, y)?;
+    let (x_milli_px, width_milli_px) = axis(0, hit.map(|p| p.0))?;
+    let (y_milli_px, height_milli_px) = axis(1, hit.map(|p| p.1))?;
     Ok(CssBoundingBox {
         x_milli_px,
         y_milli_px,
