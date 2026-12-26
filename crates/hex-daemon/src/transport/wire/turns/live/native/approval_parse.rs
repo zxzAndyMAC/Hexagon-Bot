@@ -78,6 +78,30 @@ impl Operation {
             return ctx.parse_restricted(r);
         }
         if let Some(n) = r["tool_name"].as_str() {
+            if matches!(n, "mcp__ade__tool_search" | "mcp__ade__mcp_invoke") {
+                require(
+                    !has_additional_permissions(&r["additionalPermissions"])
+                        && r["networkApprovalContext"].is_null()
+                        && r["grantRoot"].is_null()
+                        && r["request"].is_null(),
+                )?;
+                let args = &r["input"];
+                require(crate::mcp::exposure::lazy_meta_tools().iter().any(|t| {
+                    n.strip_prefix("mcp__ade__") == Some(t.name.as_str())
+                        && agent::live::mcp_http::valid_arguments(&t.schema, args)
+                }))?;
+                let raw = args.to_string();
+                ctx.body(&mut 0, &raw)?;
+                // The CLI requests permission to enter the bridge. Actual invocation
+                // still needs the turn's separate review of post-hook arguments.
+                return Ok(Operation::DirectCommand(
+                    n.into(),
+                    format!("{n} [{}]", core::sha256(raw.as_bytes()).to_hex()),
+                    None,
+                    Risk::ExternalSideEffect,
+                    false,
+                ));
+            }
             ctx.parse_tool(n, &r["input"])
         } else if let Some(k) = r["item"]["type"].as_str() {
             ctx.parse_codex(k, &r["item"], &r["request"]["params"])

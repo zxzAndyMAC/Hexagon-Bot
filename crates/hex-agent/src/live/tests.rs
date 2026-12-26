@@ -12,6 +12,7 @@ mod d25;
 mod effort;
 mod media;
 mod native_stream;
+mod p1b_mcp;
 mod probe;
 pub(super) mod requests;
 mod speech;
@@ -20,6 +21,8 @@ fn uid(n: u16) -> UuidV7 {
     UuidV7::from_parts(1, n, [1; 8])
 }
 struct Host {
+    mcp: Option<p1b_mcp::Dispatch>,
+    next: u16,
     transport: Option<Transport>,
     assets: Option<Result<AuthorizedAttachments>>,
     queue: VecDeque<Outbound>,
@@ -163,6 +166,28 @@ impl RuntimeHost for Host {
     }
 }
 impl LiveHost for Host {
+    fn next_tool_round_request(&mut self, f: &TurnDispatch) -> Result<c::RequestId> {
+        if self.mcp.is_none() || self.claimed.as_ref() != Some(f) {
+            return Err(AgentError::Incompatible);
+        }
+        self.next += 1;
+        let request = c::RequestId::from_uuid(uid(self.next));
+        self.claimed = Some(TurnDispatch {
+            request,
+            ..f.clone()
+        });
+        Ok(request)
+    }
+    fn execute_tool(
+        &mut self,
+        f: &TurnDispatch,
+        call: ToolCallIntent,
+    ) -> Result<ToolCallExecution> {
+        if self.claimed.as_ref() != Some(f) {
+            return Err(Stale);
+        }
+        self.mcp.as_mut().ok_or(AgentError::Incompatible)?(call)
+    }
     fn bind(&mut self, spec: &OpenSpec) -> Result<Transport> {
         if self.claimed.as_ref() != Some(&spec.fence) || spec.run.run_id() != uid(7) {
             return Err(Denied);
@@ -201,6 +226,8 @@ fn setup(
     getrandom::fill(&mut bytes).map_err(|_| Denied)?;
     let (issuer, verifier) = c::PlatformHandlePair::bootstrap(&mut Random(bytes));
     let mut host = Host {
+        mcp: None,
+        next: 50,
         transport: Some(route),
         queue: VecDeque::new(),
         verifier,

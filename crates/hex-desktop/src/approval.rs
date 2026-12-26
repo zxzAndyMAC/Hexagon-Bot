@@ -51,6 +51,19 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                     host_approval_receipt_id: None,
                     ..
                 }
+                | C::UpsertExternalMcpServer {
+                    input:
+                        McpServerDraftInput {
+                            transport_kind: McpTransportKind::Stdio,
+                            enabled: true,
+                            ..
+                        },
+                    host_approval_receipt_id: None,
+                }
+                | C::ApproveWorkspaceMcpConfig {
+                    host_approval_receipt_id: None,
+                    ..
+                }
                 | C::AddMcpServer {
                     host_approval_receipt_id: None,
                     ..
@@ -147,6 +160,8 @@ pub enum Kind {
     ResolveToolApproval,
     UpdateAppSettings,
     AddMcpServer,
+    ApproveWorkspaceMcpConfig,
+    UpsertExternalMcpServer,
     CreateSkill,
     BackendUpdateConfirm,
     NeedsYouHookApproval,

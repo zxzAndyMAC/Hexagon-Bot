@@ -281,3 +281,190 @@ impl SessionMcpExposure {
         Ok(entry.clone())
     }
 }
+
+// A shared definition is inert. Each authenticated route owns its own anchors.
+pub(super) struct ExternalCatalog {
+    exposure: SessionMcpExposure,
+    servers: HashMap<String, super::registry::Row>,
+    globals: Vec<GlobalCapabilityEntry>,
+}
+
+impl ExternalCatalog {
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.servers.contains_key(id)
+    }
+    pub(super) fn connection(
+        &self,
+        id: &str,
+        epoch: hex_protocol::SafeU64,
+    ) -> Option<Arc<hex_agent::live::mcp_http::Connection>> {
+        let row = self.servers.get(id)?;
+        row.link
+            .clone()
+            .filter(|link| row.config.revocation_epoch == epoch && link.current())
+    }
+    pub(super) fn build(
+        definitions: &SharedMcpDefinitions,
+        responses: Vec<(super::registry::Row, Value)>,
+        bot: &hex_protocol::Bot,
+    ) -> Result<Self> {
+        let mut servers = HashMap::new();
+        let mut catalog = vec![];
+        let mut globals = vec![];
+        for (row, result) in responses {
+            let id = &row.config.server_id;
+            let sid = id.to_string();
+            let fingerprint = Sha256Hex::new(
+                sha256(format!("{sid}/{}", row.config.revocation_epoch.get()).as_bytes()).to_hex(),
+            );
+            let tools = result["tools"].as_array().ok_or(Error::Invalid)?;
+            if tools.len() > 128 {
+                return Err(Error::Exhausted);
+            }
+            let mut seen = std::collections::HashSet::new();
+            globals.push(GlobalCapabilityEntry {
+                target: CapabilityTarget::McpServer {
+                    server_name: sid.clone(),
+                },
+                enabled: true,
+                available: true,
+            });
+            for tool in tools {
+                let name = tool["name"].as_str().ok_or(Error::Invalid)?;
+                if !seen.insert(name) {
+                    return Err(Error::Invalid);
+                }
+                if !super::registry::Route::permitted(bot, id, Some(name)) {
+                    continue;
+                }
+                let description = tool["description"].as_str().unwrap_or("");
+                let schema = tool["inputSchema"].to_string();
+                super::Tool {
+                    name: name.into(),
+                    description: description.into(),
+                    schema_sha256: sha256(schema.as_bytes()).to_hex(),
+                    minimum_tier: 2,
+                }
+                .summary()?;
+                hex_core::SecretRedactor::new()
+                    .inspect_workspace_source(&schema)
+                    .map_err(|_| Error::Denied)?;
+                let spec = definitions.compact_and_intern_str(
+                    &fingerprint,
+                    &sid,
+                    name,
+                    description,
+                    &schema,
+                )?;
+                if spec.truncated {
+                    continue;
+                }
+                globals.push(GlobalCapabilityEntry {
+                    target: CapabilityTarget::McpTool {
+                        server_name: sid.clone(),
+                        tool_name: name.into(),
+                    },
+                    enabled: true,
+                    available: true,
+                });
+                catalog.push(CatalogToolEntry {
+                    spec,
+                    minimum_autonomy: AutonomyTier::L2,
+                });
+            }
+            servers.insert(sid, row);
+        }
+        let mut exposure = SessionMcpExposure::from_catalog(catalog);
+        exposure.mode = ExposureMode::LazySearch;
+        Ok(Self {
+            exposure,
+            servers,
+            globals,
+        })
+    }
+
+    pub(super) fn search(
+        &mut self,
+        previous: Option<&Self>,
+        query: &str,
+        limit: Option<usize>,
+    ) -> Vec<Arc<CompactedMcpToolSpec>> {
+        if let Some(previous) = previous {
+            self.exposure.anchored = previous
+                .exposure
+                .anchored
+                .iter()
+                .filter(|a| {
+                    previous
+                        .servers
+                        .get(&a.server_id)
+                        .is_some_and(|row| row.link.as_ref().is_none_or(|l| l.current()))
+                        && self
+                            .exposure
+                            .catalog
+                            .iter()
+                            .any(|entry| Arc::ptr_eq(&entry.spec, a))
+                })
+                .cloned()
+                .collect();
+        }
+        self.exposure.search(query, limit)
+    }
+
+    pub(super) fn authorize(
+        &self,
+        sid: &str,
+        name: &str,
+        args: &Value,
+        overrides: &BTreeMap<CapabilityTarget, CapabilityOverride>,
+    ) -> Result<(InvokeAuthorization, super::registry::Row)> {
+        let auth = self
+            .exposure
+            .authorize_invoke(sid, name, args, &self.globals, overrides)?;
+        let schema = super::registry::decode(&auth.spec.input_schema_json)?;
+        if !hex_agent::live::mcp_http::valid_arguments(&schema, args) {
+            return Err(Error::Invalid);
+        }
+        let row = self.servers.get(sid).ok_or(Error::Denied)?.clone();
+        if row.link.as_ref().is_some_and(|l| !l.current()) {
+            return Err(Error::Stale);
+        }
+        Ok((auth, row))
+    }
+}
+
+pub(super) fn ade_tools(
+    surface: super::AdeToolSurface,
+    store: &super::Store,
+    external: Option<&super::registry::Route>,
+) -> Vec<Value> {
+    use super::ade_server::{ADE_MCP_TOOLS, AdeToolSurface, SESSION_CONTROL_MCP_TOOLS};
+    let list: &[&str] = match surface {
+        AdeToolSurface::FullWorkspaceAde | AdeToolSurface::FullWorkspaceWithExternalMcp => {
+            &ADE_MCP_TOOLS
+        }
+        AdeToolSurface::SessionControlOnly => &SESSION_CONTROL_MCP_TOOLS,
+    };
+    let controls = if surface == AdeToolSurface::FullWorkspaceWithExternalMcp {
+        &SESSION_CONTROL_MCP_TOOLS[..]
+    } else {
+        &[]
+    };
+    let mut tools: Vec<Value> = list
+                    .iter().chain(controls)
+                    .map(|n| json!({"name":n,"description":format!("Hexagon tool {n}"),"inputSchema":{"type":"object"}}))
+                    .collect();
+    if let Some(route) = external
+        && store
+            .external_rows(route)
+            .is_ok_and(|rows| !rows.is_empty())
+    {
+        tools.extend(
+            lazy_meta_tools()
+                .into_iter()
+                .map(|t| json!({"name":t.name,"inputSchema":t.schema})),
+        );
+    }
+
+    tools
+}

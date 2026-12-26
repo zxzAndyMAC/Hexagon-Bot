@@ -564,3 +564,30 @@ async fn p1bc_r2_oauth_registry_bounds_and_noise_slowloris_tolerance() -> Test {
     assert_eq!(wait2.await?, Err(OAuthCallbackError::Cancelled));
     Ok(())
 }
+
+#[test]
+fn workspace_mcp_is_native_only_and_never_accepts_renderer_receipts() {
+    for (path, receipt, accepted) in [
+        (".mcp.json", None, true),
+        (".mcp.json", Some(ApprovalReceiptId::new(v7(1))), false),
+        ("other.json", None, false),
+    ] {
+        let command = CommandRequest::ApproveWorkspaceMcpConfig {
+            workspace_scope_id: WorkspaceScopeId::new(format!("dir-{}", "b".repeat(64))),
+            rel_path: path.into(),
+            expected_sha256: Sha256Hex::new("a".repeat(64)),
+            host_approval_receipt_id: receipt,
+        };
+        assert!(bridge::renderer_command(&command).is_err());
+        assert!(crate::approval::review::handles(&command));
+        let frame = ClientFrame::Command {
+            request_id: RequestId::new(v7(2)),
+            command,
+        };
+        let body = tauri::ipc::InvokeBody::Json(serde_json::json!({"frame":frame}));
+        assert_eq!(
+            crate::approval::intent("hex_native_command", &body).is_ok(),
+            accepted
+        );
+    }
+}

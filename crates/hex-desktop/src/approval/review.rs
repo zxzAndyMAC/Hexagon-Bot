@@ -23,6 +23,15 @@ pub(crate) fn handles(c: &C) -> bool {
             | C::ReviewProposedPlan { .. }
             | C::UpdateAppSettings { .. }
             | C::AddMcpServer { .. }
+            | C::UpsertExternalMcpServer {
+                input: McpServerDraftInput {
+                    transport_kind: McpTransportKind::Stdio,
+                    enabled: true,
+                    ..
+                },
+                ..
+            }
+            | C::ApproveWorkspaceMcpConfig { .. }
             | C::CreateSkill { .. }
     )
 }
@@ -217,6 +226,89 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
         C::ReviewProposedPlan { .. } => proposed_plan(peer, c).await,
         C::UpdateAppSettings { .. } => settings(peer, c).await,
         C::AddMcpServer { .. } => mcp(peer, c).await,
+        C::UpsertExternalMcpServer {
+            input,
+            host_approval_receipt_id: None,
+        } if input.transport_kind == McpTransportKind::Stdio && input.enabled => {
+            let resource = digest(input)?;
+            let workspace = if let Some(id) = &input.workspace_scope_id {
+                Some(scope(peer, id).await?)
+            } else {
+                None
+            };
+            Ok(Some(Review::new(
+                Kind::UpsertExternalMcpServer,
+                hex(&resource),
+                input
+                    .workspace_scope_id
+                    .as_ref()
+                    .map_or("global", |id| id.as_str())
+                    .to_owned(),
+                resource,
+                digest(&("UpsertExternalMcpServer", input))?,
+                format!(
+                    "{}\n{workspace:?}\n{:?} {:?} {:?}",
+                    native::text::current().mcp_action(),
+                    input.display_name,
+                    input.endpoint_or_cmd,
+                    input.args
+                ),
+            )?))
+        }
+        C::ApproveWorkspaceMcpConfig {
+            workspace_scope_id,
+            rel_path,
+            expected_sha256,
+            host_approval_receipt_id: None,
+        } if rel_path == ".mcp.json" => {
+            let workspace = scope(peer, workspace_scope_id).await?;
+            let S::ExternalMcpServerList {
+                workspace_approvals,
+                ..
+            } = query(
+                peer,
+                Q::ListExternalMcpServers {
+                    workspace_scope_id: Some(workspace_scope_id.clone()),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            let [pin] = workspace_approvals.as_slice() else {
+                return Err(denied());
+            };
+            if pin.status != WorkspaceConfigApprovalStatus::PendingApproval
+                || &pin.workspace_scope_id != workspace_scope_id
+                || &pin.rel_path != rel_path
+                || &pin.sha256 != expected_sha256
+                || pin.server_names.is_empty()
+            {
+                return Err(denied());
+            }
+            let spec = (
+                workspace_scope_id,
+                rel_path,
+                pin.dev,
+                pin.ino,
+                expected_sha256,
+            );
+            Ok(Some(Review::new(
+                Kind::ApproveWorkspaceMcpConfig,
+                workspace_scope_id.to_string(),
+                expected_sha256.to_string(),
+                digest(&spec)?,
+                digest(&("ApproveWorkspaceMcpConfig", digest(&spec)?))?,
+                format!(
+                    "{}\n{workspace:?}\n{rel_path}\n{:?}\ndev={} ino={}\nSHA-256 {}",
+                    native::text::current().mcp_action(),
+                    pin.server_names,
+                    pin.dev,
+                    pin.ino,
+                    expected_sha256
+                ),
+            )?))
+        }
         C::CreateSkill { .. } => skill(peer, c).await,
         _ => Err(denied()),
     }
@@ -675,6 +767,14 @@ pub(super) async fn authorize<F: Future<Output = Result<()>>>(
             ..
         }
         | C::UpdateAppSettings {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::UpsertExternalMcpServer {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::ApproveWorkspaceMcpConfig {
             host_approval_receipt_id: id,
             ..
         }

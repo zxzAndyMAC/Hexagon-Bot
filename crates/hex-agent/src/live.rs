@@ -15,6 +15,8 @@ mod composer;
 mod discovery;
 pub mod github_http;
 mod image_gen;
+pub mod mcp_http;
+pub mod mcp_oauth;
 mod network;
 pub use image_gen::ImageGenBinding;
 mod probe;
