@@ -97,11 +97,14 @@
 //! assert_eq!(finalized.outcome(), TurnTerminalOutcome::Completed);
 //! ```
 
+pub mod ask_wizard;
 pub mod auth;
 pub mod autonomy_hooks;
 pub mod backend;
 pub mod capability_resolver;
+pub mod cli_interop;
 pub mod condenser;
+pub mod connection_supervisor;
 pub mod context_budget;
 pub mod cua;
 pub mod diag_budget;
@@ -125,6 +128,7 @@ pub mod lock_hierarchy;
 pub mod look_around;
 pub mod markdown_export;
 pub mod mcp_compaction;
+pub mod mcp_oauth_policy;
 pub mod memory;
 pub mod model_catalog;
 pub mod patch_engine;
@@ -146,9 +150,14 @@ pub mod telemetry;
 pub mod time;
 pub mod upgrade_manifest;
 pub mod upgrade_recovery;
+pub mod user_hooks;
 pub mod voice_policy;
 pub mod workspace_tree_policy;
 
+pub use ask_wizard::{
+    AskWizard, BubbleActor, BubbleKey, DraftAnswer, Question, QuestionBubble, QuestionBubbleKind,
+    QuestionOption, Withdrawal, WizardError, WizardState,
+};
 pub use auth::{
     AuthError, AuthVerifier, AuthVerifyContext, AuthorityIssuer, AuthorityPair, Authorized,
     ConsumedPermit, CredentialRef, FencingToken, PlatformHandleIssuer, PlatformHandlePair,
@@ -175,12 +184,20 @@ pub use capability_resolver::{
     ServerTokenContribution, ToolTokenContribution, estimate_mcp_token_budget,
     estimate_tool_tokens,
 };
+pub use cli_interop::{
+    CliLease, CliManifest, CliManifestError, DistillationInput, ExitFacts, ExitPlan, ExitRoute,
+    HandoffProof, LeaseState, LeaseTicket, distillation_input, reconcile_exit,
+    validate_cli_manifest,
+};
 pub use condenser::{
     KEEP_RECENT_TOOL_OUTPUTS, MASK_MIN_BYTES, MIN_CACHEABLE_PREFIX_TOKENS, MaskCandidate,
     MaskReport, MaskedEntry, ObservationMasker, SPOOL_HALF_MAX_BYTES, SPOOL_HEAD_LINES,
     SPOOL_SUMMARY_MAX_BYTES, SPOOL_TAIL_LINES, SPOOL_THRESHOLD_BYTES, STAGE1_MASK_THRESHOLD_PCT,
     SpoolDecision, SpoolSummary, compute_cache_hit_rate_bps, evaluate_cache_regression, mask_batch,
     summarize_for_spool,
+};
+pub use connection_supervisor::{
+    ConnectionState, ConnectionSupervisor, ReconnectAction, ReconnectTicket, backoff_ms,
 };
 pub use context_budget::{
     AutoCompactThresholdPct, CompactionStatus, ContextBudgetCalculator, ContextBudgetError,
@@ -241,12 +258,13 @@ pub use group::{
     ValidatedAiRouteDecision, WaveControl, validate_ai_route_decision,
 };
 pub use group_tasks::{
-    GroupTaskCommentAuthorKind, GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory,
-    GroupTaskPriority, GroupTaskStatus, MAX_ACTIVE_TASKS_PER_GROUP, MAX_COMMENTS_PER_TASK,
-    MAX_TASK_COMMENT_BYTES, MAX_TASK_DONE_MEANS_BYTES, MAX_TASK_LINKED_REL_PATH_BYTES,
-    MAX_TASK_LINKED_REL_PATHS, MAX_TASK_PAGE_BYTES, MAX_TASK_PAGE_LIMIT, MAX_TASK_TITLE_BYTES,
-    MAX_TOTAL_TASKS_PER_GROUP, TaskPageBudget, check_comment_quota, check_create_quota,
-    check_optimistic_rev, check_transition, validate_comment_body, validate_done_means,
+    CloseActor, GroupTaskCloseBlockReason, GroupTaskCloseSnapshot, GroupTaskCommentAuthorKind,
+    GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory, GroupTaskPriority, GroupTaskStatus,
+    MAX_ACTIVE_TASKS_PER_GROUP, MAX_COMMENTS_PER_TASK, MAX_TASK_COMMENT_BYTES,
+    MAX_TASK_DONE_MEANS_BYTES, MAX_TASK_LINKED_REL_PATH_BYTES, MAX_TASK_LINKED_REL_PATHS,
+    MAX_TASK_PAGE_BYTES, MAX_TASK_PAGE_LIMIT, MAX_TASK_TITLE_BYTES, MAX_TOTAL_TASKS_PER_GROUP,
+    TaskPageBudget, check_comment_quota, check_create_quota, check_optimistic_rev,
+    check_transition, evaluate_close_guard, validate_comment_body, validate_done_means,
     validate_linked_rel_paths, validate_task_title,
 };
 pub use guardian_triage::{
@@ -296,6 +314,11 @@ pub use mcp_compaction::{
     CompactedMcpToolSpec, MAX_MCP_TOOL_SPEC_BYTES, MAX_MCP_TOTAL_EXPOSURE_BYTES,
     MAX_SESSION_ANCHORED_MCP_TOOLS, MCP_TOOL_SEARCH_DEFAULT_LIMIT, RawMcpToolSpec,
     compact_mcp_tool_spec, rank_mcp_tools, requires_mcp_lazy_search,
+};
+pub use mcp_oauth_policy::{
+    AuthorizationServerMetadata, BearerChallenge, BearerHeader, RefreshGate, RefreshTicket,
+    Registration, authorization_server_metadata_url, bearer_header, canonical_resource,
+    parse_bearer_challenge, pkce_s256, protected_resource_metadata_url, valid_callback,
 };
 pub use memory::{
     Bot, ContextPriorityLayer, MEMORY_UNDO_WINDOW_MS, MemoryEntry, MemoryError, MemoryKind,
@@ -390,6 +413,11 @@ pub use upgrade_recovery::{
     RecoveryReducer, ResumeCheckpoint, SnapshotObservedFiles, SnapshotPrecheck,
     SnapshotPrecheckError, SnapshotPrecheckProof, SqliteSnapshotManifest, UpgradeError,
     UpgradeEvent, UpgradeFsm, UpgradePhase, UpgradeRollbackReason,
+};
+pub use user_hooks::{
+    HookDecision, HookError, HookEvent, HookExit, HookIndex, HookOutcome, HookScope, HookStdout,
+    InputReview, OnFailure, UserToolHookSpec, evaluate_user_hook_exit, hook_feedback,
+    merge_pre_tool_verdict,
 };
 pub use voice_policy::{
     PinnedSttModel, PolishAttempt, PolishFallbackReason, PolishResolution, SttEngineKind,

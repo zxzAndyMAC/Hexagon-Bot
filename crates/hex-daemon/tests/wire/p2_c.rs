@@ -255,7 +255,7 @@ fn native_dispatch_uses_the_selected_root() -> Test {
         let work = project(&h)?.canonicalize()?;
         let (d, route) = live::native(h.path(), agent)?;
         let mut c = d.client()?;
-        let id = live::configure(&mut c, &[route])?;
+        let id = live::read_only_native(&mut c, &route)?;
         let workspace = c.bind(&work)?;
         c.cmd(C::BindWorkspace {
             session_id: id.clone(),

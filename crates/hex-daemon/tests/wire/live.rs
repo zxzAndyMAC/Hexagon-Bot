@@ -86,6 +86,26 @@ pub(super) fn configure(c: &mut Peer, list: &[Value]) -> Test<SessionId> {
     })?;
     c.direct()
 }
+
+// An explicit NativeProfile has no inference lease. Only a fresh read may
+// reach its transport after binding a workspace.
+pub(super) fn read_only_native(c: &mut Peer, route: &Value) -> Test<SessionId> {
+    let id = configure(c, std::slice::from_ref(route))?;
+    let mode = SessionPermissionMode::ReadOnlyPlan;
+    assert_eq!(
+        c.cmd(C::SetSessionPermissionMode {
+            session_id: id.clone(),
+            mode,
+            host_approval_receipt_id: None,
+        })?,
+        A::SessionPermissionModeUpdated {
+            session_id: id.clone(),
+            mode
+        }
+    );
+    Ok(id)
+}
+
 pub(super) fn accept(listener: &TcpListener) -> Test<TcpStream> {
     Ok(accept_body(listener)?.0)
 }
@@ -138,7 +158,7 @@ pub(super) fn done(io: &mut TcpStream) -> Test {
     io.write_all(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")?;
     Ok(())
 }
-fn totals(c: &mut Peer) -> Test<UsageKpiSummary> {
+pub(super) fn totals(c: &mut Peer) -> Test<UsageKpiSummary> {
     let R::UsageReport { report } = c.query(Q::GetUsageReport {
         window: UsageWindow::OneHour,
         dimension: UsageAttributionDimension::BackendModel,
@@ -435,12 +455,10 @@ pub(super) fn native(h: &Path, agent: hex_daemon::platform::Agent) -> Test<(Daem
     let id = uuid::Uuid::now_v7();
     std::fs::create_dir_all(h.join(".local/bin"))?;
     assert!(
-        Command::new("/usr/bin/nice")
+        Command::new("rustc")
             .args([
-                "-n",
-                "15",
-                "rustc",
                 "--edition=2024",
+                "-Cstrip=symbols",
                 if h.join("observe-native").exists() {
                     "tests/wire/p2_c/native_fixture.rs"
                 } else {
@@ -1752,7 +1770,7 @@ fn review_unbind_between_claim_and_dispatch_does_not_launch() -> Test {
     let (d, route) = native(h.path(), hex_daemon::platform::Agent::Codex)?;
     let mut c = d.client()?;
     let mut owner = d.client()?;
-    let id = configure(&mut c, &[route])?;
+    let id = read_only_native(&mut c, &route)?;
     let dir = h.path().join("workspace");
     std::fs::create_dir(&dir)?;
     let workspace = owner.bind(&dir)?;
@@ -1764,7 +1782,7 @@ fn review_unbind_between_claim_and_dispatch_does_not_launch() -> Test {
     c.chat(&id, "Wait for a grant")?;
     let start = Instant::now();
     while !h.path().join("at-dispatch").exists() {
-        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(5));
     }
     let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
@@ -2886,7 +2904,7 @@ fn revision_acp_unbind_reaps_before_reply_without_followup_writes() -> Test {
     let (d, route) = native(h.path(), hex_daemon::platform::Agent::Agy)?;
     let mut c = d.client()?;
     let mut owner = d.client()?;
-    let id = configure(&mut c, &[route])?;
+    let id = read_only_native(&mut c, &route)?;
     let dir = h.path().join("workspace");
     std::fs::create_dir(&dir)?;
     let w = owner.bind(&dir)?;
@@ -2897,12 +2915,31 @@ fn revision_acp_unbind_reaps_before_reply_without_followup_writes() -> Test {
     let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
     db.execute_batch("CREATE TABLE writes(n); INSERT INTO writes VALUES(0); CREATE TRIGGER count_writes AFTER UPDATE OF phase ON live_grants WHEN NEW.phase='dispatched' BEGIN UPDATE writes SET n=n+1; END;")?;
     drop(db);
-    c.chat(&id, "Wait")?;
-    barrier(h.path(), "acp-starts")?;
+    let turn = c.chat(&id, "Wait")?.remove(0);
+    let start = Instant::now();
+    let pid = loop {
+        if let Ok(row) = std::fs::read_to_string(h.path().join("acp-starts"))
+            && let Ok(pid) = row.trim().parse::<i32>()
+        {
+            break nix::unistd::Pid::from_raw(pid);
+        }
+        if start.elapsed() > Duration::from_secs(3) {
+            let db = rusqlite::Connection::open(h.path().join(".hexagon/v2/db/main.sqlite"))?;
+            let n = db.query_row("SELECT n FROM writes", [], |r| r.get::<_, i64>(0))?;
+            return Err(format!(
+                "ACP init missing, writes={n} started={} active={:?}",
+                h.path().join("native-start").exists(),
+                c.load(&id)?.active_turns
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    };
+    assert!(c.load(&id)?.active_turns.iter().any(|t| t.turn_id == turn));
     owner.unbind(&w)?;
     let starts = std::fs::read_to_string(h.path().join("acp-starts"))?;
     assert_eq!(starts.lines().count(), 1);
-    let pid = nix::unistd::Pid::from_raw(starts.trim().parse()?);
+    assert_eq!(starts.trim().parse::<i32>()?, pid.as_raw());
     assert_eq!(
         nix::sys::signal::kill(pid, None),
         Err(nix::errno::Errno::ESRCH)

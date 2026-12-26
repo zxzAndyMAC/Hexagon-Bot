@@ -1,5 +1,5 @@
-//! Pure zero-I/O domain model, state machine, quotas, and fail-closed validators for
-//! persistent four-state collaborative group tasks.
+#![forbid(unsafe_code)]
+//! Pure lifecycle, quotas and fail-closed validators for collaborative group tasks.
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -26,6 +26,7 @@ pub enum GroupTaskStatus {
     #[default]
     Planned,
     InProgress,
+    Waiting,
     NeedsYou,
     Done,
     Cancelled,
@@ -42,12 +43,11 @@ impl GroupTaskStatus {
         matches!(self, Self::Done | Self::Cancelled)
     }
 
-    /// Active states transition freely among all five states. Closed states allow self-stay
-    /// and explicit reopen to `Planned` or `InProgress`, rejecting cross-terminal or `NeedsYou` jumps.
+    /// Closed tasks can only stay closed or reopen to Planned or InProgress.
     #[must_use]
     pub const fn can_transition_to(self, next: Self) -> bool {
         match self {
-            Self::Planned | Self::InProgress | Self::NeedsYou => true,
+            Self::Planned | Self::InProgress | Self::Waiting | Self::NeedsYou => true,
             Self::Done => matches!(next, Self::Done | Self::Planned | Self::InProgress),
             Self::Cancelled => matches!(next, Self::Cancelled | Self::Planned | Self::InProgress),
         }
@@ -78,6 +78,68 @@ pub struct GroupTaskCounts {
     pub total_tasks: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseActor {
+    Bot,
+    Human,
+}
+
+/// None means the source could not be queried. A successful empty query is
+/// Some(0), or Some(true) when there is no last linked turn.
+#[derive(Default)]
+pub struct GroupTaskCloseSnapshot {
+    pub active_child_turns: Option<usize>,
+    pub unresolved_needs_you: Option<usize>,
+    pub unresolved_ask_wizards: Option<usize>,
+    pub unresolved_failed_branches: Option<usize>,
+    pub blocking_open_prs: Option<usize>,
+    pub last_linked_turn_completed: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GroupTaskCloseBlockReason {
+    ActiveChildTurns { count: usize },
+    UnresolvedNeedsYou { count: usize },
+    UnresolvedAskWizards { count: usize },
+    UnresolvedFailedBranches { count: usize },
+    BlockingOpenPrs { count: usize },
+    LastLinkedTurnNotCompleted,
+    DependencyQueryFailed { source: &'static str },
+    Denied,
+}
+
+/// The same validated reason must accompany the close as an audit comment.
+pub fn evaluate_close_guard(
+    s: &GroupTaskCloseSnapshot,
+    actor: CloseActor,
+    force_reason: Option<&str>,
+) -> Result<(), Vec<GroupTaskCloseBlockReason>> {
+    use GroupTaskCloseBlockReason::*;
+    if let Some(reason) = force_reason
+        && (actor == CloseActor::Bot
+            || validate_comment_body(reason, &SecretRedactor::new()).is_err())
+    {
+        return Err(vec![Denied]);
+    }
+    let mut blocked = Vec::new();
+    let mut check = |source, count, reason: fn(usize) -> GroupTaskCloseBlockReason| match count {
+        None => blocked.push(DependencyQueryFailed { source }),
+        Some(n) if n != 0 && force_reason.is_none() => blocked.push(reason(n)),
+        _ => {}
+    };
+    check("child_turns", s.active_child_turns, |count| ActiveChildTurns { count });
+    check("needs_you", s.unresolved_needs_you, |count| UnresolvedNeedsYou { count });
+    check("ask_wizards", s.unresolved_ask_wizards, |count| UnresolvedAskWizards { count });
+    check("failed_branches", s.unresolved_failed_branches, |count| UnresolvedFailedBranches {
+        count,
+    });
+    check("open_prs", s.blocking_open_prs, |count| BlockingOpenPrs { count });
+    check("last_linked_turn", s.last_linked_turn_completed.map(|ok| usize::from(!ok)), |_| {
+        LastLinkedTurnNotCompleted
+    });
+    if blocked.is_empty() { Ok(()) } else { Err(blocked) }
+}
+
 /// Coarse error category for clean mapping onto transport protocol error codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GroupTaskErrorCategory {
@@ -92,62 +154,22 @@ pub enum GroupTaskErrorCategory {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupTaskError {
     EmptyTitle,
-    TitleTooLong {
-        max_bytes: usize,
-        actual_bytes: usize,
-    },
-    DoneMeansTooLong {
-        max_bytes: usize,
-        actual_bytes: usize,
-    },
+    TitleTooLong { max_bytes: usize, actual_bytes: usize },
+    DoneMeansTooLong { max_bytes: usize, actual_bytes: usize },
     EmptyComment,
-    CommentTooLong {
-        max_bytes: usize,
-        actual_bytes: usize,
-    },
-    DisallowedCharacter {
-        field: &'static str,
-    },
-    TooManyLinkedPaths {
-        max_paths: usize,
-        actual_paths: usize,
-    },
-    LinkedPathTooLong {
-        index: usize,
-        max_bytes: usize,
-        actual_bytes: usize,
-    },
-    DuplicateLinkedPath {
-        index: usize,
-    },
-    LinkedPathBlocked {
-        index: usize,
-        reason: PrivacyBlockReason,
-    },
-    SecretDetected {
-        field: &'static str,
-        finding: SecretFinding,
-    },
-    InvalidStatusTransition {
-        from: GroupTaskStatus,
-        to: GroupTaskStatus,
-    },
-    ActiveTaskQuotaExhausted {
-        max_active: usize,
-    },
-    TotalTaskQuotaExhausted {
-        max_total: usize,
-    },
-    CommentQuotaExhausted {
-        max_comments: usize,
-    },
-    InvalidRevision {
-        current_rev: u64,
-    },
-    RevisionConflict {
-        expected_rev: u64,
-        current_rev: u64,
-    },
+    CommentTooLong { max_bytes: usize, actual_bytes: usize },
+    DisallowedCharacter { field: &'static str },
+    TooManyLinkedPaths { max_paths: usize, actual_paths: usize },
+    LinkedPathTooLong { index: usize, max_bytes: usize, actual_bytes: usize },
+    DuplicateLinkedPath { index: usize },
+    LinkedPathBlocked { index: usize, reason: PrivacyBlockReason },
+    SecretDetected { field: &'static str, finding: SecretFinding },
+    InvalidStatusTransition { from: GroupTaskStatus, to: GroupTaskStatus },
+    ActiveTaskQuotaExhausted { max_active: usize },
+    TotalTaskQuotaExhausted { max_total: usize },
+    CommentQuotaExhausted { max_comments: usize },
+    InvalidRevision { current_rev: u64 },
+    RevisionConflict { expected_rev: u64, current_rev: u64 },
     RevisionOverflow,
 }
 
@@ -163,15 +185,11 @@ impl GroupTaskError {
             | Self::DisallowedCharacter { .. }
             | Self::TooManyLinkedPaths { .. }
             | Self::LinkedPathTooLong { .. }
-            | Self::DuplicateLinkedPath { .. } => GroupTaskErrorCategory::InvalidArgument,
-            Self::LinkedPathBlocked {
-                reason: PrivacyBlockReason::InvalidPath,
-                ..
-            } => GroupTaskErrorCategory::InvalidArgument,
-            Self::LinkedPathBlocked {
-                reason: PrivacyBlockReason::SecretInPath,
-                ..
+            | Self::DuplicateLinkedPath { .. }
+            | Self::LinkedPathBlocked { reason: PrivacyBlockReason::InvalidPath, .. } => {
+                GroupTaskErrorCategory::InvalidArgument
             }
+            Self::LinkedPathBlocked { reason: PrivacyBlockReason::SecretInPath, .. }
             | Self::SecretDetected { .. } => GroupTaskErrorCategory::SecretRedactionBlocked,
             Self::LinkedPathBlocked { .. } => GroupTaskErrorCategory::PrivacyShieldBlocked,
             Self::InvalidStatusTransition { .. }
@@ -206,9 +224,7 @@ fn check_text_common(
     if bad_char {
         return Err(GroupTaskError::DisallowedCharacter { field });
     }
-    redactor
-        .inspect(text)
-        .map_err(|finding| GroupTaskError::SecretDetected { field, finding })
+    redactor.inspect(text).map_err(|finding| GroupTaskError::SecretDetected { field, finding })
 }
 
 /// Validates a task title (trimmed non-empty, `<= 200 B`, zero control/bidi chars, no secrets).
@@ -321,9 +337,7 @@ pub const fn check_transition(
 /// Verifies that appending one comment stays within the per-task comment ceiling (`200`).
 pub const fn check_comment_quota(current_comment_count: usize) -> Result<(), GroupTaskError> {
     if current_comment_count >= MAX_COMMENTS_PER_TASK {
-        return Err(GroupTaskError::CommentQuotaExhausted {
-            max_comments: MAX_COMMENTS_PER_TASK,
-        });
+        return Err(GroupTaskError::CommentQuotaExhausted { max_comments: MAX_COMMENTS_PER_TASK });
     }
     Ok(())
 }
@@ -337,10 +351,7 @@ pub const fn check_optimistic_rev(
         return Err(GroupTaskError::InvalidRevision { current_rev });
     }
     if expected_rev != current_rev {
-        return Err(GroupTaskError::RevisionConflict {
-            expected_rev,
-            current_rev,
-        });
+        return Err(GroupTaskError::RevisionConflict { expected_rev, current_rev });
     }
     match current_rev.checked_add(1) {
         Some(next) => Ok(next),
@@ -362,9 +373,7 @@ impl TaskPageBudget {
     /// Creates a budget clamping `limit` into `1..=50` and capping `max_bytes` at `45 KiB`.
     #[must_use]
     pub fn new(limit: Option<u32>, max_bytes: usize) -> Self {
-        let clamped_limit = limit
-            .unwrap_or(MAX_TASK_PAGE_LIMIT)
-            .clamp(1, MAX_TASK_PAGE_LIMIT);
+        let clamped_limit = limit.unwrap_or(MAX_TASK_PAGE_LIMIT).clamp(1, MAX_TASK_PAGE_LIMIT);
         Self {
             max_items: clamped_limit as usize,
             max_bytes: max_bytes.min(MAX_TASK_PAGE_BYTES),
@@ -378,10 +387,7 @@ impl TaskPageBudget {
     pub fn try_accept(&mut self, item_bytes: usize) -> bool {
         let within = !self.has_more
             && self.accepted_count < self.max_items
-            && self
-                .used_bytes
-                .checked_add(item_bytes)
-                .is_some_and(|n| n <= self.max_bytes);
+            && self.used_bytes.checked_add(item_bytes).is_some_and(|n| n <= self.max_bytes);
         if !within {
             self.has_more = true;
             return false;

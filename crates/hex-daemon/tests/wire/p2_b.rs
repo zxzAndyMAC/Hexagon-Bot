@@ -19,7 +19,12 @@ fn settings_survive_restart_and_reject_unsafe_changes_atomically() -> Test {
     let h = home()?;
     let d = Daemon::launch(h.path(), false)?;
     let mut p = d.client()?;
-    assert_eq!(settings(&mut p)?, AppSettings::default());
+    // D59 normalizes the daemon setting on creation, update and restart.
+    let defaults = AppSettings {
+        native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
+        ..Default::default()
+    };
+    assert_eq!(settings(&mut p)?, defaults);
     let caps = SpendGuardrails {
         daily_warn_micro_usd: Some(1.into()),
         daily_hard_cap_micro_usd: Some(2.into()),
@@ -59,7 +64,7 @@ fn settings_survive_restart_and_reject_unsafe_changes_atomically() -> Test {
         launch_at_login: true,
         preferred_editor: Some("zed".into()),
         preferred_terminal: Some("iterm2".into()),
-        ..Default::default()
+        ..defaults
     };
     assert_eq!(
         p.cmd(update(patch))?,
