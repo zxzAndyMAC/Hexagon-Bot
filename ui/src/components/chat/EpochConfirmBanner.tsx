@@ -1,10 +1,12 @@
 // V38-DELTA-UI-EPOCH: Single-slot non-modal inline reminder & NL confirmation banner above ChatComposer.
+import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Sparkles } from 'lucide-react'
 import type { Bot, BotId, EpochInheritMode, EpochRotationScope, SessionId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { selectSessionContextEpochBucket, type EpochRotationPolicyCompat } from '@/stores/sessionEpochSlice'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
+import { Switch } from '@/components/ui/switch'
 
 export interface EpochConfirmBannerProps {
   sessionId: SessionId | null; isGroupChat: boolean; activeGroupMembers: Bot[]; bots: Bot[]
@@ -30,10 +32,15 @@ export function EpochConfirmBanner({ sessionId, isGroupChat, activeGroupMembers,
     return target?.kind === 'direct_bot' ? target.bot_id : null
   })
 
-  if (!sessionId) return null
-  const proposal = bucket.confirmProposal
-  const reminder = proposal ? null : bucket.reminderBanner
-  if (!proposal && !reminder) return null
+  const carryToggleId = useId()
+  const proposal = sessionId ? bucket.confirmProposal : null
+  const reminder = sessionId && !proposal ? bucket.reminderBanner : null
+  const carryOverResetKey = proposal ? `${proposal.proposalId}\0${proposal.carryOverPrompt ?? ''}` : ''
+  const [carryOverChoice, setCarryOverChoice] = useState<{ key: string; enabled: boolean }>({ key: '', enabled: true })
+  const includeCarryOver = carryOverChoice.key === carryOverResetKey ? carryOverChoice.enabled : true
+  const setIncludeCarryOver = (enabled: boolean) => setCarryOverChoice({ key: carryOverResetKey, enabled })
+
+  if (!sessionId || (!proposal && !reminder)) return null
 
   const findBot = (id?: BotId | null): Bot | null =>
     id ? (activeGroupMembers.find((b) => b.bot_id === id) ?? bots.find((b) => b.bot_id === id) ?? null) : null
@@ -54,12 +61,17 @@ export function EpochConfirmBanner({ sessionId, isGroupChat, activeGroupMembers,
     const memberCount = proposal.scope.kind === 'selected_bots' ? proposal.scope.bot_ids.length : Math.max(1, activeGroupMembers.length)
     const agentBot = findBot(proposal.agentBotId ?? (proposal.scope.kind === 'single_bot' ? proposal.scope.bot_id : null))
 
+    const rawCarryOver = !isGlobalPolicy && !isAgentProposal ? (proposal.carryOverPrompt ?? '') : ''
+    const carryPreviewText = rawCarryOver.trim()
+    const hasUserCarryOver = carryPreviewText.length > 0
+
     const runRotateWithCarry = async (mode: EpochInheritMode) => {
+      const shouldSendCarryOver = !isAgentProposal && hasUserCarryOver && includeCarryOver
       const res = await rotateContextEpoch({
         sessionId, scope: proposal.scope, inheritMode: mode, focusHint: proposal.focusHint,
         carryOverPrompt: null, triggerSource: isAgentProposal ? 'agent_tool' : 'natural_language_router',
       })
-      if (res != null && proposal.carryOverPrompt && onSendNormalMessage) await onSendNormalMessage(proposal.carryOverPrompt)
+      if (res != null && shouldSendCarryOver && onSendNormalMessage) await onSendNormalMessage(rawCarryOver)
     }
     const runPrimary = () => {
       if (isGlobalPolicy && proposal.pendingGlobalPolicy) { dismissContextEpochBanner(sessionId, 'confirm'); void setContextEpochPolicy(null, proposal.pendingGlobalPolicy); return }
@@ -76,7 +88,7 @@ export function EpochConfirmBanner({ sessionId, isGroupChat, activeGroupMembers,
     }
 
     const primaryText = isGlobalPolicy ? t('contextSegment.bannerConfirmGlobalPolicy') : isCleanSlate ? t('contextSegment.bannerConfirmClean') : isAgentProposal ? t('contextSegment.bannerAdoptProposal') : isWholeOrMulti ? t('contextSegment.bannerConfirmWholeGroup') : t('contextSegment.bannerConfirmExecute')
-    const messageText = isGlobalPolicy ? t('contextSegment.bannerGlobalPolicyText') : isCleanSlate ? t('contextSegment.bannerCleanSlateText') : isAgentProposal ? t('contextSegment.bannerAgentProposalText', { member: agentBot?.display_name ?? t('contextSegment.assistantFallback') }) : isWholeOrMulti ? (proposal.carryOverPrompt ? t('contextSegment.bannerWholeGroupCarryText', { count: memberCount }) : t('contextSegment.bannerWholeGroupText', { count: memberCount })) : t('contextSegment.bannerMediumConfidenceText')
+    const messageText = isGlobalPolicy ? t('contextSegment.bannerGlobalPolicyText') : isCleanSlate ? t('contextSegment.bannerCleanSlateText') : isAgentProposal ? t('contextSegment.bannerAgentProposalText', { member: agentBot?.display_name ?? t('contextSegment.assistantFallback') }) : isWholeOrMulti ? (hasUserCarryOver && includeCarryOver ? t('contextSegment.bannerWholeGroupCarryText', { count: memberCount }) : t('contextSegment.bannerWholeGroupText', { count: memberCount })) : t('contextSegment.bannerMediumConfidenceText')
     const secondaryText = isGlobalPolicy || isCleanSlate ? t('common.cancel') : isAgentProposal ? t('contextSegment.bannerNotNow') : isWholeOrMulti ? t('contextSegment.bannerStayCurrent') : t('contextSegment.bannerSendAsNormal')
 
     return (
@@ -103,6 +115,15 @@ export function EpochConfirmBanner({ sessionId, isGroupChat, activeGroupMembers,
           )}
           <button type="button" data-banner-secondary-btn onClick={runFallback} className={GHOST_BTN}>{secondaryText}</button>
         </div>
+        {hasUserCarryOver && (
+          <div data-slot="epoch-carry-over-preview" className="flex w-full min-w-0 items-center gap-2 border-t border-line-soft pt-1.5">
+            <Switch id={carryToggleId} checked={includeCarryOver} onCheckedChange={setIncludeCarryOver} aria-label={t('contextSegment.bannerCarryOverToggle')} data-banner-carry-over-toggle />
+            <label htmlFor={carryToggleId} className="shrink-0 cursor-pointer text-[11px] font-medium text-ink-2">
+              {includeCarryOver ? t('contextSegment.bannerCarryOverToggle') : t('contextSegment.bannerCarryOverOffHint')}
+            </label>
+            <span data-banner-carry-over-text title={carryPreviewText} className={`min-w-0 flex-1 truncate text-[11.5px] ${includeCarryOver ? 'text-ink-2' : 'text-ink-3 line-through'}`}>{carryPreviewText}</span>
+          </div>
+        )}
       </div>
     )
   }

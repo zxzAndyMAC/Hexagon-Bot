@@ -69,7 +69,11 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
       }
 
       // Skip workspace navigation shortcuts when a modal dialog is open.
-      if (document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]')) {
+      if (
+        document.querySelector(
+          '[data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"], [data-slot="dialog-content"], [data-slot="alert-dialog-content"], [aria-modal="true"], [data-slot="ide-drop-conflict-modal"], [data-slot="ide-trash-confirm-modal"]',
+        )
+      ) {
         return
       }
 
@@ -107,6 +111,10 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
       } else if (matches(e, bindingFor('toggleElementAnnotate'), mac)) {
         e.preventDefault()
         s.toggleBrowserAnnotateMode()
+      } else if (matches(e, bindingFor('ideToggleTree'), mac)) {
+        if (s.commandPaletteOpen || s.searchModalOpen || s.settingsOpen) return
+        e.preventDefault()
+        s.toggleIdeFileTree()
       } else if (matches(e, bindingFor('toggleDevTools'), mac)) {
         e.preventDefault()
         s.toggleBrowserDevTools()
