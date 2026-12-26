@@ -44,6 +44,9 @@ import {
   BrowserDiagnosticsPanel,
   type BrowserDiagnosticsElementItem,
 } from '@/components/browser/BrowserDiagnosticsPanel'
+import { VisualOverlayCanvas } from '@/components/browser/VisualOverlayCanvas'
+import { CssLiveTweakDrawer } from '@/components/browser/CssLiveTweakDrawer'
+import { CursorReplayBar } from '@/components/browser/CursorReplayBar'
 import { countBrowserDiagnosticIssues } from '@/stores/adeP0Slice'
 
 interface DemoPreviewElement {
@@ -178,6 +181,7 @@ export function BrowserCuaSidecar() {
   const [note, setNote] = useState('')
   const annotateNoteRef = useRef<HTMLInputElement | null>(null)
   const [pageInputDraft, setPageInputDraft] = useState('')
+  const [replayCursorIdx, setReplayCursorIdx] = useState(0)
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
@@ -1109,6 +1113,23 @@ export function BrowserCuaSidecar() {
               )}
             </Card>
           </div>
+
+          {annotateMode && isReady && activeSessionId && (
+            <div className="flex flex-col gap-2 px-3 pb-3" data-slot="browser-p2b-visual-workbench">
+              <VisualOverlayCanvas
+                sessionId={activeSessionId}
+                frameId={activeFrameId()}
+                viewportWidth={viewportWidth}
+                viewportHeight={viewportHeight}
+                replayCursorIndex={replayCursorIdx}
+              />
+              <CssLiveTweakDrawer sessionId={activeSessionId} />
+              <CursorReplayBar
+                activeIndex={replayCursorIdx}
+                onActiveIndexChange={setReplayCursorIdx}
+              />
+            </div>
+          )}
 
           {/* Live Diagnostics Drawer (backed by get_browser_diagnostics, P0-5) */}
           {devToolsOpen && (

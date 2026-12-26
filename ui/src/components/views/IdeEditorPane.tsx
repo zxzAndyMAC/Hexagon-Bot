@@ -39,6 +39,8 @@ import {
 } from './ide/IdeTreeContextMenu'
 import { validateInlineEntryName, type InlineNameValidationError } from './ide/treeNamePolicy'
 import { IdeDropConflictModal, IdeTrashConfirmModal } from './ide/IdeDropConflictModal'
+import { RepoMapDrawer } from '@/components/ide/RepoMapDrawer'
+import { LspSymbolHoverPopover } from '@/components/ide/LspSymbolHoverPopover'
 import { Button } from '@/components/ui/button'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
@@ -184,6 +186,9 @@ export default function IdeEditorPane() {
   const [largeFileGuardActive, setLargeFileGuardActive] = useState(false)
   const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
   const [problemsOpen, setProblemsOpen] = useState(false)
+  const [lspPopoverOpen, setLspPopoverOpen] = useState(false)
+  const repoMapDrawerOpen = useAppStore((s) => s.repoMapDrawerOpen)
+  const setRepoMapDrawerOpen = useAppStore((s) => s.setRepoMapDrawerOpen)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{ path: string; nonce: number } | null>(null)
   const [viewReadyTick, setViewReadyTick] = useState(0)
@@ -1891,7 +1896,32 @@ export default function IdeEditorPane() {
             </>
           )}
         </div>
+
+        <RepoMapDrawer
+          workspaceScopeId={scopeId}
+          sessionId={activeSessionId}
+          mentionedPaths={ideOpenTabs}
+          onOpenPath={(relPath, line) => {
+            if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
+          }}
+        />
       </div>
+
+      {lspPopoverOpen && (
+        <div className="px-3 pb-2">
+          <LspSymbolHoverPopover
+            open={lspPopoverOpen}
+            workspaceScopeId={scopeId}
+            relPath={effectiveActivePath}
+            position={{ line: Math.max(0, cursorPos.line - 1), character: Math.max(0, cursorPos.col - 1) }}
+            onClose={() => setLspPopoverOpen(false)}
+            onNavigateLocation={(relPath, line) => {
+              setLspPopoverOpen(false)
+              if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
+            }}
+          />
+        </div>
+      )}
 
       {/* Collapsible Workspace Problems Panel */}
       {problemsOpen && (
@@ -1945,6 +1975,26 @@ export default function IdeEditorPane() {
         onOpenGotoLine={() => surfaceRef.current?.openGotoLine()}
         onToggleWordWrap={toggleWordWrap}
       />
+      <div className="flex items-center justify-end gap-1.5 border-t border-line-soft bg-page px-2.5 py-1">
+        <Button
+          size="xs"
+          variant={lspPopoverOpen ? 'primary' : 'ghost'}
+          disabled={!scopeId || !effectiveActivePath}
+          data-ide-lsp-hover-trigger
+          onClick={() => setLspPopoverOpen((v) => !v)}
+        >
+          {t('p2a.lspPopoverTitle')}
+        </Button>
+        <Button
+          size="xs"
+          variant={repoMapDrawerOpen ? 'primary' : 'ghost'}
+          disabled={!scopeId}
+          data-ide-repomap-trigger
+          onClick={() => setRepoMapDrawerOpen(!repoMapDrawerOpen)}
+        >
+          {t('p2a.repoMapTitle')}
+        </Button>
+      </div>
 
       {/* Quick Open Modal (⌘P / Ctrl+P) */}
       <QuickOpenModal
