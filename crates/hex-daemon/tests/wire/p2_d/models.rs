@@ -58,6 +58,7 @@ fn smart_uses_only_valid_candidates_and_publishes_the_validated_reason() -> Test
         ),
     ] {
         let (ack, body) = utility(&d, &server, targeted(&id, ReplyTarget::Smart), answer)?;
+        assert!(matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
         assert!(
             matches!(ack,A::MessageAccepted{dispatched_turn_ids,..} if dispatched_turn_ids.len()==1)
         );
@@ -74,7 +75,361 @@ fn smart_uses_only_valid_candidates_and_publishes_the_validated_reason() -> Test
             if bot_id==&bots[winner] && routing_rationale.as_deref()==reason)
         );
     }
+    // Invalid proposals still consumed one real classification each.
+    let _ = live::totals(&mut c)?;
+    let db = read_db(h.path(), "main.sqlite")?;
+    let mut requests = db.prepare(
+        "SELECT request FROM live_grants WHERE draft=1 AND phase='completed'
+         AND json_extract(origin,'$.session')=?",
+    )?;
+    let ledger = read_db(h.path(), "telemetry.sqlite")?;
+    let ids = requests
+        .query_map([id.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(ids.len(), 3);
+    for request in ids {
+        let counts: (i64, i64) = ledger.query_row(
+            "SELECT sum(input_tokens),sum(output_tokens) FROM usage_records WHERE request_id=?",
+            [uuid::Uuid::parse_str(&request)?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(counts, (8, 4));
+    }
     d.stop()
+}
+
+#[test]
+fn smart_same_text_isolated_across_sessions_and_failed_attempts() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, bots) = group(&mut c)?;
+    let target = c.load(&id)?.summary.target;
+    let other = c.create(target)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    background(&mut c, &server)?;
+    let mut stream = d.client()?;
+    let mut failed = d.client()?;
+    failed.sub("failed", timeline(&id), None)?;
+    stream.sub("success", timeline(&other), None)?;
+    let mut sender = d.client()?;
+    let cmd = targeted(&id, ReplyTarget::Smart);
+    let pending = std::thread::spawn(move || sender.cmd(cmd).map_err(|e| e.to_string()));
+    let (stalled, first) = local_body(&server)?;
+    assert!(first.contains("review this"));
+    let (ack, body) = utility(
+        &d,
+        &server,
+        targeted(&other, ReplyTarget::Smart),
+        json!({"selected_bot_ids":[bots[1]],"rationale":"Parallel"}),
+    )?;
+    assert!(matches!(ack, A::MessageAccepted { .. }) && body.contains("review this"));
+    let events = stream.turn("success", 1)?;
+    assert!(
+        matches!(&events[0], StreamDeltaEvent::TurnStarted {bot_id, routing_rationale:Some(r), ..}
+        if bot_id == &bots[1] && r == "Parallel")
+    );
+    // The first classifier must time out and fall back exactly once.
+    assert!(matches!(
+        pending.join().map_err(|_| "send")??,
+        A::MessageAccepted { .. }
+    ));
+    drop(stalled);
+    assert!(matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    let events = failed.turn("failed", 1)?;
+    assert!(
+        matches!(&events[0], StreamDeltaEvent::TurnStarted {bot_id, routing_rationale:None, ..}
+        if bot_id == &bots[0])
+    );
+    check_retired(h.path(), &id)?;
+    d.stop()
+}
+
+fn read_db(home: &Path, name: &str) -> rusqlite::Result<rusqlite::Connection> {
+    rusqlite::Connection::open_with_flags(
+        home.join(".hexagon/v2/db").join(name),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+}
+
+fn check_retired(home: &Path, id: &SessionId) -> Test {
+    let db = read_db(home, "main.sqlite")?;
+    let (count, request): (i64, String) = db.query_row(
+        "SELECT count(*),min(request) FROM live_grants WHERE draft=1 AND phase='fenced'
+         AND json_extract(origin,'$.session')=?",
+        [id.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(count, 1);
+    let ledger = read_db(home, "telemetry.sqlite")?;
+    let retired: i64 = ledger.query_row(
+        "SELECT count(*) FROM retired_requests WHERE request=?",
+        [&request],
+        |r| r.get(0),
+    )?;
+    assert_eq!(retired, 1);
+    let charged: i64 = ledger.query_row(
+        "SELECT count(*) FROM usage_records WHERE request_id=?",
+        [uuid::Uuid::parse_str(&request)?],
+        |r| r.get(0),
+    )?;
+    assert_eq!(charged, 0);
+    Ok(())
+}
+
+#[test]
+fn shutdown_retires_stalled_smart_request_without_a_bill_or_retry() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, _) = group(&mut c)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    background(&mut c, &server)?;
+    let cmd = targeted(&id, ReplyTarget::Smart);
+    let pending = std::thread::spawn(move || {
+        let _ = c.call(cmd);
+    });
+    let (_stalled, _) = local_body(&server)?;
+    let start = Instant::now();
+    d.stop()?;
+    assert!(start.elapsed() < Duration::from_secs(3));
+    pending.join().map_err(|_| "send")?;
+    check_retired(h.path(), &id)?;
+    let reopened = Daemon::launch(h.path(), false)?;
+    assert_eq!(
+        live::totals(&mut reopened.client()?)?
+            .total_output_tokens
+            .get(),
+        0
+    );
+    check_retired(h.path(), &id)?;
+    assert!(matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    reopened.stop()
+}
+
+// Keep one authenticated connection, including across a rejected SendMessage.
+fn classify_on(
+    c: &mut Peer,
+    server: &TcpListener,
+    command: C,
+    answer: Value,
+    cached: &[u64],
+) -> Test<Result<A, ErrorCode>> {
+    let request_id = RequestId::new(next_id());
+    c.send(&ClientFrame::Command {
+        request_id: request_id.clone(),
+        command,
+    })?;
+    let (mut io, body) = local_body(server)?;
+    let request: Value = serde_json::from_str(&body)?;
+    assert!(body.contains("review this") && request.get("tools").is_none());
+    assert_eq!(request["max_tokens"], 1024);
+    live::headers(&mut io)?;
+    for count in cached {
+        let frame = json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,
+            "prompt_tokens_details":{"cached_tokens":count}}});
+        write!(io, "data: {frame}\n\n")?;
+    }
+    live::delta(&mut io, json!({"content":answer.to_string()}))?;
+    live::done(&mut io)?;
+    drop(io);
+    let result = match c.read()? {
+        ServerFrame::CommandAck {
+            request_id: id,
+            result,
+        } if id == request_id => Ok(result),
+        ServerFrame::Error {
+            request_id: Some(id),
+            error,
+            ..
+        } if id == request_id => Err(error.code),
+        _ => return Err("missing command result".into()),
+    };
+    assert!(matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    Ok(result)
+}
+
+fn rejected_send_then_edit(valid_first: bool) -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, bots) = group(&mut c)?;
+    let mut p = d.client()?;
+    p.sub("original", timeline(&id), None)?;
+    let A::MessageAccepted { user_entry_seq, .. } = c.cmd(targeted(
+        &id,
+        ReplyTarget::SingleBot {
+            bot_id: bots[0].clone(),
+        },
+    ))?
+    else {
+        return Err("setup".into());
+    };
+    p.turn("original", 1)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    background(&mut c, &server)?;
+    let mut invalid = targeted(&id, ReplyTarget::Smart);
+    if let C::SendMessage {
+        diff_annotations, ..
+    } = &mut invalid
+    {
+        diff_annotations.push(DiffAnnotationRef {
+            rel_path: "file.rs".into(),
+            hunk_id: None,
+            side: DiffAnnotationSide::New,
+            start_line: 0,
+            end_line: 1,
+            comment: "review".into(),
+        });
+    }
+    let first = if valid_first {
+        bots[1].clone()
+    } else {
+        BotId::new(next_id())
+    };
+    let stale = json!({"selected_bot_ids":[first],"rationale":"old"});
+    assert_eq!(
+        classify_on(&mut c, &server, invalid, stale, &[])?,
+        Err(ErrorCode::ValidationFailed)
+    );
+    let edit = C::EditAndRegenerate {
+        command_id: next_id().into(),
+        session_id: id.clone(),
+        target_user_seq: user_entry_seq,
+        new_text: "review this".into(),
+        reply_target: Some(ReplyTarget::Smart),
+        mentions: vec![],
+        attachment_tokens: vec![],
+    };
+    let fresh = json!({"selected_bot_ids":[bots[2]],"rationale":"edited"});
+    let Ok(A::SessionEditedAndRegenerated { branch_session, .. }) =
+        classify_on(&mut c, &server, edit, fresh, &[])?
+    else {
+        return Err("edit".into());
+    };
+    let mut branch = d.client()?;
+    branch.sub("edited", timeline(&branch_session.session_id), None)?;
+    let events = branch.turn("edited", 1)?;
+    assert!(
+        matches!(&events[0],StreamDeltaEvent::TurnStarted{bot_id,routing_rationale:Some(r),..}
+        if bot_id==&bots[2] && r=="edited")
+    );
+    d.stop()
+}
+
+#[test]
+fn r2_rejected_send_discards_success_before_edit() -> Test {
+    rejected_send_then_edit(true)
+}
+
+#[test]
+fn r2_rejected_send_discards_failure_before_edit() -> Test {
+    rejected_send_then_edit(false)
+}
+
+#[test]
+fn r2_identical_smart_messages_do_not_share_attempts() -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, bots) = group(&mut c)?;
+    let mut p = d.client()?;
+    p.sub("same", timeline(&id), None)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    background(&mut c, &server)?;
+    let mut seq = 1;
+    for (answer, winner, reason) in [
+        (
+            json!({"selected_bot_ids":[next_id()],"rationale":"invalid"}),
+            0,
+            None,
+        ),
+        (
+            json!({"selected_bot_ids":[bots[1]],"rationale":"next"}),
+            1,
+            Some("next"),
+        ),
+    ] {
+        assert!(matches!(
+            classify_on(
+                &mut c,
+                &server,
+                targeted(&id, ReplyTarget::Smart),
+                answer,
+                &[]
+            )?,
+            Ok(A::MessageAccepted { .. })
+        ));
+        let events = p.turn("same", seq)?;
+        seq += events.len() as u64;
+        assert!(
+            matches!(&events[0],StreamDeltaEvent::TurnStarted{bot_id,routing_rationale,..}
+            if bot_id==&bots[winner] && routing_rationale.as_deref()==reason)
+        );
+    }
+    d.stop()
+}
+
+fn cumulative_smart(second: u64, valid: bool) -> Test {
+    let h = home()?;
+    let d = Daemon::launch(h.path(), false)?;
+    let mut c = d.client()?;
+    let (id, bots) = group(&mut c)?;
+    let server = TcpListener::bind("127.0.0.1:0")?;
+    background(&mut c, &server)?;
+    let mut p = d.client()?;
+    p.sub("route", timeline(&id), None)?;
+    let answer = json!({"selected_bot_ids":[bots[2]],"rationale":"cache"});
+    assert!(matches!(
+        classify_on(
+            &mut c,
+            &server,
+            targeted(&id, ReplyTarget::Smart),
+            answer,
+            &[5, second]
+        )?,
+        Ok(A::MessageAccepted { .. })
+    ));
+    let events = p.turn("route", 1)?;
+    assert!(
+        matches!(&events[0],StreamDeltaEvent::TurnStarted{bot_id,routing_rationale,..}
+        if bot_id==&bots[if valid {2} else {0}] && routing_rationale.as_deref()==valid.then_some("cache"))
+    );
+    let request: String = read_db(h.path(), "main.sqlite")?.query_row(
+        "SELECT request FROM live_grants WHERE draft=1 AND json_extract(origin,'$.session')=?",
+        [id.as_str()],
+        |r| r.get(0),
+    )?;
+    let check = |c: &mut Peer| -> Test {
+        let _ = live::totals(c)?;
+        let ledger = read_db(h.path(), "telemetry.sqlite")?;
+        let count: (i64,i64,i64,i64) = ledger.query_row(
+            "SELECT count(*),json_extract(body,'$.input'),json_extract(body,'$.output'),
+             json_extract(body,'$.point.cache_read') FROM wire_usage WHERE json_extract(body,'$.point.request_id')=?",
+            [&request], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        let billed:(i64,i64,i64)=ledger.query_row(
+            "SELECT count(*),sum(input_tokens),sum(output_tokens) FROM usage_records WHERE request_id=?",
+            [uuid::Uuid::parse_str(&request)?], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        let output = if valid { 4 } else { 3 };
+        assert_eq!(count, (1, 8, output, 5));
+        assert_eq!(billed, (if valid { 2 } else { 1 }, 8, output));
+        Ok(())
+    };
+    check(&mut c)?;
+    d.stop()?;
+    let reopened = Daemon::launch(h.path(), false)?;
+    check(&mut reopened.client()?)?;
+    reopened.stop()
+}
+
+#[test]
+fn r2_identical_cumulative_smart_usage_is_recorded_once() -> Test {
+    cumulative_smart(5, true)
+}
+
+#[test]
+fn r2_changed_cumulative_cache_bucket_is_rejected() -> Test {
+    cumulative_smart(6, false)
 }
 
 fn compacted_session(d: &Daemon, server: &TcpListener) -> Test<CanonicalSessionSnapshot> {
@@ -476,7 +831,8 @@ fn rendered_relay_over_budget_does_not_send_or_erase_the_parent() -> Test {
             bot_id: bots[0].clone(),
         },
     ))?;
-    let reply = format!("@{} {}", bots[1], "review ".repeat(35));
+    let reply = format!("@{} {}", bots[1], "review ".repeat(60));
+    assert!(reply.len().div_ceil(4) > 82);
     review::answer(&server, &reply)?;
     assert!(matches!(
         p.turn("small", 1)?.last(),

@@ -3,7 +3,7 @@
 //!   hygiene, bounded zero-ReDoS `.hexignore` parser & linear-time matcher, fail-closed errors.
 //! - `fts_query`: CJK 1/2/N-char + 7-locale index normalization, FTS5 query injection
 //!   neutralization, and UTF-16 surrogate-safe plain-text highlight snippets.
-//! - `group_tasks`: 5-state lifecycle matrix, active/total/comment quotas, optimistic revision
+//! - `group_tasks`: 6-state lifecycle matrix, active/total/comment quotas, optimistic revision
 //!   CAS, `SecretRedactor` + `PrivacyShield` field validation, and `45 KiB` page budget.
 //! - `markdown_export`: secret & host-home-prefix sanitization, safe filenames, SHA-256 digest,
 //!   and lossless UTF-8 boundary chunk slicing.
@@ -762,7 +762,7 @@ fn fts_highlight_snippet_proptest_utf16_ranges_always_valid_and_disjoint() {
 
 #[test]
 fn group_tasks_status_matrix_quotas_and_optimistic_rev() {
-    use GroupTaskStatus::{Cancelled, Done, InProgress, NeedsYou, Planned};
+    use GroupTaskStatus::{Cancelled, Done, InProgress, NeedsYou, Planned, Waiting};
     assert_eq!(GroupTaskStatus::default(), Planned);
     assert_eq!(GroupTaskPriority::default(), GroupTaskPriority::Medium);
     let _authors = [
@@ -771,12 +771,12 @@ fn group_tasks_status_matrix_quotas_and_optimistic_rev() {
         GroupTaskCommentAuthorKind::System,
     ];
 
-    let all = [Planned, InProgress, NeedsYou, Done, Cancelled];
+    let all = [Planned, InProgress, Waiting, NeedsYou, Done, Cancelled];
     for from in all {
         assert_eq!(from.is_active(), !from.is_closed());
         for to in all {
             let expected = match from {
-                Planned | InProgress | NeedsYou => true,
+                Planned | InProgress | Waiting | NeedsYou => true,
                 Done => matches!(to, Done | Planned | InProgress),
                 Cancelled => matches!(to, Cancelled | Planned | InProgress),
             };

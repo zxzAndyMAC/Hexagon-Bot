@@ -32,15 +32,8 @@ pub(super) fn fixture_binary() -> Test<&'static Path> {
     }
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("stream_fixture");
-    let status = Command::new("/usr/bin/nice")
-        .args([
-            "-n",
-            "15",
-            "rustc",
-            "--edition=2024",
-            "tests/wire/p2_c/stream_fixture.rs",
-            "-o",
-        ])
+    let status = Command::new("rustc")
+        .args(["--edition=2024", "tests/wire/p2_c/stream_fixture.rs", "-o"])
         .arg(&out)
         .status()?;
     assert!(status.success(), "compile stream_fixture");
@@ -234,7 +227,7 @@ fn claude_and_gemini_stream_stdin_flags_policy_and_bound_workspace() -> Test {
         let (daemon, route) =
             spawn_stream_daemon(home.path(), agent, version, model, false, symlink)?;
         let mut client = daemon.client()?;
-        let id = live::configure(&mut client, std::slice::from_ref(&route))?;
+        let id = live::read_only_native(&mut client, &route)?;
         let workspace = client.bind(&bound_dir)?;
         client.cmd(C::BindWorkspace {
             session_id: id.clone(),

@@ -177,7 +177,9 @@ fn issue(
         )?;
     }
     complete(&mut io)?;
-    drop(io);
+    io.flush()?;
+    // Keep the read half alive until the daemon consumes the terminal frame.
+    let _ = io.shutdown(std::net::Shutdown::Write);
     for seq in 1..=100 {
         let StreamPayload::SessionDelta { delta } = stream.event("options", seq)? else {
             return Err("topic".into());

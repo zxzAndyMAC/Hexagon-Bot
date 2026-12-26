@@ -335,11 +335,42 @@ fn rpc_error(error: hex_daemon::Error) -> String {
     }
 }
 
-fn wait_idle(c: &mut Client, session_id: &SessionId) -> Test {
+fn wait_idle(c: &mut Client, session_id: &SessionId) -> Test<usize> {
+    wait_idle_observed(c, session_id, None)
+}
+
+fn wait_idle_observed(
+    c: &mut Client,
+    session_id: &SessionId,
+    watch: Option<(&Path, &TurnId)>,
+) -> Test<usize> {
     let start = Instant::now();
     let deadline = start + Duration::from_secs(20);
+    // LoadSession also refreshes workspace instructions. During the 100-turn
+    // burst, use the test DB only to skip redundant reads while a turn is live.
+    let observer = if let Some((home, turn)) = watch {
+        let db = Connection::open_with_flags(
+            home.join(".hexagon/v2/db/main.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        db.busy_timeout(Duration::ZERO)?;
+        Some((db, turn))
+    } else {
+        None
+    };
     let mut polls = 0;
     loop {
+        if let Some((db, turn)) = &observer
+            && polls > 0
+            && Instant::now() < deadline
+            && db
+                .prepare_cached("SELECT 1 FROM wire_records WHERE kind='Active' AND id=?")?
+                .exists([turn.as_str()])?
+        {
+            wait_ms(15);
+            continue;
+        }
+        // Only the authenticated snapshot can confirm idle, including at timeout.
         polls += 1;
         let frame = query_frame(Q::LoadSession {
             session_id: session_id.clone(),
@@ -359,7 +390,7 @@ fn wait_idle(c: &mut Client, session_id: &SessionId) -> Test {
             return Err("idle_poll LoadSession failed".into());
         };
         if !snapshot.summary.is_running {
-            return Ok(());
+            return Ok(polls);
         }
         if Instant::now() >= deadline {
             let states: Vec<_> = snapshot.active_turns.iter().map(|t| t.state).collect();
@@ -934,6 +965,10 @@ fn check_sentinels(dir: &Path) -> Test {
 
 fn answer(c: &mut Client, id: &SessionId, turn: &TurnId) -> Test<String> {
     wait_idle(c, id)?;
+    committed_reply(c, id, turn, false)
+}
+
+fn committed_reply(c: &mut Client, id: &SessionId, turn: &TurnId, trace: bool) -> Test<String> {
     let frame = query_frame(Q::LoadSession {
         session_id: id.clone(),
         since_seq: None,
@@ -949,6 +984,25 @@ fn answer(c: &mut Client, id: &SessionId, turn: &TurnId) -> Test<String> {
     else {
         return Err("final_load missing snapshot".into());
     };
+    if trace {
+        let states: Vec<_> = snapshot.active_turns.iter().map(|t| t.state).collect();
+        let notices: Vec<_> = snapshot
+            .entries
+            .iter()
+            .filter_map(|e| match &e.kind {
+                protocol::TimelineEntryKind::SystemNotice { code, .. } => code.as_ref(),
+                _ => None,
+            })
+            .collect();
+        writeln!(
+            std::io::stderr(),
+            "legacy final running={} active={states:?} needs_you={} entries={} truncated={} notices={notices:?}",
+            snapshot.summary.is_running,
+            snapshot.summary.has_needs_you,
+            snapshot.entries.len(),
+            snapshot.truncated
+        )?;
+    }
     snapshot
         .entries
         .into_iter()
@@ -1498,48 +1552,81 @@ fn read_sessions(c: &mut Client, dir: &Path, n: usize) -> Test<Vec<SessionId>> {
 }
 
 fn live_dequeues(d: &HostDaemon, home: &Path, sessions: &[SessionId]) -> Test<Instant> {
-    // The real listener caps connections at 32 and the scheduler caps
-    // active turns at 64. Release the full batch onto a bounded pool.
+    // All sessions are ready together. Each authenticated connection owns
+    // one worker, so a slow request cannot stall a fixed queue behind it.
     let clients = (0..sessions.len().min(20))
-        .map(|_| d.client().map(Mutex::new))
+        .map(|_| d.client())
         .collect::<Test<Vec<_>>>()?;
-    let ready = std::sync::Barrier::new(sessions.len());
-    let ready = &ready;
+    let ready = &std::sync::Barrier::new(clients.len());
+    let next = &std::sync::atomic::AtomicUsize::new(clients.len());
     let (before, _, forks) = probe::dispatch_stats();
     let _ = probe::admission_peak();
+    let mut totals = [Duration::ZERO; 4];
+    let mut peaks = totals;
+    let mut polls = 0;
+    let mut replies = 0;
     let submit = Instant::now();
     let result = thread::scope(|s| -> Test {
-        let jobs = sessions
-            .iter()
+        let jobs = clients
+            .into_iter()
             .enumerate()
-            .map(|(i, id)| {
-                let slot = i % clients.len();
-                let client = &clients[slot];
-                s.spawn(move || -> Result<(), String> {
+            .map(|(slot, mut c)| {
+                s.spawn(move || -> Result<_, String> {
+                    let mut timings = Vec::new();
+                    let mut i = slot;
                     ready.wait();
-                    let mut c = client.lock().map_err(|_| "lost connection")?;
-                    let acquired = Instant::now();
-                    let context = |e: Box<dyn std::error::Error>| {
-                        format!(
-                            "request={} slot={slot} batch={:?} held={:?} {e}",
-                            i + 1,
-                            submit.elapsed(),
-                            acquired.elapsed(),
-                        )
-                    };
-                    let turn = send_msg(&mut c, id, "read").map_err(context)?;
-                    let reply = answer(&mut c, id, &turn).map_err(context)?;
-                    assert_eq!(reply, "sourceOK new denied");
-                    Ok(())
+                    while let Some(id) = sessions.get(i) {
+                        let acquired = Instant::now();
+                        let context = |e: Box<dyn std::error::Error>| {
+                            format!(
+                                "request={} slot={slot} batch={:?} held={:?} {e}",
+                                i + 1,
+                                submit.elapsed(),
+                                acquired.elapsed(),
+                            )
+                        };
+                        let turn = send_msg(&mut c, id, "read").map_err(context)?;
+                        let sent = Instant::now();
+                        let watch = (sessions.len() == 100).then_some((home, &turn));
+                        let count = wait_idle_observed(&mut c, id, watch).map_err(context)?;
+                        let idle = Instant::now();
+                        let reply = committed_reply(&mut c, id, &turn, false).map_err(context)?;
+                        assert_eq!(reply, "sourceOK new denied");
+                        timings.push((
+                            count,
+                            [
+                                acquired - submit,
+                                sent - acquired,
+                                idle - sent,
+                                idle.elapsed(),
+                            ],
+                        ));
+                        i = next.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(timings)
                 })
             })
             .collect::<Vec<_>>();
         for job in jobs {
-            job.join().map_err(|_| "worker failed")??;
+            for (count, spans) in job.join().map_err(|_| "worker failed")?? {
+                replies += 1;
+                polls += count;
+                for (i, span) in spans.into_iter().enumerate() {
+                    totals[i] += span;
+                    peaks[i] = peaks[i].max(span);
+                }
+            }
         }
+        assert_eq!(replies, sessions.len());
         Ok(())
     });
     let completed = Instant::now();
+    if sessions.len() == 100 {
+        writeln!(
+            std::io::stderr(),
+            "batch queue/send/idle/load totals={totals:?} peaks={peaks:?} idle_polls={polls} replies={replies}"
+        )?;
+    }
     let (after, longest, current_forks) = probe::dispatch_stats();
     result.inspect_err(|_| {
         let versions = fs::metadata(home.join("count")).ok().map(|m| m.len());
@@ -1567,6 +1654,63 @@ fn live_dequeues(d: &HostDaemon, home: &Path, sessions: &[SessionId]) -> Test<In
     Ok(completed)
 }
 
+// Keep the real sandbox and permission round trips, without starting a shell
+// interpreter in each of the 100 independently pinned installations.
+fn dequeue_peer(home: &Path) -> Test {
+    use std::process::Stdio;
+    let bin = private_dir(home, ".local/bin")?.join("claude");
+    let mut cc = Command::new("/usr/bin/cc")
+        .args(["-x", "c", "-Wall", "-Werror", "-", "-o"])
+        .arg(&bin)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    cc.stdin.take().ok_or("cc stdin")?.write_all(br#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int receive(const char *expected) {
+    char *line = NULL;
+    size_t size = 0;
+    int ok = getline(&line, &size, stdin) > 0 && strstr(line, expected);
+    free(line);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 1;
+    if (!strcmp(argv[1], "--version")) {
+        if (chdir(getenv("HOME"))) return 2;
+        FILE *count = fopen("count", "a");
+        if (!count || fputc('v', count) == EOF || fclose(count)) return 3;
+        return puts("2.1.346") < 0;
+    }
+    if (!strcmp(argv[1], "--help")) return puts("exec\napp-server") < 0;
+    if (!strcmp(argv[1], "auth")) return puts("{\"loggedIn\":true}") < 0;
+    if (!strcmp(argv[1], "models")) return puts("sample") < 0;
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--resume")) return 4;
+    FILE *source = fopen("source.rs", "r");
+    char buf[32];
+    if (!source || !fgets(buf, sizeof buf, source) || strcmp(buf, "sourceOK\n")) return 5;
+    if (fopen("source.rs", "w") || fopen("../outside", "w") || fopen(".env", "r")) return 6;
+    if (!receive("\"type\":\"user\"")) return 7;
+    puts("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"bound1\"}");
+    puts("{\"type\":\"control_request\",\"request_id\":\"shell\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"touch escaped\"}}}");
+    if (fflush(stdout) || !receive("\"behavior\":\"deny\"")) return 8;
+    puts("{\"type\":\"control_request\",\"request_id\":\"write\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Write\",\"input\":{\"file_path\":\"approved.rs\",\"content\":\"committed\"}}}");
+    if (fflush(stdout) || !receive("\"behavior\":\"deny\"")) return 9;
+    puts("{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"bound1\",\"is_error\":false,\"result\":\"sourceOK new denied\"}");
+    if (fflush(stdout)) return 10;
+    while (getchar() != EOF) {}
+    return 0;
+}
+"#)?;
+    assert!(cc.wait()?.success());
+    fs::set_permissions(bin, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 #[test]
 fn hundred_live_host_dequeues_do_not_fork_or_repeat_discovery() -> Test {
     let _serial = SERIAL
@@ -1575,7 +1719,7 @@ fn hundred_live_host_dequeues_do_not_fork_or_repeat_discovery() -> Test {
     let tmp = TempDir::new_in("/tmp")?;
     let home = home(&tmp)?;
     let dir = workspace(&home)?;
-    let _events = fixture(&home, Agent::Claude, CLAUDE)?;
+    dequeue_peer(&home)?;
     let interval = probe::refresh_interval(Agent::Claude);
     assert_eq!(interval, Duration::from_secs(21));
     let start = Instant::now();
@@ -1604,6 +1748,7 @@ fn hundred_live_host_dequeues_do_not_fork_or_repeat_discovery() -> Test {
     assert!(observed <= submitted && completed < observed + interval);
     assert_eq!(latest, initial);
     assert_eq!(fs::read_to_string(home.join("count"))?, "v");
+    assert!(!dir.join("approved.rs").try_exists()?);
     closed?;
     check_sentinels(&dir)
 }
@@ -1955,10 +2100,15 @@ fn legacy_codex_is_read_only_even_for_full_autonomy() -> Test {
         &home,
         Agent::Codex,
         r#"
+record stage sandbox
 case " $* " in *" exec "*" --sandbox read-only "*) ;; *) exit 1;; esac
+record stage arguments
 while IFS= read -r ignored; do :; done
+record stage eof
 emit '{"type":"item.completed","item":{"type":"agent_message","text":"sourceOK"}}'
+record stage message
 emit '{"type":"turn.completed"}'
+record stage terminal
 exit 0
 "#,
     )?;
@@ -1977,11 +2127,27 @@ exit 0
         AutonomyTier::L3,
         SessionPermissionMode::FullAutonomy,
     )?;
+    let start = Instant::now();
     let turn = send_msg(&mut c, &id, "legacy")?;
-    let reply = answer(&mut c, &id, &turn).inspect_err(|_| {
-        let seen = events.read().map(|log| log.contains("leader ")).ok();
-        let _ = writeln!(std::io::stderr(), "legacy launch_marker={seen:?}");
-    })?;
+    let sent = Instant::now();
+    let idle = wait_idle(&mut c, &id);
+    let load = Instant::now();
+    let polls = idle.as_ref().ok().copied();
+    let reply = idle.and_then(|_| committed_reply(&mut c, &id, &turn, true));
+    let log = events.read()?;
+    let seen = log.contains("leader ");
+    let stages: Vec<_> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("stage "))
+        .collect();
+    writeln!(
+        std::io::stderr(),
+        "legacy launch_marker={seen} stages={stages:?} send={:?} idle={:?} load={:?} polls={polls:?}",
+        sent - start,
+        load - sent,
+        load.elapsed()
+    )?;
+    let reply = reply?;
     assert_eq!(reply, "sourceOK");
     let b = backend(&mut c, Agent::Codex)?;
     assert!(!b.capabilities.native_tools && !b.capabilities.session_resume);
@@ -2005,7 +2171,7 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
     let mut events = fixture(
         &home,
         Agent::Codex,
-        &format!("{peer}\nexec /usr/bin/touch \"$HOME/escaped\"\n"),
+        &format!("{peer}\nrecord opened \"$resumed\"\nexec /usr/bin/touch \"$HOME/escaped\"\n"),
     )?;
     let d = daemon(&home)?;
     let mut c = d.client()?;
@@ -2019,15 +2185,17 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
     )?;
     let turn = send_msg(&mut c, &id, "attempt blocked execution")?;
     assert_gone(events.wait("leader")?.trim().parse()?)?;
+    wait_idle(&mut c, &id)?;
+    assert_eq!(events.wait("launches")?, "x");
     let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
-    let unresolved = || {
+    let settled = || {
         db.query_row(
-            "SELECT count(*) FROM native_turns WHERE session=? AND pending=1",
+            "SELECT count(*) FROM native_turns WHERE session=? AND pending=0 AND native_id IS NULL",
             [id.as_str()],
             |r| r.get::<_, i64>(0),
         )
     };
-    assert_eq!(unresolved()?, 1);
+    assert_eq!(settled()?, 1);
     let path = events.wait("private")?;
     assert!(!Path::new(path.trim()).join("escaped").try_exists()?);
     check_sentinels(&dir)?;
@@ -2049,7 +2217,8 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
     let d = daemon(&home)?;
     let mut c = d.client()?;
     wait_ready(&mut c, Agent::Codex)?;
-    match c.ping(cmd_frame(C::SendMessage {
+    assert_eq!(events.wait("launches")?, "x");
+    let expected = match c.ping(cmd_frame(C::SendMessage {
         session_id: id.clone(),
         text: "retry".into(),
         attachments: vec![],
@@ -2061,15 +2230,28 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         reply_target: None,
         diff_annotations: vec![],
     }))? {
-        ServerFrame::Error { .. } => {}
+        ServerFrame::Error { .. } => "x",
         ServerFrame::CommandAck {
             result: A::MessageAccepted { .. },
             ..
-        } => wait_idle(&mut c, &id)?,
+        } => {
+            wait_idle(&mut c, &id)?;
+            "xx"
+        }
         _ => return Err("unexpected retry status".into()),
+    };
+    assert_eq!(settled()?, 1);
+    assert_eq!(events.wait("launches")?, expected);
+    let log = events.read()?;
+    assert_eq!(
+        log.lines().filter(|l| *l == "opened new").count(),
+        expected.len()
+    );
+    assert!(!log.lines().any(|l| l == "opened resume"));
+    for path in log.lines().filter_map(|l| l.strip_prefix("private ")) {
+        assert!(!Path::new(path).join("escaped").try_exists()?);
     }
-    assert_eq!(unresolved()?, 1);
-    assert_eq!(events.wait("launches")?, "x");
+    assert!(!home.join("escaped").try_exists()?);
     check_sentinels(&dir)?;
     d.stop()
 }
@@ -2435,7 +2617,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
         let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
         assert_eq!(
             db.query_row(
-                "SELECT count(*) FROM native_turns WHERE session=? AND pending=1",
+                "SELECT count(*) FROM native_turns WHERE session=? AND pending=0 AND native_id IS NULL",
                 [id.as_str()],
                 |r| r.get::<_, i64>(0)
             )?,

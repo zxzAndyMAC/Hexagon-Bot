@@ -178,46 +178,18 @@ fn read_recent_room_context(db: &Connection, sid: &SessionId) -> Result<Vec<Stri
     Ok(out)
 }
 
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
-
-fn joint_advice_cache() -> &'static Mutex<HashMap<String, Advice>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Advice>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+// None means no classifier ran. Attempted(None) means deterministic fallback.
+pub(in crate::transport::wire) struct Attempted(pub(in crate::transport::wire) Option<Advice>);
 
 pub(in crate::transport::wire) fn prepare(k: &Kernel, cmd: &C) -> Result<Option<Advice>> {
-    if let C::SendMessage {
-        session_id, text, ..
-    } = cmd
-        && let Ok(mut map) = joint_advice_cache().lock()
-        && let Some(cached) = map.remove(&format!("{}:{text}", session_id.as_str()))
-    {
-        return Ok(Some(cached));
-    }
-    let (advice, _) = prepare_with_intent(k, cmd)?;
-    Ok(advice)
-}
-
-pub(in crate::transport::wire) fn cache_joint_advice(
-    session_id: &SessionId,
-    text: &str,
-    advice: Advice,
-) {
-    if let Ok(mut map) = joint_advice_cache().lock() {
-        if map.len() > 64 {
-            map.clear();
-        }
-        map.insert(format!("{}:{text}", session_id.as_str()), advice);
-    }
+    let (attempt, _) = prepare_with_intent(k, cmd)?;
+    Ok(attempt.and_then(|a| a.0))
 }
 
 pub(in crate::transport::wire) fn prepare_with_intent(
     k: &Kernel,
     cmd: &C,
-) -> Result<(Option<Advice>, Option<epoch_intent::ParsedControlIntent>)> {
+) -> Result<(Option<Attempted>, Option<epoch_intent::ParsedControlIntent>)> {
     let C::SendMessage {
         session_id,
         text,
@@ -282,42 +254,25 @@ pub(in crate::transport::wire) fn prepare_with_intent(
     {
         return Ok((None, None));
     }
-    const GROUP_INTENT_MAX_OUTPUT_TOKENS: u32 = 1024;
-    let raw = if k.providers.dynamic() {
-        let cancel = hex_agent::live::TurnCancel::default();
-        let c2 = cancel.clone();
-        let providers = k.providers.clone();
-        k.turn_host
-            .utility(uuid::Uuid::now_v7(), cancel, || {
-                utility::infer_bounded_with_budget(
-                    providers,
-                    utility_be,
-                    prompt,
-                    epoch_intent::FRONT_DOOR_INTENT_TIMEOUT,
-                    GROUP_INTENT_MAX_OUTPUT_TOKENS,
-                    Some(hex_agent::Effort::Level(hex_agent::EffortLevel::Low)),
-                    Some(c2),
-                )
-            })
-            .ok()
-            .flatten()
-    } else {
-        utility::infer(k, &session, Some(group.clone()), prompt)
-            .ok()
-            .flatten()
-    };
-    let Some(raw) = raw else {
-        return Ok((None, None));
-    };
-    let Ok((proposal, intent)) = validate_joint(&group, raw) else {
-        return Ok((None, None));
+    let raw = utility::infer(
+        k,
+        &session,
+        group.clone(),
+        utility_be,
+        prompt,
+        epoch_intent::FRONT_DOOR_INTENT_TIMEOUT,
+    )
+    .ok()
+    .flatten();
+    let Some((proposal, intent)) = raw.and_then(|r| validate_joint(&group, r).ok()) else {
+        return Ok((Some(Attempted(None)), None));
     };
     Ok((
-        Some(Advice {
+        Some(Attempted(Some(Advice {
             session,
             group,
             proposal,
-        }),
+        }))),
         intent,
     ))
 }

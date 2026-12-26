@@ -35,25 +35,15 @@ impl Snapshot {
 pub(in crate::transport::wire) fn infer(
     k: &Kernel,
     session: &SessionSummary,
-    group: Option<Group>,
+    group: Group,
+    backend: BackendId,
     prompt: String,
+    deadline: Duration,
 ) -> Result<Option<String>> {
-    let Some(backend) = k.store.db.call(|db| selected(db))? else {
-        return Ok(None);
-    };
     let snapshot = Snapshot {
         session: session.clone(),
-        group,
+        group: Some(group),
         backend: backend.clone(),
-    };
-    let route = k.providers.route(&backend).ok_or(Error::Denied)?;
-    require(route.composer && route.native().is_none())?;
-    let slot = FallbackSlot {
-        backend_id: backend,
-        model_id: route.model.clone(),
-        effort: None,
-        permission_profile: None,
-        health: FallbackSlotHealth::Ready,
     };
     let rt = Runtime {
         store: k.store.clone(),
@@ -63,6 +53,44 @@ pub(in crate::transport::wire) fn infer(
         spool: None,
     };
     let attempt = Uuid::now_v7();
+    if k.providers.dynamic() {
+        let cancel = TurnCancel::default();
+        let stamp = k.providers.binding_stamp(&backend)?;
+        return k.turn_host.utility(attempt, cancel.clone(), || {
+            bounded(
+                k.providers.clone(),
+                backend,
+                prompt,
+                deadline,
+                (
+                    COMPACT_MAX_OUTPUT_TOKENS,
+                    Some(agent::Effort::Level(agent::EffortLevel::Low)),
+                ),
+                cancel,
+                Some((
+                    &k.turn_host,
+                    SmartUsage {
+                        rt,
+                        stamp,
+                        snapshot,
+                        attempt,
+                        projector: Default::default(),
+                        price: None,
+                        actual: None,
+                    },
+                )),
+            )
+        });
+    }
+    let route = k.providers.route(&backend).ok_or(Error::Denied)?;
+    require(route.composer && route.native().is_none())?;
+    let slot = FallbackSlot {
+        backend_id: backend,
+        model_id: route.model.clone(),
+        effort: None,
+        permission_profile: None,
+        health: FallbackSlotHealth::Ready,
+    };
     let mut host = background_host(
         rt,
         fresh().into(),
@@ -243,6 +271,26 @@ pub(in crate::transport::wire) fn infer_bounded_with_budget(
     effort: Option<agent::Effort>,
     cancel: Option<TurnCancel>,
 ) -> Result<Option<String>> {
+    bounded(
+        providers,
+        backend,
+        prompt,
+        deadline,
+        (max_output_tokens, effort),
+        cancel.unwrap_or_default(),
+        None,
+    )
+}
+
+fn bounded(
+    providers: Providers,
+    backend: BackendId,
+    prompt: String,
+    deadline: Duration,
+    (max_output_tokens, effort): (u32, Option<agent::Effort>),
+    cancel: TurnCancel,
+    meter: Option<(&std::sync::Arc<context::TurnHost>, SmartUsage)>,
+) -> Result<Option<String>> {
     let Some(route) = providers.route(&backend) else {
         return Ok(None);
     };
@@ -260,7 +308,6 @@ pub(in crate::transport::wire) fn infer_bounded_with_budget(
         let raw = effort_wire_str(e);
         route.effort(Some(raw.as_str())).ok().flatten().map(|_| raw)
     });
-    let cancel = cancel.unwrap_or_default();
     let worker_cancel = cancel.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String>>(1);
     let timeout_ms = (deadline.as_millis() as u64).max(1);
@@ -276,10 +323,34 @@ pub(in crate::transport::wire) fn infer_bounded_with_budget(
         effort: resolved_effort,
         cancel: worker_cancel,
     };
+    let (guard, meter) = match meter {
+        Some((host, m)) => (Some(host.track_meter(m.attempt)?), Some(m)),
+        None => (None, None),
+    };
     std::thread::Builder::new()
         .name("compact-online".into())
         .spawn(move || {
-            let _ = tx.send(run_bounded_http(spec));
+            let _guard = guard;
+            let mut meter = meter;
+            let mut observed = Observation::default();
+            let result = run_bounded_http(spec, meter.as_mut(), &mut observed);
+            // The waiter may already have timed out. Only this worker can tell
+            // whether the HTTP transport reached send().
+            let settled = meter
+                .map(|m| {
+                    let outcome = finish_meter(
+                        &m.rt.store,
+                        &m.rt.ledger,
+                        m.attempt,
+                        &observed,
+                        result.is_ok(),
+                        m.actual,
+                    );
+                    m.rt.changes.notify();
+                    outcome
+                })
+                .transpose();
+            let _ = tx.send(settled.and(result));
         })?;
     let end = std::time::Instant::now() + deadline;
     loop {
@@ -311,7 +382,149 @@ pub(in crate::transport::wire) fn infer_bounded_with_budget(
     }
 }
 
-fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
+// Only SmartRoute has a session and an independently billable background request.
+// Bind its durable origin at the HTTP dequeue, before any provider I/O.
+struct SmartUsage {
+    rt: Runtime,
+    stamp: String,
+    snapshot: Snapshot,
+    attempt: Uuid,
+    projector: UsageProjector,
+    price: Option<hex_telemetry::ModelPriceEntry>,
+    actual: Option<u64>,
+}
+
+impl SmartUsage {
+    fn dispatch(
+        &mut self,
+        f: &agent::TurnDispatch,
+        run: core::UuidV7,
+        cancel: TurnCancel,
+    ) -> Result<()> {
+        let snapshot = self.snapshot.clone();
+        let providers = self.rt.providers.clone();
+        let ledger = self.rt.ledger.clone();
+        let f = f.clone();
+        let stamp = self.stamp.clone();
+        let price =
+            self.rt.store.db.write(move |db| {
+                let s = w3_work::idle(db, &snapshot.session.session_id)?;
+                require(!cancel.is_cancelled() && s == snapshot.session)?;
+                let group = snapshot.group.ok_or(Error::Denied)?;
+                require(Group::get(db, &group.group_id)? == group)?;
+                let backend = snapshot.backend;
+                require(
+                    resolve_http_utility_backend(db, &s, &providers)?.as_ref() == Some(&backend),
+                )?;
+                let route = providers.route(&backend).ok_or(Error::Denied)?;
+                require(route.native().is_none() && f.backend_id.to_string() == backend.as_str())?;
+                let at = now()?;
+                route.verify_service(db, &route.model, route.composer, at)?;
+                require(
+                    !ledger
+                        .fresh_subscription(parse(&route.pool)?)?
+                        .is_some_and(|q| q.hard_skip),
+                )?;
+                let request = f.request.to_string();
+                let (cost, price) = route.charge(
+                    &providers,
+                    false,
+                    context::input_budget(db, &backend, &route.model)?,
+                    COMPACT_MAX_OUTPUT_TOKENS,
+                )?;
+                spend::reserve(db, &request, cost)?;
+                let fingerprint = providers.binding_stamp(&backend)?;
+                require(fingerprint == stamp)?;
+                let origin = usage::Sample {
+                    attempt: String::new(),
+                    point: None,
+                    session: s.session_id,
+                    workspace: s.workspace.scope_id().cloned(),
+                    bot: f.token.bot_id.to_string().into(),
+                    group: Some(group.group_id),
+                    backend,
+                    model: route.model.clone(),
+                    at,
+                    input: SafeU64::ZERO,
+                    output: SafeU64::ZERO,
+                    speed_output: Some(SafeU64::ZERO),
+                    active: SafeU64::ZERO,
+                    ttft: SafeU64::ZERO,
+                };
+                db.execute(
+                "INSERT INTO live_grants(request,run,turn,attempt,draft,fingerprint,phase,origin)
+                 VALUES (?,?,?,?,1,?,'dispatched',?)",
+                rusqlite::params![request, run.to_string(), f.token.turn_id.to_string(),
+                    f.attempt.to_string(), fingerprint, json(&origin)?],
+            )?;
+                require(!cancel.is_cancelled())?;
+                Ok(price)
+            })?;
+        self.price = price;
+        Ok(())
+    }
+
+    fn record(&mut self, delta: &core::UsageDelta, late: bool) -> Result<()> {
+        // Utility grants are private, but use the session accounting domain.
+        let Some((point, record)) =
+            project::project_usage(&mut self.projector, delta, false, late)?
+        else {
+            return Ok(());
+        };
+        let counts = record.counts;
+        if !late {
+            self.actual = spend::actual(self.price.as_ref(), record);
+        }
+        self.rt.store.db.write(move |db| {
+            project::save_usage(db, point, counts, SafeU64::ZERO, SafeU64::ZERO)
+        })?;
+        usage::notify(&self.rt.store, &self.rt.ledger);
+        Ok(())
+    }
+}
+
+// Claim the terminal transition and settle the reservation atomically.
+// A missing grant means either no dequeue or a terminal already committed.
+fn finish_meter(
+    store: &Store,
+    ledger: &crate::telemetry_store::Telemetry,
+    attempt: Uuid,
+    observed: &Observation,
+    completed: bool,
+    actual: Option<u64>,
+) -> Result<()> {
+    let phase = if !observed.submitted {
+        "closed"
+    } else if completed {
+        "completed"
+    } else {
+        "fenced"
+    };
+    store.db.write(move |db| {
+        let request:Option<String> = db.query_row(
+            "UPDATE live_grants SET phase=? WHERE attempt=? AND draft=1 AND phase='dispatched' RETURNING request",
+            [phase, &attempt.to_string()], |r|r.get(0),
+        ).optional()?;
+        if let Some(id) = request {
+            match phase {
+                "closed" => spend::settle(db, &id, Some(0))?,
+                "completed" => spend::settle(db, &id, actual)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    })?;
+    if phase == "fenced" {
+        usage::retire(store, ledger, Some(attempt.to_string()))?;
+    }
+    Ok(())
+}
+
+fn run_bounded_http(
+    spec: BoundedUtilitySpec,
+    meter: Option<&mut SmartUsage>,
+    observed: &mut Observation,
+) -> Result<String> {
     use hex_agent::AgentDriver;
     use ring::rand::SecureRandom;
 
@@ -332,16 +545,20 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
         .fill(&mut seed.0)
         .map_err(|_| Error::Stopped)?;
     let (issuer, verifier) = core::PlatformHandlePair::bootstrap(&mut seed);
-    let (session_id, bot_id, turn_id) = (
-        core::SessionId::from_uuid(uid()),
-        core::BotId::from_uuid(uid()),
-        core::TurnId::from_uuid(uid()),
-    );
-    let (attempt_id, request_id, run) = (
-        core::AttemptId::from_uuid(uid()),
-        core::RequestId::from_uuid(uid()),
-        uid(),
-    );
+    let (session_id, attempt_id) = match &meter {
+        Some(m) => (
+            parse(m.snapshot.session.session_id.as_str())?,
+            parse(&m.attempt.to_string())?,
+        ),
+        None => (
+            core::SessionId::from_uuid(uid()),
+            core::AttemptId::from_uuid(uid()),
+        ),
+    };
+    let bot_id = core::BotId::from_uuid(uid());
+    let turn_id = core::TurnId::from_uuid(uid());
+    let request_id = core::RequestId::from_uuid(uid());
+    let run = uid();
     let core_backend: core::BackendId = parse(route.id.as_str())?;
     let epoch = core::ExecutionEpoch::initial();
     let chain = core::FallbackChain::new(
@@ -441,6 +658,7 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
         billing: core::BillingMode::UnknownPricing,
     };
     let mut host = BoundedUtilityHost {
+        meter,
         providers,
         backend_id: route.id.clone(),
         effort,
@@ -461,11 +679,10 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
     runtime
         .control(&mut host, Input::Start)
         .map_err(|_| Error::Denied)?;
-    let mut observed = Observation::default();
     let stop = runtime
         .open_live(&mut host, &driver, open, attr, cancel)
         .map_err(|_| Error::Denied)?
-        .run_blocking(&mut observed)
+        .run_blocking(observed)
         .map_err(|e| match e {
             agent::AgentError::Timeout => Error::Timeout,
             _ => Error::Stopped,
@@ -490,7 +707,8 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
     Ok(host.output)
 }
 
-struct BoundedUtilityHost {
+struct BoundedUtilityHost<'a> {
+    meter: Option<&'a mut SmartUsage>,
     providers: Providers,
     backend_id: BackendId,
     effort: Option<String>,
@@ -508,13 +726,13 @@ struct BoundedUtilityHost {
     completed: bool,
 }
 
-impl agent::ResourcePort for BoundedUtilityHost {
+impl agent::ResourcePort for BoundedUtilityHost<'_> {
     fn read(&mut self, _: &agent::TurnDispatch, _: agent::ScopedRead) -> agent::Result<String> {
         Err(Denied)
     }
 }
 
-impl AgentHostPort for BoundedUtilityHost {
+impl AgentHostPort for BoundedUtilityHost<'_> {
     fn verifier(&self) -> &core::PlatformHandleVerifier {
         &self.verifier
     }
@@ -564,7 +782,7 @@ impl AgentHostPort for BoundedUtilityHost {
     }
 }
 
-impl LiveHost for BoundedUtilityHost {
+impl LiveHost for BoundedUtilityHost<'_> {
     fn bind(&mut self, s: &agent::OpenSpec) -> agent::Result<Transport> {
         if self.bound.as_ref() != Some(&s.fence)
             || s.run.run_id() != self.run
@@ -584,14 +802,22 @@ impl LiveHost for BoundedUtilityHost {
         if self.bound.as_ref() != Some(f) || r.run_id() != self.run || !self.current(f) {
             return Err(Denied);
         }
-        Ok(self.queue.pop_front())
+        let outbound = self.queue.pop_front();
+        if outbound.is_some()
+            && let Some(meter) = self.meter.as_mut()
+        {
+            meter
+                .dispatch(f, self.run, self.cancel.clone())
+                .map_err(|_| Denied)?;
+        }
+        Ok(outbound)
     }
     fn max_tool_steps(&self) -> u16 {
         1
     }
 }
 
-impl agent::RuntimeHost for BoundedUtilityHost {
+impl agent::RuntimeHost for BoundedUtilityHost<'_> {
     fn timestamp(&self) -> core::TimestampMs {
         core::TimestampMs::new(now().map_or(0, |n| n.get()))
     }
@@ -603,6 +829,19 @@ impl agent::RuntimeHost for BoundedUtilityHost {
     ) -> agent::Result<()> {
         for effect in effects {
             match effect {
+                Effect::RecordUsage { delta, late_fenced } => {
+                    let Some(meter) = self.meter.as_mut() else {
+                        continue;
+                    };
+                    if self.bound.as_ref().is_none_or(|f| {
+                        f.request != delta.request_id || f.attempt != delta.attempt_id
+                    }) {
+                        return Err(Denied);
+                    }
+                    meter
+                        .record(delta, *late_fenced || self.cancel.is_cancelled())
+                        .map_err(|_| Denied)?;
+                }
                 Effect::EmitVisibleText { text, .. } => {
                     self.output.push_str(text);
                     if self.output.len() > COMPACT_STREAM_CAP_BYTES {
@@ -625,6 +864,94 @@ mod d83_utility_tests {
     use serde_json::Value;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    // Offline fault boundary after dequeue/reservation and before request.send().
+    // The transport's observation is the only proof of a submission attempt.
+    fn interrupted_meter(submitted: bool) -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let attempt = Uuid::now_v7();
+        let request = Uuid::now_v7();
+        let observed = Observation {
+            submitted,
+            ..Default::default()
+        };
+        let store = Store::open(root.path())?;
+        let ledger = crate::telemetry_store::Telemetry::open(root.path())?;
+        store.db.write(move |db| {
+            spend::reserve(db, &request.to_string(), spend::Cost::Metered(Some(37)))?;
+            db.execute(
+                "INSERT INTO live_grants(request,run,turn,attempt,draft,fingerprint,phase,origin)
+                 VALUES (?,?,?,?,1,'fixture','dispatched','{}')",
+                [request.to_string(), fresh(), fresh(), attempt.to_string()],
+            )?;
+            Ok(())
+        })?;
+        let check = |store: &Store, ledger: &crate::telemetry_store::Telemetry| -> Result<()> {
+            let row = store.db.call(move |db| {
+                Ok(db.query_row(
+                    "SELECT phase,actual,coalesce(actual,reserved) FROM live_grants
+                     JOIN turn_spend USING(request) WHERE request=?",
+                    [request.to_string()],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<i64>>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?)
+            })?;
+            let expected = if observed.submitted {
+                ("fenced".into(), None, 37)
+            } else {
+                ("closed".into(), Some(0), 0)
+            };
+            assert_eq!(row, expected);
+            let retired = ledger.actor().call(move |db| {
+                let samples: i64 = db.query_row(
+                    "SELECT count(*) FROM usage_records WHERE request_id=?",
+                    [request],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(samples, 0);
+                let exists: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='retired_requests')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return Ok(0i64);
+                }
+                Ok(db.query_row(
+                    "SELECT count(*) FROM retired_requests WHERE request=?",
+                    [request.to_string()],
+                    |r| r.get(0),
+                )?)
+            })?;
+            assert_eq!(retired, i64::from(observed.submitted));
+            Ok(())
+        };
+        for _ in 0..2 {
+            finish_meter(&store, &ledger, attempt, &observed, false, None)?;
+            check(&store, &ledger)?;
+        }
+        drop(ledger);
+        drop(store);
+        let store = Store::open(root.path())?;
+        let ledger = crate::telemetry_store::Telemetry::open(root.path())?;
+        usage::retire(&store, &ledger, None)?;
+        check(&store, &ledger)
+    }
+
+    #[test]
+    fn r2_unsent_reservation_does_not_consume_spend() -> Result<()> {
+        interrupted_meter(false)
+    }
+
+    #[test]
+    fn r2_submitted_timeout_retains_unknown_spend() -> Result<()> {
+        interrupted_meter(true)
+    }
 
     fn spawn_capture_server()
     -> Result<(std::net::SocketAddr, std::thread::JoinHandle<Option<Value>>)> {

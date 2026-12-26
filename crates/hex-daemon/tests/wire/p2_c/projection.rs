@@ -230,6 +230,7 @@ fn smart_approval_projects_early_and_late_public_summary_onto_one_card() -> Test
     let send = std::thread::spawn(move || sender.cmd(cmd).map_err(|e| e.to_string()));
     let (mut utility, request) = responses(&server)?;
     assert!(request.get("tools").is_none());
+    assert_eq!(request["max_output_tokens"], 1024);
     let rationale = "Review assignment";
     answer(
         &mut utility,
@@ -248,6 +249,9 @@ fn smart_approval_projects_early_and_late_public_summary_onto_one_card() -> Test
     let turn = &dispatched_turn_ids[0];
     let (mut io, request) = responses(&server)?;
     assert!(request["tools"].to_string().contains("request_approval"));
+    let background = live::totals(&mut c)?;
+    assert_eq!(background.total_input_tokens.get(), 8);
+    assert_eq!(background.total_output_tokens.get(), 4);
     summary(&mut io, "public")?;
     plan(&mut io, "review")?;
     assert!(
@@ -301,11 +305,25 @@ fn smart_approval_projects_early_and_late_public_summary_onto_one_card() -> Test
         return Err("usage".into());
     };
     assert_eq!(report.kpi.total_output_tokens.get(), 8);
+    assert_eq!(report.kpi.total_input_tokens.get(), 16);
     d.stop()?;
     let reopened = Daemon::launch(h.path(), false)?;
     let mut c = reopened.client()?;
     assert_eq!(check_card(&c.load(&id)?, Some("public update"))?, seq);
     assert!(needs(&mut c)?.is_empty());
+    assert_eq!(live::totals(&mut c)?.total_output_tokens.get(), 8);
+    let db = rusqlite::Connection::open_with_flags(
+        h.path().join(".hexagon/v2/db/telemetry.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let records: (i64, i64, i64) = db.query_row(
+        "SELECT count(*),count(DISTINCT attempt_id),count(DISTINCT request_id)
+         FROM (SELECT attempt_id,request_id FROM usage_records GROUP BY attempt_id,request_id
+               HAVING sum(input_tokens)=8 AND sum(output_tokens)=4)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(records, (2, 2, 2));
     reopened.stop()
 }
 
@@ -470,7 +488,7 @@ fn interrupted_approval_does_not_finalize_a_partial_summary() -> Test {
         notice.kind,
         TimelineEntryKind::SystemNotice {
             code: Some(ErrorCode::BackendUnavailable),
-            message: "BackendUnavailable".into(),
+            message: "The engine is temporarily unavailable. Try again or switch engines.".into(),
             severity: NoticeSeverity::Warning,
         }
     );

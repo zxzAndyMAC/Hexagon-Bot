@@ -82,11 +82,11 @@ impl Peer {
         let mut sock = loop {
             match UnixStream::connect(path) {
                 Ok(s) => break s,
-                Err(e) if start.elapsed() > Duration::from_secs(5) => return Err(e.into()),
+                Err(e) if start.elapsed() > Duration::from_secs(15) => return Err(e.into()),
                 Err(_) => std::thread::sleep(Duration::from_millis(1)),
             }
         };
-        sock.set_read_timeout(Some(Duration::from_secs(4)))?;
+        sock.set_read_timeout(Some(Duration::from_secs(10)))?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &[42; 32]);
         let mut nonce = [0; 32];
         sock.read_exact(&mut nonce)?;

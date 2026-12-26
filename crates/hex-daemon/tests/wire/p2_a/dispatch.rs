@@ -82,7 +82,7 @@ fn replaced_workspace_after_claim_is_not_launched_or_billed_on_restart() -> Test
     let h = tempfile::tempdir()?;
     let (daemon, route) = live::native(h.path(), hex_daemon::platform::Agent::Codex)?;
     let mut c = daemon.client()?;
-    let session_id = live::configure(&mut c, &[route])?;
+    let session_id = live::read_only_native(&mut c, &route)?;
     let dir = project(&h)?;
     let workspace = c.bind(&dir)?;
     c.cmd(C::BindWorkspace {

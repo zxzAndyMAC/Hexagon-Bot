@@ -808,8 +808,12 @@ impl Kernel {
                 );
             }
             C::SendMessage { .. } => {
-                match context::epoch_intent::maybe_handle_front_door(self, s, &c, None)? {
-                    context::epoch_intent::FrontDoorOutcome::NormalMessage => {}
+                let (outcome, attempt) =
+                    context::epoch_intent::maybe_handle_front_door(self, s, &c)?;
+                match outcome {
+                    context::epoch_intent::FrontDoorOutcome::NormalMessage => {
+                        return turns::input::command_with_attempt(self, s, c, attempt);
+                    }
                     context::epoch_intent::FrontDoorOutcome::SuggestedConfirm { user_seq } => {
                         if let C::SendMessage { session_id, .. } = c {
                             return Ok(A::MessageAccepted {

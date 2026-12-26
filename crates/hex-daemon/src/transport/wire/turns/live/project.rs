@@ -140,6 +140,87 @@ fn append_visible(
     Ok(())
 }
 
+// Identical cumulative snapshots carry no new bucket information. All other
+// corrections still pass through UsageProjector's identity and policy checks.
+pub(super) fn project_usage<'a>(
+    projector: &'a mut UsageProjector,
+    delta: &core::UsageDelta,
+    draft: bool,
+    late: bool,
+) -> Result<Option<(usage::Point, &'a core::UsageRecord)>> {
+    if delta.basis == core::CounterBasis::Cumulative
+        && delta.sample_id.is_some()
+        && projector.record(delta).is_some_and(|previous| {
+            previous.counts == delta.counts
+                && previous.incomplete == delta.incomplete
+                && previous.measurement_source == delta.measurement_source
+                && previous.billing_mode == delta.billing_mode
+                && previous.observed_at <= delta.observed_at
+        })
+    {
+        return Ok(None);
+    }
+    let outcome = projector
+        .ingest(delta.clone())
+        .map_err(|_| Error::Invalid)?;
+    if outcome.deduplicated {
+        return Ok(None);
+    }
+    let record = projector.record(delta).ok_or(Error::Invalid)?;
+    let measured = record.counts;
+    let point = usage::Point {
+        attempt_id: parse(&delta.attempt_id.to_string())?,
+        request_id: parse(&delta.request_id.to_string())?,
+        draft,
+        seq: parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?,
+        input_delta: outcome.billable_input_delta,
+        output_delta: outcome.billable_output_delta,
+        inclusive: measured.cache_read_included_in_input,
+        late,
+        cache_read: measured.cache_read.map(safe).transpose()?,
+        cache_write: measured.cache_write.map(safe).transpose()?,
+        source: match delta.measurement_source {
+            core::MeasurementSource::Exact => MeasurementSource::Exact,
+            core::MeasurementSource::ObservedLocal => MeasurementSource::ObservedLocal,
+            core::MeasurementSource::Estimated => MeasurementSource::Estimated,
+        },
+    };
+    Ok(Some((point, record)))
+}
+
+pub(super) fn save_usage(
+    db: &Connection,
+    point: usage::Point,
+    measured: core::TokenCounts,
+    active: SafeU64,
+    ttft: SafeU64,
+) -> Result<()> {
+    let late = point.late;
+    let origin = usage::Sample::reservation(
+        db,
+        &point.request_id.to_string(),
+        &point.attempt_id.to_string(),
+    )?;
+    let normalized = measured.normalize();
+    usage::Sample {
+        attempt: point.key(),
+        point: Some(point),
+        input: safe(
+            normalized
+                .uncached_input
+                .unwrap_or(0)
+                .saturating_add(normalized.cache_read.unwrap_or(0))
+                .saturating_add(normalized.cache_write.unwrap_or(0)),
+        )?,
+        output: safe(normalized.output_total.unwrap_or(0))?,
+        speed_output: Some(safe(normalized.output_total.unwrap_or(0))?),
+        active: if late { SafeU64::ZERO } else { active },
+        ttft: if late { SafeU64::ZERO } else { ttft },
+        ..origin
+    }
+    .save(db)
+}
+
 impl Host {
     pub(super) fn ingest_rate_limit_headers(&self, headers: &[(String, String)]) {
         if headers.is_empty() {
@@ -224,25 +305,9 @@ impl Host {
                 }
                 Effect::RecordUsage { delta, late_fenced } => {
                     late = *late_fenced || delta.request_id != self.request_id;
-                    // Repeated cumulative cache snapshots are not bucket corrections.
-                    if delta.basis == core::CounterBasis::Cumulative
-                        && delta.sample_id.is_some()
-                        && self.projector.record(delta).is_some_and(|previous| {
-                            previous.counts == delta.counts
-                                && previous.incomplete == delta.incomplete
-                                && previous.measurement_source == delta.measurement_source
-                                && previous.billing_mode == delta.billing_mode
-                                && previous.observed_at <= delta.observed_at
-                        })
+                    if let Some((point, record)) =
+                        project_usage(&mut self.projector, delta, self.lane.draft.is_some(), late)?
                     {
-                        continue;
-                    }
-                    let outcome = self
-                        .projector
-                        .ingest(*delta.clone())
-                        .map_err(|_| Error::Invalid)?;
-                    if !outcome.deduplicated {
-                        let record = self.projector.record(delta).ok_or(Error::Invalid)?;
                         measured = record.counts;
                         if !late {
                             self.actual = spend::actual(self.price.as_ref(), record);
@@ -251,25 +316,7 @@ impl Host {
                                 self.has_exact_usage = true;
                             }
                         }
-                        sample = Some(usage::Point {
-                            attempt_id: parse(&delta.attempt_id.to_string())?,
-                            request_id: parse(&delta.request_id.to_string())?,
-                            draft: self.lane.draft.is_some(),
-                            seq: parse(delta.sample_id.as_ref().ok_or(Error::Invalid)?.as_str())?,
-                            input_delta: outcome.billable_input_delta,
-                            output_delta: outcome.billable_output_delta,
-                            inclusive: measured.cache_read_included_in_input,
-                            late,
-                            cache_read: measured.cache_read.map(safe).transpose()?,
-                            cache_write: measured.cache_write.map(safe).transpose()?,
-                            source: match delta.measurement_source {
-                                core::MeasurementSource::Exact => MeasurementSource::Exact,
-                                core::MeasurementSource::ObservedLocal => {
-                                    MeasurementSource::ObservedLocal
-                                }
-                                core::MeasurementSource::Estimated => MeasurementSource::Estimated,
-                            },
-                        });
+                        sample = Some(point);
                     }
                 }
                 _ => {}
@@ -490,29 +537,7 @@ impl Host {
             let a = &lane.active;
             let t = &a.summary;
             if let Some(point) = sample {
-                let origin = usage::Sample::reservation(
-                    db,
-                    &point.request_id.to_string(),
-                    &point.attempt_id.to_string(),
-                )?;
-                let normalized = measured.normalize();
-                usage::Sample {
-                    attempt: point.key(),
-                    point: Some(point),
-                    input: safe(
-                        normalized
-                            .uncached_input
-                            .unwrap_or(0)
-                            .saturating_add(normalized.cache_read.unwrap_or(0))
-                            .saturating_add(normalized.cache_write.unwrap_or(0)),
-                    )?,
-                    output: safe(normalized.output_total.unwrap_or(0))?,
-                    speed_output: Some(safe(normalized.output_total.unwrap_or(0))?),
-                    active: if late { SafeU64::ZERO } else { active },
-                    ttft: if late { SafeU64::ZERO } else { ttft },
-                    ..origin
-                }
-                .save(db)?;
+                save_usage(db, point, measured, active, ttft)?;
                 if late || stop.is_cancelled() || lane.check(db).is_err() {
                     return Ok((lane, imported));
                 }

@@ -725,8 +725,9 @@ fn exact_host_evidence_applies_to_one_request_only() -> Test {
     };
     assert!(options.active_selection.is_none());
     assert_eq!(p.call(select("high"))?, Err(ErrorCode::ValidationFailed));
-    p.chat(&id, "after refresh")?;
+    p.chat(&id, "verify catalog revision")?;
     let (mut io, body) = local_body(&server)?;
+    assert!(body.contains("verify catalog revision"));
     assert!(!body.contains("reasoning_effort"));
     live::headers(&mut io)?;
     live::delta(&mut io, serde_json::json!({"content":"ok"}))?;

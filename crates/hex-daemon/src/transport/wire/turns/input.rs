@@ -146,7 +146,16 @@ impl CheckedRoot {
     }
 }
 
-pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, mut c: C) -> Result<A> {
+pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
+    command_with_attempt(k, s, c, None)
+}
+
+pub(in crate::transport::wire) fn command_with_attempt(
+    k: &Kernel,
+    s: &Session,
+    mut c: C,
+    attempt: Option<context::routing::Attempted>,
+) -> Result<A> {
     k.gate.application(s)?;
     let C::SendMessage {
         session_id,
@@ -213,7 +222,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, mut c: C) -> 
             )
         })?
     };
-    let result = submit(k, s, c, admission.clone());
+    let result = submit(k, s, c, admission.clone(), attempt);
     // Failed dispatch rolls back the transfer to Active along with the user message.
     if result.is_err()
         && let Some(id) = admission
@@ -223,7 +232,13 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, mut c: C) -> 
     result
 }
 
-fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Result<A> {
+fn submit(
+    k: &Kernel,
+    s: &Session,
+    mut c: C,
+    admission: Option<String>,
+    attempt: Option<context::routing::Attempted>,
+) -> Result<A> {
     let C::SendMessage {
         session_id,
         attachments,
@@ -249,7 +264,10 @@ fn submit(k: &Kernel, s: &Session, mut c: C, admission: Option<String>) -> Resul
     )?;
     context::refresh_mcp(k, s, session_id)?;
     resources.workspace_instructions = context::refresh_instructions(k, s, session_id)?;
-    let advice = context::routing::prepare(k, &c)?;
+    let advice = match attempt {
+        Some(context::routing::Attempted(advice)) => advice,
+        None => context::routing::prepare(k, &c)?,
+    };
     let C::SendMessage {
         session_id,
         mentions,

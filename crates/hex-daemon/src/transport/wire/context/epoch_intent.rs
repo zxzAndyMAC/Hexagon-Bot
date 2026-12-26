@@ -50,8 +50,7 @@ pub(in crate::transport::wire) fn maybe_handle_front_door(
     k: &Kernel,
     s: &Session,
     cmd: &C,
-    joint_group_intent: Option<ParsedControlIntent>,
-) -> Result<FrontDoorOutcome> {
+) -> Result<(FrontDoorOutcome, Option<routing::Attempted>)> {
     let C::SendMessage {
         session_id,
         text,
@@ -61,32 +60,24 @@ pub(in crate::transport::wire) fn maybe_handle_front_door(
         ..
     } = cmd
     else {
-        return Ok(FrontDoorOutcome::NormalMessage);
+        return Ok((FrontDoorOutcome::NormalMessage, None));
     };
     if !attachments.is_empty()
         || !attachment_tokens.is_empty()
         || reply_to.is_some()
         || text.trim().is_empty()
     {
-        return Ok(FrontDoorOutcome::NormalMessage);
+        return Ok((FrontDoorOutcome::NormalMessage, None));
     }
-    let parsed = match joint_group_intent {
+    let (attempt, intent) = routing::prepare_with_intent(k, cmd)?;
+    let parsed = match intent {
         Some(i) => Some(i),
-        None => {
-            let (advice, gi) = routing::prepare_with_intent(k, cmd)?;
-            if let Some(adv) = advice {
-                routing::cache_joint_advice(session_id, text, adv);
-            }
-            if gi.is_some() {
-                gi
-            } else {
-                classify_direct(k, session_id, text)?
-            }
-        }
+        None => classify_direct(k, session_id, text)?,
     };
-    parsed.map_or(Ok(FrontDoorOutcome::NormalMessage), |i| {
+    let outcome = parsed.map_or(Ok(FrontDoorOutcome::NormalMessage), |i| {
         apply_parsed_intent(k, s, session_id, text, i)
-    })
+    })?;
+    Ok((outcome, attempt))
 }
 
 fn has_session_control_cue(text: &str) -> bool {
