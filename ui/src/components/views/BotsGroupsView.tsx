@@ -3,16 +3,27 @@
 // - Left 260px Groups/Bots master list (inline rename, context menu & hover delete w/ 5s Undo)
 // - Right detail panel: Bot Detail uses 5 horizontal Segmented tabs
 //   (`soul` | `chain` | `capabilities` | `lookaround` | `memory`) to eliminate vertical stacking.
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { MEMORY_UNDO_WINDOW_MS, type Bot, type BotId, type Group, type GroupId } from '@hexagon/protocol-ts'
+import {
+  MEMORY_UNDO_WINDOW_MS,
+  type Bot,
+  type BotId,
+  type Group,
+  type GroupId,
+  type GroupTask,
+  type GroupTaskStatus,
+} from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { EMPTY_GROUP_TASK_IDS } from '@/stores/groupTasksSlice'
 import { toastOk, toastUndo } from '@/toast'
 import { customAvatarKey } from '@/lib/customAvatars'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { Icon } from '@/components/Icon'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Dot } from '@/components/ui/dot'
 import { IconButton } from '@/components/ui/icon-button'
 import { Input } from '@/components/ui/input'
 import { Segmented, SegmentedItem } from '@/components/ui/toggle-group'
@@ -33,8 +44,37 @@ import { BotCapabilitiesTab } from '@/components/bots/BotCapabilitiesTab'
 import { BotPatrolAutomationTab } from '@/components/bots/BotPatrolAutomationTab'
 import { BotMemoryTab } from '@/components/bots/BotMemoryTab'
 import { GroupDetailPanel } from '@/components/bots/GroupDetailPanel'
+import { GroupTaskCloseGuardDialog } from './GroupTaskCloseGuardDialog'
 
 type BotDetailTab = 'soul' | 'chain' | 'capabilities' | 'lookaround' | 'memory'
+type GroupTaskFilter = 'all' | GroupTaskStatus
+
+const GROUP_TASK_FILTERS: readonly GroupTaskFilter[] = [
+  'all',
+  'planned',
+  'in_progress',
+  'waiting',
+  'needs_you',
+  'done',
+  'cancelled',
+]
+
+function groupTaskStatusDotTone(status: GroupTaskStatus): 'on' | 'warn' | 'err' | 'off' | 'info' {
+  switch (status) {
+    case 'in_progress':
+      return 'info'
+    case 'waiting':
+      return 'warn'
+    case 'needs_you':
+      return 'err'
+    case 'done':
+      return 'on'
+    case 'planned':
+    case 'cancelled':
+    default:
+      return 'off'
+  }
+}
 
 export function BotsGroupsView() {
   const { t } = useTranslation()
@@ -57,6 +97,17 @@ export function BotsGroupsView() {
   const restoreGroup = useAppStore((s) => s.restoreGroup)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const setCustomAvatar = useAppStore((s) => s.setCustomAvatar)
+  const groupTasksById = useAppStore((s) => s.groupTasksById)
+  const selectedGroupTaskIds = useAppStore((s) =>
+    s.selectedGroupId ? s.groupTaskIdsByGroup[s.selectedGroupId] ?? EMPTY_GROUP_TASK_IDS : EMPTY_GROUP_TASK_IDS,
+  )
+  const listGroupTasks = useAppStore((s) => s.listGroupTasks)
+  const updateGroupTask = useAppStore((s) => s.updateGroupTask)
+  const groupTaskCloseGuard = useAppStore((s) => s.groupTaskCloseGuard)
+  const groupTaskForceCloseBusy = useAppStore((s) => s.groupTaskForceCloseBusy)
+  const groupTaskCloseGuardError = useAppStore((s) => s.groupTaskCloseGuardError)
+  const forceCloseGroupTask = useAppStore((s) => s.forceCloseGroupTask)
+  const dismissGroupTaskCloseGuard = useAppStore((s) => s.dismissGroupTaskCloseGuard)
 
   const avatarHashes = useMemo(
     () => [...bots.map((b) => b.avatar?.hash), ...groups.map((g) => g.avatar?.hash)],
@@ -65,6 +116,7 @@ export function BotsGroupsView() {
   const resolveAvatar = useAvatarResolver(avatarHashes)
 
   const [activeBotTab, setActiveBotTab] = useState<BotDetailTab>('soul')
+  const [taskStatusFilter, setTaskStatusFilter] = useState<GroupTaskFilter>('all')
   const [renamingTarget, setRenamingTarget] = useState<
     { kind: 'bot'; id: BotId } | { kind: 'group'; id: GroupId } | null
   >(null)
@@ -77,6 +129,28 @@ export function BotsGroupsView() {
 
   const selectedBot = bots.find((b) => b.bot_id === selectedBotId) ?? null
   const selectedGroup = groups.find((g) => g.group_id === selectedGroupId) ?? null
+
+  useEffect(() => {
+    if (selectedGroupId) {
+      void listGroupTasks(selectedGroupId, { includeClosed: true })
+    }
+  }, [selectedGroupId, listGroupTasks])
+
+  const selectedGroupTasks = useMemo(
+    () =>
+      selectedGroupTaskIds
+        .map((id) => groupTasksById[id])
+        .filter((tk): tk is GroupTask => Boolean(tk)),
+    [selectedGroupTaskIds, groupTasksById],
+  )
+
+  const filteredGroupTasks = useMemo(
+    () =>
+      taskStatusFilter === 'all'
+        ? selectedGroupTasks
+        : selectedGroupTasks.filter((tk) => tk.status === taskStatusFilter),
+    [selectedGroupTasks, taskStatusFilter],
+  )
 
   const activeWorkspaceScope = useMemo(() => {
     if (!activeSessionId) return null
@@ -450,23 +524,132 @@ export function BotsGroupsView() {
               )}
             </div>
           ) : selectedGroup ? (
-            <GroupDetailPanel
-              group={selectedGroup}
-              bots={bots}
-              activeWorkspaceScope={activeWorkspaceScope}
-              onEditAvatar={() =>
-                setAvatarDialogTarget({
-                  mode: 'group',
-                  entityId: selectedGroup.group_id,
-                  entityName: selectedGroup.display_name,
-                })
-              }
-            />
+            <div className="mx-auto flex max-w-[760px] flex-col gap-5">
+              <GroupDetailPanel
+                group={selectedGroup}
+                bots={bots}
+                activeWorkspaceScope={activeWorkspaceScope}
+                onEditAvatar={() =>
+                  setAvatarDialogTarget({
+                    mode: 'group',
+                    entityId: selectedGroup.group_id,
+                    entityName: selectedGroup.display_name,
+                  })
+                }
+              />
+
+              <Card data-slot="bots-group-tasks-card">
+                <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+                  <CardTitle>
+                    {t('group.tasksTitle')} ({filteredGroupTasks.length})
+                  </CardTitle>
+                  <div
+                    role="group"
+                    aria-label={t('group.taskStatusFilterAria')}
+                    data-slot="group-task-status-filters"
+                    className="flex flex-wrap items-center gap-1"
+                  >
+                    {GROUP_TASK_FILTERS.map((filter) => {
+                      const active = taskStatusFilter === filter
+                      return (
+                        <Button
+                          key={filter}
+                          size="xs"
+                          variant={active ? 'primary' : 'ghost'}
+                          aria-pressed={active}
+                          data-group-task-filter={filter}
+                          onClick={() => setTaskStatusFilter(filter)}
+                        >
+                          {filter === 'all'
+                            ? t('group.taskFilterAll')
+                            : t(`group.taskStatus.${filter}`)}
+                        </Button>
+                      )
+                    })}
+                  </div>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-2">
+                  {filteredGroupTasks.length === 0 ? (
+                    <div className="rounded-[var(--r-sm)] bg-inset px-3 py-4 text-center text-[12px] text-ink-3">
+                      {t('group.tasksEmptyFiltered')}
+                    </div>
+                  ) : (
+                    filteredGroupTasks.map((task) => {
+                      const isClosed = task.status === 'done' || task.status === 'cancelled'
+                      const ownerName = task.owner_bot_id
+                        ? bots.find((b) => b.bot_id === task.owner_bot_id)?.display_name ??
+                          task.owner_bot_id
+                        : null
+                      return (
+                        <div
+                          key={task.task_id}
+                          data-group-task-row={task.task_id}
+                          data-group-task-status={task.status}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-3 py-2 ring-1 ring-line-soft"
+                        >
+                          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                            <span className="truncate text-[12.5px] font-medium text-ink">
+                              {task.title}
+                            </span>
+                            <Badge
+                              variant="neutral"
+                              data-group-task-status-badge={task.status}
+                            >
+                              <Dot tone={groupTaskStatusDotTone(task.status)} />
+                              {t(`group.taskStatus.${task.status}`)}
+                            </Badge>
+                            {ownerName && <span className="hx-role-pill">{ownerName}</span>}
+                          </div>
+                          {!isClosed && (
+                            <Button
+                              size="xs"
+                              variant="default"
+                              data-group-task-close-btn={task.task_id}
+                              onClick={() =>
+                                void updateGroupTask({
+                                  taskId: task.task_id,
+                                  expectedRev: task.rev,
+                                  status: 'done',
+                                })
+                              }
+                            >
+                              <Icon name="check" size={12} />
+                              {t('group.taskMarkDoneBtn')}
+                            </Button>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </CardContent>
+              </Card>
+            </div>
           ) : (
             <Empty icon="bot" title={t('bots.emptySelection')} />
           )}
         </div>
       </div>
+
+      <GroupTaskCloseGuardDialog
+        open={groupTaskCloseGuard !== null}
+        task={groupTaskCloseGuard?.task ?? null}
+        targetStatus={groupTaskCloseGuard?.targetStatus ?? 'done'}
+        reasons={groupTaskCloseGuard?.reasons ?? []}
+        actor="human"
+        busy={groupTaskForceCloseBusy}
+        errorMessage={groupTaskCloseGuardError}
+        onForceClose={(reason, actor) => {
+          if (!groupTaskCloseGuard) return
+          return forceCloseGroupTask({
+            taskId: groupTaskCloseGuard.task.task_id,
+            expectedRev: groupTaskCloseGuard.task.rev,
+            targetStatus: groupTaskCloseGuard.targetStatus,
+            forceReason: reason,
+            actor,
+          })
+        }}
+        onDismiss={dismissGroupTaskCloseGuard}
+      />
 
       {avatarDialogTarget && (
         <AvatarSetupDialog

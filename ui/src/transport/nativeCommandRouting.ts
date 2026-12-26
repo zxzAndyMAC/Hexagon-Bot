@@ -10,6 +10,7 @@ import {
   type CommandRequest,
   type ConfigImportMode,
   type EcosystemImportItem,
+  type McpServerDraftInput,
   type SafeU64,
   type ServiceTestMode,
   type SessionPermissionMode,
@@ -44,15 +45,18 @@ export const PROHIBITED_DIRECT_OPS = new Set<CommandRequest['op']>([
   'execute_approved_scm_hook',
   'resolve_recovery_checkpoint',
   'confirm_backend_update',
+  'start_mcp_oauth',
 ])
 
-/** Commands permitted on `hex_native_command` (preserving 233 + Wave 3.2A/D41/§七 + V38 P1-1 privileged ops). */
+/** Commands permitted on `hex_native_command` (preserving 233 + Wave 3.2A/D41/§七 + V38 P1-1 + P1-B privileged ops). */
 export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
   'begin_credential_enrollment',
   'complete_connector_auth',
   'resolve_needs_you',
   'resolve_tool_approval',
   'add_mcp_server',
+  'upsert_external_mcp_server',
+  'approve_workspace_mcp_config',
   'create_skill',
   'set_session_permission_mode',
   'update_app_settings',
@@ -70,6 +74,7 @@ export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
 export const ALWAYS_NATIVE_OPS = new Set<CommandRequest['op']>([
   'begin_credential_enrollment',
   'add_mcp_server',
+  'approve_workspace_mcp_config',
   'create_skill',
   'prepare_app_update_restart',
   'discard_git_working_paths',
@@ -95,6 +100,18 @@ export function permissionModeRank(mode: SessionPermissionMode): number {
 
 export function autonomyTierRank(tier: AutonomyTier): number {
   return AUTONOMY_TIER_RANK[tier]
+}
+
+/**
+ * Wave P1-B / D61 (`UpsertExternalMcpServer`, aligned with `hex-desktop/src/approval/review.rs` & `bridge/validation.rs`):
+ * Route via `hex_native_command` IF AND ONLY IF enabling a local Stdio MCP server
+ * (`transport_kind === 'stdio' && enabled === true`).
+ * Remote HTTP (`streamable_http`) and disabled (`enabled !== true`) saves MUST use `hex_command`.
+ */
+export function shouldRouteUpsertExternalMcpNative(
+  input: Pick<McpServerDraftInput, 'transport_kind' | 'enabled'>,
+): boolean {
+  return input.transport_kind === 'stdio' && input.enabled === true
 }
 
 /**
@@ -345,6 +362,17 @@ export function assertCommandChannelAllowed(
         recovery_action: { kind: 'none' },
       })
     }
+    if (
+      req.op === 'upsert_external_mcp_server' &&
+      shouldRouteUpsertExternalMcpNative(req.input)
+    ) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'UpsertExternalMcpServer(stdio, enabled=true) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     if (req.op === 'run_git_sync_op' && req.sync_op.kind === 'push') {
       throw new ProtocolErrorException({
         code: 'unauthorized',
@@ -377,6 +405,17 @@ export function assertCommandChannelAllowed(
     throw new ProtocolErrorException({
       code: 'unauthorized',
       message: `RunGitStashOp(${req.stash_op.kind}) must use hex_command, not hex_native_command`,
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  if (
+    req.op === 'upsert_external_mcp_server' &&
+    !shouldRouteUpsertExternalMcpNative(req.input)
+  ) {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: 'UpsertExternalMcpServer only permits hex_native_command when transport_kind=stdio and enabled=true',
       retryable: false,
       recovery_action: { kind: 'none' },
     })
@@ -437,6 +476,11 @@ export function normalizeCommandForWire(req: CommandRequest): CommandRequest {
         host_approval_receipt_id: null,
       }
     case 'add_mcp_server':
+    case 'approve_workspace_mcp_config':
+    case 'upsert_external_mcp_server':
+    case 'upsert_user_hook':
+    case 'approve_workspace_hook_config':
+    case 'upsert_cli_adapter_manifest':
       return {
         ...req,
         host_approval_receipt_id: null,

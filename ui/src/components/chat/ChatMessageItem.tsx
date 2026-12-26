@@ -40,6 +40,8 @@ import { StructuredErrorCard } from './StructuredErrorCard'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ContextEpochDivider } from './ContextEpochDivider'
 import { AttachmentCard, MessageActionBar, SwitchoverBanner, ToolReceiptList } from './ChatMessageParts'
+import { AskQuestionWizardCard, QuestionBubbleCard } from './AskQuestionWizardCard'
+import { EMPTY_ASK_WIZARD_IDS, EMPTY_QUESTION_BUBBLE_IDS } from '@/stores/askCollabSlice'
 export { AttachmentCard } from './ChatMessageParts'
 
 const REJECTED_ACTION_SENTINEL = 'Requested action was rejected.'
@@ -427,6 +429,95 @@ export function ChatMessageItem({
     )
   }
 
+  if (k.kind === 'cli_interop_delta') {
+    const summary = k.summary
+    const edits = summary.edits ?? []
+    const pending = summary.pending ?? []
+    const newTurns = summary.new_turns_detected ?? 0
+    return (
+      <section
+        aria-label={t('cliInterop.deltaTitle')}
+        data-entry-seq={entry.seq}
+        data-entry-kind="cli_interop_delta"
+        data-lease-id={k.lease_id}
+        data-turn-spacing={spacingKind}
+        className={`w-full rounded-[var(--r-card)] bg-inset p-3.5 text-[12.5px] ring-1 ring-line-soft ${spacingClass} ${highlightRing}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Icon name="terminal" size={14} className="shrink-0 text-ink-2" />
+            <span className="font-semibold text-ink">{t('cliInterop.deltaTitle')}</span>
+            <Badge variant="neutral">{backendDisplayName(k.backend_id)}</Badge>
+            {k.handoff_mode && (
+              <Badge variant="line">
+                {k.handoff_mode === 'shared_service_attach'
+                  ? t('cliInterop.modeShared')
+                  : t('cliInterop.modeExclusive')}
+              </Badge>
+            )}
+            {summary.auth_or_config_only && (
+              <Badge variant="line">{t('cliInterop.authConfigOnlyBadge')}</Badge>
+            )}
+            {summary.auth_changed && (
+              <Badge variant="neutral" data-cli-interop-auth-changed>
+                {t('cliInterop.authChangedBadge')}
+              </Badge>
+            )}
+            {newTurns > 0 && (
+              <Badge variant="line" className="font-mono tabular-nums">
+                {t('cliInterop.newTurnsBadge', { count: newTurns })}
+              </Badge>
+            )}
+          </div>
+          {timestamp && <span className="font-mono text-[11px] text-ink-3">{timestamp}</span>}
+        </div>
+
+        {summary.goal && (
+          <p className="mt-2 break-words text-[12.5px] text-ink" data-cli-interop-goal>
+            {summary.goal}
+          </p>
+        )}
+
+        {edits.length > 0 && (
+          <div className="mt-2 flex flex-col gap-1" data-cli-interop-edits>
+            <span className="text-[11px] font-medium text-ink-3">{t('cliInterop.editsLabel')}</span>
+            <ul className="space-y-0.5 font-mono text-[11.5px] text-ink-2">
+              {edits.map((item, idx) => (
+                <li key={`${item}-${idx}`} className="break-all">
+                  • {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {pending.length > 0 && (
+          <div className="mt-2 flex flex-col gap-1" data-cli-interop-pending>
+            <span className="text-[11px] font-medium text-ink-3">{t('cliInterop.pendingLabel')}</span>
+            <ul className="space-y-0.5 text-[11.5px] text-ink-2">
+              {pending.map((item, idx) => (
+                <li key={`${item}-${idx}`} className="break-words">
+                  • {item}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {summary.claude_context_epoch_recommended && (
+          <div
+            role="status"
+            data-cli-interop-epoch-caveat
+            className="mt-2.5 flex items-center gap-2 rounded-[var(--r-sm)] bg-surface px-2.5 py-2 text-[11.5px] text-orange-ink ring-1 ring-line"
+          >
+            <Icon name="warn" size={13} className="shrink-0" />
+            <span>{t('cliInterop.claudeEpochCaveat')}</span>
+          </div>
+        )}
+      </section>
+    )
+  }
+
   const fold: ReasoningFold | null | undefined = k.reasoning_summary
   const botObj = bots.find((b) => b.bot_id === k.bot_id)
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')
@@ -622,6 +713,32 @@ export function LiveTurnMessageItem({
 }) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
+  const wizardIds = useAppStore((s) =>
+    sessionId ? s.askWizardIdsBySession[sessionId] ?? EMPTY_ASK_WIZARD_IDS : EMPTY_ASK_WIZARD_IDS,
+  )
+  const askWizardsById = useAppStore((s) => s.askWizardsById)
+  const bubbleIds = useAppStore((s) =>
+    sessionId
+      ? s.questionBubbleIdsBySession[sessionId] ?? EMPTY_QUESTION_BUBBLE_IDS
+      : EMPTY_QUESTION_BUBBLE_IDS,
+  )
+  const questionBubblesById = useAppStore((s) => s.questionBubblesById)
+  const activeWizards = useMemo(
+    () =>
+      wizardIds
+        .map((id) => askWizardsById[id])
+        .filter((w): w is NonNullable<typeof w> => Boolean(w && w.turn_id === liveTurn.turn_id)),
+    [wizardIds, askWizardsById, liveTurn.turn_id],
+  )
+  const pendingBubbles = useMemo(
+    () =>
+      bubbleIds
+        .map((id) => questionBubblesById[id])
+        .filter(
+          (b): b is NonNullable<typeof b> => Boolean(b && (b.state ?? 'pending') === 'pending'),
+        ),
+    [bubbleIds, questionBubblesById],
+  )
   const botObj = bots.find((b) => b.bot_id === liveTurn.bot_id)
   const label = botObj?.display_name ?? liveTurn.bot_id
   const displayLiveText =
@@ -709,6 +826,12 @@ export function LiveTurnMessageItem({
               <Shimmer>{t('chat.reasoningLive')}</Shimmer>
             </div>
           )}
+          {activeWizards.map((wiz) => (
+            <AskQuestionWizardCard key={wiz.wizard_id} wizard={wiz} onOpenFile={onOpenFile} />
+          ))}
+          {pendingBubbles.map((bubble) => (
+            <QuestionBubbleCard key={bubble.bubble_id} bubble={bubble} onOpenFile={onOpenFile} />
+          ))}
         </div>
       </div>
     </article>

@@ -20,6 +20,7 @@ import {
   type EpochRotationPolicy,
   type EpochRotationScope,
   type EpochTriggerSource,
+  type McpServerId,
   type NeedsYouEntryId,
   type ProtocolError,
   type QueryRequest,
@@ -485,6 +486,20 @@ export interface StagedArtifactPreview {
   token: string
 }
 
+/** P1-3 `hex_mcp_oauth_start` args matching `crates/hex-desktop/src/oauth_callback.rs::OAuthStartArgs`. */
+export interface McpOAuthStartArgs {
+  serverId: McpServerId
+  extraScopes?: string[]
+}
+
+/** P1-3 `hex_mcp_oauth_start` non-secret outcome matching `oauth_callback.rs::OAuthStartOutcome`. */
+export interface McpOAuthStartOutcome {
+  server_id: McpServerId
+  authorize_url: string
+  redirect_uri: string
+  expires_at_ms: SafeU64
+}
+
 export type DesktopNavigateHandler = (event: DesktopNavigateEvent) => Promise<void> | void
 export type DesktopAttachmentsHandler = (batch: DesktopAttachmentBatch) => Promise<void> | void
 export type DesktopMediaBatchStartedHandler = (event: DesktopMediaBatchStartedEvent) => void
@@ -535,6 +550,8 @@ export interface HexClient {
   subscribeBackendLoginEvents?(handlers: BackendLoginEventHandlers): Promise<() => void>
   /** Stage 1 validated HTTPS external browser open (`hex_open_external_https({ href })`). */
   openExternalHttps?(url: string): Promise<void>
+  /** P1-3 desktop loopback OAuth 2.1 launcher (`hex_mcp_oauth_start({ serverId, extraScopes })`). */
+  startMcpOAuth?(args: McpOAuthStartArgs): Promise<McpOAuthStartOutcome>
   /** D68-UI bounded read-only local preview file read (`hex_read_local_preview_file({ path })`). */
   readLocalPreviewFile?(path: string): Promise<LocalPreviewFileResult>
   /** Wave 3.4B native zero-JS-audio voice capture & transcription invokes (`hex_voice_*` + `hex://voice-level`). */

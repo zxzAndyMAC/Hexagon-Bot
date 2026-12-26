@@ -13,6 +13,8 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { McpLazySearchBadge } from './McpLazySearchBadge'
+import { ExternalMcpSection } from './ExternalMcpSection'
+import { UserHooksSection } from './UserHooksSection'
 import { Input, Textarea } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
@@ -382,6 +384,9 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
             })}
           </div>
         )}
+
+        <ExternalMcpSection />
+        <UserHooksSection />
       </div>
     )
   }

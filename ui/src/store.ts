@@ -95,6 +95,8 @@ import { createAdeP0Slice, reconcileSnapshotPlans, type AdeP0Slice } from './sto
 import { createIdeWorkspaceSlice, resolveActiveWorkspaceScopeId, type IdeWorkspaceSlice } from './stores/ideWorkspaceSlice'
 import { createGitSearchSlice, type GitSearchSlice } from './stores/gitSearchSlice'
 import { createSessionEpochSlice, type SessionEpochSlice } from './stores/sessionEpochSlice'
+import { createMcpHooksSlice, type McpHooksSlice } from './stores/mcpHooksSlice'
+import { createAskCollabSlice, type AskCollabSlice } from './stores/askCollabSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -112,6 +114,8 @@ export type {
 export type { AdeP0Slice, ManagedProcessLogState, ReviewProposedPlanOptions } from './stores/adeP0Slice'
 export type { GitSearchSlice } from './stores/gitSearchSlice'
 export type { SessionEpochSlice } from './stores/sessionEpochSlice'
+export type { McpHooksSlice } from './stores/mcpHooksSlice'
+export type { AskCollabSlice } from './stores/askCollabSlice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -331,7 +335,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -763,6 +767,8 @@ export const useAppStore = create<AppState>((set, get) => {
       // Invalidate any in-flight browser chunk reads & revoke previous Blob URL on resync/epoch change.
       invalidateBrowserSurface({ clearFrame: true, bumpOpenGen: true, bumpResetSeq: true })
       get().resetContextEpochState()
+      get().dismissGroupTaskCloseGuard()
+      get().resetAskCollabState()
       const activeSessionId = get().activeSessionId
       const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessSnap] = await Promise.all([
         client.query({ op: 'list_bound_workspaces' }).catch(() => null),
@@ -841,6 +847,10 @@ export const useAppStore = create<AppState>((set, get) => {
           cuaSnapshot: nextCua,
         }
       })
+      if (activeSessionId && get().client === client) {
+        void get().refreshAskWizards(activeSessionId, true)
+        void get().refreshQuestionBubbles(activeSessionId, false)
+      }
     })
 
     client.setHostErrorHandler((error, requestId) => {
@@ -894,6 +904,8 @@ export const useAppStore = create<AppState>((set, get) => {
     ...createIdeWorkspaceSlice((partial) => set(partial), () => get()),
     ...createGitSearchSlice((partial) => set(partial), () => get()),
     ...createSessionEpochSlice((partial) => set(partial), () => get()),
+    ...createMcpHooksSlice((partial) => set(partial), () => get()),
+    ...createAskCollabSlice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -1418,6 +1430,9 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
       get().resetAdeP0Transient()
+      get().resetGroupTasksTransient()
+      get().resetMcpHooksState()
+      get().resetAskCollabState()
       await client.dispose().catch(() => {})
     },
 
@@ -2008,6 +2023,8 @@ export const useAppStore = create<AppState>((set, get) => {
               : s.permissionModeBySession,
           }
         })
+        void get().refreshAskWizards(sessionId, true)
+        void get().refreshQuestionBubbles(sessionId, false)
 
         // SessionTimeline stream seq is independent from CanonicalSessionSnapshot.head_seq ledger space.
         // Always subscribe with fresh monotonic subscriptionId and sinceSeq: null.
@@ -2611,6 +2628,13 @@ export const useAppStore = create<AppState>((set, get) => {
       delta.kind === 'epoch_reminder_suggested' || delta.kind === 'rotation_confirm_suggested'
     ) {
       get().applyContextEpochStreamDelta(delta)
+      return
+    }
+    if (
+      delta.kind === 'question_wizard_opened' || delta.kind === 'question_wizard_updated' ||
+      delta.kind === 'question_bubble_opened' || delta.kind === 'question_bubble_resolved'
+    ) {
+      get().applyAskCollabStreamDelta(delta)
       return
     }
 
@@ -4072,6 +4096,8 @@ useAppStore.subscribe((state, prev) => {
     state.resetIdeWorkspaceScopeState(nextScopeId)
     state.resetGitSearchState()
     state.resetContextEpochState()
+    state.resetMcpHooksState()
+    state.resetAskCollabState()
   } else if (nextScopeId !== prevScopeId) {
     state.syncIdeWorkspaceScope(nextScopeId)
   }
