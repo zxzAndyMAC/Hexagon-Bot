@@ -1,0 +1,389 @@
+pub use super::rpc_codec::read_frame;
+use super::{directory, repomap_service::SymbolRow, rpc_codec::Rpc, shield};
+use crate::{
+    Error, Result,
+    search::{check_path_allowed, fs_walk},
+};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub const MAX_LIVE_LSPS: usize = 2;
+pub fn idle_ttl(rss_bytes: u64) -> Duration {
+    Duration::from_secs(if rss_bytes > 1_610_612_736 { 60 } else { 180 })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LspLanguageId {
+    Rust,
+    TypeScript,
+    Python,
+    Go,
+    Swift,
+    Cpp,
+}
+
+impl LspLanguageId {
+    fn names(self) -> (&'static str, &'static [&'static str]) {
+        use LspLanguageId::*;
+        match self {
+            Rust => ("rust", &["rust-analyzer"]),
+            TypeScript => ("typescript", &["typescript-language-server", "vtsls"]),
+            Python => ("python", &["pyright-langserver"]),
+            Go => ("go", &["gopls"]),
+            Swift => ("swift", &["sourcekit-lsp"]),
+            Cpp => ("cpp", &["clangd"]),
+        }
+    }
+}
+
+pub enum Query {
+    Hover,
+    Definition,
+    References,
+    DocumentSymbols,
+}
+
+fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or(Error::Denied)?;
+    let mut dirs = vec![
+        home.join(".cargo/bin"),
+        home.join("go/bin"),
+        home.join(".volta/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ];
+    if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {
+        let mut bins: Vec<_> = versions.flatten().map(|e| e.path().join("bin")).collect();
+        bins.sort();
+        dirs.extend(bins.into_iter().rev().take(8));
+    }
+    let dirs: Vec<_> = dirs
+        .into_iter()
+        .filter(|p| {
+            p.is_absolute()
+                && p.canonicalize().is_ok_and(|d| {
+                    !d.starts_with(root) && !d.components().any(|c| c.as_os_str() == "node_modules")
+                })
+        })
+        .collect();
+    for name in language.names().1 {
+        for dir in &dirs {
+            let Some(bin) = fs_walk::verify_trusted_rg_binary(&dir.join(name), Some(root)) else {
+                continue;
+            };
+            if bin.metadata()?.mode() & 0o022 != 0
+                || !bin.starts_with(dir.canonicalize()?) && !bin.starts_with("/opt/homebrew/Cellar")
+            {
+                continue;
+            }
+            // rustup dispatches its tool proxies by argv[0].
+            let bin = if language == LspLanguageId::Rust
+                && bin.file_name().is_some_and(|n| n == "rustup")
+            {
+                dir.join(name)
+            } else {
+                bin
+            };
+            let mut cmd = Command::new("/usr/bin/nice");
+            cmd.args(["-n", "15"]).arg(bin);
+            if matches!(language, LspLanguageId::TypeScript | LspLanguageId::Python) {
+                cmd.arg("--stdio");
+            }
+            cmd.current_dir(root)
+                .env_clear()
+                .env("HOME", &home)
+                .env(
+                    "PATH",
+                    std::env::join_paths(&dirs).map_err(|_| Error::Denied)?,
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            return Ok(cmd);
+        }
+    }
+    Err(Error::Denied)
+}
+
+fn uri(path: &Path) -> Result<String> {
+    use std::fmt::Write;
+    let mut out = "file://".to_owned();
+    for b in path.to_str().ok_or(Error::Invalid)?.bytes() {
+        if b.is_ascii_alphanumeric() || b"-/._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            write!(&mut out, "%{b:02X}").map_err(|_| Error::Invalid)?;
+        }
+    }
+    Ok(out)
+}
+
+struct Server {
+    root: PathBuf,
+    identity: (u64, u64),
+    language: LspLanguageId,
+    rpc: Rpc,
+    used: Instant,
+    pending: Option<SymbolRow>,
+}
+impl Server {
+    fn start(root: &Path, identity: (u64, u64), language: LspLanguageId) -> Result<Self> {
+        let mut rpc = Rpc::launch(&mut command(root, language)?)?;
+        let end = Instant::now() + Duration::from_secs(15);
+        let reply = rpc.request("initialize", json!({"processId":std::process::id(),"rootUri":uri(root)?,
+            "capabilities":{"textDocument":{"diagnostic":{"dynamicRegistration":false,"relatedDocumentSupport":false}}},
+            "initializationOptions":{"checkOnSave":false,"diagnostics":{"enable":false},"backgroundIndex":false}
+        }), end)?;
+        if !reply["capabilities"].is_object() {
+            return Err(Error::Invalid);
+        }
+        rpc.notify("initialized", json!({}), end)?;
+        Ok(Self {
+            root: root.into(),
+            identity,
+            language,
+            rpc,
+            used: Instant::now(),
+            pending: None,
+        })
+    }
+    fn flush(&mut self, db: &Connection) -> Result<()> {
+        if let Some(row) = &self.pending {
+            row.save(db)?;
+            self.pending = None;
+        }
+        Ok(())
+    }
+    fn rss(&self) -> u64 {
+        let Ok(out) = Command::new("/bin/ps")
+            .env_clear()
+            .args(["-axo", "pgid=,rss="])
+            .output()
+        else {
+            return u64::MAX;
+        };
+        if !out.status.success() {
+            return u64::MAX;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut cols = l.split_whitespace();
+                (cols.next()?.parse::<i32>().ok() == self.rpc.group())
+                    .then(|| cols.next()?.parse::<u64>().ok())
+                    .flatten()
+            })
+            .sum::<u64>()
+            .saturating_mul(1024)
+    }
+}
+struct Pool {
+    db: Connection,
+    live: Vec<Server>,
+    running: bool,
+    closing: bool,
+}
+impl Pool {
+    fn evict(&mut self, i: usize) -> Result<()> {
+        let mut server = self.live.remove(i);
+        let saved = server.flush(&self.db);
+        let stopped = server.rpc.shutdown();
+        saved.and(stopped)
+    }
+    fn reap(&mut self, now: Instant) -> Result<()> {
+        for i in (0..self.live.len()).rev() {
+            let s = &self.live[i];
+            let age = now.saturating_duration_since(s.used);
+            if age >= idle_ttl(0) || age >= idle_ttl(u64::MAX) && age >= idle_ttl(s.rss()) {
+                self.evict(i)?;
+            }
+        }
+        Ok(())
+    }
+}
+static OWNED: AtomicBool = AtomicBool::new(false);
+pub struct LspMuxHost(Arc<(Mutex<Pool>, Condvar)>);
+impl LspMuxHost {
+    /// One daemon-wide mux. Pass a dedicated connection to the initialized store.
+    pub fn open(db: Connection) -> Result<Self> {
+        if OWNED.swap(true, Ordering::AcqRel) {
+            return Err(Error::Denied);
+        }
+        Ok(Self(Arc::new((
+            Mutex::new(Pool {
+                db,
+                live: vec![],
+                running: false,
+                closing: false,
+            }),
+            Condvar::new(),
+        ))))
+    }
+    pub fn groups(&self) -> Result<Vec<i32>> {
+        Ok(self
+            .0
+            .0
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .live
+            .iter()
+            .filter_map(|s| s.rpc.group())
+            .collect())
+    }
+    pub fn reap_idle(&self, now: Instant) -> Result<()> {
+        let result = self.0.0.lock().map_err(|_| Error::Stopped)?.reap(now);
+        self.0.1.notify_all();
+        result
+    }
+    fn timer(&self, pool: &mut Pool) -> Result<()> {
+        if pool.running {
+            return Ok(());
+        }
+        let inner = self.0.clone();
+        std::thread::Builder::new()
+            .name("lsp-reaper".into())
+            .spawn(move || {
+                let (lock, cv) = &*inner;
+                let Ok(mut p) = lock.lock() else { return };
+                while !p.closing && !p.live.is_empty() {
+                    let wait = p
+                        .live
+                        .iter()
+                        .map(|s| {
+                            let ttl = if s.used.elapsed() < Duration::from_secs(60) {
+                                60
+                            } else {
+                                180
+                            };
+                            Duration::from_secs(ttl)
+                                .saturating_sub(s.used.elapsed())
+                                .min(Duration::from_secs(60))
+                        })
+                        .min()
+                        .unwrap_or_default();
+                    let Ok((guard, _)) = cv.wait_timeout(p, wait) else {
+                        return;
+                    };
+                    p = guard;
+                    if !p.closing {
+                        let _ = p.reap(Instant::now());
+                    }
+                }
+                p.running = false;
+            })?;
+        pool.running = true;
+        Ok(())
+    }
+
+    /// Document symbols are opportunistic and never start or refresh a server.
+    pub fn query(
+        &self,
+        root: &Path,
+        scope: &str,
+        language: LspLanguageId,
+        rel: &str,
+        position: (u32, u32),
+        query: Query,
+    ) -> Result<Option<Value>> {
+        let root = root.canonicalize()?;
+        let fd = directory(&root)?;
+        if !check_path_allowed(&shield(&fd)?, rel, false)
+            || !fs_walk::verify_regular_nofollow(&fd, rel)
+        {
+            return Err(Error::Denied);
+        }
+        let mut pool = self.0.0.lock().map_err(|_| Error::Stopped)?;
+        let warm_only = matches!(query, Query::DocumentSymbols);
+        let identity = crate::platform::secure_temp_dir::file_id(&fd)?;
+        if let Some(i) = pool
+            .live
+            .iter()
+            .position(|s| s.root == root && s.identity != identity)
+        {
+            pool.evict(i)?;
+            return Err(Error::Stale);
+        }
+        let index = pool
+            .live
+            .iter()
+            .position(|s| s.root == root && s.language == language);
+        if index.is_none() && warm_only {
+            return Ok(None);
+        }
+        let path = root.join(rel);
+        let parent = crate::scm::open_dir_nofollow(path.parent().ok_or(Error::Invalid)?)?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(Error::Invalid)?;
+        let meta = path.symlink_metadata()?;
+        let text =
+            fs_walk::read_regular_utf8_nofollow(&parent, name, 256 * 1024).ok_or(Error::Denied)?;
+        let url = uri(&path)?;
+        let mut s = if let Some(i) = index {
+            pool.live.remove(i)
+        } else {
+            if pool.live.len() >= MAX_LIVE_LSPS {
+                pool.evict(0)?;
+            }
+            Server::start(&root, identity, language)?
+        };
+        self.timer(&mut pool)?;
+        s.flush(&pool.db)?;
+        let end = Instant::now() + Duration::from_secs(if warm_only { 2 } else { 15 });
+        s.rpc.notify("textDocument/didOpen",json!({"textDocument":{"uri":url,"languageId":language.names().0,"version":1,"text":text}}),end)?;
+        let doc = json!({"uri":url});
+        let mut params = json!({"textDocument":doc});
+        if !warm_only {
+            params["position"] = json!({"line":position.0,"character":position.1});
+        }
+        let method = match query {
+            Query::Hover => "hover",
+            Query::Definition => "definition",
+            Query::References => {
+                params["context"] = json!({"includeDeclaration":true});
+                "references"
+            }
+            Query::DocumentSymbols => "documentSymbol",
+        };
+        let result = s
+            .rpc
+            .request(&format!("textDocument/{method}"), params, end)?;
+        s.rpc
+            .notify("textDocument/didClose", json!({"textDocument":doc}), end)?;
+        if warm_only {
+            s.pending = SymbolRow::from_lsp(scope, rel, &meta, &result)?;
+            pool.live.insert(index.ok_or(Error::Stale)?, s);
+        } else {
+            s.used = Instant::now();
+            pool.live.push(s);
+        }
+        Ok(Some(result))
+    }
+}
+impl Drop for LspMuxHost {
+    fn drop(&mut self) {
+        {
+            let mut p = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            p.closing = true;
+            self.0.1.notify_all();
+            while !p.live.is_empty() {
+                let _ = p.evict(0);
+            }
+        }
+        OWNED.store(false, Ordering::Release);
+    }
+}
