@@ -109,8 +109,93 @@ fn submit(host: &mut Host) -> Result<String> {
     Ok(std::mem::take(&mut host.output))
 }
 
+fn selected_slot_backend(db: &Connection, s: &SessionSummary, b: &Bot) -> Result<BackendId> {
+    let chain = FallbackChain::get(db, &b.fallback_chain_id)?;
+    selection::next_choice(db, &s.session_id, &b.bot_id)?
+        .and_then(|(backend, model)| {
+            chain
+                .slots
+                .iter()
+                .find(|x| x.backend_id == backend && x.model_id == model)
+        })
+        .or_else(|| chain.slots.first())
+        .map(|slot| slot.backend_id.clone())
+        .ok_or(Error::Exhausted)
+}
+
+/// Strict `HttpOnly` backend resolver for front-door intent classification (`INV-D83-02`):
+/// 1. Prefer `background_utility_route WHERE singleton=1` when it resolves to a valid HTTP route.
+/// 2. Else, ONLY when `providers.dynamic()` is `true`, try the current session primary bot's
+///    selected valid `HttpOnly` slot; if native or unavailable, fall back to
+///    `providers.pick_internal_route(None, InternalRoutePolicy::HttpOnly)`.
+/// 3. Never select a native CLI/ACP backend; preserve `dynamic() == false` loopback fixtures.
+pub(in crate::transport::wire) fn resolve_http_utility_backend(
+    db: &Connection,
+    session: &SessionSummary,
+    providers: &Providers,
+) -> Result<Option<BackendId>> {
+    if let Some(id) = selected(db)? {
+        if providers.route(&id).is_some_and(|r| r.native().is_none())
+            && providers.valid_now(&id).is_ok()
+        {
+            return Ok(Some(id));
+        }
+        if !providers.dynamic() {
+            return Ok(None);
+        }
+    }
+    if !providers.dynamic() {
+        return Ok(None);
+    }
+    let candidate_bots: Vec<BotId> = match &session.target {
+        SessionTarget::DirectBot { bot_id } => vec![bot_id.clone()],
+        SessionTarget::GroupChat { group_id } => match Group::get(db, group_id) {
+            Ok(group) => {
+                let mut ids = Vec::with_capacity(group.member_bot_ids.len());
+                if let GroupRoutingMode::LeadBot { lead_bot_id } = &group.policy.routing_mode {
+                    ids.push(lead_bot_id.clone());
+                }
+                for id in group.member_bot_ids {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                ids
+            }
+            Err(_) => Vec::new(),
+        },
+    };
+    for bot_id in candidate_bots {
+        if let Ok(bot) = Bot::get(db, &bot_id)
+            && let Ok(backend_id) = selected_slot_backend(db, session, &bot)
+            && providers
+                .pick_internal_route(Some(&backend_id), providers::InternalRoutePolicy::HttpOnly)
+                .is_some()
+        {
+            return Ok(Some(backend_id));
+        }
+    }
+    Ok(providers
+        .pick_internal_route(None, providers::InternalRoutePolicy::HttpOnly)
+        .map(|r| r.id.clone()))
+}
+
 const COMPACT_MAX_OUTPUT_TOKENS: u32 = 1_024;
 const COMPACT_STREAM_CAP_BYTES: usize = 8_192;
+
+fn effort_wire_str(effort: agent::Effort) -> String {
+    match effort {
+        agent::Effort::Level(level) => match level {
+            agent::EffortLevel::Minimal => "minimal".into(),
+            agent::EffortLevel::Low => "low".into(),
+            agent::EffortLevel::Medium => "medium".into(),
+            agent::EffortLevel::High => "high".into(),
+            agent::EffortLevel::XHigh => "xhigh".into(),
+            agent::EffortLevel::Max => "max".into(),
+        },
+        agent::Effort::Budget(tokens) => tokens.to_string(),
+    }
+}
 
 struct BoundedUtilitySpec {
     providers: Providers,
@@ -120,6 +205,8 @@ struct BoundedUtilitySpec {
     protocol: core::ProtocolAxis,
     prompt_goal: String,
     timeout_ms: u64,
+    max_output_tokens: u32,
+    effort: Option<String>,
     cancel: TurnCancel,
 }
 
@@ -131,6 +218,29 @@ pub(in crate::transport::wire) fn infer_bounded(
     backend: BackendId,
     prompt: String,
     deadline: Duration,
+    cancel: Option<TurnCancel>,
+) -> Result<Option<String>> {
+    infer_bounded_with_budget(
+        providers,
+        backend,
+        prompt,
+        deadline,
+        COMPACT_MAX_OUTPUT_TOKENS,
+        None,
+        cancel,
+    )
+}
+
+/// Runs a single tool-free bounded HTTP utility inference with explicit output token budget
+/// and optional reasoning effort (applied only when confirmed supported by the route's
+/// `EffortSpec`, safely ignored otherwise — `INV-D83-02`).
+pub(in crate::transport::wire) fn infer_bounded_with_budget(
+    providers: Providers,
+    backend: BackendId,
+    prompt: String,
+    deadline: Duration,
+    max_output_tokens: u32,
+    effort: Option<agent::Effort>,
     cancel: Option<TurnCancel>,
 ) -> Result<Option<String>> {
     let Some(route) = providers.route(&backend) else {
@@ -146,6 +256,10 @@ pub(in crate::transport::wire) fn infer_bounded(
     if route.local_service() {
         ready = agent::Ready::Ready;
     }
+    let resolved_effort = effort.and_then(|e| {
+        let raw = effort_wire_str(e);
+        route.effort(Some(raw.as_str())).ok().flatten().map(|_| raw)
+    });
     let cancel = cancel.unwrap_or_default();
     let worker_cancel = cancel.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String>>(1);
@@ -158,6 +272,8 @@ pub(in crate::transport::wire) fn infer_bounded(
         protocol,
         prompt_goal: prompt,
         timeout_ms,
+        max_output_tokens: max_output_tokens.max(1),
+        effort: resolved_effort,
         cancel: worker_cancel,
     };
     std::thread::Builder::new()
@@ -207,6 +323,8 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
         protocol,
         prompt_goal,
         timeout_ms,
+        max_output_tokens,
+        effort,
         cancel,
     } = spec;
     let mut seed = Entropy([0; 32]);
@@ -233,7 +351,7 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
             backend_id: core_backend,
             model_id: route.model.clone(),
             pool_id: core::PoolId::new(&route.pool),
-            effort: None,
+            effort: effort.clone(),
             permission_profile: None,
             context_window_tokens: 32_768,
             allowed_data_egress: core::DataEgressScope::Unrestricted,
@@ -252,7 +370,7 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
     let driver = agent::DirectLlmBackend {
         api: route.api,
         model: route.model.clone(),
-        max_tokens: COMPACT_MAX_OUTPUT_TOKENS,
+        max_tokens: max_output_tokens,
         tools: vec![],
     };
     let host_id = core::ExecutionHostId::local_host();
@@ -325,6 +443,7 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
     let mut host = BoundedUtilityHost {
         providers,
         backend_id: route.id.clone(),
+        effort,
         run,
         turn_id,
         epoch,
@@ -367,6 +486,7 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
 struct BoundedUtilityHost {
     providers: Providers,
     backend_id: BackendId,
+    effort: Option<String>,
     run: core::UuidV7,
     turn_id: core::TurnId,
     epoch: core::ExecutionEpoch,
@@ -446,7 +566,7 @@ impl LiveHost for BoundedUtilityHost {
             return Err(Denied);
         }
         self.providers
-            .bind(&self.backend_id, &mut self.secret, None)
+            .bind(&self.backend_id, &mut self.secret, self.effort.as_deref())
             .map_err(|_| Denied)
     }
     fn take(
@@ -488,6 +608,127 @@ impl agent::RuntimeHost for BoundedUtilityHost {
                 _ => {}
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod d83_utility_tests {
+    use super::*;
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn spawn_capture_server()
+    -> Result<(std::net::SocketAddr, std::thread::JoinHandle<Option<Value>>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().ok()?;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).ok()?;
+                if n == 0 {
+                    return None;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).ok()?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value =
+                serde_json::from_slice(&buf[header_end..header_end + content_len]).ok()?;
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"ok\\\":true}\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            Some(body)
+        });
+        Ok((addr, handle))
+    }
+
+    #[test]
+    fn d83_infer_bounded_with_budget_forwards_max_tokens_and_supported_low_effort() -> Result<()> {
+        let key = [0x83; 32];
+        let (addr, srv) = spawn_capture_server()?;
+        let endpoint = format!("http://{addr}/v1/chat/completions");
+        let svc_id = ServiceId::new(fresh());
+        let bid = BackendId::new(fresh());
+        let service = ServiceView {
+            id: svc_id,
+            rev: SafeU64::from_u32(1),
+            preset_id: None,
+            brand_key: None,
+            name: "d83-effort-unit".into(),
+            protocol: ModelServiceProtocol::OpenAiChat,
+            endpoint_display: endpoint,
+            enabled: true,
+            key_state: ServiceKeyState::LocalNoKey,
+            test_state: ServiceTestState::Untested,
+            model_count: 1,
+            is_background_utility: true,
+            is_image_generation: false,
+        };
+        let model = ModelDescriptor {
+            id: "gpt-5".into(),
+            display_name: Some("GPT-5".into()),
+            context_window: Some(128_000),
+            max_output_tokens: Some(4_096),
+            supports_tools: true,
+            supports_vision: false,
+            effort_spec: EffortSpec::Levels {
+                values: vec!["low".into(), "medium".into(), "high".into()],
+                default_value: Some("medium".into()),
+            },
+        };
+        let route = std::sync::Arc::new(providers::Route::service(
+            bid.clone(),
+            service,
+            model,
+            None,
+            false,
+        )?);
+        let providers = Providers::with_test_routes(key, vec![route])?;
+
+        let out = infer_bounded_with_budget(
+            providers,
+            bid,
+            "classify".into(),
+            Duration::from_millis(4_500),
+            256,
+            Some(agent::Effort::Level(agent::EffortLevel::Low)),
+            None,
+        )?;
+        assert_eq!(out.as_deref(), Some("{\"ok\":true}"));
+        let body = srv
+            .join()
+            .map_err(|_| Error::Invalid)?
+            .ok_or(Error::Invalid)?;
+        assert_eq!(body["max_tokens"].as_u64(), Some(256));
+        assert_eq!(body["reasoning_effort"].as_str(), Some("low"));
         Ok(())
     }
 }

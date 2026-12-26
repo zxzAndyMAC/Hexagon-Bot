@@ -29,16 +29,16 @@ mod speech_out;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod tray;
+mod trust;
+mod upgrade_launcher;
+mod v3;
 #[cfg(test)]
 #[path = "tests/v38_ide_git.rs"]
 mod v38_ide_git;
 #[cfg(test)]
 #[path = "tests/v38_session_rotation.rs"]
 mod v38_session_rotation;
-mod tray;
-mod trust;
-mod upgrade_launcher;
-mod v3;
 mod voice;
 mod wire;
 mod workspace;
@@ -84,6 +84,7 @@ struct Desktop {
     streams: streams::Streams,
     shortcut: Shortcut,
     loaded: AtomicBool,
+    trusted_origin: AtomicBool,
     listeners: events::Listeners,
     pending_listeners: Arc<Semaphore>,
     batch_notice: events::Gate,
@@ -113,6 +114,7 @@ impl Desktop {
             host,
             shortcut,
             loaded: AtomicBool::new(false),
+            trusted_origin: AtomicBool::new(false),
             listeners: Default::default(),
             pending_listeners: Arc::new(Semaphore::new(events::MAX_LISTENERS)),
             batch_notice: Default::default(),
@@ -175,6 +177,25 @@ impl Desktop {
 
     fn page(&self) -> u64 {
         self.streams.page()
+    }
+
+    pub(crate) fn record_page_load(&self, event: PageLoadEvent, trusted_nav: bool) -> bool {
+        let ready = event == PageLoadEvent::Finished && trusted_nav;
+        if ready {
+            // Publish trusted_origin before loaded so Acquire readers seeing loaded==true
+            // always observe trusted_origin==true (`INV-D83-03`).
+            self.trusted_origin.store(true, Ordering::Release);
+            self.loaded.store(true, Ordering::Release);
+        } else {
+            self.trusted_origin.store(false, Ordering::Release);
+            self.loaded.store(false, Ordering::Release);
+        }
+        ready
+    }
+
+    pub(crate) fn reset_trusted_origin(&self) {
+        self.trusted_origin.store(false, Ordering::Release);
+        self.loaded.store(false, Ordering::Release);
     }
 
     fn permit(&self, frame: &ClientFrame) -> Result<events::Hold> {
@@ -660,14 +681,22 @@ fn main() -> tauri::Result<()> {
             shortcut::install(app.handle().clone(), host);
             Ok(())
         })
-        .on_window_event(tray::window)
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(state) = window.try_state::<Desktop>()
+            {
+                state.reset_trusted_origin();
+            }
+            tray::window(window, event);
+        })
         .on_page_load(|view, payload| {
             if let Some(state) = view.try_state::<Desktop>()
                 && view.label() == "main"
             {
-                let ready = payload.event() == PageLoadEvent::Finished
+                let trusted_nav = payload.event() == PageLoadEvent::Finished
                     && trust::navigation(view, payload.url());
-                state.loaded.store(ready, Ordering::Release);
+                let ready = state.record_page_load(payload.event(), trusted_nav);
                 if !ready {
                     audio::stop_all();
                     speech_out::global().stop_all();
@@ -701,6 +730,7 @@ fn main() -> tauri::Result<()> {
         }
         if let RunEvent::Exit = event {
             let state = app.state::<Desktop>();
+            state.reset_trusted_origin();
             audio::stop_all();
             speech_out::global().stop_all();
             state.voice.stop_downlink();

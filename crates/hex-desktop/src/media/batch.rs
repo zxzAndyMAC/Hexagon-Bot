@@ -209,24 +209,49 @@ pub async fn pick(
         native::confirm(&view, page, native::text::current().paste().into()).await?;
         Vec::new()
     } else {
+        // D83-P0-2 (INV-D83-03) Step 1: fast (<1ms) main-thread precheck.
         let window = view.clone();
         let connection = peer.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         view.run_on_main_thread(move || {
             let desktop = window.state::<Desktop>();
-            let result = match check_pick_integrity(
+            let result = check_pick_integrity(
                 desktop.page() == page
                     && connection.live()
-                    && workspace::valid_document(&window, &desktop, page),
+                    && workspace::valid_document_live(&window, &desktop, page),
                 native::epoch() == epoch,
-            ) {
-                Ok(()) => {
-                    // D78-P0-5 (INV-D78-07): Hold modal_depth > 0 across blocking
-                    // [NSOpenPanel runModal] to pause 3s stream receipt timeouts (D75-2).
-                    let _modal = native::enter_modal();
-                    super::picker::read(avatar)
+            );
+            let _ = tx.send(result);
+        })
+        .map_err(|_| unavailable())?;
+        rx.await.map_err(|_| denied())??;
+
+        // Step 2: run [NSOpenPanel runModal] via blocking worker -> GCD main-queue trampoline
+        // outside Tao HANDLER.in_callback, serialized with NSAlert via native::lock_modal().
+        let count = tauri::async_runtime::spawn_blocking(move || {
+            let _serial = native::lock_modal();
+            let _modal = native::enter_modal();
+            super::picker::pick_count(avatar)
+        })
+        .await
+        .map_err(|_| denied())??;
+
+        // Step 3: fast (<1ms) main-thread postcheck + take_picked (strictly main-thread access).
+        let window = view.clone();
+        let connection = peer.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        view.run_on_main_thread(move || {
+            let desktop = window.state::<Desktop>();
+            let valid_live = desktop.page() == page
+                && connection.live()
+                && workspace::valid_document_live(&window, &desktop, page);
+            let result = match check_pick_integrity(valid_live, native::epoch() == epoch) {
+                Ok(()) => super::picker::take_picked(count),
+                Err(err) => {
+                    #[cfg(target_os = "macos")]
+                    super::picker::clear();
+                    Err(err)
                 }
-                Err(err) => Err(err),
             };
             let _ = tx.send(result);
         })

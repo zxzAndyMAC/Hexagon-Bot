@@ -133,7 +133,7 @@ pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
     let InvokeBody::Json(input) = body else {
         return Err(invalid());
     };
-    if !fields::valid(input, &serde_json::to_value(&args).map_err(|_| invalid())?) {
+    if !fields::valid::<Args>(input, &serde_json::to_value(&args).map_err(|_| invalid())?) {
         return Err(denied());
     }
     Lane::Command.validate(&args.frame)?;
@@ -923,7 +923,13 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
         } => {
             let (display_name, branch, common_dir_hash) =
                 resolve_bound_git_workspace(peer, workspace_scope_id).await?;
-            let subject: String = message.lines().next().unwrap_or("").chars().take(120).collect();
+            let subject: String = message
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(120)
+                .collect();
             let resource = digest(&(
                 "CreateGitCommitHooks",
                 workspace_scope_id,
@@ -1146,8 +1152,7 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
             (issued, settings, login) = review::authorize(peer, command, &live, confirm).await?;
             *f
         }
-        Intent::Command(mut f)
-            if matches!(f.as_ref(), ClientFrame::Command { command, .. } if is_w34a_gated(command) || is_v38_git_native(command)) =>
+        Intent::Command(mut f) if matches!(f.as_ref(), ClientFrame::Command { command, .. } if is_w34a_gated(command) || is_v38_git_native(command)) =>
         {
             let ClientFrame::Command { command, .. } = f.as_mut() else {
                 return Err(denied());

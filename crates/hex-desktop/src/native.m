@@ -239,13 +239,13 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     }
 }
 
-+ (int)prompt:(const Buffer *)details epoch:(uint64_t)epoch output:(Buffer *)output
-        cancel:(const Buffer *)cancel confirm:(const Buffer *)confirm placeholder:(const Buffer *)placeholder {
+static int promptOnMain(const Buffer *details, uint64_t epoch, Buffer *output,
+        const Buffer *cancel, const Buffer *confirm, const Buffer *placeholder) {
     @autoreleasepool {
     // D74-3: Return -2 specifically for focus loss / focus-epoch change so Rust
     // distinguishes focus-loss cancellation from untrusted-proof failures (-1)
     // without weakening anti-clickjacking focus enforcement.
-    if (!epoch || epoch != [self focus]) return -2;
+    if (!epoch || epoch != [HexagonNative focus]) return -2;
     NSString *body = string(details);
     NSString *no = string(cancel), *yes = string(confirm), *hint = string(placeholder);
     if (!body || !no || !yes || !hint) return -1;
@@ -271,7 +271,7 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     reviewWindow = nil;
     focusIfReady();
     int result = 0;
-    if (answer == NSModalResponseAbort || epoch != [self focus]) result = -2;
+    if (answer == NSModalResponseAbort || epoch != [HexagonNative focus]) result = -2;
     else if (answer == NSAlertSecondButtonReturn) {
         result = 1;
         if (field) {
@@ -287,6 +287,24 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     field.stringValue = @"";
     return result;
     }
+}
+
++ (int)prompt:(const Buffer *)details epoch:(uint64_t)epoch output:(Buffer *)output
+        cancel:(const Buffer *)cancel confirm:(const Buffer *)confirm placeholder:(const Buffer *)placeholder {
+    if (NSThread.isMainThread) {
+        return promptOnMain(details, epoch, output, cancel, confirm, placeholder);
+    }
+    __block int result = -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    if (!done) return -1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            result = promptOnMain(details, epoch, output, cancel, confirm, placeholder);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return result;
 }
 
 static int requestNotifications(UNUserNotificationCenter *center, int64_t nanos) {
