@@ -1,0 +1,508 @@
+//! D83 Demo v3.8.1 desktop cure regression suite (`INV-D83-01`, `INV-D83-03`, `INV-D83-04` parity).
+//!
+//! Covers:
+//! 1. `P0-1A` Exact Known-Field Sentinel Probe (`approval/fields.rs` + `approval.rs`):
+//!    - `rotate_context_epoch.{focus_hint: null, carry_over_prompt: null}` accepted;
+//!    - `set_epoch_policy.{session_id: null, policy: { turn_limit: null, ... }}` accepted;
+//!    - Nested array DTO omitted `null`/`[]` (`send_message.diff_annotations[i].hunk_id`,
+//!      `update_epoch_capsule.digest.receipts[i].{affected_target, digest}`, etc.) accepted;
+//!    - Previously omitted top-level/nested DTO fields (`create_group_task`, `fork_session`,
+//!      `save_session_draft`, `update_app_settings.patch.native_execution_mode`) accepted;
+//!    - Unknown `"evil": null` / `"evil": []` at top-level, nested object, and array element
+//!      positions fail-closed rejected;
+//!    - Non-null / non-empty-array omitted values rejected;
+//!    - Anti-DoS `MAX_OMITTED_PROBES = 32` accepts 32 valid omitted probes and rejects 33.
+//! 2. `P0-2` Lock-Free Trusted Origin Cache + GCD Main-Queue Modal Trampoline:
+//!    - `Desktop.trusted_origin` starts `false`, turns `true` only on trusted `Finished`,
+//!      stays `true` when rejecting an untrusted external URL, resets `false` on `Started`
+//!      and window destroy/reset; `trust::trusted_cached` tracks it lock-free;
+//!    - `native.m` and `drag.m` trampoline off-main calls via GCD main queue with
+//!      `@autoreleasepool`, `dispatch_semaphore_wait`, zero `dispatch_release` (ARC), and
+//!      atomic `focus` check inside the main-queue block;
+//!    - `events.rs::Listeners::script` reads `trust::trusted_cached` (zero cross-thread `view.url()`).
+//! 3. `P1-1` Desktop parity: `rpc::timeline()` accepts blank-text `AssistantMessage` carrying
+//!    committed `tool_receipts`.
+
+use super::*;
+use serde_json::{Value, json};
+use tauri::{Url, ipc::InvokeBody, webview::PageLoadEvent};
+
+fn frame_body(command: Value) -> InvokeBody {
+    InvokeBody::Json(json!({
+        "frame": {
+            "type": "command",
+            "request_id": "d83-req",
+            "command": command
+        }
+    }))
+}
+
+fn desktop_for(m: &Mock) -> Desktop {
+    let host = Arc::new(Host::new(PathBuf::new(), PathBuf::new()));
+    host.ready.send_replace(Some(m.peer.clone()));
+    Desktop::new(host, Shortcut::default())
+}
+
+// ---------------------------------------------------------------------------
+// 1. P0-1A (INV-D83-01): Exact Known-Field Sentinel Probe
+// ---------------------------------------------------------------------------
+
+#[test]
+fn d83_p0_1a_accepts_all_valid_omitted_nulls_and_empty_arrays_across_top_and_nested_dtos() {
+    let valid_commands = [
+        // Exact Demo v3.8.1 P0-1A trigger payloads:
+        json!({
+            "op": "rotate_context_epoch",
+            "command_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "scope": { "kind": "whole_room" },
+            "inherit_mode": "handoff_capsule",
+            "focus_hint": null,
+            "trigger_source": "manual_ui",
+            "carry_over_prompt": null
+        }),
+        json!({
+            "op": "set_epoch_policy",
+            "session_id": null,
+            "policy": {
+                "compaction_limit": 3,
+                "threshold_pct": null,
+                "turn_limit": null,
+                "milestone_remind": true,
+                "action": "remind",
+                "default_inherit_mode": "handoff_capsule"
+            }
+        }),
+        // Nested array DTO omitted `null` & `[]`:
+        json!({
+            "op": "send_message",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "text": "review diff",
+            "attachments": [],
+            "mentions": [],
+            "reply_to": null,
+            "reply_target": null,
+            "attachment_tokens": [],
+            "diff_annotations": [
+                {
+                    "rel_path": "src/main.rs",
+                    "side": "new",
+                    "start_line": 10,
+                    "end_line": 12,
+                    "hunk_id": null,
+                    "comment": "check bounds"
+                }
+            ]
+        }),
+        json!({
+            "op": "update_epoch_capsule",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "capsule_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+            "expected_revision": 1,
+            "digest": {
+                "goal": "Ship v3.8.1",
+                "approved_plan_ref": "",
+                "architecture_decisions": [],
+                "touched_files": [],
+                "verified_tests": [],
+                "open_issues": [],
+                "receipts": [
+                    {
+                        "tool_name": "native_command",
+                        "summary": "ls -la",
+                        "affected_target": null,
+                        "digest": null
+                    }
+                ]
+            }
+        }),
+        // Previously omitted CommandRequest & nested DTO fields from full-repo audit:
+        json!({
+            "op": "create_group_task",
+            "group_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e04",
+            "session_id": null,
+            "title": "Fix P0",
+            "done_means": "All gates pass",
+            "priority": "high",
+            "owner_bot_id": null,
+            "linked_turn_id": null,
+            "linked_rel_paths": []
+        }),
+        json!({
+            "op": "fork_session",
+            "command_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e09",
+            "source_session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "up_to_seq": 4,
+            "title": null
+        }),
+        json!({
+            "op": "save_session_draft",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "text": "draft",
+            "attachment_tokens": [],
+            "retained_attachment_ids": [],
+            "stashed_text": null
+        }),
+        json!({
+            "op": "update_app_settings",
+            "patch": {
+                "native_execution_mode": null
+            },
+            "host_approval_receipt_id": null
+        }),
+    ];
+
+    for cmd in valid_commands {
+        let body = frame_body(cmd.clone());
+        assert!(
+            approval::native_frame(&body).is_ok(),
+            "valid command with omitted null/[] must pass native_frame: {cmd}"
+        );
+    }
+}
+
+#[test]
+fn d83_p0_1a_rejects_unknown_null_empty_array_and_non_null_omitted_keys() {
+    let invalid_commands = [
+        // Top-level unknown null / empty array / scalar:
+        json!({
+            "op": "rotate_context_epoch",
+            "command_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "scope": { "kind": "whole_room" },
+            "inherit_mode": "handoff_capsule",
+            "focus_hint": null,
+            "trigger_source": "manual_ui",
+            "carry_over_prompt": null,
+            "evil": null
+        }),
+        json!({
+            "op": "rotate_context_epoch",
+            "command_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "scope": { "kind": "whole_room" },
+            "inherit_mode": "handoff_capsule",
+            "focus_hint": null,
+            "trigger_source": "manual_ui",
+            "carry_over_prompt": null,
+            "evil": []
+        }),
+        // Nested object unknown null / []:
+        json!({
+            "op": "set_epoch_policy",
+            "session_id": null,
+            "policy": {
+                "compaction_limit": 3,
+                "threshold_pct": null,
+                "turn_limit": null,
+                "milestone_remind": true,
+                "action": "remind",
+                "default_inherit_mode": "handoff_capsule",
+                "evil": null
+            }
+        }),
+        json!({
+            "op": "set_epoch_policy",
+            "session_id": null,
+            "policy": {
+                "compaction_limit": 3,
+                "threshold_pct": null,
+                "turn_limit": null,
+                "milestone_remind": true,
+                "action": "remind",
+                "default_inherit_mode": "handoff_capsule",
+                "evil": []
+            }
+        }),
+        // Nested array element unknown null / []:
+        json!({
+            "op": "send_message",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "text": "review diff",
+            "attachments": [],
+            "mentions": [],
+            "diff_annotations": [
+                {
+                    "rel_path": "src/main.rs",
+                    "side": "new",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "hunk_id": null,
+                    "comment": "ok",
+                    "evil": null
+                }
+            ]
+        }),
+        json!({
+            "op": "send_message",
+            "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "text": "review diff",
+            "attachments": [],
+            "mentions": [],
+            "diff_annotations": [
+                {
+                    "rel_path": "src/main.rs",
+                    "side": "new",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "hunk_id": null,
+                    "comment": "ok",
+                    "evil": []
+                }
+            ]
+        }),
+        // Non-null, non-empty-array unknown value:
+        json!({
+            "op": "fork_session",
+            "command_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e09",
+            "source_session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+            "up_to_seq": 1,
+            "title": null,
+            "evil": "injected"
+        }),
+    ];
+
+    for cmd in invalid_commands {
+        let body = frame_body(cmd.clone());
+        let err = approval::native_frame(&body);
+        assert!(
+            matches!(
+                err,
+                Err(ProtocolError {
+                    code: ErrorCode::Unauthorized,
+                    ..
+                })
+            ),
+            "unknown field must fail closed with Unauthorized: {cmd} -> {err:?}"
+        );
+    }
+}
+
+#[test]
+fn d83_p0_1a_enforces_max_omitted_probes_dos_cap() {
+    let make_receipts = |count: usize| -> Vec<Value> {
+        (0..count)
+            .map(|i| {
+                json!({
+                    "tool_name": "native_command",
+                    "summary": format!("cmd {i}"),
+                    "affected_target": null,
+                    "digest": null
+                })
+            })
+            .collect()
+    };
+
+    // 16 receipts * 2 omitted null fields = exactly 32 omitted probes -> allowed.
+    let at_cap = frame_body(json!({
+        "op": "update_epoch_capsule",
+        "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+        "capsule_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+        "expected_revision": 1,
+        "digest": {
+            "goal": "cap check",
+            "approved_plan_ref": "",
+            "architecture_decisions": [],
+            "touched_files": [],
+            "verified_tests": [],
+            "open_issues": [],
+            "receipts": make_receipts(16)
+        }
+    }));
+    assert!(
+        approval::native_frame(&at_cap).is_ok(),
+        "exactly 32 valid omitted probes should be accepted"
+    );
+
+    // 17 receipts * 2 omitted null fields = 34 omitted probes > 32 -> fail-closed Unauthorized.
+    let over_cap = frame_body(json!({
+        "op": "update_epoch_capsule",
+        "session_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02",
+        "capsule_id": "01960c1a-7b2e-7a11-8f30-aa2b3c4d5e03",
+        "expected_revision": 1,
+        "digest": {
+            "goal": "over cap check",
+            "approved_plan_ref": "",
+            "architecture_decisions": [],
+            "touched_files": [],
+            "verified_tests": [],
+            "open_issues": [],
+            "receipts": make_receipts(17)
+        }
+    }));
+    assert!(
+        matches!(
+            approval::native_frame(&over_cap),
+            Err(ProtocolError {
+                code: ErrorCode::Unauthorized,
+                ..
+            })
+        ),
+        "34 omitted probes must exceed MAX_OMITTED_PROBES (32) and fail closed with Unauthorized"
+    );
+
+    // 33 unknown null keys -> fail-closed Unauthorized.
+    let mut flood = serde_json::Map::new();
+    flood.insert("op".into(), json!("rotate_context_epoch"));
+    flood.insert(
+        "command_id".into(),
+        json!("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e01"),
+    );
+    flood.insert(
+        "session_id".into(),
+        json!("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"),
+    );
+    flood.insert("scope".into(), json!({ "kind": "whole_room" }));
+    flood.insert("inherit_mode".into(), json!("handoff_capsule"));
+    flood.insert("trigger_source".into(), json!("manual_ui"));
+    for i in 0..33 {
+        flood.insert(format!("evil_{i}"), Value::Null);
+    }
+    assert!(matches!(
+        approval::native_frame(&frame_body(Value::Object(flood))),
+        Err(ProtocolError {
+            code: ErrorCode::Unauthorized,
+            ..
+        })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 2. P0-2 (INV-D83-03): Lock-Free Trusted Origin Cache & Modal Trampoline
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn d83_p0_2_trusted_origin_cache_transitions_and_external_link_preservation() -> Test {
+    let m = mock()?;
+    let d = desktop_for(&m);
+
+    // Starts fail-closed (`false`).
+    assert!(!d.trusted_origin.load(Ordering::Acquire));
+    assert!(!trust::trusted_cached(&d));
+
+    // Untrusted PageLoadEvent::Finished stays false.
+    assert!(!d.record_page_load(PageLoadEvent::Finished, false));
+    assert!(!trust::trusted_cached(&d));
+
+    // Trusted PageLoadEvent::Finished flips both trusted_origin and loaded to true.
+    assert!(d.record_page_load(PageLoadEvent::Finished, true));
+    assert!(d.trusted_origin.load(Ordering::Acquire));
+    assert!(d.loaded.load(Ordering::Acquire));
+    assert!(trust::trusted_cached(&d));
+
+    // Rejecting an untrusted external link via trust::allowed returns false and MUST NOT
+    // clear Desktop.trusted_origin (the WebView remains on the trusted origin).
+    let external = Url::parse("https://example.invalid/phish")?;
+    assert!(!trust::allowed("main", "main", &external, true));
+    assert!(!trust::allowed("main", "main", &external, false));
+    assert!(trust::trusted_cached(&d));
+
+    // PageLoadEvent::Started immediately clears trusted_origin + loaded (even if flag is true).
+    assert!(!d.record_page_load(PageLoadEvent::Started, true));
+    assert!(!d.trusted_origin.load(Ordering::Acquire));
+    assert!(!d.loaded.load(Ordering::Acquire));
+    assert!(!trust::trusted_cached(&d));
+
+    // Subsequent trusted Finished re-arms cache.
+    assert!(d.record_page_load(PageLoadEvent::Finished, true));
+    assert!(trust::trusted_cached(&d));
+
+    // Window destroy / exit reset clears both flags fail-closed.
+    d.reset_trusted_origin();
+    assert!(!d.trusted_origin.load(Ordering::Acquire));
+    assert!(!d.loaded.load(Ordering::Acquire));
+    assert!(!trust::trusted_cached(&d));
+    Ok(())
+}
+
+#[test]
+fn d83_p0_2_static_gcd_trampoline_and_lock_free_events_invariants() -> Test {
+    let native_m = include_str!("../native.m");
+    let drag_m = include_str!("../drag.m");
+    let events_rs = include_str!("../events.rs");
+    let fields_rs = include_str!("../approval/fields.rs");
+
+    for (name, src) in [("native.m", native_m), ("drag.m", drag_m)] {
+        assert!(
+            src.contains("if (NSThread.isMainThread)"),
+            "{name} must keep direct main-thread fast path to avoid deadlock"
+        );
+        assert!(
+            src.contains("dispatch_async(dispatch_get_main_queue()"),
+            "{name} must trampoline off-main modal calls onto GCD main queue"
+        );
+        assert!(
+            src.contains("dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER)"),
+            "{name} must synchronize trampoline via dispatch_semaphore_t"
+        );
+        assert!(
+            !src.contains("dispatch_release"),
+            "{name} is compiled with -fobjc-arc and must never call dispatch_release"
+        );
+    }
+    assert!(
+        native_m.contains("if (!epoch || epoch != [HexagonNative focus]) return -2;"),
+        "native.m must keep atomic focus-epoch check inside main-queue prompt execution"
+    );
+
+    // Listeners::script must use lock-free trusted_cached (never cross-thread view.url()).
+    let script_start = events_rs
+        .find("fn script(")
+        .ok_or("Listeners::script missing")?;
+    let script_end = events_rs[script_start..]
+        .find("pub(crate) fn delivery_script(")
+        .ok_or("delivery_script boundary missing")?
+        + script_start;
+    let script_fn = &events_rs[script_start..script_end];
+    assert!(script_fn.contains("trust::trusted_cached"));
+    assert!(!script_fn.contains("trust::trusted("));
+
+    // approval/fields.rs must have zero manual nullable() allowlist table.
+    assert!(!fields_rs.contains("fn nullable("));
+    assert!(fields_rs.contains("MAX_OMITTED_PROBES"));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 3. P1-1 (INV-D83-04) Desktop Parity: blank-text AssistantMessage with receipts
+// ---------------------------------------------------------------------------
+
+#[test]
+fn d83_p1_1_rpc_timeline_accepts_blank_assistant_message_with_tool_receipts() {
+    let entry = TimelineEntry {
+        seq: SafeU64::from_u32(7),
+        session_id: SessionId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e02"),
+        timestamp_ms: SafeU64::from_u32(1_700_000_000),
+        kind: TimelineEntryKind::AssistantMessage {
+            bot_id: BotId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e05"),
+            turn_id: TurnId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e06"),
+            attempt_epoch: SafeU64::from_u32(1),
+            backend_id: BackendId::new("01960c1a-7b2e-7a11-8f30-aa2b3c4d5e07"),
+            model_id: "default".into(),
+            text: String::new(),
+            reasoning_summary: None,
+            tool_receipts: vec![ToolReceiptSummary {
+                call_id: "tc-d83-1".into(),
+                tool_name: "native_command".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status: ToolExecutionStatus::Committed,
+                summary: "native_command approved (session)".into(),
+                digest: None,
+                affected_target: Some("ls -la".into()),
+                payload: Some(ToolReceiptPayload::Bash {
+                    command: "ls -la".into(),
+                    cwd: Some("/workspace".into()),
+                    exit_code: Some(0),
+                    duration_ms: Some(SafeU64::from_u32(15)),
+                    stdout_tail: Some("ok".into()),
+                    stderr_tail: None,
+                }),
+            }],
+            routing_rationale: None,
+        },
+    };
+    assert!(
+        crate::rpc::timeline(&entry),
+        "desktop rpc::timeline() must accept blank-text AssistantMessage carrying tool_receipts"
+    );
+}

@@ -220,29 +220,48 @@ static int readImage(NSPasteboard *board, uint64_t expected, PasteImage *output)
     hoverCount--;
     return 1;
 }
-+ (int)pick:(int)avatar {
-    if (!NSThread.isMainThread || pending) return -1;
-    if (!(epoch = [HexagonNative focus])) return -2;
-    NSOpenPanel *panel = NSOpenPanel.openPanel;
-    panel.canChooseFiles = YES;
-    panel.canChooseDirectories = !avatar;
-    panel.allowsMultipleSelection = !avatar;
-    panel.resolvesAliases = NO;
-    panel.canCreateDirectories = NO;
-    if (avatar) {
-        if (@available(macOS 11.0,*)) panel.allowedContentTypes = @[UTTypePNG,UTTypeJPEG,UTTypeWebP,UTTypeGIF];
-        else return -1;
+static int pickOnMain(int avatar) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || pending) return -1;
+        if (!(epoch = [HexagonNative focus])) return -2;
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = !avatar;
+        panel.allowsMultipleSelection = !avatar;
+        panel.resolvesAliases = NO;
+        panel.canCreateDirectories = NO;
+        if (avatar) {
+            if (@available(macOS 11.0,*)) panel.allowedContentTypes = @[UTTypePNG,UTTypeJPEG,UTTypeWebP,UTTypeGIF];
+            else return -1;
+        }
+        // D78-P0-5 (INV-D78-06): Check app activation + focusEpoch (not keyWindow)
+        // after NSOpenPanel dismissal so XPC NSRemoteSavePanel focus return never
+        // false-positives while app switch / clickjacking still fails closed (-2).
+        NSInteger response = [HexagonNative choose:panel];
+        if (response == NSModalResponseAbort) return -2;
+        if (response != NSModalResponseOK) return 0;
+        if (!NSApp.active || epoch != [HexagonNative epoch]) return -2;
+        if (!panel.URLs.count || panel.URLs.count > 128 || (avatar && panel.URLs.count != 1)) return -1;
+        pending = panel.URLs;
+        return (int)pending.count;
     }
-    // D78-P0-5 (INV-D78-06): Check app activation + focusEpoch (not keyWindow)
-    // after NSOpenPanel dismissal so XPC NSRemoteSavePanel focus return never
-    // false-positives while app switch / clickjacking still fails closed (-2).
-    NSInteger response = [HexagonNative choose:panel];
-    if (response == NSModalResponseAbort) return -2;
-    if (response != NSModalResponseOK) return 0;
-    if (!NSApp.active || epoch != [HexagonNative epoch]) return -2;
-    if (!panel.URLs.count || panel.URLs.count > 128 || (avatar && panel.URLs.count != 1)) return -1;
-    pending = panel.URLs;
-    return (int)pending.count;
+}
+
++ (int)pick:(int)avatar {
+    if (NSThread.isMainThread) {
+        return pickOnMain(avatar);
+    }
+    __block int result = -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    if (!done) return -1;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            result = pickOnMain(avatar);
+        }
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return result;
 }
 + (int)claim:(PointPair *)out {
     if (![self waiting] || dropFocus != [HexagonNative focus]) {

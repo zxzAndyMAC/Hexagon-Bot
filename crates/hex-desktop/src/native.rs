@@ -9,6 +9,15 @@ use tauri::{Manager, WebviewWindow};
 use tokio::sync::watch;
 
 static MODAL_DEPTH: OnceLock<Arc<watch::Sender<usize>>> = OnceLock::new();
+static MODAL_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+pub(crate) fn lock_modal() -> std::sync::MutexGuard<'static, ()> {
+    let lock = MODAL_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 fn modal_depth_sender() -> &'static Arc<watch::Sender<usize>> {
     MODAL_DEPTH.get_or_init(|| Arc::new(watch::channel(0).0))
@@ -110,7 +119,7 @@ pub fn bind_main(app: &tauri::AppHandle) {
         let state = handle.state::<Desktop>();
         let identity = handle
             .get_webview_window("main")
-            .filter(|window| workspace::valid_document(window, &state, state.page()))
+            .filter(|window| workspace::valid_document_live(window, &state, state.page()))
             .and_then(|window| window.ns_window().ok())
             .map_or(0, |ptr| ptr as usize);
         Native::bind_main(identity);
@@ -181,13 +190,15 @@ async fn panel_held(
     }
     #[cfg(target_os = "macos")]
     {
+        let _hold = hold;
+        // D83-P0-2 (INV-D83-03) Step 1: fast (<1ms) main-thread precheck so Tao's
+        // AppState::cleared() exits before [NSAlert runModal] starts.
         let (tx, rx) = tokio::sync::oneshot::channel();
         let window = view.clone();
         view.run_on_main_thread(move || {
-            let _hold = hold;
-            let ask = || {
+            let check = || {
                 let state = window.state::<Desktop>();
-                if !workspace::valid_document(&window, &state, page) {
+                if !workspace::valid_document_live(&window, &state, page) {
                     return Err(denied());
                 }
                 let lang = text::current();
@@ -198,41 +209,56 @@ async fn panel_held(
                 if epoch == 0 {
                     return Err(focus_lost(lang));
                 }
-                let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4096 + 16));
-                let output = if secure {
-                    bytes.resize(4096, 0);
-                    Some(bytes.as_mut_slice().try_into().map_err(|_| denied())?)
-                } else {
-                    None
-                };
-                let body_buf = buffer(&body).ok_or_else(denied)?;
-                let cancel_buf = buffer(lang.cancel()).ok_or_else(denied)?;
-                let confirm_buf = buffer(lang.confirm()).ok_or_else(denied)?;
-                let secret_buf = buffer(lang.secret()).ok_or_else(denied)?;
-                // D75-2: Hold modal_depth > 0 across the blocking AppKit modal
-                // window so stream receipt timers pause while WKWebView is blocked.
-                let answer = {
-                    let _modal = enter_modal();
-                    Native::prompt(
-                        &body_buf,
-                        epoch,
-                        output,
-                        &cancel_buf,
-                        &confirm_buf,
-                        &secret_buf,
-                    )
-                };
-                if !workspace::valid_document(&window, &state, page) {
-                    return Err(denied());
-                }
-                let len = map_confirm_answer(answer, lang)?;
-                bytes.truncate(len);
-                Ok(bytes)
+                Ok((lang, epoch))
             };
-            let _ = tx.send(ask());
+            let _ = tx.send(check());
         })
         .map_err(|_| unavailable())?;
-        rx.await.map_err(|_| unavailable())?
+        let (lang, epoch) = rx.await.map_err(|_| unavailable())??;
+
+        // Step 2: invoke Native::prompt from a blocking worker so native.m trampolines
+        // via dispatch_async(dispatch_get_main_queue(), ...) outside Tao HANDLER.in_callback.
+        let (answer, mut bytes) = tauri::async_runtime::spawn_blocking(move || {
+            let body_buf = buffer(&body).ok_or_else(denied)?;
+            let cancel_buf = buffer(lang.cancel()).ok_or_else(denied)?;
+            let confirm_buf = buffer(lang.confirm()).ok_or_else(denied)?;
+            let secret_buf = buffer(lang.secret()).ok_or_else(denied)?;
+            let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(4096 + 16));
+            let output = if secure {
+                bytes.resize(4096, 0);
+                Some(bytes.as_mut_slice().try_into().map_err(|_| denied())?)
+            } else {
+                None
+            };
+            let _serial = lock_modal();
+            let _modal = enter_modal();
+            let answer = Native::prompt(
+                &body_buf,
+                epoch,
+                output,
+                &cancel_buf,
+                &confirm_buf,
+                &secret_buf,
+            );
+            Ok::<_, ProtocolError>((answer, bytes))
+        })
+        .await
+        .map_err(|_| unavailable())??;
+
+        // Step 3: fast (<1ms) main-thread postcheck before accepting the answer.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let window = view.clone();
+        view.run_on_main_thread(move || {
+            let state = window.state::<Desktop>();
+            let _ = tx.send(workspace::valid_document_live(&window, &state, page));
+        })
+        .map_err(|_| unavailable())?;
+        if !rx.await.map_err(|_| unavailable())? {
+            return Err(denied());
+        }
+        let len = map_confirm_answer(answer, lang)?;
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 

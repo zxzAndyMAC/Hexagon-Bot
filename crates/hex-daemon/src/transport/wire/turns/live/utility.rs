@@ -34,7 +34,9 @@ use std::{
 };
 use teardown::{AgentTreeTeardownGuard, TeardownScope};
 
-pub(in crate::transport::wire) use super::http_utility::{Snapshot, infer};
+pub(in crate::transport::wire) use super::http_utility::{
+    Snapshot, infer, infer_bounded_with_budget, resolve_http_utility_backend,
+};
 
 pub(crate) const MAX_INTERNAL_NATIVE_CONCURRENCY: usize = 2;
 pub(crate) const MAX_ONE_SHOT_OUTPUT_BYTES: usize = 65_536;

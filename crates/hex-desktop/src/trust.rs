@@ -5,6 +5,7 @@ use std::{
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    sync::atomic::Ordering,
 };
 use tauri::{Manager, Url, Webview};
 
@@ -31,6 +32,10 @@ pub fn navigation(view: &Webview, url: &Url) -> bool {
 
 pub fn trusted(view: &Webview) -> bool {
     view.url().is_ok_and(|url| navigation(view, &url))
+}
+
+pub fn trusted_cached(state: &crate::Desktop) -> bool {
+    state.loaded.load(Ordering::Acquire) && state.trusted_origin.load(Ordering::Acquire)
 }
 
 pub(crate) fn artifact_frame_url(

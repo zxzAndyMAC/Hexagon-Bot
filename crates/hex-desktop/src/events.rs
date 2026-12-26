@@ -307,7 +307,10 @@ impl Listeners {
         audience: &Audience,
         payload: &impl Serialize,
     ) -> Result<Option<String>> {
-        if !trust::trusted(view.as_ref()) {
+        let Some(state) = view.try_state::<Desktop>() else {
+            return Err(denied());
+        };
+        if !trust::trusted_cached(&state) || state.page() != page {
             return Err(denied());
         }
         self.delivery_script(page, audience, payload)

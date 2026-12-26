@@ -953,8 +953,10 @@ impl Active {
             usage::stop(db, &self.turn_id)?;
             admission::release(db, &admission::owner_key(&self.turn_id, false))?;
             if !self.has_unknown_outcome_receipt(db)? {
-                let mut receipts =
-                    live::settled_receipts_for_turn(db, &self.session_id, &self.turn_id)?;
+                let emitted =
+                    live::emitted_tool_receipts_for_turn(db, &self.session_id, &self.turn_id)?;
+                let settled = live::settled_receipts_for_turn(db, &self.session_id, &self.turn_id)?;
+                let mut receipts = live::merge_emitted_and_settled(emitted, settled, None);
                 receipts.push(ToolReceiptSummary {
                     call_id: format!("native-unknown-{}", self.turn_id.as_str()),
                     tool_name: "native".into(),
@@ -1626,6 +1628,96 @@ mod d74_preserve_terminal_tests {
             assert!(
                 bind_res.is_err(),
                 "BindWorkspace must stay fail-closed under PausedUnknownSideEffect"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn d83_preserve_terminal_merges_emitted_session_grant_and_settled_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path())?;
+        store.db.write(|db| {
+            let bot = Bot::all(db)?.into_iter().next().ok_or(Error::Invalid)?;
+            let session = sessions::create(
+                db,
+                SessionTarget::DirectBot {
+                    bot_id: bot.bot_id.clone(),
+                },
+                WorkspaceScope::Unbound,
+                Some("d83-preserve-emitted".into()),
+            )?;
+            let tid = TurnId::new(fresh());
+            let mut active = Active {
+                turn_id: tid.clone(),
+                session_id: session.session_id.clone(),
+                online: true,
+                sent_effort: None,
+                summary: TurnSummary {
+                    turn_id: tid.clone(),
+                    bot_id: bot.bot_id.clone(),
+                    attempt_epoch: 1.into(),
+                    backend_id: BackendId::new(fresh()),
+                    model_id: "default".into(),
+                    state: TurnState::Streaming,
+                    started_at_ms: now()?,
+                    finished_at_ms: None,
+                },
+            };
+            active.save(db)?;
+            db.execute(
+                "INSERT INTO live_grants(request,run,turn,attempt,draft,fingerprint,phase,origin)
+                 VALUES(?,?,?,?,0,'fp','draining','{}')",
+                params![fresh(), fresh(), tid.as_str(), fresh()],
+            )?;
+            // Emit a session-grant reused receipt into wire_log (no tool_approvals row).
+            let reused = ToolReceiptSummary {
+                call_id: "tc-reused-session".into(),
+                tool_name: "native_command".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status: ToolExecutionStatus::Committed,
+                summary: "native_command approved (session)".into(),
+                digest: None,
+                affected_target: Some("ls -la".into()),
+                payload: None,
+            };
+            active.emit(db, |seq| StreamDeltaEvent::ToolEvent {
+                session_id: active.session_id.clone(),
+                turn_id: active.turn_id.clone(),
+                bot_id: active.summary.bot_id.clone(),
+                attempt_epoch: active.summary.attempt_epoch,
+                seq,
+                receipt: reused.clone(),
+            })?;
+
+            assert!(active.preserve_terminal(db)?);
+
+            let mut stmt =
+                db.prepare("SELECT body FROM wire_timeline WHERE session=? ORDER BY seq")?;
+            let entries: Vec<TimelineEntry> = stmt
+                .query_map([session.session_id.as_str()], |r| r.get::<_, String>(0))?
+                .map(|r| decode(r?))
+                .collect::<Result<Vec<_>>>()?;
+            let receipts = entries
+                .iter()
+                .find_map(|e| match &e.kind {
+                    TimelineEntryKind::AssistantMessage {
+                        turn_id,
+                        tool_receipts,
+                        ..
+                    } if *turn_id == tid => Some(tool_receipts.as_slice()),
+                    _ => None,
+                })
+                .ok_or(Error::Invalid)?;
+            assert!(
+                receipts.iter().any(|r| r.call_id == "tc-reused-session"),
+                "preserve_terminal must retain emitted session-grant receipts: {receipts:?}"
+            );
+            assert!(
+                receipts
+                    .iter()
+                    .any(|r| r.status == ToolExecutionStatus::OutcomeUnknown),
+                "preserve_terminal must include OutcomeUnknown marker: {receipts:?}"
             );
             Ok(())
         })

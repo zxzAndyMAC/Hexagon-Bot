@@ -262,6 +262,7 @@ impl<H: NativeHost> Run<'_, H> {
             _ => ToolRiskClass::ExternalSideEffect,
         };
         let mut outcome = json!({"outcome":"cancelled"});
+        let mut approved = false;
         if p["sessionId"] == self.id
             && identifier(&call["toolCallId"]).is_ok()
             && call["rawInput"].is_object()
@@ -271,6 +272,7 @@ impl<H: NativeHost> Run<'_, H> {
             && options.iter().filter(|o| o["optionId"] == selected).count() == 1
         {
             if let Some(effective_risk) = self.permit_with_risk(id, p, floor).await? {
+                approved = true;
                 *rejected_tool = false;
                 if effective_risk != ToolRiskClass::ReadOnlyProbe {
                     let key = call["toolCallId"]
@@ -295,6 +297,9 @@ impl<H: NativeHost> Run<'_, H> {
                 *rejected_tool = true;
                 outcome = json!({"outcome":"selected","optionId":reject_id});
             }
+        }
+        if !approved && self.check().is_ok() {
+            *rejected_tool = true;
         }
         self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
             .await

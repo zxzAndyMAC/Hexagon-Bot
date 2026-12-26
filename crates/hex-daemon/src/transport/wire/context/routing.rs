@@ -236,6 +236,7 @@ pub(in crate::transport::wire) fn prepare_with_intent(
     w3_work::inspect(text)?;
     let id = session_id.clone();
     let reply = reply_to.clone();
+    let providers = k.providers.clone();
     let source = k.store.db.call(move |db| {
         let s = w3_work::idle(db, &id)?;
         let SessionTarget::GroupChat { group_id } = &s.target else {
@@ -255,14 +256,7 @@ pub(in crate::transport::wire) fn prepare_with_intent(
             })
             .collect::<Result<Vec<_>>>()?;
         let recent = read_recent_room_context(db, &s.session_id)?;
-        let utility_be: Option<BackendId> = db
-            .query_row(
-                "SELECT backend FROM background_utility_route WHERE singleton=1",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .map(BackendId::new);
+        let utility_be = utility::resolve_http_utility_backend(db, &s, &providers)?;
         Ok(Some((s, group, candidates, recent, utility_be)))
     })?;
     let Some((session, group, candidates, recent, Some(utility_be))) = source else {
@@ -281,24 +275,27 @@ pub(in crate::transport::wire) fn prepare_with_intent(
         "recent_room_messages":recent,
         "message":text
     }))?;
-    // SmartRoute + joint control_intent stays strictly HttpOnly with <= 800ms hard timeout and fail-open fallback.
+    // SmartRoute + joint control_intent stays strictly HttpOnly with <= 4500ms hard timeout and fail-open fallback.
     if k.providers
         .route(&utility_be)
         .is_none_or(|r| r.native().is_some())
     {
         return Ok((None, None));
     }
+    const GROUP_INTENT_MAX_OUTPUT_TOKENS: u32 = 384;
     let raw = if k.providers.dynamic() {
         let cancel = hex_agent::live::TurnCancel::default();
         let c2 = cancel.clone();
         let providers = k.providers.clone();
         k.turn_host
             .utility(uuid::Uuid::now_v7(), cancel, || {
-                utility::infer_bounded(
+                utility::infer_bounded_with_budget(
                     providers,
                     utility_be,
                     prompt,
                     epoch_intent::FRONT_DOOR_INTENT_TIMEOUT,
+                    GROUP_INTENT_MAX_OUTPUT_TOKENS,
+                    Some(hex_agent::Effort::Level(hex_agent::EffortLevel::Low)),
                     Some(c2),
                 )
             })

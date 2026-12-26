@@ -95,15 +95,24 @@ pub(crate) fn map_picker_count(count: isize) -> Result<usize> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn read(avatar: bool) -> Result<Vec<Input>> {
+pub fn pick_count(avatar: bool) -> Result<usize> {
     let raw = isize::try_from(Picker::pick(avatar.into())).map_err(|_| denied())?;
-    let count = map_picker_count(raw)?;
+    map_picker_count(raw)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pick_count(_: bool) -> Result<usize> {
+    Err(crate::unavailable())
+}
+
+#[cfg(target_os = "macos")]
+pub fn take_picked(count: usize) -> Result<Vec<Input>> {
     let n = i32::try_from(count).map_err(|_| denied())?;
     Ok(paths(n)?.into_iter().map(Input::Path).collect())
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn read(_: bool) -> Result<Vec<Input>> {
+pub fn take_picked(_: usize) -> Result<Vec<Input>> {
     Err(crate::unavailable())
 }
 
@@ -292,9 +301,12 @@ fn drain_hover_events(app: &AppHandle, state: &Desktop) {
         return;
     };
     let page = state.page();
-    let valid = workspace::valid_document(&view, state, page);
+    let valid = workspace::valid_document_live(&view, state, page);
     let audience = if valid {
-        state.listeners.audience(page, events::NATIVE_DRAG_HOVER).ok()
+        state
+            .listeners
+            .audience(page, events::NATIVE_DRAG_HOVER)
+            .ok()
     } else {
         None
     };
@@ -306,17 +318,13 @@ fn drain_hover_events(app: &AppHandle, state: &Desktop) {
             3 => "leave",
             _ => continue,
         };
-        if valid
-            && let Some(ref aud) = audience
-        {
+        if valid && let Some(ref aud) = audience {
             let payload = events::NativeDragHoverEvent {
                 phase,
                 x: slot[1],
                 y: slot[2],
             };
-            let _ = state
-                .listeners
-                .emit_held(&view, page, aud, &payload, None);
+            let _ = state.listeners.emit_held(&view, page, aud, &payload, None);
         }
     }
 }
@@ -378,7 +386,7 @@ pub fn drain(app: &AppHandle) {
     let page = state.page();
     let epoch = native::Native::focus();
     if epoch == 0
-        || !workspace::valid_document(&view, &state, page)
+        || !workspace::valid_document_live(&view, &state, page)
         || !workspace::guarded_destination()
     {
         return;

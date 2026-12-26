@@ -326,7 +326,11 @@ pub(crate) fn redact_details(response: &mut hex_protocol::CommandResponse) {
     }
 }
 
-pub(crate) fn valid_document(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
+pub(crate) fn valid_document(_view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
+    trust::trusted_cached(state) && state.page() == page
+}
+
+pub(crate) fn valid_document_live(view: &WebviewWindow, state: &Desktop, page: u64) -> bool {
     state.loaded.load(Ordering::Acquire) && state.page() == page && trust::trusted(view.as_ref())
 }
 
@@ -398,7 +402,7 @@ async fn panel(view: &WebviewWindow, page: u64) -> Result<Option<PathBuf>> {
     let parent = view.clone();
     view.run_on_main_thread(move || {
         let state = parent.state::<Desktop>();
-        if valid_document(&parent, &state, page) {
+        if valid_document_live(&parent, &state, page) {
             let panel = rfd::AsyncFileDialog::new()
                 .set_parent(&parent)
                 .pick_folder();

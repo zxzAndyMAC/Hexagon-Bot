@@ -1,5 +1,5 @@
 //! Front-door AI-Native session-control intent router (`item:692`, §1.4 Channel A).
-//! Strictly `HttpOnly`, `<= 800ms` hard timeout, fail-open to `NormalMessage`, zero extra RTT
+//! Strictly `HttpOnly`, `<= 4500ms` hard timeout, fail-open to `NormalMessage`, zero extra RTT
 //! on group chat (fuses with `routing::prepare_with_intent`).
 use super::*;
 use hex_core::{
@@ -13,7 +13,8 @@ use serde::Deserialize;
 use std::time::Duration;
 
 pub(in crate::transport::wire) const FRONT_DOOR_INTENT_TIMEOUT: Duration =
-    Duration::from_millis(800);
+    Duration::from_millis(4_500);
+const DIRECT_INTENT_MAX_OUTPUT_TOKENS: u32 = 256;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -101,13 +102,13 @@ fn classify_direct(k: &Kernel, sid: &SessionId, text: &str) -> Result<Option<Par
         return Ok(None);
     }
     let sid_c = sid.clone();
-    let q = "SELECT backend FROM background_utility_route WHERE singleton=1";
+    let providers = k.providers.clone();
     let info = k.store.db.call(move |db| {
         let s = SessionSummary::get(db, &sid_c)?;
         if s.archived || matches!(s.target, SessionTarget::GroupChat { .. }) {
             return Ok(None);
         }
-        let Some(be): Option<String> = db.query_row(q, [], |r| r.get(0)).optional()? else {
+        let Some(be) = utility::resolve_http_utility_backend(db, &s, &providers)? else {
             return Ok(None);
         };
         let mut names = Vec::new();
@@ -116,7 +117,7 @@ fn classify_direct(k: &Kernel, sid: &SessionId, text: &str) -> Result<Option<Par
                 names.push(format!("{} ({})", b.display_name, b.bot_id));
             }
         }
-        Ok(Some((BackendId::new(be), names.join(", "))))
+        Ok(Some((be, names.join(", "))))
     })?;
     let Some((be, names)) =
         info.filter(|(b, _)| k.providers.route(b).is_some_and(|r| r.native().is_none()))
@@ -131,7 +132,15 @@ fn classify_direct(k: &Kernel, sid: &SessionId, text: &str) -> Result<Option<Par
     let raw = k
         .turn_host
         .utility(uuid::Uuid::now_v7(), cancel, move || {
-            utility::infer_bounded(prov, be, prompt, FRONT_DOOR_INTENT_TIMEOUT, Some(c2))
+            utility::infer_bounded_with_budget(
+                prov,
+                be,
+                prompt,
+                FRONT_DOOR_INTENT_TIMEOUT,
+                DIRECT_INTENT_MAX_OUTPUT_TOKENS,
+                Some(hex_agent::Effort::Level(hex_agent::EffortLevel::Low)),
+                Some(c2),
+            )
         })
         .ok()
         .flatten();
@@ -292,7 +301,13 @@ pub(in crate::transport::wire) fn apply_parsed_intent(
 
 #[cfg(test)]
 mod cue_tests {
-    use super::has_session_control_cue;
+    use super::{FRONT_DOOR_INTENT_TIMEOUT, has_session_control_cue};
+    use std::time::Duration;
+
+    #[test]
+    fn front_door_intent_timeout_is_4500ms() {
+        assert_eq!(FRONT_DOOR_INTENT_TIMEOUT, Duration::from_millis(4_500));
+    }
 
     #[test]
     fn bilingual_cue_prefilter_100pct_positive_recall_and_skips_ordinary() {

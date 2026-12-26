@@ -96,7 +96,6 @@ pub(super) fn finish(
             (seq, true)
         }
         (true, None, ToolProgress::Question) => (s.last_seq, false),
-        (true, None, ToolProgress::None) => return Err(Error::Invalid),
         (_, Some(r), ToolProgress::None) if r.status != ToolExecutionStatus::Committed => {
             // A rejected proposal alone is not evidence of any completed action.
             return Err(Error::Denied);
@@ -108,6 +107,16 @@ pub(super) fn finish(
                 tools::approval_broker::settled_receipts_for_turn(db, &a.session_id, &t.turn_id)?;
             let lane_call_id = lane.receipt.as_ref().map(|r| r.call_id.clone());
             let merged = super::merge_emitted_and_settled(emitted, settled, lane.receipt.clone());
+            // D83-P1-1 (INV-D83-04): Native ACP turns publish tool receipts directly without
+            // mutating `lane.tool_progress`. Only reject a blank completion when zero tool
+            // receipts were persisted for the turn.
+            if blank
+                && lane.receipt.is_none()
+                && matches!(lane.tool_progress, ToolProgress::None)
+                && merged.is_empty()
+            {
+                return Err(Error::Invalid);
+            }
             let tool_receipts = if merged.is_empty() {
                 merged
             } else {
