@@ -104,7 +104,55 @@ pub fn valid_query(q: &Q) -> bool {
         Q::ListQuestionBubbles {
             parent_session_id, ..
         } => id(parent_session_id.as_str()),
-        Q::ListCliAdapterManifests => true,
+        Q::ListCliAdapterManifests
+        | Q::GetLspHostStatus
+        | Q::ListWorkspaceSets
+        | Q::RunDoctorChecks { .. }
+        | Q::GetSecretProviderStatus => true,
+        Q::LspGotoDefinition {
+            workspace_scope_id,
+            rel_path,
+            ..
+        }
+        | Q::LspHover {
+            workspace_scope_id,
+            rel_path,
+            ..
+        }
+        | Q::LspFindReferences {
+            workspace_scope_id,
+            rel_path,
+            ..
+        } => id(workspace_scope_id.as_str()) && relative(rel_path),
+        Q::GetRepoMap {
+            workspace_scope_id,
+            session_id,
+            ..
+        } => {
+            id(workspace_scope_id.as_str())
+                && session_id.as_ref().is_none_or(|s| id(s.as_str()))
+        }
+        Q::GetVerifyPulse { session_id } => id(session_id.as_str()),
+        Q::GetShadowPrecompactStatus { session_id, bot_id } => {
+            id(session_id.as_str()) && bot_id.as_ref().is_none_or(|b| id(b.as_str()))
+        }
+        Q::GetWorktreePoolStatus { workspace_scope_id } => id(workspace_scope_id.as_str()),
+        Q::ListUnifiedThreads {
+            workspace_scope_id,
+            backend_id,
+            ..
+        } => {
+            workspace_scope_id
+                .as_ref()
+                .is_none_or(|w| id(w.as_str()))
+                && backend_id.as_ref().is_none_or(|b| id(b.as_str()))
+        }
+        Q::ListAccountProfiles { provider } => provider.as_deref().is_none_or(id),
+        Q::PreviewAccountSwitch {
+            session_id,
+            bot_id,
+            target_account_id,
+        } => id(session_id.as_str()) && id(bot_id.as_str()) && id(target_account_id),
         _ => true,
     }
 }
@@ -280,6 +328,46 @@ pub fn valid_command(c: &C) -> bool {
             ..
         } => id(session_id.as_str()) && id(lease_id.as_str()),
         C::DeleteCliAdapterManifest { manifest_id } => id(manifest_id),
+        C::PickBrowserElement { session_id, .. }
+        | C::PreviewBrowserCssEdits { session_id, .. }
+        | C::RevertBrowserCssEdits { session_id, .. }
+        | C::SubmitVisualAnnotationBundle { session_id, .. } => id(session_id.as_str()),
+        C::WarmWorktreePool {
+            workspace_scope_id, ..
+        } => id(workspace_scope_id.as_str()),
+        C::ReleaseWorktreePoolSlot {
+            workspace_scope_id,
+            worktree_id,
+        } => id(workspace_scope_id.as_str()) && id(worktree_id.as_str()),
+        C::CloneRepository {
+            clone_id,
+            parent_workspace_scope_id,
+            target_dir_name,
+            ..
+        } => {
+            id(clone_id.as_str())
+                && id(parent_workspace_scope_id.as_str())
+                && relative(target_dir_name)
+        }
+        C::UpsertWorkspaceSet {
+            primary_scope_id, ..
+        } => id(primary_scope_id.as_str()),
+        C::DeleteWorkspaceSet { set_id } => id(set_id.as_str()),
+        C::ApplyDoctorFix {
+            workspace_scope_id, ..
+        } => workspace_scope_id
+            .as_ref()
+            .is_none_or(|w| id(w.as_str())),
+        C::UpsertAccountProfile { profile } => {
+            id(&profile.account_id) && id(&profile.provider) && id(&profile.secret_ref.uri)
+        }
+        C::DeleteAccountProfile { account_id } => id(account_id),
+        C::SwitchSessionAccount {
+            session_id,
+            bot_id,
+            target_account_id,
+            ..
+        } => id(session_id.as_str()) && id(bot_id.as_str()) && id(target_account_id),
         _ => true,
     }
 }

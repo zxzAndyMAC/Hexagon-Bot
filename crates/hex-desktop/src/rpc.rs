@@ -885,8 +885,170 @@ pub fn query(q: &Q, s: &S) -> bool {
         (Q::ListCliAdapterManifests, S::CliAdapterManifestList { manifests }) => manifests
             .iter()
             .all(|m| id(&m.manifest_id) && m.bin_path.starts_with('/')),
+        (
+            Q::LspGotoDefinition {
+                workspace_scope_id, ..
+            }
+            | Q::LspFindReferences {
+                workspace_scope_id, ..
+            },
+            S::LspLocations {
+                workspace_scope_id: wid,
+                locations,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && locations.len() <= MAX_LSP_LOCATIONS
+                && locations.iter().all(|l| {
+                    !l.rel_path.is_empty()
+                        && l.preview
+                            .as_deref()
+                            .is_none_or(|p| workspace::source_safe_text(p, 1_024))
+                })
+        }
+        (
+            Q::LspHover {
+                workspace_scope_id,
+                rel_path,
+                ..
+            },
+            S::LspHoverResult {
+                workspace_scope_id: wid,
+                result,
+            },
+        ) => {
+            workspace_scope_id == wid
+                && rel_path == &result.rel_path
+                && result
+                    .contents_markdown
+                    .as_deref()
+                    .is_none_or(|m| workspace::source_safe_text(m, MAX_LSP_HOVER_BYTES))
+        }
+        (Q::GetRepoMap { workspace_scope_id, .. }, S::RepoMapSnapshot { snapshot }) => {
+            workspace_scope_id == &snapshot.workspace_scope_id
+                && snapshot.total_estimated_tokens <= MAX_REPO_MAP_TOKENS
+                && snapshot.static_segment.estimated_tokens <= MAX_REPO_MAP_STATIC_TOKENS
+                && workspace::source_safe_text(&snapshot.static_segment.content, MAX_REPO_MAP_BYTES)
+                && snapshot.dynamic_segment.as_ref().is_none_or(|d| {
+                    d.estimated_tokens <= MAX_REPO_MAP_DYNAMIC_TOKENS
+                        && workspace::source_safe_text(&d.content, MAX_REPO_MAP_BYTES)
+                })
+        }
+        (Q::GetLspHostStatus, S::LspHostStatus { status }) => {
+            status.active_count <= MAX_LIVE_LSPS
+                && status.instances.len() <= MAX_LIVE_LSPS as usize + 8
+        }
+        (Q::GetVerifyPulse { session_id }, S::VerifyPulse { envelope }) => envelope
+            .as_ref()
+            .is_none_or(|e| &e.session_id == session_id && valid_verify_pulse_envelope(e)),
+        (
+            Q::GetShadowPrecompactStatus { session_id, bot_id },
+            S::ShadowPrecompactStatus {
+                session_id: sid,
+                statuses,
+            },
+        ) => {
+            session_id == sid
+                && statuses.iter().all(|st| {
+                    &st.session_id == sid
+                        && bot_id.as_ref().is_none_or(|b| b == &st.bot_id)
+                        && valid_shadow_precompact_status(st)
+                })
+        }
+        (
+            Q::GetWorktreePoolStatus { workspace_scope_id },
+            S::WorktreePoolStatus {
+                workspace_scope_id: wid,
+                slots,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && slots.len() <= usize::from(MAX_WORKTREE_POOL_SLOTS)
+                && slots.iter().all(|s| &s.workspace_scope_id == wid && id(&s.slot_id))
+        }
+        (Q::ListWorkspaceSets, S::WorkspaceSetList { sets }) => sets.iter().all(|s| {
+            crate::approval::v7(s.set_id.as_str())
+                && id(s.primary_scope_id.as_str())
+                && s.linked_roots.len() <= MAX_LINKED_WORKSPACE_ROOTS
+        }),
+        (
+            Q::ListUnifiedThreads { limit, .. },
+            S::UnifiedThreadList { rows, .. },
+        ) => {
+            rows.len() <= limit.unwrap_or(MAX_UNIFIED_THREADS_LIMIT) as usize
+                && rows.iter().all(|r| {
+                    id(r.session_id.as_str()) && workspace::source_safe_text(&r.title, 256)
+                })
+        }
+        (Q::RunDoctorChecks { .. }, S::DoctorReport { report }) => {
+            report.checks.len() <= MAX_DOCTOR_CHECKS
+                && report.checks.iter().all(|c| {
+                    id(&c.check_id)
+                        && id(&c.plain_cause_i18n_key)
+                        && id(&c.impact_i18n_key)
+                        && workspace::source_safe_text(&c.detail_redacted, 512)
+                })
+                && report
+                    .ai_guidance_markdown
+                    .as_deref()
+                    .is_none_or(|m| workspace::source_safe_text(m, 16_384))
+        }
+        (Q::ListAccountProfiles { provider }, S::AccountProfileList { profiles }) => {
+            profiles.len() <= MAX_ACCOUNT_PROFILES
+                && profiles.iter().all(|p| {
+                    id(&p.account_id)
+                        && provider.as_deref().is_none_or(|pr| pr == p.provider)
+                        && workspace::source_safe_text(&p.display_label, MAX_ACCOUNT_LABEL_BYTES)
+                        && workspace::source_safe_text(&p.secret_ref.uri, MAX_SECRET_REF_URI_BYTES)
+                })
+        }
+        (
+            Q::PreviewAccountSwitch {
+                session_id,
+                bot_id,
+                target_account_id,
+            },
+            S::AccountSwitchPreview { preview },
+        ) => {
+            session_id == &preview.session_id
+                && bot_id == &preview.bot_id
+                && target_account_id == &preview.to_account_id
+                && preview
+                    .action_digest
+                    .as_ref()
+                    .is_none_or(|d| sha256_hex(d.as_str()))
+        }
+        (Q::GetSecretProviderStatus, S::SecretProviderStatus { providers }) => {
+            providers.len() <= 8
+        }
         _ => false,
     }
+}
+
+pub(crate) fn valid_verify_pulse_envelope(e: &VerifyPulseEnvelope) -> bool {
+    crate::approval::v7(e.session_id.as_str())
+        && e.trust == ContentTrust::UntrustedWebContent
+        && e.cards.len() <= MAX_VERIFY_PULSE_CARDS
+        && (e.rendered_l3_bytes as usize) <= MAX_VERIFY_PULSE_RENDERED_BYTES
+        && e.cards.iter().all(|c| {
+            c.trust == ContentTrust::UntrustedWebContent
+                && sha256_hex(c.primary.fingerprint.as_str())
+                && workspace::source_safe_text(&c.primary.message, 2_048)
+                && c.correlated_browser_symptoms.iter().all(|s| {
+                    sha256_hex(s.fingerprint.as_str())
+                        && workspace::source_safe_text(&s.message, 2_048)
+                })
+        })
+}
+
+pub(crate) fn valid_shadow_precompact_status(s: &ShadowPrecompactStatus) -> bool {
+    crate::approval::v7(s.session_id.as_str())
+        && id(s.bot_id.as_str())
+        && s.capsule_sha256
+            .as_ref()
+            .is_none_or(|h| sha256_hex(h.as_str()))
 }
 
 pub(crate) fn valid_ask_wizard_view(w: &AskWizardView) -> bool {
@@ -1312,11 +1474,13 @@ pub fn command(c: &C, a: &A) -> bool {
                 attachment_tokens,
                 retained_attachment_ids,
                 stashed_text,
+                ..
             },
             A::SessionDraftSaved {
                 session_id: sid,
                 attachment_count,
                 cleared,
+                writer_window_id,
                 ..
             },
         ) => {
@@ -1331,6 +1495,19 @@ pub fn command(c: &C, a: &A) -> bool {
                 && (*attachment_count as usize) <= expected
                 && (!*cleared || *attachment_count == 0)
                 && (*cleared == cleared_ok)
+                && writer_window_id.len() <= MAX_WINDOW_ID_BYTES
+        }
+        (
+            C::SaveSessionDraft { session_id, .. },
+            A::SessionDraftConflict { conflict },
+        ) => {
+            session_id == &conflict.session_id
+                && conflict.server_text.len() <= MAX_SESSION_DRAFT_TEXT_BYTES
+                && conflict
+                    .server_stashed_text
+                    .as_deref()
+                    .is_none_or(|s| s.len() <= MAX_SESSION_DRAFT_STASHED_BYTES)
+                && conflict.server_writer_window_id.len() <= MAX_WINDOW_ID_BYTES
         }
         (C::SaveUiResumeState { .. }, A::UiResumeStateSaved { .. }) => true,
         (
@@ -1843,6 +2020,135 @@ pub fn command(c: &C, a: &A) -> bool {
             C::DeleteCliAdapterManifest { manifest_id },
             A::CliAdapterManifestDeleted { manifest_id: mid },
         ) => manifest_id == mid,
+        (
+            C::PickBrowserElement {
+                session_id,
+                frame_id,
+                ..
+            },
+            A::BrowserElementPicked {
+                session_id: sid,
+                element,
+            },
+        ) => {
+            session_id == sid
+                && frame_id == &element.frame_id
+                && frame_id.document_epoch == element.document_epoch
+                && element.trust == ContentTrust::UntrustedWebContent
+                && element.requires_human_confirmation
+        }
+        (
+            C::PreviewBrowserCssEdits {
+                session_id,
+                expected_document_epoch,
+                ..
+            },
+            A::BrowserCssEditsPreviewed {
+                session_id: sid,
+                patch,
+            },
+        ) => {
+            session_id == sid
+                && expected_document_epoch == &patch.document_epoch
+                && patch.trust == ContentTrust::UntrustedWebContent
+                && patch.requires_human_confirmation
+        }
+        (
+            C::RevertBrowserCssEdits {
+                session_id,
+                expected_document_epoch,
+                ..
+            },
+            A::BrowserCssEditsReverted {
+                session_id: sid,
+                document_epoch,
+            },
+        ) => session_id == sid && expected_document_epoch == document_epoch,
+        (
+            C::SubmitVisualAnnotationBundle {
+                session_id, bundle, ..
+            },
+            A::VisualAnnotationBundleAccepted {
+                session_id: sid,
+                document_epoch,
+                element_count,
+            },
+        ) => {
+            session_id == sid
+                && bundle.document_epoch == *document_epoch
+                && usize::from(*element_count) == bundle.elements.len()
+        }
+        (
+            C::WarmWorktreePool {
+                workspace_scope_id, ..
+            },
+            A::WorktreePoolWarmed {
+                workspace_scope_id: wid,
+                slots,
+                ..
+            },
+        ) => {
+            workspace_scope_id == wid
+                && slots.len() <= usize::from(MAX_WORKTREE_POOL_SLOTS)
+                && slots.iter().all(|s| &s.workspace_scope_id == wid)
+        }
+        (
+            C::ReleaseWorktreePoolSlot {
+                workspace_scope_id,
+                worktree_id,
+            },
+            A::WorktreePoolSlotReleased {
+                workspace_scope_id: wid,
+                worktree_id: wtid,
+                ..
+            },
+        ) => workspace_scope_id == wid && worktree_id == wtid,
+        (
+            C::CloneRepository { clone_id, .. },
+            A::RepositoryCloneStarted { clone_id: cid, .. },
+        ) => clone_id == cid,
+        (
+            C::UpsertWorkspaceSet {
+                primary_scope_id, ..
+            },
+            A::WorkspaceSetSaved { set },
+        ) => {
+            crate::approval::v7(set.set_id.as_str())
+                && primary_scope_id == &set.primary_scope_id
+                && set.linked_roots.len() <= MAX_LINKED_WORKSPACE_ROOTS
+        }
+        (C::DeleteWorkspaceSet { set_id }, A::WorkspaceSetDeleted { set_id: sid }) => set_id == sid,
+        (
+            C::ApplyDoctorFix { fix_id, .. },
+            A::DoctorFixApplied {
+                fix_id: fid,
+                summary,
+                ..
+            },
+        ) => fix_id == fid && workspace::source_safe_text(summary, 1_024),
+        (C::UpsertAccountProfile { profile }, A::AccountProfileSaved { profile: saved }) => {
+            profile.account_id == saved.account_id
+                && profile.provider == saved.provider
+                && workspace::source_safe_text(&saved.secret_ref.uri, MAX_SECRET_REF_URI_BYTES)
+        }
+        (
+            C::DeleteAccountProfile { account_id },
+            A::AccountProfileDeleted { account_id: aid },
+        ) => account_id == aid,
+        (
+            C::SwitchSessionAccount {
+                session_id,
+                bot_id,
+                target_account_id,
+                ..
+            },
+            A::SessionAccountSwitched {
+                session_id: sid,
+                bot_id: bid,
+                account_id,
+                ..
+            },
+        ) => session_id == sid && bot_id == bid && target_account_id == account_id,
         _ => false,
     }
 }

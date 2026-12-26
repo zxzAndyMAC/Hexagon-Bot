@@ -167,6 +167,16 @@ impl Host {
         self.closing.subscribe()
     }
 
+    /// Immediately dispatches the private authenticated UDS `ZeroSecretLeases` frame
+    /// to `hex-daemon` on macOS sleep or screen-lock (0 WebView involvement).
+    pub async fn dispatch_zero_secret_leases(
+        &self,
+        reason: hex_protocol::SecretLeaseZeroizeReason,
+    ) -> Result<()> {
+        let peer = self.current()?;
+        crate::wake_monitor::send_zero_secret_leases(&peer, reason).await
+    }
+
     #[cfg(test)]
     pub fn notify_system_wake(&self) -> u64 {
         self.wake.record_wake()

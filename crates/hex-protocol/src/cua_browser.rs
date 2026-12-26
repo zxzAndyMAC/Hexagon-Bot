@@ -100,9 +100,10 @@ pub struct CuaEmergencyStopAck {
 /// Explicit trust boundary tag for web content captured from the built-in browser.
 ///
 /// Purely untrusted data: MUST NEVER carry execution authority or trigger auto-send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentTrust {
+    #[default]
     UntrustedWebContent,
 }
 
@@ -351,4 +352,73 @@ pub struct BrowserStatusEvent {
     pub cleanup: Option<ProcessCleanupStatus>,
     pub reason: Option<String>,
     pub updated_at_ms: SafeU64,
+}
+
+const fn default_human_confirm_required() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
+pub struct PickedElement {
+    #[serde(default)]
+    pub trust: ContentTrust,
+    pub frame_id: FrameId,
+    pub document_epoch: SafeU64,
+    pub css_selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    pub tag: String,
+    pub bbox: ViewportBbox,
+    #[serde(default)]
+    pub attributes: Vec<BrowserAttributePair>,
+    #[serde(default)]
+    pub computed_styles: Vec<BrowserAttributePair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_sheet_id: Option<String>,
+    #[serde(default = "default_human_confirm_required")]
+    pub requires_human_confirmation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CssStyleMutation {
+    pub ref_index: u8,
+    pub selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_sheet_id: Option<String>,
+    pub property: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CssDiffEntry {
+    pub ref_index: u8,
+    pub selector: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    pub property: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct CssDiffPatch {
+    #[serde(default)]
+    pub trust: ContentTrust,
+    pub document_epoch: SafeU64,
+    #[serde(default)]
+    pub entries: Vec<CssDiffEntry>,
+    #[serde(default)]
+    pub inline_style_fallback: bool,
+    #[serde(default = "default_human_confirm_required")]
+    pub requires_human_confirmation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CssRevertTarget {
+    Single { ref_index: u8, property: String },
+    Element { ref_index: u8 },
+    All,
 }
