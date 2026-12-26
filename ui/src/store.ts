@@ -97,6 +97,7 @@ import { createGitSearchSlice, type GitSearchSlice } from './stores/gitSearchSli
 import { createSessionEpochSlice, type SessionEpochSlice } from './stores/sessionEpochSlice'
 import { createMcpHooksSlice, type McpHooksSlice } from './stores/mcpHooksSlice'
 import { createAskCollabSlice, type AskCollabSlice } from './stores/askCollabSlice'
+import { createEnginesD61Slice, type EnginesD61Slice } from './stores/enginesD61Slice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -116,6 +117,7 @@ export type { GitSearchSlice } from './stores/gitSearchSlice'
 export type { SessionEpochSlice } from './stores/sessionEpochSlice'
 export type { McpHooksSlice } from './stores/mcpHooksSlice'
 export type { AskCollabSlice } from './stores/askCollabSlice'
+export type { EnginesD61Slice } from './stores/enginesD61Slice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -335,7 +337,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -767,6 +769,14 @@ export const useAppStore = create<AppState>((set, get) => {
   }
 
   const bindClientHandlers = (client: HexClient) => {
+    client.setConnectionStateHandler?.((supState) => {
+      if (get().client !== client) return
+      get().setConnectionSupervisorState(supState)
+    })
+    client.setRecoverySummaryHandler?.((summary) => {
+      if (get().client !== client) return
+      get().recordConnectionRecoverySummary(summary)
+    })
     client.setResyncHandler(async (notice: ResyncNotice) => {
       if (get().client !== client) return
       // Invalidate any in-flight browser chunk reads & revoke previous Blob URL on resync/epoch change.
@@ -774,6 +784,8 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetContextEpochState()
       get().dismissGroupTaskCloseGuard()
       get().resetAskCollabState()
+      get().resetEnginesD61Transient()
+      get().recordResyncRecoverySummary(notice)
       const activeSessionId = get().activeSessionId
       const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessSnap] = await Promise.all([
         client.query({ op: 'list_bound_workspaces' }).catch(() => null),
@@ -911,6 +923,7 @@ export const useAppStore = create<AppState>((set, get) => {
     ...createSessionEpochSlice((partial) => set(partial), () => get()),
     ...createMcpHooksSlice((partial) => set(partial), () => get()),
     ...createAskCollabSlice((partial) => set(partial), () => get()),
+    ...createEnginesD61Slice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -1012,6 +1025,8 @@ export const useAppStore = create<AppState>((set, get) => {
       await cleanupSubscriptions()
       const prevClient = get().client
       prevClient.setResyncHandler(null)
+      prevClient.setConnectionStateHandler?.(null)
+      prevClient.setRecoverySummaryHandler?.(null)
       prevClient.setHostErrorHandler(null)
       prevClient.setHostCommandAckHandler(null)
       prevClient.setWorkspaceBoundHandler(null)
@@ -1033,6 +1048,7 @@ export const useAppStore = create<AppState>((set, get) => {
       await get().resetActiveRunsTransient()
       get().resetArtifactsTransient()
       get().resetAdeP0Transient()
+      get().resetEnginesD61State()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1431,6 +1447,8 @@ export const useAppStore = create<AppState>((set, get) => {
       await cleanupSubscriptions()
       const client = get().client
       client.setResyncHandler(null)
+      client.setConnectionStateHandler?.(null)
+      client.setRecoverySummaryHandler?.(null)
       client.setHostErrorHandler(null)
       client.setHostCommandAckHandler(null)
       client.setWorkspaceBoundHandler(null)
@@ -1447,6 +1465,7 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetGroupTasksTransient()
       get().resetMcpHooksState()
       get().resetAskCollabState()
+      get().resetEnginesD61State()
       await client.dispose().catch(() => {})
     },
 

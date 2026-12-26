@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   Code2,
@@ -17,6 +18,7 @@ import {
   Pencil,
   RectangleHorizontal,
   Terminal,
+  X,
 } from 'lucide-react'
 import type { Bot, BotId, Group, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
@@ -32,6 +34,9 @@ import { ManagedProcessesPopover } from '@/components/shell/ManagedProcessesPopo
 import { UpdateCenterPopover } from '@/components/shell/UpdateCenterPopover'
 import { Icon } from '@/components/Icon'
 import { IconButton } from '@/components/ui/icon-button'
+import { Dot } from '@/components/ui/dot'
+import { Button } from '@/components/ui/button'
+import { isDriverUnsupported } from '@/components/engines/enginesHelpers'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { Input } from '@/components/ui/input'
@@ -107,6 +112,23 @@ export function ChatHeader({
   const contextEpochBucket = useAppStore((s) => selectSessionContextEpochBucket(s.contextEpochsBySession, sessionId))
   const refreshContextEpochs = useAppStore((s) => s.refreshContextEpochs)
   const setContextEpochDrawerOpen = useAppStore((s) => s.setContextEpochDrawerOpen)
+  const backends = useAppStore((s) => s.backends)
+  const fallbackChains = useAppStore((s) => s.fallbackChains)
+  const cliLease = useAppStore((s) => (sessionId ? (s.cliLeaseBySession[sessionId] ?? null) : null))
+  const cliLeasePhase = useAppStore((s) =>
+    sessionId
+      ? (s.cliLeasePhaseBySession[sessionId] ?? s.cliLeaseBySession[sessionId]?.state ?? 'structured_active')
+      : 'structured_active',
+  )
+  const cliLeaseBusy = useAppStore((s) => (sessionId ? Boolean(s.cliLeaseBusyBySession[sessionId]) : false))
+  const claudeDriftSummary = useAppStore((s) =>
+    sessionId ? (s.claudeEpochRecommendationBySession[sessionId] ?? null) : null,
+  )
+  const cliAdapterManifests = useAppStore((s) => s.cliAdapterManifests)
+  const switchSessionToCliPty = useAppStore((s) => s.switchSessionToCliPty)
+  const reconcileSessionCliPtyExit = useAppStore((s) => s.reconcileSessionCliPtyExit)
+  const triggerClaudeDriftNewEpoch = useAppStore((s) => s.triggerClaudeDriftNewEpoch)
+  const dismissClaudeEpochRecommendation = useAppStore((s) => s.dismissClaudeEpochRecommendation)
   const snapshotDividerCount = useAppStore((s) => {
     if (!sessionId) return 0
     const list = s.snapshots[sessionId]?.entries
@@ -194,7 +216,43 @@ export function ChatHeader({
   const isSplitActive = paneCount > 1
   const SplitIcon = splitLayout === '1x3' ? Columns3 : splitLayout === '2x2' ? LayoutGrid : Columns2
 
+  const primaryBotForCli = activeBot ?? activeGroupMembers[0] ?? null
+  const primaryChainForCli = primaryBotForCli
+    ? fallbackChains.find((c) => c.chain_id === primaryBotForCli.fallback_chain_id)
+    : undefined
+  const primaryBackendForCli = primaryChainForCli?.slots[0]
+    ? backends.find((b) => b.backend_id === primaryChainForCli.slots[0].backend_id) ?? null
+    : null
+  const enabledTier0Manifest = cliAdapterManifests.find((m) => m.enabled !== false) ?? null
+  const hasEligibleNativeBackend = Boolean(
+    primaryBackendForCli &&
+      (primaryBackendForCli.kind === 'cli' || primaryBackendForCli.kind === 'acp') &&
+      !isDriverUnsupported(primaryBackendForCli),
+  )
+  const canSwitchToCli = Boolean(
+    sessionId &&
+      !isColdStart &&
+      primaryBotForCli &&
+      (hasEligibleNativeBackend || enabledTier0Manifest !== null),
+  )
+  const isCliOwner = cliLeasePhase === 'cli_pty_owner'
+  const isCliTransitioning =
+    cliLeaseBusy || cliLeasePhase === 'quiescing_for_cli' || cliLeasePhase === 'reconciling_on_exit'
+
+  const handleToggleNativeCli = () => {
+    if (!sessionId || !primaryBotForCli || isCliTransitioning) return
+    if (isCliOwner) {
+      void reconcileSessionCliPtyExit(sessionId, cliLease?.lease_id ?? null, 0)
+      return
+    }
+    if (!canSwitchToCli || isStreaming) return
+    void switchSessionToCliPty(sessionId, primaryBotForCli.bot_id, {
+      manifestId: hasEligibleNativeBackend ? null : enabledTier0Manifest?.manifest_id ?? null,
+    })
+  }
+
   return (
+    <div className="flex shrink-0 flex-col">
     <header
       data-slot="chat-header"
       data-tauri-drag-region=""
@@ -407,6 +465,46 @@ export function ChatHeader({
 
         {activeGroup && sessionId && <GroupChatHeaderControls group={activeGroup} sessionId={sessionId} />}
 
+        {sessionId && !isColdStart && (
+          <button
+            type="button"
+            data-d61-cli-toggle-btn
+            data-d61-lease-state={cliLeasePhase}
+            disabled={isCliTransitioning || (!isCliOwner && (!canSwitchToCli || isStreaming))}
+            title={
+              isCliOwner
+                ? t('cliInterop.returnToChat')
+                : canSwitchToCli
+                  ? t('cliInterop.switchToCli')
+                  : t('cliInterop.noEligibleCliTitle')
+            }
+            onClick={handleToggleNativeCli}
+            className={[
+              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] ring-1 transition-colors',
+              isCliOwner
+                ? 'cursor-pointer bg-hover-2 font-medium text-ink ring-line-strong'
+                : isCliTransitioning || (!canSwitchToCli || isStreaming)
+                  ? 'cursor-not-allowed bg-inset text-ink-3 opacity-60 ring-line-soft'
+                  : 'cursor-pointer bg-inset text-ink-2 ring-line-soft hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            {isCliOwner ? (
+              <Dot tone="on" pulse />
+            ) : (
+              <Terminal className="size-3 shrink-0" aria-hidden="true" />
+            )}
+            <span className="whitespace-nowrap">
+              {cliLeasePhase === 'quiescing_for_cli'
+                ? t('cliInterop.switchingToCli')
+                : cliLeasePhase === 'reconciling_on_exit'
+                  ? t('cliInterop.reconcilingExit')
+                  : isCliOwner
+                    ? t('cliInterop.returnToChat')
+                    : t('cliInterop.switchToCli')}
+            </span>
+          </button>
+        )}
+
         <ManagedProcessesPopover sessionId={sessionId} />
 
         {sessionId && !isColdStart && (
@@ -514,5 +612,38 @@ export function ChatHeader({
         />
       )}
     </header>
+    {sessionId && claudeDriftSummary && (
+      <div
+        role="status"
+        data-slot="claude-drift-epoch-banner"
+        className="flex flex-wrap items-center justify-between gap-2 border-b border-line border-l-2 border-l-[var(--orange)] bg-inset px-4 py-2 text-[12px] text-ink"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <AlertTriangle className="size-3.5 shrink-0 text-orange-ink" aria-hidden="true" />
+          <span className="font-medium text-ink">{t('cliInterop.claudeEpochRecommendedTitle')}</span>
+          <span className="truncate text-ink-2">{t('cliInterop.claudeEpochCaveat')}</span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="xs"
+            variant="primary"
+            data-claude-drift-rotate-btn
+            onClick={() => void triggerClaudeDriftNewEpoch(sessionId, primaryBotForCli?.bot_id ?? null)}
+          >
+            {t('cliInterop.startNewEpochBtn')}
+          </Button>
+          <button
+            type="button"
+            aria-label={t('common.close')}
+            data-claude-drift-dismiss-btn
+            onClick={() => dismissClaudeEpochRecommendation(sessionId)}
+            className="hx-focus inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink"
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      </div>
+    )}
+    </div>
   )
 }

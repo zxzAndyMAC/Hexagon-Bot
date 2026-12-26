@@ -44,8 +44,18 @@ import {
   type CredentialReceiptId,
 } from '@hexagon/protocol-ts'
 import { isMac } from '@/keymap'
+import type {
+  ConnectionRecoverySummary,
+  ConnectionSupervisorState,
+} from './connectionSupervisor'
 import { decodeBase64ToBytes, sha256HexBytes } from './demoAdeP0Handlers'
 import { demoBytesToBase64 } from './demoWorktreeBrowserHandlers'
+
+export type {
+  ConnectionRecoverySummary,
+  ConnectionSupervisorState,
+  SystemWakeEventPayload,
+} from './connectionSupervisor'
 
 export class ProtocolErrorException extends Error {
   readonly protocolError: ProtocolError
@@ -191,7 +201,7 @@ export interface StreamSubscriptionHandle {
 }
 
 export interface ResyncNotice {
-  trigger: 'resync_required' | 'daemon_instance_epoch_changed' | 'backend_unavailable'
+  trigger: 'resync_required' | 'daemon_instance_epoch_changed' | 'backend_unavailable' | 'system_wake'
   subscriptionId: SubscriptionId | null
   reason: string
   /**
@@ -202,9 +212,21 @@ export interface ResyncNotice {
   currentHeadSeq: SafeU64 | null
   previousEpoch: SafeU64 | null
   daemonInstanceEpoch: SafeU64 | null
+  /** P1-6A: `true` when streams resumed incrementally by `lastSeq` on the same daemon epoch. */
+  resumedFromLastSeq?: boolean
+  /** P1-6A: Measured disconnect/sleep duration in milliseconds when known. */
+  downtimeMs?: number
+  /** P1-6A: Monotonic `hex://system-wake` epoch associated with this recovery, if any. */
+  wakeEpoch?: number | null
+  /** P1-6A (`INV-P1BC-12`): `true` when an unconfirmed non-idempotent write was in flight during disconnect (NEVER silently replayed). */
+  hadUnconfirmedWriteInFlight?: boolean
+  /** P1-6A (`INV-P1BC-12`): Number of unconfirmed write commands in flight when disconnect occurred. */
+  unconfirmedWriteCount?: number
 }
 
 export type ResyncSnapshotHandler = (notice: ResyncNotice) => Promise<void> | void
+export type ConnectionStateChangeHandler = (state: ConnectionSupervisorState) => void
+export type RecoverySummaryHandler = (summary: ConnectionRecoverySummary) => void
 export type HostErrorHandler = (error: ProtocolError, requestId: RequestId | null) => void
 export type HostCommandAckHandler = (result: CommandResponse, requestId: RequestId) => void
 export type WorkspaceBoundHandler = (scope: WorkspaceScope) => Promise<void> | void
@@ -578,6 +600,9 @@ export interface HexClient {
   unsubscribe(subscriptionId: SubscriptionId): Promise<void>
   ensureListenerReady?(): Promise<void>
   setResyncHandler(handler: ResyncSnapshotHandler | null): void
+  setConnectionStateHandler?(handler: ConnectionStateChangeHandler | null): void
+  setRecoverySummaryHandler?(handler: RecoverySummaryHandler | null): void
+  getConnectionSupervisorState?(): ConnectionSupervisorState
   setHostErrorHandler(handler: HostErrorHandler | null): void
   setHostCommandAckHandler(handler: HostCommandAckHandler | null): void
   setWorkspaceBoundHandler(handler: WorkspaceBoundHandler | null): void

@@ -128,6 +128,7 @@ import {
 import { DemoW3Controller } from './demoW3Handlers'
 import { DemoW32bController } from './demoW32bHandlers'
 import { DemoP1bController } from './demoP1bHandlers'
+import { DemoP1cController } from './demoP1cHandlers'
 import {
   handleDemoW3ServiceCommand,
   handleDemoW3ServiceQuery,
@@ -340,6 +341,7 @@ export class DemoTransport implements HexClient {
   public readonly w3: DemoW3Controller
   public readonly w32b: DemoW32bController
   public readonly p1b: DemoP1bController
+  public readonly p1c: DemoP1cController
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
   private mediaBatchHandler: DesktopMediaBatchStartedHandler | null = null
@@ -1273,6 +1275,18 @@ export class DemoTransport implements HexClient {
       },
       baseTs,
     )
+    this.p1c = new DemoP1cController({
+      nowMs,
+      nextStreamSeq: () => ++this.streamSeq,
+      getSnapshot: (sessionId) => this.sessions.get(sessionId),
+      resolveBackendForSessionBot: (_sessionId, botId) => {
+        const bot = this.bots.find((b) => b.bot_id === botId)
+        const chain = bot ? this.fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id) : undefined
+        return chain?.slots[0]?.backend_id ?? 'claude-code'
+      },
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    })
+    this.backends = this.p1c.enrichBackends(this.backends)
   }
 
   private w3ServicesCtx(): DemoW3ServicesContext {
@@ -2222,6 +2236,8 @@ export class DemoTransport implements HexClient {
         if (w32bRes) return w32bRes
         const p1bRes = this.p1b.handleQuery(req)
         if (p1bRes) return p1bRes
+        const p1cRes = this.p1c.handleQuery(req)
+        if (p1cRes) return p1cRes
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
         // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
         // are handled above (`never`) and when newer protocol unions add additional query ops.
@@ -3301,6 +3317,8 @@ export class DemoTransport implements HexClient {
         }
         const p1bRes = this.p1b.handleCommand(req, ts)
         if (p1bRes) return p1bRes
+        const p1cRes = this.p1c.handleCommand(req, ts)
+        if (p1cRes) return p1cRes
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',
@@ -3467,6 +3485,7 @@ export class DemoTransport implements HexClient {
   async dispose(): Promise<void> {
     this.w3.dispose()
     this.p1b.reset()
+    this.p1c.reset()
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
     for (const [id, sub] of this.subs.entries()) {

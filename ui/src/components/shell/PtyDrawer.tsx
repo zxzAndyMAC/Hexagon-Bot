@@ -51,6 +51,21 @@ export function PtyDrawer() {
   const { t } = useTranslation()
   const open = useAppStore((s) => s.ptyDrawerOpen)
   const setOpen = useAppStore((s) => s.setPtyDrawerOpen)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
+  const activeCliLease = useAppStore((s) =>
+    s.activeSessionId ? (s.cliLeaseBySession[s.activeSessionId] ?? null) : null,
+  )
+  const activeCliLeasePhase = useAppStore((s) =>
+    s.activeSessionId
+      ? (s.cliLeasePhaseBySession[s.activeSessionId] ??
+        s.cliLeaseBySession[s.activeSessionId]?.state ??
+        'structured_active')
+      : 'structured_active',
+  )
+  const activeCliLeaseBusy = useAppStore((s) =>
+    s.activeSessionId ? Boolean(s.cliLeaseBusyBySession[s.activeSessionId]) : false,
+  )
+  const reconcileSessionCliPtyExit = useAppStore((s) => s.reconcileSessionCliPtyExit)
   const ptyTabs = useAppStore((s) => s.ptyTabs)
   const activePtyTabId = useAppStore((s) => s.activePtyTabId)
   const ptySession = useAppStore((s) => s.ptySession)
@@ -270,6 +285,13 @@ export function PtyDrawer() {
   const isTerminated = ptySession?.state === 'terminated'
   const hasAuthoritativeExitCode = !isTerminated && ptyExited != null && ptyExited.exit_code != null
   const latestOsc = !isTerminated && !hasAuthoritativeExitCode ? (ptyOscEvents[ptyOscEvents.length - 1] ?? null) : null
+  const hasActiveCliLease = Boolean(
+    activeSessionId &&
+      activeCliLease &&
+      (activeCliLeasePhase === 'cli_pty_owner' ||
+        activeCliLeasePhase === 'quiescing_for_cli' ||
+        activeCliLeasePhase === 'reconciling_on_exit'),
+  )
 
   const handleRun = async () => {
     const line = cmdInput.trim()
@@ -414,6 +436,45 @@ export function PtyDrawer() {
       </header>
 
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-page">
+        {hasActiveCliLease && activeSessionId && activeCliLease && (
+          <div
+            role="status"
+            data-slot="pty-d61-lease-bar"
+            data-d61-lease-state={activeCliLeasePhase}
+            className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line-soft bg-inset px-3 py-1.5 text-[11.5px] text-ink-2"
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Badge variant="neutral">
+                <Dot tone="on" pulse={activeCliLeasePhase === 'cli_pty_owner'} />
+                {t('cliInterop.ptyOwnerBadge')}
+              </Badge>
+              <span className="font-mono text-ink">{activeCliLease.backend_id}</span>
+              <Badge variant="line">
+                {activeCliLease.handoff_mode === 'shared_service_attach'
+                  ? t('cliInterop.modeShared')
+                  : t('cliInterop.modeExclusive')}
+              </Badge>
+            </div>
+            <Button
+              size="xs"
+              variant="primary"
+              loading={activeCliLeaseBusy || activeCliLeasePhase === 'reconciling_on_exit'}
+              disabled={activeCliLeaseBusy || activeCliLeasePhase === 'quiescing_for_cli'}
+              data-pty-return-to-chat-btn
+              onClick={() =>
+                void reconcileSessionCliPtyExit(
+                  activeSessionId,
+                  activeCliLease.lease_id,
+                  ptyExited?.exit_code ?? 0,
+                )
+              }
+            >
+              {activeCliLeasePhase === 'reconciling_on_exit'
+                ? t('cliInterop.reconcilingExit')
+                : t('cliInterop.returnToChat')}
+            </Button>
+          </div>
+        )}
         <div
           ref={xtermHostRef}
           data-slot="pty-xterm-host"
