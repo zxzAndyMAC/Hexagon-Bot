@@ -409,7 +409,7 @@ impl Changes {
         Ok(Listener {
             read,
             _write: write,
-            refresh: Instant::now() + Duration::from_millis(500),
+            refresh: Instant::now() + METER_REFRESH,
         })
     }
     pub(super) fn notify(&self) {
@@ -421,6 +421,7 @@ impl Changes {
         }
     }
 }
+const METER_REFRESH: Duration = Duration::from_secs(2);
 pub(in crate::transport) struct Listener {
     read: UnixStream,
     _write: Arc<UnixStream>,
@@ -471,7 +472,7 @@ impl Listener {
         }
         // Incoming Pings can indefinitely prevent an idle poll timeout.
         if watching && Instant::now() >= self.refresh {
-            self.refresh = Instant::now() + Duration::from_millis(500);
+            self.refresh = Instant::now() + METER_REFRESH;
             for sub in subs.0.iter_mut().filter(|sub| metered(sub)) {
                 sub.dirty = true;
             }
@@ -610,4 +611,35 @@ impl Streams {
             registered,
         })
     }
+}
+
+#[test]
+fn inv_df1_09_metered_idle_is_bounded_and_notify_is_immediate() -> Result<()> {
+    let changes = Changes::default();
+    let mut listener = changes.listen()?;
+    let (socket, _peer) = UnixStream::pair()?;
+    let mut subs = Streams::default();
+    let topic = StreamTopic::UsageMicroCard;
+    subs.0.push_back(Sub {
+        first: false,
+        round: None,
+        id: fresh().into(),
+        topic_key: json(&topic)?,
+        topic,
+        cursor: SafeU64::ZERO,
+        sent_cum_bytes: 0,
+        cum_initialized: true,
+        dirty: false,
+        last: vec![],
+        observed: Default::default(),
+    });
+    let start = Instant::now();
+    listener.wait(&socket, &mut subs, None)?;
+    assert!(subs.pending() && start.elapsed() >= Duration::from_millis(1900));
+    subs.0[0].dirty = false;
+    changes.notify();
+    let start = Instant::now();
+    listener.wait(&socket, &mut subs, None)?;
+    assert!(subs.pending() && start.elapsed() < Duration::from_millis(500));
+    Ok(())
 }

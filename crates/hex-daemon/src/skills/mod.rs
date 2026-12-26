@@ -26,13 +26,14 @@ struct Root {
     scope: SkillScope,
     path: PathBuf,
     identity: String,
+    shield: Option<hex_core::PrivacyShield>,
 }
 pub struct Catalog<'a> {
     gate: &'a AuthGate,
     session: &'a Session,
     generation: u64,
     roots: Vec<Root>,
-    bindings: Vec<(SkillScope, SkillBinding)>,
+    bindings: Vec<(SkillScope, SkillBinding, bool)>,
 }
 fn trusted(path: &Path) -> Result<fs::Metadata> {
     let m = path.symlink_metadata()?;
@@ -72,6 +73,67 @@ fn matches_file(path: &Path, file: &fs::File) -> Result<()> {
     }
     Ok(())
 }
+const MAX_SKILL_BYTES: u64 = 64 * 1024;
+
+fn read_document(fd: &fs::File, root: &Path, name: &str) -> Result<String> {
+    let dir = root.join(name);
+    let path = dir.join("SKILL.md");
+    let before = trusted(&path)?;
+    if !before.is_file() || before.nlink() != 1 {
+        return Err(Error::Denied);
+    }
+    let folder = child(fd, name.as_ref(), OFlag::O_DIRECTORY)?;
+    matches_file(&dir, &folder)?;
+    let file = child(&folder, "SKILL.md".as_ref(), OFlag::O_RDONLY)?;
+    let opened = file.metadata()?;
+    if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
+        return Err(Error::Denied);
+    }
+    let mut data = String::new();
+    (&file)
+        .take(MAX_SKILL_BYTES + 1)
+        .read_to_string(&mut data)?;
+    matches_file(&path, &file)?;
+    matches_file(&dir, &folder)?;
+    if file.metadata()?.nlink() != 1 {
+        return Err(Error::Denied);
+    }
+    if data.len() as u64 > MAX_SKILL_BYTES || data.contains('\0') {
+        return Err(Error::Invalid);
+    }
+    SecretRedactor::new()
+        .inspect(&data)
+        .map_err(|_| Error::Denied)?;
+    SecretRedactor::new()
+        .inspect_workspace_source(&data)
+        .map_err(|_| Error::Denied)?;
+    Ok(data)
+}
+
+/// The caller supplies an identity-checked workspace descriptor and live shield.
+pub(crate) fn read_workspace_skill(
+    base: &fs::File,
+    path: &Path,
+    rel: &str,
+    shield: &hex_core::PrivacyShield,
+) -> Result<String> {
+    if !hex_core::privacy_shield::is_safe_workspace_skill_path(rel, false)
+        || shield.evaluate_skill_readable(rel, false).is_blocked()
+    {
+        return Err(Error::Denied);
+    }
+    let name = rel.split('/').nth(2).ok_or(Error::Denied)?;
+    let meta = child(base, ".hexagon".as_ref(), OFlag::O_DIRECTORY)?;
+    let skills = child(&meta, "skills".as_ref(), OFlag::O_DIRECTORY)?;
+    let root = path.join(".hexagon/skills");
+    matches_file(&path.join(".hexagon"), &meta)?;
+    matches_file(&root, &skills)?;
+    let data = read_document(&skills, &root, name)?;
+    matches_file(&root, &skills)?;
+    matches_file(&path.join(".hexagon"), &meta)?;
+    Ok(data)
+}
+
 fn visible(scope: SkillScope, c: &SkillResolutionContext) -> bool {
     match scope {
         SkillScope::Global => true,
@@ -102,6 +164,14 @@ impl<'a> Catalog<'a> {
         self.mount_pick(scope, path)
     }
     pub(crate) fn mount_pick(&mut self, scope: SkillScope, path: &Path) -> Result<()> {
+        self.mount_filtered(scope, path, None)
+    }
+    pub(crate) fn mount_filtered(
+        &mut self,
+        scope: SkillScope,
+        path: &Path,
+        shield: Option<hex_core::PrivacyShield>,
+    ) -> Result<()> {
         self.check()?;
         if matches!(scope, SkillScope::Workspace(_)) && path.ends_with(".hexagon/skills") {
             // The workspace metadata directory can redirect the entire
@@ -118,6 +188,7 @@ impl<'a> Catalog<'a> {
             scope,
             path: path.into(),
             identity: workspace::fingerprint(path)?,
+            shield,
         });
         Ok(())
     }
@@ -145,6 +216,13 @@ impl<'a> Catalog<'a> {
                 if matches!(name, "." | "..") {
                     continue;
                 }
+                if root.shield.as_ref().is_some_and(|shield| {
+                    shield
+                        .evaluate_skill_readable(&format!(".hexagon/skills/{name}/SKILL.md"), false)
+                        .is_blocked()
+                }) {
+                    continue;
+                }
                 let dir = root.path.join(name);
                 if !trusted(&dir)?.is_dir() {
                     continue;
@@ -155,30 +233,10 @@ impl<'a> Catalog<'a> {
                     Err(e) => return Err(e.into()),
                     _ => (),
                 }
-                let before = trusted(&path)?;
-                if !before.is_file() || before.nlink() != 1 || found.len() >= 256 {
+                if found.len() >= 256 {
                     return Err(Error::Denied);
                 }
-                let folder = child(&fd, name.as_ref(), OFlag::O_DIRECTORY)?;
-                matches_file(&dir, &folder)?;
-                let file = child(&folder, "SKILL.md".as_ref(), OFlag::O_RDONLY)?;
-                let opened = file.metadata()?;
-                if (before.dev(), before.ino()) != (opened.dev(), opened.ino()) {
-                    return Err(Error::Denied);
-                }
-                let mut data = String::new();
-                (&file).take(65537).read_to_string(&mut data)?;
-                matches_file(&path, &file)?;
-                matches_file(&dir, &folder)?;
-                if file.metadata()?.nlink() != 1 {
-                    return Err(Error::Denied);
-                }
-                if data.len() > 65536 || data.contains('\0') {
-                    return Err(Error::Invalid);
-                }
-                SecretRedactor::new()
-                    .inspect(&data)
-                    .map_err(|_| Error::Denied)?;
+                let data = read_document(&fd, &root.path, name)?;
                 let entry = parse(&data, root.scope)?;
                 if dir.file_name().and_then(|n| n.to_str()) != Some(entry.0.manifest.name()) {
                     return Err(Error::Denied);
@@ -230,44 +288,45 @@ impl<'a> Catalog<'a> {
         }
         let same = |x: &SkillBinding| x.target == b.target && x.skill_name == b.skill_name;
         // Revocation must work even when the file has vanished or become invalid.
-        let scope = if !b.enabled {
+        let (scope, hook) = if !b.enabled {
             self.bindings
                 .iter()
-                .find(|(_, x)| same(x))
-                .map(|(s, _)| *s)
-                .unwrap_or(SkillScope::Global)
+                .find(|(_, x, _)| same(x))
+                .map(|(s, _, hook)| (*s, *hook))
+                .unwrap_or((SkillScope::Global, false))
         } else {
             let all = self.discover(c)?;
             let mut candidates = all.iter().filter(|s| {
                 s.manifest.name() == b.skill_name && s.manifest.content_digest() == b.content_digest
             });
-            let scope = candidates.next().ok_or(Error::Denied)?.manifest.scope();
+            let candidate = candidates.next().ok_or(Error::Denied)?;
+            let scope = candidate.manifest.scope();
             if candidates.next().is_some()
                 || matches!(scope,SkillScope::Bot(id) if b.target!=SkillBindingTarget::Bot(id))
             {
                 return Err(Error::Denied);
             }
-            scope
+            (scope, candidate.hook.is_some())
         };
-        self.bindings.retain(|(_, x)| !same(x));
-        self.bindings.push((scope, b));
+        self.bindings.retain(|(_, x, _)| !same(x));
+        self.bindings.push((scope, b, hook));
         Ok(())
     }
     /// Re-read the entire manifest at injection. A changed or removed bot
     /// override masks the lower layer until a human explicitly rebinds it.
     pub fn inject(&self, c: &SkillResolutionContext, name: &str) -> Result<String> {
         let entries = self.scan(c)?;
-        let (scope, b) = self
+        let (scope, b, had_hook) = self
             .bindings
             .iter()
-            .filter(|(_, b)| {
+            .filter(|(_, b, _)| {
                 b.skill_name == name
                     && match b.target {
                         SkillBindingTarget::Global => true,
                         SkillBindingTarget::Bot(id) => Some(id) == c.target_bot,
                     }
             })
-            .max_by_key(|(_, b)| matches!(b.target, SkillBindingTarget::Bot(_)))
+            .max_by_key(|(_, b, _)| matches!(b.target, SkillBindingTarget::Bot(_)))
             .ok_or(Error::Denied)?;
         if !visible(*scope, c) {
             return Err(Error::Denied);
@@ -277,10 +336,15 @@ impl<'a> Catalog<'a> {
             .find(|(s, _)| {
                 s.manifest.name() == name
                     && s.manifest.scope() == *scope
-                    && s.manifest.content_digest() == b.content_digest
+                    && (s.manifest.content_digest() == b.content_digest
+                        || (matches!(scope, SkillScope::Workspace(_))
+                            && !*had_hook
+                            && s.hook.is_none()))
             })
             .ok_or(Error::Denied)?;
-        let only = std::slice::from_ref(b);
+        let mut live = b.clone();
+        live.content_digest = entry.manifest.content_digest();
+        let only = std::slice::from_ref(&live);
         if resolve_effective_skills(c, only, only, &[entry.manifest]).is_empty() {
             return Err(Error::Denied);
         }
@@ -289,7 +353,7 @@ impl<'a> Catalog<'a> {
 }
 // Explicit scalar front matter subset. Unknown/duplicate fields fail
 // closed instead of partially interpreting YAML tags, scripts or aliases.
-fn parse(data: &str, scope: SkillScope) -> Result<(Summary, String)> {
+pub(crate) fn parse(data: &str, scope: SkillScope) -> Result<(Summary, String)> {
     let (head, body) = data
         .strip_prefix("---\n")
         .and_then(|s| s.split_once("\n---\n"))
@@ -335,7 +399,10 @@ fn parse(data: &str, scope: SkillScope) -> Result<(Summary, String)> {
         })
         .transpose()
         .map_err(|_| Error::Invalid)?;
-    let hook = if let Some(event) = fields.remove("hook") {
+    let hook = if let Some(event) = fields
+        .remove("hook")
+        .or_else(|| fields.remove("lifecycle_hook"))
+    {
         use LifecycleHookEvent::*;
         let event = match event {
             "PreTool" => PreTool,
@@ -363,4 +430,57 @@ fn parse(data: &str, scope: SkillScope) -> Result<(Summary, String)> {
         },
         body.into(),
     ))
+}
+
+#[test]
+fn inv_df1_03_catalog_reloads_only_pure_workspace_markdown() -> Result<()> {
+    use crate::auth::AppKey;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join(".hexagon/skills");
+    let dir = root.join("demo");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("SKILL.md");
+    let render =
+        |hook: &str, body: &str| format!("---\nname: demo\ndescription: Review\n{hook}---\n{body}");
+    fs::write(&path, render("", "before"))?;
+    let gate = AuthGate::new([0; 32]);
+    let challenge = gate.challenge()?;
+    let proof = AppKey::new([0; 32]).prove(challenge.bytes());
+    let session = gate.accept(challenge, &proof)?;
+    let mut catalog = Catalog::new(&gate, &session)?;
+    let scope = hex_core::WorkspaceScopeId::from_digest(sha256(b"project"));
+    let context = SkillResolutionContext {
+        target_bot: None,
+        workspace_scope_id: Some(scope),
+    };
+    catalog.mount(SkillScope::Workspace(scope), &root)?;
+    let bind = |catalog: &mut Catalog<'_>| {
+        let digest = catalog.discover(&context)?[0].manifest.content_digest();
+        catalog.bind(
+            &context,
+            SkillBinding {
+                target: SkillBindingTarget::Global,
+                skill_name: "demo".into(),
+                content_digest: digest,
+                enabled: true,
+            },
+        )
+    };
+    bind(&mut catalog)?;
+    fs::write(&path, render("", "after"))?;
+    assert_eq!(catalog.inject(&context, "demo")?, "after");
+    fs::write(&path, render("hook: PreTool\n", "after"))?;
+    assert!(matches!(
+        catalog.inject(&context, "demo"),
+        Err(Error::Denied)
+    ));
+    bind(&mut catalog)?;
+    for hook in ["hook: PreTool\n", "lifecycle_hook: PostTool\n", ""] {
+        fs::write(&path, render(hook, "edited"))?;
+        assert!(matches!(
+            catalog.inject(&context, "demo"),
+            Err(Error::Denied)
+        ));
+    }
+    Ok(())
 }

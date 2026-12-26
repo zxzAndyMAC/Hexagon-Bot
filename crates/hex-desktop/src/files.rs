@@ -324,10 +324,20 @@ struct Proof {
 }
 #[derive(Deserialize)]
 enum Reply {
+    Conflict(String),
     WorkspaceTargetResolved(Proof),
     WorkspaceTrashPrepared(hex_protocol::TrashProof),
     Unsupported,
     Rejected,
+}
+
+pub(crate) fn workspace_conflict(msg: &str) -> hex_protocol::ProtocolError {
+    let text = if !msg.is_empty() && msg.len() <= 512 && workspace::public_text(msg) {
+        msg
+    } else {
+        "Workspace changed or busy. Refresh and retry."
+    };
+    hex_protocol::ProtocolError::new(hex_protocol::ErrorCode::Conflict, text)
 }
 
 trait Resolver {
@@ -341,6 +351,7 @@ impl Resolver for Peer {
             .await?;
         link.park();
         match reply {
+            Reply::Conflict(msg) => Err(workspace_conflict(&msg)),
             Reply::WorkspaceTargetResolved(p) => Ok(p),
             Reply::Unsupported => Err(hex_protocol::ProtocolError::new(
                 hex_protocol::ErrorCode::Unsupported,
@@ -351,13 +362,20 @@ impl Resolver for Peer {
     }
 }
 
-async fn prepare_trash(peer: &Peer, target: &Target) -> Result<hex_protocol::TrashProof> {
+pub(crate) async fn prepare_trash(
+    peer: &Peer,
+    target: &Target,
+) -> Result<hex_protocol::TrashProof> {
     let mut link = peer.private_link().await?;
     let reply = link
         .private(&Request::PrepareWorkspaceTrash(target), &|| peer.live())
         .await?;
     link.park();
+    trash_reply(reply)
+}
+fn trash_reply(reply: Reply) -> Result<hex_protocol::TrashProof> {
     match reply {
+        Reply::Conflict(msg) => Err(workspace_conflict(&msg)),
         Reply::WorkspaceTrashPrepared(proof) => Ok(proof),
         Reply::Unsupported => Err(hex_protocol::ProtocolError::new(
             hex_protocol::ErrorCode::Unsupported,

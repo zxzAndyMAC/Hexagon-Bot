@@ -199,6 +199,7 @@ pub enum Request {
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
+    Conflict(String),
     WorkspaceTargetResolved {
         canonical_path: PathBuf,
         dev: u64,
@@ -560,10 +561,28 @@ impl Kernel {
                 Ok(Request::ReadGuide) => runtime.read_guide(io)?,
                 Ok(Request::WriteGuide) => runtime.input(io, None)?,
                 Ok(Request::SaveSecret(id)) => runtime.input(io, Some(id))?,
-                Ok(cmd) => send(
-                    io,
-                    &self.execute(cmd, &mut runtime).unwrap_or(Reply::Rejected),
-                )?,
+                Ok(cmd) => {
+                    use hex_protocol::ErrorCode::Conflict;
+                    // A stale import token or duplicate source is a rejected proof, not a busy workspace.
+                    let workspace = matches!(
+                        cmd,
+                        Request::PrepareWorkspaceTrash { .. }
+                            | Request::ResolveWorkspaceTarget { .. }
+                    );
+                    let reply = self
+                        .execute(cmd, &mut runtime)
+                        .unwrap_or_else(|err| match err {
+                            Error::Public(Conflict, msg) => Reply::Conflict(msg.to_owned()),
+                            Error::Stale | Error::Rpc(Conflict) if workspace => Reply::Conflict(
+                                "Workspace changed or busy. Refresh and retry.".into(),
+                            ),
+                            Error::Protocol(p) if p.code == Conflict && workspace => {
+                                Reply::Conflict(p.message)
+                            }
+                            _ => Reply::Rejected,
+                        });
+                    send(io, &reply)?;
+                }
                 Err(_) => send(io, &Reply::Rejected)?,
             }
         })();

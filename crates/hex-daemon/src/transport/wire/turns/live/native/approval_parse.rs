@@ -137,6 +137,22 @@ fn codex_hdr_ok(p: &Value) -> bool {
         && !has_additional_permissions(&p["additionalPermissions"])
         && p["networkApprovalContext"].is_null()
 }
+fn format_batch_approval_paths(paths: &[String]) -> String {
+    const MAX_VISIBLE_APPROVAL_PATHS: usize = 8;
+    const MAX_SUMMARY_BYTES: usize = 420;
+    let mut shown = paths.len().min(MAX_VISIBLE_APPROVAL_PATHS);
+    loop {
+        let mut summary = paths[..shown].join(", ");
+        if shown < paths.len() {
+            summary.push_str(&format!(" (+{} more)", paths.len() - shown));
+        }
+        if summary.len() <= MAX_SUMMARY_BYTES || shown == 0 {
+            return summary;
+        }
+        shown -= 1;
+    }
+}
+
 fn check_rel(rel: &str, canon: &Path, sh: &Shield) -> Result<bool> {
     let hr = core::is_builtin_high_risk_segment;
     require(!rel.split(['/', '\\']).any(hr))?;
@@ -251,7 +267,7 @@ impl ParseCtx<'_> {
             "Read" | "Grep" | "Glob" => {
                 let dot = name != "Read";
                 match str_any(inp, "file_path path file directory") {
-                    Some(p) => validate_path(p, self.root, dot).map(|_| Operation::Read),
+                    Some(p) => validate_read_path(p, self.root, dot).map(|_| Operation::Read),
                     None if dot => root_healthy(self.root).map(|_| Operation::Read),
                     None => Err(Error::Denied),
                 }
@@ -439,6 +455,21 @@ impl ParseCtx<'_> {
             require(!(p["approvalId"].is_null() && pc.is_some() && ic.is_some() && pc != ic))?;
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
             let cwd = pcwd.or(icwd);
+            let inner = shell_lex::unwrap_single_login_shell(cmd);
+            if inner
+                .as_str()
+                .is_some_and(shell_risk::workspace_skill_reader)
+            {
+                require(
+                    [pcwd, icwd]
+                        .into_iter()
+                        .flatten()
+                        .all(|p| matches!(p, "." | "./") || Path::new(p) == self.root.path()),
+                )?;
+                require(pc.is_none() || ic.is_none() || pc == ic)?;
+                require(self.codex_ro(cmd, pc, ic, p, item))?;
+                return Ok(Operation::Read);
+            }
             recheck_direct_command(cmd, cwd, self.root)?;
             if self.codex_ro(cmd, pc, ic, p, item) {
                 return Ok(Operation::Read);
@@ -462,10 +493,9 @@ impl ParseCtx<'_> {
                 self.body(&mut tot, req_str(ch, "diff")?)?;
             }
         }
-        let sum = match paths.len() {
-            1 => paths[0].clone(),
-            n => format!("{} (+{} more)", paths[0], n - 1),
-        };
+        let mut seen = std::collections::HashSet::new();
+        paths.retain(|p| seen.insert(p.clone()));
+        let sum = format_batch_approval_paths(&paths);
         Ok(Operation::DirectWrite(paths, sum, del))
     }
     fn codex_ro(&self, c: &str, pc: Option<&str>, ic: Option<&str>, p: &Value, i: &Value) -> bool {
@@ -492,14 +522,17 @@ impl ParseCtx<'_> {
             ok_l &= l.iter().all(|a| {
                 let p = a["path"].as_str();
                 let p_ok = a["path"].is_null()
-                    || p.is_some_and(|s| s.is_empty() || validate_path(s, self.root, true).is_ok());
+                    || p.is_some_and(|s| {
+                        s.is_empty() || validate_read_path(s, self.root, true).is_ok()
+                    });
                 p_ok && matches!(a["type"].as_str(), Some("read" | "listFiles" | "search"))
             });
         }
         let u = shell_lex::unwrap_single_login_shell(c);
         let ok = |ps: Vec<String>| {
-            ps.iter()
-                .all(|x| validate_path(x, self.root, true).is_ok() && self.red.inspect(x).is_ok())
+            ps.iter().all(|x| {
+                validate_read_path(x, self.root, true).is_ok() && self.red.inspect(x).is_ok()
+            })
         };
         ok_l && cnt > 0
             && u.as_str()
@@ -578,7 +611,7 @@ fn parse_acp_read(
 fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     let path = Path::new(raw);
     if !path.is_absolute() || path.starts_with(root.path()) {
-        return validate_path(raw, root, dot);
+        return validate_read_path(raw, root, dot);
     }
     require(
         raw.len() <= 4096
@@ -593,7 +626,7 @@ fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<St
         if prefix.canonicalize().map_err(|_| Error::Denied)? == root.path() {
             let suffix = path.strip_prefix(&prefix).map_err(|_| Error::Denied)?;
             let mapped = root.path().join(suffix);
-            return validate_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
+            return validate_read_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
         }
     }
     Err(Error::Denied)
@@ -613,10 +646,11 @@ impl ParseCtx<'_> {
         };
         let raw = str_any(inp, "file_path path Path FilePath").ok_or(Error::Denied)?;
         require(!raw.starts_with("./"))?;
-        let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
         if matches!(tool, "Read" | "Grep" | "Glob") {
+            validate_read_path(raw, root, false)?;
             return Ok(Operation::Read);
         }
+        let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
         self.restricted_file(tool, inp, path)
     }
     fn restricted_file(&self, tool: &str, inp: &Value, path: String) -> Result<Operation> {
@@ -667,6 +701,19 @@ fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
     }
     Ok(())
 }
+fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
+    let rel = Path::new(raw)
+        .strip_prefix(root.path())
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or(raw);
+    if core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+        let (_, shield) = root_healthy(root)?;
+        root.read_skill(rel, &shield).map_err(|_| Error::Denied)?;
+        return Ok(Some(rel.to_owned()));
+    }
+    validate_path(raw, root, dot)
+}
 fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     require(!raw.is_empty() && !raw.chars().any(char::is_control))?;
     let (c, sh) = root_healthy(root)?;
@@ -713,6 +760,64 @@ mod d84_tests {
             dir.clone(),
         )?;
         Ok((tmp, root))
+    }
+
+    #[test]
+    fn inv_df1_02_read_only_skill_paths() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let path = ".hexagon/skills/demo/SKILL.md";
+        std::fs::create_dir_all(root.path().join(".hexagon/skills/demo"))?;
+        std::fs::write(root.path().join(path), "safe text")?;
+        let read = |r: Value| Operation::parse(&r, &root, &Red::new(), true, true);
+        assert!(matches!(
+            read(json!({"tool_name":"Read","input":{"file_path":path}})),
+            Ok(Operation::Read)
+        ));
+        assert!(matches!(
+            read(json!({"toolCall":{"kind":"read","rawInput":{"path":path}}})),
+            Ok(Operation::Read)
+        ));
+        assert!(matches!(
+            read(
+                json!({"item":{"type":"commandExecution","command":format!("cat {path}"),"commandActions":[{"type":"read","path":path}]}})
+            ),
+            Ok(Operation::Read)
+        ));
+        assert!(
+            read(json!({"tool_name":"Write","input":{"file_path":path,"content":"bad"}})).is_err()
+        );
+        assert!(recheck_direct_command(&format!("echo x > {path}"), None, &root).is_err());
+        assert!(tools::fs_tools::read_file_at_root(&root, &json!({"rel_path":path}), &[]).is_ok());
+        std::fs::hard_link(root.path().join(path), root.path().join("other"))?;
+        assert!(validate_read_path(path, &root, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inv_df1_07_complete_batch_targets() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        for count in [2, 8, 12] {
+            let paths: Vec<_> = (0..count).map(|i| format!("public/页面{i}.js")).collect();
+            let mut changes: Vec<_> = paths
+                .iter()
+                .map(|p| json!({"path":p,"kind":{"type":"add"}}))
+                .collect();
+            changes.push(changes[0].clone());
+            let req = json!({"item":{"type":"fileChange","changes":changes}});
+            let Operation::DirectWrite(actual, sum, _) =
+                Operation::parse(&req, &root, &Red::new(), true, true)?
+            else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(actual, paths);
+            assert_eq!(
+                sum,
+                paths[..count.min(8)].join(", ") + if count > 8 { " (+4 more)" } else { "" }
+            );
+        }
+        let long = format_batch_approval_paths(&["文".repeat(80), "字".repeat(80)]);
+        assert_eq!(long, format!("{} (+1 more)", "文".repeat(80)));
+        Ok(())
     }
 
     #[test]

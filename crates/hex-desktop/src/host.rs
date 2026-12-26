@@ -16,7 +16,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -29,6 +29,7 @@ use tokio::{
 // Newly staged executables can take longer than one RPC to expose a socket.
 // Authentication, Feed::open and each RPC still have their own deadlines.
 const COLD_START: Duration = Duration::from_secs(10);
+pub(crate) const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Host {
     driver: Driver,
@@ -40,6 +41,7 @@ pub struct Host {
     closing: watch::Sender<bool>,
     suspended: AtomicBool,
     initialized: AtomicBool,
+    peer_generation: AtomicU64,
     wake: Arc<crate::wake_monitor::WakeMonitor>,
     // Published after mutual proof, version/epoch checks and the first global event.
     pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
@@ -154,6 +156,7 @@ impl Host {
             closing: watch::channel(false).0,
             suspended: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
+            peer_generation: AtomicU64::new(0),
             wake: Arc::new(crate::wake_monitor::WakeMonitor::new()),
             ready: tokio::sync::watch::channel(None).0,
         }
@@ -235,6 +238,7 @@ impl Host {
                 .write_all(owned.peer.key.as_ref())
                 .map_err(|_| unavailable())?;
         }
+        let mut backoff = [2, 4, 8].into_iter();
         loop {
             if *self.closing.borrow()
                 || owned.child.try_wait().map_err(|_| unavailable())?.is_some()
@@ -265,7 +269,7 @@ impl Host {
                     Err(e) => return Err(e),
                 }
             }
-            sleep(Duration::from_micros(100)).await;
+            sleep(Duration::from_millis(backoff.next().unwrap_or(20))).await;
         }
     }
 
@@ -309,7 +313,7 @@ impl Host {
                 return Ok(m.peer.clone());
             }
             // Same owned child, new proof, local generation and subscription.
-            self.ready.send_replace(None);
+            self.publish_peer(None);
             let mut next = Peer::new(m.peer.run.clone(), m.peer.pid, m.peer.key.clone());
             let (epoch, feed) = Feed::open(next.connect().await?).await?;
             next.epoch = epoch;
@@ -319,7 +323,7 @@ impl Host {
             if let Some(old) = slot.take() {
                 old.peer.end(wire::End::Lost);
             }
-            self.ready.send_replace(None);
+            self.publish_peer(None);
             let (managed, feed) = timeout(COLD_START, self.bootstrap())
                 .await
                 .map_err(|_| unavailable())??;
@@ -332,7 +336,7 @@ impl Host {
         }
         let peer = slot.as_ref().ok_or_else(unavailable)?.peer.clone();
         self.initialized.store(true, Ordering::Release);
-        self.ready.send_replace(Some(peer.clone()));
+        self.publish_peer(Some(peer.clone()));
         drop(tokio::spawn(feed.follow(peer.clone(), self.driver.clone())));
         Ok(peer)
     }
@@ -350,6 +354,19 @@ impl Host {
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    fn publish_peer(&self, peer: Option<Arc<Peer>>) {
+        // Publish the new gesture fence under the watch writer lock.
+        self.ready.send_modify(|slot| {
+            *slot = peer;
+            self.peer_generation.fetch_add(1, Ordering::Release);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn peer_generation(&self) -> u64 {
+        self.peer_generation.load(Ordering::Acquire)
     }
 
     pub fn current(&self) -> Result<Arc<Peer>> {
@@ -376,11 +393,7 @@ impl Host {
         let outcome = crate::wake_monitor::race_wake_reconnect(
             async { ping(existing).await.is_ok() },
             async {
-                let mut next = Peer::new(
-                    existing.run.clone(),
-                    existing.pid,
-                    existing.key.clone(),
-                );
+                let mut next = Peer::new(existing.run.clone(), existing.pid, existing.key.clone());
                 let io = next.connect().await.ok()?;
                 let (epoch, feed) = Feed::open(io).await.ok()?;
                 next.epoch = epoch;
@@ -402,7 +415,7 @@ impl Host {
                 {
                     let old = std::mem::replace(&mut m.peer, fresh.clone());
                     old.end(wire::End::Lost);
-                    self.ready.send_replace(Some(fresh.clone()));
+                    self.publish_peer(Some(fresh.clone()));
                     drop(tokio::spawn(feed.follow(fresh, self.driver.clone())));
                 } else {
                     fresh.end(wire::End::Lost);
@@ -441,7 +454,7 @@ impl Host {
                                 break;
                             }
                         }
-                        _ = sleep(Duration::from_millis(200)) => self.reap(),
+                        _ = sleep(IDLE_REAP_INTERVAL) => self.reap(),
                     }
                 }
                 if since.elapsed() >= wire::LIMIT {
@@ -490,7 +503,7 @@ impl Host {
             peer: peer.clone(),
             phases: [Duration::ZERO; 5],
         });
-        self.ready.send_replace(Some(peer));
+        self.publish_peer(Some(peer));
         Ok(input)
     }
 
@@ -506,7 +519,7 @@ impl Host {
         {
             m.peer.end(wire::End::Lost);
             *slot = None;
-            self.ready.send_replace(None);
+            self.publish_peer(None);
         }
     }
 
@@ -525,7 +538,7 @@ impl Host {
             return Err(unavailable());
         }
         self.suspended.store(false, Ordering::Release);
-        self.ready.send_replace(None);
+        self.publish_peer(None);
         if let Some(mut old) = slot.take() {
             old.peer.end(wire::End::Shutdown);
             if matches!(old.child.try_wait(), Ok(None)) {
@@ -552,7 +565,7 @@ impl Host {
         let peer = managed.peer.clone();
         *slot = Some(managed);
         self.initialized.store(true, Ordering::Release);
-        self.ready.send_replace(Some(peer.clone()));
+        self.publish_peer(Some(peer.clone()));
         drop(tokio::spawn(feed.follow(peer.clone(), self.driver.clone())));
         Ok(peer)
     }
@@ -574,7 +587,7 @@ impl Host {
         if *self.closing.borrow() {
             return Err(unavailable());
         }
-        self.ready.send_replace(None);
+        self.publish_peer(None);
         if let Some(mut old) = slot.take() {
             old.peer.end(wire::End::Shutdown);
             if matches!(old.child.try_wait(), Ok(None)) {
@@ -594,7 +607,7 @@ impl Host {
     pub async fn stop(&self) -> Result<()> {
         self.begin_close();
         let managed = self.managed.lock().await.take();
-        self.ready.send_replace(None);
+        self.publish_peer(None);
         let Some(mut managed) = managed else {
             return Ok(());
         };

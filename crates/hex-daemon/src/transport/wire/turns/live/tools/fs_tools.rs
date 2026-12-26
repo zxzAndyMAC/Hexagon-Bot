@@ -146,52 +146,27 @@ pub fn read_file_at_root(
 ) -> std::result::Result<String, String> {
     let parsed: ReadFileArgs = serde_json::from_value(args.clone())
         .map_err(|_| "Invalid read_file arguments".to_owned())?;
-    files::validate_rel_path(&parsed.rel_path)
-        .map_err(|_| "Invalid or unsafe relative path".to_owned())?;
     let shield = root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
-    check_ancestors_and_file(&shield, &parsed.rel_path, false)?;
-
-    let (parent_fd, file_name) = root
-        .parent(&parsed.rel_path)
-        .map_err(|_| "Blocked or inaccessible parent path".to_owned())?;
-    let fd = openat(
-        &parent_fd,
-        file_name,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| match e {
-        Errno::ENOENT => "File not found".to_owned(),
-        Errno::ELOOP => "Refused to follow symlink".to_owned(),
-        _ => "Cannot open file".to_owned(),
-    })?;
-    let file = File::from(fd);
-    let meta = file.metadata().map_err(|_| "Cannot stat file".to_owned())?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err("Refused non-regular or hardlinked file".to_owned());
-    }
-    if meta.len() > READ_MAX_FILE_BYTES {
-        return Err("File exceeds 2 MiB safe read cap".to_owned());
+    if shield
+        .evaluate_skill_readable(&parsed.rel_path, false)
+        .is_blocked()
+    {
+        return Err("Blocked by PrivacyShield".to_owned());
     }
 
+    let text = if hex_core::privacy_shield::is_safe_workspace_skill_path(&parsed.rel_path, false) {
+        root.read_skill(&parsed.rel_path, &shield)
+            .map_err(|_| "Unsafe workspace skill".to_owned())?
+    } else {
+        read_regular(root, &parsed.rel_path)?
+    };
     let start_line = parsed.start_line.unwrap_or(1).max(1) as usize;
     let max_lines = parsed
         .line_count
         .map(|n| (n as usize).clamp(1, READ_MAX_LINES))
         .unwrap_or(READ_MAX_LINES);
-
-    let mut raw_bytes = Vec::new();
-    (&file)
-        .take(READ_MAX_FILE_BYTES + 1)
-        .read_to_end(&mut raw_bytes)
-        .map_err(|_| "Failed to read file".to_owned())?;
-    if raw_bytes.len() as u64 > READ_MAX_FILE_BYTES {
-        return Err("File exceeds 2 MiB safe read cap".to_owned());
-    }
-    let text = String::from_utf8(raw_bytes).map_err(|_| "File is not valid UTF-8".to_owned())?;
-
     let mut out = String::new();
     let mut emitted = 0usize;
     let mut truncated_bytes = false;
@@ -240,6 +215,43 @@ pub fn read_file_at_root(
         final_out.push_str("\n[truncated]");
     }
     Ok(final_out)
+}
+
+fn read_regular(root: &files::Root, path: &str) -> std::result::Result<String, String> {
+    let (parent_fd, file_name) = root
+        .parent(path)
+        .map_err(|_| "Blocked or inaccessible parent path".to_owned())?;
+    let fd = openat(
+        &parent_fd,
+        file_name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        Errno::ENOENT => "File not found".to_owned(),
+        Errno::ELOOP => "Refused to follow symlink".to_owned(),
+        _ => "Cannot open file".to_owned(),
+    })?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|_| "Cannot stat file".to_owned())?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err("Refused non-regular or hardlinked file".to_owned());
+    }
+    if meta.len() > READ_MAX_FILE_BYTES {
+        return Err("File exceeds 2 MiB safe read cap".to_owned());
+    }
+
+    let mut raw_bytes = Vec::new();
+    (&file)
+        .take(READ_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|_| "Failed to read file".to_owned())?;
+    if raw_bytes.len() as u64 > READ_MAX_FILE_BYTES {
+        return Err("File exceeds 2 MiB safe read cap".to_owned());
+    }
+    let text = String::from_utf8(raw_bytes).map_err(|_| "File is not valid UTF-8".to_owned())?;
+
+    Ok(text)
 }
 
 pub(super) fn execute_list_dir(ctx: &ToolExecCtx<'_>, args: &Value) -> ToolCallExecution {

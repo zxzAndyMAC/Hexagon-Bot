@@ -32,6 +32,9 @@ pub(super) fn validate(config: &LookAroundConfig) -> Result<()> {
 
 pub(super) fn update(db: &Connection, bot_id: BotId, mut config: LookAroundConfig) -> Result<A> {
     let mut bot = Bot::get(db, &bot_id)?;
+    if config.enabled && config.max_suggestions_per_run == 0 {
+        config.max_suggestions_per_run = 3;
+    }
     validate(&config)?;
     config.last_run_at_ms = bot.look_around.last_run_at_ms;
     if bot.look_around != config {

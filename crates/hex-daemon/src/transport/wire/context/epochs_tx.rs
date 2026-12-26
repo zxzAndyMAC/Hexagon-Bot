@@ -183,9 +183,49 @@ pub(super) fn commit_epoch_rotation_tx(
         }
     }
     let ts = now()?.get();
+    // This transaction is where scope and the complete target set are both available.
+    // Bind the same room objective and evidence to every member and to the divider.
+    let shared;
+    let capsules = if matches!(inp.scope, EpochRotationScope::WholeRoom)
+        && inp.inherit_mode == EpochInheritMode::HandoffCapsule
+        && matches!(s.target, SessionTarget::GroupChat { .. })
+    {
+        let mut room = speculative::room_digest(db, &s, inp.focus_hint)?;
+        for (_, _, digest) in inp.capsules {
+            for (out, items) in [
+                (
+                    &mut room.architecture_decisions,
+                    &digest.architecture_decisions,
+                ),
+                (&mut room.touched_files, &digest.touched_files),
+                (&mut room.verified_tests, &digest.verified_tests),
+                (&mut room.open_issues, &digest.open_issues),
+            ] {
+                for item in items {
+                    if out.len() < 4 && !out.contains(item) {
+                        out.push(item.clone());
+                    }
+                }
+            }
+        }
+        speculative::inspect_capsule_digest(&room)?;
+        shared = inp
+            .targets
+            .iter()
+            .map(|b| {
+                (
+                    b.clone(),
+                    CapsuleGenerationSource::OfflineDeterministic,
+                    room.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        &shared[..]
+    } else {
+        inp.capsules
+    };
     let tok_before = usage(db, sid).ok().map(|u| u.used_tokens);
-    let tok_after =
-        estimate_post_rotation_tokens(db, &s, inp.targets, inp.inherit_mode, inp.capsules);
+    let tok_after = estimate_post_rotation_tokens(db, &s, inp.targets, inp.inherit_mode, capsules);
     let rot_id = UuidV7::new(fresh());
     let mut parents = Vec::with_capacity(inp.targets.len());
     let mut max_no = 2u32;
@@ -254,8 +294,7 @@ pub(super) fn commit_epoch_rotation_tx(
             ],
         )?;
         if let Some(ref cid) = cap_id {
-            let (src, dig) = inp
-                .capsules
+            let (src, dig) = capsules
                 .iter()
                 .find(|(x, _, _)| x == b)
                 .map(|(_, sc, d)| (*sc, d.clone()))

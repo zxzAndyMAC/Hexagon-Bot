@@ -8,6 +8,7 @@ mod d78_desktop_cure;
 mod d80_desktop_cure;
 mod d81_proto_desktop;
 mod d83_desktop_cure;
+mod df1_desktop_cure;
 mod offline_sample;
 mod scope;
 mod w34a;

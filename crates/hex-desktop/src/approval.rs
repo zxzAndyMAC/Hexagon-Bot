@@ -556,16 +556,25 @@ fn is_v38_git_native(c: &C) -> bool {
     )
 }
 
+pub(crate) fn live_branch_label(branch: Option<&str>, oid: Option<&str>) -> String {
+    match (branch, oid) {
+        (Some(name), Some(_)) => name.to_owned(),
+        (Some(name), None) => format!("{name} (unborn)"),
+        (None, Some(id)) => format!("detached @ {}", id.chars().take(7).collect::<String>()),
+        (None, None) => "detached".to_owned(),
+    }
+}
+
 async fn resolve_bound_git_workspace(
     peer: &Peer,
     workspace_scope_id: &WorkspaceScopeId,
-) -> Result<(String, Option<String>, Sha256Hex)> {
+) -> Result<(String, Option<String>, String, Sha256Hex)> {
     let QueryResponse::BoundWorkspaces { workspaces } =
         crate::bridge::query(peer, QueryRequest::ListBoundWorkspaces).await?
     else {
         return Err(denied());
     };
-    workspaces
+    let (name, bound_branch, hash) = workspaces
         .into_iter()
         .find_map(|ws| match ws {
             WorkspaceScope::GitRepo {
@@ -577,7 +586,28 @@ async fn resolve_bound_git_workspace(
             } if &scope_id == workspace_scope_id => Some((display_name, branch, common_dir_hash)),
             _ => None,
         })
-        .ok_or_else(denied)
+        .ok_or_else(denied)?;
+    let QueryResponse::GitWorkingStatus { status } = crate::bridge::query(
+        peer,
+        QueryRequest::GetGitWorkingStatus {
+            workspace_scope_id: workspace_scope_id.clone(),
+        },
+    )
+    .await?
+    else {
+        return Err(denied());
+    };
+    if &status.workspace_scope_id != workspace_scope_id {
+        return Err(denied());
+    }
+    if status.head_oid.as_deref().is_some_and(|oid| {
+        !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+    }) {
+        return Err(denied());
+    }
+    let label = live_branch_label(status.branch.as_deref(), status.head_oid.as_deref());
+    // Receipt resources bind ListBoundWorkspaces, exactly as in receipts/grant.rs.
+    Ok((name, bound_branch, label, hash))
 }
 
 #[derive(PartialEq, Eq)]
@@ -589,6 +619,12 @@ struct W34aReview {
     resource: [u8; 32],
     decision: [u8; 32],
     body: String,
+}
+
+#[cfg(test)]
+pub(crate) async fn git_review(peer: &Peer, c: &C) -> Result<(String, [u8; 32])> {
+    let r = inspect_w34a(peer, c).await?;
+    Ok((r.body, r.resource))
 }
 
 async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
@@ -825,13 +861,13 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
             include_untracked,
             host_approval_receipt_id: None,
         } => {
-            let (display_name, branch, common_dir_hash) =
+            let (display_name, bound_branch, live_branch, common_dir_hash) =
                 resolve_bound_git_workspace(peer, workspace_scope_id).await?;
             let resource = digest(&(
                 "DiscardGitWorkingPaths",
                 workspace_scope_id,
                 &common_dir_hash,
-                &branch,
+                &bound_branch,
             ))?;
             let decision = digest(&(
                 "DiscardGitWorkingPaths",
@@ -848,7 +884,7 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 .join(", ");
             let body = format!(
                 "Permanently discard working-tree changes?\nWorkspace: {display_name} ({})\nPaths ({}): {preview}\nInclude untracked: {}\n{sig}",
-                branch.as_deref().unwrap_or("detached"),
+                live_branch,
                 rel_paths.len(),
                 lang.flag(*include_untracked),
             );
@@ -870,14 +906,14 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                     host_approval_receipt_id: None,
                 },
         } => {
-            let (display_name, branch, common_dir_hash) =
+            let (display_name, _, live_branch, common_dir_hash) =
                 resolve_bound_git_workspace(peer, workspace_scope_id).await?;
             let resource = digest(&("DropGitStash", workspace_scope_id, &common_dir_hash, index))?;
             let decision = digest(&("DropGitStash", workspace_scope_id, index))?;
             let sig = lang.decision_hash((&hex(&decision),))?;
             let body = format!(
                 "Permanently drop Git stash entry?\nWorkspace: {display_name} ({})\nStash: stash@{{{index}}}\n{sig}",
-                branch.as_deref().unwrap_or("detached"),
+                live_branch,
             );
             Ok(W34aReview {
                 required: true,
@@ -898,13 +934,13 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 },
             host_approval_receipt_id: None,
         } => {
-            let (display_name, branch, common_dir_hash) =
+            let (display_name, bound_branch, live_branch, common_dir_hash) =
                 resolve_bound_git_workspace(peer, workspace_scope_id).await?;
             let resource = digest(&(
                 "PushGitRemote",
                 workspace_scope_id,
                 &common_dir_hash,
-                &branch,
+                &bound_branch,
             ))?;
             let decision = digest(&(
                 "PushGitRemote",
@@ -915,7 +951,7 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
             let sig = lang.decision_hash((&hex(&decision),))?;
             let body = format!(
                 "Push commits to Git remote?\nWorkspace: {display_name} ({})\nForce-with-lease: {}, Set-upstream: {}\n{sig}",
-                branch.as_deref().unwrap_or("detached"),
+                live_branch,
                 lang.flag(*force_with_lease),
                 lang.flag(*set_upstream),
             );
@@ -936,7 +972,7 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
             skip_hooks,
             hook_approval_receipt_id: None,
         } => {
-            let (display_name, branch, common_dir_hash) =
+            let (display_name, bound_branch, live_branch, common_dir_hash) =
                 resolve_bound_git_workspace(peer, workspace_scope_id).await?;
             let subject: String = message
                 .lines()
@@ -949,7 +985,7 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 "CreateGitCommitHooks",
                 workspace_scope_id,
                 &common_dir_hash,
-                &branch,
+                &bound_branch,
             ))?;
             let decision = digest(&(
                 "CreateGitCommitHooks",
@@ -961,7 +997,7 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
             let sig = lang.decision_hash((&hex(&decision),))?;
             let body = format!(
                 "Confirm Git commit with repository hooks?\nWorkspace: {display_name} ({})\nAmend: {}, Skip hooks: {}\nSubject: {subject:?}\n{sig}",
-                branch.as_deref().unwrap_or("detached"),
+                live_branch,
                 lang.flag(*amend),
                 lang.flag(*skip_hooks),
             );

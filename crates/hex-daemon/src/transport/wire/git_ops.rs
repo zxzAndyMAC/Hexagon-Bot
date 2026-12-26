@@ -27,7 +27,7 @@ fn load_ctx(
     s: &Session,
     sid: Option<SessionId>,
     sc: WorkspaceScopeId,
-    idle: bool,
+    require_idle: Option<bool>,
 ) -> Result<GitCtx> {
     let gen_c = k
         .owner(s, sid.clone(), Some(sc.clone()))?
@@ -60,8 +60,8 @@ fn load_ctx(
         if !workspace::selected(db, &sc_c, &gen_c, &fp)? {
             return Err(Error::Denied);
         }
-        if idle && is_scope_busy(db, &sc_c)? {
-            return Err(Error::Stale);
+        if let Some(idle)=require_idle {
+            turns::scope_activity(db,&sc_c)?.check(idle)?;
         }
         let sql = "SELECT id FROM managed_worktrees WHERE directory=?1 UNION ALL SELECT id FROM shared_checkouts WHERE directory=?1 LIMIT 1";
         let raw: Option<String> = db.query_row(sql, [&fp], |r| r.get(0)).optional()?;
@@ -80,26 +80,6 @@ fn load_ctx(
     })
 }
 
-fn is_scope_busy(db: &Connection, sc: &WorkspaceScopeId) -> Result<bool> {
-    let active = turns::active_all(db)?.into_iter().any(|(sid, _)| {
-        SessionSummary::find(db, &sid)
-            .ok()
-            .flatten()
-            .is_some_and(|s| s.workspace.scope_id() == Some(sc))
-    });
-    let running = SessionSummary::all(db)?
-        .iter()
-        .any(|s| s.workspace.scope_id() == Some(sc) && s.is_running);
-    if active || running {
-        return Ok(true);
-    }
-    let sql = "SELECT EXISTS(SELECT 1 FROM sessions s JOIN turns t ON s.id=t.session_id \
-        WHERE s.workspace_scope_id=?1 AND (t.status='running' \
-        OR EXISTS(SELECT 1 FROM effects e WHERE e.turn_id=t.id AND e.status='OutcomeUnknown') \
-        OR EXISTS(SELECT 1 FROM cleanup_barriers b WHERE b.session_id=s.id)))";
-    Ok(db.query_row(sql, [sc.as_str()], |r| r.get(0))?)
-}
-
 fn trim<T: serde::Serialize>(items: &mut Vec<T>, truncated: &mut bool) -> Result<()> {
     while json(items)?.len() > MAX_V38_RESPONSE_PAYLOAD_BYTES - 512 && !items.is_empty() {
         items.pop();
@@ -112,7 +92,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     let _adm = k.store.scm.admission.try_read().map_err(|_| Error::Stale)?;
     let resp = match q {
         Q::GetGitWorkingStatus { workspace_scope_id } => {
-            let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+            let x = load_ctx(k, s, None, workspace_scope_id, None)?;
             let mut status =
                 working_tree::working_status(&x.repo_path, x.scope_id, &x.shield, now()?)?;
             trim(&mut status.entries, &mut status.truncated)?;
@@ -123,7 +103,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             rel_path,
             staged,
         } => {
-            let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+            let x = load_ctx(k, s, None, workspace_scope_id, None)?;
             let pool = k.store.scm.cat_file_pool();
             let (entry, truncated) = working_tree::working_diff(
                 &x.repo_path,
@@ -144,7 +124,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             workspace_scope_id,
             limit,
         } => {
-            let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+            let x = load_ctx(k, s, None, workspace_scope_id, None)?;
             let (mut branches, mut truncated) = branch_ops::list_branches(&x.repo_path, limit)?;
             trim(&mut branches, &mut truncated)?;
             R::GitBranchList {
@@ -158,7 +138,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             cursor,
             limit,
         } => {
-            let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+            let x = load_ctx(k, s, None, workspace_scope_id, None)?;
             let (commits, next_cursor, has_more) =
                 working_tree::commit_log(&x.repo_path, cursor.as_deref(), limit)?;
             R::GitCommitLog {
@@ -169,7 +149,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
             }
         }
         Q::ListGitStashes { workspace_scope_id } => {
-            let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+            let x = load_ctx(k, s, None, workspace_scope_id, None)?;
             R::GitStashList {
                 workspace_scope_id: x.scope_id,
                 stashes: branch_ops::list_stashes(&x.repo_path)?,
@@ -248,15 +228,26 @@ fn consume(
 }
 
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
-    let _adm = k.store.scm.admission.try_read().map_err(|_| Error::Stale)?;
     if let C::DraftGitCommitIntent { workspace_scope_id } = c {
-        let x = load_ctx(k, s, None, workspace_scope_id, false)?;
+        let _adm = k.store.scm.admission.try_read().map_err(|_| Error::Stale)?;
+        let x = load_ctx(k, s, None, workspace_scope_id, None)?;
         return Ok(A::GitCommitIntentDrafted {
             draft: draft_intent(k, &x)?,
         });
     }
     let (sid, sc, idle, checkout) = cmd_envelope(&c)?;
-    let x = load_ctx(k, s, sid, sc, idle)?;
+    let index_only = matches!(
+        c,
+        C::StageGitPaths { .. } | C::UnstageGitPaths { .. } | C::ApplyGitHunkIndex { .. }
+    );
+    // Close the gap between the last idle check and a new workspace turn being admitted.
+    let admission = &k.store.scm.admission;
+    let (_shared, _exclusive) = if idle && !index_only {
+        (None, Some(admission.try_write().map_err(|_| Error::Stale)?))
+    } else {
+        (Some(admission.try_read().map_err(|_| Error::Stale)?), None)
+    };
+    let x = load_ctx(k, s, sid, sc, idle.then_some(!index_only))?;
     let hooks = match &c {
         C::DiscardGitWorkingPaths {
             host_approval_receipt_id,
@@ -312,15 +303,36 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         .scm
         .acquire_leases(std::slice::from_ref(&x.lease_target), checkout)?;
     let busy = lease.has_registered_active_turn(x.worktree_id);
-    let ack = exec_git_mutation(
-        &x.repo_path,
-        x.scope_id,
-        &x.shield,
-        c,
-        hooks.as_ref(),
-        busy,
-        now()?,
-    )?;
+    // Serialize index mutation with ticket resolution so an approved tool cannot resume mid-stage.
+    let ack = if index_only {
+        k.store.db.call(move |db| {
+            let activity = turns::scope_activity(db, &x.scope_id)?;
+            activity.check(false)?;
+            if busy && activity == turns::ScopeTurnActivity::Idle {
+                return Err(Error::Stale);
+            }
+            exec_git_mutation(&x.repo_path, x.scope_id, &x.shield, c, None, busy, now()?)
+        })?
+    } else {
+        if idle {
+            let scope = x.scope_id.clone();
+            k.store
+                .db
+                .call(move |db| turns::scope_activity(db, &scope)?.check(true))?;
+            if busy {
+                turns::ScopeTurnActivity::ActivelyMutating.check(true)?;
+            }
+        }
+        exec_git_mutation(
+            &x.repo_path,
+            x.scope_id,
+            &x.shield,
+            c,
+            hooks.as_ref(),
+            busy,
+            now()?,
+        )?
+    };
     drop(lease);
     k.changes.notify();
     Ok(ack)

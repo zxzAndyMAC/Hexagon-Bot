@@ -185,12 +185,23 @@ impl Host {
             self.lane.active.session_id.clone(),
             self.lane.active.summary.bot_id.clone(),
         );
-        let active_ctx = self
-            .rt
-            .store
-            .db
-            .call(move |db| context::epochs::active_for_bot(db, &sid_e, &bid_e))?;
+        let skill_root = root.clone();
+        let (active_ctx, skills) = self.rt.store.db.call(move |db| {
+            let session = SessionSummary::get(db, &sid_e)?;
+            let bot = Bot::get(db, &bid_e)?;
+            Ok((
+                context::epochs::active_for_bot(db, &sid_e, &bid_e)?,
+                skills::resolve_bound_skills_for_turn(db, &session, &bot, skill_root.as_ref())?,
+            ))
+        })?;
         let mut scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
+        if !skills.is_empty() {
+            let versions: Vec<_> = skills
+                .iter()
+                .map(|s| (&s.name, s.digest.to_hex()))
+                .collect();
+            scope = core::sha256(json(&(scope, versions))?.as_bytes()).to_hex();
+        }
         if active_ctx.epoch_no >= 2
             && let Some(ref cid) = active_ctx.context_epoch_id
         {
@@ -304,6 +315,7 @@ impl Host {
             root.is_some(),
             binding.ade.is_some(),
             resume.is_some(),
+            &skills.into_iter().map(|s| s.markdown).collect::<Vec<_>>(),
         )?;
         let acp = agent::AcpBackend {
             initialize_id: 1,
@@ -575,6 +587,7 @@ impl Host {
         workspace_bound: bool,
         ade_tools_enabled: bool,
         resumed: bool,
+        active_skills: &[String],
     ) -> Result<agent::NativePromptPayload> {
         let mut input = self.native_prompt.take().unwrap_or_else(|| {
             let compiled = agent::render_capsule_payload(capsule, &self.redactor, false)
@@ -673,7 +686,7 @@ impl Host {
             input.scenario = core::PromptScenario::CustomBotOrGroup;
             input.group_room_history = room_history;
         }
-        let compiled = core::compile_prompt(&input);
+        let compiled = core::prompt_engine::compile_prompt_with_skills(&input, active_skills);
         let _audit = compiled.audit;
         let payload = match protocol {
             NativeProtocol::CodexAppServer => {

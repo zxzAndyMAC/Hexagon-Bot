@@ -235,6 +235,54 @@ pub(super) fn read_saved_summary(
     .transpose()
 }
 
+/// Room rotations have no receiving bot. Read real messages only, never tool output
+/// or messages from a previous workspace, even if a member never answered.
+pub(super) fn read_room_epoch_l2(
+    db: &Connection,
+    s: &SessionSummary,
+    after: u64,
+    end: u64,
+) -> Result<Vec<L2Row>> {
+    let mut labels = std::collections::HashMap::new();
+    for id in members(db, s)? {
+        labels.insert(id.clone(), Bot::get(db, &id)?.display_name);
+    }
+    let mut q = db.prepare(
+        "SELECT body FROM wire_timeline WHERE session=? AND seq>? AND seq<=? ORDER BY seq DESC",
+    )?;
+    let mut rows = Vec::new();
+    for row in q.query_map(
+        params![s.session_id.as_str(), after as i64, end as i64],
+        |r| r.get::<_, String>(0),
+    )? {
+        let entry: TimelineEntry = decode(row?)?;
+        let (speaker, prefix_text, text) = match entry.kind {
+            TimelineEntryKind::WorkspaceChanged { .. } => break,
+            TimelineEntryKind::UserMessage { text, .. } => {
+                (PromptTurnRole::User, String::new(), text)
+            }
+            TimelineEntryKind::AssistantMessage { bot_id, text, .. } => {
+                let Some(label) = labels.get(&bot_id) else {
+                    continue;
+                };
+                (PromptTurnRole::Assistant, label.clone(), text)
+            }
+            _ => continue,
+        };
+        if !text.trim().is_empty() {
+            rows.push(L2Row {
+                seq: entry.seq.get(),
+                speaker,
+                prefix_text,
+                text,
+                tool_candidate: None,
+            });
+        }
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
 pub(super) fn read_visible_l2(
     db: &Connection,
     s: &SessionSummary,
