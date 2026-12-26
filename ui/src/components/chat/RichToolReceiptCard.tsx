@@ -218,6 +218,35 @@ export function RichToolReceiptCard({
   )
 }
 
+const MAX_VISIBLE_APPROVAL_PATHS = 8
+
+function parseApprovalBatchPaths(
+  toolName: string,
+  target: string,
+): { paths: string[]; trailingMoreCount: number } {
+  const trimmed = target.trim()
+  if (!trimmed) return { paths: [], trailingMoreCount: 0 }
+  const moreMatch = trimmed.match(/\s*\(\+(\d+)\s+more\)\s*$/)
+  const trailingMoreCount = moreMatch ? Number(moreMatch[1]) || 0 : 0
+  const body = moreMatch ? trimmed.slice(0, moreMatch.index).trim() : trimmed
+  const looksMultiTarget =
+    toolName === 'native_write' ||
+    moreMatch !== null ||
+    (body.includes(', ') &&
+      body
+        .split(/,\s+/)
+        .filter(Boolean)
+        .every((seg) => seg.includes('/') || /\.[a-z0-9]{1,8}$/i.test(seg)))
+  if (!looksMultiTarget) {
+    return { paths: [body], trailingMoreCount }
+  }
+  const parts = body
+    .split(/,\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean)
+  return { paths: parts.length > 0 ? parts : [body], trailingMoreCount }
+}
+
 function PayloadBody({
   payload,
   sessionId,
@@ -233,6 +262,7 @@ function PayloadBody({
 }) {
   const { t } = useTranslation()
   const [clickedResolution, setClickedResolution] = useState<ToolApprovalResolution | null>(null)
+  const [showAllPaths, setShowAllPaths] = useState(false)
   const rejectBtnRef = useRef<HTMLButtonElement | null>(null)
 
   const isApproval = payload.kind === 'approval'
@@ -439,6 +469,18 @@ function PayloadBody({
       ? t('shell.waitingSystemConfirm')
       : null
 
+  const { paths: parsedApprovalPaths, trailingMoreCount } = parseApprovalBatchPaths(
+    payload.tool_name,
+    payload.target,
+  )
+  const isBatchPathList = parsedApprovalPaths.length > 1 || trailingMoreCount > 0
+  const hasHiddenPaths = parsedApprovalPaths.length > MAX_VISIBLE_APPROVAL_PATHS
+  const visibleApprovalPaths =
+    showAllPaths || !hasHiddenPaths
+      ? parsedApprovalPaths
+      : parsedApprovalPaths.slice(0, MAX_VISIBLE_APPROVAL_PATHS)
+  const hiddenPathCount = Math.max(0, parsedApprovalPaths.length - MAX_VISIBLE_APPROVAL_PATHS)
+
   return (
     <div
       className="flex flex-col gap-2"
@@ -448,7 +490,14 @@ function PayloadBody({
     >
       <div className="flex flex-wrap items-center gap-2 text-[12px]">
         <span className="font-mono font-medium text-ink">{payload.tool_name}</span>
-        <span className="truncate font-mono text-[11px] text-ink-3">{payload.target}</span>
+        {!isBatchPathList && (
+          <span
+            data-approval-single-target
+            className="break-all font-mono text-[11px] text-ink-3"
+          >
+            {payload.target}
+          </span>
+        )}
         <Badge variant="line">{payload.tier.toUpperCase()}</Badge>
         {payload.requires_host_approval_receipt && (
           <Badge variant="line" data-approval-native-required>
@@ -457,6 +506,47 @@ function PayloadBody({
           </Badge>
         )}
       </div>
+
+      {isBatchPathList && (
+        <div
+          data-approval-target-paths
+          className="flex flex-col gap-1 rounded-[var(--r-xs)] bg-page px-2.5 py-1.5 ring-1 ring-line-soft"
+        >
+          <ul className="m-0 flex list-none flex-col gap-0.5 p-0">
+            {visibleApprovalPaths.map((relPath, idx) => (
+              <li
+                key={`${relPath}-${idx}`}
+                data-approval-target-path
+                className="break-all font-mono text-[11px] leading-[1.45] text-ink-2"
+              >
+                {relPath}
+              </li>
+            ))}
+          </ul>
+          {(hasHiddenPaths || trailingMoreCount > 0) && (
+            <div className="mt-0.5 flex flex-wrap items-center gap-2">
+              {hasHiddenPaths && (
+                <button
+                  type="button"
+                  data-approval-paths-toggle
+                  aria-expanded={showAllPaths}
+                  onClick={() => setShowAllPaths((v) => !v)}
+                  className="hx-focus w-fit cursor-pointer rounded text-[11px] font-medium text-accent-ink hover:underline"
+                >
+                  {showAllPaths
+                    ? t('toolCard.showFewerPaths')
+                    : t('toolCard.showAllPaths', { count: hiddenPathCount })}
+                </button>
+              )}
+              {trailingMoreCount > 0 && (
+                <span data-approval-paths-more className="font-mono text-[10.5px] text-ink-3">
+                  (+{trailingMoreCount} more)
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <GuardianReviewMeta
         source={payload.guardian_source}

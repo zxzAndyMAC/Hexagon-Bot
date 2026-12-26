@@ -4,6 +4,7 @@ import type { CSSProperties } from 'react'
 import { Camera } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { agentSwatch } from '@/colors'
+import { firstGrapheme } from '@/lib/grapheme'
 
 export type BotPresenceStatus = 'idle' | 'working' | 'queued' | 'needs_you' | 'error' | 'offline'
 export type AvatarVariant = 'chip' | 'menu' | 'list' | 'cluster' | 'message' | 'draft' | 'detail'
@@ -143,7 +144,7 @@ export function BotAvatarWithPresence({
     )
   }
 
-  const initial = (name.trim().slice(0, 1) || 'H').toUpperCase()
+  const initial = firstGrapheme(name, 'H').toUpperCase()
 
   return (
     <div

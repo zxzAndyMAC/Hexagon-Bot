@@ -8,6 +8,7 @@ import { cva } from "class-variance-authority"
 import { Camera } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { agentSwatch } from "@/colors"
+import { firstGrapheme } from "@/lib/grapheme"
 
 const SIZES = {
   18: "size-[18px] rounded-[5px] text-[10px]",
@@ -76,7 +77,7 @@ function Avatar({
           onLoadingStatusChange={(s) => { if (s === "error") onImageError?.() }}
         />
       )}
-      <AvatarPrimitive.Fallback aria-label={src ? undefined : name}>{name.slice(0, 1) || "?"}</AvatarPrimitive.Fallback>
+      <AvatarPrimitive.Fallback aria-label={src ? undefined : name}>{firstGrapheme(name, "?")}</AvatarPrimitive.Fallback>
     </AvatarPrimitive.Root>
   )
   const body = (

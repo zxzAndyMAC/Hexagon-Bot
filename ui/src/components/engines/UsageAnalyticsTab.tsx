@@ -143,6 +143,11 @@ export function UsageAnalyticsTab() {
                     </Badge>
                   ) : card.state === 'payg' ? (
                     <Badge variant="neutral">{t('quota.paygBadge')}</Badge>
+                  ) : card.state === 'unsupported_local' ? (
+                    <Badge variant="neutral">
+                      <span className="size-1.5 shrink-0 rounded-full bg-green" aria-hidden="true" />
+                      <span className="truncate">{t('engines.stateReady')}</span>
+                    </Badge>
                   ) : (
                     <Badge variant="neutral">
                       <span className="size-1.5 shrink-0 rounded-full ring-1 ring-ink-3" aria-hidden="true" />
@@ -207,6 +212,14 @@ export function UsageAnalyticsTab() {
                         {formatHonestPaygText(card, t)}
                       </span>
                     )}
+                  </div>
+                )}
+
+                {card.state === 'unsupported_local' && (
+                  <div data-quota-unsupported-block className="flex flex-col gap-1.5">
+                    <div className="text-[11.5px] text-ink-3">
+                      {t('quota.cliQueryUnsupportedHint')}
+                    </div>
                   </div>
                 )}
 

@@ -19,16 +19,18 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
+import { GroupTaskCloseGuardDialog } from '@/components/views/GroupTaskCloseGuardDialog'
 import { GroupTaskDetailPane } from './GroupTaskDetailPane'
 
 const UNASSIGNED = '__unassigned__'
 
-type VisualBucketKey = 'in_progress' | 'needs_you' | 'planned' | 'closed'
+type VisualBucketKey = 'in_progress' | 'waiting' | 'needs_you' | 'planned' | 'closed'
 
-const BUCKET_ORDER: VisualBucketKey[] = ['in_progress', 'needs_you', 'planned', 'closed']
+const BUCKET_ORDER: VisualBucketKey[] = ['in_progress', 'waiting', 'needs_you', 'planned', 'closed']
 
 function bucketForStatus(status: GroupTaskStatus): VisualBucketKey {
   if (status === 'in_progress') return 'in_progress'
+  if (status === 'waiting') return 'waiting'
   if (status === 'needs_you') return 'needs_you'
   if (status === 'planned') return 'planned'
   return 'closed'
@@ -49,6 +51,9 @@ function formatElapsed(startedAtMs?: number | null, nowMs?: number): string {
 function StatusMicroDot({ status }: { status: GroupTaskStatus }) {
   if (status === 'in_progress') {
     return <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-accent-strong" />
+  }
+  if (status === 'waiting') {
+    return <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-orange/70 ring-1 ring-orange" />
   }
   if (status === 'needs_you') {
     return <span aria-hidden className="mt-1.5 size-1.5 shrink-0 rounded-full bg-orange" />
@@ -84,6 +89,15 @@ function GroupTasksDrawerContent({
   const activeRuns = useAppStore((s) => s.activeRuns)
   const jumpToActiveRun = useAppStore((s) => s.jumpToActiveRun)
   const stopActiveRun = useAppStore((s) => s.stopActiveRun)
+  const groupTaskCloseGuard = useAppStore((s) => s.groupTaskCloseGuard)
+  const groupTaskForceCloseBusy = useAppStore((s) => s.groupTaskForceCloseBusy)
+  const groupTaskCloseGuardError = useAppStore((s) => s.groupTaskCloseGuardError)
+  const forceCloseGroupTask = useAppStore((s) => s.forceCloseGroupTask)
+  const dismissGroupTaskCloseGuard = useAppStore((s) => s.dismissGroupTaskCloseGuard)
+  const closeGuardForGroup =
+    groupTaskCloseGuard !== null && groupTaskCloseGuard.task.group_id === group.group_id
+      ? groupTaskCloseGuard
+      : null
 
   const drawerRef = useRef<HTMLDivElement | null>(null)
   const [includeClosed, setIncludeClosed] = useState(false)
@@ -113,6 +127,7 @@ function GroupTasksDrawerContent({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
+      if (closeGuardForGroup !== null) return
       if (e.key === 'Escape') {
         if (selectedTaskId) {
           setSelectedTaskId(null)
@@ -122,11 +137,13 @@ function GroupTasksDrawerContent({
       }
     }
     const onPointerDown = (e: PointerEvent) => {
+      if (closeGuardForGroup !== null) return
       const target = e.target as Element | null
       if (!target) return
       if (drawerRef.current?.contains(target)) return
       if (target.closest('[data-group-tasks-trigger]')) return
       if (target.closest('[data-slot="styled-select-menu"], [role="listbox"]')) return
+      if (target.closest('[data-slot="group-task-close-guard-dialog"], [role="dialog"]')) return
       onClose()
     }
     window.addEventListener('keydown', onKeyDown)
@@ -135,7 +152,7 @@ function GroupTasksDrawerContent({
       window.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('pointerdown', onPointerDown)
     }
-  }, [selectedTaskId, onClose])
+  }, [selectedTaskId, onClose, closeGuardForGroup])
 
   const tasks = useMemo(() => {
     const ids = taskIds ?? []
@@ -177,6 +194,7 @@ function GroupTasksDrawerContent({
   const grouped = useMemo(() => {
     const buckets: Record<VisualBucketKey, GroupTask[]> = {
       in_progress: [],
+      waiting: [],
       needs_you: [],
       planned: [],
       closed: [],
@@ -340,6 +358,7 @@ function GroupTasksDrawerContent({
                   options={[
                     { value: 'planned', label: t('group.taskStatus.planned') },
                     { value: 'in_progress', label: t('group.taskStatus.in_progress') },
+                    { value: 'waiting', label: t('group.taskStatus.waiting') },
                     { value: 'needs_you', label: t('group.taskStatus.needs_you') },
                   ]}
                   onValueChange={(val) => setNewStatus(val as GroupTaskStatus)}
@@ -560,6 +579,27 @@ function GroupTasksDrawerContent({
           </div>
         </>
       )}
+
+      <GroupTaskCloseGuardDialog
+        open={closeGuardForGroup !== null}
+        task={closeGuardForGroup?.task ?? null}
+        targetStatus={closeGuardForGroup?.targetStatus ?? 'done'}
+        reasons={closeGuardForGroup?.reasons ?? []}
+        actor="human"
+        busy={groupTaskForceCloseBusy}
+        errorMessage={groupTaskCloseGuardError}
+        onForceClose={(reason, actor) => {
+          if (!closeGuardForGroup) return
+          return forceCloseGroupTask({
+            taskId: closeGuardForGroup.task.task_id,
+            expectedRev: closeGuardForGroup.task.rev,
+            targetStatus: closeGuardForGroup.targetStatus,
+            forceReason: reason,
+            actor,
+          })
+        }}
+        onDismiss={dismissGroupTaskCloseGuard}
+      />
     </div>
   )
 }

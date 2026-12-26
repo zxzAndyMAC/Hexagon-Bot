@@ -15,15 +15,18 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import {
   authStateLabel,
   effectiveDispatchReadiness,
+  executionReadinessNote,
   fmtTime,
   installStateLabel,
   isDriverUnsupported,
+  isUpstreamUnsupported,
   protocolStateLabel,
   quotaBarToneClass,
   readinessBadgeMeta,
   subBadgeMeta,
 } from './enginesHelpers'
 import { HexCliStatusCard } from './HexCliStatusCard'
+import { Tier0CliManifestSection } from './Tier0CliManifestSection'
 
 export function EnginesCatalogTab({
   filteredBackends,
@@ -81,24 +84,31 @@ export function EnginesCatalogTab({
         {filteredBackends.map((b) => {
           const readiness = effectiveDispatchReadiness(b)
           const driverUnsupported = isDriverUnsupported(b)
+          const upstreamUnsupported = isUpstreamUnsupported(b)
+          const execNote = executionReadinessNote(b)
+          const execKind = b.execution_readiness?.kind ?? 'legacy'
           const rMeta = readinessBadgeMeta(b, t)
           const quotaEst = b.quota?.source === 'estimated'
           const avgSpeed = speedByBackend.get(b.backend_id) ?? null
           const diagOpen = Boolean(expandedDiagnostics[b.backend_id])
+          const needsInstall =
+            !driverUnsupported &&
+            (b.execution_readiness?.kind === 'install_required' ||
+              (b.execution_readiness == null && b.ui_status.primary === 'not_installed'))
+          const needsAuth =
+            !driverUnsupported &&
+            (b.execution_readiness?.kind === 'auth_required' ||
+              (b.execution_readiness == null && b.ui_status.primary === 'unauthenticated'))
           const primaryActionLabel = driverUnsupported
             ? t('engines.actionViewDetails')
-            : b.ui_status.primary === 'not_installed'
+            : needsInstall
               ? t('engines.actionInstall')
-              : b.ui_status.primary === 'unauthenticated'
+              : needsAuth
                 ? b.kind === 'direct_llm'
                   ? t('engines.actionBindKey')
                   : t('engines.actionLogin')
                 : t('engines.actionGuide')
-          const primaryActionVariant =
-            !driverUnsupported &&
-            (b.ui_status.primary === 'not_installed' || b.ui_status.primary === 'unauthenticated')
-              ? 'primary'
-              : 'default'
+          const primaryActionVariant = !driverUnsupported && (needsInstall || needsAuth) ? 'primary' : 'default'
 
           return (
             <Card
@@ -106,7 +116,12 @@ export function EnginesCatalogTab({
               data-backend-card={b.backend_id}
               data-primary-state={b.ui_status.primary}
               data-dispatch-readiness={readiness}
-              className="flex flex-col"
+              data-execution-readiness={execKind}
+              data-dispatch-disabled={upstreamUnsupported ? 'true' : undefined}
+              className={[
+                'flex flex-col',
+                upstreamUnsupported ? 'bg-inset opacity-75' : '',
+              ].join(' ')}
             >
               <CardHeader className="flex flex-row items-center justify-between gap-2 pb-2">
                 <div className="flex min-w-0 items-center gap-2.5">
@@ -130,6 +145,21 @@ export function EnginesCatalogTab({
               </CardHeader>
 
               <CardContent className="flex flex-1 flex-col gap-3 pt-0">
+                {execNote && (
+                  <div
+                    data-execution-readiness-note={execNote.kind}
+                    className={[
+                      'rounded-[var(--r-sm)] px-2.5 py-1.5 text-[11.5px] leading-snug ring-1 ring-line-soft',
+                      execNote.kind === 'unsupported_upstream'
+                        ? 'bg-surface text-ink-3'
+                        : execNote.kind === 'experimental'
+                          ? 'bg-inset text-orange-ink'
+                          : 'bg-inset text-ink-2',
+                    ].join(' ')}
+                  >
+                    {execNote.text}
+                  </div>
+                )}
                 {(b.quota?.remaining_percent != null || avgSpeed != null) && (
                   <div className="flex flex-col gap-1.5">
                     <div className="flex items-center justify-between text-[11.5px]">
@@ -260,6 +290,8 @@ export function EnginesCatalogTab({
           )
         })}
       </div>
+
+      <Tier0CliManifestSection />
     </section>
   )
 }

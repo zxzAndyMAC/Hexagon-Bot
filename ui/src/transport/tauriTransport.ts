@@ -47,6 +47,9 @@ import {
   type BackendLoginSession,
   type CliStatusResult,
   type ConfirmBackendUpdateArgs,
+  type ConnectionRecoverySummary,
+  type ConnectionStateChangeHandler,
+  type ConnectionSupervisorState,
   type DesktopAttachmentBatch,
   type DesktopAttachmentsHandler,
   type DesktopFileActionArgs,
@@ -66,6 +69,7 @@ import {
   type NativeDragHoverEvent,
   type NativeDragHoverHandler,
   type PickWorkspaceResult,
+  type RecoverySummaryHandler,
   type RestartDaemonResult,
   type ResyncNotice,
   type ResyncSnapshotHandler,
@@ -78,6 +82,7 @@ import {
   type SubscribeOptions,
   type SystemPermissionKind,
   type SystemPermissionRow,
+  type SystemWakeEventPayload,
   type ThirdPartyNotices,
   type VoiceBargeInInterruptAck,
   type VoiceBargeInInterruptArgs,
@@ -88,6 +93,7 @@ import {
   type WorkspaceBoundEventPayload,
   type WorkspaceBoundHandler,
 } from './client'
+import { ConnectionSupervisor, WAKE_RACE_WINDOW_MS } from './connectionSupervisor'
 import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 import { TauriDesktopBridge } from './tauriDesktopBridge'
 
@@ -104,10 +110,16 @@ export interface TauriBridge {
 }
 
 export interface TauriTransportOptions {
-  /** Delay between `protocol_info` recovery probes after `backend_unavailable` (ms, default 150). */
+  /** Legacy override for tests (`0` disables real timer waits while keeping ConnectionSupervisor FSM active). */
   recoveryPollDelayMs?: number
   /** Maximum `protocol_info` recovery probe attempts before surfacing host error (default 20). */
   maxRecoveryAttempts?: number
+  /** Deterministic monotonic clock injection for unit tests (`ConnectionSupervisor`). */
+  clock?: () => number
+  /** Deterministic RNG injection `[0, 1)` for full-jitter backoff tests. */
+  rng?: () => number
+  /** Bounded `150ms` wake-race window override for unit tests (default `150`). */
+  wakeRaceWindowMs?: number
 }
 
 interface SubHandleState {
@@ -122,6 +134,11 @@ interface SubRecord {
   handlers: StreamHandlers
   lastSeq: SafeU64 | null
   handleState: SubHandleState
+}
+
+interface DetachedSub {
+  record: SubRecord
+  resumeSeq: SafeU64 | null
 }
 
 async function loadDefaultBridge(): Promise<TauriBridge> {
@@ -225,35 +242,68 @@ export class TauriTransport implements HexClient {
   private unlistenFn: TauriUnlistenFn | null = null
   private workspaceBoundListenerPromise: Promise<TauriUnlistenFn> | null = null
   private workspaceBoundUnlistenFn: TauriUnlistenFn | null = null
+  private systemWakeListenerPromise: Promise<TauriUnlistenFn> | null = null
+  private systemWakeUnlistenFn: TauriUnlistenFn | null = null
   private reqCounter = 0
   private subCounter = 0
   private subscriptions = new Map<SubscriptionId, SubRecord>()
   private retiredSubscriptionIds = new Set<SubscriptionId>()
   private uiCommandRequestIds = new Set<string>()
+  private inFlightCommandIds = new Set<string>()
   private daemonInstanceEpoch: SafeU64 | null = null
   private resyncHandler: ResyncSnapshotHandler | null = null
+  private connectionStateHandler: ConnectionStateChangeHandler | null = null
+  private recoverySummaryHandler: RecoverySummaryHandler | null = null
   private hostErrorHandler: HostErrorHandler | null = null
   private hostCommandAckHandler: HostCommandAckHandler | null = null
   private workspaceBoundHandler: WorkspaceBoundHandler | null = null
   private disposed = false
   private inRecovery = false
+  private wakeRaceActive = false
   private resyncChain: Promise<void> = Promise.resolve()
-  private recoveryQueue: SubRecord[] = []
+  private recoveryQueue: DetachedSub[] = []
   private recoveryScheduled = false
   private recoveryReason = ''
-  private readonly recoveryPollDelayMs: number
+  private disconnectedAtMs: number | null = null
+  private disconnectHadUnconfirmedWrites = false
+  private disconnectUnconfirmedWriteCount = 0
+  private lastWakeEpoch: number | null = null
+  private backoffTimer: ReturnType<typeof setTimeout> | null = null
+  private backoffWakeResolve: (() => void) | null = null
+  private readonly clock: () => number
+  private readonly supervisor: ConnectionSupervisor
+  private readonly recoveryPollDelayMs: number | undefined
   private readonly maxRecoveryAttempts: number
+  private readonly wakeRaceWindowMs: number
   private readonly desktop: TauriDesktopBridge
 
   constructor(bridge?: TauriBridge, options: TauriTransportOptions = {}) {
     this.injectedBridge = bridge
-    this.recoveryPollDelayMs = options.recoveryPollDelayMs ?? 150
+    this.clock = options.clock ?? (() => Date.now())
+    this.supervisor = new ConnectionSupervisor(null, {
+      clock: this.clock,
+      rng: options.rng,
+    })
+    this.recoveryPollDelayMs = options.recoveryPollDelayMs
     this.maxRecoveryAttempts = options.maxRecoveryAttempts ?? 20
+    this.wakeRaceWindowMs = options.wakeRaceWindowMs ?? WAKE_RACE_WINDOW_MS
     this.desktop = new TauriDesktopBridge(() => this.getBridge())
   }
 
   setResyncHandler(handler: ResyncSnapshotHandler | null): void {
     this.resyncHandler = handler
+  }
+
+  setConnectionStateHandler(handler: ConnectionStateChangeHandler | null): void {
+    this.connectionStateHandler = handler
+  }
+
+  setRecoverySummaryHandler(handler: RecoverySummaryHandler | null): void {
+    this.recoverySummaryHandler = handler
+  }
+
+  getConnectionSupervisorState(): ConnectionSupervisorState {
+    return this.supervisor.state()
   }
 
   setHostErrorHandler(handler: HostErrorHandler | null): void {
@@ -281,13 +331,14 @@ export class TauriTransport implements HexClient {
   }
 
   /**
-   * Ensures core server/workspace listeners AND Wave 3.2A desktop listeners (`hex://navigate`,
+   * Ensures core server/workspace/system-wake listeners AND Wave 3.2A desktop listeners (`hex://navigate`,
    * `hex://attachments`, `hex://media-batch-started`) are registered FIRST, then invokes `hex_events_ready({})`.
    */
   async ensureListenerReady(): Promise<void> {
     await Promise.all([
       this.ensureServerFrameListener(),
       this.ensureWorkspaceBoundListener(),
+      this.ensureSystemWakeListener(),
       this.desktop.ensureDesktopListenersAndReady(),
     ])
   }
@@ -373,6 +424,303 @@ export class TauriTransport implements HexClient {
     }
   }
 
+  /** P1-6A (`INV-P1BC-12`): Listens for macOS `NSWorkspaceDidWakeNotification` bridged on `hex://system-wake`. */
+  private async ensureSystemWakeListener(): Promise<void> {
+    if (this.systemWakeUnlistenFn) return
+    if (!this.systemWakeListenerPromise) {
+      this.systemWakeListenerPromise = (async () => {
+        const bridge = await this.getBridge()
+        const unlisten = await bridge.listen<SystemWakeEventPayload>('hex://system-wake', (ev) => {
+          if (this.disposed) return
+          const payload = ev?.payload as Partial<SystemWakeEventPayload> | null | undefined
+          if (payload && typeof payload.wake_epoch === 'number') {
+            this.handleSystemWake({ wake_epoch: payload.wake_epoch })
+          }
+        })
+        this.systemWakeUnlistenFn = unlisten
+        return unlisten
+      })()
+    }
+    try {
+      await this.systemWakeListenerPromise
+    } catch (err) {
+      this.systemWakeListenerPromise = null
+      throw err
+    }
+  }
+
+  private emitConnectionState(): void {
+    if (this.disposed) return
+    this.connectionStateHandler?.(this.supervisor.state())
+  }
+
+  private recordDisconnectTracking(): void {
+    if (this.disconnectedAtMs === null) {
+      this.disconnectedAtMs = this.clock()
+    }
+    if (this.inFlightCommandIds.size > 0) {
+      this.disconnectHadUnconfirmedWrites = true
+      this.disconnectUnconfirmedWriteCount = Math.max(
+        this.disconnectUnconfirmedWriteCount,
+        this.inFlightCommandIds.size,
+      )
+    }
+  }
+
+  private consumeDisconnectTracking(): {
+    downtimeMs: number
+    hadUnconfirmedWriteInFlight: boolean
+    unconfirmedWriteCount: number
+    wakeEpoch: number | null
+  } {
+    const now = this.clock()
+    const downtimeMs = this.disconnectedAtMs !== null ? Math.max(0, now - this.disconnectedAtMs) : 0
+    const hadUnconfirmedWriteInFlight =
+      this.disconnectHadUnconfirmedWrites || this.inFlightCommandIds.size > 0
+    const unconfirmedWriteCount = Math.max(
+      this.disconnectUnconfirmedWriteCount,
+      this.inFlightCommandIds.size,
+    )
+    const wakeEpoch = this.lastWakeEpoch
+    this.disconnectedAtMs = null
+    this.disconnectHadUnconfirmedWrites = false
+    this.disconnectUnconfirmedWriteCount = 0
+    return { downtimeMs, hadUnconfirmedWriteInFlight, unconfirmedWriteCount, wakeEpoch }
+  }
+
+  private interruptBackoffWait(): void {
+    if (this.backoffTimer !== null) {
+      clearTimeout(this.backoffTimer)
+      this.backoffTimer = null
+    }
+    const resolve = this.backoffWakeResolve
+    this.backoffWakeResolve = null
+    resolve?.()
+  }
+
+  private waitBackoffOrWake(delayMs: number): Promise<void> {
+    if (delayMs <= 0 || this.disposed) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        if (this.backoffTimer !== null) {
+          clearTimeout(this.backoffTimer)
+          this.backoffTimer = null
+        }
+        if (this.backoffWakeResolve === done) {
+          this.backoffWakeResolve = null
+        }
+        resolve()
+      }
+      this.backoffWakeResolve = done
+      this.backoffTimer = setTimeout(done, delayMs)
+    })
+  }
+
+  private async probeProtocolInfo(): Promise<SafeU64> {
+    const res = await this.query({ op: 'protocol_info' })
+    if (res.op !== 'protocol_info') {
+      throw new ProtocolErrorException({
+        code: 'invalid_frame',
+        message: `Expected protocol_info, received ${res.op}`,
+        retryable: true,
+        recovery_action: { kind: 'retry' },
+      })
+    }
+    return assertSafeU64(res.info.daemon_instance_epoch, 'daemon_instance_epoch')
+  }
+
+  private async raceWakeProbe(): Promise<{ epoch: SafeU64 | null; lastErr: unknown }> {
+    let lastErr: unknown = null
+    const windowMs = this.recoveryPollDelayMs === 0 ? 0 : this.wakeRaceWindowMs
+    const firstAttempt = this.probeProtocolInfo()
+      .then((epoch) => ({ ok: true as const, epoch }))
+      .catch((err) => {
+        lastErr = err
+        return { ok: false as const, epoch: null }
+      })
+
+    if (windowMs <= 0) {
+      const res = await firstAttempt
+      return { epoch: res.epoch, lastErr }
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    const timedOut = Symbol('wake_race_timeout')
+    const winner = await Promise.race([
+      firstAttempt,
+      new Promise<typeof timedOut>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(timedOut), windowMs)
+      }),
+    ])
+    if (timeoutHandle !== null) {
+      clearTimeout(timeoutHandle)
+    }
+    if (winner !== timedOut && winner.ok) {
+      return { epoch: winner.epoch, lastErr: null }
+    }
+    if (this.disposed) return { epoch: null, lastErr }
+
+    // First probe either failed or exceeded the 150ms wake-race window; perform one fresh dial.
+    try {
+      const freshEpoch = await this.probeProtocolInfo()
+      return { epoch: freshEpoch, lastErr: null }
+    } catch (err) {
+      return { epoch: null, lastErr: err ?? lastErr }
+    }
+  }
+
+  /**
+   * Handles a `hex://system-wake` notification.
+   * Strictly higher `wake_epoch` resets backoff and enters `wake_racing` (`150ms` window),
+   * coalescing concurrent triggers single-flight and NEVER replaying in-flight writes.
+   */
+  handleSystemWake(payload: SystemWakeEventPayload): void {
+    if (this.disposed) return
+    const wakeEpoch = payload.wake_epoch
+    if (!this.supervisor.wake(wakeEpoch, this.clock())) {
+      return
+    }
+    this.lastWakeEpoch = wakeEpoch
+    this.emitConnectionState()
+    this.recordDisconnectTracking()
+    this.interruptBackoffWait()
+
+    // Single-flight coalescing: if recovery or another wake race is already active, do not spawn a storm.
+    if (this.inRecovery || this.recoveryScheduled || this.wakeRaceActive) {
+      return
+    }
+
+    this.wakeRaceActive = true
+    this.resyncChain = this.resyncChain.then(async () => {
+      try {
+        await this.runWakeRace(wakeEpoch)
+      } finally {
+        this.wakeRaceActive = false
+      }
+    })
+  }
+
+  private async runWakeRace(wakeEpoch: number): Promise<void> {
+    if (this.disposed) return
+    const ticket = this.supervisor.beginAttempt(this.clock())
+    if (!ticket) return
+
+    this.inRecovery = true
+    let enterBackoffLoop = false
+    try {
+      const { epoch: probedEpoch } = await this.raceWakeProbe()
+      if (this.disposed) return
+
+      const action = this.supervisor.finish(ticket, probedEpoch, this.clock())
+      this.emitConnectionState()
+
+      if (probedEpoch !== null && action !== 'retry') {
+        const tracking = this.consumeDisconnectTracking()
+        const previousEpoch = this.daemonInstanceEpoch
+        this.daemonInstanceEpoch = probedEpoch
+
+        if (previousEpoch !== null && probedEpoch !== previousEpoch) {
+          const staleSubs: DetachedSub[] = this.recoveryQueue.splice(0)
+          for (const sub of this.subscriptions.values()) {
+            this.retiredSubscriptionIds.add(sub.id)
+            sub.lastSeq = null
+            staleSubs.push({ record: sub, resumeSeq: null })
+          }
+          this.subscriptions.clear()
+
+          const notice: ResyncNotice = {
+            trigger: 'daemon_instance_epoch_changed',
+            subscriptionId: staleSubs[0]?.record.id ?? null,
+            reason: `daemon_instance_epoch changed across system wake (${previousEpoch} -> ${probedEpoch})`,
+            currentHeadSeq: null,
+            previousEpoch,
+            daemonInstanceEpoch: probedEpoch,
+            resumedFromLastSeq: false,
+            downtimeMs: tracking.downtimeMs,
+            wakeEpoch,
+            hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+            unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+          }
+          this.emitRecoverySummary({
+            trigger: 'system_wake',
+            resumedFromLastSeq: false,
+            previousEpoch,
+            daemonInstanceEpoch: probedEpoch,
+            downtimeMs: tracking.downtimeMs,
+            wakeEpoch,
+            hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+            unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+            recoveredAtMs: this.clock(),
+          })
+          try {
+            await this.resyncHandler?.(notice)
+          } catch (err) {
+            this.hostErrorHandler?.(normalizeProtocolError(err), null)
+          }
+          if (!this.disposed && staleSubs.length > 0) {
+            await this.resubscribeBatch(staleSubs, notice, false)
+          }
+          return
+        }
+
+        // Same daemon epoch across wake: resume any detached subs by exact lastSeq (zero dropped frames).
+        if (this.recoveryQueue.length > 0) {
+          const detached = this.recoveryQueue.splice(0)
+          const resumeNotice: ResyncNotice = {
+            trigger: 'system_wake',
+            subscriptionId: detached[0]?.record.id ?? null,
+            reason: `system_wake resumed on same epoch ${probedEpoch}`,
+            currentHeadSeq: null,
+            previousEpoch,
+            daemonInstanceEpoch: probedEpoch,
+            resumedFromLastSeq: true,
+            downtimeMs: tracking.downtimeMs,
+            wakeEpoch,
+            hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+            unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+          }
+          await this.resubscribeBatch(detached, resumeNotice, true)
+        }
+        if (tracking.hadUnconfirmedWriteInFlight) {
+          this.emitRecoverySummary({
+            trigger: 'system_wake',
+            resumedFromLastSeq: true,
+            previousEpoch,
+            daemonInstanceEpoch: probedEpoch,
+            downtimeMs: tracking.downtimeMs,
+            wakeEpoch,
+            hadUnconfirmedWriteInFlight: true,
+            unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+            recoveredAtMs: this.clock(),
+          })
+        }
+        return
+      }
+
+      // Wake probe failed: detach active streams preserving their exact lastSeq and enter backoff loop.
+      for (const sub of this.subscriptions.values()) {
+        const savedSeq = sub.lastSeq
+        this.retiredSubscriptionIds.add(sub.id)
+        sub.lastSeq = null
+        this.recoveryQueue.push({ record: sub, resumeSeq: savedSeq })
+      }
+      this.subscriptions.clear()
+      this.recoveryReason = 'System wake probe failed'
+      enterBackoffLoop = this.recoveryQueue.length > 0
+    } finally {
+      this.inRecovery = false
+    }
+
+    if (enterBackoffLoop && !this.disposed) {
+      await this.runBackendRecovery()
+    }
+  }
+
+  private emitRecoverySummary(summary: ConnectionRecoverySummary): void {
+    if (this.disposed) return
+    this.recoverySummaryHandler?.(summary)
+  }
+
   private handleServerFrame(frame: unknown): void {
     if (this.disposed || !isServerFrame(frame)) return
 
@@ -386,9 +734,13 @@ export class TauriTransport implements HexClient {
 
       if (this.daemonInstanceEpoch === null) {
         this.daemonInstanceEpoch = epoch
+        this.supervisor.setConnectedEpoch(epoch)
       } else if (epoch !== this.daemonInstanceEpoch) {
         const previousEpoch = this.daemonInstanceEpoch
         this.daemonInstanceEpoch = epoch
+        this.supervisor.setConnectedEpoch(epoch)
+        const hadWrites = this.inFlightCommandIds.size > 0
+        const writeCount = this.inFlightCommandIds.size
         this.triggerResync({
           trigger: 'daemon_instance_epoch_changed',
           subscriptionId: frame.subscription_id,
@@ -396,6 +748,11 @@ export class TauriTransport implements HexClient {
           currentHeadSeq: null,
           previousEpoch,
           daemonInstanceEpoch: epoch,
+          resumedFromLastSeq: false,
+          downtimeMs: 0,
+          wakeEpoch: this.lastWakeEpoch,
+          hadUnconfirmedWriteInFlight: hadWrites,
+          unconfirmedWriteCount: writeCount,
         })
         return
       }
@@ -426,9 +783,11 @@ export class TauriTransport implements HexClient {
       const epoch = assertSafeU64(frame.daemon_instance_epoch, 'daemon_instance_epoch')
       if (this.daemonInstanceEpoch === null) {
         this.daemonInstanceEpoch = epoch
+        this.supervisor.setConnectedEpoch(epoch)
       } else if (epoch !== this.daemonInstanceEpoch) {
         const previousEpoch = this.daemonInstanceEpoch
         this.daemonInstanceEpoch = epoch
+        this.supervisor.setConnectedEpoch(epoch)
         if (this.subscriptions.size > 0) {
           this.triggerResync({
             trigger: 'daemon_instance_epoch_changed',
@@ -437,6 +796,11 @@ export class TauriTransport implements HexClient {
             currentHeadSeq: null,
             previousEpoch,
             daemonInstanceEpoch: epoch,
+            resumedFromLastSeq: false,
+            downtimeMs: 0,
+            wakeEpoch: this.lastWakeEpoch,
+            hadUnconfirmedWriteInFlight: this.inFlightCommandIds.size > 0,
+            unconfirmedWriteCount: this.inFlightCommandIds.size,
           })
         }
       }
@@ -449,13 +813,18 @@ export class TauriTransport implements HexClient {
         const record = this.subscriptions.get(frame.subscription_id)
         if (!record) return
 
-        // Local disconnect / daemon invalidation: immediately detach old subscription & enter recovery.
+        // Local disconnect / daemon invalidation: immediately detach old subscription & enter supervisor recovery.
         if (frame.error.code === 'backend_unavailable') {
+          const savedLastSeq = record.lastSeq
           this.subscriptions.delete(frame.subscription_id)
           this.retiredSubscriptionIds.add(frame.subscription_id)
           record.lastSeq = null
-          this.recoveryQueue.push(record)
+          this.recoveryQueue.push({ record, resumeSeq: savedLastSeq })
           this.recoveryReason = frame.error.message
+          this.recordDisconnectTracking()
+          if (this.supervisor.disconnected(this.clock())) {
+            this.emitConnectionState()
+          }
           this.scheduleBackendRecovery()
           return
         }
@@ -487,19 +856,35 @@ export class TauriTransport implements HexClient {
    * Step 3 (async): allocate brand-new unique subscription_ids and resubscribe via `hex_stream_subscribe`.
    */
   private triggerResync(notice: ResyncNotice): void {
-    const previousSubs = [...this.subscriptions.values()]
-    for (const sub of previousSubs) {
+    const previousSubs: DetachedSub[] = [...this.subscriptions.values()].map((sub) => {
       this.retiredSubscriptionIds.add(sub.id)
       sub.lastSeq = null
-    }
+      return { record: sub, resumeSeq: null }
+    })
     this.subscriptions.clear()
+
+    if (notice.trigger === 'daemon_instance_epoch_changed') {
+      this.emitRecoverySummary({
+        trigger: 'daemon_instance_epoch_changed',
+        resumedFromLastSeq: false,
+        previousEpoch: notice.previousEpoch,
+        daemonInstanceEpoch: notice.daemonInstanceEpoch,
+        downtimeMs: notice.downtimeMs ?? 0,
+        wakeEpoch: notice.wakeEpoch ?? null,
+        hadUnconfirmedWriteInFlight: Boolean(notice.hadUnconfirmedWriteInFlight),
+        unconfirmedWriteCount: notice.unconfirmedWriteCount ?? 0,
+        recoveredAtMs: this.clock(),
+      })
+    }
 
     this.resyncChain = this.resyncChain.then(async () => {
       if (this.disposed) return
       const bridge = await this.getBridge().catch(() => null)
       if (bridge && previousSubs.length > 0) {
         await Promise.allSettled(
-          previousSubs.map((sub) => bridge.invoke<void>('hex_stream_unsubscribe', { subscriptionId: sub.id })),
+          previousSubs.map((item) =>
+            bridge.invoke<void>('hex_stream_unsubscribe', { subscriptionId: item.record.id }),
+          ),
         )
       }
 
@@ -514,11 +899,11 @@ export class TauriTransport implements HexClient {
       }
 
       if (this.disposed) return
-      await this.resubscribeBatch(previousSubs, notice)
+      await this.resubscribeBatch(previousSubs, notice, false)
     })
   }
 
-  /** Coalesces per-subscription `backend_unavailable` disconnects and recovers after `protocol_info` succeeds. */
+  /** Coalesces per-subscription `backend_unavailable` disconnects and recovers via `ConnectionSupervisor`. */
   private scheduleBackendRecovery(): void {
     if (this.recoveryScheduled || this.disposed) return
     this.recoveryScheduled = true
@@ -543,25 +928,70 @@ export class TauriTransport implements HexClient {
     try {
       let recoveredEpoch: SafeU64 | null = null
       let lastProbeErr: unknown = null
+      let observedWakeEpoch = this.supervisor.wakeEpoch()
+
+      if (this.supervisor.state().kind === 'connected') {
+        this.supervisor.disconnected(this.clock())
+        this.emitConnectionState()
+      }
 
       for (let attempt = 0; attempt < this.maxRecoveryAttempts; attempt += 1) {
         if (this.disposed) return
-        try {
-          const res = await this.query({ op: 'protocol_info' })
-          if (res.op === 'protocol_info') {
-            recoveredEpoch = assertSafeU64(res.info.daemon_instance_epoch, 'daemon_instance_epoch')
-            break
+
+        // Reset attempt budget if a strictly newer system wake interrupted backoff.
+        const currentWakeEpoch = this.supervisor.wakeEpoch()
+        if (currentWakeEpoch > observedWakeEpoch) {
+          observedWakeEpoch = currentWakeEpoch
+          attempt = 0
+        }
+
+        const supState = this.supervisor.state()
+        if (supState.kind === 'stopped') return
+
+        if (supState.kind === 'backoff_wait' && attempt > 0) {
+          const waitMs =
+            this.recoveryPollDelayMs === 0
+              ? 0
+              : Math.max(0, supState.next_delay_ms)
+          if (waitMs > 0) {
+            await this.waitBackoffOrWake(waitMs)
+            if (this.disposed) return
           }
+        }
+
+        const nowForAttempt =
+          this.recoveryPollDelayMs === 0 || attempt === 0
+            ? Math.max(this.clock(), this.supervisor.dueMs())
+            : Math.max(this.clock(), this.supervisor.dueMs())
+        const ticket = this.supervisor.beginAttempt(nowForAttempt)
+        if (!ticket) {
+          continue
+        }
+
+        const isWakeRacing = this.supervisor.state().kind === 'wake_racing'
+        try {
+          const epoch = isWakeRacing
+            ? await this.raceWakeProbe().then((r) => {
+                if (r.epoch === null) throw r.lastErr ?? new Error('Wake race probe failed')
+                return r.epoch
+              })
+            : await this.probeProtocolInfo()
+          if (this.disposed) return
+          this.supervisor.finish(ticket, epoch, this.clock())
+          this.emitConnectionState()
+          recoveredEpoch = epoch
+          break
         } catch (err) {
           lastProbeErr = err
-          if (attempt + 1 < this.maxRecoveryAttempts && this.recoveryPollDelayMs > 0) {
-            await new Promise((r) => setTimeout(r, this.recoveryPollDelayMs))
-          }
+          if (this.disposed) return
+          this.supervisor.finish(ticket, null, this.clock())
+          this.emitConnectionState()
         }
       }
 
       if (this.disposed) return
       if (recoveredEpoch === null) {
+        this.consumeDisconnectTracking()
         this.hostErrorHandler?.(
           normalizeProtocolError(
             lastProbeErr ?? {
@@ -581,26 +1011,82 @@ export class TauriTransport implements HexClient {
         detached.push(...this.recoveryQueue.splice(0))
       }
 
+      const tracking = this.consumeDisconnectTracking()
       const previousEpoch = this.daemonInstanceEpoch
       this.daemonInstanceEpoch = recoveredEpoch
 
-      // If daemon epoch changed, also invalidate any remaining active subscriptions from the old epoch.
+      // Same daemon_instance_epoch: resume active streams directly from each subscription's exact lastSeq.
+      if (previousEpoch !== null && recoveredEpoch === previousEpoch) {
+        const resumeNotice: ResyncNotice = {
+          trigger: 'backend_unavailable',
+          subscriptionId: detached[0]?.record.id ?? null,
+          reason: this.recoveryReason || 'backend_unavailable',
+          currentHeadSeq: null,
+          previousEpoch,
+          daemonInstanceEpoch: recoveredEpoch,
+          resumedFromLastSeq: true,
+          downtimeMs: tracking.downtimeMs,
+          wakeEpoch: tracking.wakeEpoch,
+          hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+          unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+        }
+        if (tracking.hadUnconfirmedWriteInFlight) {
+          this.emitRecoverySummary({
+            trigger: 'backend_unavailable',
+            resumedFromLastSeq: true,
+            previousEpoch,
+            daemonInstanceEpoch: recoveredEpoch,
+            downtimeMs: tracking.downtimeMs,
+            wakeEpoch: tracking.wakeEpoch,
+            hadUnconfirmedWriteInFlight: true,
+            unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+            recoveredAtMs: this.clock(),
+          })
+        }
+        await this.resubscribeBatch(detached, resumeNotice, true)
+        return
+      }
+
+      // Changed (or previously unknown) daemon_instance_epoch: invalidate remaining old-epoch subs,
+      // emit cross-disconnect recovery summary, run full ResyncSnapshot, and resubscribe fresh.
       if (previousEpoch !== null && recoveredEpoch !== previousEpoch && this.subscriptions.size > 0) {
         for (const stale of this.subscriptions.values()) {
           this.retiredSubscriptionIds.add(stale.id)
           stale.lastSeq = null
-          detached.push(stale)
+          detached.push({ record: stale, resumeSeq: null })
         }
         this.subscriptions.clear()
       }
 
       const notice: ResyncNotice = {
         trigger: 'backend_unavailable',
-        subscriptionId: detached[0]?.id ?? null,
+        subscriptionId: detached[0]?.record.id ?? null,
         reason: this.recoveryReason || 'backend_unavailable',
         currentHeadSeq: null,
         previousEpoch,
         daemonInstanceEpoch: recoveredEpoch,
+        resumedFromLastSeq: false,
+        downtimeMs: tracking.downtimeMs,
+        wakeEpoch: tracking.wakeEpoch,
+        hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+        unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+      }
+
+      if (
+        (previousEpoch !== null && recoveredEpoch !== previousEpoch) ||
+        tracking.hadUnconfirmedWriteInFlight
+      ) {
+        this.emitRecoverySummary({
+          trigger: 'backend_unavailable',
+          resumedFromLastSeq: false,
+          previousEpoch,
+          daemonInstanceEpoch: recoveredEpoch,
+          downtimeMs: tracking.downtimeMs,
+          wakeEpoch: tracking.wakeEpoch,
+          hadUnconfirmedWriteInFlight: tracking.hadUnconfirmedWriteInFlight,
+          unconfirmedWriteCount: tracking.unconfirmedWriteCount,
+          recoveredAtMs: this.clock(),
+        })
       }
 
       try {
@@ -610,29 +1096,37 @@ export class TauriTransport implements HexClient {
       }
 
       if (this.disposed) return
-      await this.resubscribeBatch(detached, notice)
+      await this.resubscribeBatch(detached, notice, false)
     } finally {
       this.inRecovery = false
     }
   }
 
-  private async resubscribeBatch(previousSubs: SubRecord[], notice: ResyncNotice): Promise<void> {
+  private async resubscribeBatch(
+    previousSubs: DetachedSub[],
+    notice: ResyncNotice,
+    preserveLastSeq: boolean,
+  ): Promise<void> {
     if (previousSubs.length === 0 || this.disposed) return
     await this.ensureServerFrameListener()
     const bridge = await this.getBridge()
 
-    for (const prev of previousSubs) {
+    for (const item of previousSubs) {
+      const prev = item.record
       if (this.disposed || prev.handleState.disposed) continue
 
       const nextId = this.nextSubscriptionId(prev.topic)
       // Same-instance ResyncRequired resumes ONLY the triggering subscription from `current_head_seq`.
-      // Epoch change or backend_unavailable recovery MUST always pass `sinceSeq: null` (omitted).
+      // Same-epoch reconnect resumes every subscription from its exact `resumeSeq` (`lastSeq`).
+      // Epoch change or unknown-epoch recovery MUST omit `sinceSeq` (`undefined`).
       const sinceSeq =
         notice.trigger === 'resync_required' &&
         notice.subscriptionId === prev.id &&
         notice.currentHeadSeq !== null
           ? assertSafeU64(notice.currentHeadSeq, 'current_head_seq')
-          : undefined
+          : preserveLastSeq && item.resumeSeq !== null
+            ? assertSafeU64(item.resumeSeq, 'last_seq')
+            : undefined
 
       const freshRecord: SubRecord = {
         id: nextId,
@@ -699,9 +1193,11 @@ export class TauriTransport implements HexClient {
         const epoch = assertSafeU64(res.result.info.daemon_instance_epoch, 'daemon_instance_epoch')
         if (this.daemonInstanceEpoch === null) {
           this.daemonInstanceEpoch = epoch
+          this.supervisor.setConnectedEpoch(epoch)
         } else if (epoch !== this.daemonInstanceEpoch) {
           const previousEpoch = this.daemonInstanceEpoch
           this.daemonInstanceEpoch = epoch
+          this.supervisor.setConnectedEpoch(epoch)
           if (this.subscriptions.size > 0) {
             this.triggerResync({
               trigger: 'daemon_instance_epoch_changed',
@@ -710,6 +1206,11 @@ export class TauriTransport implements HexClient {
               currentHeadSeq: null,
               previousEpoch,
               daemonInstanceEpoch: epoch,
+              resumedFromLastSeq: false,
+              downtimeMs: 0,
+              wakeEpoch: this.lastWakeEpoch,
+              hadUnconfirmedWriteInFlight: this.inFlightCommandIds.size > 0,
+              unconfirmedWriteCount: this.inFlightCommandIds.size,
             })
           }
         }
@@ -813,11 +1314,15 @@ export class TauriTransport implements HexClient {
     this.trackUiRequestId(requestId)
     const frame = createCommandFrame(requestId, sanitizedReq)
     validateAdeP0Frame(frame)
+    // Track active write commands strictly for unknown-outcome surfacing; NEVER replay across reconnect!
+    this.inFlightCommandIds.add(requestId)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_command', { frame })
       return this.unwrapCommandAck(res, 'hex_command')
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
+    } finally {
+      this.inFlightCommandIds.delete(requestId)
     }
   }
 
@@ -843,11 +1348,14 @@ export class TauriTransport implements HexClient {
     this.trackUiRequestId(requestId)
     const frame = createCommandFrame(requestId, sanitizedReq)
     validateAdeP0Frame(frame)
+    this.inFlightCommandIds.add(requestId)
     try {
       const res = await bridge.invoke<ServerFrame>('hex_native_command', { frame })
       return this.unwrapCommandAck(res, 'hex_native_command')
     } catch (err) {
       throw new ProtocolErrorException(normalizeProtocolError(err))
+    } finally {
+      this.inFlightCommandIds.delete(requestId)
     }
   }
 
@@ -1205,7 +1713,12 @@ export class TauriTransport implements HexClient {
 
   async dispose(): Promise<void> {
     this.disposed = true
+    this.supervisor.stop()
+    this.interruptBackoffWait()
     this.recoveryQueue = []
+    this.inFlightCommandIds.clear()
+    this.connectionStateHandler = null
+    this.recoverySummaryHandler = null
     const ids = [...this.subscriptions.keys()]
     for (const id of ids) {
       const rec = this.subscriptions.get(id)
@@ -1229,6 +1742,11 @@ export class TauriTransport implements HexClient {
       this.workspaceBoundUnlistenFn = null
     }
     this.workspaceBoundListenerPromise = null
+    if (this.systemWakeUnlistenFn) {
+      this.systemWakeUnlistenFn()
+      this.systemWakeUnlistenFn = null
+    }
+    this.systemWakeListenerPromise = null
     this.desktop.dispose()
   }
 }

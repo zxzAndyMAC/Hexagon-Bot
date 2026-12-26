@@ -21,7 +21,9 @@ import {
   assertCommandChannelAllowed,
   hasForgedHostReceipt,
   normalizeCommandForWire,
+  shouldRouteUpdateGroupTaskNative,
   shouldRouteUpsertExternalMcpNative,
+  shouldRouteUpsertUserHookNative,
 } from './transport/nativeCommandRouting'
 import { TooltipProvider } from './components/ui/tooltip'
 import { ExternalMcpSection } from './components/settings/ExternalMcpSection'
@@ -1799,5 +1801,206 @@ describe('P1-B R2 Root-Cause Closure Regressions (B1–B7 & N1–N5)', () => {
     expect(nativeSpy).toHaveBeenCalledTimes(2)
     expect(beginSpy).toHaveBeenCalledTimes(2)
     expect(endSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('P1B-UI-SYNC: routes approve_workspace_hook_config, enabled upsert_user_hook, and force-close update_group_task via nativeCommand with paired prompts and forged-receipt rejection', async () => {
+    const demo = await setupDemoStore()
+    await act(async () => {
+      await useAppStore.getState().refreshUserHooks(null)
+    })
+
+    const beginSpy = vi.fn()
+    const endSpy = vi.fn()
+    const origBegin = useAppStore.getState().beginNativePrompt
+    const origEnd = useAppStore.getState().endNativePrompt
+    useAppStore.setState({
+      beginNativePrompt: () => {
+        beginSpy()
+        origBegin()
+      },
+      endNativePrompt: () => {
+        endSpy()
+        origEnd()
+      },
+    })
+
+    const cmdSpy = vi.spyOn(demo, 'command')
+    const nativeSpy = vi.spyOn(demo, 'nativeCommand')
+
+    // 1) approve_workspace_hook_config -> ALWAYS nativeCommand + paired begin/endNativePrompt (success & rejection)
+    const hookApproval = useAppStore.getState().hookWorkspaceApprovals[0]!
+    const approved = await act(async () =>
+      useAppStore
+        .getState()
+        .approveWorkspaceHookConfig(
+          hookApproval.workspace_scope_id,
+          hookApproval.rel_path,
+          hookApproval.sha256,
+        ),
+    )
+    expect(approved?.status).toBe('approved')
+    expect(nativeSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        op: 'approve_workspace_hook_config',
+        host_approval_receipt_id: null,
+      }),
+    )
+    expect(cmdSpy).not.toHaveBeenCalledWith(
+      expect.objectContaining({ op: 'approve_workspace_hook_config' }),
+    )
+    expect(beginSpy).toHaveBeenCalledTimes(1)
+    expect(endSpy).toHaveBeenCalledTimes(1)
+
+    nativeSpy.mockRejectedValueOnce({
+      code: 'user_cancelled',
+      message: 'User cancelled workspace hook approval',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    const cancelledHookApproval = await act(async () =>
+      useAppStore
+        .getState()
+        .approveWorkspaceHookConfig(
+          hookApproval.workspace_scope_id,
+          hookApproval.rel_path,
+          hookApproval.sha256,
+        ),
+    )
+    expect(cancelledHookApproval).toBeNull()
+    expect(beginSpy).toHaveBeenCalledTimes(2)
+    expect(endSpy).toHaveBeenCalledTimes(2)
+
+    // 2) upsert_user_hook -> enabled uses nativeCommand + paired prompts; disabled uses command (0 native prompts)
+    const enabledHookSpec = {
+      hook_id: 'hook-p1b-sync-enabled',
+      scope: { kind: 'user_global' as const },
+      event: 'pre_tool_use' as const,
+      tool_matcher_glob: 'bash*',
+      path_matcher_glob: null,
+      command: '/usr/local/bin/check',
+      args: [],
+      timeout_ms: 4000,
+      on_failure: 'fail_closed' as const,
+      run_async: false,
+      enabled: true,
+    }
+    expect(shouldRouteUpsertUserHookNative(enabledHookSpec)).toBe(true)
+    const savedEnabledHook = await act(async () =>
+      useAppStore.getState().upsertUserHook(enabledHookSpec),
+    )
+    expect(savedEnabledHook?.enabled).toBe(true)
+    expect(beginSpy).toHaveBeenCalledTimes(3)
+    expect(endSpy).toHaveBeenCalledTimes(3)
+
+    nativeSpy.mockRejectedValueOnce({
+      code: 'user_cancelled',
+      message: 'User cancelled hook enable',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    const cancelledEnabledHook = await act(async () =>
+      useAppStore.getState().upsertUserHook({ ...enabledHookSpec, hook_id: 'hook-p1b-sync-cancel' }),
+    )
+    expect(cancelledEnabledHook).toBeNull()
+    expect(beginSpy).toHaveBeenCalledTimes(4)
+    expect(endSpy).toHaveBeenCalledTimes(4)
+
+    const disabledHookSpec = { ...enabledHookSpec, enabled: false }
+    expect(shouldRouteUpsertUserHookNative(disabledHookSpec)).toBe(false)
+    const savedDisabledHook = await act(async () =>
+      useAppStore.getState().upsertUserHook(disabledHookSpec),
+    )
+    expect(savedDisabledHook?.enabled).toBe(false)
+    expect(cmdSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        op: 'upsert_user_hook',
+        spec: expect.objectContaining({ enabled: false }),
+      }),
+    )
+    expect(beginSpy).toHaveBeenCalledTimes(4)
+    expect(endSpy).toHaveBeenCalledTimes(4)
+
+    // 3) update_group_task -> normal update stays on command; force-close routes via nativeCommand + paired prompts
+    const group = useAppStore.getState().groups[0]!
+    const task = await act(async () =>
+      useAppStore.getState().createGroupTask({
+        groupId: group.group_id,
+        title: 'Sync native force-close check',
+        status: 'in_progress',
+      }),
+    )
+    expect(task).not.toBeNull()
+
+    const normalUpdated = await act(async () =>
+      useAppStore.getState().updateGroupTask({
+        taskId: task!.task_id,
+        expectedRev: task!.rev,
+        status: 'waiting',
+      }),
+    )
+    expect(normalUpdated?.status).toBe('waiting')
+    expect(shouldRouteUpdateGroupTaskNative({ force_reason: null })).toBe(false)
+    expect(beginSpy).toHaveBeenCalledTimes(4)
+    expect(endSpy).toHaveBeenCalledTimes(4)
+
+    demo.p1b.setTaskCloseBlockers(task!.task_id, [{ kind: 'active_child_turns', count: 1 }])
+    nativeSpy.mockRejectedValueOnce({
+      code: 'user_cancelled',
+      message: 'User cancelled force-close confirmation',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+    const cancelledForce = await act(async () =>
+      useAppStore.getState().forceCloseGroupTask({
+        taskId: task!.task_id,
+        expectedRev: normalUpdated!.rev,
+        targetStatus: 'done',
+        forceReason: 'Human override cancelled',
+      }),
+    )
+    expect(cancelledForce).toBeNull()
+    expect(beginSpy).toHaveBeenCalledTimes(5)
+    expect(endSpy).toHaveBeenCalledTimes(5)
+    expect(useAppStore.getState().groupTaskForceCloseBusy).toBe(false)
+
+    expect(shouldRouteUpdateGroupTaskNative({ force_reason: 'Human verified' })).toBe(true)
+    const forceClosed = await act(async () =>
+      useAppStore.getState().forceCloseGroupTask({
+        taskId: task!.task_id,
+        expectedRev: normalUpdated!.rev,
+        targetStatus: 'done',
+        forceReason: 'Human verified all child work settled',
+      }),
+    )
+    expect(forceClosed?.status).toBe('done')
+    expect(beginSpy).toHaveBeenCalledTimes(6)
+    expect(endSpy).toHaveBeenCalledTimes(6)
+
+    // Forged receipt rejection on DemoTransport for all 3 ops
+    await expect(
+      demo.nativeCommand({
+        op: 'approve_workspace_hook_config',
+        workspace_scope_id: hookApproval.workspace_scope_id,
+        rel_path: hookApproval.rel_path,
+        expected_sha256: hookApproval.sha256,
+        host_approval_receipt_id: 'forged-receipt',
+      }),
+    ).rejects.toThrow(/forged host receipt/i)
+    await expect(
+      demo.nativeCommand({
+        op: 'upsert_user_hook',
+        spec: enabledHookSpec,
+        host_approval_receipt_id: 'forged-receipt',
+      }),
+    ).rejects.toThrow(/forged host receipt/i)
+    await expect(
+      demo.command({
+        op: 'update_group_task',
+        task_id: task!.task_id,
+        expected_rev: forceClosed!.rev,
+        status: 'cancelled',
+        force_reason: 'Cannot bypass native channel',
+      }),
+    ).rejects.toThrow(/hex_native_command/i)
   })
 })

@@ -25,6 +25,7 @@ import { normalizeProtocolError, type HexClient, type McpOAuthStartOutcome } fro
 import {
   requireNativeCommand,
   shouldRouteUpsertExternalMcpNative,
+  shouldRouteUpsertUserHookNative,
 } from '@/transport/nativeCommandRouting'
 
 export const EMPTY_EXTERNAL_MCP_SERVERS: readonly McpServerConfig[] = Object.freeze([])
@@ -523,6 +524,7 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         return null
       }
       const client = get().client
+      let acquiredPrompt = false
       setHookBusy(busyKey, true)
       try {
         // Security invariant: PreToolUse hooks MUST NEVER set `run_async: true`.
@@ -535,11 +537,19 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
           timeout_ms: timeoutMs,
           run_async: spec.event === 'post_tool_use' ? Boolean(spec.run_async) : false,
         }
-        const res = await client.command({
-          op: 'upsert_user_hook',
+        const payload = {
+          op: 'upsert_user_hook' as const,
           spec: safeSpec,
           host_approval_receipt_id: null,
-        })
+        }
+        const res = shouldRouteUpsertUserHookNative(safeSpec)
+          ? await (() => {
+              const nativeCmd = requireNativeCommand(client, 'upsert_user_hook')
+              get().beginNativePrompt()
+              acquiredPrompt = true
+              return nativeCmd(payload)
+            })()
+          : await client.command(payload)
         if (get().client !== client) return null
         if (res.op === 'user_hook_saved') {
           bump('hooks:list')
@@ -562,6 +572,7 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         }
         return null
       } finally {
+        if (acquiredPrompt) get().endNativePrompt()
         if (get().client === client) setHookBusy(busyKey, false)
         else hookBusyKeys.delete(busyKey)
       }
@@ -601,9 +612,13 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
       const busyKey = `hook-approval:${key}`
       if (hookBusyKeys.has(busyKey)) return null
       const client = get().client
+      let acquiredPrompt = false
       setHookBusy(busyKey, true)
       try {
-        const res = await client.command({
+        const nativeCmd = requireNativeCommand(client, 'approve_workspace_hook_config')
+        get().beginNativePrompt()
+        acquiredPrompt = true
+        const res = await nativeCmd({
           op: 'approve_workspace_hook_config',
           workspace_scope_id: workspaceScopeId,
           rel_path: relPath,
@@ -630,6 +645,7 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         }
         return null
       } finally {
+        if (acquiredPrompt) get().endNativePrompt()
         if (get().client === client) setHookBusy(busyKey, false)
         else hookBusyKeys.delete(busyKey)
       }

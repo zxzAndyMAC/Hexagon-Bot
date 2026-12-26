@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Compass, Play, Sparkles } from 'lucide-react'
 import type { Bot, LookAroundCadence, LookAroundConfig } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { normalizeProtocolError } from '@/transport/client'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StyledSelect } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
@@ -14,6 +15,7 @@ import { Dot } from '@/components/ui/dot'
 export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
   const { t } = useTranslation()
   const lookAroundSuggestions = useAppStore((s) => s.lookAroundSuggestions)
+  const storeLookAroundError = useAppStore((s) => s.lookAroundErrorByBot[bot.bot_id] ?? null)
   const updateLookAroundConfig = useAppStore((s) => s.updateLookAroundConfig)
   const triggerLookAround = useAppStore((s) => s.triggerLookAround)
   const dispatchLookAroundSuggestion = useAppStore((s) => s.dispatchLookAroundSuggestion)
@@ -21,6 +23,13 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
   const activeSessionId = useAppStore((s) => s.activeSessionId)
 
   const [patrolling, setPatrolling] = useState(false)
+  const [localErrorState, setLocalErrorState] = useState<{ botId: string; message: string | null }>({
+    botId: bot.bot_id,
+    message: null,
+  })
+  const localError = localErrorState.botId === bot.bot_id ? localErrorState.message : null
+  const setLocalError = (message: string | null) =>
+    setLocalErrorState({ botId: bot.bot_id, message })
 
   useEffect(() => {
     void refreshLookAroundSuggestions(bot.bot_id)
@@ -39,22 +48,64 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
     last_run_at_ms: null,
   }
 
+  const normalizedMaxSuggestions =
+    currentLookAround.max_suggestions_per_run > 0 ? currentLookAround.max_suggestions_per_run : 3
+
   const handleToggleLookAround = async (enabled: boolean) => {
-    await updateLookAroundConfig(bot.bot_id, { ...currentLookAround, enabled })
+    setLocalError(null)
+    try {
+      const ok = await updateLookAroundConfig(bot.bot_id, {
+        ...currentLookAround,
+        enabled,
+        max_suggestions_per_run: enabled
+          ? normalizedMaxSuggestions
+          : currentLookAround.max_suggestions_per_run,
+      })
+      if (!ok) {
+        const latestErr = useAppStore.getState().lookAroundErrorByBot[bot.bot_id] ?? null
+        setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
+      }
+    } catch (err) {
+      setLocalError(normalizeProtocolError(err).message)
+    }
   }
 
   const handleCadenceChange = async (cadence: LookAroundCadence) => {
-    await updateLookAroundConfig(bot.bot_id, { ...currentLookAround, cadence })
+    setLocalError(null)
+    try {
+      const ok = await updateLookAroundConfig(bot.bot_id, {
+        ...currentLookAround,
+        cadence,
+        max_suggestions_per_run: currentLookAround.enabled
+          ? normalizedMaxSuggestions
+          : currentLookAround.max_suggestions_per_run,
+      })
+      if (!ok) {
+        const latestErr = useAppStore.getState().lookAroundErrorByBot[bot.bot_id] ?? null
+        setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
+      }
+    } catch (err) {
+      setLocalError(normalizeProtocolError(err).message)
+    }
   }
 
   const handleRunPatrol = async () => {
+    setLocalError(null)
     setPatrolling(true)
     try {
-      await triggerLookAround(bot.bot_id, bot.default_workspace_id ?? null)
+      const ok = await triggerLookAround(bot.bot_id, bot.default_workspace_id ?? null)
+      if (!ok) {
+        const latestErr = useAppStore.getState().lookAroundErrorByBot[bot.bot_id] ?? null
+        setLocalError(latestErr ?? t('bots.lookAroundSaveError'))
+      }
+    } catch (err) {
+      setLocalError(normalizeProtocolError(err).message)
     } finally {
       setPatrolling(false)
     }
   }
+
+  const inlineError = localError ?? storeLookAroundError
 
   return (
     <Card data-slot="bot-look-around-card">
@@ -78,6 +129,19 @@ export function BotPatrolAutomationTab({ bot }: { bot: Bot }) {
       </CardHeader>
       <CardContent className="flex flex-col gap-3 pt-0">
         <p className="text-[12px] text-ink-2">{t('bots.lookAroundDesc')}</p>
+
+        {inlineError && (
+          <div
+            role="alert"
+            data-look-around-error
+            className="rounded-[var(--r-sm)] border-l-2 border-l-[var(--red)] bg-red-tint/40 px-3 py-2 text-[12px] text-red-ink"
+          >
+            <span className="font-medium">{t('bots.lookAroundSaveError')}</span>
+            {inlineError !== t('bots.lookAroundSaveError') && (
+              <span className="ml-1.5 text-ink-2">{inlineError}</span>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="w-44">
