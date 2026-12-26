@@ -1,17 +1,21 @@
 // Wave 3.2B-1 Persistent Group Tasks Store Slice (D40 anti-bloat).
 // Single authoritative source via daemon RPCs + StreamTopic::GroupTasks (zero client dual-track).
 import {
+  MAX_GROUP_TASK_FORCE_REASON_BYTES,
   MAX_GROUP_TASK_PAGE_LIMIT,
   type BotId,
+  type CloseActor,
   type GroupId,
   type GroupTask,
   type GroupTaskChangedEvent,
+  type GroupTaskCloseBlockReason,
   type GroupTaskComment,
   type GroupTaskCommentId,
   type GroupTaskId,
   type GroupTaskPriority,
   type GroupTaskStatus,
   type OptionalStringPatch,
+  type ProtocolError,
   type SafeU64,
   type SessionId,
   type TurnId,
@@ -19,6 +23,85 @@ import {
 import i18n from '@/i18n'
 import { normalizeProtocolError, type StreamSubscriptionHandle } from '@/transport'
 import type { W3Slice, W3SliceHost } from './w3Types'
+
+export const EMPTY_GROUP_TASK_IDS: readonly GroupTaskId[] = Object.freeze([])
+export const EMPTY_GROUP_TASK_COMMENTS: readonly GroupTaskComment[] = Object.freeze([])
+
+export interface GroupTaskCloseGuardState {
+  task: GroupTask
+  targetStatus: 'done' | 'cancelled'
+  reasons: GroupTaskCloseBlockReason[]
+  errorMessage: string | null
+}
+
+function isCloseBlockReason(raw: unknown): raw is GroupTaskCloseBlockReason {
+  if (!raw || typeof raw !== 'object') return false
+  const rec = raw as Record<string, unknown>
+  switch (rec.kind) {
+    case 'active_child_turns':
+    case 'unresolved_needs_you':
+    case 'unresolved_ask_wizards':
+    case 'unresolved_failed_branches':
+    case 'blocking_open_prs':
+      return typeof rec.count === 'number' && Number.isFinite(rec.count)
+    case 'last_linked_turn_not_completed':
+      return true
+    case 'dependency_query_failed':
+      return typeof rec.source === 'string' && rec.source.trim().length > 0
+    default:
+      return false
+  }
+}
+
+function tryParseCloseBlockReasonsJson(raw: string): GroupTaskCloseBlockReason[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed && typeof parsed === 'object'
+        ? ((parsed as Record<string, unknown>).close_guard_reasons ??
+          (parsed as Record<string, unknown>).block_reasons ??
+          (parsed as Record<string, unknown>).reasons ??
+          (isCloseBlockReason(parsed) ? [parsed] : null))
+        : null
+    if (Array.isArray(list)) {
+      const valid = list.filter(isCloseBlockReason)
+      if (valid.length > 0) return valid
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+/** Parses structured `GroupTaskCloseBlockReason[]` from a daemon close-guard `ProtocolError`. */
+export function parseGroupTaskCloseBlockReasons(
+  error: ProtocolError,
+): GroupTaskCloseBlockReason[] | null {
+  const candidates = [error.details, error.message].filter(
+    (s): s is string => typeof s === 'string' && s.trim().length > 0,
+  )
+  for (const raw of candidates) {
+    const trimmed = raw.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      const direct = tryParseCloseBlockReasonsJson(trimmed)
+      if (direct) return direct
+    }
+    const firstBrace = trimmed.indexOf('{')
+    const lastBrace = trimmed.lastIndexOf('}')
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      const extracted = tryParseCloseBlockReasonsJson(trimmed.slice(firstBrace, lastBrace + 1))
+      if (extracted) return extracted
+    }
+    const firstBracket = trimmed.indexOf('[')
+    const lastBracket = trimmed.lastIndexOf(']')
+    if (firstBracket >= 0 && lastBracket > firstBracket) {
+      const extracted = tryParseCloseBlockReasonsJson(trimmed.slice(firstBracket, lastBracket + 1))
+      if (extracted) return extracted
+    }
+  }
+  return null
+}
 
 export interface GroupTaskListMeta {
   totalCount: number
@@ -39,6 +122,9 @@ export interface GroupTasksSlice {
   groupTaskMetaByGroup: Record<GroupId, GroupTaskListMeta>
   groupTaskCommentsByTask: Record<GroupTaskId, GroupTaskCommentsState>
   activeGroupTasksSubGroupId: GroupId | null
+  groupTaskCloseGuard: GroupTaskCloseGuardState | null
+  groupTaskForceCloseBusy: boolean
+  groupTaskCloseGuardError: string | null
 
   listGroupTasks: (
     groupId: GroupId,
@@ -69,7 +155,16 @@ export interface GroupTasksSlice {
     ownerBotId?: OptionalStringPatch | null
     linkedTurnId?: OptionalStringPatch | null
     linkedRelPaths?: string[] | null
+    forceReason?: string | null
   }) => Promise<GroupTask | null>
+  forceCloseGroupTask: (args: {
+    taskId: GroupTaskId
+    expectedRev: SafeU64
+    targetStatus: 'done' | 'cancelled'
+    forceReason: string
+    actor?: CloseActor
+  }) => Promise<GroupTask | null>
+  dismissGroupTaskCloseGuard: () => void
   addGroupTaskComment: (
     taskId: GroupTaskId,
     body: string,
@@ -158,6 +253,9 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     groupTaskMetaByGroup: {},
     groupTaskCommentsByTask: {},
     activeGroupTasksSubGroupId: null,
+    groupTaskCloseGuard: null,
+    groupTaskForceCloseBusy: false,
+    groupTaskCloseGuardError: null,
 
     listGroupTasks: async (groupId, opts) => {
       const client = get().client
@@ -296,6 +394,10 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
     updateGroupTask: async (args) => {
       const client = get().client
       try {
+        const trimmedForceReason =
+          args.forceReason != null && args.forceReason.trim().length > 0
+            ? args.forceReason.trim()
+            : null
         const res = await client.command({
           op: 'update_group_task',
           task_id: args.taskId,
@@ -307,6 +409,7 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
           owner_bot_id: args.ownerBotId ?? null,
           linked_turn_id: args.linkedTurnId ?? null,
           linked_rel_paths: args.linkedRelPaths ?? null,
+          force_reason: trimmedForceReason,
         })
         if (get().client !== client) return null
         if (res.op === 'group_task_saved') {
@@ -326,6 +429,25 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
       } catch (err) {
         if (get().client !== client) return null
         const pe = normalizeProtocolError(err)
+        const blockReasons = parseGroupTaskCloseBlockReasons(pe)
+        if (
+          blockReasons &&
+          (args.status === 'done' || args.status === 'cancelled')
+        ) {
+          const existing = get().groupTasksById[args.taskId]
+          if (existing) {
+            set({
+              groupTaskCloseGuard: {
+                task: existing,
+                targetStatus: args.status,
+                reasons: blockReasons,
+                errorMessage: null,
+              },
+              groupTaskCloseGuardError: null,
+            } as Partial<T>)
+            return null
+          }
+        }
         if (pe.code === 'conflict') {
           await refreshAfterConflict(args.taskId)
           return null
@@ -333,6 +455,96 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         pushErr(err)
         return null
       }
+    },
+
+    forceCloseGroupTask: async ({ taskId, expectedRev, targetStatus, forceReason, actor = 'human' }) => {
+      // Security invariant (P1-5): CloseActor::Bot is NEVER permitted to force-close.
+      if (actor !== 'human') {
+        const msg = i18n.t('groupTaskCloseGuard.humanOnlyError')
+        set({ groupTaskCloseGuardError: msg } as Partial<T>)
+        return null
+      }
+      const trimmed = forceReason.trim()
+      if (!trimmed) {
+        const msg = i18n.t('groupTaskCloseGuard.reasonRequired')
+        set({ groupTaskCloseGuardError: msg } as Partial<T>)
+        return null
+      }
+      const utf8Bytes = new TextEncoder().encode(trimmed).length
+      if (utf8Bytes > MAX_GROUP_TASK_FORCE_REASON_BYTES) {
+        const msg = i18n.t('groupTaskCloseGuard.reasonTooLong', {
+          bytes: utf8Bytes,
+          max: MAX_GROUP_TASK_FORCE_REASON_BYTES,
+        })
+        set({ groupTaskCloseGuardError: msg } as Partial<T>)
+        return null
+      }
+      if (get().groupTaskForceCloseBusy) return null
+      const client = get().client
+      set({ groupTaskForceCloseBusy: true, groupTaskCloseGuardError: null } as Partial<T>)
+      try {
+        const res = await client.command({
+          op: 'update_group_task',
+          task_id: taskId,
+          expected_rev: expectedRev,
+          status: targetStatus,
+          force_reason: trimmed,
+        })
+        if (get().client !== client) return null
+        if (res.op === 'group_task_saved') {
+          const task = res.task
+          get().applyGroupTaskChangedEvent({
+            kind: 'updated',
+            task_id: task.task_id,
+            group_id: task.group_id,
+            session_id: task.session_id ?? null,
+            task,
+            comment: null,
+            updated_at_ms: task.updated_at_ms,
+          })
+          set({
+            groupTaskCloseGuard: null,
+            groupTaskForceCloseBusy: false,
+            groupTaskCloseGuardError: null,
+          } as Partial<T>)
+          void get().getGroupTask(task.task_id)
+          return task
+        }
+        set({ groupTaskForceCloseBusy: false } as Partial<T>)
+        return null
+      } catch (err) {
+        if (get().client === client) {
+          const pe = normalizeProtocolError(err)
+          if (pe.code === 'conflict') {
+            const refreshed = await get().getGroupTask(taskId).catch(() => null)
+            if (get().client !== client) return null
+            set((s) => ({
+              groupTaskForceCloseBusy: false,
+              groupTaskCloseGuardError: pe.message,
+              groupTaskCloseGuard:
+                s.groupTaskCloseGuard &&
+                s.groupTaskCloseGuard.task.task_id === taskId &&
+                refreshed?.task
+                  ? { ...s.groupTaskCloseGuard, task: refreshed.task }
+                  : s.groupTaskCloseGuard,
+            }) as Partial<T>)
+          } else {
+            set({
+              groupTaskForceCloseBusy: false,
+              groupTaskCloseGuardError: pe.message,
+            } as Partial<T>)
+          }
+        }
+        return null
+      }
+    },
+
+    dismissGroupTaskCloseGuard: () => {
+      set({
+        groupTaskCloseGuard: null,
+        groupTaskForceCloseBusy: false,
+        groupTaskCloseGuardError: null,
+      } as Partial<T>)
     },
 
     addGroupTaskComment: async (taskId, body, replyToCommentId) => {
@@ -548,6 +760,9 @@ export function createGroupTasksSlice<T extends W3Slice & W3SliceHost>(
         groupTaskMetaByGroup: {},
         groupTaskCommentsByTask: {},
         activeGroupTasksSubGroupId: null,
+        groupTaskCloseGuard: null,
+        groupTaskForceCloseBusy: false,
+        groupTaskCloseGuardError: null,
       } as Partial<T>)
     },
   }

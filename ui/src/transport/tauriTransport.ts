@@ -61,6 +61,8 @@ import {
   type HostErrorHandler,
   type IdeDropStagedHandler,
   type LocalPreviewFileResult,
+  type McpOAuthStartArgs,
+  type McpOAuthStartOutcome,
   type NativeDragHoverEvent,
   type NativeDragHoverHandler,
   type PickWorkspaceResult,
@@ -785,6 +787,14 @@ export class TauriTransport implements HexClient {
   }
 
   async command(req: CommandRequest): Promise<CommandResponse> {
+    if (req.op === 'start_mcp_oauth') {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'start_mcp_oauth must be initiated via hex_mcp_oauth_start',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     if (req.op === 'create_git_hub_pull_request' || isEscalatingPlanApproval(req)) {
       throw new ProtocolErrorException({
         code: 'unauthorized',
@@ -1014,6 +1024,18 @@ export class TauriTransport implements HexClient {
 
   openExternalHttps(url: string): Promise<void> {
     return this.desktop.openExternalHttps(url)
+  }
+
+  async startMcpOAuth(args: McpOAuthStartArgs): Promise<McpOAuthStartOutcome> {
+    const bridge = await this.getBridge()
+    try {
+      return await bridge.invoke<McpOAuthStartOutcome>('hex_mcp_oauth_start', {
+        serverId: args.serverId,
+        extraScopes: args.extraScopes ?? [],
+      })
+    } catch (err) {
+      throw new ProtocolErrorException(normalizeProtocolError(err))
+    }
   }
 
   readLocalPreviewFile(path: string): Promise<LocalPreviewFileResult> {

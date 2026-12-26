@@ -110,6 +110,8 @@ import {
   type HostErrorHandler,
   type IdeDropStagedHandler,
   type LocalPreviewFileResult,
+  type McpOAuthStartArgs,
+  type McpOAuthStartOutcome,
   type NativeDragHoverEvent,
   type NativeDragHoverHandler,
   type PickWorkspaceResult,
@@ -125,6 +127,7 @@ import {
 } from './client'
 import { DemoW3Controller } from './demoW3Handlers'
 import { DemoW32bController } from './demoW32bHandlers'
+import { DemoP1bController } from './demoP1bHandlers'
 import {
   handleDemoW3ServiceCommand,
   handleDemoW3ServiceQuery,
@@ -336,6 +339,7 @@ export class DemoTransport implements HexClient {
   public demoNotificationsEnabled = false
   public readonly w3: DemoW3Controller
   public readonly w32b: DemoW32bController
+  public readonly p1b: DemoP1bController
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
   private mediaBatchHandler: DesktopMediaBatchStartedHandler | null = null
@@ -1248,6 +1252,23 @@ export class DemoTransport implements HexClient {
           const turnId = this.nextId('turn')
           this.streamDemoReply(snap, botId, turnId, 'claude-code', 'claude-sonnet-4-5', userText, null)
           return [turnId]
+        },
+      },
+      baseTs,
+    )
+    this.p1b = new DemoP1bController(
+      {
+        nowMs,
+        nextStreamSeq: () => ++this.streamSeq,
+        emit: (predicate, payload) => this.emit(predicate, payload),
+        defaultWorkspaceScopeId: DEMO_REPO_SCOPE_ID,
+        defaultSessionId: 'sess-demo-repo',
+        appendAuditComment: (taskId, body, ts) => {
+          try {
+            this.w32b.handleCommand({ op: 'add_group_task_comment', task_id: taskId, body, reply_to_comment_id: null }, ts)
+          } catch {
+            // Best-effort audit comment in demo mode.
+          }
         },
       },
       baseTs,
@@ -2199,6 +2220,8 @@ export class DemoTransport implements HexClient {
         }
         const w32bRes = this.w32b.handleQuery(req)
         if (w32bRes) return w32bRes
+        const p1bRes = this.p1b.handleQuery(req)
+        if (p1bRes) return p1bRes
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
         // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
         // are handled above (`never`) and when newer protocol unions add additional query ops.
@@ -3255,11 +3278,29 @@ export class DemoTransport implements HexClient {
         }
         const w3Res = this.w3.handleCommand(req)
         if (w3Res) return w3Res
+        const afterForceClose =
+          req.op === 'update_group_task' ? this.p1b.checkGroupTaskCloseGuard(req, ts) : null
         const w32bRes = this.w32b.handleCommand(req, ts)
         if (w32bRes) {
+          if (afterForceClose) {
+            afterForceClose()
+            if (w32bRes.op === 'group_task_saved') {
+              const latest = this.w32b.handleQuery({
+                op: 'get_group_task',
+                task_id: w32bRes.task.task_id,
+                comment_limit: 1,
+                comment_offset: 0,
+              })
+              if (latest && latest.op === 'group_task_detail') {
+                return { op: 'group_task_saved', task: latest.task }
+              }
+            }
+          }
           if (w32bRes.op === 'session_deleted') this.w3.w33b.onSessionDeleted(w32bRes.session_id)
           return w32bRes
         }
+        const p1bRes = this.p1b.handleCommand(req, ts)
+        if (p1bRes) return p1bRes
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',
@@ -3419,8 +3460,13 @@ export class DemoTransport implements HexClient {
     this.retiredSubIds.add(subscriptionId)
   }
 
+  async startMcpOAuth(args: McpOAuthStartArgs): Promise<McpOAuthStartOutcome> {
+    return this.p1b.startMcpOAuth(args)
+  }
+
   async dispose(): Promise<void> {
     this.w3.dispose()
+    this.p1b.reset()
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
     for (const [id, sub] of this.subs.entries()) {

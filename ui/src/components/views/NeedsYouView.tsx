@@ -2,11 +2,12 @@
 // Strictly renders daemon-issued NeedsYouEntry records; NEVER fabricates entries client-side.
 // Routes `requires_host_approval_receipt === true` through `hex_native_command({ frame })`
 // with `host_approval_receipt_id: null`, `ConfirmRecovery.new_command_id: null`, and exact note preservation.
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { NeedsYouDecision, NeedsYouEntry, ToolApprovalResolution } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { AskQuestionWizardCard, QuestionBubbleCard } from '@/components/chat/AskQuestionWizardCard'
 import { Icon } from '@/components/Icon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -66,8 +67,15 @@ export function NeedsYouView() {
   const projects = useAppStore((s) => s.projects)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const sessions = useAppStore((s) => s.sessions)
+  const activeSessionId = useAppStore((s) => s.activeSessionId)
   const snapshots = useAppStore((s) => s.snapshots)
   const highlightedNeedsYouId = useAppStore((s) => s.highlightedNeedsYouId)
+  const selectSession = useAppStore((s) => s.selectSession)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const questionBubblesById = useAppStore((s) => s.questionBubblesById)
+  const askWizardsById = useAppStore((s) => s.askWizardsById)
+  const refreshAskWizards = useAppStore((s) => s.refreshAskWizards)
+  const refreshQuestionBubbles = useAppStore((s) => s.refreshQuestionBubbles)
 
   const [notesById, setNotesById] = useState<Record<string, string>>({})
   const [selectedOptionsById, setSelectedOptionsById] = useState<Record<string, string[]>>({})
@@ -75,7 +83,32 @@ export function NeedsYouView() {
 
   useEffect(() => {
     void refreshNeedsYou(null)
-  }, [refreshNeedsYou])
+    if (activeSessionId) {
+      void refreshAskWizards(activeSessionId, true)
+      void refreshQuestionBubbles(activeSessionId, false)
+    }
+  }, [refreshNeedsYou, refreshAskWizards, refreshQuestionBubbles, activeSessionId])
+
+  const pendingQuestionBubbles = useMemo(
+    () =>
+      Object.values(questionBubblesById)
+        .filter((b) => (b.state ?? 'pending') === 'pending')
+        .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
+    [questionBubblesById],
+  )
+
+  const expiredWizards = useMemo(
+    () =>
+      Object.values(askWizardsById)
+        .filter((w) => w.state === 'expired_to_needs_you')
+        .sort((a, b) => b.updated_at_ms - a.updated_at_ms),
+    [askWizardsById],
+  )
+
+  const handleOpenBubbleParent = (parentSessionId: string) => {
+    void selectSession(parentSessionId)
+    setActiveView('chat')
+  }
 
   const localizeEntryTitle = (raw: string): string => {
     if (raw === 'Tool permission') return t('needsYou.toolPermissionTitle')
@@ -206,19 +239,55 @@ export function NeedsYouView() {
             <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">{t('needsYou.title')}</h1>
             <p className="mt-0.5 text-[12.5px] text-ink-2">{t('needsYou.subtitle')}</p>
           </div>
-          <Button size="sm" variant="default" onClick={() => void refreshNeedsYou(null)}>
+          <Button
+            size="sm"
+            variant="default"
+            onClick={() => {
+              void refreshNeedsYou(null)
+              if (activeSessionId) {
+                void refreshAskWizards(activeSessionId, true)
+                void refreshQuestionBubbles(activeSessionId, false)
+              }
+            }}
+          >
             <Icon name="refresh" size={13} />
             {t('common.refresh')}
           </Button>
         </header>
 
-        {entries.length === 0 ? (
+        {pendingQuestionBubbles.length > 0 && (
+          <div className="flex flex-col gap-2.5" data-slot="needs-you-question-bubbles">
+            <h2 className="text-[13px] font-semibold text-ink">
+              {t('questionBubble.sectionTitle', { count: pendingQuestionBubbles.length })}
+            </h2>
+            {pendingQuestionBubbles.map((bubble) => (
+              <QuestionBubbleCard
+                key={bubble.bubble_id}
+                bubble={bubble}
+                onOpenParentSession={handleOpenBubbleParent}
+              />
+            ))}
+          </div>
+        )}
+
+        {expiredWizards.length > 0 && (
+          <div className="flex flex-col gap-2.5" data-slot="needs-you-expired-wizards">
+            <h2 className="text-[13px] font-semibold text-ink">
+              {t('askWizard.expiredSectionTitle', { count: expiredWizards.length })}
+            </h2>
+            {expiredWizards.map((wiz) => (
+              <AskQuestionWizardCard key={wiz.wizard_id} wizard={wiz} surface="needs_you" />
+            ))}
+          </div>
+        )}
+
+        {entries.length === 0 && pendingQuestionBubbles.length === 0 && expiredWizards.length === 0 ? (
           <Empty
             icon="circle-check"
             title={t('needsYou.emptyTitle')}
             desc={t('needsYou.emptyDesc')}
           />
-        ) : (
+        ) : entries.length > 0 ? (
           <div className="flex flex-col gap-3">
             {entries.map((entry) => {
               const activeAction = activeActionById[entry.item_id] ?? null
@@ -557,7 +626,7 @@ export function NeedsYouView() {
               )
             })}
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   )
