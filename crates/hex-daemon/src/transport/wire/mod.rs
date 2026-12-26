@@ -54,6 +54,10 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         audit::init(db)?;
         crate::hiring::init(db)?;
         crate::voice::speech_auth::init(db)?;
+        mcp_manage::init(db)?;
+        user_hooks::init(db)?;
+        ask_wizard::init(db)?;
+        cli_interop::init(db)?;
         turns::prepare(db)?;
         compose::validate(db)?;
         // Compile the actual upsert (including uniqueness and trigger
@@ -124,6 +128,8 @@ impl Kernel {
                     | C::PrepareSpeechCredential { .. }
                     | C::SaveSpeechConfig { .. }
                     | C::DeleteSpeechCredential { .. }
+                    | C::StartMcpOAuth { .. }
+                    | C::RevokeMcpOAuth { .. }
                     | C::GuideBackend {
                         action: GuideAction::OpenKeychainPrompt { .. },
                         ..
@@ -193,7 +199,10 @@ impl Kernel {
                     | C::SwitchGitBranch { .. }
                     | C::CreateGitBranch { .. }
                     | C::CreateWorkspaceEntry { .. }
-                    | C::RenameWorkspaceEntry { .. },
+                    | C::RenameWorkspaceEntry { .. }
+                    | C::SynthesizeUserHookDraft { .. }
+                    | C::SwitchToCliPty { .. }
+                    | C::ReconcileCliPtyExit { .. },
                 ..
             } => Op::Run,
             ClientFrame::Command { .. } => Op::Write,
@@ -396,7 +405,9 @@ impl Kernel {
     }
 }
 mod audit;
+pub(crate) mod ask_wizard;
 mod browser;
+mod cli_interop;
 pub(in crate::transport) mod cli_sock;
 mod config_backup;
 pub(crate) mod context;
@@ -406,6 +417,7 @@ mod git_ops;
 mod group_tasks;
 mod hiring;
 mod history_search;
+pub(in crate::transport) mod mcp_manage;
 mod media;
 mod resources;
 mod session_ops;
@@ -413,6 +425,7 @@ mod settings;
 mod slash_commands;
 mod storage;
 mod upgrade_ops;
+mod user_hooks;
 mod voice;
 mod workspace_policy;
 mod workspace_search;
@@ -671,6 +684,14 @@ impl Kernel {
             Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
             Q::GetActiveHiringSession => hiring::query(self, s, q),
             Q::GetSpeechConfig | Q::ListSttModels => voice::query(self, s, q),
+            Q::ListExternalMcpServers { .. } => mcp_manage::query(self, s, q),
+            Q::ListUserHooks { .. } => user_hooks::query(self, s, q),
+            Q::GetAskWizard { .. } | Q::ListAskWizards { .. } | Q::ListQuestionBubbles { .. } => {
+                ask_wizard::query(self, s, q)
+            }
+            Q::GetCliInteropLease { .. } | Q::ListCliAdapterManifests => {
+                cli_interop::query(self, s, q)
+            }
             _ => self.store.db.call(move |db| notes::query(db, q)),
         }
     }
@@ -680,6 +701,24 @@ impl Kernel {
             | C::UpdateGroupTask { .. }
             | C::AddGroupTaskComment { .. }
             | C::DeleteGroupTask { .. } => return group_tasks::command(self, s, c),
+            C::UpsertExternalMcpServer { .. }
+            | C::DeleteExternalMcpServer { .. }
+            | C::StartMcpOAuth { .. }
+            | C::RevokeMcpOAuth { .. }
+            | C::ApproveWorkspaceMcpConfig { .. } => return mcp_manage::command(self, s, c),
+            C::UpsertUserHook { .. }
+            | C::DeleteUserHook { .. }
+            | C::ApproveWorkspaceHookConfig { .. }
+            | C::SynthesizeUserHookDraft { .. } => return user_hooks::command(self, s, c),
+            C::SaveAskWizardDraft { .. }
+            | C::SubmitAskWizard { .. }
+            | C::CancelAskWizard { .. }
+            | C::AnswerQuestionBubble { .. }
+            | C::DismissQuestionBubble { .. } => return ask_wizard::command(self, s, c),
+            C::SwitchToCliPty { .. }
+            | C::ReconcileCliPtyExit { .. }
+            | C::UpsertCliAdapterManifest { .. }
+            | C::DeleteCliAdapterManifest { .. } => return cli_interop::command(self, s, c),
             C::StartHiringSession { .. }
             | C::SendInterviewTurn { .. }
             | C::SwapHiringCandidate { .. }
@@ -1233,6 +1272,8 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | C::UndoEpochRotation { session_id, .. }
                 | C::UpdateEpochCapsule { session_id, .. }
                 | C::ManageContextEpoch { session_id, .. }
+                | C::SwitchToCliPty { session_id, .. }
+                | C::ReconcileCliPtyExit { session_id, .. }
                 | C::SetEpochPolicy {
                     session_id: Some(session_id),
                     ..
@@ -1263,6 +1304,12 @@ fn scoped(frame: &ClientFrame, subject: uuid::Uuid) -> uuid::Uuid {
                 | Q::GetSessionDraft { session_id }
                 | Q::ListContextEpochs { session_id, .. }
                 | Q::GetEpochCapsule { session_id, .. }
+                | Q::ListAskWizards { session_id, .. }
+                | Q::ListQuestionBubbles {
+                    parent_session_id: session_id,
+                    ..
+                }
+                | Q::GetCliInteropLease { session_id }
                 | Q::GetEpochPolicy {
                     session_id: Some(session_id),
                 }

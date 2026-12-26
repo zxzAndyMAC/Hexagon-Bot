@@ -97,7 +97,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             core_tasks::validate_done_means(&done_means, &redactor).map_err(map_err)?;
             core_tasks::validate_linked_rel_paths(&linked_rel_paths, shield).map_err(map_err)?;
             let counts = group_counts(db, &group_id)?;
-            core_tasks::check_create_quota(counts, to_core_status(status)).map_err(map_err)?;
+            core_tasks::check_create_quota(counts, to_core_status(status)?).map_err(map_err)?;
             let ts = now()?;
             let task = GroupTask {
                 task_id: GroupTaskId::new(fresh()),
@@ -162,7 +162,11 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             owner_bot_id,
             linked_turn_id,
             linked_rel_paths,
+            force_reason,
         } => {
+            if force_reason.is_some() {
+                return Err(Error::Rpc(ErrorCode::Unsupported));
+            }
             let mut task = load_task(db, &task_id)?;
             let next_rev = core_tasks::check_optimistic_rev(task.rev.get(), expected_rev.get())
                 .map_err(map_err)?;
@@ -170,8 +174,8 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             if let Some(next_status) = status {
                 let counts = group_counts(db, &task.group_id)?;
                 core_tasks::check_transition(
-                    to_core_status(task.status),
-                    to_core_status(next_status),
+                    to_core_status(task.status)?,
+                    to_core_status(next_status)?,
                     counts,
                 )
                 .map_err(map_err)?;

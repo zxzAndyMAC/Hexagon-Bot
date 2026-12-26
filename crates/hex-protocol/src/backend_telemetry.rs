@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::p1_collab_resilience::BackendExecutionReadiness;
 use crate::primitives::{
     BackendId, BackendUpdatePlanId, BotId, CredentialHandleId, ExecutionHostId, ProtocolError,
     SafeU64, SessionId, Sha256Hex, WorkspaceScopeId,
@@ -335,6 +336,10 @@ pub struct AgentBackendStatus {
     /// Honest dispatch readiness under the active [`crate::settings::NativeExecutionMode`] (D58).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_readiness: Option<BackendDispatchReadiness>,
+    /// Honest local execution readiness distinguishing ready, auth-required, experimental,
+    /// and upstream-unsupported engines such as unisolated Devin daemon (P1-6A).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_readiness: Option<BackendExecutionReadiness>,
 }
 
 /// Single selectable backend/model option scoped to a specific Bot.

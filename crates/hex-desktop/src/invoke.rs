@@ -1067,6 +1067,18 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
                     open_external_https(window, page, args).await
                 })
             }
+            "hex_mcp_oauth_start" => {
+                let args: oauth_callback::OAuthStartArgs = match invoke_args(body) {
+                    Ok(args) => args,
+                    Err(e) => {
+                        invoke.resolver.reject(e);
+                        return true;
+                    }
+                };
+                respond(invoke.resolver, interactive.enter(), |_| async move {
+                    oauth_callback::start_mcp_oauth(window, page, args).await
+                })
+            }
             "hex_read_local_preview_file" => {
                 let args: ReadLocalPreviewFileArgs = match invoke_args(body) {
                     Ok(args) => args,

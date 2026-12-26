@@ -199,8 +199,8 @@ fn desktop_permissions_toml_matches_invoke_handler_exactly() -> Test {
         missing_in_toml.is_empty() && extra_in_toml.is_empty(),
         "ACL drift between invoke.rs and desktop.toml: missing={missing_in_toml:?}, extra={extra_in_toml:?}"
     );
-    assert_eq!(invoke_set.len(), 45);
-    assert_eq!(toml_set.len(), 45);
+    assert_eq!(invoke_set.len(), 46);
+    assert_eq!(toml_set.len(), 46);
     Ok(())
 }
 

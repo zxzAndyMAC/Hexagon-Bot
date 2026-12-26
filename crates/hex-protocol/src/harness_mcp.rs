@@ -237,3 +237,13 @@ pub enum McpServerTransportSpec {
         endpoint_url: String,
     },
 }
+
+/// Origin classification for an external or built-in MCP server slot (P1-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum McpServerOrigin {
+    #[default]
+    UserConfigured,
+    WorkspaceManifest,
+    BuiltinAde,
+}

@@ -32,6 +32,9 @@ pub const MAX_GROUP_TASK_DONE_MEANS_BYTES: usize = 1_024;
 /// Maximum UTF-8 byte length permitted for [`GroupTaskComment::body`].
 pub const MAX_GROUP_TASK_COMMENT_BYTES: usize = 2_048;
 
+/// Maximum UTF-8 byte length permitted for `UpdateGroupTask.force_reason` (P1-5 close guard).
+pub const MAX_GROUP_TASK_FORCE_REASON_BYTES: usize = 512;
+
 /// Maximum relative file paths linked to a single [`GroupTask`].
 pub const MAX_GROUP_TASK_LINKED_PATHS: usize = 16;
 
@@ -41,17 +44,41 @@ pub const MAX_GROUP_TASK_LINKED_PATH_BYTES: usize = 256;
 /// Maximum page size (`limit` / `comment_limit`) for paginated group task queries.
 pub const MAX_GROUP_TASK_PAGE_LIMIT: u32 = 50;
 
-/// Four-group collaborative task lifecycle status
-/// (`InProgress` / `NeedsYou` / `Planned` / Closed [`Done` + `Cancelled`]).
+/// Collaborative task lifecycle status
+/// (`Planned` / `InProgress` / `Waiting` / `NeedsYou` / Closed [`Done` + `Cancelled`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum GroupTaskStatus {
     #[default]
     Planned,
     InProgress,
+    Waiting,
     NeedsYou,
     Done,
     Cancelled,
+}
+
+/// Actor attempting to close a [`GroupTask`] (P1-5 fail-closed close guard).
+///
+/// Security contract: `CloseActor::Bot` is NEVER permitted to force-override a blocked close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseActor {
+    Human,
+    Bot,
+}
+
+/// Fail-closed close-guard blocking reasons preventing premature [`GroupTask`] closure (P1-5 §3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GroupTaskCloseBlockReason {
+    ActiveChildTurns { count: u32 },
+    UnresolvedNeedsYou { count: u32 },
+    UnresolvedAskWizards { count: u32 },
+    UnresolvedFailedBranches { count: u32 },
+    BlockingOpenPrs { count: u32 },
+    LastLinkedTurnNotCompleted,
+    DependencyQueryFailed { source: String },
 }
 
 impl GroupTaskStatus {

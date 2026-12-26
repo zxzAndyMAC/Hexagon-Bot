@@ -461,6 +461,14 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "bot_context_epochs",
         "epoch_capsules",
         "epoch_native_bindings",
+        "mcp_servers",
+        "mcp_workspace_approvals",
+        "user_hooks",
+        "hook_workspace_approvals",
+        "ask_wizards",
+        "question_bubbles",
+        "cli_interop_leases",
+        "cli_adapter_manifests",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);

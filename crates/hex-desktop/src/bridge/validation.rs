@@ -78,6 +78,28 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
         | RunGitSyncOp {
             host_approval_receipt_id: Some(_),
             ..
+        }
+        // ADE-CORE-P1B/P1C + D61: forbid renderer-forged host approval receipts & direct StartMcpOAuth.
+        | StartMcpOAuth { .. }
+        | UpsertExternalMcpServer {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | ApproveWorkspaceMcpConfig {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | UpsertUserHook {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | ApproveWorkspaceHookConfig {
+            host_approval_receipt_id: Some(_),
+            ..
+        }
+        | UpsertCliAdapterManifest {
+            host_approval_receipt_id: Some(_),
+            ..
         } => Err(crate::denied()),
         _ => wire_command(command),
     }
@@ -489,6 +511,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             owner_bot_id,
             linked_turn_id,
             linked_rel_paths,
+            force_reason,
             ..
         } => (crate::v3::id(task_id.as_str())
             && expected_rev.get() >= 1
@@ -500,7 +523,14 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && linked_turn_id.as_ref().is_none_or(valid_optional_id_patch)
             && linked_rel_paths
                 .as_deref()
-                .is_none_or(valid_group_task_paths))
+                .is_none_or(valid_group_task_paths)
+            && force_reason.as_deref().is_none_or(|r| {
+                !r.trim().is_empty()
+                    && crate::workspace::source_safe_text(
+                        r,
+                        hex_protocol::MAX_GROUP_TASK_FORCE_REASON_BYTES,
+                    )
+            }))
         .then_some(())
         .ok_or_else(invalid),
         C::AddGroupTaskComment {
@@ -1107,6 +1137,270 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             })
         .then_some(())
         .ok_or_else(invalid),
+        C::UpsertExternalMcpServer {
+            input,
+            host_approval_receipt_id,
+        } => {
+            let endpoint_ok = match input.transport_kind {
+                hex_protocol::McpTransportKind::Stdio => {
+                    !input.endpoint_or_cmd.trim().is_empty()
+                        && input.endpoint_or_cmd.len() <= 512
+                        && !input.endpoint_or_cmd.chars().any(char::is_control)
+                        && input.args.len() <= hex_protocol::MAX_HOOK_ARGS
+                        && input
+                            .args
+                            .iter()
+                            .all(|a| a.len() <= 512 && !a.chars().any(char::is_control))
+                }
+                hex_protocol::McpTransportKind::StreamableHttp => {
+                    crate::v3::endpoint(&input.endpoint_or_cmd, false)
+                }
+            };
+            (input
+                .server_id
+                .as_ref()
+                .is_none_or(|id| valid_bounded_id(id.as_str()))
+                && !input.display_name.trim().is_empty()
+                && crate::workspace::source_safe_text(&input.display_name, 128)
+                && endpoint_ok
+                && input.env_keys.len() <= hex_protocol::MAX_HOOK_ARGS
+                && input
+                    .env_keys
+                    .iter()
+                    .all(|k| valid_bounded_id(k) && !k.contains('='))
+                && input.oauth_secret_ref.as_ref().is_none_or(|r| {
+                    crate::workspace::public_text(&r.redacted_label)
+                        && r.credential_handle_id
+                            .as_ref()
+                            .is_none_or(|h| valid_bounded_id(h.as_str()))
+                })
+                && input
+                    .workspace_scope_id
+                    .as_ref()
+                    .is_none_or(|w| valid_bounded_id(w.as_str()))
+                && host_approval_receipt_id
+                    .as_ref()
+                    .is_none_or(|r| valid_bounded_id(r.as_str())))
+            .then_some(())
+            .ok_or_else(invalid)
+        }
+        C::DeleteExternalMcpServer { server_id } | C::RevokeMcpOAuth { server_id } => {
+            valid_bounded_id(server_id.as_str())
+                .then_some(())
+                .ok_or_else(invalid)
+        }
+        C::StartMcpOAuth {
+            server_id,
+            redirect_uri,
+            extra_scopes,
+        } => (valid_bounded_id(server_id.as_str())
+            && crate::v3::endpoint(redirect_uri, true)
+            && extra_scopes.len() <= hex_protocol::MAX_OAUTH_SCOPES
+            && extra_scopes.iter().all(|s| {
+                !s.is_empty()
+                    && s.len() <= 256
+                    && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ApproveWorkspaceMcpConfig {
+            workspace_scope_id,
+            rel_path,
+            expected_sha256,
+            host_approval_receipt_id,
+        }
+        | C::ApproveWorkspaceHookConfig {
+            workspace_scope_id,
+            rel_path,
+            expected_sha256,
+            host_approval_receipt_id,
+        } => (valid_bounded_id(workspace_scope_id.as_str())
+            && valid_safe_rel_path(rel_path)
+            && rel_path.len() <= hex_protocol::MAX_CONFIG_REL_PATH_BYTES
+            && crate::pair::sha256_hex(expected_sha256.as_str())
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::UpsertUserHook {
+            spec,
+            host_approval_receipt_id,
+        } => {
+            let scope_ok = match &spec.scope {
+                hex_protocol::UserHookScope::UserGlobal => true,
+                hex_protocol::UserHookScope::Workspace { workspace_scope_id } => {
+                    valid_bounded_id(workspace_scope_id.as_str())
+                }
+            };
+            let async_ok = !spec.run_async
+                || spec.event == hex_protocol::UserHookEvent::PostToolUse;
+            (valid_bounded_id(&spec.hook_id)
+                && scope_ok
+                && async_ok
+                && !spec.tool_matcher_glob.trim().is_empty()
+                && spec.tool_matcher_glob.len() <= 256
+                && !spec.tool_matcher_glob.chars().any(char::is_control)
+                && spec.path_matcher_glob.as_deref().is_none_or(|g| {
+                    !g.trim().is_empty()
+                        && g.len() <= 256
+                        && !g.chars().any(char::is_control)
+                        && !g.contains("..")
+                })
+                && !spec.command.trim().is_empty()
+                && spec.command.len() <= 512
+                && !spec.command.chars().any(char::is_control)
+                && spec.args.len() <= hex_protocol::MAX_HOOK_ARGS
+                && spec
+                    .args
+                    .iter()
+                    .all(|a| a.len() <= 512 && !a.chars().any(char::is_control))
+                && (hex_protocol::MIN_HOOK_TIMEOUT_MS..=hex_protocol::MAX_HOOK_TIMEOUT_MS)
+                    .contains(&spec.timeout_ms)
+                && spec
+                    .expected_digest
+                    .as_ref()
+                    .is_none_or(|d| crate::pair::sha256_hex(d.as_str()))
+                && spec
+                    .description
+                    .as_deref()
+                    .is_none_or(|d| crate::workspace::source_safe_text(d, 512))
+                && host_approval_receipt_id
+                    .as_ref()
+                    .is_none_or(|r| valid_bounded_id(r.as_str())))
+            .then_some(())
+            .ok_or_else(invalid)
+        }
+        C::DeleteUserHook { hook_id } => valid_bounded_id(hook_id)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::SynthesizeUserHookDraft {
+            prompt,
+            workspace_scope_id,
+        } => (!prompt.trim().is_empty()
+            && crate::workspace::source_safe_text(
+                prompt,
+                hex_protocol::MAX_HOOK_SYNTHESIS_PROMPT_BYTES,
+            )
+            && workspace_scope_id
+                .as_ref()
+                .is_none_or(|w| valid_bounded_id(w.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::SaveAskWizardDraft { wizard_id, answers }
+        | C::SubmitAskWizard { wizard_id, answers } => {
+            (crate::approval::v7(wizard_id.as_str())
+                && answers.len() <= hex_protocol::MAX_ASK_WIZARD_QUESTIONS
+                && answers.iter().all(|a| {
+                    valid_bounded_id(&a.question_id)
+                        && a.selected_option_ids.len() <= hex_protocol::MAX_ASK_WIZARD_OPTIONS
+                        && a.selected_option_ids.iter().all(|o| valid_bounded_id(o))
+                        && a.custom_text.as_deref().is_none_or(|t| {
+                            crate::workspace::source_safe_text(
+                                t,
+                                hex_protocol::MAX_ASK_WIZARD_TEXT_BYTES,
+                            )
+                        })
+                }))
+            .then_some(())
+            .ok_or_else(invalid)
+        }
+        C::CancelAskWizard { wizard_id } => crate::approval::v7(wizard_id.as_str())
+            .then_some(())
+            .ok_or_else(invalid),
+        C::AnswerQuestionBubble {
+            bubble_id,
+            bubble_epoch,
+            answer_text,
+            evidence_refs,
+        } => (crate::approval::v7(bubble_id.as_str())
+            && bubble_epoch.get() >= 1
+            && !answer_text.trim().is_empty()
+            && crate::workspace::source_safe_text(
+                answer_text,
+                hex_protocol::MAX_QUESTION_BUBBLE_TEXT_BYTES,
+            )
+            && evidence_refs.len() <= hex_protocol::MAX_WIZARD_CONTEXT_REFS
+            && evidence_refs.iter().all(|r| {
+                valid_safe_rel_path(&r.rel_path)
+                    && r.label
+                        .as_deref()
+                        .is_none_or(|l| crate::workspace::source_safe_text(l, 256))
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DismissQuestionBubble {
+            bubble_id,
+            bubble_epoch,
+        } => (crate::approval::v7(bubble_id.as_str()) && bubble_epoch.get() >= 1)
+            .then_some(())
+            .ok_or_else(invalid),
+        C::SwitchToCliPty {
+            session_id,
+            bot_id,
+            manifest_id,
+            cols,
+            rows,
+        } => (crate::approval::v7(session_id.as_str())
+            && valid_bounded_id(bot_id.as_str())
+            && manifest_id.as_deref().is_none_or(valid_bounded_id)
+            && cols.is_none_or(|c| (20..=500).contains(&c))
+            && rows.is_none_or(|r| (5..=200).contains(&r)))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::ReconcileCliPtyExit {
+            session_id,
+            lease_id,
+            ..
+        } => (crate::approval::v7(session_id.as_str()) && crate::approval::v7(lease_id.as_str()))
+            .then_some(())
+            .ok_or_else(invalid),
+        C::UpsertCliAdapterManifest {
+            manifest,
+            host_approval_receipt_id,
+        } => (valid_bounded_id(&manifest.manifest_id)
+            && !manifest.display_name.trim().is_empty()
+            && crate::workspace::source_safe_text(&manifest.display_name, 128)
+            && manifest.bin_path.starts_with('/')
+            && manifest.bin_path.len() <= 512
+            && !manifest.bin_path.chars().any(char::is_control)
+            && !manifest.bin_path.contains("..")
+            && manifest
+                .bin_sha256
+                .as_ref()
+                .is_none_or(|h| crate::pair::sha256_hex(h.as_str()))
+            && manifest.new_args.len() <= hex_protocol::MAX_CLI_MANIFEST_ARGS
+            && manifest.resume_args.len() <= hex_protocol::MAX_CLI_MANIFEST_ARGS
+            && manifest.env_allowlist.len() <= hex_protocol::MAX_CLI_MANIFEST_ENV_KEYS
+            && manifest
+                .new_args
+                .iter()
+                .chain(manifest.resume_args.iter())
+                .all(|a| a.len() <= 256 && !a.chars().any(char::is_control))
+            && manifest
+                .env_allowlist
+                .iter()
+                .all(|k| valid_bounded_id(k) && !k.contains('='))
+            && manifest
+                .session_id_regex
+                .as_deref()
+                .is_none_or(|r| !r.is_empty() && r.len() <= 256 && !r.chars().any(char::is_control))
+            && manifest.transcript_glob.as_deref().is_none_or(|g| {
+                !g.is_empty()
+                    && g.len() <= 256
+                    && !g.chars().any(char::is_control)
+                    && !g.contains("..")
+            })
+            && serde_json::to_vec(manifest)
+                .is_ok_and(|b| b.len() <= hex_protocol::MAX_CLI_MANIFEST_JSON_BYTES)
+            && host_approval_receipt_id
+                .as_ref()
+                .is_none_or(|r| valid_bounded_id(r.as_str())))
+        .then_some(())
+        .ok_or_else(invalid),
+        C::DeleteCliAdapterManifest { manifest_id } => valid_bounded_id(manifest_id)
+            .then_some(())
+            .ok_or_else(invalid),
     }
 }
 
@@ -1522,6 +1816,38 @@ impl Lane {
                     }
                     (Self::Query, request_id)
                 }
+                Q::ListExternalMcpServers { workspace_scope_id }
+                | Q::ListUserHooks { workspace_scope_id } => {
+                    if !workspace_scope_id
+                        .as_ref()
+                        .is_none_or(|w| valid_bounded_id(w.as_str()))
+                    {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::GetAskWizard { wizard_id } => {
+                    if !crate::approval::v7(wizard_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListAskWizards { session_id, .. }
+                | Q::GetCliInteropLease { session_id } => {
+                    if !crate::approval::v7(session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListQuestionBubbles {
+                    parent_session_id, ..
+                } => {
+                    if !crate::approval::v7(parent_session_id.as_str()) {
+                        return Err(invalid());
+                    }
+                    (Self::Query, request_id)
+                }
+                Q::ListCliAdapterManifests => (Self::Query, request_id),
             },
             _ => return Err(invalid()),
         };

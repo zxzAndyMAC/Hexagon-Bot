@@ -47,6 +47,22 @@ pub fn timeline(entry: &TimelineEntry) -> bool {
                 && capsule_id.as_deref().is_none_or(crate::approval::v7)
                 && workspace::source_safe_text(measurement_source, 128);
         }
+        TimelineEntryKind::CliInteropDelta {
+            lease_id,
+            backend_id,
+            summary,
+            ..
+        } => {
+            return crate::approval::v7(lease_id.as_str())
+                && id(backend_id.as_str())
+                && &summary.lease_id == lease_id
+                && summary
+                    .goal
+                    .as_deref()
+                    .is_none_or(|g| workspace::source_safe_text(g, MAX_CLI_INTEROP_SUMMARY_BYTES))
+                && summary.edits.len() <= MAX_CLI_RECONCILE_ITEMS
+                && summary.pending.len() <= MAX_CLI_RECONCILE_ITEMS;
+        }
         _ => return true,
     };
     attachments.iter().all(|a| match a {
@@ -790,8 +806,111 @@ pub fn query(q: &Q, s: &S) -> bool {
                 && global_default.is_valid()
                 && (session_id.is_some() || room_override.is_none())
         }
+        (
+            Q::ListExternalMcpServers { .. },
+            S::ExternalMcpServerList {
+                servers,
+                workspace_approvals,
+            },
+        ) => {
+            servers.len() <= MAX_EXTERNAL_MCP_SERVERS
+                && servers.iter().all(|s| {
+                    id(s.server_id.as_str())
+                        && workspace::source_safe_text(&s.display_name, 128)
+                        && s.oauth_secret_ref
+                            .as_ref()
+                            .is_none_or(|r| workspace::public_text(&r.redacted_label))
+                })
+                && workspace_approvals.iter().all(|a| {
+                    id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str())
+                })
+        }
+        (
+            Q::ListUserHooks { .. },
+            S::UserHookList {
+                hooks,
+                workspace_approvals,
+            },
+        ) => {
+            hooks.len() <= MAX_USER_HOOKS
+                && hooks.iter().all(|h| id(&h.hook_id))
+                && workspace_approvals.iter().all(|a| {
+                    id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str())
+                })
+        }
+        (Q::GetAskWizard { wizard_id }, S::AskWizardDetail { wizard }) => wizard
+            .as_ref()
+            .is_none_or(|w| &w.wizard_id == wizard_id && valid_ask_wizard_view(w)),
+        (
+            Q::ListAskWizards { session_id, .. },
+            S::AskWizardList {
+                session_id: sid,
+                wizards,
+            },
+        ) => {
+            session_id == sid
+                && wizards
+                    .iter()
+                    .all(|w| &w.session_id == sid && valid_ask_wizard_view(w))
+        }
+        (
+            Q::ListQuestionBubbles {
+                parent_session_id, ..
+            },
+            S::QuestionBubbleList {
+                parent_session_id: sid,
+                bubbles,
+            },
+        ) => {
+            parent_session_id == sid
+                && bubbles
+                    .iter()
+                    .all(|b| &b.parent_session_id == sid && valid_question_bubble_view(b))
+        }
+        (
+            Q::GetCliInteropLease { session_id },
+            S::CliInteropLeaseDetail {
+                session_id: sid,
+                lease,
+            },
+        ) => {
+            session_id == sid
+                && lease.as_ref().is_none_or(|l| {
+                    &l.session_id == sid
+                        && crate::approval::v7(l.lease_id.as_str())
+                        && id(l.bot_id.as_str())
+                        && id(l.backend_id.as_str())
+                })
+        }
+        (Q::ListCliAdapterManifests, S::CliAdapterManifestList { manifests }) => manifests
+            .iter()
+            .all(|m| id(&m.manifest_id) && m.bin_path.starts_with('/')),
         _ => false,
     }
+}
+
+pub(crate) fn valid_ask_wizard_view(w: &AskWizardView) -> bool {
+    crate::approval::v7(w.wizard_id.as_str())
+        && crate::approval::v7(w.session_id.as_str())
+        && id(w.turn_id.as_str())
+        && (1..=MAX_ASK_WIZARD_QUESTIONS).contains(&w.questions.len())
+        && w.questions.iter().all(|q| {
+            id(&q.question_id)
+                && workspace::source_safe_text(&q.header, MAX_ASK_WIZARD_HEADER_BYTES)
+                && workspace::source_safe_text(&q.prompt, MAX_ASK_WIZARD_TEXT_BYTES)
+                && (MIN_ASK_WIZARD_OPTIONS..=MAX_ASK_WIZARD_OPTIONS).contains(&q.options.len())
+        })
+}
+
+pub(crate) fn valid_question_bubble_view(b: &QuestionBubbleView) -> bool {
+    crate::approval::v7(b.bubble_id.as_str())
+        && crate::approval::v7(b.parent_session_id.as_str())
+        && id(b.child_task_id.as_str())
+        && b.bubble_epoch.get() >= 1
+        && workspace::source_safe_text(&b.question, MAX_QUESTION_BUBBLE_TEXT_BYTES)
+        && b.answer_text
+            .as_deref()
+            .is_none_or(|t| workspace::source_safe_text(t, MAX_QUESTION_BUBBLE_TEXT_BYTES))
 }
 pub fn valid(c: &C) -> bool {
     match c {
@@ -1622,6 +1741,108 @@ pub fn command(c: &C, a: &A) -> bool {
                 && serde_json::to_vec(a)
                     .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
         }
+        (
+            C::UpsertExternalMcpServer { input, .. },
+            A::ExternalMcpServerSaved { server },
+        ) => {
+            id(server.server_id.as_str())
+                && input
+                    .server_id
+                    .as_ref()
+                    .is_none_or(|sid| sid == &server.server_id)
+                && server.transport_kind == input.transport_kind
+        }
+        (
+            C::DeleteExternalMcpServer { server_id },
+            A::ExternalMcpServerDeleted { server_id: sid },
+        ) => server_id == sid,
+        (C::StartMcpOAuth { server_id, .. }, A::McpOAuthStarted { result }) => {
+            server_id == &result.server_id
+                && crate::invoke::validate_external_https_url(&result.authorize_url).is_ok()
+                && !result.state.is_empty()
+                && result.state.len() <= 2_048
+        }
+        (
+            C::RevokeMcpOAuth { server_id },
+            A::McpOAuthRevoked { server_id: sid, .. },
+        ) => server_id == sid,
+        (
+            C::ApproveWorkspaceMcpConfig {
+                workspace_scope_id,
+                rel_path,
+                expected_sha256,
+                ..
+            },
+            A::WorkspaceMcpConfigApproved { approval },
+        ) => {
+            workspace_scope_id == &approval.workspace_scope_id
+                && rel_path == &approval.rel_path
+                && expected_sha256 == &approval.sha256
+        }
+        (C::UpsertUserHook { spec, .. }, A::UserHookSaved { spec: saved }) => {
+            spec.hook_id == saved.hook_id && spec.event == saved.event
+        }
+        (C::DeleteUserHook { hook_id }, A::UserHookDeleted { hook_id: hid }) => hook_id == hid,
+        (
+            C::ApproveWorkspaceHookConfig {
+                workspace_scope_id,
+                rel_path,
+                expected_sha256,
+                ..
+            },
+            A::WorkspaceHookConfigApproved { approval },
+        ) => {
+            workspace_scope_id == &approval.workspace_scope_id
+                && rel_path == &approval.rel_path
+                && expected_sha256 == &approval.sha256
+        }
+        (C::SynthesizeUserHookDraft { .. }, A::UserHookDraftSynthesized { result }) => {
+            id(&result.draft.hook_id)
+                && workspace::source_safe_text(&result.rationale, 2_048)
+        }
+        (
+            C::SaveAskWizardDraft { wizard_id, .. }
+            | C::SubmitAskWizard { wizard_id, .. }
+            | C::CancelAskWizard { wizard_id },
+            A::AskWizardUpdated { wizard },
+        ) => wizard_id == &wizard.wizard_id && valid_ask_wizard_view(wizard),
+        (
+            C::AnswerQuestionBubble { bubble_id, .. }
+            | C::DismissQuestionBubble { bubble_id, .. },
+            A::QuestionBubbleUpdated { bubble },
+        ) => bubble_id == &bubble.bubble_id && valid_question_bubble_view(bubble),
+        (
+            C::SwitchToCliPty {
+                session_id,
+                bot_id,
+                ..
+            },
+            A::CliPtySwitched { lease },
+        ) => {
+            session_id == &lease.session_id
+                && bot_id == &lease.bot_id
+                && crate::approval::v7(lease.lease_id.as_str())
+        }
+        (
+            C::ReconcileCliPtyExit {
+                session_id,
+                lease_id,
+                ..
+            },
+            A::CliPtyExitReconciled { lease, summary },
+        ) => {
+            session_id == &lease.session_id
+                && lease_id == &lease.lease_id
+                && lease_id == &summary.lease_id
+        }
+        (
+            C::UpsertCliAdapterManifest { manifest, .. },
+            A::CliAdapterManifestSaved { manifest: saved },
+        ) => manifest.manifest_id == saved.manifest_id && saved.bin_path.starts_with('/'),
+        (
+            C::DeleteCliAdapterManifest { manifest_id },
+            A::CliAdapterManifestDeleted { manifest_id: mid },
+        ) => manifest_id == mid,
         _ => false,
     }
 }

@@ -64,6 +64,7 @@ fn sample_backend(
         model_descriptors: Vec::new(),
         steer_capability: SteerCapability::default(),
         dispatch_readiness: None,
+        execution_readiness: None,
     }
 }
 

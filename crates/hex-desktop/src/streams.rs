@@ -854,6 +854,56 @@ pub(crate) fn matches_topic(topic: &StreamTopic, payload: &StreamPayload, seq: S
                     )
             }
             Switchover { trace, seq: inner } => *inner == seq && id == &trace.session_id,
+            QuestionWizardOpened {
+                session_id,
+                turn_id,
+                wizard,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && &wizard.session_id == session_id
+                    && &wizard.turn_id == turn_id
+                    && crate::rpc::valid_ask_wizard_view(wizard)
+            }
+            QuestionWizardUpdated {
+                session_id,
+                wizard_id,
+                needs_you_item_id,
+                seq: inner,
+                ..
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && crate::approval::v7(wizard_id.as_str())
+                    && needs_you_item_id
+                        .as_ref()
+                        .is_none_or(|n| crate::v3::id(n.as_str()))
+            }
+            QuestionBubbleOpened {
+                session_id,
+                bubble,
+                seq: inner,
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && &bubble.parent_session_id == session_id
+                    && crate::rpc::valid_question_bubble_view(bubble)
+            }
+            QuestionBubbleResolved {
+                session_id,
+                bubble_id,
+                child_task_id,
+                bubble_epoch,
+                seq: inner,
+                ..
+            } => {
+                *inner == seq
+                    && id == session_id
+                    && crate::approval::v7(bubble_id.as_str())
+                    && crate::v3::id(child_task_id.as_str())
+                    && bubble_epoch.get() >= 1
+            }
         },
         _ => false,
     }

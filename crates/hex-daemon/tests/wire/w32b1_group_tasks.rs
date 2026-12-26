@@ -155,6 +155,7 @@ fn w32b1_group_tasks_crud_optimistic_lock_comments_streams_and_restart() -> Test
             owner_bot_id: None,
             linked_turn_id: None,
             linked_rel_paths: None,
+            force_reason: None,
         })?,
         Err(ErrorCode::Conflict)
     );
@@ -168,6 +169,7 @@ fn w32b1_group_tasks_crud_optimistic_lock_comments_streams_and_restart() -> Test
         owner_bot_id: Some(OptionalStringPatch::Clear),
         linked_turn_id: None,
         linked_rel_paths: None,
+        force_reason: None,
     })?
     else {
         return Err("updated".into());
@@ -187,6 +189,7 @@ fn w32b1_group_tasks_crud_optimistic_lock_comments_streams_and_restart() -> Test
             owner_bot_id: None,
             linked_turn_id: None,
             linked_rel_paths: None,
+            force_reason: None,
         })?,
         Err(ErrorCode::Conflict)
     );
@@ -203,6 +206,7 @@ fn w32b1_group_tasks_crud_optimistic_lock_comments_streams_and_restart() -> Test
         }),
         linked_turn_id: None,
         linked_rel_paths: None,
+        force_reason: None,
     })?
     else {
         return Err("reopened".into());
@@ -422,6 +426,7 @@ fn w32b1_group_task_live_enrichment_quota_cascades_and_upgrade_probe() -> Test {
             owner_bot_id: None,
             linked_turn_id: None,
             linked_rel_paths: None,
+            force_reason: None,
         })?,
         Err(ErrorCode::QuotaExhausted)
     );

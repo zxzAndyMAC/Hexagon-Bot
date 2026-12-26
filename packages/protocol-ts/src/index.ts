@@ -2,6 +2,7 @@ export type * from "./bindings";
 
 import type {
   ApprovalReceiptId,
+  AskWizardDraftAnswer,
   AttachmentToken,
   AuditLogFilter,
   BackendDispatchReadiness,
@@ -10,6 +11,7 @@ import type {
   BotVoiceProfile,
   CandidateRejectTag,
   CapabilityOverride,
+  CliAdapterManifest,
   ClientFrame,
   CommandId,
   CommandRequest,
@@ -32,6 +34,8 @@ import type {
   HiringCancelReason,
   HiringId,
   ManagedProcessId,
+  McpServerDraftInput,
+  McpServerId,
   NativeExecutionMode,
   PersonaOverlay,
   QueryRequest,
@@ -53,9 +57,11 @@ import type {
   TextHighlightRange,
   TurnId,
   UiResumeState,
+  UserToolHookSpec,
   UuidV7,
   VoiceSettings,
   VoiceSynthChunk,
+  WizardContextRef,
   WorkspaceEntryKind,
   WorkspaceScopeId,
   WorkspaceUploadId,
@@ -3024,5 +3030,136 @@ export function createManageContextEpochFrame(
     session_id: sessionId,
     context_epoch_id: contextEpochId,
     action,
+  });
+}
+
+// ADE-CORE-P1B/P1C + D61 operational bounds & frame constructors
+export const MAX_EXTERNAL_MCP_SERVERS = 64 as const;
+export const MAX_USER_HOOKS = 64 as const;
+export const MAX_HOOK_ARGS = 32 as const;
+export const MIN_HOOK_TIMEOUT_MS = 100 as const;
+export const DEFAULT_HOOK_TIMEOUT_MS = 5_000 as const;
+export const MAX_HOOK_TIMEOUT_MS = 30_000 as const;
+export const MAX_HOOK_SYNTHESIS_PROMPT_BYTES = 4_096 as const;
+export const MAX_ASK_WIZARD_QUESTIONS = 4 as const;
+export const MIN_ASK_WIZARD_OPTIONS = 2 as const;
+export const MAX_ASK_WIZARD_OPTIONS = 4 as const;
+export const MAX_ASK_WIZARD_TEXT_BYTES = 2_048 as const;
+export const MAX_QUESTION_BUBBLE_TEXT_BYTES = 2_048 as const;
+export const MAX_GROUP_TASK_FORCE_REASON_BYTES = 512 as const;
+export const MAX_CLI_INTEROP_SUMMARY_BYTES = 4_096 as const;
+export const MAX_CLI_MANIFEST_JSON_BYTES = 16_384 as const;
+
+export function createListExternalMcpServersFrame(
+  requestId: RequestId,
+  workspaceScopeId?: WorkspaceScopeId | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_external_mcp_servers",
+    workspace_scope_id: workspaceScopeId ?? null,
+  });
+}
+
+export function createUpsertExternalMcpServerFrame(
+  requestId: RequestId,
+  input: McpServerDraftInput,
+  hostApprovalReceiptId?: ApprovalReceiptId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "upsert_external_mcp_server",
+    input,
+    host_approval_receipt_id: hostApprovalReceiptId ?? null,
+  });
+}
+
+export function createStartMcpOAuthFrame(
+  requestId: RequestId,
+  serverId: McpServerId,
+  redirectUri: string,
+  extraScopes: string[] = [],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "start_mcp_oauth",
+    server_id: serverId,
+    redirect_uri: redirectUri,
+    extra_scopes: extraScopes,
+  });
+}
+
+export function createListUserHooksFrame(
+  requestId: RequestId,
+  workspaceScopeId?: WorkspaceScopeId | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_user_hooks",
+    workspace_scope_id: workspaceScopeId ?? null,
+  });
+}
+
+export function createUpsertUserHookFrame(
+  requestId: RequestId,
+  spec: UserToolHookSpec,
+  hostApprovalReceiptId?: ApprovalReceiptId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "upsert_user_hook",
+    spec,
+    host_approval_receipt_id: hostApprovalReceiptId ?? null,
+  });
+}
+
+export function createSubmitAskWizardFrame(
+  requestId: RequestId,
+  wizardId: UuidV7,
+  answers: AskWizardDraftAnswer[],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "submit_ask_wizard",
+    wizard_id: wizardId,
+    answers,
+  });
+}
+
+export function createAnswerQuestionBubbleFrame(
+  requestId: RequestId,
+  bubbleId: UuidV7,
+  bubbleEpoch: SafeU64,
+  answerText: string,
+  evidenceRefs: WizardContextRef[] = [],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "answer_question_bubble",
+    bubble_id: bubbleId,
+    bubble_epoch: assertSafeU64(bubbleEpoch, "bubble_epoch"),
+    answer_text: answerText,
+    evidence_refs: evidenceRefs,
+  });
+}
+
+export function createSwitchToCliPtyFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  botId: BotId,
+  options?: { manifestId?: string | null; cols?: number | null; rows?: number | null },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "switch_to_cli_pty",
+    session_id: sessionId,
+    bot_id: botId,
+    manifest_id: options?.manifestId ?? null,
+    cols: options?.cols ?? null,
+    rows: options?.rows ?? null,
+  });
+}
+
+export function createUpsertCliAdapterManifestFrame(
+  requestId: RequestId,
+  manifest: CliAdapterManifest,
+  hostApprovalReceiptId?: ApprovalReceiptId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "upsert_cli_adapter_manifest",
+    manifest,
+    host_approval_receipt_id: hostApprovalReceiptId ?? null,
   });
 }

@@ -236,6 +236,7 @@ fn status(
         model_descriptors: Vec::new(),
         steer_capability: SteerCapability::default(),
         dispatch_readiness: None,
+        execution_readiness: None,
     }
 }
 impl Drop for DiscoveryCache {

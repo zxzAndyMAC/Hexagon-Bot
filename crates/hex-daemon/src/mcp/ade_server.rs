@@ -3,6 +3,8 @@
 //! 256-bit per-session auth token, recursive `effective_session_permission`, and
 //! B2 `browser_tools` / `proc_tools` / `plan_tools` dispatch.
 
+use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
+use crate::transport::wire::ask_wizard::{append_ade_tool_if_enabled, try_dispatch_ade_ask};
 use crate::transport::wire::{AdeWorkRoot, browser_tools, effective_session_permission};
 use crate::{Error, Result, auth::workspace, pty::proc_host::ManagedProcHost, store::Store};
 use browser_tools::{
@@ -279,10 +281,11 @@ impl AdeMcpServer {
                     AdeToolSurface::FullWorkspaceAde => &ADE_MCP_TOOLS,
                     AdeToolSurface::SessionControlOnly => &SESSION_CONTROL_MCP_TOOLS,
                 };
-                let tools: Vec<Value> = list
+                let mut tools: Vec<Value> = list
                     .iter()
                     .map(|n| json!({"name":n,"description":format!("Hexagon tool {n}"),"inputSchema":{"type":"object"}}))
                     .collect();
+                append_ade_tool_if_enabled(&mut tools);
                 rpc_ok(id, json!({ "tools": tools }))
             }
             "tools/call" => self.handle_tool_call(id, &params),
@@ -292,16 +295,9 @@ impl AdeMcpServer {
 
     fn scope_ok(&self, obj: &Value) -> bool {
         let eq = |k, want: &str| obj.get(k).and_then(Value::as_str).is_none_or(|v| v == want);
-        let session_ok = eq("session_id", self.binding.session_id.as_str());
-        if self.surface == AdeToolSurface::SessionControlOnly {
-            session_ok
-        } else {
-            session_ok
-                && eq(
-                    "workspace_scope_id",
-                    self.binding.workspace_scope_id.as_str(),
-                )
-        }
+        eq("session_id", self.binding.session_id.as_str())
+            && (self.surface == AdeToolSurface::SessionControlOnly
+                || eq("workspace_scope_id", self.binding.workspace_scope_id.as_str()))
     }
 
     fn verify_auth(&self, req: &Value, params: &Value) -> Result<()> {
@@ -337,21 +333,17 @@ impl AdeMcpServer {
         if !self.scope_ok(&args) {
             return rpc_err(id, -32001, "Cross-session or cross-workspace call denied");
         }
+        if let Some(res) = try_dispatch_ade_ask(
+            &self.store, &self.revoked, &self.binding.session_id,
+            &self.binding.workspace_scope_id, self.bot_id.as_ref(), name, &args,
+        ) {
+            return self.format_tool_result(id, res);
+        }
         if self.surface == AdeToolSurface::SessionControlOnly {
             let out = super::dispatch_session_control_mcp(
-                &self.store,
-                &self.binding.session_id,
-                self.bot_id.as_ref(),
-                name,
-                &args,
+                &self.store, &self.binding.session_id, self.bot_id.as_ref(), name, &args,
             );
-            return match out {
-                Ok(text) => rpc_ok(
-                    id,
-                    json!({"content":[{"type":"text","text":self.scrub(&text)}],"isError":false}),
-                ),
-                Err((code, msg)) => rpc_err(id, code, &self.scrub(&msg)),
-            };
+            return self.format_tool_result(id, out);
         }
         if !ADE_MCP_TOOLS.contains(&name) {
             return rpc_err(id, -32003, "Denied: unknown ADE tool");
@@ -367,18 +359,28 @@ impl AdeMcpServer {
             return rpc_err(id, -32001, "Session binding or permission check failed");
         };
         if mode == CoreMode::ReadOnlyPlan
-            && matches!(
-                name,
-                TOOL_BROWSER_INTERACT | TOOL_HEX_PROC_START | TOOL_HEX_PROC_STOP
-            )
+            && matches!(name, TOOL_BROWSER_INTERACT | TOOL_HEX_PROC_START | TOOL_HEX_PROC_STOP)
         {
             return rpc_err(id, -32003, "Denied by ReadOnlyPlan (L0) policy");
         }
-        match self.dispatch_tool(name, &args, mode) {
-            Ok(text) => rpc_ok(
-                id,
-                json!({"content":[{"type":"text","text":self.scrub(&text)}],"isError":false}),
-            ),
+        let (effective_args, hook_req) = match run_ade_pre_tool(
+            &self.store, &self.binding.session_id, &self.binding.workspace_scope_id,
+            &self.binding.workspace_path, mode, name, args,
+        ) {
+            Ok(res) => res,
+            Err(reason) => return rpc_err(id, -32003, &self.scrub(&reason)),
+        };
+        if !effective_args.is_object() || !self.scope_ok(&effective_args) {
+            return rpc_err(id, -32001, "Rewritten tool arguments failed scope check");
+        }
+        let mut out = self.dispatch_tool(name, &effective_args, mode);
+        run_ade_post_tool(&self.store, hook_req.as_ref(), &mut out);
+        self.format_tool_result(id, out)
+    }
+
+    fn format_tool_result(&self, id: Value, out: std::result::Result<String, (i32, String)>) -> String {
+        match out {
+            Ok(text) => rpc_ok(id, json!({"content":[{"type":"text","text":self.scrub(&text)}],"isError":false})),
             Err((code, msg)) => rpc_err(id, code, &self.scrub(&msg)),
         }
     }

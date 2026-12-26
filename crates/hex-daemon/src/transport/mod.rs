@@ -139,6 +139,14 @@ pub enum Request {
         receipt_id: Uuid,
         binding_digest: [u8; 32],
     },
+    CompleteMcpOAuthCallback {
+        server_id: hex_protocol::McpServerId,
+        state: String,
+        code: String,
+        #[serde(default)]
+        issuer: Option<String>,
+        redirect_uri: String,
+    },
     SubscribeVoiceSynth,
     AttestHumanApproval {
         kind: String,
@@ -372,6 +380,10 @@ mod onboarding;
 mod runtime;
 pub(crate) mod wire;
 pub use wire::CuaSupervisor;
+pub use wire::ask_wizard::{
+    AskQuestionDispatcher, AskQuestionRequest, global_ask_dispatcher,
+    register_global_ask_dispatcher,
+};
 pub use wire::streams::lag::{LAG_RESYNC_REASON, MAX_SUBSCRIBER_LAG_BYTES, TopicByteIndex};
 mod logs;
 use crate::auth::workspace::{self as native_workspace, NativeGrant};
@@ -1093,6 +1105,21 @@ impl Kernel {
                 self.gate.application(runtime.session)?;
                 Ok(Reply::Count(self.resources.active_ade_mcp_count()))
             }
+            Request::CompleteMcpOAuthCallback {
+                server_id,
+                state,
+                code,
+                issuer,
+                redirect_uri,
+            } => wire::mcp_manage::complete_oauth_callback(
+                self,
+                runtime.session,
+                server_id,
+                state,
+                code,
+                issuer,
+                redirect_uri,
+            ),
             Request::WorkspaceGroup(members) => {
                 let grant = NativeGrant::cwd(db)?;
                 let id = db.group(&members)?;
@@ -1240,6 +1267,7 @@ impl Request {
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
+            CompleteMcpOAuthCallback { .. } => (subject, Op::Keychain),
             SubscribeVoiceSynth => (subject, Op::Read),
             ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
             PrepareWorkspaceTrash { .. }
