@@ -298,12 +298,15 @@ impl<H: NativeHost> Run<'_, H> {
         if used.len() >= MAX_ACP_CALLS && !used.contains_key(cid) {
             return Err(Denied);
         }
-        if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending)
-            && self.in_flight_direct_effects.remove(cid)
-            && status == "completed"
-        {
-            self.host().on_direct_effect_settled(cid);
-            return Ok(true);
+        if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending) {
+            let direct = self.in_flight_direct_effects.remove(cid);
+            if status != "cancelled" {
+                self.host().on_tool_result(cid, status == "failed")?;
+            }
+            if direct && status == "completed" {
+                self.host().on_direct_effect_settled(cid);
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -342,8 +345,8 @@ impl<H: NativeHost> Run<'_, H> {
             && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {
             *rejected_tool = false;
+            used.insert(cid.to_owned(), AcpCall::Pending);
             if risk != ToolRiskClass::ReadOnlyProbe {
-                used.insert(cid.to_owned(), AcpCall::Pending);
                 self.in_flight_direct_effects.insert(cid.to_owned());
             }
             Some(allow)

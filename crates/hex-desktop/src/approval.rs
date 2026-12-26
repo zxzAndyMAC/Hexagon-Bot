@@ -51,6 +51,25 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                     host_approval_receipt_id: None,
                     ..
                 }
+                | C::UpsertUserHook {
+                    spec:
+                        UserToolHookSpec {
+                            scope: UserHookScope::UserGlobal,
+                            enabled: true,
+                            ..
+                        },
+                    host_approval_receipt_id: None,
+                }
+                | C::ApproveWorkspaceHookConfig {
+                    host_approval_receipt_id: None,
+                    ..
+                }
+                | C::UpdateGroupTask {
+                    force_reason: Some(_),
+                    host_approval_receipt_id: None,
+                    status: Some(GroupTaskStatus::Done | GroupTaskStatus::Cancelled),
+                    ..
+                }
                 | C::UpsertExternalMcpServer {
                     input:
                         McpServerDraftInput {
@@ -160,6 +179,9 @@ pub enum Kind {
     ResolveToolApproval,
     UpdateAppSettings,
     AddMcpServer,
+    UpsertUserHook,
+    ApproveWorkspaceHookConfig,
+    ForceCloseGroupTask,
     ApproveWorkspaceMcpConfig,
     UpsertExternalMcpServer,
     CreateSkill,

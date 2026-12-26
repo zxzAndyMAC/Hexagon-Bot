@@ -4,7 +4,7 @@
 pub use super::AdeMcpUdsListener;
 use super::cred_free_bridge::mint_session_token;
 use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
-use crate::transport::wire::ask_wizard::{append_ade_tool_if_enabled, try_dispatch_ade_ask};
+use crate::transport::wire::ask_wizard::{self, ade::Binding as AskBinding};
 use crate::transport::wire::{AdeWorkRoot, browser_tools, effective_session_permission};
 use crate::{Error, Result, auth::workspace, pty::proc_host::ManagedProcHost, store::Store};
 use browser_tools::{
@@ -74,6 +74,7 @@ pub(crate) type ApproveMcp =
     Arc<dyn Fn(&str, bool, CoreMode, &AtomicBool) -> Result<()> + Send + Sync>;
 
 pub struct AdeMcpServer {
+    ask: Option<AskBinding>,
     approve_mcp: Option<ApproveMcp>,
     surface: AdeToolSurface,
     external: Option<super::registry::Route>,
@@ -155,6 +156,7 @@ impl AdeMcpServer {
             Arc::clone(ManagedProcHost::global()),
             Arc::new(AdeBrowserGateway::new(None)),
         )?;
+        server.ask = AskBinding::capture(&server.store, &server.binding.session_id, Some(&bot));
         server.bot_id = Some(bot);
         server.external = Some(route);
         server.approve_mcp = Some(approve);
@@ -171,6 +173,7 @@ impl AdeMcpServer {
         Ok(Self {
             surface: AdeToolSurface::SessionControlOnly,
             external: None,
+            ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
             approve_mcp: None,
             binding: AdeMcpSessionBinding {
                 session_id,
@@ -218,11 +221,8 @@ impl AdeMcpServer {
         let Ok(req) = serde_json::from_str::<Value>(line) else {
             return rpc_err(Value::Null, -32700, "Malformed JSON");
         };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let Some(method) = (req.get("jsonrpc").and_then(Value::as_str) == Some("2.0"))
-            .then(|| req.get("method").and_then(Value::as_str))
-            .flatten()
-        else {
+        let id = req["id"].clone();
+        let Some(method) = req["method"].as_str().filter(|_| req["jsonrpc"] == "2.0") else {
             return rpc_err(id, -32600, "Invalid JSON-RPC 2.0 request");
         };
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -237,7 +237,9 @@ impl AdeMcpServer {
             "tools/list" => {
                 let mut tools =
                     super::exposure::ade_tools(self.surface, &self.store, self.external.as_ref());
-                append_ade_tool_if_enabled(&mut tools);
+                if self.ask_binding(&params).is_some() {
+                    ask_wizard::append_ade_tool_if_enabled(&mut tools);
+                }
                 rpc_ok(id, json!({ "tools": tools }))
             }
             "tools/call" => self.handle_tool_call(id, &params),
@@ -245,26 +247,28 @@ impl AdeMcpServer {
         }
     }
 
+    fn ask_binding(&self, params: &Value) -> Option<&AskBinding> {
+        self.ask
+            .as_ref()
+            .filter(|ask| ask.allowed(&self.store, &self.binding, params))
+    }
+
     fn scope_ok(&self, obj: &Value) -> bool {
-        let eq = |k, want: &str| obj.get(k).and_then(Value::as_str).is_none_or(|v| v == want);
+        let eq = |k: &str, want: &str| obj.get(k).is_none_or(|v| v.as_str() == Some(want));
+        let scope = self.binding.workspace_scope_id.as_str();
         eq("session_id", self.binding.session_id.as_str())
             && (self.surface == AdeToolSurface::SessionControlOnly
-                || eq(
-                    "workspace_scope_id",
-                    self.binding.workspace_scope_id.as_str(),
-                ))
+                || eq("workspace_scope_id", scope))
     }
 
     fn verify_auth(&self, req: &Value, params: &Value) -> Result<()> {
         if self.is_revoked() || !self.scope_ok(params) {
             return Err(Error::Denied);
         }
-        let supplied = params
-            .get("_meta")
-            .and_then(|m| m.get("auth_token"))
-            .and_then(Value::as_str)
-            .or_else(|| params.get("auth_token").and_then(Value::as_str))
-            .or_else(|| req.get("auth_token").and_then(Value::as_str))
+        let supplied = params["_meta"]["auth_token"]
+            .as_str()
+            .or_else(|| params["auth_token"].as_str())
+            .or_else(|| req["auth_token"].as_str())
             .ok_or(Error::Denied)?;
         hmac::verify(
             &self.token_mac_key,
@@ -288,16 +292,11 @@ impl AdeMcpServer {
         if !self.scope_ok(&args) {
             return rpc_err(id, -32001, "Cross-session or cross-workspace call denied");
         }
-        if let Some(res) = try_dispatch_ade_ask(
-            &self.store,
-            &self.revoked,
-            &self.binding.session_id,
-            &self.binding.workspace_scope_id,
-            self.bot_id.as_ref(),
-            name,
-            &args,
-        ) {
-            return self.format_tool_result(id, res);
+        if name == ask_wizard::TOOL_ASK_QUESTION {
+            let Some(ask) = self.ask_binding(params) else {
+                return rpc_err(id, -32003, "Question unavailable");
+            };
+            return self.format_tool_result(id, ask.call(&self.store, &self.revoked, args));
         }
         if self.surface == AdeToolSurface::SessionControlOnly
             || (self.surface == AdeToolSurface::FullWorkspaceWithExternalMcp

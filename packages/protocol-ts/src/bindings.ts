@@ -892,7 +892,9 @@ host_approval_receipt_id?: ApprovalReceiptId | null } |
  */
 { op: "create_skill"; name: string; trigger_description: string; scope: SkillScope; body_markdown: string; slash_command?: SlashCommandSummary | null; lifecycle_hook?: LifecycleHookSpecSummary | null; host_approval_receipt_id?: ApprovalReceiptId | null } | { op: "dedupe_memories"; workspace_scope_id?: WorkspaceScopeId | null; bot_id?: BotId | null; dry_run?: boolean } | { op: "create_group_task"; group_id: GroupId; session_id?: SessionId | null; title: string; done_means?: string; status?: GroupTaskStatus; priority?: GroupTaskPriority; owner_bot_id?: BotId | null; linked_turn_id?: TurnId | null; linked_rel_paths?: string[] } | { op: "update_group_task"; task_id: GroupTaskId; expected_rev: SafeU64; title?: string | null; done_means?: string | null; status?: GroupTaskStatus | null; priority?: GroupTaskPriority | null; owner_bot_id?: OptionalStringPatch | null; linked_turn_id?: OptionalStringPatch | null; linked_rel_paths?: string[] | null; 
 /**  Optional human-supplied force-close override reason audited into `group_task_comments` (P1-5). */
-force_reason?: string | null } | 
+force_reason?: string | null; 
+/**  One-use native confirmation required only for a force-close. */
+host_approval_receipt_id?: ApprovalReceiptId | null } | 
 /**  Appends a user comment to a collaborative task (server-side author is always `User`). */
 { op: "add_group_task_comment"; task_id: GroupTaskId; body: string; reply_to_comment_id?: GroupTaskCommentId | null } | { op: "delete_group_task"; task_id: GroupTaskId; expected_rev: SafeU64 } | 
 /**

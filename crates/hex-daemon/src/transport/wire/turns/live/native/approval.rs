@@ -1,4 +1,4 @@
-//! Effective permission policy, native tool review and single-use commit (`<= 430L`).
+//! Effective permission policy, native tool review and single-use commit.
 use super::{approval_parse::Operation, *};
 use crate::transport::wire::turns::approval as ledger;
 use ToolApprovalResolution as Res;
@@ -147,19 +147,89 @@ fn extract_direct_effect_key(request: &Value) -> Option<String> {
         .as_str()
         .or_else(|| request["request"]["params"]["itemId"].as_str())
         .or_else(|| request["item"]["id"].as_str())
+        .or_else(|| request["tool_use_id"].as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
+impl tools::ToolExecCtx<'_> {
+    pub(in crate::transport::wire::turns::live) fn private_shell(&self, cmd: &str) -> bool {
+        approval_parse::recheck_direct_command(cmd, None, self.root).is_ok()
+    }
+}
+
 pub(super) struct Approved {
+    hook: Option<crate::hooks::HookEvalRequest>,
     call: NativeCall,
     authority: NativeAuthority,
     expires: Instant,
     operation: Operation,
+    result_key: Option<String>,
     settled_receipt: Option<(Option<String>, ToolReceiptSummary)>,
 }
 
 impl NativeRun {
+    fn check_hook(
+        &self,
+        op: &Operation,
+        request: &Value,
+    ) -> Result<(Option<crate::hooks::HookEvalRequest>, bool)> {
+        use crate::hooks::{self, HookEvalRequest, HookPreToolVerdict as V};
+        if !hooks::enabled() {
+            return Ok((None, false));
+        }
+        let (tool, paths) = match op {
+            Operation::Write(path, ..) => ("native_write", std::slice::from_ref(path)),
+            Operation::DirectWrite(paths, ..) => ("native_write", paths.as_slice()),
+            Operation::DirectCommand(..) => ("native_command", &[][..]),
+            Operation::Read(paths) => ("native_read", paths.as_slice()),
+        };
+        let mut req = HookEvalRequest {
+            session_id: self.lane.active.session_id.clone(),
+            workspace_scope_id: self.root.as_ref().map(|r| r.scope.clone()),
+            workspace_path: self.root.as_ref().map(|r| r.path().to_owned()),
+            permission_mode: self.binding.mode(),
+            tool_name: tool.into(),
+            target_path: None,
+            input_json: String::new(),
+        };
+        let mut input = request.clone();
+        if !paths.is_empty() {
+            input = serde_json::json!({"request":request,"files":paths.iter().map(|p|serde_json::json!({"rel_path":p})).collect::<Vec<_>>()});
+        }
+        req.set_input(&input);
+        self.redactor
+            .inspect_workspace_source(&req.input_json)
+            .map_err(|_| Error::Denied)?;
+        match hooks::global_evaluator().pre(&self.rt.store, &req, &self.parent)? {
+            V::Allow => Ok((Some(req), false)),
+            V::Ask { .. } if !matches!(op, Operation::Read(_)) => Ok((Some(req), true)),
+            // The upstream NativeCall digest is immutable, even after a human approval.
+            _ => Err(Error::Denied),
+        }
+    }
+
+    pub(super) fn post_hook(
+        &self,
+        hook: Option<&crate::hooks::HookEvalRequest>,
+        failed: bool,
+    ) -> Result<()> {
+        if let Some(req) = hook {
+            crate::hooks::global_evaluator().post(
+                &self.rt.store,
+                req,
+                if failed {
+                    "Native tool failed"
+                } else {
+                    "Native tool completed"
+                },
+                failed,
+                &self.parent,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn review_operation(
         &self,
         call: &NativeCall,
@@ -170,7 +240,7 @@ impl NativeRun {
                 crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
             });
             if ade_verified
-                && let Some(op @ Operation::Read) =
+                && let Some(op @ Operation::Read(_)) =
                     approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)?
             {
                 self.current()?;
@@ -184,13 +254,18 @@ impl NativeRun {
                     .binding
                     .expires
                     .min(Instant::now() + Duration::from_secs(300));
+                let Ok((hook, _)) = self.check_hook(&op, request) else {
+                    return Ok(None);
+                };
                 let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
                 require(pending.is_none() && Instant::now() < expires)?;
                 *pending = Some(Approved {
+                    hook,
                     call: call.clone(),
                     authority: NativeAuthority::Policy,
                     expires,
                     operation: op,
+                    result_key: extract_direct_effect_key(request),
                     settled_receipt: None,
                 });
                 return Ok(Some(NativeReceipt {
@@ -214,6 +289,9 @@ impl NativeRun {
             self.policy.allow_shell,
         )?;
         require(call.risk == op.risk())?;
+        let Ok((hook, ask)) = self.check_hook(&op, request) else {
+            return Ok(None);
+        };
         let mut authority = NativeAuthority::Policy;
         let expires = self
             .binding
@@ -221,10 +299,10 @@ impl NativeRun {
             .min(Instant::now() + Duration::from_secs(300));
         let call_id = call.digest.to_hex();
         let eff = self.binding.mode();
-        let base_h = call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
+        let base_h = ask || call.verdict != Verdict::AutoAllow || eff == Mode::ControlledApproval;
         let clip = |s: &str| s[..s.floor_char_boundary(512.min(s.len()))].to_owned();
         let spec = match &op {
-            Operation::Read => None,
+            Operation::Read(_) => None,
             Operation::Write(path, text, before) => {
                 require(eff != Mode::ReadOnlyPlan)?;
                 inspect_write(&self.redactor, path, text, before.as_deref())?;
@@ -291,6 +369,7 @@ impl NativeRun {
         );
         let mut settled_receipt = None;
         if let Some((tool_name, target, human, high_severity, note, bucket)) = spec {
+            let bucket = if ask { None } else { bucket };
             let reused_grant = if human && let Some(bucket) = bucket {
                 let (sid, bid, scope, generation, tier) = (
                     self.lane.active.session_id.clone(),
@@ -430,10 +509,12 @@ impl NativeRun {
         let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
         require(pending.is_none() && Instant::now() < expires)?;
         *pending = Some(Approved {
+            hook,
             call: call.clone(),
             authority,
             expires,
             operation: op,
+            result_key: extract_direct_effect_key(request),
             settled_receipt,
         });
         Ok(Some(NativeReceipt {
@@ -441,6 +522,19 @@ impl NativeRun {
             authority,
             expires,
         }))
+    }
+
+    fn await_result(
+        &self,
+        key: Option<String>,
+        hook: Option<crate::hooks::HookEvalRequest>,
+    ) -> Result<()> {
+        if let (Some(key), Some(hook)) = (key, hook) {
+            let mut pending = self.post_hooks.lock().map_err(|_| Error::Stopped)?;
+            require(!pending.contains_key(&key))?;
+            pending.insert(key, Some(hook));
+        }
+        Ok(())
     }
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
@@ -457,15 +551,18 @@ impl NativeRun {
             && self.active.load(Ordering::Acquire);
         require(ok)?;
         self.current()?;
-        if matches!(app.operation, Operation::Read) && self.root.is_none() {
+        if matches!(app.operation, Operation::Read(_)) && self.root.is_none() {
             let ade_verified = self.binding.ade.as_ref().is_some_and(|(p, h)| {
                 crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
             });
             require(ade_verified)?;
-            return Ok(());
+            return self.await_result(app.result_key, app.hook);
         }
         let root = self.root.as_ref().ok_or(Error::Denied)?;
-        if !matches!(app.operation, Operation::Read) {
+        let managed = matches!(app.operation, Operation::Write(..));
+        if let Operation::Read(paths) = &app.operation {
+            approval_parse::recheck_direct_paths(paths, root)?;
+        } else {
             self.installation.verify_content()?;
             let scm = matches!(
                 app.operation,
@@ -495,7 +592,9 @@ impl NativeRun {
                 Operation::DirectWrite(..) | Operation::DirectCommand(..)
             );
             let op = app.operation;
-            self.rt.store.db.write(move |db| {
+            let started = Arc::new(AtomicBool::new(false));
+            let executing = started.clone();
+            let result = self.rt.store.db.write(move |db| {
                 claim.check(db)?;
                 root.check(db)?;
                 let cur = policy(db, &lane)?;
@@ -507,7 +606,7 @@ impl NativeRun {
                     && Instant::now() < app.expires;
                 require(live)?;
                 match op {
-                    Operation::Read => Ok(()),
+                    Operation::Read(_) => Ok(()),
                     Operation::Write(path, text, before) => {
                         tools::check_ancestors_and_file(&root.shield()?, &path, false)
                             .map_err(|_| Error::Denied)?;
@@ -515,6 +614,7 @@ impl NativeRun {
                         if let Some(lock) = old.as_mut() {
                             root.prepare(&path, &text, lock)?;
                         }
+                        executing.store(true, Ordering::Release);
                         root.replace(&path, &text, old.as_mut())
                     }
                     Operation::DirectWrite(paths, ..) => {
@@ -525,7 +625,11 @@ impl NativeRun {
                         approval_parse::recheck_direct_command(&raw_cmd, cwd.as_deref(), &root)
                     }
                 }
-            })?;
+            });
+            if started.load(Ordering::Acquire) {
+                self.post_hook(app.hook.as_ref(), result.is_err())?;
+            }
+            result?;
             if is_direct_async {
                 self.effect_dispatched.store(true, Ordering::Release);
                 if let Some(entry) = app.settled_receipt
@@ -534,6 +638,9 @@ impl NativeRun {
                     queue.push_back(entry);
                 }
             }
+        }
+        if !managed {
+            self.await_result(app.result_key, app.hook)?;
         }
         self.negotiated(true).map_err(|_| Error::Stale)
     }

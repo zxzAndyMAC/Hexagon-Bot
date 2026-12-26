@@ -99,7 +99,8 @@ impl Host {
 
     fn execute_mcp_meta_tool(
         &mut self,
-        call: agent::live::ToolCallIntent,
+        mut call: agent::live::ToolCallIntent,
+        hook_review: bool,
     ) -> Result<agent::live::ToolCallExecution> {
         use crate::mcp::exposure::{MCP_INVOKE_NAME, TOOL_SEARCH_NAME};
         const MAX_MCP_RESULT_BYTES: usize = 16_384;
@@ -143,6 +144,10 @@ impl Host {
                 }
             }
             MCP_INVOKE_NAME => {
+                let arguments = call
+                    .args
+                    .as_object_mut()
+                    .and_then(|v| v.remove("arguments"));
                 let (Some(server_id), Some(tool_name), Some(arguments)) = (
                     call.args
                         .get("server_id")
@@ -152,7 +157,7 @@ impl Host {
                         .get("tool_name")
                         .and_then(serde_json::Value::as_str)
                         .filter(|s| !s.is_empty()),
-                    call.args.get("arguments").filter(|v| v.is_object()),
+                    arguments.filter(serde_json::Value::is_object),
                 ) else {
                     self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, "", false);
                     return Ok(agent::live::ToolCallExecution {
@@ -178,7 +183,7 @@ impl Host {
                 let (auth, handle) = match self
                     .rt
                     .store
-                    .mcp_session_authorize_invoke(&sid, server_id, tool_name, arguments, &ovr)
+                    .mcp_session_authorize_invoke(&sid, server_id, tool_name, &arguments, &ovr)
                 {
                     Ok(pair) => pair,
                     Err(Error::Denied) => {
@@ -224,24 +229,47 @@ impl Host {
                         && generation.as_ref() == Some(&root.generation)
                 });
                 let plan = core_mode == core::SessionPermissionMode::ReadOnlyPlan;
+                let denied = !bound
+                    || plan
+                    || bot_readonly_denied
+                    || verdict == hex_core::ToolPermissionVerdict::DenyReadOnlyPlan;
+                let allowed_input = || {
+                    self.work_root
+                        .as_ref()
+                        .is_some_and(|root| tools::mcp_input_allowed(root, &arguments))
+                };
+                if !denied
+                    && hook_review
+                    && (auth.spec.truncated
+                        || !serde_json::from_str(&auth.spec.input_schema_json)
+                            .is_ok_and(|schema| tools::schema::matches_schema(&schema, &arguments))
+                        || !allowed_input())
+                {
+                    self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                    return Ok(tools::blocked(
+                        "MCP schema or PrivacyShield rejected final arguments",
+                    ));
+                }
+                let binding = (denied
+                    || hook_review
+                    || verdict != hex_core::ToolPermissionVerdict::AutoAllow)
+                    .then(|| tools::LiveApprovalBroker::mcp_target(&auth, &arguments, hook_review))
+                    .transpose()?;
+                let requires_host_approval_receipt =
+                    hook_review || verdict == hex_core::ToolPermissionVerdict::RequireHumanApproval;
                 let g_input = guardian::GuardianInput {
                     session_id: &self.lane.active.session_id,
                     turn_id: &self.lane.active.turn_id,
                     tool_call_id: &call.call_id,
                     mode: guardian::to_guardian_mode(effective_mode),
                     tool_name: MCP_INVOKE_NAME,
-                    command_or_target: &target,
+                    command_or_target: binding.as_deref().unwrap_or(&target),
                     workspace_bound_ok: bound,
-                    requires_host_receipt: verdict
-                        == hex_core::ToolPermissionVerdict::RequireHumanApproval,
+                    requires_host_receipt: requires_host_approval_receipt,
                     secret: &self.secret,
                     parent_cancel: &self.token,
                 };
-                if !bound
-                    || plan
-                    || bot_readonly_denied
-                    || verdict == hex_core::ToolPermissionVerdict::DenyReadOnlyPlan
-                {
+                if denied {
                     let _ = guardian::record_deterministic(
                         &self.rt.store,
                         &g_input,
@@ -258,67 +286,79 @@ impl Host {
                         is_error: true,
                     });
                 }
-                match verdict {
-                    hex_core::ToolPermissionVerdict::AutoAllow => {}
-                    hex_core::ToolPermissionVerdict::RequireScopedApproval
-                    | hex_core::ToolPermissionVerdict::RequireHumanApproval => {
-                        let requires_host_approval_receipt =
-                            verdict == hex_core::ToolPermissionVerdict::RequireHumanApproval;
-                        let annotation = guardian::record_deterministic(
-                            &self.rt.store,
-                            &g_input,
-                            GuardianVerdictKind::EscalateNeedsYou,
-                            if requires_host_approval_receipt {
-                                "mcp tool requires human host approval"
-                            } else {
-                                "mcp tool requires scoped approval"
-                            },
-                        );
-                        let (approval_id, approval_rx) = self.services.approvals.register(
-                            &self.rt,
-                            tools::approval_broker::ApprovalRequestSpec {
-                                active: &self.lane.active,
-                                scope_id: scope_id.as_ref(),
-                                generation: generation.as_deref(),
-                                call_id: &call.call_id,
-                                tool_name: MCP_INVOKE_NAME,
-                                target: &target,
-                                tier: effective_tier,
-                                requires_host_approval_receipt,
-                                high_severity: requires_host_approval_receipt,
-                                guardian: Some(annotation),
-                                mcp_min_autonomy: Some(min_autonomy),
-                            },
-                        )?;
-                        let decision = tools::wait_for_approval(
-                            &approval_rx,
-                            &self.token,
-                            &self.services.approvals,
-                            &approval_id,
-                        )?;
-                        if decision == ToolApprovalResolution::Rejected {
-                            return Ok(agent::live::ToolCallExecution {
-                                content: "User denied tool execution".into(),
-                                is_error: true,
-                            });
-                        }
+                if let Some(approval_target) = binding.as_deref() {
+                    let annotation = guardian::record_deterministic(
+                        &self.rt.store,
+                        &g_input,
+                        GuardianVerdictKind::EscalateNeedsYou,
+                        if requires_host_approval_receipt {
+                            "mcp tool requires human host approval"
+                        } else {
+                            "mcp tool requires scoped approval"
+                        },
+                    );
+                    let (approval_id, approval_rx) = self.services.approvals.register(
+                        &self.rt,
+                        tools::approval_broker::ApprovalRequestSpec {
+                            active: &self.lane.active,
+                            scope_id: scope_id.as_ref(),
+                            generation: generation.as_deref(),
+                            call_id: &call.call_id,
+                            tool_name: MCP_INVOKE_NAME,
+                            target: approval_target,
+                            tier: effective_tier,
+                            requires_host_approval_receipt,
+                            high_severity: requires_host_approval_receipt,
+                            guardian: Some(annotation),
+                            mcp_min_autonomy: Some(min_autonomy),
+                        },
+                    )?;
+                    let decision = tools::wait_for_approval(
+                        &approval_rx,
+                        &self.token,
+                        &self.services.approvals,
+                        &approval_id,
+                    )?;
+                    if decision == ToolApprovalResolution::Rejected {
+                        return Ok(agent::live::ToolCallExecution {
+                            content: "User denied tool execution".into(),
+                            is_error: true,
+                        });
                     }
-                    hex_core::ToolPermissionVerdict::DenyReadOnlyPlan => {
-                        return Err(Error::Denied);
+                    let lane = self.lane.clone();
+                    let root = self.work_root.clone().ok_or(Error::Denied)?;
+                    let call_id = call.call_id.clone();
+                    let approved = approval_target.to_owned();
+                    let current = self.rt.store.db.call(move |db| {
+                        lane.check(db)?;
+                        root.check(db)?;
+                        tools::LiveApprovalBroker::check_mcp_dispatch(
+                            db,
+                            &lane.active,
+                            &approval_id,
+                            &call_id,
+                            &approved,
+                        )
+                    });
+                    if current.is_err() || (hook_review && !allowed_input()) {
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
+                        return Ok(tools::blocked("MCP approval or workspace policy changed"));
                     }
                 }
                 if self.token.is_cancelled() {
                     return Err(Error::Stale);
                 }
-                if !handle.is_enabled() {
+                if handle.server_id != auth.spec.server_id || !handle.is_enabled() {
                     self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, false);
                     return Ok(agent::live::ToolCallExecution {
                         content: format!("mcp_invoke denied: '{target}' was disabled"),
                         is_error: true,
                     });
                 }
-                match handle.client.call(tool_name, arguments.clone()) {
+                match handle.client.call(tool_name, arguments) {
                     Ok(val) => {
+                        let is_error =
+                            val.get("isError").and_then(serde_json::Value::as_bool) == Some(true);
                         let raw = serde_json::to_string(&val).map_err(|_| Error::Invalid)?;
                         let safe = core::strip_host_home_prefixes(&tools::sanitize_for_model(
                             &raw,
@@ -329,10 +369,10 @@ impl Host {
                         } else {
                             safe[..safe.floor_char_boundary(MAX_MCP_RESULT_BYTES)].to_owned()
                         };
-                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, true);
+                        self.emit_mcp_receipt(&call.call_id, MCP_INVOKE_NAME, &target, !is_error);
                         Ok(agent::live::ToolCallExecution {
                             content: bounded,
-                            is_error: false,
+                            is_error,
                         })
                     }
                     Err(err) => {
@@ -794,6 +834,139 @@ impl Host {
     }
 }
 
+impl Host {
+    fn resume_question_writer(&mut self) -> Result<()> {
+        let root = self.lane.resources.root.as_ref().ok_or(Error::Denied)?;
+        let _pinned = root.prepare(&self.rt.store, &self.lane.active.session_id)?;
+        self.begin_turn_shadow_checkpoint(false)?;
+        let lane = self.lane.clone();
+        self.rt.store.db.call(move |db| lane.check(db))
+    }
+
+    pub(super) fn ask(&mut self, arguments: serde_json::Value) -> Result<String> {
+        // A parent on the same worktree needs the writer to answer. End the direct
+        // tool segment before parking and start a fresh one after intervening edits.
+        let resume_writer = self.shadow_boundary.is_some();
+        if resume_writer
+            && (self.unknown_side_effect.load(Ordering::Acquire)
+                || self
+                    .finish_turn_shadow_checkpoint(true, "question_wait")
+                    .is_err())
+        {
+            self.token.cancel();
+            return Err(Error::OutcomeUnknown);
+        }
+        let req = ask_wizard::AskQuestionRequest {
+            binding: None,
+            store: self.rt.store.clone(),
+            revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            session_id: self.lane.active.session_id.clone(),
+            workspace_scope_id: self.work_root.as_ref().map(|r| r.scope.clone()),
+            bot_id: Some(self.lane.active.summary.bot_id.clone()),
+            arguments,
+        };
+        let reply = ask_wizard::run(
+            &req,
+            Some(self.lane.active.turn_id.clone()),
+            || self.token.is_cancelled(),
+            || self.rt.changes.notify(),
+        );
+        if resume_writer
+            && !self.token.is_cancelled()
+            && let Err(error) = self.resume_question_writer()
+        {
+            self.token.cancel();
+            return Err(error);
+        }
+        reply
+    }
+
+    fn dispatch(
+        &mut self,
+        call: agent::live::ToolCallIntent,
+        review: bool,
+    ) -> Result<agent::live::ToolCallExecution> {
+        if call.name == ask_wizard::TOOL_ASK_QUESTION {
+            let result = self.ask(call.args);
+            return Ok(match result {
+                Ok(text) => agent::live::ToolCallExecution {
+                    content: tools::sanitize_for_model(&text, &self.secret),
+                    is_error: false,
+                },
+                Err(_) => tools::blocked("Question rejected"),
+            });
+        }
+        if call.name == tools::schema::LIST_BUBBLES {
+            let Some(root) = self.work_root.clone() else {
+                return Ok(tools::blocked("Workspace required"));
+            };
+            let list = self.rt.store.db.call(move |db| {
+                root.check(db)?;
+                let R::QuestionBubbleList { bubbles, .. } =
+                    group_tasks::bubbles(db, root.session.clone(), false)?
+                else {
+                    return Err(Error::Invalid);
+                };
+                json(&bubbles)
+            })?;
+            return Ok(agent::live::ToolCallExecution {
+                content: tools::sanitize_for_model(&list, &self.secret),
+                is_error: false,
+            });
+        }
+        if call.name == tools::schema::ANSWER_BUBBLE {
+            let refused = || tools::blocked("Question answer rejected");
+            let Some(root) = self.work_root.clone() else {
+                return Ok(refused());
+            };
+            let mut args = call.args;
+            args["op"] = "answer_question_bubble".into();
+            let command: C = serde_json::from_value(args).map_err(|_| Error::Invalid)?;
+            let bubble = match self
+                .rt
+                .store
+                .db
+                .write(move |db| group_tasks::answer(db, command, Some(&root)))
+            {
+                Ok(A::QuestionBubbleUpdated { bubble }) => bubble,
+                Err(Error::Denied | Error::Invalid) => return Ok(refused()),
+                Err(e) => return Err(e),
+                _ => return Err(Error::Invalid),
+            };
+            ask_wizard::wake(&bubble.bubble_id);
+            self.rt.changes.notify();
+            return Ok(agent::live::ToolCallExecution {
+                content: "Answered".into(),
+                is_error: false,
+            });
+        }
+        if tools::is_session_control_tool(&call.name) {
+            return tools::dispatch_session_control_tool(
+                &self.rt,
+                &self.lane.active,
+                &self.secret,
+                &self.emitted_tool_receipts,
+                call,
+            );
+        }
+        if crate::mcp::exposure::is_mcp_meta_tool(&call.name) {
+            return self.execute_mcp_meta_tool(call, review);
+        }
+        let work_root = self.work_root.as_ref().ok_or(Error::Denied)?;
+        let ctx = tools::ToolExecCtx {
+            rt: &self.rt,
+            active: &self.lane.active,
+            root: work_root,
+            secret: &self.secret,
+            cancel: &self.token,
+            shadow: &self.shadow,
+            diagnostics: &self.services.diagnostics,
+            emitted_receipts: &self.emitted_tool_receipts,
+        };
+        tools::dispatch_coding_tool(ctx, &self.services.approvals, call, review)
+    }
+}
+
 impl LiveHost for Host {
     fn bind(&mut self, s: &agent::OpenSpec) -> agent::Result<Transport> {
         if s.run.run_id() != self.run {
@@ -1053,42 +1226,51 @@ impl LiveHost for Host {
             self.token.cancel();
             return Err(Denied);
         }
-        if is_session_ctrl {
-            return tools::dispatch_session_control_tool(
-                &self.rt,
-                &self.lane.active,
-                &self.secret,
-                &self.emitted_tool_receipts,
-                call,
-            )
-            .map_err(|e| match e {
-                Error::Stale => agent::AgentError::Stale,
-                _ => Denied,
-            });
+        if call.name == ask_wizard::TOOL_ASK_QUESTION && !tools::schema::valid_question(&call.args)
+        {
+            return Ok(tools::blocked("Invalid question"));
         }
-        if is_mcp_meta {
-            return self.execute_mcp_meta_tool(call).map_err(|e| match e {
-                Error::Stale => agent::AgentError::Stale,
-                _ => Denied,
-            });
-        }
-        let Some(work_root) = self.work_root.as_ref() else {
-            return Err(Denied);
+        let (hook, review) = if crate::hooks::enabled() {
+            match tools::before(self, &mut call) {
+                Ok(next) => next,
+                Err(reason) => {
+                    return Ok(tools::blocked(&tools::sanitize_for_model(
+                        &reason,
+                        &self.secret,
+                    )));
+                }
+            }
+        } else {
+            (None, false)
         };
-        let ctx = tools::ToolExecCtx {
-            rt: &self.rt,
-            active: &self.lane.active,
-            root: work_root,
-            secret: &self.secret,
-            cancel: &self.token,
-            shadow: &self.shadow,
-            diagnostics: &self.services.diagnostics,
-            emitted_receipts: &self.emitted_tool_receipts,
-        };
-        tools::dispatch_coding_tool(ctx, &self.services.approvals, call).map_err(|e| match e {
+        let mut exec = self.dispatch(call, review).map_err(|e| match e {
             Error::Stale => agent::AgentError::Stale,
             _ => Denied,
-        })
+        })?;
+        if let Some(req) = hook {
+            match crate::hooks::global_evaluator().post(
+                &self.rt.store,
+                &req,
+                &exec.content,
+                exec.is_error,
+                &self.token,
+            ) {
+                Ok(outcome) => {
+                    if let Some(text) = outcome.feedback {
+                        exec.content.push_str("\n[hook-feedback] ");
+                        exec.content
+                            .push_str(&tools::sanitize_for_model(&text, &self.secret));
+                    }
+                }
+                Err(error) => {
+                    return Ok(tools::blocked(&tools::sanitize_for_model(
+                        &crate::hooks::post_error(error),
+                        &self.secret,
+                    )));
+                }
+            }
+        }
+        Ok(exec)
     }
     fn poll_steer(
         &mut self,

@@ -314,29 +314,50 @@ fn requires_host_receipt(verdict: Verdict, risk: Risk) -> bool {
         || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec)
 }
 
-fn path_contained(
-    j: &std::path::Path,
+pub(super) fn path_contained(
+    joined: &std::path::Path,
     canon: &std::path::Path,
     sh: &PrivacyShield,
     no_dot: bool,
 ) -> bool {
-    let mut cur = j;
-    while !cur.exists() && cur.symlink_metadata().is_err() {
-        let Some(p) = cur.parent() else { return false };
-        cur = p;
+    use std::{io::ErrorKind, path::Component};
+    let Ok(tail) = joined.strip_prefix(canon) else {
+        return false;
+    };
+    let mut path = canon.to_owned();
+    let mut missing = false;
+    for part in tail.components() {
+        let Component::Normal(segment) = part else {
+            return false;
+        };
+        path.push(segment);
+        if !missing {
+            match path.symlink_metadata() {
+                Ok(_) => {
+                    let Ok(resolved) = path.canonicalize() else {
+                        return false;
+                    };
+                    path = resolved;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => missing = true,
+                Err(_) => return false,
+            }
+        }
+        let Some(rel) = path
+            .strip_prefix(canon)
+            .ok()
+            .and_then(std::path::Path::to_str)
+        else {
+            return false;
+        };
+        if !rel.is_empty()
+            && ((no_dot && rel.split('/').any(|s| s.starts_with('.')))
+                || check_ancestors_and_file(sh, rel, !missing && path.is_dir()).is_err())
+        {
+            return false;
+        }
     }
-    cur.canonicalize().is_ok_and(|res| {
-        res.starts_with(canon)
-            && (res == canon
-                || res
-                    .strip_prefix(canon)
-                    .ok()
-                    .and_then(std::path::Path::to_str)
-                    .is_some_and(|rel| {
-                        !(no_dot && rel.split('/').any(|s| s.is_empty() || s.starts_with('.')))
-                            && check_ancestors_and_file(sh, rel, res.is_dir()).is_ok()
-                    }))
-    })
+    true
 }
 
 fn valid_shell_path(raw: &str, canon: &std::path::Path, sh: &PrivacyShield, dot: bool) -> bool {
@@ -552,14 +573,14 @@ sh bash zsh dash ksh fish csh tcsh eval exec env xargs nohup sudo su doas osascr
         })
 }
 
-fn check_shell_candidate(
+pub(super) fn check_shell_candidate(
     kind: shell_lex::ShellTokenKind,
     c: &str,
     base: &std::path::Path,
     canon: &std::path::Path,
     sh: &PrivacyShield,
 ) -> bool {
-    if c.contains('\0') || c.contains("..") || c.starts_with('~') {
+    if c.chars().any(char::is_control) || c.contains("..") || c.starts_with('~') {
         return false;
     }
     if c == "/dev/null" {
@@ -1112,6 +1133,159 @@ pub(super) fn dispatch_session_control_tool(
     })
 }
 
+pub(super) fn blocked(reason: &str) -> ToolCallExecution {
+    ToolCallExecution {
+        content: if reason.is_empty() {
+            "Blocked by user hook".into()
+        } else {
+            reason.into()
+        },
+        is_error: true,
+    }
+}
+
+// External schemas need not label paths. Treat every replacement string as a potential
+// path, including elements of nested arrays and objects, under the same pinned root.
+pub(super) fn mcp_input_allowed(root: &files::Root, args: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    fn allowed(v: &Value, root: &std::path::Path, shield: &PrivacyShield) -> bool {
+        match v {
+            Value::Object(map) => map
+                .iter()
+                .all(|(k, v)| valid_shell_path(k, root, shield, false) && allowed(v, root, shield)),
+            Value::Array(items) => items.iter().all(|v| allowed(v, root, shield)),
+            Value::String(s) => valid_shell_path(s, root, shield, true),
+            _ => true,
+        }
+    }
+    root.shield().is_ok_and(|shield| {
+        !matches!(shield.state(), hex_core::HexignoreState::Error { .. })
+            && allowed(args, root.path(), &shield)
+    })
+}
+
+pub(super) fn before(
+    host: &mut Host,
+    call: &mut ToolCallIntent,
+) -> std::result::Result<(Option<crate::hooks::HookEvalRequest>, bool), String> {
+    use crate::hooks::{HookEvalRequest, HookPreToolVerdict as V, global_evaluator};
+    use crate::mcp::exposure::MCP_INVOKE_NAME;
+    let sid = host.lane.active.session_id.clone();
+    let root = host.work_root.clone();
+    let mode = host
+        .rt
+        .store
+        .db
+        .call(move |db| {
+            if let Some(r) = root {
+                r.check(db)?;
+            }
+            approval::effective_session_permission(db, &sid)
+        })
+        .map_err(|_| "Hook authorization failed")?;
+    let mut req = HookEvalRequest {
+        session_id: host.lane.active.session_id.clone(),
+        workspace_scope_id: host.work_root.as_ref().map(|r| r.scope.clone()),
+        workspace_path: host.work_root.as_ref().map(|r| r.path().to_owned()),
+        permission_mode: mode,
+        tool_name: call.name.clone(),
+        target_path: None,
+        input_json: String::new(),
+    };
+    req.set_input(&call.args);
+    let evaluator = global_evaluator();
+    let verdict = evaluator
+        .pre(&host.rt.store, &req, &host.token)
+        .map_err(|_| "Hook evaluation failed closed")?;
+    match verdict {
+        V::Allow => return Ok((Some(req), false)),
+        V::Deny { reason } => return Err(reason),
+        V::Ask { .. } if call.name == MCP_INVOKE_NAME => return Ok((Some(req), true)),
+        V::Ask { reason } if !matches!(call.name.as_str(), TOOL_APPLY_PATCH | TOOL_RUN_SHELL) => {
+            // An extra confirmation never substitutes for the tool's own authorization.
+            let mut prompt = format!("Allow {} once with {}? ", call.name, req.input_json);
+            if prompt.len() > MAX_ASK_WIZARD_TEXT_BYTES {
+                return Err("Approval target too long".into());
+            }
+            let safe = sanitize_for_model(&reason, &host.secret);
+            prompt.extend(safe.chars().map(|c| if c.is_control() { ' ' } else { c }));
+            super::truncate_utf8_receipt_field(&mut prompt, MAX_ASK_WIZARD_TEXT_BYTES);
+            let input = serde_json::json!({"questions":[{
+                "question_id":"confirm","header":"User hook approval","prompt":prompt,
+                "options":[{"option_id":"deny","label":"Deny"},{"option_id":"allow","label":"Allow once"}]
+            }]});
+            let reply = host.ask(input).map_err(|_| "Approval unavailable")?;
+            let result: serde_json::Value =
+                serde_json::from_str(&reply).map_err(|_| "Invalid approval")?;
+            if host.token.is_cancelled()
+                || result["answers"][0]["selected_option_ids"] != serde_json::json!(["allow"])
+            {
+                return Err("User hook approval denied".into());
+            }
+            return Ok((Some(req), false));
+        }
+        V::Ask { .. } => {}
+        V::RewriteInput { updated_input_json } => {
+            let args: serde_json::Value = serde_json::from_str(&updated_input_json)
+                .map_err(|_| "Invalid replacement JSON")?;
+            let catalog = if call.name == MCP_INVOKE_NAME {
+                if args["server_id"] != call.args["server_id"]
+                    || args["tool_name"] != call.args["tool_name"]
+                {
+                    return Err("MCP replacement changed the destination".into());
+                }
+                // The unchanged server ID has already passed the host's identifier gate.
+                host.guard(&args["arguments"].to_string())
+                    .map_err(|_| "Unsafe MCP replacement")?;
+                crate::mcp::exposure::lazy_meta_tools()
+            } else {
+                host.guard(&updated_input_json)
+                    .map_err(|_| "Unsafe replacement")?;
+                coding_tools()
+            };
+            let schema = catalog
+                .into_iter()
+                .find(|t| t.name == call.name)
+                .ok_or("No replacement schema")?;
+            if !schema::matches_schema(&schema.schema, &args) {
+                return Err("Replacement schema rejected".into());
+            }
+            if call.name == TOOL_RUN_SHELL && call.args.get("timeout_ms") != args.get("timeout_ms")
+            {
+                return Err("Cannot change an approved command timeout".into());
+            }
+            let changed_paths = {
+                let mut prior = Vec::new();
+                let mut next = Vec::new();
+                crate::hooks::registry::paths(&call.args, &mut prior);
+                crate::hooks::registry::paths(&args, &mut next);
+                prior != next
+            };
+            call.args = args;
+            req.set_input(&call.args);
+            if changed_paths {
+                match evaluator.pre(&host.rt.store, &req, &host.token) {
+                    Ok(V::Allow | V::Ask { .. }) => {}
+                    Ok(V::RewriteInput { updated_input_json })
+                        if updated_input_json == req.input_json => {}
+                    Ok(V::Deny { reason }) => return Err(reason),
+                    _ => return Err("Conflicting hook replacements".into()),
+                }
+            }
+            if call.name == MCP_INVOKE_NAME {
+                return Ok((Some(req), true));
+            }
+        }
+    }
+    // Only tools supported by the live approval ledger can consume a hook escalation.
+    if !matches!(call.name.as_str(), TOOL_APPLY_PATCH | TOOL_RUN_SHELL)
+        || req.input_json.len() > 512
+    {
+        return Err("No exact scoped approval available for this input".into());
+    }
+    Ok((Some(req), true))
+}
+
 /// Dispatches one of the trusted DirectLlm ADE primitives with full security gating.
 ///
 /// Called by `LiveHost::execute_tool` after `LiveTurn::http` has already dropped the HTTP
@@ -1121,6 +1295,7 @@ pub(super) fn dispatch_coding_tool(
     ctx: ToolExecCtx<'_>,
     approvals: &ApprovalBroker,
     call: ToolCallIntent,
+    review: bool,
 ) -> Result<ToolCallExecution> {
     match call.name.as_str() {
         TOOL_READ_FILE => {
@@ -1176,7 +1351,11 @@ pub(super) fn dispatch_coding_tool(
             };
             let (tier, effective_mode, core_mode, verdict, bot_allows) =
                 evaluate_policy(ctx.rt, ctx.active, TOOL_APPLY_PATCH, risk, false)?;
-            let target = parsed.summary_target();
+            let target = if review {
+                json(&call.args)?
+            } else {
+                parsed.summary_target()
+            };
             let g_input = guardian::GuardianInput {
                 session_id: &ctx.active.session_id,
                 turn_id: &ctx.active.turn_id,
@@ -1185,7 +1364,7 @@ pub(super) fn dispatch_coding_tool(
                 tool_name: TOOL_APPLY_PATCH,
                 command_or_target: &target,
                 workspace_bound_ok: true,
-                requires_host_receipt: verdict == Verdict::RequireHumanApproval,
+                requires_host_receipt: review || verdict == Verdict::RequireHumanApproval,
                 secret: ctx.secret,
                 parent_cancel: ctx.cancel,
             };
@@ -1207,7 +1386,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 });
             }
-            if verdict == Verdict::AutoAllow {
+            if !review && verdict == Verdict::AutoAllow {
                 return Ok(execute_apply_patch(
                     &ctx,
                     &call.call_id,
@@ -1216,8 +1395,8 @@ pub(super) fn dispatch_coding_tool(
                     PatchApproval::None,
                 ));
             }
-            let bucket =
-                (!parsed.has_delete()).then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
+            let bucket = (!review && !parsed.has_delete())
+                .then_some(SessionGrantBucket::WorkspaceWriteNonDestructive);
             let mut spec = ApprovalRequestSpec {
                 active: ctx.active,
                 scope_id: Some(&ctx.root.scope),
@@ -1226,7 +1405,7 @@ pub(super) fn dispatch_coding_tool(
                 tool_name: TOOL_APPLY_PATCH,
                 target: &target,
                 tier,
-                requires_host_approval_receipt: false,
+                requires_host_approval_receipt: review,
                 high_severity: parsed.has_delete(),
                 guardian: None,
                 mcp_min_autonomy: None,
@@ -1261,6 +1440,9 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
+                    if review && !preflight_apply_patch_paths(&ctx, &parsed) {
+                        return Ok(blocked("Workspace privacy changed before execution"));
+                    }
                     let grant = if parsed.has_delete() {
                         PatchApproval::Human
                     } else {
@@ -1286,6 +1468,9 @@ pub(super) fn dispatch_coding_tool(
                     });
                 }
             };
+            if review && !ctx.private_shell(&parsed.command) {
+                return Ok(blocked("Replacement denied by PrivacyShield"));
+            }
             let risk = classify_shell_risk(&parsed.command);
             let is_push_or_hook = shell_risk::is_push_or_setup_hook(&parsed.command);
             let (tier, effective_mode, core_mode, verdict, bot_allows) =
@@ -1315,7 +1500,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 });
             }
-            if verdict == Verdict::AutoAllow {
+            if !review && verdict == Verdict::AutoAllow {
                 let _ = guardian::record_deterministic(
                     &ctx.rt.store,
                     &g_input,
@@ -1331,7 +1516,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 });
             }
-            if outcome.allow_without_approval {
+            if !review && outcome.allow_without_approval {
                 if ctx.cancel.is_cancelled() {
                     return Err(Error::Stale);
                 }
@@ -1340,17 +1525,28 @@ pub(super) fn dispatch_coding_tool(
             if ctx.cancel.is_cancelled() {
                 return Err(Error::Stale);
             }
-            let requires_host_approval_receipt = requires_host_receipt(verdict, risk);
-            let bucket = is_safe_workspace_shell_for_bucket(
-                ctx.root,
-                ctx.secret,
-                core_mode,
-                &parsed.command,
-                None,
-                risk,
-                is_push_or_hook,
-                outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
-            )
+            let requires_host_approval_receipt = if review {
+                // Mirror the ledger's classification for a live run_shell ticket.
+                let live_risk = if risk == Risk::DestructiveMutation || tier == AutonomyTier::L3 {
+                    Risk::DestructiveMutation
+                } else {
+                    Risk::CommandExec
+                };
+                requires_host_receipt(core_mode.evaluate_tool_risk(live_risk, false), live_risk)
+            } else {
+                requires_host_receipt(verdict, risk)
+            };
+            let bucket = (!review
+                && is_safe_workspace_shell_for_bucket(
+                    ctx.root,
+                    ctx.secret,
+                    core_mode,
+                    &parsed.command,
+                    None,
+                    risk,
+                    is_push_or_hook,
+                    outcome.annotation.verdict == GuardianVerdictKind::DenyPolicy,
+                ))
             .then_some(SessionGrantBucket::WorkspaceSafeCommand);
             let spec = ApprovalRequestSpec {
                 active: ctx.active,
@@ -1380,6 +1576,9 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
+                    if review && !ctx.private_shell(&parsed.command) {
+                        return Ok(blocked("Workspace privacy changed before execution"));
+                    }
                     run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed)
                 }
             }

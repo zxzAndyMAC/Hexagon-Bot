@@ -1,4 +1,4 @@
-//! Persistent four-state collaborative group task board (schema, queries, and live turn enrichment).
+//! Persistent collaborative group task board (schema, queries, and live turn enrichment).
 use super::*;
 use hex_core::group_tasks::{
     self as core_tasks, GroupTaskCounts, GroupTaskError, GroupTaskErrorCategory,
@@ -14,13 +14,16 @@ const MAX_OFFSET: u32 = 10_000;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS group_tasks (
+        "CREATE TABLE IF NOT EXISTS question_epoch_floor(
+            parent TEXT NOT NULL,task TEXT NOT NULL,epoch INTEGER NOT NULL,
+            PRIMARY KEY(parent,task));
+        CREATE TABLE IF NOT EXISTS group_tasks (
             task_id TEXT PRIMARY KEY NOT NULL,
             group_id TEXT NOT NULL,
             session_id TEXT,
             title TEXT NOT NULL,
             done_means TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL CHECK(status IN ('planned','in_progress','needs_you','done','cancelled')),
+            status TEXT NOT NULL CHECK(status IN ('planned','in_progress','waiting','needs_you','done','cancelled')),
             priority TEXT NOT NULL CHECK(priority IN ('low','medium','high')),
             owner_bot_id TEXT,
             linked_turn_id TEXT,
@@ -48,6 +51,14 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_group_task_comments_task
             ON group_task_comments(task_id, created_at_ms ASC);",
     )?;
+    let ddl: String = db.query_row(
+        "SELECT sql FROM sqlite_schema WHERE name='group_tasks'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !ddl.contains("'waiting'") {
+        migrate_waiting(db, &ddl)?;
+    }
     db.prepare(
         "SELECT task_id,group_id,session_id,title,done_means,status,priority,owner_bot_id,
          linked_turn_id,linked_needs_you_id,linked_rel_paths_json,rev,comment_count,
@@ -61,6 +72,11 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn delete_group(db: &Connection, group_id: &GroupId) -> Result<()> {
+    withdraw_matching(
+        db,
+        "SELECT task_id FROM group_tasks WHERE group_id=?",
+        group_id.as_str(),
+    )?;
     db.execute(
         "DELETE FROM group_tasks WHERE group_id=?",
         [group_id.as_str()],
@@ -69,6 +85,54 @@ pub(super) fn delete_group(db: &Connection, group_id: &GroupId) -> Result<()> {
 }
 
 pub(super) fn unlink_session(db: &Connection, session_id: &SessionId) -> Result<()> {
+    // The session and its pending inbox entries have already been removed by delete_session.
+    let mut stmt = db.prepare(
+        "SELECT bubble_id FROM question_bubbles WHERE child_session_id=? AND state='pending'",
+    )?;
+    let ids = stmt
+        .query_map([session_id.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        withdraw_wizard(db, &id.into())?;
+    }
+    // Keep only the parent/task counter. Purge copies in the parent's replay log too.
+    db.execute(
+        "INSERT INTO question_epoch_floor
+        SELECT parent_session_id,child_task_id,max(bubble_epoch) FROM question_bubbles
+        WHERE child_session_id=? GROUP BY parent_session_id,child_task_id
+        ON CONFLICT(parent,task) DO UPDATE SET epoch=max(epoch,excluded.epoch)",
+        [session_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM wire_log WHERE json_extract(body,'$.delta.bubble.child_session_id')=?",
+        [session_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM question_epoch_floor WHERE parent=?",
+        [session_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM wire_records WHERE kind='needs_you_entries' AND id IN
+        (SELECT needs_you_item_id FROM ask_wizards WHERE session_id=?)",
+        [session_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM ask_wizards WHERE session_id=?",
+        [session_id.as_str()],
+    )?;
+    db.execute(
+        "DELETE FROM question_bubbles WHERE child_session_id=?",
+        [session_id.as_str()],
+    )?;
+    withdraw_matching(
+        db,
+        "SELECT task_id FROM group_tasks WHERE session_id=?",
+        session_id.as_str(),
+    )?;
+    db.execute(
+        "DELETE FROM question_bubbles WHERE parent_session_id=?",
+        [session_id.as_str()],
+    )?;
     db.execute(
         "UPDATE group_tasks SET session_id=NULL, linked_turn_id=NULL WHERE session_id=?",
         [session_id.as_str()],
@@ -92,7 +156,7 @@ pub(super) fn to_core_status(status: GroupTaskStatus) -> Result<core_tasks::Grou
     match status {
         GroupTaskStatus::Planned => Ok(core_tasks::GroupTaskStatus::Planned),
         GroupTaskStatus::InProgress => Ok(core_tasks::GroupTaskStatus::InProgress),
-        GroupTaskStatus::Waiting => Err(Error::Rpc(ErrorCode::Unsupported)),
+        GroupTaskStatus::Waiting => Ok(core_tasks::GroupTaskStatus::Waiting),
         GroupTaskStatus::NeedsYou => Ok(core_tasks::GroupTaskStatus::NeedsYou),
         GroupTaskStatus::Done => Ok(core_tasks::GroupTaskStatus::Done),
         GroupTaskStatus::Cancelled => Ok(core_tasks::GroupTaskStatus::Cancelled),
@@ -113,6 +177,7 @@ pub(super) const fn status_str(status: GroupTaskStatus) -> &'static str {
 fn parse_status(raw: &str) -> Result<GroupTaskStatus> {
     match raw {
         "planned" => Ok(GroupTaskStatus::Planned),
+        "waiting" => Ok(GroupTaskStatus::Waiting),
         "in_progress" => Ok(GroupTaskStatus::InProgress),
         "needs_you" => Ok(GroupTaskStatus::NeedsYou),
         "done" => Ok(GroupTaskStatus::Done),
@@ -205,7 +270,7 @@ pub(super) fn load_task(db: &Connection, task_id: &GroupTaskId) -> Result<GroupT
 
 pub(super) fn group_counts(db: &Connection, group_id: &GroupId) -> Result<GroupTaskCounts> {
     let (total, active): (i64, i64) = db.query_row(
-        "SELECT count(*), coalesce(sum(CASE WHEN status IN ('planned','in_progress','needs_you') THEN 1 ELSE 0 END), 0)
+        "SELECT count(*), coalesce(sum(CASE WHEN status IN ('planned','in_progress','waiting','needs_you') THEN 1 ELSE 0 END), 0)
          FROM group_tasks WHERE group_id=?",
         [group_id.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -312,7 +377,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                     "SELECT count(*) FROM group_tasks
                      WHERE (?1 IS NULL OR group_id=?1)
                        AND (?2 IS NULL OR session_id=?2)
-                       AND (?3 = 1 OR status IN ('planned','in_progress','needs_you'))",
+                       AND (?3 = 1 OR status IN ('planned','in_progress','waiting','needs_you'))",
                     params![g, sid, inc],
                     |r| r.get(0),
                 )?;
@@ -327,7 +392,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                      created_at_ms,updated_at_ms FROM group_tasks
                      WHERE (?1 IS NULL OR group_id=?1)
                        AND (?2 IS NULL OR session_id=?2)
-                       AND (?3 = 1 OR status IN ('planned','in_progress','needs_you'))
+                       AND (?3 = 1 OR status IN ('planned','in_progress','waiting','needs_you'))
                      ORDER BY CASE status
                        WHEN 'in_progress' THEN 0 WHEN 'needs_you' THEN 1
                        WHEN 'planned' THEN 2 ELSE 3 END,
@@ -394,4 +459,467 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         }
         _ => Err(Error::Invalid),
     }
+}
+
+// prepare() already holds an IMMEDIATE transaction. An in-transaction FK pragma is
+// a no-op. Move the referencing rows out before DROP so CASCADE cannot erase them.
+fn migrate_waiting(db: &Connection, ddl: &str) -> Result<()> {
+    require(
+        !db.is_autocommit() && db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))?,
+    )?;
+    let objects = db
+        .prepare(
+            "SELECT sql FROM sqlite_schema WHERE tbl_name='group_tasks' AND
+        type IN ('index','trigger') AND sql IS NOT NULL ORDER BY rowid",
+        )?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let (_, columns) = ddl.split_once('(').ok_or(Error::Invalid)?;
+    valid(columns.contains("'in_progress'"))?;
+    let next = columns.replacen("'in_progress'", "'in_progress','waiting'", 1);
+    db.execute_batch(&format!("CREATE TABLE group_tasks_v2 ({next}"))?;
+    db.execute_batch("INSERT INTO group_tasks_v2 SELECT * FROM group_tasks;
+        CREATE TEMP TABLE saved_comments AS SELECT rowid AS original_row,* FROM group_task_comments;
+        DELETE FROM group_task_comments;
+        DROP TABLE group_tasks;
+        ALTER TABLE group_tasks_v2 RENAME TO group_tasks;
+        INSERT INTO group_task_comments(rowid,comment_id,task_id,author_kind,author_bot_id,author_display,
+            body,reply_to_comment_id,created_at_ms) SELECT * FROM saved_comments;
+        DROP TABLE saved_comments;")?;
+    for sql in objects {
+        db.execute_batch(&sql)?;
+    }
+    require(!db.prepare("PRAGMA foreign_key_check")?.exists([])?)
+}
+
+fn scope(db: &Connection, task: &GroupTask) -> Result<Vec<SessionId>> {
+    let mut ids = vec![];
+    if let Some(id) = &task.session_id {
+        let root = SessionSummary::get(db, id)?;
+        require(
+            matches!(root.target, SessionTarget::GroupChat{group_id} if group_id==task.group_id),
+        )?;
+        ids.push(id.clone());
+        let children = SessionSummary::all(db)?;
+        let mut i = 0;
+        while i < ids.len() {
+            for child in &children {
+                if child.parent_session_id.as_ref() == Some(&ids[i]) {
+                    require(!ids.contains(&child.session_id))?;
+                    ids.push(child.session_id.clone());
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(ids)
+}
+
+fn snapshot(db: &Connection, task: &GroupTask) -> core_tasks::GroupTaskCloseSnapshot {
+    let Ok(sessions) = scope(db, task) else {
+        return Default::default();
+    };
+    let Ok(ids) = json(&sessions) else {
+        return Default::default();
+    };
+    let turn = task.linked_turn_id.as_ref().map(|id| id.as_str());
+    let needs = task.linked_needs_you_id.as_ref().map(|id| id.as_str());
+    let active = turns::active_all(db).ok().map(|list| {
+        list.iter()
+            .filter(|(s, t)| sessions.contains(s) || Some(t.turn_id.as_str()) == turn)
+            .count()
+    });
+    let sql_count = |r: &rusqlite::Row<'_>| r.get::<_, i64>(0);
+    let pending=db.query_row("SELECT
+        (SELECT count(*) FROM tool_approvals WHERE resolution IS NULL AND
+          (session IN (SELECT value FROM json_each(?1)) OR json_extract(body,'$.entry.item_id')=?2 OR json_extract(body,'$.turn.turn_id')=?3))+
+        (SELECT count(*) FROM wire_records WHERE kind='needs_you_entries' AND json_extract(body,'$.answer') IS NULL AND
+          json_type(body,'$.halt_group') IS NOT 'null' AND
+          (json_extract(body,'$.entry.detail.session_id') IN (SELECT value FROM json_each(?1))
+            OR id=?2 OR json_extract(body,'$.entry.detail.turn_id')=?3))",params![ids,needs,turn],sql_count).ok().and_then(|v|usize::try_from(v).ok());
+    let pending = pending.and_then(|count| {
+        let R::RecoveryCheckpointList { queue } = recovery::list(db, false).ok()? else {
+            return None;
+        };
+        count.checked_add(
+            queue
+                .entries
+                .iter()
+                .filter(|r| {
+                    r.status == RecoveryCheckpointStatus::Review
+                        && (sessions.contains(&r.session_id)
+                            || Some(r.turn_id.as_str()) == turn
+                            || Some(r.command_id.as_str()) == needs)
+                })
+                .count(),
+        )
+    });
+    let wizards=db.query_row("SELECT count(*) FROM ask_wizards WHERE state IN ('pending','drafted','expired_to_needs_you')
+        AND (session_id IN (SELECT value FROM json_each(?)) OR turn_id=? OR wizard_id IN
+        (SELECT bubble_id FROM question_bubbles WHERE child_task_id=? AND state='pending'))",
+        params![ids,turn,task.task_id.as_str()],sql_count).ok().and_then(|v|usize::try_from(v).ok());
+    let prs = db
+        .prepare("SELECT body FROM wire_records WHERE kind='PrWatchBinding'")
+        .map_err(Error::from)
+        .and_then(|mut q| {
+            let mut open = 0;
+            for row in q.query_map([], |r| r.get::<_, String>(0))? {
+                let watch: crate::scm::pr_watch::PrWatchBinding = decode(row?)?;
+                if sessions.contains(&watch.session_id) && !watch.cancelled {
+                    open += 1;
+                }
+            }
+            Ok(open)
+        })
+        .ok();
+    // A later successful turn on that child branch settles its previous failure.
+    let failed=db.query_row("SELECT count(*) FROM (
+        SELECT json_extract(body,'$.delta.kind') AS event,
+        row_number() OVER(PARTITION BY topic,json_extract(body,'$.delta.bot_id') ORDER BY seq DESC) AS n
+        FROM wire_log WHERE json_extract(body,'$.delta.session_id') IN (SELECT value FROM json_each(?1))
+        AND json_extract(body,'$.delta.kind') IN ('turn_failed','turn_completed'))
+        WHERE n=1 AND event='turn_failed'",[&ids],sql_count).ok().and_then(|v|usize::try_from(v).ok());
+    let completed=match turn{
+        None=>Some(true),
+        Some(id)=>db.query_row("SELECT json_extract(body,'$.delta.kind')='turn_completed' FROM wire_log
+          WHERE json_extract(body,'$.delta.turn_id')=?1 AND json_extract(body,'$.delta.session_id') IN (SELECT value FROM json_each(?2))
+          AND json_extract(body,'$.delta.kind') IN ('turn_completed','turn_cancelled','turn_failed') ORDER BY seq DESC LIMIT 1",
+          params![id,ids],|r|r.get::<_,bool>(0)).optional().ok().map(|v|v.unwrap_or(false))
+    };
+    core_tasks::GroupTaskCloseSnapshot {
+        active_child_turns: active,
+        unresolved_needs_you: pending,
+        unresolved_ask_wizards: wizards,
+        unresolved_failed_branches: failed,
+        blocking_open_prs: prs,
+        last_linked_turn_completed: completed,
+    }
+}
+
+fn guard(
+    db: &Connection,
+    task: &GroupTask,
+    actor: core_tasks::CloseActor,
+    reason: Option<&str>,
+) -> Result<()> {
+    use core_tasks::GroupTaskCloseBlockReason as Block;
+    use hex_protocol::GroupTaskCloseBlockReason::*;
+    let Err(blocks) = core_tasks::evaluate_close_guard(&snapshot(db, task), actor, reason) else {
+        return Ok(());
+    };
+    let mut reasons = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        reasons.push(match block {
+            Block::Denied => return Err(Error::Denied),
+            Block::ActiveChildTurns { count } => ActiveChildTurns {
+                count: count as u32,
+            },
+            Block::UnresolvedNeedsYou { count } => UnresolvedNeedsYou {
+                count: count as u32,
+            },
+            Block::UnresolvedAskWizards { count } => UnresolvedAskWizards {
+                count: count as u32,
+            },
+            Block::UnresolvedFailedBranches { count } => UnresolvedFailedBranches {
+                count: count as u32,
+            },
+            Block::BlockingOpenPrs { count } => BlockingOpenPrs {
+                count: count as u32,
+            },
+            Block::LastLinkedTurnNotCompleted => LastLinkedTurnNotCompleted,
+            Block::DependencyQueryFailed { source } => DependencyQueryFailed {
+                source: source.into(),
+            },
+        });
+    }
+    Err(Error::Protocol(Box::new(
+        ProtocolError::new(ErrorCode::Conflict, "Task closure blocked")
+            .with_details(json(&reasons)?),
+    )))
+}
+
+use QuestionBubbleState as BubbleState;
+use ask_wizard::Wizard;
+
+fn load_bubble(db: &Connection, id: &UuidV7) -> Result<QuestionBubbleView> {
+    let raw=db.query_row("SELECT json_object('bubble_id',bubble_id,'parent_session_id',parent_session_id,
+        'child_task_id',child_task_id,'child_session_id',child_session_id,'workspace_scope_id',workspace_scope_id,
+        'bubble_epoch',bubble_epoch,'kind',kind,'state',state,'question',question_text,'answer_text',answer_text,
+        'evidence_refs',json(evidence_refs_json),'created_at_ms',created_at_ms,'updated_at_ms',updated_at_ms)
+        FROM question_bubbles WHERE bubble_id=?",[id.as_str()],|r|r.get(0))?;
+    decode(raw)
+}
+
+pub(super) fn bubbles(db: &Connection, parent_session_id: SessionId, include: bool) -> Result<R> {
+    let parent = SessionSummary::get(db, &parent_session_id)?;
+    workspace::check(db, &parent)?;
+    let mut stmt = db.prepare(
+        "SELECT bubble_id FROM question_bubbles WHERE parent_session_id=? AND
+        (state='pending' OR ?) ORDER BY state='pending' DESC,created_at_ms DESC,rowid DESC",
+    )?;
+    let mut remaining = MAX_FRAME - 1024;
+    let mut bubbles = vec![];
+    for row in stmt.query_map(params![parent_session_id.as_str(), include], |r| {
+        r.get::<_, String>(0)
+    })? {
+        let id = row?.into();
+        let b = load_bubble(db, &id)?;
+        if b.workspace_scope_id.as_ref() == parent.workspace.scope_id()
+            && Wizard::visible(db, &id)?.is_some()
+        {
+            let Some(left) = remaining.checked_sub(json(&b)?.len() + 1) else {
+                break;
+            };
+            remaining = left;
+            bubbles.push(b);
+        }
+    }
+    Ok(R::QuestionBubbleList {
+        parent_session_id,
+        bubbles,
+    })
+}
+
+fn ownership(
+    db: &Connection,
+    w: &AskWizardView,
+    task: &GroupTask,
+) -> Result<(SessionId, WorkspaceScopeId)> {
+    let child = SessionSummary::get(db, &w.session_id)?;
+    workspace::check(db, &child)?;
+    let parent = SessionSummary::get(db, child.parent_session_id.as_ref().ok_or(Error::Denied)?)?;
+    workspace::check(db, &parent)?;
+    let scope = parent.workspace.scope_id().ok_or(Error::Denied)?;
+    let bot = w.bot_id.as_ref().ok_or(Error::Denied)?;
+    if parent.archived
+        || parent.session_id == child.session_id
+        || child.workspace.scope_id() != Some(scope)
+        || task.status.is_closed()
+        || task.session_id.as_ref() != Some(&parent.session_id)
+        || task.owner_bot_id.as_ref() != Some(bot)
+        || task
+            .linked_turn_id
+            .as_ref()
+            .is_some_and(|t| t != &w.turn_id)
+        || !matches!(parent.target,SessionTarget::GroupChat{group_id} if group_id==task.group_id)
+        || !Group::get(db, &task.group_id)?.member_bot_ids.contains(bot)
+    {
+        return Err(Error::Denied);
+    }
+    Ok((parent.session_id, scope.clone()))
+}
+
+pub(super) fn bubble(
+    db: &Connection,
+    w: &AskWizardView,
+    task: GroupTaskId,
+    kind: QuestionBubbleKind,
+) -> Result<()> {
+    let (parent, scope) = ownership(db, w, &load_task(db, &task)?)?;
+    let (epoch, pending): (i64, bool) = db.query_row(
+        "SELECT max(coalesce(max(bubble_epoch),0),coalesce(
+        (SELECT epoch FROM question_epoch_floor WHERE parent=?1 AND task=?2),0))+1,
+        count(*) FILTER(WHERE state='pending')>0
+        FROM question_bubbles WHERE parent_session_id=?1 AND child_task_id=?2",
+        [parent.as_str(), task.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    require(!pending)?;
+    let value = u64::try_from(epoch).map_err(|_| Error::Invalid)?;
+    safe(value + 1)?;
+    let prompt = &w.questions.first().ok_or(Error::Invalid)?.prompt;
+    db.execute("INSERT INTO question_bubbles(bubble_id,parent_session_id,child_task_id,child_session_id,workspace_scope_id,
+        bubble_epoch,kind,question_text,created_at_ms,updated_at_ms) VALUES(?1,?2,?3,?4,?5,?6,json_extract(?7,'$'),?8,?9,?9)",
+        params![w.wizard_id.as_str(),parent.as_str(),task.as_str(),w.session_id.as_str(),scope.as_str(),epoch,json(&kind)?,prompt,w.created_at_ms.get() as i64])?;
+    let bubble = load_bubble(db, &w.wizard_id)?;
+    streams::emit(
+        db,
+        &StreamTopic::SessionTimeline {
+            session_id: parent.clone(),
+        },
+        |seq| StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::QuestionBubbleOpened {
+                session_id: parent,
+                bubble: Box::new(bubble),
+                seq,
+            },
+        },
+    )?;
+    Ok(())
+}
+
+fn resolve(
+    db: &Connection,
+    b: &QuestionBubbleView,
+    state: BubbleState,
+    answer: Option<&str>,
+    refs: &[WizardContextRef],
+) -> Result<QuestionBubbleView> {
+    require(db.execute("UPDATE question_bubbles SET state=json_extract(?,'$'),answer_text=?,evidence_refs_json=?,
+        updated_at_ms=?,bubble_epoch=1+(SELECT max(q.bubble_epoch) FROM question_bubbles q
+            WHERE q.parent_session_id=question_bubbles.parent_session_id AND q.child_task_id=question_bubbles.child_task_id)
+            WHERE bubble_id=? AND parent_session_id=? AND child_task_id=?
+        AND bubble_epoch=? AND state='pending'",params![json(&state)?,answer,json(&refs)?,now()?.get() as i64,b.bubble_id.as_str(),
+            b.parent_session_id.as_str(),b.child_task_id.as_str(),b.bubble_epoch.get() as i64])?==1)?;
+    let resolved = load_bubble(db, &b.bubble_id)?;
+    let session_id = b.parent_session_id.clone();
+    if SessionSummary::find(db, &session_id)?.is_none() {
+        return Ok(resolved);
+    }
+    streams::emit(
+        db,
+        &StreamTopic::SessionTimeline {
+            session_id: session_id.clone(),
+        },
+        |seq| StreamPayload::SessionDelta {
+            delta: StreamDeltaEvent::QuestionBubbleResolved {
+                session_id,
+                bubble_id: b.bubble_id.clone(),
+                child_task_id: b.child_task_id.clone(),
+                bubble_epoch: resolved.bubble_epoch,
+                state,
+                seq,
+            },
+        },
+    )?;
+    Ok(resolved)
+}
+
+pub(super) fn withdraw_wizard(db: &Connection, id: &UuidV7) -> Result<()> {
+    if db
+        .prepare("SELECT 1 FROM question_bubbles WHERE bubble_id=? AND state='pending'")?
+        .exists([id.as_str()])?
+    {
+        resolve(
+            db,
+            &load_bubble(db, id)?,
+            BubbleState::Superseded,
+            None,
+            &[],
+        )?;
+    }
+    Ok(())
+}
+
+fn withdraw_matching(db: &Connection, sql: &str, value: &str) -> Result<()> {
+    let ids = db
+        .prepare(sql)?
+        .query_map([value], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        withdraw_task(db, &id.into())?;
+    }
+    Ok(())
+}
+
+fn withdraw_task(db: &Connection, task: &GroupTaskId) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT bubble_id FROM question_bubbles WHERE child_task_id=? AND state='pending'",
+    )?;
+    let ids = stmt
+        .query_map([task.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        let key = id.into();
+        Wizard::finish_bubble(db, &key, false)?;
+        ask_wizard::wake(&key);
+    }
+    Ok(())
+}
+
+pub(super) fn answer(db: &Connection, c: C, caller: Option<&w3_work::files::Root>) -> Result<A> {
+    let (id, epoch, text, refs) = match c {
+        C::AnswerQuestionBubble {
+            bubble_id,
+            bubble_epoch,
+            answer_text,
+            evidence_refs,
+        } => {
+            clean_catalog_text(&answer_text, MAX_QUESTION_BUBBLE_TEXT_BYTES, true)?;
+            hex_core::SecretRedactor::new()
+                .inspect(&answer_text)
+                .map_err(|_| Error::Denied)?;
+            (bubble_id, bubble_epoch, Some(answer_text), evidence_refs)
+        }
+        C::DismissQuestionBubble {
+            bubble_id,
+            bubble_epoch,
+        } if caller.is_none() => (bubble_id, bubble_epoch, None, vec![]),
+        _ => return Err(Error::Denied),
+    };
+    let b = load_bubble(db, &id)?;
+    let w = Wizard::get(db, &id)?.ok_or(Error::Denied)?;
+    let (parent, scope) = ownership(db, &w, &load_task(db, &b.child_task_id)?)?;
+    require(
+        b.state == BubbleState::Pending
+            && epoch == b.bubble_epoch
+            && b.parent_session_id == parent
+            && b.child_session_id.as_ref() == Some(&w.session_id)
+            && b.workspace_scope_id.as_ref() == Some(&scope),
+    )?;
+    valid(refs.len() <= MAX_WIZARD_CONTEXT_REFS)?;
+    for r in &refs {
+        w3_work::files::validate_rel_path(&r.rel_path)?;
+        if let Some(label) = &r.label {
+            clean_catalog_text(label, 160, false)?;
+        }
+        valid(
+            r.line_start != Some(0) && r.line_end.is_none_or(|n| n >= r.line_start.unwrap_or(1)),
+        )?;
+    }
+    // Wizard::get validated the full persisted generation before mapping it to the core key.
+    let generation = workspace::generation(db, &scope)?;
+    let key = hex_core::BubbleKey {
+        parent_session_id: parent.as_str().parse().map_err(|_| Error::Denied)?,
+        child_task_id: b.child_task_id.to_string(),
+        bubble_epoch: epoch.get(),
+        workspace_scope_id: hex_core::WorkspaceScopeId::from_digest(hex_core::sha256(
+            scope.as_str().as_bytes(),
+        )),
+        generation: u64::from_be_bytes(
+            hex_core::sha256(generation.as_bytes()).as_bytes()[..8]
+                .try_into()
+                .map_err(|_| Error::Denied)?,
+        ),
+    };
+    let mut policy = hex_core::QuestionBubble::new(
+        key.clone(),
+        match b.kind {
+            QuestionBubbleKind::FactualClarification => {
+                hex_core::QuestionBubbleKind::FactualClarification
+            }
+            QuestionBubbleKind::ProductOrRiskDecision => {
+                hex_core::QuestionBubbleKind::ProductOrRiskDecision
+            }
+        },
+    );
+    let state = if let Some(root) = caller {
+        root.check(db)?;
+        let source = refs.first().ok_or(Error::Denied)?;
+        let actor = hex_core::BubbleActor::ParentAgent {
+            evidence_path: &source.rel_path,
+        };
+        let session = root.session.as_str().parse().map_err(|_| Error::Denied)?;
+        if root.scope != scope || !policy.answer(&key, session, actor) {
+            return Err(Error::Denied);
+        }
+        for r in &refs {
+            let args =
+                serde_json::json!({"rel_path":r.rel_path,"start_line":r.line_start,"line_count":1});
+            let evidence = turns::live::tools::fs_tools::read_file_at_root(root, &args, &[])
+                .map_err(|_| Error::Denied)?;
+            require(!evidence.trim().is_empty())?;
+        }
+        BubbleState::AnsweredByParent
+    } else if text.is_some() {
+        require(policy.answer(&key, key.parent_session_id, hex_core::BubbleActor::Human))?;
+        BubbleState::AnsweredByHuman
+    } else {
+        BubbleState::Dismissed
+    };
+    let bubble = resolve(db, &b, state, text.as_deref(), &refs)?;
+    Wizard::finish_bubble(db, &id, text.is_some())?;
+    Ok(A::QuestionBubbleUpdated {
+        bubble: Box::new(bubble),
+    })
 }

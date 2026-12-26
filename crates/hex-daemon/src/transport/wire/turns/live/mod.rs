@@ -443,6 +443,45 @@ struct WorktreeWriteGuard {
     key: (u64, u64),
 }
 
+impl WorktreeWriteGuard {
+    fn verify(&self, root: &std::path::Path, identity: &str) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let current = root.symlink_metadata()?;
+        if !current.is_dir()
+            || self.key != (current.dev(), current.ino())
+            || workspace::directory_fingerprint(root, &current)? != identity
+        {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn writer_rechecks_identity_after_acquisition_and_observes_cancel() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("root");
+    std::fs::create_dir(&root)?;
+    let root = root.canonicalize()?;
+    let initial = root.symlink_metadata()?;
+    let key = (initial.dev(), initial.ino());
+    let identity = workspace::fingerprint(&root)?;
+    let cancel = TurnCancel::default();
+    let registry = WorktreeWriteRegistry::global();
+    let guard = registry.acquire(key, &cancel)?;
+    guard.verify(&root, &identity)?;
+    std::fs::rename(&root, tmp.path().join("prior"))?;
+    std::fs::create_dir(&root)?;
+    drop(guard);
+    let guard = registry.acquire(key, &cancel)?;
+    assert!(guard.verify(&root, &identity).is_err());
+    cancel.cancel();
+    assert!(registry.acquire(key, &cancel).is_err());
+    Ok(())
+}
+
 impl Drop for WorktreeWriteGuard {
     fn drop(&mut self) {
         WorktreeWriteRegistry::global().release(self.key);
@@ -1606,7 +1645,7 @@ fn root_has_unreconciled_shadow(
 /// Unified turn-boundary Shadow Checkpoint holding per-worktree write serialization
 /// strictly outside any SQLite transaction (`P0-7`, `INV-ADE-18, 21, 22`).
 struct TurnShadowBoundary {
-    _write_guard: WorktreeWriteGuard,
+    write_guard: WorktreeWriteGuard,
     store: crate::scm::ShadowCheckpointStore,
     pre: crate::scm::ShadowPreTurnCapture,
     workspace_scope_id: Option<WorkspaceScopeId>,
@@ -1617,6 +1656,7 @@ struct TurnShadowBoundary {
 }
 
 struct BeginShadowSpec<'a> {
+    lane: &'a Lane,
     v2_root: &'a std::path::Path,
     canonical: &'a std::path::Path,
     store_db: &'a Store,
@@ -1638,17 +1678,25 @@ impl TurnShadowBoundary {
         // record on this root BEFORE capture_pre_turn (eliminating queued-writer TOCTOU!).
         let write_guard =
             WorktreeWriteRegistry::global().acquire((meta.dev(), meta.ino()), spec.cancel)?;
-        let root_identity = workspace::fingerprint(spec.canonical)?;
+        let root_identity = workspace::directory_fingerprint(spec.canonical, &meta)?;
+        write_guard.verify(spec.canonical, &root_identity)?;
         let workspace_dir = spec.canonical.to_string_lossy().into_owned();
         let root_check = root_identity.clone();
         let dir_check = workspace_dir.clone();
         let scope_check = spec.workspace_scope_id.clone();
+        let lane = spec.lane.clone();
         let (isolated, generation) = spec.store_db.db.call(move |db| {
+            lane.check(db)?;
+            workspace::check(db, &SessionSummary::get(db, &lane.active.session_id)?)?;
             let iso =
                 root_has_unreconciled_shadow(db, &root_check, &dir_check, scope_check.as_ref())?;
             let generation = scope_check
                 .as_ref()
-                .and_then(|sc| workspace::generation(db, sc).ok());
+                .map(|sc| workspace::generation(db, sc))
+                .transpose()?;
+            if let (Some(sc), Some(g)) = (&scope_check, &generation) {
+                require(workspace::selected(db, sc, g, &root_check)?)?;
+            }
             Ok((iso, generation))
         })?;
         if isolated {
@@ -1668,6 +1716,10 @@ impl TurnShadowBoundary {
         }
 
         let shadow_store = crate::scm::ShadowCheckpointStore::open(spec.v2_root, spec.canonical)?;
+        if spec.cancel.is_cancelled() {
+            return Err(Error::Stale);
+        }
+        write_guard.verify(spec.canonical, &root_identity)?;
         let pre = shadow_store.capture_pre_turn()?;
         SHADOW_PRE_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 
@@ -1701,7 +1753,7 @@ impl TurnShadowBoundary {
         })?;
 
         Ok(Self {
-            _write_guard: write_guard,
+            write_guard,
             store: shadow_store,
             pre,
             workspace_scope_id: spec.workspace_scope_id,
@@ -1713,6 +1765,10 @@ impl TurnShadowBoundary {
     }
 
     fn capture_post(&self, turn_id: &str) -> Result<crate::scm::ShadowPostTurnCapture> {
+        self.write_guard.verify(
+            std::path::Path::new(&self.workspace_dir),
+            &self.root_identity,
+        )?;
         let post = self.store.capture_post_turn(turn_id, &self.pre)?;
         SHADOW_POST_CAPTURES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(post)
@@ -2376,6 +2432,7 @@ impl Host {
         let canonical = ws_path.canonicalize()?;
         let v2_root = crate::upgrade::data_root(&self.rt.store.root).to_path_buf();
         let boundary = TurnShadowBoundary::begin(BeginShadowSpec {
+            lane: &self.lane,
             v2_root: &v2_root,
             canonical: &canonical,
             store_db: &self.rt.store,
@@ -3329,6 +3386,9 @@ pub(in crate::transport::wire) fn direct_for_turn(
             tool::approval_tool(),
         ];
         base.extend(tools::session_control_tools());
+        base.extend(tools::schema::collaboration_tools(
+            with_workspace_coding_tools,
+        ));
         base
     } else {
         vec![]

@@ -5693,6 +5693,7 @@ fn w32b1_group_tasks_rpc_and_stream_roundtrip() -> TestResult {
             linked_turn_id: Some(OptionalStringPatch::Clear),
             linked_rel_paths: Some(vec!["README.md".to_owned()]),
             force_reason: None,
+            host_approval_receipt_id: None,
         },
     })?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -9825,6 +9826,7 @@ fn p1bc_proto_roundtrip_legacy_compat_and_ts_exports() -> TestResult {
         ClientFrame::Command {
             command: CommandRequest::UpdateGroupTask {
                 force_reason: None,
+                host_approval_receipt_id: None,
                 ..
             },
             ..
