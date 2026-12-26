@@ -220,10 +220,10 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
                 inherit_mode,
                 focus_hint,
                 trigger_source,
-                carry_over_prompt: carry_over_prompt.clone(),
+                carry_over_prompt,
             };
-            let (ack, replayed) = rotate_context_epoch(k, req)?;
-            if !replayed && let Some(text) = carry_over_prompt.filter(|p| !p.trim().is_empty()) {
+            let (ack, carry) = rotate_context_epoch(k, req)?;
+            if let Some(text) = carry {
                 let msg = C::SendMessage {
                     session_id,
                     text,
@@ -284,10 +284,48 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
     Ok(ack)
 }
 
+// The command carries no original utterance. Only accept the exact latest
+// validated proposal from this daemon (the cumulative log is connection-local).
+fn confirmed_clean_topic(db: &Connection, req: &RotateRequest) -> Result<bool> {
+    if req.trigger_source != EpochTriggerSource::NaturalLanguageRouter
+        || !db.table_exists(Some("temp"), "wire_log_cum")?
+    {
+        return Ok(false);
+    }
+    let topic = json(&StreamTopic::SessionTimeline {
+        session_id: req.session_id.clone(),
+    })?;
+    let body = db
+        .query_row(
+            "SELECT body FROM wire_log JOIN temp.wire_log_cum USING(topic,seq)
+         WHERE topic=?1 AND seq=(SELECT max(seq) FROM wire_log WHERE topic=?1)",
+            [topic],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let Some(StreamPayload::SessionDelta {
+        delta:
+            StreamDeltaEvent::RotationConfirmSuggested {
+                session_id,
+                scope,
+                inherit_mode: EpochInheritMode::CleanSlate,
+                focus_hint: None,
+                carry_over_prompt,
+                ..
+            },
+    }) = body.and_then(|b| decode::<StreamPayload>(b).ok())
+    else {
+        return Ok(false);
+    };
+    Ok(session_id == req.session_id
+        && scope == req.scope
+        && carry_over_prompt == req.carry_over_prompt)
+}
+
 pub(in crate::transport::wire) fn rotate_context_epoch(
     k: &Kernel,
-    req: RotateRequest,
-) -> Result<(A, bool)> {
+    mut req: RotateRequest,
+) -> Result<(A, Option<String>)> {
     let _ = parse::<hex_core::UuidV7>(req.command_id.as_str())?;
     let red = SecretRedactor::new();
     for (txt, cap) in [
@@ -304,6 +342,12 @@ pub(in crate::transport::wire) fn rotate_context_epoch(
         valid(txt.len() <= cap)?;
         red.inspect_workspace_source(txt)
             .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+    }
+    if req.trigger_source == EpochTriggerSource::AgentTool {
+        req.carry_over_prompt = None;
+    }
+    if req.inherit_mode == EpochInheritMode::CleanSlate {
+        req.focus_hint = None;
     }
     let (cmd_r, sid_r, scope_r, hint_r, prov) = (
         req.command_id.clone(),
@@ -335,7 +379,7 @@ pub(in crate::transport::wire) fn rotate_context_epoch(
         Ok(Ok((targets, drafts)))
     })?;
     let Ok((targets, drafts)) = prepared else {
-        return Ok((prepared.err().ok_or(Error::Invalid)?, true));
+        return Ok((prepared.err().ok_or(Error::Invalid)?, None));
     };
     let mut caps = Vec::with_capacity(drafts.len());
     for (b, d) in drafts {
@@ -343,7 +387,13 @@ pub(in crate::transport::wire) fn rotate_context_epoch(
         caps.push((b, src, dig));
     }
     k.store.db.write(move |db| {
-        epochs_tx::commit_epoch_rotation_tx(
+        if req.inherit_mode == EpochInheritMode::CleanSlate
+            && req.carry_over_prompt.is_some()
+            && !confirmed_clean_topic(db, &req)?
+        {
+            req.carry_over_prompt = None;
+        }
+        let (ack, replayed) = epochs_tx::commit_epoch_rotation_tx(
             db,
             epochs_tx::CommitRotationInput {
                 command_id: &req.command_id,
@@ -355,7 +405,12 @@ pub(in crate::transport::wire) fn rotate_context_epoch(
                 trigger_source: req.trigger_source,
                 capsules: &caps,
             },
-        )
+        )?;
+        Ok((
+            ack,
+            req.carry_over_prompt
+                .filter(|s| !replayed && !s.trim().is_empty()),
+        ))
     })
 }
 

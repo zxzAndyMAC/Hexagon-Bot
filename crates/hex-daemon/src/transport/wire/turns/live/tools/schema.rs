@@ -34,6 +34,7 @@ pub fn session_control_tools() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: TOOL_HEX_SESSION_ROTATE.into(),
             schema: json!({
+                "description": "Suggest a rotation for confirmation. Never supply carry_over_prompt. For clean_slate omit focus_hint and all prior context.",
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {

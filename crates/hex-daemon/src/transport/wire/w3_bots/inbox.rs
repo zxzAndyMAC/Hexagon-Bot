@@ -28,8 +28,28 @@ impl Record for Question {
 #[serde(deny_unknown_fields)]
 struct Asked {
     question: String,
-    options: Vec<NeedsYouOption>,
+    options: Vec<AskedOption>,
+    #[serde(default)]
     allow_multiple: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskedOption {
+    option_id: String,
+    label: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    recommended: bool,
+}
+
+fn check_question_text(s: &str, cap: usize) -> Result<()> {
+    valid(
+        !s.chars()
+            .any(|c| matches!(c, '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+    )?;
+    clean_catalog_text(s, cap, false)
 }
 pub(in crate::transport::wire) fn ask(
     db: &Connection,
@@ -53,24 +73,23 @@ pub(super) fn question(
         options,
         allow_multiple,
     } = serde_json::from_value(args).map_err(|_| Error::Invalid)?;
-    valid(question.len() <= 512 && (2..=8).contains(&options.len()))?;
-    clean(&question)?;
+    valid((2..=8).contains(&options.len()))?;
+    check_question_text(&question, 512)?;
     let mut seen = std::collections::HashSet::new();
     for option in &options {
         valid(
-            option.option_id.len() <= 48
-                && option.label.len() <= 128
-                && option.description.len() <= 256
+            !option.option_id.is_empty()
+                && option.option_id.len() <= 48
                 && option
                     .option_id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
                 && seen.insert(&option.option_id),
         )?;
-        clean(&option.option_id)?;
-        clean(&option.label)?;
+        clean_identifier_token(&option.option_id, 48)?;
+        check_question_text(&option.label, 128)?;
         if !option.description.is_empty() {
-            clean(&option.description)?;
+            check_question_text(&option.description, 256)?;
         }
     }
     let session = SessionSummary::get(db, session_id)?;
@@ -93,7 +112,15 @@ pub(super) fn question(
             turn_id: Some(turn.turn_id.clone()),
             bot_id: turn.bot_id.clone(),
             question,
-            options,
+            options: options
+                .into_iter()
+                .map(|o| NeedsYouOption {
+                    option_id: o.option_id,
+                    label: o.label,
+                    description: o.description,
+                    recommended: o.recommended,
+                })
+                .collect(),
             allow_multiple,
         },
         requires_host_approval_receipt: false,

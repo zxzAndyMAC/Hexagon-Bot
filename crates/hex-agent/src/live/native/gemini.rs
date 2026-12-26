@@ -1,6 +1,7 @@
 //! Headless plan mode alone can auto-approve exit_plan_mode and start execution.
 use super::*;
 use std::{
+    collections::HashMap,
     hash::{BuildHasher, RandomState},
     io::Write,
 };
@@ -102,11 +103,31 @@ fn frame(io: Outbound) -> Result<Value> {
     serde_json::from_slice(&line).map_err(|_| AgentError::InvalidFrame)
 }
 
+const MAX_ACP_CALLS: usize = 2048;
+
+#[derive(PartialEq)]
+enum AcpCall {
+    Pending,
+    Retired,
+}
+
 pub(super) struct PersistentAcp {
     wire: Acp,
+    used_calls: HashMap<String, AcpCall>,
     prompt: Value,
     meta_append_supported: bool,
     resumed: bool,
+}
+
+fn acp_option<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
+    let mut ids = options
+        .iter()
+        .filter(|o| o["kind"] == kind)
+        .filter_map(|o| identifier(&o["optionId"]).ok());
+    let id = ids.next()?;
+    // An ID shared with any other option could select a persistent grant or denial.
+    (ids.next().is_none() && options.iter().filter(|o| o["optionId"] == id).count() == 1)
+        .then_some(id)
 }
 
 impl<H: NativeHost> Run<'_, H> {
@@ -237,6 +258,7 @@ impl<H: NativeHost> Run<'_, H> {
         }
         Ok(PersistentAcp {
             wire,
+            used_calls: HashMap::new(),
             prompt: frame(next.ok_or(Denied)?)?,
             meta_append_supported: supports_meta_append,
             resumed: resume.is_some(),
@@ -250,7 +272,47 @@ impl<H: NativeHost> Run<'_, H> {
         }
         Ok(())
     }
-    async fn acp_permission(&mut self, v: &Value, rejected_tool: &mut bool) -> Result<()> {
+    // RPC IDs identify requests. ACP updates correlate only by session and
+    // toolCallId, so a terminal ID must stay retired even on failure or reordering.
+    fn settle_acp_update(
+        &mut self,
+        v: &Value,
+        used: &mut HashMap<String, AcpCall>,
+    ) -> Result<bool> {
+        let p = &v["params"];
+        let update = &p["update"];
+        if v["jsonrpc"] != "2.0"
+            || v["method"] != "session/update"
+            || p["sessionId"] != self.id
+            || update["sessionUpdate"] != "tool_call_update"
+        {
+            return Ok(false);
+        }
+        let Some(status @ ("completed" | "failed" | "cancelled")) = update["status"].as_str()
+        else {
+            return Ok(false);
+        };
+        let Ok(cid) = identifier(&update["toolCallId"]) else {
+            return Ok(false);
+        };
+        if used.len() >= MAX_ACP_CALLS && !used.contains_key(cid) {
+            return Err(Denied);
+        }
+        if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending)
+            && self.in_flight_direct_effects.remove(cid)
+            && status == "completed"
+        {
+            self.host().on_direct_effect_settled(cid);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    async fn acp_permission(
+        &mut self,
+        v: &Value,
+        rejected_tool: &mut bool,
+        used: &mut HashMap<String, AcpCall>,
+    ) -> Result<()> {
         let p = &v["params"];
         let call = &p["toolCall"];
         let id = &v["id"];
@@ -261,52 +323,52 @@ impl<H: NativeHost> Run<'_, H> {
             Some("delete") => ToolRiskClass::DestructiveMutation,
             _ => ToolRiskClass::ExternalSideEffect,
         };
-        let mut outcome = json!({"outcome":"cancelled"});
-        let mut approved = false;
-        if p["sessionId"] == self.id
-            && identifier(&call["toolCallId"]).is_ok()
-            && call["rawInput"].is_object()
-            && let Some(options) = p["options"].as_array()
-            && let Some(option) = options.iter().find(|o| o["kind"] == "allow_once")
-            && let Ok(selected) = identifier(&option["optionId"])
-            && options.iter().filter(|o| o["optionId"] == selected).count() == 1
+        let options = p["options"].as_array().map_or(&[][..], Vec::as_slice);
+        let location_read = floor == ToolRiskClass::ReadOnlyProbe
+            && call["rawInput"].is_null()
+            && call["locations"].as_array().is_some_and(|locations| {
+                !locations.is_empty()
+                    && locations
+                        .iter()
+                        .all(|l| l["path"].as_str().is_some_and(|s| !s.is_empty()))
+            });
+        let selected = if p["sessionId"] == self.id
+            && let Ok(cid) = identifier(&call["toolCallId"])
+            // Reusing a pending ID makes any later completion ambiguous.
+            && (used.len() < MAX_ACP_CALLS || used.contains_key(cid))
+            && used.insert(cid.to_owned(), AcpCall::Retired).is_none()
+            && (call["rawInput"].is_object() || location_read)
+            && let Some(allow) = acp_option(options, "allow_once")
+            && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {
-            if let Some(effective_risk) = self.permit_with_risk(id, p, floor).await? {
-                approved = true;
-                *rejected_tool = false;
-                if effective_risk != ToolRiskClass::ReadOnlyProbe {
-                    let key = call["toolCallId"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map_or_else(
-                            || format!("__untracked_acp_{}_{}", self.turn, self.seen.len()),
-                            str::to_owned,
-                        );
-                    self.in_flight_direct_effects.insert(key);
-                }
-                outcome = json!({"outcome":"selected","optionId":selected});
-            } else if self.check().is_ok()
-                && let Some(reject) = options.iter().find(|o| o["kind"] == "reject_once")
-                && let Ok(reject_id) = identifier(&reject["optionId"])
-                && options
-                    .iter()
-                    .filter(|o| o["optionId"] == reject_id)
-                    .count()
-                    == 1
-            {
-                *rejected_tool = true;
-                outcome = json!({"outcome":"selected","optionId":reject_id});
+            *rejected_tool = false;
+            if risk != ToolRiskClass::ReadOnlyProbe {
+                used.insert(cid.to_owned(), AcpCall::Pending);
+                self.in_flight_direct_effects.insert(cid.to_owned());
             }
-        }
-        if !approved && self.check().is_ok() {
+            Some(allow)
+        } else if self.check().is_ok() {
             *rejected_tool = true;
-        }
+            acp_option(options, "reject_once")
+        } else {
+            None
+        };
+        let outcome = match selected {
+            Some(option) => json!({"outcome":"selected","optionId":option}),
+            None => json!({"outcome":"cancelled"}),
+        };
         self.send(json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}}))
             .await
     }
 
-    fn settle_rejected_acp(&mut self, wire: &mut Acp, separate: &mut bool) -> Result<()> {
-        if self.text.trim().is_empty() {
+    fn settle_rejected_acp(
+        &mut self,
+        wire: &mut Acp,
+        separate: &mut bool,
+        approved_effects_completed: u32,
+    ) -> Result<()> {
+        // With committed receipts, an empty summary is more honest than a blanket rejection.
+        if approved_effects_completed == 0 && self.text.trim().is_empty() {
             self.push_delta(
                 &Value::String("Requested action was rejected.".into()),
                 separate,
@@ -350,6 +412,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut deadline = None;
         let mut separate = false;
         let mut rejected_tool = false;
+        let mut approved_effects_completed = 0u32;
         loop {
             let mut v = tokio::select! {
                 biased;
@@ -381,17 +444,8 @@ impl<H: NativeHost> Run<'_, H> {
             if v["jsonrpc"] != "2.0" {
                 return Err(AgentError::Incompatible);
             }
-            if v["method"] == "session/update" {
-                let upd = &v["params"]["update"];
-                if upd["sessionUpdate"].as_str() == Some("tool_call_update")
-                    && let Some(status) = upd["status"].as_str()
-                    && matches!(status, "completed" | "failed" | "cancelled")
-                    && let Some(cid) = upd["toolCallId"].as_str()
-                    && self.in_flight_direct_effects.remove(cid)
-                    && status == "completed"
-                {
-                    self.host().on_direct_effect_settled(cid);
-                }
+            if self.settle_acp_update(&v, &mut state.used_calls)? {
+                approved_effects_completed += 1;
             }
             if let Err(err) = self.check() {
                 if self.binding_ok().is_ok() {
@@ -401,18 +455,7 @@ impl<H: NativeHost> Run<'_, H> {
                         else {
                             break;
                         };
-                        if rem["jsonrpc"] == "2.0" && rem["method"] == "session/update" {
-                            let upd = &rem["params"]["update"];
-                            if upd["sessionUpdate"].as_str() == Some("tool_call_update")
-                                && let Some(status) = upd["status"].as_str()
-                                && matches!(status, "completed" | "failed" | "cancelled")
-                                && let Some(cid) = upd["toolCallId"].as_str()
-                                && self.in_flight_direct_effects.remove(cid)
-                                && status == "completed"
-                            {
-                                self.host().on_direct_effect_settled(cid);
-                            }
-                        }
+                        self.settle_acp_update(&rem, &mut state.used_calls)?;
                     }
                 }
                 return Err(err);
@@ -421,7 +464,8 @@ impl<H: NativeHost> Run<'_, H> {
                 if !self.text.is_empty() {
                     separate = true;
                 }
-                self.acp_permission(&v, &mut rejected_tool).await?;
+                self.acp_permission(&v, &mut rejected_tool, &mut state.used_calls)
+                    .await?;
                 continue;
             }
             if v["method"] == "session/update" {
@@ -433,7 +477,11 @@ impl<H: NativeHost> Run<'_, H> {
             if v.get("method").is_none() {
                 if v["id"] == id {
                     if v.get("error").is_some() && rejected_tool && self.check().is_ok() {
-                        return self.settle_rejected_acp(wire, &mut separate);
+                        return self.settle_rejected_acp(
+                            wire,
+                            &mut separate,
+                            approved_effects_completed,
+                        );
                     }
                     v["id"] = json!(3);
                 } else if wire.steer.handle_response(&v) {
@@ -457,7 +505,11 @@ impl<H: NativeHost> Run<'_, H> {
                     }
                     Payload::Terminal(Stop::Completed) => {
                         if self.text.trim().is_empty() && rejected_tool && self.check().is_ok() {
-                            return self.settle_rejected_acp(wire, &mut separate);
+                            return self.settle_rejected_acp(
+                                wire,
+                                &mut separate,
+                                approved_effects_completed,
+                            );
                         }
                         self.steering.extend(wire.steer.drain_settled());
                         return Ok(());
@@ -470,7 +522,11 @@ impl<H: NativeHost> Run<'_, H> {
                     Payload::Terminal(Stop::Cancelled | Stop::Refused)
                         if rejected_tool && self.check().is_ok() =>
                     {
-                        return self.settle_rejected_acp(wire, &mut separate);
+                        return self.settle_rejected_acp(
+                            wire,
+                            &mut separate,
+                            approved_effects_completed,
+                        );
                     }
                     Payload::Terminal(_) => return Err(Unavailable),
                     _ => {}
@@ -478,4 +534,26 @@ impl<H: NativeHost> Run<'_, H> {
             }
         }
     }
+}
+
+#[test]
+fn d84_reject_once_requires_a_unique_unambiguous_option() {
+    let reject = json!({"kind":"reject_once","optionId":"no"});
+    let always = json!({"kind":"reject_always","optionId":"forever"});
+    for options in [
+        vec![always.clone()],
+        vec![reject.clone(), json!({"kind":"allow_once","optionId":"no"})],
+        vec![
+            reject.clone(),
+            json!({"kind":"reject_once","optionId":"other"}),
+        ],
+        vec![
+            reject.clone(),
+            json!({"kind":"reject_always","optionId":"no"}),
+        ],
+        vec![json!({"kind":"reject_once","optionId":"../invalid"})],
+    ] {
+        assert_eq!(acp_option(&options, "reject_once"), None);
+    }
+    assert_eq!(acp_option(&[always, reject], "reject_once"), Some("no"));
 }

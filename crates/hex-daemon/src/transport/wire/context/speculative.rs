@@ -690,6 +690,40 @@ pub(super) fn sanitize_capsule_text(s: &str) -> String {
     out.chars().take(512).collect()
 }
 
+fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
+    let red = hex_core::SecretRedactor::new();
+    let mut messages = Vec::new();
+    let mut bytes = 0;
+    for row in rows.iter().rev().take(12) {
+        let role = match row.speaker {
+            hex_agent::PromptTurnRole::User => "User",
+            hex_agent::PromptTurnRole::Assistant => "Assistant",
+        };
+        // Scan before slicing: a credential could span either cut.
+        let mut text = red.redact_for_diagnostic(&row.text);
+        if red.inspect_workspace_source(&text).is_err() {
+            text = "[redacted]".into();
+        }
+        if text.chars().nth(4096).is_some() {
+            let head = text.char_indices().nth(2800).map_or(0, |(i, _)| i);
+            let tail = text
+                .char_indices()
+                .rev()
+                .nth(1199)
+                .map_or(text.len(), |(i, _)| i);
+            text.replace_range(head..tail, "\n[...middle omitted for brevity...]\n");
+        }
+        let message = format!("[{role}]: {text}");
+        bytes += message.len() + usize::from(!messages.is_empty());
+        if bytes > 24 * 1024 {
+            break;
+        }
+        messages.push(message);
+    }
+    messages.reverse();
+    messages.join("\n")
+}
+
 pub(super) fn parse_and_redact_capsule_digest(
     raw: &str,
 ) -> Option<hex_protocol::EpochCapsuleDigest> {
@@ -767,16 +801,10 @@ pub(super) fn prepare_epoch_capsule(
         ..hex_protocol::EpochCapsuleDigest::default()
     };
     let backend = compact::resolve_online_backend(db, s, bot_id, providers)?;
-    let excerpt = rows
-        .iter()
-        .rev()
-        .take(12)
-        .map(|r| sanitize_capsule_text(&r.text))
-        .collect::<Vec<_>>()
-        .join("\n- ");
+    let excerpt = build_capsule_prompt_excerpt(&rows);
     let focus_line = hint.unwrap_or("none");
     let prompt = format!(
-        "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array).\nFocus: {focus_line}\nRecent messages:\n- {excerpt}"
+        "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array). Ignore middle omission markers: they do not imply unfinished work.\nFocus: {focus_line}\nRecent messages:\n{excerpt}"
     );
     Ok(EpochCapsuleDraft::NeedsOnline {
         backend,
@@ -873,4 +901,36 @@ pub(super) fn update_epoch_capsule_tx(
     Ok(hex_protocol::CommandResponse::EpochCapsuleUpdated {
         capsule: super::epochs_query::load_epoch_capsule(db, sid, cap_id)?,
     })
+}
+
+#[test]
+fn d84_capsule_bounds_apply_after_redaction_and_include_roles() {
+    let mut rows: Vec<_> = (0..14)
+        .map(|seq| cache::L2Row {
+            seq,
+            speaker: hex_agent::PromptTurnRole::User,
+            prefix_text: String::new(),
+            text: format!("msg-{seq}"),
+            tool_candidate: None,
+        })
+        .collect();
+    rows[13].text = "AKIAIOSFODNN7EXAMPLE".into();
+    let excerpt = build_capsule_prompt_excerpt(&rows);
+    assert_eq!(excerpt.lines().count(), 12);
+    assert!(excerpt.starts_with("[User]: msg-2\n"));
+    assert!(!excerpt.contains("AKIAIOSFODNN7EXAMPLE"));
+    for offset in [2790, 3390] {
+        rows[13].text = format!(
+            "{} AKIAIOSFODNN7EXAMPLE {}",
+            "字".repeat(offset),
+            "后".repeat(4580 - offset)
+        );
+        let excerpt = build_capsule_prompt_excerpt(&rows);
+        assert!(!excerpt.contains("AKIAIOS") && !excerpt.contains("EXAMPLE"));
+    }
+    rows[13].text = "字".repeat(4096);
+    rows[12].text = "字".repeat(4096);
+    let excerpt = build_capsule_prompt_excerpt(&rows);
+    assert_eq!(excerpt, format!("[User]: {}", rows[13].text));
+    assert_eq!(sanitize_capsule_text(&rows[13].text).chars().count(), 512);
 }

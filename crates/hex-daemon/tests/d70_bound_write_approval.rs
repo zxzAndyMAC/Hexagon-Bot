@@ -592,11 +592,153 @@ done
     d.stop()
 }
 
+// Without an HTTP utility the native host can install the session-only
+// bridge. Exercise both actual configurations, including the original no-ADE case.
+fn enroll_http_utility(c: &mut Client) -> Test {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let A::ServicePrepared { prepared } = command(
+        c,
+        C::PrepareService {
+            draft: protocol::ServiceDraftInput {
+                preset_id: None,
+                name: "D70 local".into(),
+                protocol: protocol::ModelServiceProtocol::OpenAiChat,
+                base_url: format!("http://{}", listener.local_addr()?),
+                local_no_key: true,
+                brand_key: None,
+            },
+            expected_rev: None,
+            target_service_id: None,
+        },
+    )?
+    else {
+        return Err("PrepareService failed".into());
+    };
+    listener.set_nonblocking(true)?;
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut buf = [0; 4096];
+        let n = stream.read(&mut buf)?;
+        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET "));
+        let body = r#"{"object":"list","data":[{"id":"chat-test","object":"model"}]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let models = query(
+        c,
+        Q::FetchServiceModels {
+            service_or_draft_id: prepared.draft_id.to_string(),
+            cursor: None,
+        },
+    );
+    server.join().map_err(|_| "model server failed")??;
+    models?;
+    command(
+        c,
+        C::CreateService {
+            command_id: fresh_id().into(),
+            draft_id: prepared.draft_id,
+            credential_receipt_id: None,
+            enabled: true,
+        },
+    )?;
+    Ok(())
+}
+
 #[test]
-fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() -> Test {
+fn d70_r3_unmarked_read_only_namesake_is_never_upgraded() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_tmp, home, _) = temp_root()?;
+    let d = Daemon::start(&home)?;
+    let mut c = d.client()?;
+    let R::BotList { bots } = query(&mut c, Q::ListBots)? else {
+        return Err("missing bot".into());
+    };
+    let seed = &bots[0];
+    let A::BotSaved { bot: custom } = command(
+        &mut c,
+        C::UpsertBot {
+            bot_id: None,
+            display_name: "Offline demo".into(),
+            color_token: "accent".into(),
+            soul_markdown: seed.soul.markdown.clone(),
+            fallback_chain_id: seed.fallback_chain_id.clone(),
+            tool_permissions: ToolPermissionProfile::ReadOnly,
+            default_workspace_id: None,
+            capability_overrides: None,
+            look_around: None,
+        },
+    )?
+    else {
+        return Err("missing namesake".into());
+    };
+    d.stop()?;
+    let path = home.join(".hexagon/v2/db/main.sqlite");
+    let db = Connection::open(&path)?;
+    db.execute(
+        "DELETE FROM wire_records WHERE kind IN ('D84SeedMigration','FactorySeed')",
+        [],
+    )?;
+    let mut legacy = seed.clone();
+    legacy.display_name = "Offline demo".into();
+    legacy.tool_permissions = ToolPermissionProfile::ReadOnly;
+    db.execute(
+        "UPDATE wire_records SET body=? WHERE kind='Bot' AND id=?",
+        [serde_json::to_string(&legacy)?, legacy.bot_id.to_string()],
+    )?;
+    drop(db);
+    for _ in 0..2 {
+        let d = Daemon::start(&home)?;
+        let R::BotList { bots } = query(&mut d.client()?, Q::ListBots)? else {
+            return Err("missing bots".into());
+        };
+        assert_eq!(bots, [legacy.clone(), custom.clone()]);
+        d.stop()?;
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM wire_records WHERE kind='FactorySeed'",
+                [],
+                |r| r.get::<_, u32>(0)
+            )?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn d70_r1_factory_seed_standard_workspace_slot_and_codex_mcp_isolation() -> Test {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    check_seed_and_codex_isolation(false)?;
+    check_seed_and_codex_isolation(true)
+}
+
+fn check_seed_and_codex_isolation(http: bool) -> Test {
     let (_tmp, home, repo) = temp_root()?;
     fs::write(
         home.join(".codex/config.toml"),
@@ -616,7 +758,7 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
     );
     write_exec(&home.join(".local/bin/codex"), &codex_script)?;
 
-    // 1. Fresh DB seeds Offline demo as StandardWorkspace.
+    // 1. Fresh DB seeds Hexagon as StandardWorkspace.
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;
     let _ = wait_ready(&mut c, Agent::Codex)?;
@@ -625,8 +767,8 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
     };
     let seed = bots
         .iter()
-        .find(|b| b.display_name == "Offline demo")
-        .ok_or("missing Offline demo")?;
+        .find(|b| b.display_name == "Hexagon")
+        .ok_or("missing Hexagon")?;
     assert_eq!(
         seed.tool_permissions,
         ToolPermissionProfile::StandardWorkspace
@@ -653,20 +795,15 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
     let seed_id = seed.bot_id.clone();
     d.stop()?;
 
-    // 2. Simulate legacy DB where Offline demo was still ReadOnly, then restart.
+    // Only the fresh factory transaction can attest the seed. Reopen unchanged.
     {
         let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
-        let raw: String = db.query_row(
-            "SELECT body FROM wire_records WHERE kind='Bot' AND id=?",
-            [seed_id.as_str()],
+        let identity: String = db.query_row(
+            "SELECT body FROM wire_records WHERE kind='FactorySeed' AND id='v1'",
+            [],
             |r| r.get(0),
         )?;
-        let mut v: serde_json::Value = serde_json::from_str(&raw)?;
-        v["tool_permissions"] = serde_json::json!({"kind": "read_only"});
-        db.execute(
-            "UPDATE wire_records SET body=? WHERE kind='Bot' AND id=?",
-            rusqlite::params![serde_json::to_string(&v)?, seed_id.as_str()],
-        )?;
+        assert_eq!(identity, serde_json::to_string(&seed_id)?);
     }
 
     let d = Daemon::start(&home)?;
@@ -674,12 +811,13 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
     let R::BotList { bots } = query(&mut c, Q::ListBots)? else {
         return Err("ListBots after restart failed".into());
     };
-    let upgraded = bots
+    let reopened = bots
         .iter()
         .find(|b| b.bot_id == seed_id)
         .ok_or("missing seed after restart")?;
+    assert_eq!(reopened.display_name, "Hexagon");
     assert_eq!(
-        upgraded.tool_permissions,
+        reopened.tool_permissions,
         ToolPermissionProfile::StandardWorkspace
     );
     let kept_ro = bots
@@ -687,6 +825,10 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
         .find(|b| b.bot_id == custom_ro.bot_id)
         .ok_or("missing custom bot")?;
     assert_eq!(kept_ro.tool_permissions, ToolPermissionProfile::ReadOnly);
+
+    if http {
+        enroll_http_utility(&mut c)?;
+    }
 
     // 3. slot.permission_profile = "standard_workspace" allows L1 approval (never clamped to L0).
     let (bot, _, scope) =
@@ -720,6 +862,21 @@ fn d70_r1_seed_legacy_upgrade_standard_workspace_slot_and_codex_mcp_isolation() 
     assert!(args.contains("mcp_servers.\"my spaced\".enabled=false"));
     let start_frame: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join("codex_thread_start.json"))?)?;
+    if !http {
+        let config = &start_frame["params"]["config"];
+        let path = Path::new(
+            config["mcp_servers"]["ade"]["command"]
+                .as_str()
+                .ok_or("missing session bridge")?,
+        );
+        assert_eq!(path.file_name(), Some(std::ffi::OsStr::new("session-mcp")));
+        assert!(path.starts_with(home.join(".local/bin")));
+        assert_eq!(
+            *config,
+            serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[]}}})
+        );
+        return d.stop();
+    }
     assert!(
         start_frame["params"].get("config").is_none(),
         "thread/start must not send empty config.mcp_servers={{}} that overwrites CLI disables"

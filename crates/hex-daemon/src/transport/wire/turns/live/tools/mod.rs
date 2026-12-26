@@ -896,8 +896,9 @@ pub(crate) fn invoke_session_rotate_tool(
                     session_id: sid,
                     scope: wire_scope,
                     inherit_mode: im,
-                    focus_hint: focus,
-                    carry_over_prompt: carry,
+                    focus_hint: focus.filter(|_| im != EpochInheritMode::CleanSlate),
+                    // A tool can propose rotation, never speak on the user's behalf.
+                    carry_over_prompt: None,
                     confidence_bps: DIRECT_EXECUTE_CONFIDENCE_BPS,
                     reason,
                 },

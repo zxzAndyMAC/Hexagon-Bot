@@ -93,6 +93,23 @@ impl DeltaCoalescer {
         self.inner = Arc::new((Mutex::new(BufferState::default()), Condvar::new()));
     }
 
+    // Caller holds the same emission gate as the timer. Check the exact
+    // concatenation before it becomes eligible for either kind of drain.
+    pub(super) fn check_next_text(
+        &self,
+        next: &str,
+        check: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        let st = self.inner.0.lock().map_err(|_| Error::Stopped)?;
+        if st.text.is_empty() {
+            check(next)
+        } else {
+            let mut batch = st.text.clone();
+            batch.push_str(next);
+            check(&batch)
+        }
+    }
+
     pub(super) fn buffer_text(
         &mut self,
         rt: &Runtime,
@@ -330,15 +347,31 @@ fn flusher_loop(
             continue;
         };
         let stop = token.clone();
-        let wrote = rt.store.db.write(move |db| {
-            require(!stop.is_cancelled())?;
-            lane.check(db)?;
-            emit_pending_flush(db, &lane.active, batch)
+        let wrote = rt.store.db.call(move |db| {
+            publish_pending(db, &stop, |db| {
+                lane.check(db)?;
+                emit_pending_flush(db, &lane.active, batch)
+            })
         });
         if wrote.is_ok() {
             rt.changes.notify();
         }
     }
+}
+
+fn publish_pending(
+    db: &mut Connection,
+    stop: &TurnCancel,
+    write: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    stop.publish_if_current(|| {
+        require(!stop.is_cancelled())?;
+        write(&tx)?;
+        tx.commit()?;
+        Ok(())
+    })
+    .ok_or(Error::Denied)?
 }
 
 pub(super) fn emit_pending_flush(db: &Connection, a: &Active, flush: PendingFlush) -> Result<()> {
@@ -380,4 +413,100 @@ pub(super) fn emit_pending_flush(db: &Connection, a: &Active, flush: PendingFlus
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn insert(db: &Connection) -> Result<()> {
+        db.execute(
+            "INSERT INTO wire_records(kind,id,body) VALUES('r6','timed','{}')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn count(store: &Store) -> Result<i64> {
+        store.db.call(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM wire_records WHERE kind='r6'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    #[test]
+    fn r6_queued_writer_loses_to_revocation_before_dequeue() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        let token = TurnCancel::default();
+        let queued = token.clone();
+        let (entered, ready) = channel();
+        let (release, hold) = channel();
+        let (result, done) = channel();
+        store.db.try_post(move |_| {
+            let _ = entered.send(());
+            let _ = hold.recv_timeout(WAIT);
+        });
+        ready.recv_timeout(WAIT).map_err(|_| Error::Stopped)?;
+        store.db.try_post(move |db| {
+            let _ = result.send(publish_pending(db, &queued, insert));
+        });
+        token.revoke_output();
+        release.send(()).map_err(|_| Error::Stopped)?;
+        assert!(matches!(done.recv_timeout(WAIT), Ok(Err(Error::Denied))));
+        assert!(token.output_revoked() && !token.is_cancelled());
+        assert_eq!(count(&store)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn r6_admitted_writer_finishes_before_revocation_and_fences_later_writes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = Store::open(home.path())?;
+        let token = TurnCancel::default();
+        let writer = token.clone();
+        let (entered, ready) = channel();
+        let (release, hold) = channel();
+        let (result, done) = channel();
+        store.db.try_post(move |db| {
+            let first = publish_pending(db, &writer, |tx| {
+                insert(tx)?;
+                entered.send(()).map_err(|_| Error::Stopped)?;
+                hold.recv_timeout(WAIT).map_err(|_| Error::Stopped)?;
+                Ok(())
+            });
+            let _ = result.send(first);
+        });
+        ready.recv_timeout(WAIT).map_err(|_| Error::Stopped)?;
+        let (started, attempt) = channel();
+        let (finished, revoked) = channel();
+        let reject = token.clone();
+        let revoker = std::thread::spawn(move || {
+            let _ = started.send(());
+            reject.revoke_output();
+            let _ = finished.send(());
+        });
+        attempt.recv_timeout(WAIT).map_err(|_| Error::Stopped)?;
+        assert_eq!(
+            revoked.recv_timeout(Duration::from_millis(25)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        release.send(()).map_err(|_| Error::Stopped)?;
+        done.recv_timeout(WAIT).map_err(|_| Error::Stopped)??;
+        revoked.recv_timeout(WAIT).map_err(|_| Error::Stopped)?;
+        revoker.join().map_err(|_| Error::Stopped)?;
+        assert!(token.output_revoked() && !token.is_cancelled());
+        assert!(matches!(
+            store.db.call(move |db| publish_pending(db, &token, insert)),
+            Err(Error::Denied)
+        ));
+        assert_eq!(count(&store)?, 1);
+        Ok(())
+    }
 }

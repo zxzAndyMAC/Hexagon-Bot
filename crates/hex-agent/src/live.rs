@@ -47,10 +47,32 @@ pub struct TurnCancel(Arc<CancelState>);
 struct CancelState {
     started: AtomicBool,
     stopped: AtomicBool,
+    output_revoked: std::sync::Mutex<bool>,
     wake: Notify,
     exit: OnceLock<GroupExit>,
 }
 impl TurnCancel {
+    /// Revocation is permanent for this request, independent of user cancellation.
+    pub fn revoke_output(&self) {
+        if let Ok(mut revoked) = self.0.output_revoked.lock() {
+            *revoked = true;
+        }
+    }
+
+    pub fn output_revoked(&self) -> bool {
+        self.0
+            .output_revoked
+            .lock()
+            .map_or(true, |revoked| *revoked)
+    }
+
+    /// Acquire on the writer, after dequeue, and hold through commit. A queued
+    /// publication cannot outlive a revocation that wins this lock.
+    pub fn publish_if_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let revoked = self.0.output_revoked.lock().ok()?;
+        (!*revoked).then(publish)
+    }
+
     /// One token per request. Callable from another thread during connect, read or write.
     pub fn cancel(&self) {
         self.0.stopped.store(true, Ordering::Release);

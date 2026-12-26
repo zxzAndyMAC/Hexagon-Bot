@@ -8,8 +8,8 @@
 //!    - `resolve_http_utility_backend` dynamic HTTP fallback when `background_utility_route`
 //!      is unset (both direct HTTP session and native-bot session falling back to `HttpOnly`
 //!      internal route — NEVER picking a native CLI/ACP backend);
-//!    - `classify_direct` passes `max_tokens = 256` and `reasoning_effort = "low"` when
-//!      supported; `routing::prepare_with_intent` passes `max_tokens = 384` and
+//!    - `classify_direct` passes `max_tokens = 1024` and `reasoning_effort = "low"` when
+//!      supported; `routing::prepare_with_intent` passes `max_tokens = 1024` and
 //!      `reasoning_effort = "low"`;
 //!    - Ordinary direct message keeps 0 extra RTT;
 //!    - Timeout > 4_500ms fails open cleanly to `NormalMessage` (does not rotate);
@@ -880,8 +880,8 @@ done
     let classifier_req = &rot_reqs[0];
     assert_eq!(
         classifier_req["max_tokens"].as_u64(),
-        Some(256),
-        "classify_direct must cap max_tokens to 256: {classifier_req}"
+        Some(1024),
+        "classify_direct must cap max_tokens to 1024: {classifier_req}"
     );
     assert!(
         classifier_req.get("reasoning_effort").is_none(),
@@ -942,13 +942,13 @@ done
         1,
         "native bot session must fall back to HttpOnly classifier route: {native_cls_reqs:?}"
     );
-    assert_eq!(native_cls_reqs[0]["max_tokens"].as_u64(), Some(256));
+    assert_eq!(native_cls_reqs[0]["max_tokens"].as_u64(), Some(1024));
     assert!(
         !agy_invocations.exists(),
         "front-door classifier MUST NEVER invoke native agy binary"
     );
 
-    // --- (c) GroupChat SmartRoute prepare_with_intent: max_tokens=384 + reasoning_effort=low ---
+    // --- (c) GroupChat SmartRoute prepare_with_intent: max_tokens=1024 + reasoning_effort=low ---
     let A::GroupSaved { group } = command(
         &mut c,
         C::UpsertGroup {
@@ -1004,8 +1004,8 @@ done
     );
     assert_eq!(
         grp_reqs[0]["max_tokens"].as_u64(),
-        Some(384),
-        "prepare_with_intent must cap max_tokens to 384: {}",
+        Some(1024),
+        "prepare_with_intent must cap max_tokens to 1024: {}",
         grp_reqs[0]
     );
 

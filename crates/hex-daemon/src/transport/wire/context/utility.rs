@@ -470,7 +470,14 @@ fn run_bounded_http(spec: BoundedUtilitySpec) -> Result<String> {
             agent::AgentError::Timeout => Error::Timeout,
             _ => Error::Stopped,
         })?;
-    require(host.completed && stop == agent::Stop::Completed)?;
+    // Length stops do not set the reducer's Completed flag. Only a complete JSON
+    // document can be salvaged, and callers still validate their own typed schema.
+    require(
+        (host.completed && stop == agent::Stop::Completed)
+            || (stop == agent::Stop::Truncated
+                && !host.output.trim().is_empty()
+                && utility::parse_strict_json::<serde_json::Value>(&host.output).is_ok()),
+    )?;
     if !host.secret.is_empty()
         && host
             .output

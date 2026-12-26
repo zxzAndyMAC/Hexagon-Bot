@@ -1,4 +1,4 @@
-//! Dual-mode operation parser for Codex, Claude, and ACP native approval callbacks (`<= 450L`).
+//! Dual-mode operation parser for Codex, Claude, and ACP native approval callbacks.
 use super::*;
 use hex_core::{
     PrivacyBlockReason as Block, PrivacyDecision as Dec, PrivacyShield as Shield,
@@ -11,6 +11,10 @@ use w3_work::files::Root;
 
 const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_CMD: usize = 4096;
+const ACP_PATHS: &str = "file_path path file Path FilePath directory Directory";
+const ACP_WRITE_TEXT: &str = "content Content new_string old_string diff Target Replacement";
+const ACP_READ_KEYS: &str =
+    "filePath DirectoryPath AbsolutePath TargetFile SearchPath SearchDirectory";
 
 pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
     matches!(
@@ -63,16 +67,20 @@ impl Operation {
         matches!(self, Self::DirectCommand(_, _, _, _, true))
     }
     pub(super) fn parse(r: &Value, root: &Root, red: &Red, dir: bool, shell: bool) -> Result<Self> {
-        if !dir {
-            return parse_restricted(r, root);
-        }
         let ctx = ParseCtx { root, red, shell };
+        if let Some(tc) = r.get("toolCall") {
+            require(obj_all(r, |k, _| {
+                matches!(k, "sessionId" | "options" | "toolCall")
+            }))?;
+            return ctx.parse_acp(tc, dir);
+        }
+        if !dir {
+            return ctx.parse_restricted(r);
+        }
         if let Some(n) = r["tool_name"].as_str() {
             ctx.parse_tool(n, &r["input"])
         } else if let Some(k) = r["item"]["type"].as_str() {
             ctx.parse_codex(k, &r["item"], &r["request"]["params"])
-        } else if r["toolCall"]["kind"].is_string() {
-            ctx.parse_acp(&r["toolCall"])
         } else {
             Err(Error::Denied)
         }
@@ -256,23 +264,114 @@ impl ParseCtx<'_> {
             .filter_map(|k| v[k].as_str())
             .try_for_each(|s| self.body(tot, s))
     }
-    fn parse_acp(&self, tc: &Value) -> Result<Operation> {
-        const P: &str = "file_path path file Path FilePath directory Directory";
-        const B: &str = "content Content new_string old_string diff Target Replacement";
-        const E: &str = "Target Replacement old_string new_string";
-        const S: &str = "path file_path file source from Path FilePath Source From";
-        const D: &str = "destination new_path to Destination NewPath To";
-        let (kind, inp) = (tc["kind"].as_str().ok_or(Error::Denied)?, &tc["rawInput"]);
-        let loc = |i: usize| tc["locations"].as_array()?.get(i)?["path"].as_str();
-        let path = |k, i| str_any(inp, k).or_else(|| loc(i));
+    // Every spelling and location must name the same validated endpoint.
+    // Never silently choose the first path for the approval or for the recheck.
+    fn acp_write_targets(
+        &self,
+        tc: &Value,
+        locations: &[Value],
+        restricted: bool,
+    ) -> Result<(String, Option<String>)> {
+        let inp = &tc["rawInput"];
+        let moving = tc["kind"] == "move";
+        require(locations.len() <= if moving { 2 } else { 1 })?;
+        const FROM: &str = "path file_path file source from Path FilePath Source From";
+        const TO: &str = "destination new_path to Destination NewPath To";
+        let from = if moving { FROM } else { ACP_PATHS };
+        // No unparsed write arguments: unknown aliases or nested target lists
+        // could authorize a different file from the displayed one.
+        let allowed = |key: &str| {
+            from.split_whitespace().any(|k| k == key)
+                || (moving && TO.split_whitespace().any(|k| k == key))
+        };
+        require(obj_all(inp, |key, value| {
+            allowed(key)
+                || (tc["kind"] == "edit"
+                    && match key {
+                        "Edits" => value.is_array(),
+                        "Overwrite" | "overwrite" | "replace_all" => value.is_boolean(),
+                        _ => {
+                            value.is_string() && ACP_WRITE_TEXT.split_whitespace().any(|k| k == key)
+                        }
+                    })
+        }))?;
+        let endpoint = |keys: &str, index: usize| -> Result<String> {
+            let mut target = None;
+            for path in keys
+                .split_whitespace()
+                .filter_map(|k| inp.get(k))
+                .chain(locations.get(index).map(|loc| &loc["path"]))
+            {
+                let raw = path.as_str().ok_or(Error::Denied)?;
+                require(!restricted || !raw.starts_with("./"))?;
+                let rel = self.wpath(Some(raw))?;
+                require(target.as_ref().is_none_or(|prior| prior == &rel))?;
+                target = Some(rel);
+            }
+            target.ok_or(Error::Denied)
+        };
+        if restricted {
+            require(str_any(inp, "file_path path Path FilePath").is_some())?;
+        }
+        let src = endpoint(from, 0)?;
+        let dest = moving.then(|| endpoint(TO, 1)).transpose()?;
+        require(dest.as_ref() != Some(&src))?;
+        for list in [inp.get("Edits"), tc.get("content")].into_iter().flatten() {
+            for part in list.as_array().ok_or(Error::Denied)? {
+                for (key, value) in part.as_object().ok_or(Error::Denied)? {
+                    if ACP_PATHS.split_whitespace().any(|k| k == key) {
+                        let rel = self.wpath(value.as_str())?;
+                        require(rel == src || dest.as_ref() == Some(&rel))?;
+                    } else {
+                        require(value.is_null() || value.is_string())?;
+                        require(matches!(
+                            key.as_str(),
+                            "type"
+                                | "newText"
+                                | "oldText"
+                                | "Target"
+                                | "Replacement"
+                                | "old_string"
+                                | "new_string"
+                        ))?;
+                    }
+                }
+            }
+        }
+        Ok((src, dest))
+    }
+
+    // Parse the whole target envelope before choosing direct or restricted
+    // authorization. A tool cannot smuggle an additional endpoint via a diff.
+    fn parse_acp(&self, tc: &Value, direct: bool) -> Result<Operation> {
+        let kind = req_str(tc, "kind")?;
+        let inp = &tc["rawInput"];
+        require(obj_all(tc, |k, v| match k {
+            "kind" | "toolCallId" | "title" | "status" => v.is_string(),
+            "rawInput" | "locations" | "content" => true,
+            _ => false,
+        }))?;
+        let locations = acp_locations(tc)?;
+        let writing = matches!(kind, "edit" | "move" | "delete");
+        if !writing {
+            require(
+                tc.get("content")
+                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+            )?;
+        }
+        if matches!(kind, "read" | "search") {
+            return parse_acp_read(inp, locations, self.root, direct);
+        }
+        require(inp.is_object())?;
         match kind {
-            "read" | "search" => match path(P, 0) {
-                Some(p) => validate_path(p, self.root, true).map(|_| Operation::Read),
-                None => root_healthy(self.root).map(|_| Operation::Read),
-            },
-            "edit" | "delete" => {
-                let (rel, mut tot) = (self.wpath(path(P, 0))?, 0);
-                self.scan_keys(&mut tot, inp, B)?;
+            "edit" | "delete" if direct || kind == "edit" => {
+                let (rel, _) = self.acp_write_targets(tc, locations, !direct)?;
+                if !direct {
+                    return self.restricted_file("Write", inp, rel);
+                }
+                const E: &str = "Target Replacement old_string new_string";
+                let mut tot = 0;
+                self.scan_keys(&mut tot, inp, ACP_WRITE_TEXT)?;
                 for e in inp["Edits"].as_array().into_iter().flatten() {
                     self.scan_keys(&mut tot, e, E)?;
                 }
@@ -284,14 +383,22 @@ impl ParseCtx<'_> {
                 let sum = format!("{kind} {rel}");
                 Ok(Operation::DirectWrite(vec![rel], sum, kind == "delete"))
             }
-            "move" => {
-                let (s, d) = (self.wpath(path(S, 0))?, self.wpath(path(D, 1))?);
+            "move" if direct => {
+                let (s, d) = self.acp_write_targets(tc, locations, false)?;
+                let d = d.ok_or(Error::Denied)?;
                 let sum = format!("move {s} -> {d}");
                 Ok(Operation::DirectWrite(vec![s, d], sum, false))
             }
-            "execute" => {
+            "execute" if direct => {
+                require(locations.is_empty())?;
                 let cmd = str_any(inp, "command cmd CommandLine").ok_or(Error::Denied)?;
-                self.parse_cmd(cmd, str_any(inp, "cwd Cwd"))
+                let cwd = str_any(inp, "cwd Cwd");
+                require(obj_all(inp, |k, v| match k {
+                    "command" | "cmd" | "CommandLine" => v == cmd,
+                    "cwd" | "Cwd" => v.is_string() && v.as_str() == cwd,
+                    _ => false,
+                }))?;
+                self.parse_cmd(cmd, cwd)
             }
             _ => Err(Error::Denied),
         }
@@ -391,46 +498,125 @@ impl ParseCtx<'_> {
         Ok(Operation::DirectCommand(cmd.into(), display, c, r, h))
     }
 }
-fn parse_restricted(req: &Value, root: &Root) -> Result<Operation> {
-    let (inp, tool) = if let Some(n) = req["tool_name"].as_str() {
-        (&req["input"], n)
-    } else if req["item"]["type"] == "fileChange" {
-        let ch = req["item"]["changes"].as_array().ok_or(Error::Denied)?;
-        require(ch.len() == 1 && ch[0]["kind"]["type"] == "add")?;
-        (&ch[0], "Add")
-    } else {
-        let t = match req["toolCall"]["kind"].as_str() {
-            Some("edit") => "Write",
-            Some("read" | "search") => "Read",
+fn acp_locations(tc: &Value) -> Result<&[Value]> {
+    let Some(v) = tc.get("locations") else {
+        return Ok(&[]);
+    };
+    let locations = v.as_array().ok_or(Error::Denied)?;
+    for loc in locations {
+        require(
+            loc["path"].is_string()
+                && obj_all(loc, |k, v| k == "path" || (k == "line" && v.is_u64())),
+        )?;
+    }
+    Ok(locations)
+}
+
+fn parse_acp_read(
+    input: &Value,
+    locations: &[Value],
+    root: &Root,
+    direct: bool,
+) -> Result<Operation> {
+    require(input.is_object() || (input.is_null() && !locations.is_empty()))?;
+    let keys = || {
+        ACP_PATHS
+            .split_whitespace()
+            .chain(ACP_READ_KEYS.split_whitespace())
+    };
+    require(obj_all(input, |k, v| {
+        keys().any(|key| key == k)
+            || match k {
+                "query" | "pattern" | "Query" | "Pattern" => v.is_string(),
+                "limit" | "offset" | "startLine" | "endLine" => v.is_u64(),
+                "case_sensitive" | "recursive" => v.is_boolean(),
+                _ => false,
+            }
+    }))?;
+    let mut target = None;
+    for path in keys()
+        .filter_map(|k| input.get(k))
+        .chain(locations.iter().map(|loc| &loc["path"]))
+    {
+        let raw = path.as_str().ok_or(Error::Denied)?;
+        require(direct || !raw.starts_with("./"))?;
+        let validated = validate_acp_read_path(raw, root, direct)?;
+        require(target.as_ref().is_none_or(|prior| prior == &validated))?;
+        target = Some(validated);
+    }
+    if target.is_none() {
+        require(direct)?;
+        root_healthy(root)?;
+    }
+    Ok(Operation::Read)
+}
+
+fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
+    let path = Path::new(raw);
+    if !path.is_absolute() || path.starts_with(root.path()) {
+        return validate_path(raw, root, dot);
+    }
+    require(
+        raw.len() <= 4096
+            && !raw.chars().any(char::is_control)
+            && !raw.split('/').any(|s| s == ".."),
+    )?;
+    // Resolve only the prefix up to the workspace (e.g. /tmp vs /private/tmp).
+    // Keep the original suffix for both lexical PrivacyShield and symlink checks.
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        if prefix.canonicalize().map_err(|_| Error::Denied)? == root.path() {
+            let suffix = path.strip_prefix(&prefix).map_err(|_| Error::Denied)?;
+            let mapped = root.path().join(suffix);
+            return validate_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
+        }
+    }
+    Err(Error::Denied)
+}
+
+impl ParseCtx<'_> {
+    fn parse_restricted(&self, req: &Value) -> Result<Operation> {
+        let root = self.root;
+        let (inp, tool) = if let Some(n) = req["tool_name"].as_str() {
+            (&req["input"], n)
+        } else if req["item"]["type"] == "fileChange" {
+            let ch = req["item"]["changes"].as_array().ok_or(Error::Denied)?;
+            require(ch.len() == 1 && ch[0]["kind"]["type"] == "add")?;
+            (&ch[0], "Add")
+        } else {
+            return Err(Error::Denied);
+        };
+        let raw = str_any(inp, "file_path path Path FilePath").ok_or(Error::Denied)?;
+        require(!raw.starts_with("./"))?;
+        let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
+        if matches!(tool, "Read" | "Grep" | "Glob") {
+            return Ok(Operation::Read);
+        }
+        self.restricted_file(tool, inp, path)
+    }
+    fn restricted_file(&self, tool: &str, inp: &Value, path: String) -> Result<Operation> {
+        let root = self.root;
+        let old = match root.text(&path) {
+            Ok(s) => Some(s),
+            Err(Error::Rpc(ErrorCode::NotFound)) => None,
+            Err(e) => return Err(e),
+        };
+        let text = match tool {
+            "Add" if old.is_none() => req_str(inp, "diff")?.to_owned(),
+            "Write" => str_any(inp, "content Content").ok_or(Error::Denied)?.into(),
+            "Edit" => {
+                let cur = old.as_deref().ok_or(Error::Denied)?;
+                let (f, t) = (req_str(inp, "old_string")?, req_str(inp, "new_string")?);
+                require(!f.is_empty() && cur.matches(f).count() == 1)?;
+                cur.replacen(f, t, 1)
+            }
             _ => return Err(Error::Denied),
         };
-        (&req["toolCall"]["rawInput"], t)
-    };
-    let raw = str_any(inp, "file_path path Path FilePath").ok_or(Error::Denied)?;
-    require(!raw.starts_with("./"))?;
-    let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
-    if matches!(tool, "Read" | "Grep" | "Glob") {
-        return Ok(Operation::Read);
+        require(text.len() <= 48 * 1024)?;
+        let sha = old.as_deref().map(w3_work::files::sha);
+        Ok(Operation::Write(path, text, sha))
     }
-    let old = match root.text(&path) {
-        Ok(s) => Some(s),
-        Err(Error::Rpc(ErrorCode::NotFound)) => None,
-        Err(e) => return Err(e),
-    };
-    let text = match tool {
-        "Add" if old.is_none() => req_str(inp, "diff")?.to_owned(),
-        "Write" => str_any(inp, "content Content").ok_or(Error::Denied)?.into(),
-        "Edit" => {
-            let cur = old.as_deref().ok_or(Error::Denied)?;
-            let (f, t) = (req_str(inp, "old_string")?, req_str(inp, "new_string")?);
-            require(!f.is_empty() && cur.matches(f).count() == 1)?;
-            cur.replacen(f, t, 1)
-        }
-        _ => return Err(Error::Denied),
-    };
-    require(text.len() <= 48 * 1024)?;
-    let sha = old.as_deref().map(w3_work::files::sha);
-    Ok(Operation::Write(path, text, sha))
 }
 fn check_cwd_path(c: &str, root: &Root) -> Result<()> {
     let p = validate_path(c, root, true)?.map(|x| root.path().join(x));
@@ -478,4 +664,181 @@ fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     check_contained(&j, &c, &sh)?;
     tools::check_ancestors_and_file(&sh, rel, dot && j.is_dir()).map_err(|_| Error::Denied)?;
     Ok(Some(rel.to_owned()))
+}
+
+#[cfg(test)]
+mod d84_tests {
+    use super::*;
+    use proptest::{
+        prelude::*,
+        test_runner::{RngSeed, TestRunner},
+    };
+    use serde_json::json;
+
+    fn fixture() -> Result<(tempfile::TempDir, Root)> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let dir = tmp.path().canonicalize()?;
+        let scope = crate::memory::WorkspaceScope::resolve(Some(&dir))?
+            .id()
+            .ok_or(Error::Invalid)?;
+        let root = Root::from_verified(
+            SessionId::new(fresh()),
+            scope.into(),
+            "gen".into(),
+            crate::auth::workspace::fingerprint(&dir)?,
+            dir.clone(),
+        )?;
+        Ok((tmp, root))
+    }
+
+    #[test]
+    fn r2_writes_require_one_consistent_target_or_two_move_endpoints() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let parse = |call: Value, direct| {
+            Operation::parse(&json!({"toolCall":call}), &root, &Red::new(), direct, true)
+        };
+        for direct in [true, false] {
+            let edit = json!({"kind":"edit","rawInput":{"path":"a.txt","Content":"ok"},"locations":[{"path":"a.txt"}]});
+            assert!(parse(edit.clone(), direct).is_ok());
+            for extra in [
+                json!({"locations":[{"path":"a.txt","Path":"../b"}]}),
+                json!({"content":[{"type":"diff","path":"b.txt"}]}),
+                json!({"rawInput":{"Path":"a.txt","Content":"ok","Edits":[{"to":"../b"}]}}),
+                json!({"rawInput":{"Path":"a.txt","Content":"ok","paths":["../b"]}}),
+            ] {
+                let mut conflict = edit.clone();
+                for (key, value) in extra.as_object().ok_or(Error::Invalid)? {
+                    conflict[key] = value.clone();
+                }
+                assert!(parse(conflict, direct).is_err(), "{extra}");
+            }
+            for bad in ["b.txt", "../out", ".env"] {
+                let mut conflict = edit.clone();
+                conflict["rawInput"]["FilePath"] = json!(bad);
+                assert!(parse(conflict, direct).is_err());
+                for locations in [
+                    json!([{"path":bad}]),
+                    json!([{"path":"a.txt"},{"path":bad}]),
+                    json!([{}]),
+                ] {
+                    let mut extra = edit.clone();
+                    extra["locations"] = locations;
+                    assert!(parse(extra, direct).is_err());
+                }
+            }
+        }
+        let mv = json!({"kind":"move","rawInput":{"source":"a.txt","destination":"b.txt"},"locations":[{"path":"a.txt"},{"path":"b.txt"}]});
+        assert!(
+            matches!(parse(mv.clone(),true)?,Operation::DirectWrite(paths,summary,false) if paths==["a.txt","b.txt"] && summary=="move a.txt -> b.txt")
+        );
+        assert!(parse(mv.clone(), false).is_err());
+        let mut nested = mv.clone();
+        nested["content"] = json!([{"type":"diff","path":"third.txt"}]);
+        assert!(parse(nested, true).is_err());
+        for loc in [
+            json!([{"path":"x.txt"},{"path":"b.txt"}]),
+            json!([{"path":"a.txt"},{"path":"x.txt"}]),
+            json!([{"path":"a.txt"},{"path":"b.txt"},{"path":"x.txt"}]),
+        ] {
+            let mut extra = mv.clone();
+            extra["locations"] = loc;
+            assert!(parse(extra, true).is_err());
+        }
+        assert!(
+            parse(
+                json!({"kind":"delete","rawInput":{"path":"a.txt","file_path":"b.txt"}}),
+                true
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn r3_acp_target_shape_must_be_exhaustive_before_approval() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        for direct in [false, true] {
+            let parse = |tc: Value| {
+                Operation::parse(&json!({"toolCall":tc}), &root, &Red::new(), direct, true)
+            };
+            for kind in ["read", "search"] {
+                assert!(
+                    parse(json!({"kind":kind,"rawInput":null,"locations":[{"path":"ok.txt"}]}))
+                        .is_ok()
+                );
+                for input in [
+                    json!({"kind":kind,"rawInput":null,"locations":[{"path":"ok.txt"}],"content":[{"type":"diff","path":"../b"}]}),
+                    json!({"kind":kind,"rawInput":{"filePath":"ok.txt","paths":["../b"]}}),
+                    json!({"kind":kind,"rawInput":{"filePath":"ok.txt","path":"b.txt"}}),
+                    json!({"kind":kind,"rawInput":{"filePath":"ok.txt"},"path":"b.txt"}),
+                    json!({"kind":kind,"rawInput":{"filePath":"ok.txt"},"locations":[{"path":"b.txt"}]}),
+                ] {
+                    assert!(parse(input.clone()).is_err(), "{input} direct={direct}");
+                }
+            }
+            for input in [
+                json!({"kind":"execute","rawInput":{"cmd":"pwd","cwd":".","path":"../outside"}}),
+                json!({"kind":"execute","rawInput":{"cmd":"pwd","cwd":"."},"content":[{"type":"diff","path":"another"}]}),
+                json!({"kind":"execute","rawInput":{"CommandLine":"pwd","Cwd":".","paths":["a"]}}),
+            ] {
+                assert!(parse(input.clone()).is_err(), "{input} direct={direct}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn d84_acp_every_path_must_be_authorized() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let dir = root.path();
+        std::os::unix::fs::symlink("/private/tmp", dir.join("escape"))?;
+        std::fs::write(dir.join(".hexignore"), "private/**\n")?;
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 256,
+            rng_seed: RngSeed::Fixed(0x000d_8402),
+            failure_persistence: None,
+            ..Default::default()
+        });
+        let inputs = (
+            prop::sample::select(vec!["read", "search"]),
+            prop::sample::select(vec![
+                "filePath",
+                "DirectoryPath",
+                "SearchPath",
+                "SearchDirectory",
+                "TargetFile",
+                "AbsolutePath",
+            ]),
+            prop::sample::select(vec!["..", ".git", "private", "escape", "bad\nsegment"]),
+            "[a-z]{1,8}",
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        );
+        runner.run(&inputs, |(kind,key,bad,name,direct,alias,in_location)| {
+            let prefix = if alias { dir.to_string_lossy().replacen("/private/tmp/", "/tmp/",1) } else { dir.display().to_string() };
+            let ok = format!("{prefix}/{name}.rs");
+            let denied = format!("{prefix}/{bad}/{name}.rs");
+            let mut request = json!({"toolCall":{"kind":kind,"rawInput":{(key):ok},"locations":[{"path":ok}]}});
+            let parse = |v:&Value| Operation::parse(v,&root,&Red::new(),direct,false);
+            prop_assert!(matches!(parse(&request),Ok(Operation::Read)));
+            if in_location {
+                request["toolCall"]["locations"] = json!([{"path":ok},{"path":denied}]);
+            } else {
+                request["toolCall"]["rawInput"][key] = json!(denied);
+            }
+            prop_assert!(parse(&request).is_err());
+            let mut extra=json!({"toolCall":{"kind":kind,"rawInput":{(key):ok}}});
+            if in_location {extra["toolCall"]["content"]=json!([{"type":"diff","path":denied}]);}
+            else {extra["toolCall"]["rawInput"]["paths"]=json!([denied]);}
+            prop_assert!(parse(&extra).is_err());
+            let mut write=json!({"toolCall":{"kind":"edit","rawInput":{"Path":"safe.txt","Content":"ok"},"locations":[{"path":"safe.txt"}]}});
+            prop_assert!(parse(&write).is_ok());
+            if in_location {write["toolCall"]["locations"][0]["path"]=json!(denied);}
+            else {write["toolCall"]["rawInput"]["path"]=json!(denied);}
+            prop_assert!(parse(&write).is_err());
+            Ok(())
+        }).map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
+    }
 }
