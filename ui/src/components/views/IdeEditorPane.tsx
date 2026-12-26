@@ -118,6 +118,12 @@ export default function IdeEditorPane() {
   const turnDiffBySession = useAppStore((s) => s.turnDiffBySession)
   const liveTurns = useAppStore((s) => s.liveTurns)
   const activeRuns = useAppStore((s) => s.activeRuns)
+  const sidecarOpen = useAppStore((s) => s.sidecarOpen)
+  const activeWorkbenchTabKind = useAppStore(
+    (s) => (s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null)?.kind ?? null,
+  )
+  const activeView = useAppStore((s) => s.activeView)
+  const composerFocusSeq = useAppStore((s) => s.composerFocusSeq)
   const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
   const refreshWorkspaceDiagnostics = useAppStore((s) => s.refreshWorkspaceDiagnostics)
   const subscribeWorkspaceDiagnostics = useAppStore((s) => s.subscribeWorkspaceDiagnostics)
@@ -173,6 +179,8 @@ export default function IdeEditorPane() {
   const [sidebarTab, setSidebarTab] = useState<'files' | 'search'>('files')
   const [problemsOpen, setProblemsOpen] = useState(false)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
+  const [pendingFocusTarget, setPendingFocusTarget] = useState<{ path: string; nonce: number } | null>(null)
+  const [viewReadyTick, setViewReadyTick] = useState(0)
   const [seenSearchNonce, setSeenSearchNonce] = useState(ideSearchFocusNonce)
   const [seenQuickOpenNonce, setSeenQuickOpenNonce] = useState(ideQuickOpenNonce)
 
@@ -214,28 +222,20 @@ export default function IdeEditorPane() {
   const sourceTabRef = useRef<HTMLButtonElement | null>(null)
   const filterInputRef = useRef<HTMLInputElement | null>(null)
   const inlineInputRef = useRef<HTMLInputElement | null>(null)
+  const markdownPreviewRef = useRef<HTMLDivElement | null>(null)
+  const nonEditablePlaceholderRef = useRef<HTMLDivElement | null>(null)
   const surfaceRef = useRef<Cm6SurfaceHandle | null>(null)
-  const pendingEditorFocusRef = useRef(false)
+  const nextFocusNonceRef = useRef(0)
+  const consumedFocusNonceRef = useRef<number | null>(null)
   const lastHandledJumpNonceRef = useRef<number | null>(null)
 
-  const attachSurfaceRef = useCallback((handle: Cm6SurfaceHandle | null) => {
-    surfaceRef.current = handle
-    if (handle && pendingEditorFocusRef.current) {
-      pendingEditorFocusRef.current = false
-      requestAnimationFrame(() => {
-        surfaceRef.current?.focus()
-      })
-    }
+  const handleViewReady = useCallback(() => {
+    setViewReadyTick((n) => n + 1)
   }, [])
 
-  const focusEditorWhenReady = useCallback(() => {
-    pendingEditorFocusRef.current = true
-    requestAnimationFrame(() => {
-      if (surfaceRef.current && pendingEditorFocusRef.current) {
-        pendingEditorFocusRef.current = false
-        surfaceRef.current.focus()
-      }
-    })
+  const handleQuickOpenFileOpened = useCallback((path: string) => {
+    nextFocusNonceRef.current += 1
+    setPendingFocusTarget({ path, nonce: nextFocusNonceRef.current })
   }, [])
 
   useEffect(() => {
@@ -246,7 +246,6 @@ export default function IdeEditorPane() {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      pendingEditorFocusRef.current = false
       if (hoverExpandTimerRef.current) {
         clearTimeout(hoverExpandTimerRef.current)
         hoverExpandTimerRef.current = null
@@ -369,6 +368,118 @@ export default function IdeEditorPane() {
   const activeMarkdownMode: 'preview' | 'source' =
     effectiveActivePath && isMarkdownFile ? (markdownModeByPath[effectiveActivePath] ?? 'preview') : 'source'
   const isMarkdownPreview = isMarkdownFile && activeMarkdownMode === 'preview' && !ideDiffMode
+  const isTargetLoading = Boolean(effectiveActivePath && ideLoadingPath === effectiveActivePath)
+  const isNonEditablePlaceholder = Boolean(
+    effectiveActivePath &&
+      !isTargetLoading &&
+      (Boolean(fileErrorMsg) || isVirtual || isTruncated || expectedSha === null),
+  )
+
+  const isIdeWorkbenchActive = sidecarOpen && activeWorkbenchTabKind === 'ide' && activeView === 'chat'
+  const [trackedFocusContext, setTrackedFocusContext] = useState({
+    scopeId,
+    effectiveActivePath,
+    isIdeWorkbenchActive,
+    composerFocusSeq,
+  })
+  if (
+    trackedFocusContext.scopeId !== scopeId ||
+    trackedFocusContext.effectiveActivePath !== effectiveActivePath ||
+    trackedFocusContext.isIdeWorkbenchActive !== isIdeWorkbenchActive ||
+    trackedFocusContext.composerFocusSeq !== composerFocusSeq
+  ) {
+    const scopeChanged = trackedFocusContext.scopeId !== scopeId
+    const pathChangedAway =
+      trackedFocusContext.effectiveActivePath !== effectiveActivePath &&
+      pendingFocusTarget !== null &&
+      pendingFocusTarget.path !== effectiveActivePath
+    const hidOrLeftIde = !isIdeWorkbenchActive && trackedFocusContext.isIdeWorkbenchActive !== isIdeWorkbenchActive
+    const composerRequested = trackedFocusContext.composerFocusSeq !== composerFocusSeq
+    setTrackedFocusContext({ scopeId, effectiveActivePath, isIdeWorkbenchActive, composerFocusSeq })
+    if (pendingFocusTarget && (scopeChanged || pathChangedAway || hidOrLeftIde || composerRequested)) {
+      setPendingFocusTarget(null)
+    }
+  }
+
+  // INV-D83-05 (B2): Cancel pending lazy focus if user explicitly moves focus to an external control
+  // (e.g. chat composer or left sidebar) while LazyCm6CodeSurface is still mounting.
+  useEffect(() => {
+    if (!pendingFocusTarget || quickOpenVisible) return
+    const onFocusInCapture = (e: FocusEvent) => {
+      const target = e.target
+      if (!(target instanceof Element)) return
+      if (target === document.body || target === document.documentElement) return
+      if (target.closest('[data-hex-ide-workbench="true"]')) return
+      if (target.closest('[data-slot="quick-open-modal"], [data-slot="dialog-content"], [data-slot="dialog-overlay"]')) {
+        return
+      }
+      setPendingFocusTarget(null)
+    }
+    document.addEventListener('focusin', onFocusInCapture, true)
+    return () => document.removeEventListener('focusin', onFocusInCapture, true)
+  }, [pendingFocusTarget, quickOpenVisible])
+
+  // INV-D83-05: Deterministic post-QuickOpen focus transfer (zero timer guesses).
+  // Stays armed while QuickOpen is visible, file is loading, or lazy Cm6CodeSurface is mounting;
+  // clears only once document.activeElement actually lands inside the expected target surface.
+  useEffect(() => {
+    if (
+      !pendingFocusTarget ||
+      consumedFocusNonceRef.current === pendingFocusTarget.nonce ||
+      quickOpenVisible ||
+      ideDiffMode ||
+      effectiveActivePath !== pendingFocusTarget.path ||
+      isTargetLoading
+    ) {
+      return
+    }
+
+    let expectedContainer: HTMLElement | null = null
+    if (isMarkdownPreview) {
+      if (markdownPreviewRef.current) {
+        markdownPreviewRef.current.focus({ preventScroll: true })
+        expectedContainer = markdownPreviewRef.current
+      }
+    } else if (isNonEditablePlaceholder) {
+      if (nonEditablePlaceholderRef.current) {
+        nonEditablePlaceholderRef.current.focus({ preventScroll: true })
+        expectedContainer = nonEditablePlaceholderRef.current
+      }
+    } else {
+      const view = surfaceRef.current?.getView()
+      if (view) {
+        surfaceRef.current?.focus()
+        expectedContainer = view.dom
+      }
+    }
+
+    if (!expectedContainer) return
+
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    const landedInExpectedSurface = Boolean(
+      activeEl &&
+        typeof activeEl.closest === 'function' &&
+        activeEl.closest('[data-hex-ide-workbench="true"]') &&
+        (activeEl === expectedContainer || expectedContainer.contains(activeEl)),
+    )
+    if (landedInExpectedSurface) {
+      const targetNonce = pendingFocusTarget.nonce
+      consumedFocusNonceRef.current = targetNonce
+      queueMicrotask(() => {
+        if (!mountedRef.current) return
+        setPendingFocusTarget((cur) => (cur && cur.nonce === targetNonce ? null : cur))
+      })
+    }
+  }, [
+    pendingFocusTarget,
+    quickOpenVisible,
+    effectiveActivePath,
+    isMarkdownPreview,
+    ideDiffMode,
+    isTargetLoading,
+    isNonEditablePlaceholder,
+    viewReadyTick,
+  ])
   const activeLangInfo = useMemo(
     () => (effectiveActivePath ? inferIdeLanguageInfo(effectiveActivePath) : null),
     [effectiveActivePath],
@@ -722,6 +833,7 @@ export default function IdeEditorPane() {
   }
 
   const handleCloseTab = (path: string) => {
+    setPendingFocusTarget((prev) => (prev?.path === path ? null : prev))
     setMarkdownModeByPath((prev) => {
       if (!(path in prev)) return prev
       const next = { ...prev }
@@ -1086,7 +1198,10 @@ export default function IdeEditorPane() {
           style={{ paddingLeft: 8 + depth * 12 }}
           onClick={() => {
             if (entry.is_dir) void toggleDir(entry.rel_path)
-            else if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
+            else if (activeSessionId && scopeId) {
+              setPendingFocusTarget(null)
+              void openWorkspaceFile(activeSessionId, scopeId, entry.rel_path)
+            }
           }}
           onContextMenu={(e) => {
             if (!scopeId) return
@@ -1163,7 +1278,10 @@ export default function IdeEditorPane() {
               >
                 <button
                   type="button"
-                  onClick={() => setIdeActivePath(path)}
+                  onClick={() => {
+                    setPendingFocusTarget(null)
+                    setIdeActivePath(path)
+                  }}
                   className="flex min-w-0 cursor-pointer items-center gap-1.5 truncate"
                 >
                   <FileTypeIcon name={base} kind="file" size={13} />
@@ -1696,6 +1814,7 @@ export default function IdeEditorPane() {
                 </Suspense>
               ) : isMarkdownPreview ? (
                 <div
+                  ref={markdownPreviewRef}
                   role="tabpanel"
                   tabIndex={-1}
                   data-slot="ide-markdown-preview"
@@ -1706,34 +1825,42 @@ export default function IdeEditorPane() {
                   </div>
                 </div>
               ) : (
-                <IdeCodeSurface
-                  ref={attachSurfaceRef}
-                  scopeKey={scopeId ?? 'virtual'}
-                  relPath={effectiveActivePath}
-                  value={activeContent}
-                  byteLength={isDirty ? undefined : activeByteLength}
-                  readOnly={isVirtual || isTruncated || expectedSha === null}
-                  highlightedLine={highlightedLine}
-                  jumpTarget={mergedJumpTarget}
-                  diagnostics={activeFileDiagnostics}
-                  wordWrap={wordWrap}
-                  onToggleWordWrap={toggleWordWrap}
-                  onChange={(next) => updateIdeDraft(effectiveActivePath, next)}
-                  onSelectSnippet={(snippet) =>
-                    setSelectedSnippet(snippet && effectiveActivePath ? { ...snippet, path: effectiveActivePath } : null)
-                  }
-                  onCursorChange={setCursorPos}
-                  onGuardChange={setLargeFileGuardActive}
-                  onQuoteToChat={(snippet) => {
-                    if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, false)
-                  }}
-                  onAskAi={(snippet) => {
-                    if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, true)
-                  }}
-                  onSaveShortcut={() => {
-                    if (canSave) void handleSave()
-                  }}
-                />
+                <div
+                  ref={nonEditablePlaceholderRef}
+                  tabIndex={-1}
+                  data-slot="ide-editor-surface-shell"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface outline-none"
+                >
+                  <IdeCodeSurface
+                    ref={surfaceRef}
+                    scopeKey={scopeId ?? 'virtual'}
+                    relPath={effectiveActivePath}
+                    value={activeContent}
+                    byteLength={isDirty ? undefined : activeByteLength}
+                    readOnly={isVirtual || isTruncated || expectedSha === null}
+                    highlightedLine={highlightedLine}
+                    jumpTarget={mergedJumpTarget}
+                    diagnostics={activeFileDiagnostics}
+                    wordWrap={wordWrap}
+                    onToggleWordWrap={toggleWordWrap}
+                    onChange={(next) => updateIdeDraft(effectiveActivePath, next)}
+                    onSelectSnippet={(snippet) =>
+                      setSelectedSnippet(snippet && effectiveActivePath ? { ...snippet, path: effectiveActivePath } : null)
+                    }
+                    onCursorChange={setCursorPos}
+                    onGuardChange={setLargeFileGuardActive}
+                    onViewReady={handleViewReady}
+                    onQuoteToChat={(snippet) => {
+                      if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, false)
+                    }}
+                    onAskAi={(snippet) => {
+                      if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, true)
+                    }}
+                    onSaveShortcut={() => {
+                      if (canSave) void handleSave()
+                    }}
+                  />
+                </div>
               )}
             </>
           )}
@@ -1797,12 +1924,12 @@ export default function IdeEditorPane() {
       <QuickOpenModal
         open={quickOpenVisible}
         onOpenChange={(next) => {
-          if (next) pendingEditorFocusRef.current = false
+          if (next) setPendingFocusTarget(null)
           setQuickOpenVisible(next)
         }}
         sessionId={activeSessionId}
         scopeId={scopeId}
-        onFileOpened={focusEditorWhenReady}
+        onFileOpened={handleQuickOpenFileOpened}
       />
 
       {/* D37 Tree Context Menu */}

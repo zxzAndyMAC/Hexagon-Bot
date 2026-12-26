@@ -69,6 +69,7 @@ export interface Cm6CodeSurfaceProps {
   onSelectSnippet: (snippet: Cm6SelectionSnippet | null) => void
   onCursorChange?: (pos: { line: number; col: number }) => void
   onGuardChange?: (active: boolean) => void
+  onViewReady?: (stateKey: string) => void
   onQuoteToChat?: (snippet: Cm6SelectionSnippet) => void
   onAskAi?: (snippet: Cm6SelectionSnippet) => void
   onSaveShortcut: () => void
@@ -129,6 +130,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     onSelectSnippet,
     onCursorChange,
     onGuardChange,
+    onViewReady,
     onQuoteToChat,
     onAskAi,
     onSaveShortcut,
@@ -166,6 +168,9 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     top: number
     snippet: Cm6SelectionSnippet | null
   }>({ visible: false, left: 0, top: 0, snippet: null })
+
+  const onViewReadyRef = useRef(onViewReady)
+  onViewReadyRef.current = onViewReady
 
   const callbacksRef = useRef({
     onChange,
@@ -488,6 +493,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         stateSwitchedEffect.of(null),
       ],
     })
+    onViewReadyRef.current?.(stateKey)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateKey])
 
