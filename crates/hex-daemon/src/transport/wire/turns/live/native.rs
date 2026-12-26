@@ -41,7 +41,7 @@ pub(super) fn driver_for(
             Box::new(agent::CliBackend(agent::CliVersion::GeminiStreamV1)),
             core::BackendTransport::Cli,
         ),
-        Agent::Agy => (
+        Agent::Agy | Agent::OpenCode => (
             Box::new(agent::AcpBackend {
                 initialize_id: 1,
                 load_session: None,
@@ -309,7 +309,7 @@ impl Host {
             initialize_id: 1,
             load_session: resume.clone(),
         };
-        let acp_mode = matches!(protocol, GeminiAcp | AgyAcp);
+        let acp_mode = matches!(protocol, GeminiAcp | AgyAcp | OpenCodeAcp);
         let driver = if acp_mode {
             spec.backend.transport = core::BackendTransport::Acp;
             spec.backend.protocol = core::ProtocolAxis::Acp;
@@ -682,7 +682,7 @@ impl Host {
             NativeProtocol::ClaudeStream => {
                 agent::project_claude(&compiled, resumed, &self.redactor)
             }
-            NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp => {
+            NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp | NativeProtocol::OpenCodeAcp => {
                 agent::project_acp(&compiled, resumed, &self.redactor)
             }
             NativeProtocol::LegacyCodex => agent::project_legacy_cli(&compiled, &self.redactor),

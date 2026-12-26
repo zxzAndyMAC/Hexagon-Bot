@@ -687,8 +687,13 @@ fn verify_candidate(
     allow_legacy_signed_home: bool,
 ) -> Result<VerifiedCandidate> {
     let controlled = classify_controlled_root(canonical, home);
+    let devin_versioned = agent == Agent::Devin
+        && canonical.starts_with(home.join(".local/share/devin/cli/_versions"))
+        && hex_agent::live::devin_acp::verify_versioned_symlink(home, None)
+            .is_ok_and(|v| v.target_path == canonical);
     let (kind, in_controlled_root) = match controlled {
         Some(k) => (k, true),
+        None if devin_versioned => (RootKind::UserHome, true),
         None if allow_legacy_signed_home && canonical.starts_with(home) => {
             (RootKind::UserHome, false)
         }

@@ -174,6 +174,9 @@ impl Lane {
             require(resources.root.is_none())?;
         }
         w3_bots::check_turn(db, s, &bot)?;
+        if cli_interop::has_active_cli_lease(db, &s.session_id, &bot.bot_id)? {
+            return Err(Error::Rpc(ErrorCode::Conflict));
+        }
         let identity = handoff::context(db, s, &bot)?;
         let mut chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
         let demo = catalog::demo_slots(db)?;

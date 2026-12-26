@@ -68,11 +68,37 @@ impl Guide {
     }
 }
 
+/// Human-readable CLI login hint surfaced for unauthenticated local backends.
+#[must_use]
+pub const fn login_hint(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Codex => "codex login",
+        Agent::Claude => "claude auth login",
+        Agent::OpenCode => hex_agent::live::opencode_acp::OPENCODE_LOGIN_HINT,
+        Agent::Agy => "agy login",
+        Agent::Gemini => "gemini",
+        Agent::Devin => hex_agent::live::devin_acp::DEVIN_UNSUPPORTED_REASON,
+    }
+}
+
+/// Diagnostic guidance explaining why local Devin remains greyed out (`INV-P1BC-11`).
+#[must_use]
+pub const fn devin_diagnostic_guidance() -> &'static str {
+    "Devin local execution is disabled until shared devin daemon isolation is verified; Devin Cloud wss://api.devin.ai/acp/live is never mixed into local Worktree backends."
+}
+
 impl Host<'_> {
     pub fn login(&self, agent: &AgentRef, permit: Permit) -> Result<Guide> {
         let args: &[&str] = match agent.agent() {
-            Agent::Codex | Agent::Devin | Agent::Agy => &["login"],
-            Agent::Claude | Agent::OpenCode => &["auth", "login"],
+            Agent::Codex | Agent::Agy => &["login"],
+            Agent::Claude => &["auth", "login"],
+            Agent::OpenCode => &["acp", "--login"],
+            Agent::Devin => {
+                return Err(Error::Public(
+                    hex_protocol::ErrorCode::Unsupported,
+                    hex_agent::live::devin_acp::DEVIN_UNSUPPORTED_REASON,
+                ));
+            }
             Agent::Gemini => &[],
         };
         let mut cmd = agent.command()?;

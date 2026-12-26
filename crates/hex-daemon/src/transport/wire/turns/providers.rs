@@ -259,6 +259,7 @@ impl Providers {
                 Some(Agent::Claude) => 1,
                 Some(Agent::Gemini) => 2,
                 Some(Agent::Agy) => 3,
+                Some(Agent::OpenCode) => 4,
                 _ => 255,
             };
             let mut natives: Vec<Arc<Route>> = all.into_iter().filter(tier2_native_ready).collect();
@@ -574,7 +575,7 @@ impl Route {
     pub(in crate::transport::wire) fn is_tier2_direct_native_ready(&self) -> bool {
         matches!(
             self.native(),
-            Some(Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy)
+            Some(Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy | Agent::OpenCode)
         ) && self.live_probe().is_some_and(|live| {
             live.direct()
                 && live.direct_live()
@@ -725,7 +726,7 @@ impl Providers {
         let mut seen = std::collections::HashSet::new();
         for r in &next_native {
             require(r.native().is_some())?;
-            require(r.native() != Some(Agent::OpenCode))?;
+            require(r.native() != Some(Agent::Devin))?;
             require(seen.insert(r.id.clone()))?;
         }
         let mut routes = policy.routes.write().map_err(|_| Error::Denied)?;

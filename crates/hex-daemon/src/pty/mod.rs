@@ -1,8 +1,268 @@
 //! Pull-driven terminal. Status and shell markers are untrusted display data only.
+pub mod cli_lease;
 mod decode;
 pub mod port_scan;
 pub mod proc_host;
 mod screen;
+
+/// Strict upper bound for retained PTY output bytes during a D61 CLI lease (`4 KiB`).
+pub const MAX_CLI_PTY_TAIL_BYTES: usize = 4_096;
+
+/// Bounded ring buffer retaining at most the last `4 KiB` of raw PTY output.
+#[derive(Default, Debug)]
+pub struct BoundedTailRing(VecDeque<u8>);
+
+impl BoundedTailRing {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(VecDeque::with_capacity(MAX_CLI_PTY_TAIL_BYTES))
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.len() >= MAX_CLI_PTY_TAIL_BYTES {
+            self.0.clear();
+            self.0
+                .extend(&bytes[bytes.len() - MAX_CLI_PTY_TAIL_BYTES..]);
+        } else if !bytes.is_empty() {
+            let n = (self.0.len() + bytes.len()).saturating_sub(MAX_CLI_PTY_TAIL_BYTES);
+            self.0.drain(..n);
+            self.0.extend(bytes);
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot_utf8(&self) -> String {
+        let (a, b) = self.0.as_slices();
+        let mut raw = Vec::with_capacity(a.len() + b.len());
+        raw.extend_from_slice(a);
+        raw.extend_from_slice(b);
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+}
+
+/// Verified direct-exec PTY spawn specification (strict argv array, zero `sh -c`).
+#[derive(Clone, Debug)]
+pub struct CliSpawnSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub home: Option<PathBuf>,
+    pub env_allowlist: Vec<String>,
+    pub title: String,
+}
+
+/// Builds a credential-free `ShellEnvPolicy` environment intersected with `env_allowlist`.
+pub fn build_cli_pty_env(
+    isolated_home: &Path,
+    env_allowlist: &[String],
+) -> Result<BTreeMap<String, String>> {
+    let mut cfg = ShellEnvConfig::for_pty();
+    for key in env_allowlist {
+        if matches!(key.as_str(), "LANG" | "LC_ALL")
+            && let Ok(val) = std::env::var(key)
+        {
+            cfg.approved_env_overrides.push((key.clone(), val));
+        }
+    }
+    build_sanitized_shell_env(&cfg, isolated_home, &SecretRedactor::new())
+}
+
+fn hardened_git_output(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("/usr/bin/git")
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ])
+        .current_dir(root)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        let len = out.stdout.len().min(MAX_CLI_PTY_TAIL_BYTES);
+        String::from_utf8_lossy(&out.stdout[..len]).trim().into()
+    })
+}
+
+#[must_use]
+pub fn capture_git_head(root: &Path) -> Option<String> {
+    hardened_git_output(root, &["rev-parse", "HEAD"])
+        .filter(|h| h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[must_use]
+pub fn capture_bounded_git_diff_stat(root: &Path, base: Option<&str>) -> String {
+    match (base, capture_git_head(root).as_deref()) {
+        (Some(b), Some(now)) if b != now => hardened_git_output(root, &["diff", "--stat", b]),
+        _ => hardened_git_output(root, &["diff", "--stat"]),
+    }
+    .unwrap_or_default()
+}
+
+/// Verifies an absolute, canonical, non-group/world-writable regular executable and its SHA-256.
+pub fn verify_executable_sha256(
+    bin_path: &str,
+    expected: Option<&hex_protocol::Sha256Hex>,
+) -> Result<(PathBuf, hex_core::ContentDigest)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let inv = || Error::Rpc(hex_protocol::ErrorCode::ValidationFailed);
+    let p = Path::new(bin_path);
+    let canon = (bin_path.starts_with('/') && !bin_path.contains('\0'))
+        .then(|| p.canonicalize().ok())
+        .flatten()
+        .filter(|c| c == p)
+        .ok_or_else(inv)?;
+    let mut f = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&canon)
+        .map_err(|_| inv())?;
+    let m = f.metadata().map_err(|_| inv())?;
+    let l = canon.symlink_metadata().map_err(|_| inv())?;
+    if !m.is_file()
+        || m.mode() & 0o111 == 0
+        || m.mode() & 0o022 != 0
+        || (l.dev(), l.ino()) != (m.dev(), m.ino())
+    {
+        return Err(inv());
+    }
+    let stamp = |x: &std::fs::Metadata| (x.dev(), x.ino(), x.ctime(), x.ctime_nsec());
+    let before = stamp(&m);
+    let (mut hasher, mut buf) = (hex_core::Sha256::new(), [0u8; 32768]);
+    loop {
+        let n = f.read(&mut buf).map_err(|_| inv())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if stamp(&f.metadata().map_err(|_| inv())?) != before {
+        return Err(inv());
+    }
+    let digest = hasher.finalize();
+    if expected.is_some_and(|e| !digest.to_hex().eq_ignore_ascii_case(e.as_str())) {
+        return Err(inv());
+    }
+    Ok((canon, digest))
+}
+
+/// Captures SHA-256 digests of workspace rule/instruction files for Claude rules-drift detection.
+#[must_use]
+pub fn capture_rules_fingerprints(root: &Path) -> Vec<(String, String)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const FILES: &[&str] = &[
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".claude/settings.json",
+        ".hexagon/hooks.json",
+        ".hexagon/rules.md",
+    ];
+    FILES
+        .iter()
+        .filter_map(|rel| {
+            let f = File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(root.join(rel))
+                .ok()?;
+            let mut buf = Vec::new();
+            let ok = f.metadata().ok()?.is_file()
+                && f.take(262_145).read_to_end(&mut buf).is_ok()
+                && buf.len() <= 262_144;
+            ok.then(|| ((*rel).into(), hex_core::sha256(&buf).to_hex()))
+        })
+        .collect()
+}
+
+/// Walks bounded depth (<= 4) collecting up to 32 watchable telemetry transcript files.
+pub fn collect_watchable_transcripts(root: &Path, cache: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, cache: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+        if depth == 0 || out.len() >= 32 {
+            return;
+        }
+        for p in std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            if out.len() >= 32 {
+                break;
+            }
+            if let Ok(m) = p.symlink_metadata() {
+                if m.is_dir() {
+                    walk(&p, cache, depth - 1, out);
+                } else if m.is_file() && hex_telemetry::local::watchable(&p, cache) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, cache, 4, &mut out);
+    out.sort();
+    out
+}
+
+/// Parses a structured JSON distillation response with redaction, falling back to deterministic extraction.
+#[must_use]
+pub fn parse_or_fallback_distill(
+    raw_json: Option<&str>,
+    input: &hex_core::cli_interop::DistillationInput,
+    turns: u32,
+) -> (Option<String>, Vec<String>, Vec<String>, bool) {
+    if let Some(raw) = raw_json
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim())
+    {
+        let red = SecretRedactor::new();
+        let list = |key: &str| {
+            v[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .take(hex_protocol::MAX_CLI_RECONCILE_ITEMS)
+                .map(|x| red.redact_for_diagnostic(x))
+                .collect()
+        };
+        let goal = v["goal"].as_str().map(|g| red.redact_for_diagnostic(g));
+        let auth = v["auth_changed"].as_bool().unwrap_or(false);
+        return (goal, list("edits"), list("pending"), auth);
+    }
+    let edits = input
+        .diff_stat
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains('|'))
+        .take(hex_protocol::MAX_CLI_RECONCILE_ITEMS)
+        .map(|l| l.chars().take(120).collect())
+        .collect();
+    let goal = input
+        .pty_tail
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| {
+            format!(
+                "CLI ({turns} turns): {}",
+                l.chars().take(120).collect::<String>()
+            )
+        })
+        .or_else(|| Some(format!("CLI reconciled ({turns} new turns)")));
+    (goal, edits, Vec::new(), false)
+}
 use crate::{
     Error, Result,
     auth::{AuthGate, Op, Session},
@@ -904,6 +1164,62 @@ impl Terminal {
     }
     pub fn shell_name(&self) -> &str {
         &self.shell_name
+    }
+    /// Launches a verified direct-exec CLI binary inside a PTY with `ShellEnvPolicy`
+    /// sanitization and strict argv array execution (NEVER invokes `/bin/sh -c`).
+    pub fn managed_exec(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        home_override: Option<&Path>,
+        size: hex_protocol::PtyDimensions,
+        env_allowlist: &[String],
+        title: String,
+    ) -> Result<Self> {
+        let winsize = nix::pty::Winsize {
+            ws_col: size.cols,
+            ws_row: size.rows,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let p = openpty(Some(&winsize), None).map_err(|_| Error::Denied)?;
+        for fd in [&p.master, &p.slave] {
+            fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(|_| Error::Denied)?;
+        }
+        fcntl(&p.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Denied)?;
+        let isolated_home = tempfile::Builder::new()
+            .prefix("hex-cli-pty-home-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let mut env_map = build_cli_pty_env(isolated_home.path(), env_allowlist)?;
+        if let Some(h) = home_override
+            && let Some(hs) = h.to_str()
+        {
+            env_map.insert("HOME".to_owned(), hs.to_owned());
+        }
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .envs(&env_map)
+            .current_dir(cwd)
+            .stdin(p.slave.try_clone()?)
+            .stdout(p.slave.try_clone()?)
+            .stderr(p.slave);
+        let run = RunRef::launch(&mut cmd, true)?;
+        Ok(Self {
+            run,
+            master: Arc::new(Mutex::new(Some(p.master.into()))),
+            decoder: Default::default(),
+            born: Instant::now(),
+            probe: None,
+            scroll: Default::default(),
+            writer: None,
+            saved: Instant::now(),
+            statuses: Default::default(),
+            updated: None,
+            _isolated_home: Some(isolated_home),
+            shell_name: title,
+        })
     }
     fn launch(
         cwd: &std::path::Path,
