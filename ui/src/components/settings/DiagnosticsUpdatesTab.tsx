@@ -38,6 +38,7 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
   const setDebugLogging = useAppStore((s) => s.setDebugLogging)
   const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
   const clearDebugLogs = useAppStore((s) => s.clearDebugLogs)
+  const setDoctorModalOpen = useAppStore((s) => s.setDoctorModalOpen)
 
   const [subTab, setSubTab] = useState<'updates' | 'audit'>('updates')
   const [confirmClearAll, setConfirmClearAll] = useState(false)
@@ -89,6 +90,17 @@ export function DiagnosticsUpdatesTab({ onCloseDialog }: { onCloseDialog: () => 
             {t('diagnostics.subTabAudit')}
           </SegmentedItem>
         </Segmented>
+        <Button
+          size="xs"
+          variant="default"
+          data-diagnostics-open-doctor-btn
+          onClick={() => {
+            onCloseDialog()
+            setDoctorModalOpen(true)
+          }}
+        >
+          {t('p2b.doctorTitle')}
+        </Button>
       </div>
 
       {subTab === 'audit' ? (

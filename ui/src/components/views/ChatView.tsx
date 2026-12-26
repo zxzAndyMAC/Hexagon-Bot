@@ -41,6 +41,8 @@ import { ScrollToBottomPill } from '@/components/chat/ScrollToBottomPill'
 import { SplitChatPane } from '@/components/chat/SplitChatPane'
 import { ProposedPlanCard } from '@/components/chat/ProposedPlanCard'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
+import { VerifyPulseCard } from '@/components/chat/VerifyPulseCard'
+import { AccountSwitchCostModal } from '@/components/chat/AccountSwitchCostModal'
 import { HiringSuggestionCard } from '@/components/hiring/HiringSuggestionCard'
 import { detectPassiveHiringSuggestion } from '@/lib/hiringHelpers'
 export { AttachmentCard } from '@/components/chat/ChatMessageParts'
@@ -1002,6 +1004,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           </div>
 
           <div className="relative shrink-0 px-6 pb-4">
+            <div className="mx-auto mb-2 max-w-[var(--col-w)]">
+              <VerifyPulseCard sessionId={activeSessionId} />
+            </div>
             <ScrollToBottomPill visible={showScrollButton && !isColdStart} hasNewContent={hasNewContent} isStreaming={Boolean(liveTurn)} onClick={scrollToBottom} />
             <ChatComposer
               sessionId={activeSessionId}
@@ -1049,6 +1054,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           )
         })}
       </div>
+      <AccountSwitchCostModal />
     </div>
   )
 }

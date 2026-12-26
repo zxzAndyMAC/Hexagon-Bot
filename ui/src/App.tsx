@@ -118,6 +118,9 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
       } else if (matches(e, bindingFor('toggleDevTools'), mac)) {
         e.preventDefault()
         s.toggleBrowserDevTools()
+      } else if (matches(e, bindingFor('unifiedThreads'), mac)) {
+        e.preventDefault()
+        s.setUnifiedThreadsOpen(!s.unifiedThreadsOpen)
       }
     }
 

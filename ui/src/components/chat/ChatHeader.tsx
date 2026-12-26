@@ -43,6 +43,7 @@ import { Input } from '@/components/ui/input'
 import { GroupChatHeaderControls } from './GroupChatOverlays'
 import { ChatTargetPopover, ChatWorkspacePopover } from './ChatHeaderPopovers'
 import { EpochHistoryDrawer } from './EpochHistoryDrawer'
+import { ShadowPrecompactBadge } from './ShadowPrecompactBadge'
 
 const SPLIT_OPTIONS: { id: SplitLayoutMode; labelKey: string; icon: typeof Columns2 }[] = [
   { id: '1x1', labelKey: 'chat.split1x1', icon: RectangleHorizontal },
@@ -442,6 +443,7 @@ export function ChatHeader({
       </div>
 
       <div data-slot="chat-header-actions" className="ml-2 flex shrink-0 items-center gap-1.5 bg-page">
+        <ShadowPrecompactBadge sessionId={sessionId} />
         {showEpochHistoryPill && sessionId && (
           <button
             ref={epochHistoryTriggerRef}

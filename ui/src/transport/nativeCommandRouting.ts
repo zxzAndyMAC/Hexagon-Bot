@@ -540,6 +540,7 @@ export function normalizeCommandForWire(req: CommandRequest): CommandRequest {
     case 'upsert_user_hook':
     case 'approve_workspace_hook_config':
     case 'upsert_cli_adapter_manifest':
+    case 'switch_session_account':
       return {
         ...req,
         host_approval_receipt_id: null,

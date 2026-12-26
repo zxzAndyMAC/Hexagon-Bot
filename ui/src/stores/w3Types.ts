@@ -21,6 +21,7 @@ import type {
   ConnectorView,
   CredentialEnrollmentChallenge,
   DiffAnnotationRef,
+  DraftConflict,
   FallbackChain,
   Group,
   KeepAwakeMode,
@@ -154,6 +155,8 @@ export interface PendingDiffAnnotation {
   id: string
   ref: DiffAnnotationRef
 }
+
+export type DraftConflictChoice = 'keep_local' | 'use_latest' | 'concat_both'
 
 export interface DraftSaveWarning {
   code: 'text_too_large' | 'stashed_too_large' | 'combined_too_large' | 'too_many_attachments' | 'invalid_control_chars'
@@ -477,6 +480,9 @@ export interface ComposerQueueSlice {
   promptHistoryCursorBySession: Record<SessionId, number>
   stashedDraftBySession: Record<SessionId, string | null>
   draftSaveWarningBySession: Record<SessionId, DraftSaveWarning | null>
+  draftRevisionBySession: Record<SessionId, SafeU64>
+  draftConflictBySession: Record<SessionId, DraftConflict | null>
+  selfWindowId: string
   lastSteerOutcomeBySession: Record<SessionId, SteerOutcomeRecord | null>
   steeringInFlightBySession: Record<SessionId, boolean>
 
@@ -487,7 +493,7 @@ export interface ComposerQueueSlice {
   clearQueueDispatchGuards: () => void
   resetComposerQueueTransient: () => void
   hydrateSessionDraft: (sessionId: SessionId) => Promise<void>
-  onSessionDraftMutated: (sessionId: SessionId, source?: 'text' | 'stash' | 'attachments') => void
+  onSessionDraftMutated: (sessionId: SessionId, source?: 'text' | 'stash' | 'attachments' | 'blur') => void
   flushPendingDraftSave: (sessionId: SessionId) => Promise<void>
   prepareSessionDraftForSend: (sessionId: SessionId) => Promise<void>
   onSessionDraftSendOptimisticClear: (sessionId: SessionId) => void
@@ -495,6 +501,8 @@ export interface ComposerQueueSlice {
   onSessionDraftSendFailed: (sessionId: SessionId, restoredDraft: string) => void
   clearSessionDraftPersistence: (sessionId: SessionId) => void
   migrateSessionDraftPersistence: (fromSessionId: SessionId, toSessionId: SessionId, carriedDraft: string) => void
+  applySessionDraftUpdated: (delta: Extract<StreamDeltaEvent, { kind: 'session_draft_updated' }>) => void
+  resolveDraftConflict: (sessionId: SessionId, choice: DraftConflictChoice) => Promise<void>
   resetDraftPersistenceTransient: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
   removeQueuedMessage: (sessionId: SessionId, id: string) => void
