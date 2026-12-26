@@ -119,7 +119,8 @@ pub(super) fn export_markdown(
                 }
                 TimelineEntryKind::SwitchoverNotice { .. }
                 | TimelineEntryKind::WorkspaceChanged { .. }
-                | TimelineEntryKind::ContextEpochDivider { .. } => {}
+                | TimelineEntryKind::ContextEpochDivider { .. }
+                | TimelineEntryKind::CliInteropDelta { .. } => {}
             }
         }
         let input = MarkdownExportInput {

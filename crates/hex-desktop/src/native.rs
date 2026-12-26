@@ -71,6 +71,10 @@ mod mac {
             pub(crate) fn retire_shell_group(pid: i32);
             #[unsafe(method(epoch))]
             pub(crate) fn epoch() -> u64;
+            #[unsafe(method(wakeEpoch))]
+            pub(crate) fn wake_epoch() -> u64;
+            #[unsafe(method(isSleeping))]
+            pub(crate) fn is_sleeping() -> i32;
             #[unsafe(method(bindMain:))]
             pub(crate) fn bind_main(identity: usize);
             #[unsafe(method(focus))]
@@ -134,6 +138,28 @@ pub fn epoch() -> u64 {
     #[cfg(not(target_os = "macos"))]
     {
         0
+    }
+}
+
+pub fn wake_epoch() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        Native::wake_epoch()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn is_sleeping() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        Native::is_sleeping() != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
     }
 }
 pub fn cancelled() -> ProtocolError {

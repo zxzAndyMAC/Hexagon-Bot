@@ -20,6 +20,7 @@ pub const NATIVE_DRAG_HOVER: &str = "hex://native-drag-hover";
 pub const IDE_DROP_STAGED: &str = "hex://ide-drop-staged";
 pub(crate) const BACKEND_LOGIN_OUTPUT: &str = "hex://backend-login-output";
 pub(crate) const BACKEND_LOGIN_EXIT: &str = "hex://backend-login-exit";
+pub const SYSTEM_WAKE: &str = "hex://system-wake";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct NativeDragHoverEvent {
@@ -383,6 +384,7 @@ pub(crate) fn allowed(event: &str, target: &EventTarget) -> bool {
             | IDE_DROP_STAGED
             | BACKEND_LOGIN_OUTPUT
             | BACKEND_LOGIN_EXIT
+            | SYSTEM_WAKE
     ) && (target == &EventTarget::Any
         || target == &EventTarget::webview_window("main")
         || target == &EventTarget::labeled("main"))

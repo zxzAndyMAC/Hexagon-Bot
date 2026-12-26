@@ -18,6 +18,9 @@ pub mod frames;
 pub mod group_tasks;
 pub mod harness_mcp;
 pub mod model_services;
+pub mod p1_collab_resilience;
+pub mod p1_d61_cli_interop;
+pub mod p1_mcp_hooks;
 pub mod primitives;
 pub mod pty_terminal;
 pub mod scm_github;
@@ -40,6 +43,9 @@ pub use frames::*;
 pub use group_tasks::*;
 pub use harness_mcp::*;
 pub use model_services::*;
+pub use p1_collab_resilience::*;
+pub use p1_d61_cli_interop::*;
+pub use p1_mcp_hooks::*;
 pub use primitives::*;
 pub use pty_terminal::*;
 pub use scm_github::*;
@@ -194,6 +200,38 @@ pub fn protocol_types() -> specta::Types {
         .register::<EpochCapsuleView>()
         .register::<BotContextEpochSummary>()
         .register::<BotContextUsageEntry>()
+        .register::<CloseActor>()
+        .register::<GroupTaskCloseBlockReason>()
+        .register::<McpServerOrigin>()
+        .register::<McpTransportKind>()
+        .register::<McpProtocolEra>()
+        .register::<McpOAuthStatus>()
+        .register::<WorkspaceConfigApprovalStatus>()
+        .register::<McpServerConfig>()
+        .register::<McpServerDraftInput>()
+        .register::<McpWorkspaceApproval>()
+        .register::<McpOAuthStartResult>()
+        .register::<UserHookScope>()
+        .register::<UserHookEvent>()
+        .register::<UserHookFailurePolicy>()
+        .register::<UserToolHookSpec>()
+        .register::<HookWorkspaceApproval>()
+        .register::<UserHookDraftSynthesisResult>()
+        .register::<WizardContextRef>()
+        .register::<AskWizardOption>()
+        .register::<AskWizardQuestion>()
+        .register::<AskWizardState>()
+        .register::<AskWizardDraftAnswer>()
+        .register::<AskWizardView>()
+        .register::<QuestionBubbleKind>()
+        .register::<QuestionBubbleState>()
+        .register::<QuestionBubbleView>()
+        .register::<BackendExecutionReadiness>()
+        .register::<CliInteropLeaseState>()
+        .register::<CliInteropHandoffMode>()
+        .register::<CliInteropReconcileSummary>()
+        .register::<CliInteropLeaseView>()
+        .register::<CliAdapterManifest>()
         .register::<ClientFrame>()
         .register::<ServerFrame>()
 }

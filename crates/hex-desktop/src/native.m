@@ -100,6 +100,8 @@ finish:
 static HexagonNative *delegate;
 static __weak NSWindow *mainWindow;
 static _Atomic(uint64_t) focusEpoch;
+static _Atomic(uint64_t) systemWakeEpoch;
+static _Atomic(int) systemSleeping;
 static __weak NSWindow *reviewWindow;
 static BOOL pendingClick;
 static NSData *pendingTarget;
@@ -224,6 +226,8 @@ static void notificationClick(NSString *action, NSString *key, NSDictionary *tar
     return result;
 }
 + (uint64_t)epoch { return focusEpoch; }
++ (uint64_t)wakeEpoch { return atomic_load_explicit(&systemWakeEpoch, memory_order_acquire); }
++ (int)isSleeping { return atomic_load_explicit(&systemSleeping, memory_order_acquire); }
 + (uint64_t)focus {
     if (!NSThread.isMainThread || !NSApp.active || !NSApp.keyWindow ||
         NSApp.keyWindow != NSApp.mainWindow || NSApp.keyWindow != mainWindow) return 0;
@@ -431,10 +435,24 @@ __attribute__((constructor)) static void monitorApplication(void) {
             }
         }];
         [center addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
             if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.hexagon.app"]) {
                 delegate = [HexagonNative new];
                 UNUserNotificationCenter.currentNotificationCenter.delegate = delegate;
             }
+            static dispatch_once_t workspaceOnce;
+            dispatch_once(&workspaceOnce, ^{
+                NSNotificationCenter *workspaceCenter = NSWorkspace.sharedWorkspace.notificationCenter;
+                [workspaceCenter addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:nil usingBlock:^(NSNotification *sn) {
+                    (void)sn;
+                    atomic_store_explicit(&systemSleeping, 1, memory_order_release);
+                }];
+                [workspaceCenter addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil usingBlock:^(NSNotification *wn) {
+                    (void)wn;
+                    atomic_store_explicit(&systemSleeping, 0, memory_order_release);
+                    atomic_fetch_add_explicit(&systemWakeEpoch, 1, memory_order_acq_rel);
+                }];
+            });
         }];
     }
 }

@@ -93,6 +93,18 @@ pub fn valid_query(q: &Q) -> bool {
             capsule_id,
         } => id(session_id.as_str()) && id(capsule_id.as_str()),
         Q::GetEpochPolicy { session_id } => session_id.as_ref().is_none_or(|s| id(s.as_str())),
+        Q::ListExternalMcpServers { workspace_scope_id }
+        | Q::ListUserHooks { workspace_scope_id } => workspace_scope_id
+            .as_ref()
+            .is_none_or(|w| id(w.as_str())),
+        Q::GetAskWizard { wizard_id } => id(wizard_id.as_str()),
+        Q::ListAskWizards { session_id, .. } | Q::GetCliInteropLease { session_id } => {
+            id(session_id.as_str())
+        }
+        Q::ListQuestionBubbles {
+            parent_session_id, ..
+        } => id(parent_session_id.as_str()),
+        Q::ListCliAdapterManifests => true,
         _ => true,
     }
 }
@@ -244,6 +256,30 @@ pub fn valid_command(c: &C) -> bool {
             context_epoch_id,
             ..
         } => id(session_id.as_str()) && id(context_epoch_id.as_str()),
+        C::DeleteExternalMcpServer { server_id } | C::RevokeMcpOAuth { server_id } => {
+            id(server_id.as_str())
+        }
+        C::StartMcpOAuth {
+            server_id,
+            redirect_uri,
+            ..
+        } => id(server_id.as_str()) && endpoint(redirect_uri, true),
+        C::DeleteUserHook { hook_id } => id(hook_id),
+        C::SaveAskWizardDraft { wizard_id, .. }
+        | C::SubmitAskWizard { wizard_id, .. }
+        | C::CancelAskWizard { wizard_id } => id(wizard_id.as_str()),
+        C::AnswerQuestionBubble { bubble_id, .. } | C::DismissQuestionBubble { bubble_id, .. } => {
+            id(bubble_id.as_str())
+        }
+        C::SwitchToCliPty {
+            session_id, bot_id, ..
+        } => id(session_id.as_str()) && id(bot_id.as_str()),
+        C::ReconcileCliPtyExit {
+            session_id,
+            lease_id,
+            ..
+        } => id(session_id.as_str()) && id(lease_id.as_str()),
+        C::DeleteCliAdapterManifest { manifest_id } => id(manifest_id),
         _ => true,
     }
 }

@@ -35,6 +35,16 @@ use crate::model_services::{
     ServiceChangedEvent, ServiceDraftInput, ServiceModelPage, ServiceProbeResult, ServiceTestMode,
     ServiceView,
 };
+use crate::p1_collab_resilience::{
+    AskWizardDraftAnswer, AskWizardView, QuestionBubbleView, WizardContextRef,
+};
+use crate::p1_d61_cli_interop::{
+    CliAdapterManifest, CliInteropLeaseView, CliInteropReconcileSummary,
+};
+use crate::p1_mcp_hooks::{
+    HookWorkspaceApproval, McpOAuthStartResult, McpServerConfig, McpServerDraftInput,
+    McpWorkspaceApproval, UserHookDraftSynthesisResult, UserToolHookSpec,
+};
 use crate::primitives::{
     ActionId, ApprovalReceiptId, AttachmentToken, BackendId, BackendUpdatePlanId, BotId, CommandId,
     ConnectorId, CredentialHandleId, CredentialReceiptId, CuaRunId, DraftId, ExecutionHostId,
@@ -487,6 +497,33 @@ pub enum QueryRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<SessionId>,
     },
+
+    // ADE-CORE-P1B/P1C + D61 Stage 1 Queries
+    ListExternalMcpServers {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    ListUserHooks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    GetAskWizard {
+        wizard_id: UuidV7,
+    },
+    ListAskWizards {
+        session_id: SessionId,
+        #[serde(default)]
+        include_terminal: bool,
+    },
+    ListQuestionBubbles {
+        parent_session_id: SessionId,
+        #[serde(default)]
+        include_resolved: bool,
+    },
+    GetCliInteropLease {
+        session_id: SessionId,
+    },
+    ListCliAdapterManifests,
 }
 
 /// Read-only `Query` channel responses paired 1:1 with [`QueryRequest`].
@@ -865,6 +902,38 @@ pub enum QueryResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_override: Option<EpochRotationPolicy>,
         global_default: EpochRotationPolicy,
+    },
+
+    // ADE-CORE-P1B/P1C + D61 Stage 1 Query Responses
+    ExternalMcpServerList {
+        servers: Vec<McpServerConfig>,
+        #[serde(default)]
+        workspace_approvals: Vec<McpWorkspaceApproval>,
+    },
+    UserHookList {
+        hooks: Vec<UserToolHookSpec>,
+        #[serde(default)]
+        workspace_approvals: Vec<HookWorkspaceApproval>,
+    },
+    AskWizardDetail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wizard: Option<Box<AskWizardView>>,
+    },
+    AskWizardList {
+        session_id: SessionId,
+        wizards: Vec<AskWizardView>,
+    },
+    QuestionBubbleList {
+        parent_session_id: SessionId,
+        bubbles: Vec<QuestionBubbleView>,
+    },
+    CliInteropLeaseDetail {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<Box<CliInteropLeaseView>>,
+    },
+    CliAdapterManifestList {
+        manifests: Vec<CliAdapterManifest>,
     },
 }
 
@@ -1537,6 +1606,9 @@ pub enum CommandRequest {
         linked_turn_id: Option<OptionalStringPatch>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         linked_rel_paths: Option<Vec<String>>,
+        /// Optional human-supplied force-close override reason audited into `group_task_comments` (P1-5).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force_reason: Option<String>,
     },
     /// Appends a user comment to a collaborative task (server-side author is always `User`).
     AddGroupTaskComment {
@@ -1963,6 +2035,101 @@ pub enum CommandRequest {
         session_id: SessionId,
         context_epoch_id: UuidV7,
         action: EpochManageAction,
+    },
+
+    // ADE-CORE-P1B/P1C + D61 Stage 1 Commands
+    UpsertExternalMcpServer {
+        input: McpServerDraftInput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    DeleteExternalMcpServer {
+        server_id: McpServerId,
+    },
+    #[serde(rename = "start_mcp_oauth")]
+    StartMcpOAuth {
+        server_id: McpServerId,
+        #[serde(default)]
+        redirect_uri: String,
+        #[serde(default)]
+        extra_scopes: Vec<String>,
+    },
+    #[serde(rename = "revoke_mcp_oauth")]
+    RevokeMcpOAuth {
+        server_id: McpServerId,
+    },
+    ApproveWorkspaceMcpConfig {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        expected_sha256: Sha256Hex,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    UpsertUserHook {
+        spec: UserToolHookSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    DeleteUserHook {
+        hook_id: String,
+    },
+    ApproveWorkspaceHookConfig {
+        workspace_scope_id: WorkspaceScopeId,
+        rel_path: String,
+        expected_sha256: Sha256Hex,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    SynthesizeUserHookDraft {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_scope_id: Option<WorkspaceScopeId>,
+    },
+    SaveAskWizardDraft {
+        wizard_id: UuidV7,
+        answers: Vec<AskWizardDraftAnswer>,
+    },
+    SubmitAskWizard {
+        wizard_id: UuidV7,
+        answers: Vec<AskWizardDraftAnswer>,
+    },
+    CancelAskWizard {
+        wizard_id: UuidV7,
+    },
+    AnswerQuestionBubble {
+        bubble_id: UuidV7,
+        bubble_epoch: SafeU64,
+        answer_text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        evidence_refs: Vec<WizardContextRef>,
+    },
+    DismissQuestionBubble {
+        bubble_id: UuidV7,
+        bubble_epoch: SafeU64,
+    },
+    SwitchToCliPty {
+        session_id: SessionId,
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cols: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u16>,
+    },
+    ReconcileCliPtyExit {
+        session_id: SessionId,
+        lease_id: UuidV7,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    UpsertCliAdapterManifest {
+        manifest: CliAdapterManifest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
+    },
+    DeleteCliAdapterManifest {
+        manifest_id: String,
     },
 }
 
@@ -2590,6 +2757,57 @@ pub enum CommandResponse {
         session_id: SessionId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_epoch: Option<BotContextEpochSummary>,
+    },
+
+    // ADE-CORE-P1B/P1C + D61 Stage 1 Command Responses
+    ExternalMcpServerSaved {
+        server: McpServerConfig,
+    },
+    ExternalMcpServerDeleted {
+        server_id: McpServerId,
+    },
+    #[serde(rename = "mcp_oauth_started")]
+    McpOAuthStarted {
+        result: McpOAuthStartResult,
+    },
+    #[serde(rename = "mcp_oauth_revoked")]
+    McpOAuthRevoked {
+        server_id: McpServerId,
+        revocation_epoch: SafeU64,
+    },
+    WorkspaceMcpConfigApproved {
+        approval: McpWorkspaceApproval,
+    },
+    UserHookSaved {
+        spec: UserToolHookSpec,
+    },
+    UserHookDeleted {
+        hook_id: String,
+    },
+    WorkspaceHookConfigApproved {
+        approval: HookWorkspaceApproval,
+    },
+    UserHookDraftSynthesized {
+        result: Box<UserHookDraftSynthesisResult>,
+    },
+    AskWizardUpdated {
+        wizard: Box<AskWizardView>,
+    },
+    QuestionBubbleUpdated {
+        bubble: Box<QuestionBubbleView>,
+    },
+    CliPtySwitched {
+        lease: Box<CliInteropLeaseView>,
+    },
+    CliPtyExitReconciled {
+        lease: Box<CliInteropLeaseView>,
+        summary: CliInteropReconcileSummary,
+    },
+    CliAdapterManifestSaved {
+        manifest: CliAdapterManifest,
+    },
+    CliAdapterManifestDeleted {
+        manifest_id: String,
     },
 }
 

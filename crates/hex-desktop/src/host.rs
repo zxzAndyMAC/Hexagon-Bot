@@ -40,6 +40,7 @@ pub struct Host {
     closing: watch::Sender<bool>,
     suspended: AtomicBool,
     initialized: AtomicBool,
+    wake: Arc<crate::wake_monitor::WakeMonitor>,
     // Published after mutual proof, version/epoch checks and the first global event.
     pub ready: tokio::sync::watch::Sender<Option<Arc<Peer>>>,
 }
@@ -153,8 +154,22 @@ impl Host {
             closing: watch::channel(false).0,
             suspended: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
+            wake: Arc::new(crate::wake_monitor::WakeMonitor::new()),
             ready: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    pub fn wake_monitor(&self) -> &Arc<crate::wake_monitor::WakeMonitor> {
+        &self.wake
+    }
+
+    pub fn closing_receiver(&self) -> watch::Receiver<bool> {
+        self.closing.subscribe()
+    }
+
+    #[cfg(test)]
+    pub fn notify_system_wake(&self) -> u64 {
+        self.wake.record_wake()
     }
 
     async fn launch(&self) -> Result<(Managed, UnixStream)> {
@@ -354,23 +369,106 @@ impl Host {
         }
     }
 
+    async fn wake_race_peer(&self, existing: &Arc<Peer>) {
+        if *self.closing.borrow() || self.suspended.load(Ordering::Acquire) {
+            return;
+        }
+        let outcome = crate::wake_monitor::race_wake_reconnect(
+            async { ping(existing).await.is_ok() },
+            async {
+                let mut next = Peer::new(
+                    existing.run.clone(),
+                    existing.pid,
+                    existing.key.clone(),
+                );
+                let io = next.connect().await.ok()?;
+                let (epoch, feed) = Feed::open(io).await.ok()?;
+                next.epoch = epoch;
+                Some((Arc::new(next), feed))
+            },
+            crate::wake_monitor::WAKE_RACE_WINDOW,
+        )
+        .await;
+        match outcome {
+            crate::wake_monitor::WakeRaceOutcome::KeptExisting => {}
+            crate::wake_monitor::WakeRaceOutcome::Replaced((fresh, feed)) => {
+                let mut slot = self.managed.lock().await;
+                if *self.closing.borrow() || self.suspended.load(Ordering::Acquire) {
+                    fresh.end(wire::End::Shutdown);
+                    return;
+                }
+                if let Some(m) = slot.as_mut()
+                    && Arc::ptr_eq(&m.peer, existing)
+                {
+                    let old = std::mem::replace(&mut m.peer, fresh.clone());
+                    old.end(wire::End::Lost);
+                    self.ready.send_replace(Some(fresh.clone()));
+                    drop(tokio::spawn(feed.follow(fresh, self.driver.clone())));
+                } else {
+                    fresh.end(wire::End::Lost);
+                }
+            }
+            crate::wake_monitor::WakeRaceOutcome::BothFailed => {
+                existing.end(wire::End::Lost);
+                self.reap();
+            }
+        }
+    }
+
     async fn reconnect_loop(&self) {
         let mut delay = 50;
+        let wake_notify = self.wake.notify_handle();
+        let mut last_seen_wake_epoch = self.wake.current_epoch();
         loop {
             if let Ok(peer) = self.peer().await {
                 let since = Instant::now();
                 loop {
+                    let current_wake = self.wake.current_epoch();
+                    if current_wake > last_seen_wake_epoch {
+                        last_seen_wake_epoch = current_wake;
+                        self.wake_race_peer(&peer).await;
+                        if !peer.live() {
+                            break;
+                        }
+                        continue;
+                    }
                     tokio::select! {
-                        _=peer.ended()=>break,
-                        _=sleep(Duration::from_millis(200))=>self.reap(),
+                        _ = peer.ended() => break,
+                        _ = wake_notify.notified() => {
+                            last_seen_wake_epoch = self.wake.current_epoch();
+                            self.wake_race_peer(&peer).await;
+                            if !peer.live() {
+                                break;
+                            }
+                        }
+                        _ = sleep(Duration::from_millis(200)) => self.reap(),
                     }
                 }
                 if since.elapsed() >= wire::LIMIT {
                     delay = 50;
                 }
+                // P2-1: If wake_race_peer already installed a healthy live replacement peer,
+                // loop immediately without paying a redundant backoff sleep.
+                if self.ready.borrow().as_ref().is_some_and(|p| p.live()) {
+                    delay = 50;
+                    continue;
+                }
             }
-            sleep(Duration::from_millis(delay)).await;
-            delay = (delay * 2).min(3200);
+            let current_wake = self.wake.current_epoch();
+            if current_wake > last_seen_wake_epoch {
+                last_seen_wake_epoch = current_wake;
+                delay = 50;
+                continue;
+            }
+            tokio::select! {
+                _ = sleep(Duration::from_millis(delay)) => {
+                    delay = (delay * 2).min(3200);
+                }
+                _ = wake_notify.notified() => {
+                    last_seen_wake_epoch = self.wake.current_epoch();
+                    delay = 50;
+                }
+            }
         }
     }
 

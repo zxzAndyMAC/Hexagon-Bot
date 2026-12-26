@@ -18,6 +18,7 @@ mod monitor;
 mod native;
 mod notices;
 mod notifications;
+mod oauth_callback;
 pub mod onboard;
 mod pair;
 mod permissions;
@@ -39,7 +40,11 @@ mod v38_ide_git;
 #[cfg(test)]
 #[path = "tests/v38_session_rotation.rs"]
 mod v38_session_rotation;
+#[cfg(test)]
+#[path = "tests/p1bc_desktop.rs"]
+mod p1bc_desktop;
 mod voice;
+mod wake_monitor;
 mod wire;
 mod workspace;
 
@@ -678,6 +683,7 @@ fn main() -> tauri::Result<()> {
             let state = Desktop::new(host.clone(), shortcut);
             app.manage(state);
             tray::install(app)?;
+            wake_monitor::spawn_observer(app.handle().clone(), host.clone());
             shortcut::install(app.handle().clone(), host);
             Ok(())
         })

@@ -88,13 +88,14 @@ pub(super) fn map_err(err: GroupTaskError) -> Error {
     }
 }
 
-pub(super) const fn to_core_status(status: GroupTaskStatus) -> core_tasks::GroupTaskStatus {
+pub(super) fn to_core_status(status: GroupTaskStatus) -> Result<core_tasks::GroupTaskStatus> {
     match status {
-        GroupTaskStatus::Planned => core_tasks::GroupTaskStatus::Planned,
-        GroupTaskStatus::InProgress => core_tasks::GroupTaskStatus::InProgress,
-        GroupTaskStatus::NeedsYou => core_tasks::GroupTaskStatus::NeedsYou,
-        GroupTaskStatus::Done => core_tasks::GroupTaskStatus::Done,
-        GroupTaskStatus::Cancelled => core_tasks::GroupTaskStatus::Cancelled,
+        GroupTaskStatus::Planned => Ok(core_tasks::GroupTaskStatus::Planned),
+        GroupTaskStatus::InProgress => Ok(core_tasks::GroupTaskStatus::InProgress),
+        GroupTaskStatus::Waiting => Err(Error::Rpc(ErrorCode::Unsupported)),
+        GroupTaskStatus::NeedsYou => Ok(core_tasks::GroupTaskStatus::NeedsYou),
+        GroupTaskStatus::Done => Ok(core_tasks::GroupTaskStatus::Done),
+        GroupTaskStatus::Cancelled => Ok(core_tasks::GroupTaskStatus::Cancelled),
     }
 }
 
@@ -102,6 +103,7 @@ pub(super) const fn status_str(status: GroupTaskStatus) -> &'static str {
     match status {
         GroupTaskStatus::Planned => "planned",
         GroupTaskStatus::InProgress => "in_progress",
+        GroupTaskStatus::Waiting => "waiting",
         GroupTaskStatus::NeedsYou => "needs_you",
         GroupTaskStatus::Done => "done",
         GroupTaskStatus::Cancelled => "cancelled",

@@ -103,7 +103,11 @@ pub fn execution(frame: &ClientFrame) -> bool {
                     | RequestHiringPeerReview { .. }
                     | RunGitSyncOp { .. }
                     | DraftGitCommitIntent { .. }
-                    | CreateGitCommit { .. },
+                    | CreateGitCommit { .. }
+                    | StartMcpOAuth { .. }
+                    | SynthesizeUserHookDraft { .. }
+                    | SwitchToCliPty { .. }
+                    | ReconcileCliPtyExit { .. },
                 ..
             }
         )
@@ -150,7 +154,9 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
                 | CommandRequest::ResolveToolApproval { .. }
                 | CommandRequest::SwitchGitBranch { .. }
                 | CommandRequest::CreateGitBranch { .. }
-                | CommandRequest::UndoEpochRotation { .. },
+                | CommandRequest::UndoEpochRotation { .. }
+                | CommandRequest::StartMcpOAuth { .. }
+                | CommandRequest::RevokeMcpOAuth { .. },
             ..
         } => Duration::from_secs(15),
         _ if execution(frame) => Duration::from_secs(30),

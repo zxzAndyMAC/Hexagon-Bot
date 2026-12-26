@@ -11,7 +11,7 @@ commands.allow = [
   "hex_cli_status", "hex_install_cli", "hex_enable_notifications", "hex_notification_context",
   "hex_stream_subscribe", "hex_stream_unsubscribe",
   "hex_read_local_preview_file",
-  "hex_export_artifact", "hex_open_external_https",
+  "hex_export_artifact", "hex_open_external_https", "hex_mcp_oauth_start",
   "hex_stage_artifact_preview", "hex_revoke_artifact_preview",
   "hex_backend_login_start", "hex_backend_login_write", "hex_backend_login_close",
   "hex_voice_start_capture", "hex_voice_stop_and_transcribe", "hex_voice_cancel_capture", "hex_voice_start_interview_capture", "hex_voice_barge_in_interrupt",

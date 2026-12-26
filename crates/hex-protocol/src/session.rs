@@ -6,10 +6,14 @@ use specta::Type;
 
 use crate::cua_browser::{CuaRunSnapshot, CuaRunState, ElementAnnotation};
 use crate::harness_mcp::AutonomyTier;
+use crate::p1_collab_resilience::{
+    AskWizardState, AskWizardView, QuestionBubbleState, QuestionBubbleView,
+};
+use crate::p1_d61_cli_interop::{CliInteropHandoffMode, CliInteropReconcileSummary};
 use crate::primitives::{
-    AttachmentToken, BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, ProcessCleanupStatus,
-    ProposedPlanId, ProtocolError, SafeU64, SessionId, Sha256Hex, ToolApprovalId, TurnId, UuidV7,
-    WorkspaceScopeId,
+    AttachmentToken, BackendId, BotId, ErrorCode, ExecutionHostId, GroupId, GroupTaskId,
+    NeedsYouEntryId, ProcessCleanupStatus, ProposedPlanId, ProtocolError, SafeU64, SessionId,
+    Sha256Hex, ToolApprovalId, TurnId, UuidV7, WorkspaceScopeId,
 };
 use crate::v38_session_rotation::{
     EpochInheritMode, EpochRotationScope, EpochTriggerSource, EpochUndoState,
@@ -691,6 +695,14 @@ pub enum TimelineEntryKind {
         #[serde(default)]
         undo_state: EpochUndoState,
     },
+    /// Read-only D61 CLI escape-hatch reconciliation summary appended after `waitpid` exit (P1-6B).
+    CliInteropDelta {
+        lease_id: UuidV7,
+        backend_id: BackendId,
+        #[serde(default)]
+        handoff_mode: CliInteropHandoffMode,
+        summary: CliInteropReconcileSummary,
+    },
 }
 
 /// Strictly ordered entry in the append-only canonical session ledger.
@@ -852,6 +864,37 @@ pub enum StreamDeltaEvent {
         confidence_bps: u16,
         #[serde(default)]
         reason: String,
+        seq: SafeU64,
+    },
+    /// Emitted when an in-turn `ask_question` wizard opens and releases its DB lock (P1-5).
+    QuestionWizardOpened {
+        session_id: SessionId,
+        turn_id: TurnId,
+        wizard: Box<AskWizardView>,
+        seq: SafeU64,
+    },
+    /// Emitted when an in-turn `ask_question` wizard transitions state or expires to NeedsYou (P1-5).
+    QuestionWizardUpdated {
+        session_id: SessionId,
+        wizard_id: UuidV7,
+        state: AskWizardState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_you_item_id: Option<NeedsYouEntryId>,
+        seq: SafeU64,
+    },
+    /// Emitted when a child task bubbles a structured question to its parent session (P1-5).
+    QuestionBubbleOpened {
+        session_id: SessionId,
+        bubble: Box<QuestionBubbleView>,
+        seq: SafeU64,
+    },
+    /// Emitted when a child question bubble is answered, dismissed, or superseded by `bubble_epoch` (P1-5).
+    QuestionBubbleResolved {
+        session_id: SessionId,
+        bubble_id: UuidV7,
+        child_task_id: GroupTaskId,
+        bubble_epoch: SafeU64,
+        state: QuestionBubbleState,
         seq: SafeU64,
     },
 }

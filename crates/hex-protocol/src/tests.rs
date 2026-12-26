@@ -967,6 +967,31 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "EcosystemImportItem",
         "EcosystemItemKind",
         "WholeRoom",
+        // ADE-CORE-P1B/P1C + D61 contract-mandated DTOs (§3.3, §4.2, §5.1)
+        "AskWizardQuestion",
+        "AskWizardOption",
+        "AskWizardState",
+        "AskWizardView",
+        "AskWizardDraftAnswer",
+        "AskWizardDetail",
+        "AskWizardList",
+        "AskWizardUpdated",
+        "GetAskWizard",
+        "ListAskWizards",
+        "SaveAskWizardDraft",
+        "SubmitAskWizard",
+        "CancelAskWizard",
+        "QuestionWizardOpened",
+        "QuestionWizardUpdated",
+        "WizardContextRef",
+        "UnresolvedAskWizards",
+        "CliAdapterManifestList",
+        "CliAdapterManifestSaved",
+        "CliAdapterManifestDeleted",
+        "ListCliAdapterManifests",
+        "UpsertCliAdapterManifest",
+        "DeleteCliAdapterManifest",
+        "CliAdapterManifest",
     ];
     let strip_approved_tokens = |input: &str| -> String {
         let mut out = input.to_owned();
@@ -1053,6 +1078,9 @@ fn blacklist_terms_and_plaintext_secret_fields_are_absent() -> TestResult {
         "group_tasks.rs",
         "search_policy.rs",
         "v38_session_rotation.rs",
+        "p1_mcp_hooks.rs",
+        "p1_collab_resilience.rs",
+        "p1_d61_cli_interop.rs",
         "frames.rs",
     ] {
         let content = fs::read_to_string(src_dir.join(file_name))?;
@@ -5664,6 +5692,7 @@ fn w32b1_group_tasks_rpc_and_stream_roundtrip() -> TestResult {
             }),
             linked_turn_id: Some(OptionalStringPatch::Clear),
             linked_rel_paths: Some(vec!["README.md".to_owned()]),
+            force_reason: None,
         },
     })?;
     let _ = roundtrip(&ClientFrame::Command {
@@ -9765,6 +9794,362 @@ fn v38_session_rotation_protocol_roundtrip_compat_and_size_caps() -> TestResult 
         assert!(
             ts_bindings.contains(symbol),
             "generated TypeScript bindings missing v3.8 session rotation symbol `{symbol}`"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn p1bc_proto_roundtrip_legacy_compat_and_ts_exports() -> TestResult {
+    let scope_id = WorkspaceScopeId::new("ws-p1bc-scope");
+    let session_id = SessionId::new("0196a111-1111-7111-8111-111111111111");
+    let turn_id = TurnId::new("0196a222-2222-7222-8222-222222222222");
+    let bot_id = BotId::new("0196a333-3333-7333-8333-333333333333");
+    let backend_id = BackendId::new("0196a444-4444-7444-8444-444444444444");
+    let task_id = GroupTaskId::new("0196a555-5555-7555-8555-555555555555");
+    let wizard_id = UuidV7::new("0196a666-6666-7666-8666-666666666666");
+    let bubble_id = UuidV7::new("0196a777-7777-7777-8777-777777777777");
+    let lease_id = UuidV7::new("0196a888-8888-7888-8888-888888888888");
+    let server_id = McpServerId::new("mcp-ext-github");
+    let sha = Sha256Hex::new("a".repeat(64));
+
+    // 1. Legacy JSON compatibility: UpdateGroupTask without `force_reason` -> None
+    let legacy_update_json = format!(
+        r#"{{"type":"command","request_id":"req-legacy-gt","command":{{"op":"update_group_task","task_id":"{}","expected_rev":2,"status":"in_progress"}}}}"#,
+        task_id.as_str()
+    );
+    let decoded_update: ClientFrame = from_str(&legacy_update_json)?;
+    assert!(matches!(
+        decoded_update,
+        ClientFrame::Command {
+            command: CommandRequest::UpdateGroupTask {
+                force_reason: None,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // Legacy AgentBackendStatus without `execution_readiness` -> None
+    let legacy_backend_json = format!(
+        r#"{{"backend_id":"{}","host_id":{{"kind":"local_host"}},"display_name":"opencode","kind":"acp","capabilities":{{"streaming":true,"native_tools":true,"mcp_injection":true,"session_resume":true,"multimodal_vision":false,"exact_usage_tokens":true,"quota_probe":false,"cua_compatible":false,"cancel_inflight":true}},"orthogonal":{{"installation":{{"kind":"missing"}},"auth":"signed_out","protocol":{{"kind":"unknown"}},"profile_name":null,"driver_version":"0.1.0","privilege_boundary":"local_user_privilege","inspected_at_ms":100}},"ui_status":{{"primary":"not_installed","sub_badges":[],"cooling_down_until_ms":null}},"available_models":[],"quota":null,"credential_handle_id":null}}"#,
+        backend_id.as_str()
+    );
+    let decoded_backend: AgentBackendStatus = from_str(&legacy_backend_json)?;
+    assert_eq!(decoded_backend.execution_readiness, None);
+
+    // 2. GroupTaskStatus::Waiting + CloseActor + all 7 GroupTaskCloseBlockReason variants
+    assert!(!GroupTaskStatus::Waiting.is_closed());
+    let _ = roundtrip(&GroupTaskStatus::Waiting)?;
+    let _ = roundtrip(&CloseActor::Human)?;
+    let _ = roundtrip(&CloseActor::Bot)?;
+    for reason in [
+        GroupTaskCloseBlockReason::ActiveChildTurns { count: 2 },
+        GroupTaskCloseBlockReason::UnresolvedNeedsYou { count: 1 },
+        GroupTaskCloseBlockReason::UnresolvedAskWizards { count: 1 },
+        GroupTaskCloseBlockReason::UnresolvedFailedBranches { count: 3 },
+        GroupTaskCloseBlockReason::BlockingOpenPrs { count: 1 },
+        GroupTaskCloseBlockReason::LastLinkedTurnNotCompleted,
+        GroupTaskCloseBlockReason::DependencyQueryFailed {
+            source: "github_pr_check".to_owned(),
+        },
+    ] {
+        let _ = roundtrip(&reason)?;
+    }
+
+    // 3. All 5 BackendExecutionReadiness variants
+    for readiness in [
+        BackendExecutionReadiness::Ready,
+        BackendExecutionReadiness::AuthRequired {
+            login_hint: "Run `opencode acp --login`".to_owned(),
+        },
+        BackendExecutionReadiness::InstallRequired,
+        BackendExecutionReadiness::Experimental {
+            caveat: "Preview driver".to_owned(),
+        },
+        BackendExecutionReadiness::UnsupportedUpstream {
+            reason: "Shared devin daemon isolation unverified".to_owned(),
+        },
+    ] {
+        let mut status = decoded_backend.clone();
+        status.execution_readiness = Some(readiness);
+        let _ = roundtrip(&status)?;
+    }
+
+    // 4. P1-3 External MCP + P1-4 User Hooks frames
+    let mcp_cfg = McpServerConfig {
+        server_id: server_id.clone(),
+        display_name: "GitHub MCP".to_owned(),
+        transport_kind: McpTransportKind::StreamableHttp,
+        endpoint_or_cmd: "https://mcp.example.com/v1".to_owned(),
+        args: vec![],
+        env_keys: vec![],
+        oauth_secret_ref: Some(SecretRefDescriptor {
+            scheme: SecretRefScheme::Keychain,
+            redacted_label: "keychain:mcp-ext-github".to_owned(),
+            credential_handle_id: Some(CredentialHandleId::new("cred-handle-1")),
+        }),
+        protocol_era: McpProtocolEra::Era20260728,
+        oauth_status: McpOAuthStatus::Authorized {
+            granted_scopes: vec!["repo:read".to_owned()],
+            expires_at_ms: Some(SafeU64::from_u32(99_000)),
+            revocation_epoch: SafeU64::from_u32(1),
+        },
+        revocation_epoch: SafeU64::from_u32(1),
+        workspace_scope_id: Some(scope_id.clone()),
+        enabled: true,
+        updated_at_ms: SafeU64::from_u32(10_000),
+    };
+    let mcp_approval = McpWorkspaceApproval {
+        workspace_scope_id: scope_id.clone(),
+        rel_path: ".mcp.json".to_owned(),
+        dev: SafeU64::from_u32(1),
+        ino: SafeU64::from_u32(2),
+        sha256: sha.clone(),
+        status: WorkspaceConfigApprovalStatus::PendingApproval,
+        approved_at_ms: None,
+        approval_receipt_id: None,
+        server_names: vec!["github".to_owned()],
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-ext-mcp"),
+        query: QueryRequest::ListExternalMcpServers {
+            workspace_scope_id: Some(scope_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-ext-mcp"),
+        result: QueryResponse::ExternalMcpServerList {
+            servers: vec![mcp_cfg.clone()],
+            workspace_approvals: vec![mcp_approval.clone()],
+        },
+    })?;
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-oauth-start"),
+        command: CommandRequest::StartMcpOAuth {
+            server_id: server_id.clone(),
+            redirect_uri: "http://127.0.0.1:43210/callback".to_owned(),
+            extra_scopes: vec!["issues:write".to_owned()],
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::CommandAck {
+        request_id: RequestId::new("c-oauth-start"),
+        result: CommandResponse::McpOAuthStarted {
+            result: McpOAuthStartResult {
+                server_id: server_id.clone(),
+                authorize_url: "https://auth.example.com/authorize?state=abc".to_owned(),
+                state: "state-opaque-123".to_owned(),
+                expected_issuer: Some("https://auth.example.com".to_owned()),
+                requested_scopes: vec!["repo:read".to_owned(), "issues:write".to_owned()],
+                expires_at_ms: SafeU64::from_u32(180_000),
+            },
+        },
+    })?;
+
+    let hook_spec = UserToolHookSpec {
+        hook_id: "hook-lint-pre".to_owned(),
+        scope: UserHookScope::Workspace {
+            workspace_scope_id: scope_id.clone(),
+        },
+        event: UserHookEvent::PreToolUse,
+        tool_matcher_glob: "write_*".to_owned(),
+        path_matcher_glob: Some("src/**/*.rs".to_owned()),
+        command: "/usr/bin/env".to_owned(),
+        args: vec!["true".to_owned()],
+        timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+        on_failure: UserHookFailurePolicy::FailClosed,
+        run_async: false,
+        enabled: true,
+        expected_digest: Some(sha.clone()),
+        description: Some("Guard writes".to_owned()),
+    };
+    let hook_approval = HookWorkspaceApproval {
+        workspace_scope_id: scope_id.clone(),
+        rel_path: ".hexagon/hooks.json".to_owned(),
+        dev: SafeU64::from_u32(1),
+        ino: SafeU64::from_u32(3),
+        sha256: sha.clone(),
+        status: WorkspaceConfigApprovalStatus::Approved,
+        approved_at_ms: Some(SafeU64::from_u32(20_000)),
+        approval_receipt_id: None,
+        hook_ids: vec!["hook-lint-pre".to_owned()],
+    };
+    let _ = roundtrip(&ClientFrame::Query {
+        request_id: RequestId::new("q-hooks"),
+        query: QueryRequest::ListUserHooks {
+            workspace_scope_id: Some(scope_id.clone()),
+        },
+    })?;
+    let _ = roundtrip(&ServerFrame::QueryResult {
+        request_id: RequestId::new("q-hooks"),
+        result: QueryResponse::UserHookList {
+            hooks: vec![hook_spec.clone()],
+            workspace_approvals: vec![hook_approval],
+        },
+    })?;
+
+    // 5. P1-5 AskWizard + QuestionBubble + StreamDeltaEvent variants
+    let wizard = AskWizardView {
+        wizard_id: wizard_id.clone(),
+        session_id: session_id.clone(),
+        turn_id: turn_id.clone(),
+        bot_id: Some(bot_id.clone()),
+        state: AskWizardState::Drafted,
+        questions: vec![AskWizardQuestion {
+            question_id: "q1".to_owned(),
+            header: "Database".to_owned(),
+            prompt: "Choose migration mode".to_owned(),
+            options: vec![
+                AskWizardOption {
+                    option_id: "opt1".to_owned(),
+                    label: "Idempotent rebuild".to_owned(),
+                    description: Some("Preserves rows".to_owned()),
+                    recommended: true,
+                },
+                AskWizardOption {
+                    option_id: "opt2".to_owned(),
+                    label: "Abort".to_owned(),
+                    description: None,
+                    recommended: false,
+                },
+            ],
+            multi_select: false,
+            allow_custom_text: true,
+            context_refs: vec![WizardContextRef {
+                rel_path: "crates/hex-daemon/src/upgrade/mod.rs".to_owned(),
+                line_start: Some(392),
+                line_end: Some(466),
+                label: Some("needs_schema".to_owned()),
+            }],
+        }],
+        draft_answers: vec![AskWizardDraftAnswer {
+            question_id: "q1".to_owned(),
+            selected_option_ids: vec!["opt1".to_owned()],
+            custom_text: None,
+        }],
+        created_at_ms: SafeU64::from_u32(1000),
+        expires_at_ms: SafeU64::from_u32(301_000),
+        updated_at_ms: SafeU64::from_u32(2000),
+        needs_you_item_id: None,
+    };
+    let bubble = QuestionBubbleView {
+        bubble_id: bubble_id.clone(),
+        parent_session_id: session_id.clone(),
+        child_task_id: task_id.clone(),
+        child_session_id: None,
+        workspace_scope_id: Some(scope_id.clone()),
+        bubble_epoch: SafeU64::from_u32(1),
+        kind: QuestionBubbleKind::ProductOrRiskDecision,
+        state: QuestionBubbleState::Pending,
+        question: "Should we deploy to staging?".to_owned(),
+        evidence_refs: vec![],
+        answer_text: None,
+        created_at_ms: SafeU64::from_u32(1000),
+        updated_at_ms: SafeU64::from_u32(1000),
+    };
+    for delta in [
+        StreamDeltaEvent::QuestionWizardOpened {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            wizard: Box::new(wizard.clone()),
+            seq: SafeU64::from_u32(10),
+        },
+        StreamDeltaEvent::QuestionWizardUpdated {
+            session_id: session_id.clone(),
+            wizard_id: wizard_id.clone(),
+            state: AskWizardState::Submitted,
+            needs_you_item_id: None,
+            seq: SafeU64::from_u32(11),
+        },
+        StreamDeltaEvent::QuestionBubbleOpened {
+            session_id: session_id.clone(),
+            bubble: Box::new(bubble.clone()),
+            seq: SafeU64::from_u32(12),
+        },
+        StreamDeltaEvent::QuestionBubbleResolved {
+            session_id: session_id.clone(),
+            bubble_id: bubble_id.clone(),
+            child_task_id: task_id.clone(),
+            bubble_epoch: SafeU64::from_u32(2),
+            state: QuestionBubbleState::AnsweredByHuman,
+            seq: SafeU64::from_u32(13),
+        },
+    ] {
+        let _ = roundtrip(&delta)?;
+    }
+
+    // 6. P1-6B D61 CLI Interop Lease + Manifest + TimelineEntryKind::CliInteropDelta
+    let summary = CliInteropReconcileSummary {
+        lease_id: lease_id.clone(),
+        auth_or_config_only: false,
+        new_turns_detected: 2,
+        goal: Some("Reconciled CLI edit".to_owned()),
+        edits: vec!["src/main.rs".to_owned()],
+        pending: vec![],
+        auth_changed: false,
+        claude_context_epoch_recommended: true,
+        synced_through_seq: Some(SafeU64::from_u32(42)),
+        timeline_entry_seq: Some(SafeU64::from_u32(43)),
+        reconciled_at_ms: SafeU64::from_u32(50_000),
+    };
+    let _ = roundtrip(&TimelineEntryKind::CliInteropDelta {
+        lease_id: lease_id.clone(),
+        backend_id: backend_id.clone(),
+        handoff_mode: CliInteropHandoffMode::ExclusiveLeaseHandoff,
+        summary: summary.clone(),
+    })?;
+    let manifest = CliAdapterManifest {
+        manifest_id: "aider-local".to_owned(),
+        display_name: "Aider".to_owned(),
+        bin_path: "/opt/homebrew/bin/aider".to_owned(),
+        bin_sha256: Some(sha),
+        new_args: vec!["--no-auto-commits".to_owned()],
+        resume_args: vec!["--restore-chat-history".to_owned()],
+        session_id_regex: Some("^ses_[a-z0-9]+$".to_owned()),
+        transcript_glob: Some(".aider.chat.history.md".to_owned()),
+        env_allowlist: vec!["LANG".to_owned()],
+        supports_slash_escape: true,
+        enabled: true,
+        updated_at_ms: SafeU64::from_u32(50_000),
+    };
+    let _ = roundtrip(&ClientFrame::Command {
+        request_id: RequestId::new("c-manifest"),
+        command: CommandRequest::UpsertCliAdapterManifest {
+            manifest,
+            host_approval_receipt_id: None,
+        },
+    })?;
+
+    // 7. TS export symbol coverage
+    let ts = export_typescript()?;
+    for sym in [
+        "export type McpServerConfig =",
+        "export type McpOAuthStartResult =",
+        "export type UserToolHookSpec =",
+        "export type AskWizardView =",
+        "export type QuestionBubbleView =",
+        "export type BackendExecutionReadiness =",
+        "export type GroupTaskCloseBlockReason =",
+        "export type CloseActor =",
+        "export type CliInteropLeaseView =",
+        "export type CliAdapterManifest =",
+        r#""waiting""#,
+        r#"execution_readiness?: BackendExecutionReadiness | null"#,
+        r#"force_reason?: string | null"#,
+        r#"kind: "cli_interop_delta""#,
+        r#"kind: "question_wizard_opened""#,
+        r#"kind: "question_bubble_resolved""#,
+        r#"op: "list_external_mcp_servers""#,
+        r#"op: "start_mcp_oauth""#,
+        r#"op: "synthesize_user_hook_draft""#,
+        r#"op: "submit_ask_wizard""#,
+        r#"op: "switch_to_cli_pty""#,
+        r#"op: "upsert_cli_adapter_manifest""#,
+    ] {
+        assert!(
+            ts.contains(sym),
+            "generated TS bindings missing P1BC symbol `{sym}`"
         );
     }
 
