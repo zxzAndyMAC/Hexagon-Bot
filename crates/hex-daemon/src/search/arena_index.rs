@@ -22,7 +22,7 @@ use std::{
 pub const MAX_ARENA_ENTRIES: usize = 50_000;
 pub const MAX_ARENA_BYTES: usize = 6 * 1024 * 1024;
 pub const MAX_ARENA_WORKSPACES: usize = 8;
-pub const ARENA_IDLE_TTL: Duration = Duration::from_secs(900);
+pub const ARENA_IDLE_TTL: Duration = Duration::from_secs(120);
 const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug)]

@@ -215,11 +215,8 @@ impl NativeRun {
 
     pub(super) fn post_hook(&self, effect: Option<&EffectCalls>, failed: bool) -> Result<()> {
         let Some(effect) = effect else { return Ok(()) };
-        // Claude reports only tool_result. Codex may complete several approvals with one item.
-        if matches!(
-            self.binding.protocol,
-            NativeProtocol::ClaudeStream | NativeProtocol::CodexAppServer
-        ) {
+        // ACP and Claude failures may arrive only through on_tool_result.
+        {
             let mut queue = self.in_flight_receipts.lock().map_err(|_| Error::Stopped)?;
             let mut receipts = Vec::new();
             for id in effect.calls.keys() {
@@ -229,9 +226,8 @@ impl NativeRun {
                     if failed {
                         receipt.status = ToolExecutionStatus::Failed;
                         receipt.summary = "Native tool failed".into();
-                    } else {
-                        receipt.digest = Some("settled".into());
                     }
+                    receipt.digest = Some("settled".into());
                     receipts.push(receipt);
                 }
             }
@@ -541,7 +537,7 @@ impl NativeRun {
                     authority = NativeAuthority::Human;
                 }
             }
-            if is_direct_async {
+            if is_direct_async || matches!(op, Operation::Write(..)) {
                 settled_receipt = Some((
                     extract_direct_effect_key(request),
                     ToolReceiptSummary {
@@ -594,7 +590,7 @@ impl NativeRun {
     }
 
     pub(super) fn commit_operation(&self, receipt: NativeReceipt) -> Result<()> {
-        let app = self
+        let mut app = self
             .pending
             .lock()
             .map_err(|_| Error::Stopped)?
@@ -684,6 +680,19 @@ impl NativeRun {
             });
             if started.load(Ordering::Acquire) {
                 self.run_post_hook(app.hook.as_ref(), result.is_err())?;
+            }
+            if managed && let Some((_, mut receipt)) = app.settled_receipt.take() {
+                receipt.digest = Some("settled".into());
+                if result.is_err() {
+                    receipt.status = ToolExecutionStatus::Failed;
+                    receipt.summary = "Native tool failed".into();
+                }
+                let turn = self.lane.active.turn_id.clone();
+                self.rt
+                    .store
+                    .db
+                    .write(move |db| Active::get(db, &turn)?.publish_tool(db, receipt, None))?;
+                self.rt.changes.notify();
             }
             result?;
             if is_direct_async {

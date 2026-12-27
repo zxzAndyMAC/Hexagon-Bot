@@ -14,10 +14,10 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Pool {
-    jobs: Mutex<HashMap<PtySessionId, Arc<Job>>>,
-    session_guards: Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>,
+    jobs: Arc<Mutex<HashMap<PtySessionId, Arc<Job>>>>,
+    session_guards: Arc<Mutex<HashMap<SessionId, crate::pty::proc_host::ManagedProcSessionGuard>>>,
 }
 struct Job {
     owner: Owner,
@@ -49,6 +49,17 @@ impl Drop for Job {
     }
 }
 impl Pool {
+    pub(super) fn reap_exited(&self) {
+        if let Ok(mut jobs) = self.jobs.try_lock() {
+            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+            jobs.shrink_to_fit();
+        }
+    }
+    pub(super) fn release_cli(&self, id: &PtySessionId) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(id);
+        }
+    }
     pub(super) fn ensure_session_guard(&self, sid: SessionId) {
         if let Ok(mut guards) = self.session_guards.lock() {
             guards.entry(sid.clone()).or_insert_with(|| {
@@ -382,72 +393,86 @@ fn monitor(
 ) -> Result<()> {
     let mut line = PendingLine::default();
     let redact = hex_core::SecretRedactor::new();
-    let stopped_by_host = loop {
-        let stopping = stop.load(Ordering::Acquire);
-        let frame = if stopping {
-            None
-        } else {
-            match p.next_frame(Duration::from_millis(50)) {
-                Ok(f) => f,
-                Err(Error::Timeout) => continue,
-                Err(_) => None,
+    let pump = (|| -> Result<bool> {
+        loop {
+            let stopping = stop.load(Ordering::Acquire);
+            let frame = if stopping {
+                None
+            } else {
+                match p.next_frame(Duration::from_millis(50)) {
+                    Ok(f) => f,
+                    Err(Error::Timeout) => continue,
+                    Err(_) => None,
+                }
+            };
+            let mut ready = String::new();
+            let mut l = log.lock().map_err(|_| Error::Stopped)?;
+            let Some(frame) = frame else {
+                line.feed("", true, &mut ready, &mut l, &id, &redact)?;
+                l.text(&id, &ready, 0)?;
+                return Ok(stopping);
+            };
+            let text = &frame.text;
+            if let Some(ring) = &tail
+                && let Ok(mut guard) = ring.lock()
+            {
+                guard.push(&frame.text);
             }
-        };
-        let mut ready = String::new();
-        let mut l = log.lock().map_err(|_| Error::Stopped)?;
-        let Some(frame) = frame else {
-            line.feed("", true, &mut ready, &mut l, &id, &redact)?;
-            l.text(&id, &ready, 0)?;
-            break stopping;
-        };
-        let text = std::str::from_utf8(&frame.text).map_err(|_| Error::Invalid)?;
-        if let Some(ring) = &tail
-            && let Ok(mut guard) = ring.lock()
-        {
-            guard.push(&frame.text);
-        }
-        let mut start = 0;
-        require(p.wire_offsets().len() == frame.events.len())?;
-        for (&offset, event) in p.wire_offsets().iter().zip(frame.events) {
+            let mut start = 0;
+            require(p.wire_offsets().len() == frame.events.len())?;
+            for (&offset, event) in p.wire_offsets().iter().zip(frame.events) {
+                line.feed(
+                    &String::from_utf8_lossy(text.get(start..offset).ok_or(Error::Invalid)?),
+                    false,
+                    &mut ready,
+                    &mut l,
+                    &id,
+                    &redact,
+                )?;
+                start = offset;
+                if line.text.is_empty() && line.lost == 0 {
+                    l.text(&id, &ready, 0)?;
+                    ready.clear();
+                    l.osc(&id, event, &redact)?;
+                } else if line.markers.len() < 256 {
+                    line.markers.push((line.text.len(), event));
+                } else {
+                    // Keep hostile marker floods bounded like the delivery log.
+                    // Drop the whole line, never a potentially sensitive prefix.
+                    line.lost += line.text.len();
+                    line.text.clear();
+                }
+            }
             line.feed(
-                &text[start..offset],
+                &String::from_utf8_lossy(&text[start..]),
                 false,
                 &mut ready,
                 &mut l,
                 &id,
                 &redact,
             )?;
-            start = offset;
-            if line.text.is_empty() && line.lost == 0 {
-                l.text(&id, &ready, 0)?;
-                ready.clear();
-                l.osc(&id, event, &redact)?;
-            } else if line.markers.len() < 256 {
-                line.markers.push((line.text.len(), event));
-            } else {
-                // Keep hostile marker floods bounded like the delivery log.
-                // Drop the whole line, never a potentially sensitive prefix.
-                line.lost += line.text.len();
-                line.text.clear();
-            }
+            l.text(&id, &ready, 0)?;
+            drop(l);
+            changes.notify();
         }
-        line.feed(&text[start..], false, &mut ready, &mut l, &id, &redact)?;
-        l.text(&id, &ready, 0)?;
-        drop(l);
-        changes.notify();
-    };
-    let report = p.stop()?;
-    let cleanup = match report.group_cleanup {
-        crate::platform::Cleanup::Confirmed => Cleanup::Confirmed,
-        crate::platform::Cleanup::Partial => Cleanup::Partial,
-        crate::platform::Cleanup::Unknown => Cleanup::Unknown,
+    })();
+    let stopped_by_host = pump.unwrap_or(true);
+    let report = p.stop();
+    let cleanup = match report.as_ref().map(|r| r.group_cleanup) {
+        Ok(crate::platform::Cleanup::Confirmed) => Cleanup::Confirmed,
+        Ok(crate::platform::Cleanup::Partial) => Cleanup::Partial,
+        _ => Cleanup::Unknown,
     };
     let mut l = log.lock().map_err(|_| Error::Stopped)?;
+    l.exit = Some(cleanup);
     let seq = safe(l.head + 1)?;
     // A shell can trap TERM and return success. Once the monitor chose
     // cancellation, the numeric wait status no longer describes completion.
     // A later stop on an already observed natural EOF cannot rewrite it.
-    let code = report.leader_exit.and_then(|e| e.code());
+    let code = report
+        .ok()
+        .and_then(|r| r.leader_exit)
+        .and_then(|e| e.code());
     let summary = l.summary.as_mut().ok_or(Error::Stopped)?;
     summary.state = if stopped_by_host || code.is_none() {
         PtySessionState::Terminated
@@ -578,7 +603,9 @@ impl Kernel {
                     .lock()
                     .map_err(|_| Error::Stopped)?;
                 if jobs.len() >= 16 {
-                    jobs.retain(|_, j| !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+                    jobs.retain(|_, j| {
+                        j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some())
+                    });
                 }
                 if jobs.len() >= 16 {
                     return Err(Error::Rpc(ErrorCode::QuotaExhausted));
@@ -821,7 +848,7 @@ impl Kernel {
             .lock()
             .map_err(|_| Error::Stopped)?;
         if jobs.len() >= 16 {
-            jobs.retain(|_, j| !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+            jobs.retain(|_, j| j.tail.is_some() || !j.log.lock().is_ok_and(|l| l.exit.is_some()));
         }
         if jobs.len() >= 16 {
             return Err(Error::Rpc(ErrorCode::QuotaExhausted));

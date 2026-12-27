@@ -392,7 +392,7 @@ fn build_settled_receipt(
         status: if rejected {
             ToolExecutionStatus::Failed
         } else {
-            ToolExecutionStatus::Committed
+            ToolExecutionStatus::Running
         },
         summary: if rejected {
             "User denied tool execution".into()
@@ -510,7 +510,7 @@ pub(in crate::transport::wire::turns::live) fn publish_reused_session_grant(
         call_id,
         tool_name: spec.tool_name.to_owned(),
         tier: ToolExecutionTier::WriteOrCommandCard,
-        status: ToolExecutionStatus::Committed,
+        status: ToolExecutionStatus::Running,
         summary: format!("{} approved (session)", spec.tool_name),
         digest: None,
         affected_target: Some(target_bounded.clone()),
@@ -622,7 +622,7 @@ mod tests {
         let receipt = build_settled_receipt(&decoded, ToolApprovalResolution::ApprovedOnce)
             .ok_or("missing settled receipt")?;
         assert_eq!(receipt.call_id, "call-legacy");
-        assert_eq!(receipt.status, ToolExecutionStatus::Committed);
+        assert_eq!(receipt.status, ToolExecutionStatus::Running);
         assert_eq!(receipt.summary, "native_write approved");
         match receipt.payload {
             Some(ToolReceiptPayload::Approval {
@@ -638,6 +638,36 @@ mod tests {
                 assert!(guardian_risk_note.is_none());
             }
             other => return Err(format!("unexpected payload: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v42_real_failure_is_terminal_after_an_approval() -> TestRes {
+        let sample = sample_ticket(
+            &SessionId::new("s"),
+            &TurnId::new("t"),
+            "ap",
+            "call",
+            "native_write",
+            "a.rs",
+            None,
+        );
+        let pending = build_settled_receipt(&sample, ToolApprovalResolution::ApprovedOnce)
+            .ok_or("approval")?;
+        assert_eq!(pending.status, ToolExecutionStatus::Running);
+        let mut failed = pending.clone();
+        failed.status = ToolExecutionStatus::Failed;
+        failed.digest = Some("settled".into());
+        let mut stale = pending.clone();
+        stale.status = ToolExecutionStatus::Committed;
+        for lane in [None, Some(stale.clone()), Some(pending.clone())] {
+            let merged = super::super::super::merge_emitted_and_settled(
+                vec![pending.clone(), failed.clone()],
+                vec![stale.clone()],
+                lane,
+            );
+            assert_eq!(merged, vec![failed.clone()]);
         }
         Ok(())
     }
@@ -723,8 +753,8 @@ mod tests {
             serde_json::to_string(&got)?,
             serde_json::to_string(&expected)?
         );
-        assert_eq!(got[0].status, ToolExecutionStatus::Committed);
-        assert_eq!(got[1].status, ToolExecutionStatus::Committed);
+        assert_eq!(got[0].status, ToolExecutionStatus::Running);
+        assert_eq!(got[1].status, ToolExecutionStatus::Running);
         assert_eq!(got[2].status, ToolExecutionStatus::Failed);
         Ok(())
     }

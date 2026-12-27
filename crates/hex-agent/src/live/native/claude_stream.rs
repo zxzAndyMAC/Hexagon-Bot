@@ -80,7 +80,12 @@ impl<H: NativeHost> Run<'_, H> {
             Some(
                 "mcp__ade__hex_session_rotate"
                 | "mcp__ade__hex_session_policy_set"
-                | "mcp__ade__ask_question",
+                | "mcp__ade__ask_question"
+                | "mcp__ade__group_list_members"
+                | "mcp__ade__group_list_tasks"
+                | "mcp__ade__group_create_task"
+                | "mcp__ade__group_delegate_bot"
+                | "mcp__ade__group_update_task",
             ) if self.binding().ade.is_some() => Some(Risk::ReadOnlyProbe),
             Some(tool) if tool.starts_with("mcp__ade__") && self.binding().ade.is_some() => {
                 Some(Risk::ExternalSideEffect)
@@ -109,7 +114,8 @@ impl<H: NativeHost> Run<'_, H> {
         .await
     }
 
-    pub(super) async fn claude_turn(&mut self, prompt: &str) -> Result<()> {
+    pub(super) async fn claude_turn(&mut self, turn: &NativeTurn) -> Result<()> {
+        let prompt = turn.prompt.as_str();
         let text = if self.turn == 1
             && self.id.is_empty()
             && let Some(payload) = &self.prompt_payload
@@ -120,9 +126,11 @@ impl<H: NativeHost> Run<'_, H> {
         } else {
             prompt.to_owned()
         };
+        let mut content = json!([{"type":"text","text":text}]);
+        turn.append_images(&mut content, NativeProtocol::ClaudeStream, true)?;
         self.send(json!({
             "type":"user","parent_tool_use_id":null,
-            "message":{"role":"user","content":[{"type":"text","text":text}]}
+            "message":{"role":"user","content":content}
         }))
         .await?;
         let mut separate = false;

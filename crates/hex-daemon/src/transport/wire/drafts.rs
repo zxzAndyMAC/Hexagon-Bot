@@ -92,12 +92,18 @@ fn revision(
     db: &Connection,
     sid: &SessionId,
     base: Option<SafeU64>,
+    caller: &str,
 ) -> Result<(SafeU64, Option<A>)> {
-    let Some(row) = db.query_row("SELECT revision,text,stashed_text,writer_window_id,updated_at_ms FROM session_drafts WHERE session_id=?",[sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()? else {
+    let Some(row) = db.query_row(
+        "SELECT revision,text,stashed_text,writer_window_id,updated_at_ms,attachments_json FROM session_drafts WHERE session_id=?",
+        [sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?))
+    ).optional()? else {
         return Ok((SafeU64::ZERO, None));
     };
+    let retired = row.1.is_empty() && row.2.is_none() && row.3.is_empty() && row.5 == "[]";
+    let same_window = !caller.is_empty() && caller == row.3;
     let server_revision = safe(row.0 as u64)?;
-    let conflict = if base.is_some_and(|r| r != server_revision) {
+    let conflict = if !retired && !same_window && base.is_some_and(|r| r != server_revision) {
         Some(A::SessionDraftConflict {
             conflict: DraftConflict {
                 session_id: sid.clone(),
@@ -145,10 +151,11 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     // The transaction rechecks the revision in case a send retired the draft.
     let _save = k.store.p2.draft_saves.lock().map_err(|_| Error::Stopped)?;
     // Anti-oracle guard BEFORE consuming any new attachment_tokens.
+    let caller = writer_window_id.clone();
     let (sid_check, ret_check) = (session_id.clone(), retained.clone());
     if let Some(conflict) = k.store.db.call(move |db| {
         let _ = SessionSummary::get(db, &sid_check)?;
-        if let (_, Some(c)) = revision(db, &sid_check, base_revision)? {
+        if let (_, Some(c)) = revision(db, &sid_check, base_revision, &caller)? {
             return Ok(Some(c));
         }
         let cur = load_assets(db, &sid_check)?;
@@ -186,7 +193,7 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let ts = now()?;
     let saved = k.store.db.write(move |db| {
         let _ = SessionSummary::get(db, &session_id)?;
-        let (current, conflict) = revision(db,&session_id,base_revision)?;
+        let (current, conflict) = revision(db,&session_id,base_revision,&writer_window_id)?;
         if let Some(c)=conflict {return Ok(c);}
         let revision=current.checked_add(1).ok_or(Error::Exhausted)?;
         let prev = load_assets(db, &session_id)?;

@@ -272,7 +272,7 @@ fn reconcile_exit_cmd(
             )
             .optional()?
             .ok_or(Error::Rpc(ErrorCode::NotFound))?;
-        if l.state != CliInteropLeaseState::CliPtyOwner {
+        if l.state == CliInteropLeaseState::QuiescingForCli {
             return Err(Error::Rpc(ErrorCode::Conflict));
         }
         let sc = SessionSummary::get(db, &sl)?
@@ -287,6 +287,16 @@ fn reconcile_exit_cmd(
             turns::approval::effective_session_permission(db, &sl)?,
         ))
     })?;
+    if lease.state == CliInteropLeaseState::StructuredActive {
+        let summary = lease
+            .last_reconcile
+            .clone()
+            .ok_or(Error::Rpc(ErrorCode::Conflict))?;
+        return Ok(A::CliPtyExitReconciled {
+            lease: Box::new(lease),
+            summary,
+        });
+    }
     let pty_id = lease.pty_session_id.as_ref().ok_or(Error::Invalid)?;
     let grace = if natural_exit { 1_500 } else { 150 };
     let (cleanup, raw_tail) = k.wait_and_take_cli_pty_tail(s, pty_id, grace)?;
@@ -297,7 +307,10 @@ fn reconcile_exit_cmd(
     if !fsm.exited(&ticket, cleanup == ProcessCleanupStatus::Confirmed) {
         return Err(Error::OutcomeUnknown);
     }
-    set_state(k, &lid, "reconciling_on_exit")?;
+    if lease.state == CliInteropLeaseState::CliPtyOwner {
+        let id = lid.to_string();
+        k.store.db.write(move |db|require(db.execute("UPDATE cli_interop_leases SET state='reconciling_on_exit' WHERE lease_id=? AND state='cli_pty_owner'",[id])?==1))?;
+    }
     let (root, home, cache) = (
         k.directory(&scope)?,
         k.home()?,
@@ -336,18 +349,29 @@ fn reconcile_exit_cmd(
                 k.distill_cli_tail_via_utility(&out.distillation, out.detected_turns);
         }
     }
-    let (write_delta, snap) = (out.plan.route != ExitRoute::InvalidateProbe, lease.clone());
+    let write_delta = !natural_exit
+        || out.plan.route != ExitRoute::InvalidateProbe
+        || !out.distillation.diff_stat.trim().is_empty()
+        || !out.distillation.pty_tail.trim().is_empty();
+    if write_delta && sum.goal.is_none() {
+        sum.goal = Some(format!(
+            "Returned from {} CLI. {} new turns detected.",
+            out.backend_kind, out.detected_turns
+        ));
+    }
+    let snap = lease.clone();
     let committed = k.store.db.write(move |db| {
         if write_delta {
             Kernel::commit_cli_interop_delta(db, &snap, &mut sum)?;
         }
-        let q = "UPDATE cli_interop_leases SET state='structured_active',reconcile_summary_json=?2,reconciled_at_ms=?3 WHERE lease_id=?1";
-        db.execute(q, params![snap.lease_id.as_str(), json(&sum)?, rec_at.get() as i64])?;
+        let q = "UPDATE cli_interop_leases SET state='structured_active',reconcile_summary_json=?2,reconciled_at_ms=?3 WHERE lease_id=?1 AND state='reconciling_on_exit'";
+        require(db.execute(q, params![snap.lease_id.as_str(), json(&sum)?, rec_at.get() as i64])?==1)?;
         Ok(sum)
     })?;
     if !fsm.settle(&ticket, out.facts, true) {
         return Err(Error::Denied);
     }
+    k.resources.terminals.release_cli(pty_id);
     lease.state = CliInteropLeaseState::StructuredActive;
     lease.reconciled_at_ms = Some(rec_at);
     lease.last_reconcile = Some(committed.clone());

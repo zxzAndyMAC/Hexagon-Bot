@@ -1197,6 +1197,27 @@ impl Terminal {
         {
             env_map.insert("HOME".to_owned(), hs.to_owned());
         }
+        let parent = program
+            .parent()
+            .filter(|dir| dir.is_absolute())
+            .ok_or(Error::Denied)?;
+        let path = env_map.get("PATH").ok_or(Error::Denied)?;
+        let path = std::env::join_paths(
+            std::iter::once(parent.to_owned()).chain(std::env::split_paths(path)),
+        )
+        .map_err(|_| Error::Denied)?;
+        env_map.insert(
+            "PATH".into(),
+            path.into_string().map_err(|_| Error::Denied)?,
+        );
+        // Darwin script allocates a controlling terminal and passes the argv vector to exec.
+        #[cfg(target_os = "macos")]
+        let mut cmd = {
+            let mut cmd = Command::new("/usr/bin/script");
+            cmd.args(["-q", "/dev/null"]).arg(program);
+            cmd
+        };
+        #[cfg(not(target_os = "macos"))]
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
@@ -1375,6 +1396,7 @@ impl Terminal {
             self.saved = Instant::now();
         }
         let mut commands = vec![];
+        // Decoder records only non-probe offsets for the wire, never for scrollback.
         for e in frame.events {
             match e {
                 Event::Probe
@@ -1396,7 +1418,9 @@ impl Terminal {
                     self.probe = Some(Instant::now());
                     self.input()?.send(b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\")?;
                 }
-                Event::Status(_) if self.writer.is_none() => commands.push(e),
+                Event::Status(_) if self.writer.is_none() => {
+                    commands.push(e);
+                }
                 Event::Status(s) => {
                     if s.state == "clear" {
                         self.statuses.remove(&s.id);
@@ -1404,9 +1428,14 @@ impl Terminal {
                         self.statuses.insert(s.id.clone(), s);
                     }
                 }
-                Event::Finished(_) => commands.push(e),
+                Event::Finished(_) => {
+                    commands.push(e);
+                }
                 _ => {}
             }
+        }
+        if self.writer.is_none() && commands.len() != self.decoder.offsets.len() {
+            return Err(Error::Invalid);
         }
         frame.events = commands;
         Ok(Some(frame))

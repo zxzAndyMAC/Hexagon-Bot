@@ -199,13 +199,7 @@ impl<H: NativeHost> Run<'_, H> {
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
             "approvalPolicy":approval(self.binding()),"sandboxPolicy":self.binding().codex_sandbox()
         });
-        if let Some(extra) = self
-            .prompt_payload
-            .as_ref()
-            .and_then(|p| p.codex_additional_context_json())
-        {
-            params["additionalContext"] = extra;
-        }
+        turn.append_images(&mut params["input"], NativeProtocol::CodexAppServer, true)?;
         let rpc = self.request("turn/start", params).await?;
         let result = self.response(rpc).await?;
         let active = identifier(&result["turn"]["id"])?;

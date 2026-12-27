@@ -118,6 +118,7 @@ enum AcpCall {
 }
 
 pub(super) struct PersistentAcp {
+    pub(super) image: bool,
     wire: Acp,
     used_calls: HashMap<String, AcpCall>,
     prompt: Value,
@@ -182,6 +183,7 @@ impl<H: NativeHost> Run<'_, H> {
         }
         self.send(frame(init)?).await?;
         let result = self.handshake_response(1).await?;
+        let image = result["result"]["agentCapabilities"]["promptCapabilities"]["image"] == true;
         let supports_meta_append =
             result["result"]["agentCapabilities"]["_meta"]["antigravity"]["systemPrompt"]["append"]
                 .as_bool()
@@ -262,6 +264,7 @@ impl<H: NativeHost> Run<'_, H> {
             return Err(Denied);
         }
         Ok(PersistentAcp {
+            image,
             wire,
             used_calls: HashMap::new(),
             prompt: frame(next.ok_or(Denied)?)?,
@@ -423,6 +426,11 @@ impl<H: NativeHost> Run<'_, H> {
             turn.prompt.clone()
         };
         prompt["params"]["prompt"][0]["text"] = json!(text);
+        turn.append_images(
+            &mut prompt["params"]["prompt"],
+            self.binding().protocol,
+            state.image,
+        )?;
         self.send(prompt).await?;
         let mut harness = crate::harness::Harness::default();
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;

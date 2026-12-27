@@ -106,7 +106,9 @@ pub(super) fn finish(
         // A rejected proposal alone is not evidence of any completed action.
         return Err(Error::Denied);
     }
-    let next = if blank {
+    let session = SessionSummary::get(db, &a.session_id)?;
+    let coordinated = group_tasks::coordinator::group(db, &session)?.is_some();
+    let next = if blank || coordinated {
         None
     } else {
         // Relay uses the verified original suffix, independent of the storage budget.
@@ -176,6 +178,9 @@ pub(super) fn finish(
             0.0
         },
     })?;
+    if coordinated {
+        CoordinatorWaveState::finish(db, &a.session_id, t, &text.text, false)?;
+    }
     if let Some((to, text)) = next {
         lane.relay(db, &mut s, to, text, providers)?;
     }

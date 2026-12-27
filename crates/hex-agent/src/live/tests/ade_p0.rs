@@ -1486,3 +1486,123 @@ recv unused
     }
     Ok(())
 }
+
+async fn image_exchange(engine: NativeProtocol, supported: bool, crash: bool) -> Check {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let png: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 18, 22, 241, 77, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 65,
+        48, 250, 63, 3, 0, 62, 213, 5, 251, 168, 46, 47, 77, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+        96, 130,
+    ];
+    let jpg: &[u8] = &[255, 216, 255, 224, 0, 255, 217];
+    for (data, ext) in [(png, "png"), (jpg, "jpg")] {
+        let p = root.join(format!("{}.{ext}", c::sha256(data)));
+        fs::write(&p, data)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o400))?;
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+    let result = async {
+        let mode = Permission::WorkspaceAuto;
+        let mut body = script(engine, mode, false);
+        if supported {
+            body = body.replace(
+                "\"loadSession\":true",
+                "\"loadSession\":true,\"promptCapabilities\":{\"image\":true}",
+            );
+        }
+        let (recv, check) = match engine {
+            CodexAppServer => (
+                "recv turn/start",
+                r#"case "$row" in *additionalContext*) exit 81;; *'"type":"localImage"'*) ;; *) exit 82;; esac
+case "$row" in *.png*jpg*) ;; *) exit 83;; esac"#,
+            ),
+            ClaudeStream => (
+                r#"recv '"type":"user"'"#,
+                r#"case "$row" in *'"media_type":"image/png"'*'"media_type":"image/jpeg"'*) ;; *) exit 84;; esac"#,
+            ),
+            _ => (
+                "recv session/prompt",
+                r#"case "$row" in *'"mimeType":"image/png"'*'"mimeType":"image/jpeg"'*) ;; *) exit 85;; esac"#,
+            ),
+        };
+        // Use the fixture's existing sandboxed PID file to count received prompts.
+        body = body.replace(recv, &format!("{recv}\necho $$ >> \"$HOME/pid\"\n{check}"));
+        if engine != CodexAppServer {
+            body = body.replace(check, &format!("{check}\ncase \"$row\" in *iVBOR*'/9j/'*) ;; *) exit 86;; esac"));
+        }
+        if crash {
+            body = body.replace("    effect\n", "    effect\n    exit 31\n");
+        }
+        let (install, host) = fixture(engine, mode, Response::Auto, &body)?;
+        let (mut request, mut done) = turn(engine == CodexAppServer)?;
+        request.attach_image(&root, "image/png", png)?;
+        request.attach_image(&root, "image/jpeg", jpg)?;
+        assert!(request.attach_image(&root, "image/jpeg", png).is_err());
+        let (tx, rx) = native_mailbox();
+        tx.try_send(request).map_err(|_| Denied)?;
+        drop(tx);
+        let cancel = TurnCancel::default();
+        let status = install.serve(&host, None, rx, cancel.clone()).await;
+        clean(&cancel).map_err(|_| Unavailable)?;
+        let dispatch = host.binding.private_home.join("pid");
+        if supported {
+            let pids = fs::read_to_string(dispatch)?;
+            assert_eq!(pids.lines().count(), 1);
+            assert!(pids.trim().parse::<u32>()? > 0);
+        } else {
+            assert!(!dispatch.exists());
+        }
+        if crash {
+            assert_eq!(status, Err(AgentError::UnknownWrite));
+            assert!(host.unresolved.load(Ordering::Acquire));
+            assert_eq!(fs::read(host.binding.root.join("approved"))?, b"ok\n");
+        } else if supported {
+            assert_eq!(status, Ok(()), "protocol {}", engine as u8);
+            assert_eq!(done.try_recv()?.text, "sourceOK [REDACTED] done");
+        } else {
+            assert_eq!(status, Err(AgentError::UnsupportedAttachment));
+            assert!(!host.unresolved.load(Ordering::Acquire));
+            assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+            assert!(done.try_recv().is_err());
+            assert!(!host.binding.root.join("approved").exists());
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    result
+}
+
+#[tokio::test]
+async fn v42_images_cross_supported_stdio() -> Check {
+    for engine in ENGINES {
+        image_exchange(engine, true, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_missing_capability_refuses_before_dispatch() -> Check {
+    for engine in [GeminiAcp, AgyAcp] {
+        image_exchange(engine, false, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_text_does_not_require_image_capability() -> Check {
+    for engine in [GeminiAcp, AgyAcp] {
+        let mode = Permission::WorkspaceAuto;
+        let (installation, host) =
+            fixture(engine, mode, Response::Auto, &script(engine, mode, false))?;
+        let replies = exchange(installation, &host, None, 1).await?;
+        assert_eq!(replies[0].text, "sourceOK [REDACTED] done");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_lost_reply_after_dispatch_preserves_unknown_write() -> Check {
+    image_exchange(GeminiAcp, true, true).await
+}

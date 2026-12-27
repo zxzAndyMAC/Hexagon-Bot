@@ -14,10 +14,22 @@ fn check_plan_route_match(plan: &native::NativePlan, route: &Arc<providers::Rout
 }
 
 pub(super) struct StagedImages {
-    dir: tempfile::TempDir,
+    pub(super) dir: tempfile::TempDir,
     digests: Vec<core::ContentDigest>,
 }
 
+impl Drop for StagedImages {
+    fn drop(&mut self) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if let Ok(file) = std::fs::File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+            .open(self.dir.path())
+        {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o700));
+        }
+    }
+}
 impl Host {
     // Called by the synchronous worker before entering the agent's async runtime.
     pub(super) fn stage_images(&mut self) -> Result<()> {
@@ -32,7 +44,7 @@ impl Host {
             .items
             .iter()
             .filter_map(|item| match item {
-                agent::Attachment::Image { bytes, .. } => Some(bytes),
+                agent::Attachment::Image { bytes, mime } => Some((bytes, mime)),
                 _ => None,
             })
             .peekable();
@@ -44,7 +56,12 @@ impl Host {
             .permissions(Permissions::from_mode(0o700))
             .tempdir()?;
         let mut digests = Vec::new();
-        for bytes in images {
+        for (bytes, mime) in images {
+            let ext = match mime.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                _ => return Err(Error::Invalid),
+            };
             let chunks = bytes.chunks(MAX_MEDIA_CHUNK_BYTES as usize);
             let mut hash = core::Sha256::new();
             for part in chunks.clone() {
@@ -58,7 +75,7 @@ impl Host {
                     .create_new(true)
                     .custom_flags(nix::libc::O_NOFOLLOW)
                     .mode(0o400)
-                    .open(dir.path().join(format!("{digest}.png")))?;
+                    .open(dir.path().join(format!("{digest}.{ext}")))?;
                 for part in chunks {
                     require(!self.token.is_cancelled())?;
                     file.write_all(part)?;
@@ -66,6 +83,7 @@ impl Host {
             }
             digests.push(digest);
         }
+        std::fs::set_permissions(dir.path(), Permissions::from_mode(0o500))?;
         self.images = Some(StagedImages { dir, digests });
         Ok(())
     }

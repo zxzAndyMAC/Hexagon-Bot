@@ -6,6 +6,8 @@ use hex_core::group_tasks::{
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashMap;
 
+pub(super) mod coordinator;
+pub(super) mod coordinator_prompt;
 mod mutations;
 pub(super) use mutations::command;
 
@@ -922,4 +924,224 @@ pub(super) fn answer(db: &Connection, c: C, caller: Option<&w3_work::files::Root
     Ok(A::QuestionBubbleUpdated {
         bubble: Box::new(bubble),
     })
+}
+
+// Only the daemon writes these rows. A job and the state that consumes it commit together.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct PendingDelegation {
+    pub bot: BotId,
+    pub bot_rev: SafeU64,
+    pub task: GroupTaskId,
+    pub instruction: String,
+    pub turn: Option<TurnId>,
+    pub result: Option<String>,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct CoordinatorWaveState {
+    pub session: SessionId,
+    pub group: GroupId,
+    pub lead: BotId,
+    pub generation: Option<String>,
+    pub wave_id: TurnId,
+    pub lead_turn: TurnId,
+    pub source: Option<TurnSummary>,
+    pub round: u8,
+    pub delegated: u8,
+    pub batch: Vec<PendingDelegation>,
+    pub job: Option<String>,
+    pub halted: bool,
+}
+record!(CoordinatorWaveState, SessionId, session);
+const MAX_PARALLEL_SPECIALISTS: usize = 4;
+impl CoordinatorWaveState {
+    fn new(b: &crate::mcp::ade_server::GroupCoordBinding) -> Self {
+        Self {
+            session: b.session.clone(),
+            group: b.group.clone(),
+            lead: b.lead.clone(),
+            generation: b.root.as_ref().map(|r| r.0.clone()),
+            wave_id: b.turn.clone(),
+            lead_turn: b.turn.clone(),
+            source: None,
+            round: 0,
+            delegated: 0,
+            batch: vec![],
+            job: None,
+            halted: false,
+        }
+    }
+    fn within_budget(&self, hops: u8) -> bool {
+        !self.halted
+            && self.batch.len() < MAX_PARALLEL_SPECIALISTS
+            && self.delegated < 16
+            && self.round < hops.saturating_mul(2).clamp(2, 8)
+    }
+    pub(super) fn targets(&self) -> Vec<BotId> {
+        if self.batch.iter().all(|p| p.result.is_some()) {
+            vec![self.lead.clone()]
+        } else {
+            self.batch.iter().map(|p| p.bot.clone()).collect()
+        }
+    }
+    pub(super) fn owns(&self, turn: &TurnId) -> bool {
+        &self.lead_turn == turn || self.batch.iter().any(|p| p.turn.as_ref() == Some(turn))
+    }
+    fn enqueue(&mut self, db: &Connection, kind: &str) -> Result<()> {
+        use turns::outbox::{self, EnqueueJob, OutboxLane};
+        let key = format!(
+            "coord-{kind}:{}:{}:{}",
+            self.session, self.wave_id, self.round
+        );
+        self.job = Some(
+            outbox::enqueue(
+                db,
+                EnqueueJob {
+                    lane: OutboxLane::InteractiveTurn,
+                    session_id: Some(self.session.as_str()),
+                    dedupe_key: Some(&key),
+                    payload_json: "{}",
+                    priority: 1,
+                    max_attempts: None,
+                    now_ms: now()?.get(),
+                },
+            )
+            .map_err(|_| Error::Stopped)?,
+        );
+        self.save(db)
+    }
+    pub(super) fn finish(
+        db: &Connection,
+        sid: &SessionId,
+        t: &TurnSummary,
+        result: &str,
+        failed: bool,
+    ) -> Result<()> {
+        let Some(mut w) = Self::find(db, sid)? else {
+            return Ok(());
+        };
+        if w.job.is_some() {
+            return Ok(());
+        }
+        if w.lead_turn == t.turn_id && w.lead == t.bot_id {
+            if w.halted || w.batch.is_empty() {
+                return Self::remove(db, sid);
+            }
+            // A durable delegation was authorized before the interrupted response.
+            // Only explicit cancellation or an unresolved effect fences its delivery.
+            w.source = Some(t.clone());
+            return w.enqueue(db, "dispatch");
+        }
+        let Some(p) = w.batch.iter_mut().find(|p| {
+            p.turn.as_ref() == Some(&t.turn_id) && p.bot == t.bot_id && p.result.is_none()
+        }) else {
+            return Ok(());
+        };
+        let mut body = coordinator_prompt::clean(result, 720);
+        if failed || body.is_empty() {
+            body = if failed {
+                "Specialist turn failed."
+            } else {
+                "Specialist turn completed."
+            }
+            .into();
+        }
+        if let Ok(task) = load_task(db, &p.task)
+            && task.session_id.as_ref() == Some(sid)
+            && task.group_id == w.group
+            && task.linked_turn_id.as_ref() == Some(&t.turn_id)
+            && let Some(bot) = Bot::find(db, &p.bot)?
+            && core_tasks::check_comment_quota(task.comment_count as usize).is_ok()
+        {
+            if core_tasks::validate_comment_body(&body, &hex_core::SecretRedactor::new()).is_err() {
+                body = "Result withheld by privacy policy.".into();
+            }
+            mutations::comment(db, &p.task, body.clone(), &bot)?;
+        }
+        p.result = Some(body);
+        if w.batch.iter().all(|p| p.result.is_some()) {
+            w.round += 1;
+            w.enqueue(db, "wake")
+        } else {
+            w.save(db)
+        }
+    }
+    pub(super) fn cancel(db: &Connection, sid: &SessionId) -> Result<()> {
+        turns::outbox::cancel_session_jobs(db, sid.as_str(), now()?.get())
+            .map_err(|_| Error::Stopped)?;
+        Self::remove(db, sid)
+    }
+}
+
+pub(super) fn link(db: &Connection, id: &GroupTaskId, turn: &TurnId, lead: &BotId) -> Result<()> {
+    let task = load_task(db, id)?;
+    mutations::apply(
+        db,
+        C::UpdateGroupTask {
+            task_id: id.clone(),
+            expected_rev: task.rev,
+            title: None,
+            done_means: None,
+            status: Some(GroupTaskStatus::InProgress),
+            priority: None,
+            owner_bot_id: None,
+            linked_turn_id: Some(OptionalStringPatch::Set {
+                value: turn.to_string(),
+            }),
+            linked_rel_paths: None,
+            force_reason: None,
+            host_approval_receipt_id: None,
+        },
+        &hex_core::PrivacyShield::absent(),
+        Some(&Bot::get(db, lead)?),
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod coordination_limits {
+    use super::*;
+    #[test]
+    fn v42_seeded_budget_boundaries_do_not_wrap() {
+        let mut wave = CoordinatorWaveState {
+            session: "s".into(),
+            group: "g".into(),
+            lead: "l".into(),
+            generation: None,
+            wave_id: "w".into(),
+            lead_turn: "t".into(),
+            source: None,
+            round: 0,
+            delegated: 0,
+            batch: vec![],
+            job: None,
+            halted: false,
+        };
+        let mut seed = 0x42_0016_u32;
+        for _ in 0..4096 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let hops = (seed >> 16) as u8;
+            let slots = (seed as usize >> 8) % 6;
+            wave.batch.resize_with(slots, || PendingDelegation {
+                bot: "b".into(),
+                bot_rev: SafeU64::ZERO,
+                task: "j".into(),
+                instruction: "test".into(),
+                turn: None,
+                result: None,
+            });
+            wave.delegated = (seed % 20) as u8;
+            wave.round = ((seed >> 5) % 10) as u8;
+            wave.halted = seed >> 28 == 0;
+            let rounds = match hops {
+                0 | 1 => 2,
+                2 => 4,
+                3 => 6,
+                _ => 8,
+            };
+            assert_eq!(
+                wave.within_budget(hops),
+                !wave.halted && slots <= 3 && wave.delegated <= 15 && wave.round < rounds
+            );
+        }
+    }
 }

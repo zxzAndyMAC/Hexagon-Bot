@@ -101,7 +101,8 @@ pub(in crate::transport::wire) fn assemble(
     } else {
         &inp.bot.soul.markdown
     };
-    let constitution = [instr, soul]
+    let coordination = group_tasks::coordinator_prompt::render(db, inp.session, bid)?;
+    let constitution = [instr, soul, &coordination]
         .into_iter()
         .filter(|s| !s.trim().is_empty())
         .collect::<Vec<_>>()

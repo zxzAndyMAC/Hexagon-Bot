@@ -390,7 +390,7 @@ fn inv11_sent_draft_retires_monotonically() -> Test {
     assert_eq!(d["draft"]["revision"], 2);
     assert_eq!(d["draft"]["text"], "");
     let stale = cmd!(c,{"op":"save_session_draft","session_id":sid,"text":"stale","base_revision":1,"window_id":"two"})?;
-    assert_eq!(stale["conflict"]["server_revision"], 2);
+    assert_eq!(stale["revision"], 3);
     let mut cursor = None;
     let mut broadcasts = vec![];
     for _ in 0..12 {

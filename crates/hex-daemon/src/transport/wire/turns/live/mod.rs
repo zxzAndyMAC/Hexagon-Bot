@@ -215,15 +215,40 @@ impl Workers {
             if active.preserve_terminal(db)? {
                 return Ok(None);
             }
+            let mut siblings = Vec::new();
+            if let Some(w) = CoordinatorWaveState::find(db, &session_id)?
+                && w.owns(&turn_id)
+            {
+                CoordinatorWaveState::cancel(db, &session_id)?;
+                for p in w.batch {
+                    if let Some(id) = p.turn
+                        && id != turn_id
+                        && let Some(mut a) = Active::find(db, &id)?
+                        && a.session_id == session_id
+                        && a.summary.state != TurnState::PausedUnknownSideEffect
+                        && !a.preserve_terminal(db)?
+                    {
+                        a.cancelled(db)?;
+                        siblings.push(id);
+                    }
+                }
+            }
             active.cancelled(db)?;
-            Ok(Some(A::TurnCancelAck {
-                session_id,
-                turn_id,
-                cleanup: ProcessCleanupStatus::Unknown,
-            }))
+            Ok(Some((
+                siblings,
+                A::TurnCancelAck {
+                    session_id,
+                    turn_id,
+                    cleanup: ProcessCleanupStatus::Unknown,
+                },
+            )))
         })?;
         rt.changes.notify();
-        ack.ok_or(Error::OutcomeUnknown)
+        let (siblings, ack) = ack.ok_or(Error::OutcomeUnknown)?;
+        for id in siblings {
+            self.cancels.signal_cancel(session, &id);
+        }
+        Ok(ack)
     }
     pub(super) fn start(&mut self, rt: Runtime, lane: Lane, relay: Relay) {
         let id = lane.active.turn_id.clone();
@@ -313,6 +338,9 @@ impl Workers {
                 }
             }
             cancels.remove(&done_id);
+            if let Some(tx) = relay.upgrade() {
+                let _ = tx.try_send(Job::DrainOutbox);
+            }
         });
         match result {
             Ok(handle) => {
@@ -334,7 +362,7 @@ impl Workers {
     }
 }
 impl Runtime {
-    fn fail(&self, lane: Lane, code: ErrorCode) {
+    pub(super) fn fail(&self, lane: Lane, code: ErrorCode) {
         self.fail_with_message(lane, code, None);
     }
     fn fail_with_message(&self, mut lane: Lane, code: ErrorCode, custom_message: Option<String>) {
@@ -2240,6 +2268,16 @@ impl Host {
                     regular,
                     self.work_root.is_some(),
                 );
+                let group = regular
+                    && crate::mcp::ade_server::GroupCoordBinding::capture(
+                        &self.rt.store,
+                        &self.lane.active.session_id,
+                        &self.lane.active.summary.bot_id,
+                    )?
+                    .is_some();
+                if group {
+                    driver.tools.extend(tools::schema::group_tools());
+                }
                 let mcp_lazy = regular
                     && self
                         .rt
@@ -2250,7 +2288,7 @@ impl Host {
                     driver.tools.extend(crate::mcp::exposure::lazy_meta_tools());
                 }
                 let full_decl = context::declarations(&driver)?;
-                declarations = if self.work_root.is_some() || mcp_lazy {
+                declarations = if self.work_root.is_some() || mcp_lazy || group {
                     let base = context::declarations(&direct(&route, self.max_tokens()?, regular))?;
                     extra_tool_bytes = full_decl.saturating_sub(base) as usize * 4;
                     base
@@ -2446,7 +2484,21 @@ impl Host {
             return Ok(());
         };
         let sid = self.lane.active.session_id.clone();
+        // A host-mediated, read-only specialist without MCP cannot write the
+        // worktree. The pinned bot revision is checked again at tool admission.
+        let direct = !native && !self.mcp_lazy;
+        let turn = self.lane.active.turn_id.clone();
         let (mode, workspace_scope_id) = self.rt.store.db.call(move |db| {
+            if direct
+                && let Some(wave) = CoordinatorWaveState::find(db, &sid)?
+                && let Some(peer) = wave.batch.iter().find(|p| p.turn.as_ref() == Some(&turn))
+            {
+                let bot = Bot::get(db, &peer.bot)?;
+                require(peer.bot_rev == bot.soul.soul_rev)?;
+                if bot.tool_permissions == ToolPermissionProfile::ReadOnly {
+                    return Ok((core::SessionPermissionMode::ReadOnlyPlan, None));
+                }
+            }
             let mode = approval::effective_session_permission(db, &sid)?;
             if mode == core::SessionPermissionMode::ReadOnlyPlan {
                 return Ok((mode, None));
@@ -2635,6 +2687,20 @@ impl Host {
             .providers
             .route(&self.lane.active.summary.backend_id)
             .ok_or(Error::Denied)?;
+        if native
+            && !route
+                .live_probe()
+                .is_some_and(|v| v.direct() && !v.report.legacy_codex)
+            && self.lane.draft.is_none()
+            && self.lane.utility.is_none()
+        {
+            let sid = self.lane.active.session_id.clone();
+            if self.rt.store.db.call(move |db| {
+                Ok(group_tasks::coordinator::group(db, &SessionSummary::get(db, &sid)?)?.is_some())
+            })? {
+                return Err(Error::Rpc(ErrorCode::Unsupported));
+            }
+        }
         if let Some(proof) = route.live_probe()
             && self.lane.resources.root.is_none()
             && !proof.direct()
@@ -3001,7 +3067,9 @@ pub(super) fn emitted_tool_receipts_for_turn(
     let mut out: Vec<ToolReceiptSummary> = Vec::new();
     for receipt in events.into_iter().rev() {
         if let Some(slot) = out.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            *slot = receipt;
+            if !terminal_receipt(slot) {
+                *slot = receipt;
+            }
         } else {
             out.push(receipt);
         }
@@ -3019,6 +3087,11 @@ pub(super) fn merge_emitted_and_settled(
     merge_receipts(emitted, settled, lane_receipt, MAX_TERMINAL_RECEIPTS)
 }
 
+fn terminal_receipt(r: &ToolReceiptSummary) -> bool {
+    r.status == ToolExecutionStatus::Failed
+        || r.status == ToolExecutionStatus::Committed
+        || r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
+}
 fn merge_receipts(
     emitted: Vec<ToolReceiptSummary>,
     settled: Vec<ToolReceiptSummary>,
@@ -3029,32 +3102,14 @@ fn merge_receipts(
         settled.iter().map(|r| r.call_id.clone()).collect();
     let lane_call_id = lane_receipt.as_ref().map(|r| r.call_id.clone());
     let mut merged: Vec<ToolReceiptSummary> = Vec::with_capacity(emitted.len() + settled.len() + 1);
-    for receipt in emitted {
+    // Start with the engine events, then fill missing approvals and the lane.
+    for receipt in emitted.into_iter().chain(settled).chain(lane_receipt) {
         if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            *slot = receipt;
-        } else {
-            merged.push(receipt);
-        }
-    }
-    for receipt in settled {
-        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == receipt.call_id) {
-            // An approval row predates the engine's correlated completion.
-            if receipt.status != ToolExecutionStatus::Committed
-                || slot.tool_name != receipt.tool_name
-                || slot.status != ToolExecutionStatus::Committed
-                || slot.digest.as_ref().is_none_or(|d| d.as_str() != "settled")
-            {
+            if !terminal_receipt(slot) {
                 *slot = receipt;
             }
         } else {
             merged.push(receipt);
-        }
-    }
-    if let Some(lr) = lane_receipt {
-        if let Some(slot) = merged.iter_mut().find(|r| r.call_id == lr.call_id) {
-            *slot = lr;
-        } else {
-            merged.push(lr);
         }
     }
     while merged.len() > limit {

@@ -28,11 +28,14 @@ impl Providers {
         };
         self.vision_at(&route, now()?)
     }
-    pub(in crate::transport::wire::turns) fn vision_at(
+    pub(in crate::transport::wire) fn vision_at(
         &self,
         route: &Route,
         time: SafeU64,
     ) -> Result<bool> {
+        if route.is_tier2_direct_native_ready() {
+            return Ok(route.live_probe().is_some_and(|l| !l.report.legacy_codex));
+        }
         let evidence = self.evidence().ok_or(Error::Denied)?;
         let at = time.get();
         Ok(match &route.binding {
@@ -53,7 +56,79 @@ impl Providers {
     }
 }
 
+// Capabilities in a Codex model cache are evidence for that exact model only.
+fn codex_images(home: &std::path::Path, selected: Option<&str>) -> Option<bool> {
+    use nix::{
+        fcntl::{OFlag, open, openat},
+        sys::stat::Mode,
+    };
+    use std::io::Read;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW;
+    let dir = open(
+        &home.join(".codex"),
+        flags | OFlag::O_DIRECTORY,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(openat(&dir, "models_cache.json", flags, Mode::empty()).ok()?);
+    let m = file.metadata().ok()?;
+    if !m.is_file() || m.len() > 2 * 1024 * 1024 || m.len() == 0 {
+        return None;
+    }
+    let mut data = vec![];
+    file.take(m.len() + 1).read_to_end(&mut data).ok()?;
+    if data.len() as u64 != m.len() {
+        return None;
+    }
+    let cache: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let models = cache["models"].as_array()?;
+    let mut entries = models.iter().filter(|m| {
+        m["visibility"] != "hide"
+            && m["slug"].as_str().is_some_and(|id| {
+                selected.is_none_or(|s| s == id || (s == "default" && m["is_default"] == true))
+            })
+    });
+    let supports = |m: &serde_json::Value| {
+        m["input_modalities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "image"))
+    };
+    if selected.is_none() {
+        return Some(entries.any(supports));
+    }
+    Some(supports(entries.next()?) && entries.next().is_none())
+}
 impl Route {
+    pub(in crate::transport::wire) fn accepts_images(
+        self: &std::sync::Arc<Self>,
+        store: &Store,
+        home: &std::path::Path,
+        model: Option<&str>,
+    ) -> bool {
+        if !self.is_tier2_direct_native_ready() {
+            return true;
+        }
+        match self.native() {
+            Some(Agent::Codex) => codex_images(home, model) == Some(true),
+            Some(Agent::Claude) => model.is_none_or(|id| {
+                id == "default"
+                    || matches!(id, "sonnet" | "haiku" | "opus")
+                    || id.starts_with("claude-")
+            }),
+            Some(Agent::Gemini | Agent::Agy | Agent::OpenCode) => {
+                let Ok(proofs) = store.p2.acp_vision.lock() else {
+                    return false;
+                };
+                let proof = proofs.get(&self.id).filter(|(route, seen, _)| {
+                    route.ptr_eq(&std::sync::Arc::downgrade(self))
+                        && model.is_none_or(|m| m == seen)
+                });
+                // A first launch can negotiate capability but cannot send a prompt before the handshake.
+                proof.map_or(model.is_some(), |(_, _, supported)| *supported)
+            }
+            _ => false,
+        }
+    }
     pub(in crate::transport::wire) fn charge(
         &self,
         providers: &Providers,

@@ -237,7 +237,40 @@ impl Review {
     }
 }
 
+// Keep each argument distinct, with embedded control characters escaped on one line.
+fn facts(value: &impl serde::Serialize, lang: native::text::Language) -> Result<String> {
+    fn show(v: &serde_json::Value, lang: native::text::Language) -> String {
+        use serde_json::Value::*;
+        match v {
+            Null => "—".into(),
+            Bool(b) => lang.flag(*b).into(),
+            String(v) => format!(
+                "“{}”",
+                v.chars()
+                    .flat_map(char::escape_debug)
+                    .collect::<std::string::String>()
+            ),
+            Number(n) => n.to_string(),
+            Array(a) => a
+                .iter()
+                .map(|v| show(v, lang))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            Object(m) => m
+                .iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| format!("{}  {}", lang.fact_label(k), show(v, lang)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+    Ok(show(
+        &serde_json::to_value(value).map_err(|_| denied())?,
+        lang,
+    ))
+}
 async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
+    let lang = native::text::current();
     match c {
         C::ResolveToolApproval { .. } => tool(peer, c).await,
         C::SetSessionPermissionMode { .. } => session(peer, c).await,
@@ -248,12 +281,15 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
             host_approval_receipt_id: None,
         } if spec.enabled => {
             let (expected, location) = match &spec.scope {
-                UserHookScope::UserGlobal => ("global".into(), "all workspaces".to_owned()),
+                UserHookScope::UserGlobal => ("global".into(), lang.global_scope().to_owned()),
                 UserHookScope::Workspace { workspace_scope_id } => {
                     let workspace = scope(peer, workspace_scope_id).await?;
                     let label =
                         workspace_display_name(&workspace).unwrap_or(workspace_scope_id.as_str());
-                    (workspace_scope_id.to_string(), format!("workspace {label}"))
+                    (
+                        workspace_scope_id.to_string(),
+                        format!("{label} ({workspace_scope_id})"),
+                    )
                 }
             };
             Ok(Some(Review::new(
@@ -262,7 +298,7 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
                 expected,
                 digest(spec)?,
                 digest(&("UpsertUserHook", c))?,
-                format!("Enable this executable hook for {location}?\n{spec:?}"),
+                format!("{}\n{location}\n{}", lang.hook_action(), facts(spec, lang)?),
             )?))
         }
         C::ApproveWorkspaceHookConfig {
@@ -309,8 +345,12 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
                 resource,
                 digest(&("ApproveWorkspaceHookConfig", c))?,
                 format!(
-                    "Trust executable hooks in {workspace:?}?\n{rel_path}\ndev={} ino={}\nSHA-256 {expected_sha256}\n{hooks:?}",
-                    pin.dev, pin.ino
+                    "{}\n{}\n{rel_path}\ndev={} ino={}\nSHA-256 {expected_sha256}\n{}",
+                    lang.hook_action(),
+                    facts(&workspace, lang)?,
+                    pin.dev,
+                    pin.ino,
+                    facts(&hooks, lang)?
                 ),
             )?))
         }
@@ -351,8 +391,11 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
                 resource,
                 digest(&("ForceCloseGroupTask", c))?,
                 format!(
-                    "Override closing restrictions on {:?} in group {}?\n{c:?}",
-                    task.title, task.group_id
+                    "{}\n{} ({})\n{}",
+                    lang.force_close(),
+                    facts(&task.title, lang)?,
+                    task.group_id,
+                    facts(c, lang)?
                 ),
             )?))
         }
@@ -378,11 +421,10 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
                 resource,
                 digest(&("UpsertExternalMcpServer", input))?,
                 format!(
-                    "{}\n{workspace:?}\n{:?} {:?} {:?}",
-                    native::text::current().mcp_action(),
-                    input.display_name,
-                    input.endpoint_or_cmd,
-                    input.args
+                    "{}\n{}\n{}",
+                    lang.mcp_action(),
+                    facts(&workspace, lang)?,
+                    facts(input, lang)?
                 ),
             )?))
         }
@@ -431,9 +473,10 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
                 digest(&spec)?,
                 digest(&("ApproveWorkspaceMcpConfig", digest(&spec)?))?,
                 format!(
-                    "{}\n{workspace:?}\n{rel_path}\n{:?}\ndev={} ino={}\nSHA-256 {}",
-                    native::text::current().mcp_action(),
-                    pin.server_names,
+                    "{}\n{}\n{rel_path}\n{}\ndev={} ino={}\nSHA-256 {}",
+                    lang.mcp_action(),
+                    facts(&workspace, lang)?,
+                    facts(&pin.server_names, lang)?,
                     pin.dev,
                     pin.ino,
                     expected_sha256
@@ -636,9 +679,14 @@ async fn proposed_plan(peer: &Peer, c: &C) -> Result<Option<Review>> {
             transition_to_mode,
         ))?,
         format!(
-            "{}\nPlan: {:?} ({plan_id})\n{resource:?} → {target_mode:?}",
+            "{}\n{} ({plan_id})\n{}\n{} · {}\n{} → {}",
             lang.session_action(),
-            plan.title,
+            facts(&plan.title, lang)?,
+            facts(&s.workspace, lang)?,
+            s.session_id,
+            facts(&s.target, lang)?,
+            permission_mode_label(lang, s.permission_mode),
+            permission_mode_label(lang, *target_mode),
         ),
     )?))
 }
@@ -651,10 +699,43 @@ fn settings_review_details(
     if let Some(enable) = patch.launch_at_login {
         effects.push(lang.login((&lang.flag(enable),))?);
     }
-    let effect = effects.join("\n");
+    let old = serde_json::to_value(settings).map_err(|_| denied())?;
+    let changes = serde_json::to_value(patch).map_err(|_| denied())?;
+    for (key, next) in changes.as_object().ok_or_else(denied)? {
+        if key == "spend_guardrails" {
+            // Optional limits disappear from JSON when cleared. Show both sides explicitly.
+            let before = old[key].as_object().ok_or_else(denied)?;
+            let after = next.as_object().ok_or_else(denied)?;
+            effects.push(lang.fact_label(key));
+            for field in before
+                .keys()
+                .chain(after.keys().filter(|k| !before.contains_key(*k)))
+            {
+                let unit = if field.ends_with("_micro_usd") {
+                    " μUSD"
+                } else {
+                    ""
+                };
+                effects.push(format!(
+                    "{}{unit} ({field})  {} → {}",
+                    lang.fact_label(field),
+                    facts(&old[key][field], lang)?,
+                    facts(&next[field], lang)?
+                ));
+            }
+            continue;
+        }
+        effects.push(format!(
+            "{}  {} → {}",
+            lang.fact_label(key),
+            facts(&old[key], lang)?,
+            facts(next, lang)?
+        ));
+    }
     Ok(format!(
-        "{}\n{effect}\n{settings:?} → {patch:?}",
-        lang.settings_action()
+        "{}\n{}",
+        lang.settings_action(),
+        effects.join("\n")
     ))
 }
 
@@ -706,7 +787,7 @@ async fn mcp(peer: &Peer, c: &C) -> Result<Option<Review>> {
     let lang = native::text::current();
     let mut details = String::new();
     if let Some(id) = workspace_scope_id {
-        details = format!("{:?}", scope(peer, id).await?);
+        details = facts(&scope(peer, id).await?, lang)?;
     }
     let spec = (
         name,
@@ -728,8 +809,14 @@ async fn mcp(peer: &Peer, c: &C) -> Result<Option<Review>> {
         resource,
         digest(&("AddMcpServer", &spec))?,
         format!(
-            "{}\n{details}\n{name:?} {transport:?}\nworkspace_scope_id={workspace_scope_id:?} shared_across_sessions={shared_across_sessions}\nidle_timeout_ms={idle_timeout_ms:?} max_rss_bytes={max_rss_bytes:?}\nsecret_refs={secret_refs:?}",
-            lang.mcp_action()
+            "{}\n{details}\n{}\n{}\n{}",
+            lang.mcp_action(),
+            facts(name, lang)?,
+            facts(transport, lang)?,
+            facts(
+                &serde_json::json!({"workspace_scope_id":workspace_scope_id,"shared_across_sessions":shared_across_sessions,"idle_timeout_ms":idle_timeout_ms,"max_rss_bytes":max_rss_bytes,"secret_refs":secret_refs}),
+                lang
+            )?
         ),
     )?))
 }
@@ -753,7 +840,7 @@ async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
         SkillScope::Workspace {
             workspace_scope_id: id,
         } => {
-            details = format!("{:?}", scope(peer, id).await?);
+            details = facts(&scope(peer, id).await?, lang)?;
             format!("workspace:{id}")
         }
         SkillScope::Bot { bot_id } => {
@@ -767,7 +854,7 @@ async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
             else {
                 return Err(denied());
             };
-            details = format!("{:?}", bot.display_name);
+            details = facts(&bot.display_name, lang)?;
             format!("bot:{bot_id}")
         }
     };
@@ -778,13 +865,13 @@ async fn skill(peer: &Peer, c: &C) -> Result<Option<Review>> {
         excerpt.push('…');
     }
     let fields = lang.skill_details((
-        &format!("{owner:?} {details}"),
-        &format!("{name:?}"),
-        &format!("{trigger_description:?}"),
-        &format!("{slash_command:?}"),
-        &format!("{lifecycle_hook:?}"),
+        &format!("{} {details}", facts(owner, lang)?),
+        &facts(name, lang)?,
+        &facts(trigger_description, lang)?,
+        &facts(slash_command, lang)?,
+        &facts(lifecycle_hook, lang)?,
         &hash,
-        &format!("{excerpt:?}"),
+        &facts(&excerpt, lang)?,
     ))?;
     Ok(Some(Review::new(
         Kind::CreateSkill,
@@ -938,6 +1025,30 @@ pub(super) async fn authorize<F: Future<Output = Result<()>>>(
 mod tests {
     use super::*;
     use crate::native::text::Language;
+
+    #[test]
+    fn v42_settings_show_removed_limits_with_units_and_audit_fields() -> Result<()> {
+        let mut old = AppSettings::default();
+        old.spend_guardrails.daily_hard_cap_micro_usd = Some(71.into());
+        let patch = AppSettingsPatch {
+            spend_guardrails: Some(Default::default()),
+            ..Default::default()
+        };
+        for lang in [
+            Language::Hans,
+            Language::Hant,
+            Language::En,
+            Language::Ja,
+            Language::Es,
+            Language::Pt,
+            Language::Fr,
+        ] {
+            let body = settings_review_details(lang, &old, &patch)?;
+            assert!(body.contains("μUSD (daily_hard_cap_micro_usd)  71 → —"));
+            assert!(!body.contains("SpendGuardrails {"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn settings_review_details_omits_native_execution_mode_tier_summary() -> Result<()> {

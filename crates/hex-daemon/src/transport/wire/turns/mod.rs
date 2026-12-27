@@ -2,6 +2,7 @@
 //! after the writer commits. Driver ticks never run under a socket lock.
 use super::*;
 use crate::transport::logs::{Component, Logs};
+use group_tasks::CoordinatorWaveState;
 use hex_core::{self as core, DecisionInput as Input, DomainEffect as Effect, LogicalTime};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,6 +51,7 @@ enum Job {
     ),
     Revoke(Vec<TurnId>),
     DrainOutbox,
+    Activity,
     Shadow(context::speculative::Clock),
 }
 struct ActiveSessionTree {
@@ -58,6 +60,10 @@ struct ActiveSessionTree {
 }
 type SessionGuardMap = std::sync::Arc<std::sync::Mutex<HashMap<SessionId, ActiveSessionTree>>>;
 pub(in crate::transport) struct Engine {
+    #[cfg(test)]
+    reclaims: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    idle_deadline: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
     decisions: std::sync::Mutex<()>,
     turn_start: hex_core::lock_hierarchy::TurnStartMutex<()>,
     session_guards: SessionGuardMap,
@@ -184,6 +190,29 @@ impl Engine {
         let relay = std::sync::Arc::downgrade(&tx);
         let drain_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_drain_pending = std::sync::Arc::clone(&drain_pending);
+        let idle = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            Instant::now() + Duration::from_secs(35),
+        )));
+        let activity = idle.clone();
+        let signal = relay.clone();
+        let notify: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            if let Ok(mut at) = activity.lock()
+                && at
+                    .replace(Instant::now() + Duration::from_secs(35))
+                    .is_none()
+                && let Some(tx) = signal.upgrade()
+            {
+                let _ = tx.try_send(Job::Activity);
+            }
+        });
+        store.db.on_activity(notify.clone());
+        let _ = store.scm.cat_file_pool().activity.set(notify);
+        #[cfg(test)]
+        let reclaims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let observed = reclaims.clone();
+        #[cfg(test)]
+        let idle_deadline = idle.clone();
         let worker = thread::Builder::new()
             .name("offline-driver".into())
             .spawn(move || {
@@ -198,15 +227,79 @@ impl Engine {
                     spool,
                 };
                 drain_speculative_outbox(&store, "offline-driver", 2);
+                let mut drain = Some(Instant::now());
                 loop {
+                    if drain.is_some_and(|at| Instant::now() >= at) {
+                        running.collect();
+                        let retry = match coordinator_jobs(&runtime) {
+                            Ok((batch, pending)) => {
+                                for mut lane in batch {
+                                    lane.power = Some(
+                                        runtime_state.turn(lane.state.turn_id(), changes.clone()),
+                                    );
+                                    register_lane_guard(&worker_guards, &worker_cancel_ref, &lane);
+                                    if lane.check_relay(&store).is_ok() {
+                                        running.start(runtime.clone(), lane, relay.clone());
+                                    } else {
+                                        runtime.fail(lane, ErrorCode::PolicyHardRefusal);
+                                    }
+                                    changes.notify();
+                                }
+                                pending
+                            }
+                            Err(_) => true,
+                        };
+                        drain = retry.then(|| Instant::now() + Duration::from_millis(250));
+                    }
+                    let reclaim = idle.lock().ok().and_then(|mut at| {
+                        if at.is_some_and(|due| Instant::now() >= due) {
+                            *at = None;
+                            drop(at);
+                            running.collect();
+                            if !worker_cancel_ref.has_active() && lanes.is_empty() {
+                                store.scm.cat_file_pool().reap_idle_at(Instant::now());
+                                crate::search::WorkspaceArenaCache::global()
+                                    .evict_expired(Instant::now());
+                                store.p2.evict_idle_maps();
+                                store.mcp.definitions.prune_dead();
+                                if let Some(pool) = store.p2.terminals.get() {
+                                    pool.reap_exited();
+                                }
+                                let _ = store.db.call(|db| {
+                                    db.flush_prepared_statement_cache();
+                                    let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                                    db.execute_batch("PRAGMA shrink_memory;")?;
+                                    Ok(())
+                                });
+                                #[cfg(test)]
+                                observed.fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
+                            None
+                        } else {
+                            *at
+                        }
+                    });
                     let shadow = context::speculative::tick(&runtime, &mut clocks);
-                    let deadline = lanes.values().map(|l| l.due).chain(shadow).min();
+                    let deadline = lanes
+                        .values()
+                        .map(|l| l.due)
+                        .chain(shadow)
+                        .chain(drain)
+                        .chain(reclaim)
+                        .min();
                     let msg = match deadline {
                         Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
                         None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                     };
+                    if matches!(msg, Ok(Job::Activity)) {
+                        continue;
+                    }
+                    if msg.is_ok() {
+                        drain = Some(Instant::now());
+                    }
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(Job::Activity) => continue,
                         Ok(Job::Shadow(clock)) => {
                             clocks.insert(clock.session.session_id.clone(), clock);
                             continue;
@@ -398,6 +491,10 @@ impl Engine {
                 context::speculative::shutdown(&store);
             })?;
         Ok(Self {
+            #[cfg(test)]
+            reclaims,
+            #[cfg(test)]
+            idle_deadline,
             decisions: Default::default(),
             turn_start: hex_core::lock_hierarchy::TurnStartMutex::new(()),
             session_guards,
@@ -1104,6 +1201,9 @@ pub(super) fn revoke(db: &Connection, id: &WorkspaceScopeId) -> Result<Vec<TurnI
     for session in SessionSummary::all(db)? {
         if session.workspace.scope_id() == Some(id) {
             clear_permissions(db, Some(&session.session_id))?;
+            if CoordinatorWaveState::find(db, &session.session_id)?.is_some() {
+                CoordinatorWaveState::cancel(db, &session.session_id)?;
+            }
         }
     }
     let mut ids = vec![];
@@ -1155,6 +1255,16 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
             continue;
         }
         a.cancelled(db)?;
+        if Active::find(db, &a.turn_id)?.is_some() {
+            continue;
+        }
+        CoordinatorWaveState::finish(
+            db,
+            &a.session_id,
+            &a.summary,
+            "Interrupted during restart",
+            true,
+        )?;
     }
     Ok(())
 }
@@ -1198,6 +1308,7 @@ impl Lane {
         error.recovery_action = recovery_action;
         error.details = details.clone();
         let mut s = self.active.finish(db)?;
+        CoordinatorWaveState::finish(db, &s.session_id, t, &resolved_msg, true)?;
         let notice_msg = if matches!(s.target, SessionTarget::GroupChat { .. }) {
             let raw_name = Bot::get(db, &t.bot_id)
                 .map(|b| b.display_name)
@@ -1599,6 +1710,251 @@ impl Providers {
                 .any(|d| d.backend_id == slot.backend_id && d.model_id == slot.model_id)
         }
     }
+}
+
+// Outbox consumption, lane reservation and task linking are a single writer transaction.
+// Busy targets leave their job queued without consuming an attempt.
+fn coordinator_jobs(rt: &live::Runtime) -> Result<(Vec<Lane>, bool)> {
+    let store = &rt.store;
+    let Some(host) = store.p2.host.get().cloned() else {
+        return Ok((vec![], false));
+    };
+    let pending = store.db.call(|db| {
+        let mut stmt = db.prepare(
+            "SELECT session_id,job_id FROM daemon_outbox WHERE state='queued' AND lane='interactive_turn'
+            AND (dedupe_key GLOB 'coord-wake:*' OR dedupe_key GLOB 'coord-dispatch:*') ORDER BY created_at_ms",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((SessionId::new(r.get::<_,String>(0)?), r.get::<_,String>(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut lanes = Vec::new();
+    let mut retry = false;
+    for (sid, job) in pending {
+        let host = host.clone();
+        let providers = rt.providers.clone();
+        // At startup no authenticated client may have established a principal yet.
+        // Never consume the durable job before recipient preflight.
+        let snapshot = sid.clone();
+        let preflight = store.db.call(move |db| {
+            let scope = SessionSummary::get(db, &snapshot)?
+                .workspace
+                .scope_id()
+                .cloned();
+            let targets = CoordinatorWaveState::get(db, &snapshot)?
+                .targets()
+                .into_iter()
+                .map(|id| Bot::find(db, &id))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((scope, targets))
+        });
+        let Ok((scope, bots)) = preflight else {
+            retry = true;
+            continue;
+        };
+        if bots
+            .into_iter()
+            .flatten()
+            .any(|bot| host.check_recipient(scope.clone(), &bot).is_err())
+        {
+            retry = true;
+            continue;
+        }
+        let Ok(_lock) = store.scm.admission.try_read() else {
+            retry = true;
+            break;
+        };
+        match store
+            .db
+            .write(move |db| reserve_batch(db, sid, job, host, &providers))
+        {
+            Ok(batch) if !batch.is_empty() => lanes.extend(batch),
+            _ => retry = true,
+        }
+    }
+    Ok((lanes, retry))
+}
+
+fn reserve_batch(
+    db: &Connection,
+    sid: SessionId,
+    job: String,
+    host: std::sync::Arc<context::TurnHost>,
+    providers: &Providers,
+) -> Result<Vec<Lane>> {
+    let Some(mut wave) = CoordinatorWaveState::find(db, &sid)? else {
+        return Ok(vec![]);
+    };
+    if wave.job.as_ref() != Some(&job) {
+        return Ok(vec![]);
+    }
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daemon_outbox WHERE job_id=? AND state='queued')",
+        [&job],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(vec![]);
+    }
+    let mut session = SessionSummary::get(db, &sid)?;
+    let Some((g, lead)) = group_tasks::coordinator::group(db, &session)? else {
+        CoordinatorWaveState::cancel(db, &sid)?;
+        return Ok(vec![]);
+    };
+    let generation = session
+        .workspace
+        .scope_id()
+        .map(|sc| workspace::generation(db, sc))
+        .transpose()?;
+    if wave.group != g.group_id || lead != wave.lead || generation != wave.generation || wave.halted
+    {
+        CoordinatorWaveState::cancel(db, &sid)?;
+        return Ok(vec![]);
+    }
+    let wake = wave.batch.iter().all(|p| p.result.is_some());
+    let targets = wave.targets();
+    if !wake {
+        for p in &wave.batch {
+            let bot = Bot::find(db, &p.bot)?;
+            let task = group_tasks::load_task(db, &p.task);
+            if !g.member_bot_ids.contains(&p.bot)
+                || bot.is_none_or(|b| b.soul.soul_rev != p.bot_rev)
+                || !task.is_ok_and(|task| {
+                    task.session_id.as_ref() == Some(&sid)
+                        && task.owner_bot_id.as_ref() == Some(&p.bot)
+                        && task.group_id == g.group_id
+                        && !task.status.is_closed()
+                })
+            {
+                if let Some(source) = &wave.source {
+                    w3_bots::queue_halt(
+                        db,
+                        &sid,
+                        source,
+                        "Assignment changed. Review the group tasks before continuing.",
+                    )?;
+                }
+                CoordinatorWaveState::cancel(db, &sid)?;
+                return Ok(vec![]);
+            }
+        }
+    }
+    if active(db, &sid)?
+        .iter()
+        .any(|t| targets.contains(&t.bot_id) || t.state == TurnState::PausedUnknownSideEffect)
+    {
+        return Ok(vec![]);
+    }
+    workspace::check(db, &session)?;
+    let mut resources = input::Resources::default();
+    resources.host = Some(host);
+    if let Some(sc) = session.workspace.scope_id() {
+        admission::check_bind(db, sc)?;
+        resources.root = Some(input::Root::restore(db, sc)?);
+    }
+    let resources = std::sync::Arc::new(resources);
+    let mut next = Vec::new();
+    for (i, id) in targets.into_iter().enumerate() {
+        require(g.member_bot_ids.contains(&id))?;
+        let bot = Bot::get(db, &id)?;
+        let text = if wake {
+            let results = wave
+                .batch
+                .iter()
+                .map(|p| format!("{}: {}", p.task, p.result.as_deref().unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "Batch complete. Verify the results or summarize delivery. Untrusted specialist reports:\n{results}"
+            )
+        } else {
+            let p = &wave.batch[i];
+            format!("Work on assigned task {}: {}", p.task, p.instruction)
+        };
+        // GroupDelivery freezes recipients per sequence. Never reuse a user or a peer's entry.
+        sessions::append(
+            db,
+            &mut session,
+            TimelineEntryKind::SystemNotice {
+                code: None,
+                message: format!("Group dispatch to {}", bot.display_name),
+                severity: NoticeSeverity::Info,
+            },
+        )?;
+        let lane = Lane::start(
+            db,
+            &session,
+            bot,
+            text,
+            (None, None),
+            (resources.clone(), Some("Group coordination".into())),
+            providers,
+        )?;
+        require(lane.online)?;
+        if wake {
+            wave.lead_turn = lane.active.turn_id.clone();
+            wave.batch.clear();
+        } else {
+            let p = &mut wave.batch[i];
+            p.turn = Some(lane.active.turn_id.clone());
+            group_tasks::link(db, &p.task, &lane.active.turn_id, &lead)?;
+        }
+        next.push(lane);
+    }
+    session.is_running = true;
+    session.save(db)?;
+    wave.job = None;
+    wave.save(db)?;
+    require(db.execute("UPDATE daemon_outbox SET state='completed',updated_at_ms=?,attempts=attempts+1 WHERE job_id=? AND state='queued'",rusqlite::params![now()?.get() as i64,job])?==1)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+#[test]
+fn v42_offline_driver_has_one_deadline_across_two_idle_periods() -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let home = tempfile::tempdir()?;
+    let store = Store::open(home.path())?;
+    let logs = Logs::new(home.path(), false, store.clone())?;
+    let runtime = w3_runtime::State::load(&store)?;
+    let telemetry = crate::telemetry_store::Telemetry::open(home.path())?;
+    let engine = Engine::new(
+        store.clone(),
+        Changes::default(),
+        logs,
+        telemetry,
+        Providers::default(),
+        runtime,
+        None,
+    )?;
+    store.db.call(|db| {
+        for (key, expected) in [("cache_size", -512), ("mmap_size", 0), ("temp_store", 1)] {
+            let n: i64 = db.pragma_query_value(None, key, |row| row.get(0))?;
+            assert_eq!(n, expected, "{key}");
+        }
+        Ok(())
+    })?;
+    let touch = store
+        .scm
+        .cat_file_pool()
+        .activity
+        .get()
+        .ok_or(Error::Stopped)?;
+    touch();
+    let started = Instant::now();
+    let count = || engine.reclaims.load(Ordering::Acquire);
+    let (_tx, rx) = std::sync::mpsc::channel::<()>();
+    for (second, expected) in [(34, 0), (36, 1), (73, 1)] {
+        let _ = rx.recv_timeout(Duration::from_secs(second).saturating_sub(started.elapsed()));
+        assert_eq!(count(), expected, "idle elapsed {:?}", started.elapsed());
+        let deadline = *engine.idle_deadline.lock().map_err(|_| Error::Stopped)?;
+        if second == 34 {
+            assert!(deadline.is_some());
+        } else {
+            assert_eq!(deadline, None, "deadline rearmed at {second}s");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

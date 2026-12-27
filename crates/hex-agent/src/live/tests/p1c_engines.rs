@@ -544,3 +544,40 @@ fn devin_versioned_symlink_verification_and_honest_unsupported_upstream() -> Che
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn v42_opencode_image_requires_positive_initialize() -> Check {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let data: &[u8] = &[255, 216, 255, 224, 0, 255, 217];
+    let file = root.join(format!("{}.jpg", c::sha256(data)));
+    fs::write(&file, data)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+    let script=OC_SCRIPT.replace(r#""loadSession":true"#,r#""loadSession":true,"promptCapabilities":{"image":true}"#)
+        .replace(r#"*'"method":"session/prompt"'*)"#,r#"*'"method":"session/prompt"'*)
+            case "$line" in *'/9j/4AD/2Q=='*'"mimeType":"image/jpeg"'*|*'"mimeType":"image/jpeg"'*'/9j/4AD/2Q=='*) ;; *) exit 71;; esac"#);
+    for (body, expected) in [(script.as_str(), true), (OC_SCRIPT, false)] {
+        let (installation, broker) =
+            oc_fixture(Permission::WorkspaceAuto, ReviewOutcome::Approve, body)?;
+        let (tx, rx) = native_mailbox();
+        let (mut req, _steer, mut done) = NativeTurn::prepare("inspect".into());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+        req.attach_image(&root, "image/jpeg", data)?;
+        let support = req.image_support();
+        tx.try_send(req).map_err(|_| Denied)?;
+        drop(tx);
+        let cancel = TurnCancel::default();
+        let result = installation.serve(&broker, None, rx, cancel.clone()).await;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        clean(&cancel)?;
+        assert_eq!(support.get(), Some(&expected));
+        if expected {
+            result?;
+            assert_eq!(done.try_recv()?.text, "opencode-ok");
+        } else {
+            assert_eq!(result, Err(AgentError::UnsupportedAttachment));
+            assert_eq!(broker.reviews.load(Ordering::Acquire), 0);
+        }
+    }
+    Ok(())
+}

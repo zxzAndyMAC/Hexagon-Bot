@@ -978,6 +978,9 @@ impl Kernel {
             // An explicitly installed L2 transport supports streaming even
             // before its first auth sample. No execution rights follow from it.
             let ready = route.live_probe().is_none() || auth == AuthState::Authenticated;
+            b.capabilities.multimodal_vision = ready
+                && self.providers.vision_at(&route, now()?).unwrap_or(false)
+                && route.accepts_images(&self.store, &self.home()?, None);
             b.capabilities.streaming = ready;
             b.capabilities.cancel_inflight = ready;
             b.quota = if engine.is_some() {
@@ -1038,6 +1041,13 @@ impl Kernel {
 
     // Only an explicit user request waits for a new search scope.
     pub(super) fn scan(&self, probe: Option<bool>) -> Result<Vec<AgentBackendStatus>> {
+        self.scan_bounded(probe, false)
+    }
+    pub(super) fn scan_bounded(
+        &self,
+        probe: Option<bool>,
+        require_complete: bool,
+    ) -> Result<Vec<AgentBackendStatus>> {
         if let Some(search) = probe {
             let (done, reply) = mpsc::sync_channel(2);
             {
@@ -1068,6 +1078,9 @@ impl Kernel {
                         result?;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
+                    Err(mpsc::RecvTimeoutError::Timeout) if require_complete => {
+                        return Err(Error::Timeout);
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }

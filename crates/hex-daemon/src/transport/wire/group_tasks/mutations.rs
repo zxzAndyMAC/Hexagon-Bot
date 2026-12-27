@@ -80,13 +80,23 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         if let Some(proof) = grant {
             proof.consume(db, &c)?;
         }
-        apply(db, c, &shield)
+        apply(db, c, &shield, None)
     })?;
     k.changes.notify();
     Ok(ack)
 }
 
-fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
+pub(super) fn apply(
+    db: &Connection,
+    c: C,
+    shield: &PrivacyShield,
+    author: Option<&Bot>,
+) -> Result<A> {
+    let actor = if author.is_some() {
+        core_tasks::CloseActor::Bot
+    } else {
+        core_tasks::CloseActor::Human
+    };
     let redactor = SecretRedactor::new();
     match c {
         C::CreateGroupTask {
@@ -140,7 +150,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                 started_at_ms: None,
             };
             if status.is_closed() {
-                guard(db, &task, core_tasks::CloseActor::Human, None)?;
+                guard(db, &task, actor, None)?;
             }
             db.execute(
                 "INSERT INTO group_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -206,7 +216,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                 .map_err(map_err)?;
             let group = Group::get(db, &task.group_id)?;
             if closing {
-                guard(db, &task, core_tasks::CloseActor::Human, reason)?;
+                guard(db, &task, actor, reason)?;
             }
             let previous = task.linked_turn_id.clone();
             let owner = task.owner_bot_id.clone();
@@ -252,14 +262,14 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                 task.linked_rel_paths = paths;
             }
             if task.status.is_closed() && previous != task.linked_turn_id {
-                guard(db, &task, core_tasks::CloseActor::Human, reason)?;
+                guard(db, &task, actor, reason)?;
             }
             if closing || previous != task.linked_turn_id || owner != task.owner_bot_id {
                 withdraw_task(db, &task.task_id)?;
             }
             let audit = reason.map(|r| format!("Forced close — {r}"));
             let comment = if let Some(body) = audit {
-                Some(append_comment(db, &mut task, body, None)?)
+                Some(append_comment(db, &mut task, body, None, author)?)
             } else {
                 None
             };
@@ -306,7 +316,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             reply_to_comment_id,
         } => {
             let mut task = load_task(db, &task_id)?;
-            let comment = append_comment(db, &mut task, body, reply_to_comment_id)?;
+            let comment = append_comment(db, &mut task, body, reply_to_comment_id, author)?;
             let ts = comment.created_at_ms;
             task.rev = task.rev.checked_add(1).ok_or(Error::Invalid)?;
             task.updated_at_ms = ts.max(task.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
@@ -373,6 +383,7 @@ fn append_comment(
     task: &mut GroupTask,
     body: String,
     reply_to_comment_id: Option<GroupTaskCommentId>,
+    author: Option<&Bot>,
 ) -> Result<GroupTaskComment> {
     core_tasks::check_comment_quota(task.comment_count as usize).map_err(map_err)?;
     core_tasks::validate_comment_body(&body, &SecretRedactor::new()).map_err(map_err)?;
@@ -390,9 +401,13 @@ fn append_comment(
     let comment = GroupTaskComment {
         comment_id: GroupTaskCommentId::new(fresh()),
         task_id: task.task_id.clone(),
-        author_kind: GroupTaskCommentAuthorKind::User,
-        author_bot_id: None,
-        author_display: "User".to_owned(),
+        author_kind: if author.is_some() {
+            GroupTaskCommentAuthorKind::Bot
+        } else {
+            GroupTaskCommentAuthorKind::User
+        },
+        author_bot_id: author.map(|b| b.bot_id.clone()),
+        author_display: author.map_or_else(|| "User".into(), |b| b.display_name.clone()),
         body,
         reply_to_comment_id,
         created_at_ms: ts,
@@ -404,7 +419,7 @@ fn append_comment(
             comment.comment_id.as_str(),
             comment.task_id.as_str(),
             author_kind_str(comment.author_kind),
-            Option::<&str>::None,
+            comment.author_bot_id.as_ref().map(|v| v.as_str()),
             &comment.author_display,
             &comment.body,
             comment.reply_to_comment_id.as_ref().map(|v| v.as_str()),
@@ -412,4 +427,18 @@ fn append_comment(
         ],
     )?;
     Ok(comment)
+}
+
+pub(super) fn comment(db: &Connection, task: &GroupTaskId, body: String, bot: &Bot) -> Result<()> {
+    apply(
+        db,
+        C::AddGroupTaskComment {
+            task_id: task.clone(),
+            body,
+            reply_to_comment_id: None,
+        },
+        &PrivacyShield::absent(),
+        Some(bot),
+    )?;
+    Ok(())
 }

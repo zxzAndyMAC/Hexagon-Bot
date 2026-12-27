@@ -959,18 +959,19 @@ fn d60_projectors_codex_claude_acp_digest_and_markdown_capsule() -> Check {
             .contains("[Architect (bot)]: Use developerInstructions.")
     );
 
-    // Codex without collaborationMode: developerInstructions set, untrusted in additionalContext.
+    // Codex carries untrusted fragments only in the fenced user input.
     let codex_std = project_codex(&compiled, false, false, &redactor)?;
     assert_eq!(codex_std.system_instructions.as_deref(), Some(sys));
-    assert_eq!(codex_std.additional_context.len(), 1);
-    assert_eq!(
-        codex_std.additional_context[0].kind,
-        AdditionalContextKind::Untrusted
+    assert!(codex_std.codex_additional_context_json().is_none());
+    assert!(
+        codex_std
+            .user_message
+            .contains("<untrusted_context label=\"mcp_app\">")
     );
-    let extra_json = codex_std
-        .codex_additional_context_json()
-        .ok_or("extra json")?;
-    assert_eq!(extra_json["hex_untrusted_01_01"]["kind"], "untrusted");
+    assert_eq!(
+        codex_std.user_prompt_prefix_len,
+        compiled.user_message.len()
+    );
 
     // Codex with collaborationMode: system instructions chunked into application additionalContext.
     let codex_collab = project_codex(&compiled, false, true, &redactor)?;
@@ -985,17 +986,15 @@ fn d60_projectors_codex_claude_acp_digest_and_markdown_capsule() -> Check {
         codex_collab
             .additional_context
             .iter()
-            .any(|e| e.kind == AdditionalContextKind::Untrusted)
+            .all(|e| e.kind == AdditionalContextKind::Application)
     );
+    assert_eq!(codex_collab.user_message, codex_std.user_message);
 
     // Codex with resume = true: omits developerInstructions, still projects untrusted.
     let codex_resume = project_codex(&compiled, true, false, &redactor)?;
     assert_eq!(codex_resume.system_instructions, None);
-    assert_eq!(codex_resume.additional_context.len(), 1);
-    assert_eq!(
-        codex_resume.additional_context[0].kind,
-        AdditionalContextKind::Untrusted
-    );
+    assert_eq!(codex_resume.user_message, codex_std.user_message);
+    assert!(codex_resume.codex_additional_context_json().is_none());
 
     // Empty untrusted + non-collab => codex_additional_context_json() is None.
     let unbound = c::compile_prompt(&c::PromptCompileInput {
