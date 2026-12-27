@@ -131,9 +131,9 @@ impl Visual {
             let shot = engine.capture().map_err(map)?;
             let frame = browser::summary(store, session_id, &shot)?;
             if self
-                .latest
-                .as_ref()
-                .is_some_and(|(s, _)| s.id.document_epoch() != shot.id.document_epoch())
+                .frames
+                .last()
+                .is_some_and(|(_, id)| id.document_epoch() != shot.id.document_epoch())
             {
                 *self = Self::default();
             }
@@ -297,16 +297,31 @@ impl Visual {
                             bundle.document_epoch,
                             bundle.requires_human_confirmation,
                         )
-                        && bundle.elements.iter().eq(self.picks.iter().map(|(e, _)| e))
                         && bundle.css_diffs.as_ref().is_none_or(|d| {
-                            valid_layer(d.trust, d.document_epoch, d.requires_human_confirmation)
+                            count > 0
+                                && valid_layer(
+                                    d.trust,
+                                    d.document_epoch,
+                                    d.requires_human_confirmation,
+                                )
                                 && d.entries.len() <= MAX_CSS_MUTATIONS_PER_REQUEST
                                 && d.entries.iter().all(|e| {
-                                    self.pick(e.ref_index)
-                                        .is_ok_and(|(p, _)| p.css_selector == e.selector)
+                                    (1..=count).contains(&usize::from(e.ref_index))
+                                        && bundle.elements[usize::from(e.ref_index) - 1]
+                                            .css_selector
+                                            == e.selector
                                 })
                         }),
                 )?;
+                // Consume each host pick at most once, in the original order.
+                let mut picks = self.picks.iter().enumerate();
+                let mut selected = Vec::with_capacity(count);
+                for element in &bundle.elements {
+                    let (index, _) = picks
+                        .find(|(_, (p, _))| p == element)
+                        .ok_or(Error::Denied)?;
+                    selected.push(index as u8 + 1);
+                }
                 let brush = bundle
                     .brush
                     .map(|b| -> Result<_> {
@@ -371,10 +386,8 @@ impl Visual {
                 let trace = if let Some(t) = bundle.cursor_trace {
                     require(
                         valid_layer(t.trust, t.document_epoch, t.requires_human_confirmation)
-                            && t.samples.len() <= 200
-                            && t.samples
-                                .windows(2)
-                                .all(|p| p[1].t_ms.saturating_sub(p[0].t_ms) >= 50),
+                            && t.samples.len() <= MAX_CURSOR_TRACE_SAMPLES
+                            && t.samples.windows(2).all(|p| p[0].t_ms <= p[1].t_ms),
                     )?;
                     samples.extend(t.samples.into_iter().map(|s| h::CursorSample {
                         t_ms: s.t_ms,
@@ -388,6 +401,9 @@ impl Visual {
                             CursorSampleKind::Hover => h::CursorKind::Hover,
                         },
                     }));
+                    // Identical pixels can recur after a revert. Resolve each
+                    // digest at or after the previous keyframe, including ties.
+                    let mut sequence = 0;
                     let frames = t
                         .keyframes
                         .into_iter()
@@ -402,10 +418,12 @@ impl Visual {
                                         && id.session() == frame.session()
                                         && id.target_generation() == frame.target_generation()
                                         && id.document_epoch() == frame.document_epoch()
+                                        && id.sequence() >= sequence
                                         && id.sequence() <= frame.sequence()
                                 })
                                 .ok_or(Error::Stale)?
                                 .1;
+                            sequence = id.sequence();
                             let reason = match v.reason {
                                 SemanticKeyframeReason::Click => h::KeyframeReason::Click,
                                 SemanticKeyframeReason::ConsoleError => {
@@ -445,7 +463,7 @@ impl Visual {
                                 t.samples.iter().all(|s| s.target_ref_idx.is_none())
                                     && t.frames
                                         .windows(2)
-                                        .all(|p| p[0].0.sequence() < p[1].0.sequence()),
+                                        .all(|p| p[0].0.sequence() <= p[1].0.sequence()),
                             )?;
                             let frames = t.frames.into_iter().map(|(_, key)| key).collect();
                             h::SparseCursorTrace::new(epoch.get(), t.samples, frames)
@@ -453,9 +471,12 @@ impl Visual {
                         })
                         .transpose()?;
                     engine.validate_frame(frame).map_err(map)?;
+                    self.draft = None;
                     self.brush_draft = Some((brush, trace));
                 } else {
-                    let draft = engine.visual_draft(frame, brush, trace).map_err(map)?;
+                    let draft = engine
+                        .visual_draft_selected(frame, &selected, brush, trace)
+                        .map_err(map)?;
                     require(!draft.bundle().auto_send_allowed())?;
                     self.draft = Some(draft);
                     self.brush_draft = None;
@@ -463,7 +484,7 @@ impl Visual {
                 Ok(A::VisualAnnotationBundleAccepted {
                     session_id,
                     document_epoch: epoch,
-                    element_count: self.picks.len() as u8,
+                    element_count: count as u8,
                 })
             }
             _ => Err(Error::Invalid),

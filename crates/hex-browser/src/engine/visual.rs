@@ -45,16 +45,56 @@ impl BrowserSession {
         brush: Option<BrushInput>,
         trace: Option<TraceInput<'_>>,
     ) -> Result<VisualDraft> {
+        let count = self.visual(id.document_epoch())?.picks.len();
+        let selected: Vec<_> = (1..=count as u8).collect();
+        self.visual_draft_selected(id, &selected, brush, trace)
+    }
+
+    /// Select increasing one-based ledger references. Draft indices are dense
+    /// even when a chip was removed, without changing the live undo targets.
+    pub fn visual_draft_selected(
+        &mut self,
+        id: FrameId,
+        selected: &[u8],
+        brush: Option<BrushInput>,
+        trace: Option<TraceInput<'_>>,
+    ) -> Result<VisualDraft> {
         let ep = id.document_epoch();
         self.validate(id)?;
         let (picks, diffs) = {
             let ledger = self.visual(ep)?;
-            let selected: Vec<_> = ledger
-                .picks
+            if selected.is_empty() || selected.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(Error::InvalidInput);
+            }
+            let picks = selected
                 .iter()
-                .map(|(b, p)| (*b, p.element.clone()))
+                .map(|&i| {
+                    let index = i.checked_sub(1).ok_or(Error::InvalidInput)?;
+                    let (b, p) = ledger
+                        .picks
+                        .get(usize::from(index))
+                        .ok_or(Error::StaleFrame)?;
+                    Ok((*b, p.element.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let f = &self.link.shared.filter;
+            let entries: Vec<_> = ledger
+                .patch(ep, f)?
+                .iter()
+                .flat_map(|p| p.entries())
+                .filter_map(|entry| {
+                    let index = selected.iter().position(|i| *i == entry.ref_index)?;
+                    let mut diff = entry.clone();
+                    diff.ref_index = index as u8 + 1;
+                    Some(diff)
+                })
                 .collect();
-            (selected, ledger.patch(ep, &self.link.shared.filter)?)
+            let diffs = if entries.is_empty() {
+                None
+            } else {
+                Some(hex_core::CssDiffPatch::new(ep, entries, &f.0).ok_or(Error::Denied)?)
+            };
+            (picks, diffs)
         };
         let mut elements = Vec::new();
         for (backend, mut el) in picks {
@@ -101,7 +141,12 @@ impl BrowserSession {
             if input
                 .frames
                 .windows(2)
-                .any(|w| w[0].0.sequence >= w[1].0.sequence)
+                .any(|w| w[0].0.sequence > w[1].0.sequence)
+                || input
+                    .samples
+                    .iter()
+                    .filter_map(|s| s.target_ref_idx)
+                    .any(|i| usize::from(i) > elements.len())
             {
                 return Err(Error::InvalidInput);
             }

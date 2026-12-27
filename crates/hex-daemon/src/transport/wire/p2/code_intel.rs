@@ -170,10 +170,14 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         (position.line, position.character),
         kind,
     )?;
-    let v = match answer {
+    let v = match answer.filter(|v| {
+        !v.is_null()
+            && !v.as_array().is_some_and(Vec::is_empty)
+            && !v.as_object().is_some_and(serde_json::Map::is_empty)
+            && (!hover || hover_text(v).any(|s| !s.trim().is_empty()))
+    }) {
         Some(v) => v,
-        None if lang == lsp::LspLanguageId::TypeScript => lexical(&root, &rel, position, kind)?,
-        None => return Err(Error::Denied),
+        None => lexical(&root, &rel, lang, position, kind)?,
     };
     require(k.directory(&scope)? == root)?;
     let fd = crate::scm::open_dir_nofollow(&root)?;
@@ -183,14 +187,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     )?;
     let red = k.store.p2.redactor()?;
     if hover {
-        let items = &v["contents"];
-        let mut text = items
-            .as_array()
-            .map_or(std::slice::from_ref(items), Vec::as_slice)
-            .iter()
-            .filter_map(|v| v.as_str().or_else(|| v["value"].as_str()))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut text = hover_text(&v).collect::<Vec<_>>().join("\n");
         text.truncate(text.floor_char_boundary(MAX_LSP_HOVER_BYTES / 2));
         require(red.inspect(&text).is_ok())?;
         return Ok(R::LspHoverResult {
@@ -247,11 +244,20 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     })
 }
 
-// L0 uses the same lexer as RepoMap. A missing server is distinct from a
-// denied query, a broken server, and a real server returning no matches.
+fn hover_text(v: &serde_json::Value) -> impl Iterator<Item = &str> {
+    let items = &v["contents"];
+    items
+        .as_array()
+        .map_or(std::slice::from_ref(items), Vec::as_slice)
+        .iter()
+        .filter_map(|v| v.as_str().or_else(|| v["value"].as_str()))
+}
+
+// L0 uses the same lexer and language families as RepoMap.
 fn lexical(
     root: &Path,
     rel: &str,
+    target_lsp: lsp::LspLanguageId,
     pos: LspPosition,
     kind: lsp::Query,
 ) -> Result<serde_json::Value> {
@@ -298,10 +304,10 @@ fn lexical(
     let mut definitions = vec![];
     let mut remaining = 16usize * 1024 * 1024;
     let stopped = fs_walk::walk_nofollow_files(&fd, &shield, 64, |dir, name, other| {
-        let Some((lang, lsp::LspLanguageId::TypeScript)) = repo::language(other) else {
+        let Some((lang, family)) = repo::language(other) else {
             return true;
         };
-        if !policy.allows(root, other) {
+        if family != target_lsp || !policy.allows(root, other) {
             return true;
         }
         let Some(source) = fs_walk::read_regular_utf8_nofollow(dir, name, 256 * 1024) else {
