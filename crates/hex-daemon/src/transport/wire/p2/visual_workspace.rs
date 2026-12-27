@@ -1,0 +1,414 @@
+use super::*;
+use browser::map;
+use engines::workspace_set::{Grant, WorkspaceSet};
+use hex_browser as br;
+use hex_core as h;
+
+fn view(db: &Connection, id: &str) -> Result<WorkspaceSetView> {
+    let set = WorkspaceSet::load(db, id)?;
+    let (name,primary,created,updated)=db.query_row("SELECT display_name,primary_scope_id,created_at_ms,updated_at_ms FROM workspace_sets WHERE set_id=?",[id],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?;
+    let linked_roots = set
+        .links()
+        .map(|(alias, scope, read_only)| LinkedWorkspaceRoot {
+            alias: alias.into(),
+            workspace_scope_id: WorkspaceScopeId::new(scope),
+            display_name: alias.into(),
+            read_only,
+        })
+        .collect();
+    Ok(WorkspaceSetView {
+        set_id: UuidV7::new(id),
+        display_name: name,
+        primary_scope_id: WorkspaceScopeId::new(primary),
+        linked_roots,
+        created_at_ms: safe(created as u64)?,
+        updated_at_ms: safe(updated as u64)?,
+    })
+}
+pub(super) fn sets(k: &Kernel) -> Result<R> {
+    k.store.db.call(|db| {
+        let mut stmt = db.prepare(
+            "SELECT set_id FROM workspace_sets ORDER BY updated_at_ms DESC,set_id LIMIT 64",
+        )?;
+        let sets = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|id| view(db, &id?))
+            .collect::<Result<_>>()?;
+        Ok(R::WorkspaceSetList { sets })
+    })
+}
+pub(super) fn update_set(k: &Kernel, c: C) -> Result<A> {
+    match c {
+        C::DeleteWorkspaceSet { set_id } => k.store.db.write(move |db| {
+            require(
+                db.execute(
+                    "DELETE FROM workspace_sets WHERE set_id=?",
+                    [set_id.as_str()],
+                )? == 1,
+            )?;
+            Ok(A::WorkspaceSetDeleted { set_id })
+        }),
+        C::UpsertWorkspaceSet {
+            set_id,
+            display_name,
+            primary_scope_id,
+            linked_roots,
+        } => {
+            clean_display_label(&display_name, 128)?;
+            valid(linked_roots.len() < 8)?;
+            let primary = k.directory(&primary_scope_id)?;
+            let roots = linked_roots
+                .into_iter()
+                .map(|r| Ok((k.directory(&r.workspace_scope_id)?, r)))
+                .collect::<Result<Vec<_>>>()?;
+            k.store.db.write(move |db| {
+                let id = set_id.map_or_else(fresh, |v| v.to_string());
+                uuid::Uuid::try_parse(&id).map_err(|_| Error::Invalid)?;
+                let p = Grant::pin(db, &primary_scope_id, &primary, "primary", false)?;
+                let linked = roots
+                    .iter()
+                    .map(|(path, r)| {
+                        Grant::pin(db, &r.workspace_scope_id, path, &r.alias, r.read_only)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let created = db
+                    .query_row(
+                        "SELECT created_at_ms FROM workspace_sets WHERE set_id=?",
+                        [&id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                db.execute("DELETE FROM workspace_sets WHERE set_id=?", [&id])?;
+                WorkspaceSet::create(db, &id, &display_name, p, linked, now()?.get())?;
+                if let Some(t) = created {
+                    db.execute(
+                        "UPDATE workspace_sets SET created_at_ms=? WHERE set_id=?",
+                        params![t, id],
+                    )?;
+                }
+                Ok(A::WorkspaceSetSaved {
+                    set: view(db, &id)?,
+                })
+            })
+        }
+        _ => Err(Error::Invalid),
+    }
+}
+
+#[derive(Default)]
+pub(in crate::transport::wire) struct Visual {
+    latest: Option<(br::Snapshot, BrowserFrameSummary)>,
+    frames: Vec<(h::ContentDigest, br::FrameId)>,
+    picks: Vec<(PickedElement, Option<br::StyleTarget>)>,
+    draft: Option<br::VisualDraft>,
+}
+const TRUST: ContentTrust = ContentTrust::UntrustedWebContent;
+
+impl Visual {
+    pub(in crate::transport::wire) fn current(
+        &self,
+        engine: &mut br::BrowserSession,
+    ) -> Result<Option<&(br::Snapshot, BrowserFrameSummary)>> {
+        if let Some((shot, _)) = &self.latest {
+            engine.validate_frame(shot.id).map_err(map)?;
+        }
+        Ok(self.latest.as_ref())
+    }
+    fn pick(&self, index: u8) -> Result<&(PickedElement, Option<br::StyleTarget>)> {
+        self.picks
+            .get(usize::from(index.checked_sub(1).ok_or(Error::Invalid)?))
+            .ok_or(Error::Stale)
+    }
+    pub(in crate::transport::wire) fn command(
+        &mut self,
+        engine: &mut br::BrowserSession,
+        store: &Store,
+        c: C,
+    ) -> Result<A> {
+        if let C::CaptureBrowserFrame { session_id } = c {
+            let shot = engine.capture().map_err(map)?;
+            let frame = browser::summary(store, session_id, &shot)?;
+            if self
+                .latest
+                .as_ref()
+                .is_some_and(|(s, _)| s.id.document_epoch() != shot.id.document_epoch())
+            {
+                *self = Self::default();
+            }
+            self.frames.push((h::sha256(shot.host_png()), shot.id));
+            if self.frames.len() > 200 {
+                self.frames.remove(0);
+            }
+            self.latest = Some((shot, frame.clone()));
+            return Ok(A::BrowserFrameCaptured { frame });
+        }
+        let (shot, current) = self.current(engine)?.ok_or(Error::Stale)?;
+        let (frame, epoch) = (shot.id, current.frame_id.document_epoch);
+        match c {
+            C::PickBrowserElement {
+                session_id,
+                frame_id,
+                point,
+            } => {
+                if current.frame_id != frame_id {
+                    return Err(Error::Stale);
+                }
+                let p = engine.pick_element_at(browser::point(point)).map_err(map)?;
+                let v = p.element.annotation;
+                let b = v.bbox;
+                let pairs = |pairs: Vec<(String, String)>| {
+                    pairs
+                        .into_iter()
+                        .map(|(name, value)| BrowserAttributePair { name, value })
+                        .collect()
+                };
+                let style = p.styles.first();
+                let tag = v
+                    .dom_snippet
+                    .trim_start_matches('<')
+                    .split([' ', '>'])
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(64)
+                    .collect();
+                let element = PickedElement {
+                    trust: TRUST,
+                    frame_id,
+                    document_epoch: epoch,
+                    css_selector: v.css_selector,
+                    fallback_locator: v.fallback_locator,
+                    source_hint: p.element.source_hint,
+                    tag,
+                    bbox: ViewportBbox {
+                        x: b.x_milli_px as f64 / 1000.,
+                        y: b.y_milli_px as f64 / 1000.,
+                        width: b.width_milli_px as f64 / 1000.,
+                        height: b.height_milli_px as f64 / 1000.,
+                    },
+                    attributes: pairs(p.element.attributes),
+                    computed_styles: pairs(p.computed),
+                    style_sheet_id: style.map(|s| s.style_sheet_id.clone()),
+                    requires_human_confirmation: true,
+                };
+                let binding = (element.clone(), style.map(|s| s.target));
+                let i = usize::from(p.ref_index) - 1;
+                if i == self.picks.len() {
+                    self.picks.push(binding);
+                } else {
+                    *self.picks.get_mut(i).ok_or(Error::Stale)? = binding;
+                }
+                Ok(A::BrowserElementPicked {
+                    session_id,
+                    element: Box::new(element),
+                })
+            }
+            C::PreviewBrowserCssEdits {
+                session_id,
+                expected_document_epoch,
+                edits,
+            } => {
+                if expected_document_epoch != epoch {
+                    return Err(Error::Stale);
+                }
+                let edits = edits
+                    .iter()
+                    .map(|e| {
+                        let (el, target) = self.pick(e.ref_index)?;
+                        require(
+                            el.css_selector == e.selector
+                                && (e.style_sheet_id.is_none()
+                                    || e.style_sheet_id == el.style_sheet_id),
+                        )?;
+                        Ok(br::CssStyleMutation {
+                            target: target.ok_or(Error::Denied)?,
+                            property: &e.property,
+                            value: &e.value,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let patch = engine.preview_css_edits(epoch.get(), &edits).map_err(map)?;
+                Ok(A::BrowserCssEditsPreviewed {
+                    session_id,
+                    patch: CssDiffPatch {
+                        trust: TRUST,
+                        document_epoch: epoch,
+                        entries: patch
+                            .entries()
+                            .iter()
+                            .map(|d| CssDiffEntry {
+                                ref_index: d.ref_index,
+                                selector: d.selector.clone(),
+                                source_hint: d.source_hint.clone(),
+                                property: d.property.clone(),
+                                before: d.before.clone(),
+                                after: d.after.clone(),
+                            })
+                            .collect(),
+                        inline_style_fallback: false,
+                        requires_human_confirmation: true,
+                    },
+                })
+            }
+            C::RevertBrowserCssEdits {
+                session_id,
+                expected_document_epoch,
+                target,
+            } => {
+                if expected_document_epoch != epoch {
+                    return Err(Error::Stale);
+                }
+                let t = match &target {
+                    CssRevertTarget::All => br::CssRevertTarget::All,
+                    CssRevertTarget::Element { ref_index } => {
+                        br::CssRevertTarget::Element(*ref_index)
+                    }
+                    CssRevertTarget::Single {
+                        ref_index,
+                        property,
+                    } => br::CssRevertTarget::One {
+                        target: self.pick(*ref_index)?.1.ok_or(Error::Denied)?,
+                        property,
+                    },
+                };
+                engine.revert_css_edits(epoch.get(), t).map_err(map)?;
+                Ok(A::BrowserCssEditsReverted {
+                    session_id,
+                    document_epoch: epoch,
+                })
+            }
+            C::SubmitVisualAnnotationBundle {
+                session_id,
+                bundle,
+                human_confirmed,
+            } => {
+                let valid_layer =
+                    |trust, ep, confirmation| trust == TRUST && ep == epoch && confirmation;
+                require(
+                    human_confirmed
+                        && valid_layer(
+                            bundle.trust,
+                            bundle.document_epoch,
+                            bundle.requires_human_confirmation,
+                        )
+                        && bundle.elements.iter().eq(self.picks.iter().map(|(e, _)| e))
+                        && bundle.css_diffs.as_ref().is_none_or(|d| {
+                            valid_layer(d.trust, d.document_epoch, d.requires_human_confirmation)
+                        }),
+                )?;
+                let brush = bundle
+                    .brush
+                    .map(|b| -> Result<_> {
+                        require(
+                            valid_layer(b.trust, b.document_epoch, b.requires_human_confirmation)
+                                && b.strokes.len() <= MAX_BRUSH_STROKES
+                                && b.strokes
+                                    .iter()
+                                    .all(|s| s.points.len() <= MAX_BRUSH_POINTS_PER_STROKE),
+                        )?;
+                        Ok(br::BrushInput {
+                            frame,
+                            screenshot_ref: b
+                                .screenshot_ref
+                                .as_str()
+                                .parse()
+                                .map_err(|_| Error::Invalid)?,
+                            strokes: b
+                                .strokes
+                                .into_iter()
+                                .map(|s| h::BrushStroke {
+                                    kind: match s.kind {
+                                        BrushStrokeKind::Freehand => h::BrushKind::Freehand,
+                                        BrushStrokeKind::Arrow => h::BrushKind::Arrow,
+                                        BrushStrokeKind::Rectangle => h::BrushKind::Rectangle,
+                                        BrushStrokeKind::Text { label } => {
+                                            h::BrushKind::Text(label)
+                                        }
+                                    },
+                                    points: s
+                                        .points
+                                        .into_iter()
+                                        .map(|p| (p.x_permille, p.y_permille))
+                                        .collect(),
+                                    anchored_element_indices: s.anchored_element_indices,
+                                })
+                                .collect(),
+                        })
+                    })
+                    .transpose()?;
+                let mut samples = vec![];
+                let trace = if let Some(t) = bundle.cursor_trace {
+                    require(
+                        valid_layer(t.trust, t.document_epoch, t.requires_human_confirmation)
+                            && t.samples.len() <= 200
+                            && t.samples
+                                .windows(2)
+                                .all(|p| p[1].t_ms.saturating_sub(p[0].t_ms) >= 50),
+                    )?;
+                    samples.extend(t.samples.into_iter().map(|s| h::CursorSample {
+                        t_ms: s.t_ms,
+                        x_permille: s.x_permille,
+                        y_permille: s.y_permille,
+                        target_ref_idx: s.target_ref_idx,
+                        kind: match s.kind {
+                            CursorSampleKind::Click => h::CursorKind::Click,
+                            CursorSampleKind::Move => h::CursorKind::Move,
+                            CursorSampleKind::Scroll => h::CursorKind::Scroll,
+                            CursorSampleKind::Hover => h::CursorKind::Hover,
+                        },
+                    }));
+                    let frames = t
+                        .keyframes
+                        .into_iter()
+                        .map(|v| {
+                            let asset_ref =
+                                v.asset_ref.as_str().parse().map_err(|_| Error::Invalid)?;
+                            let id = self
+                                .frames
+                                .iter()
+                                .find(|(d, _)| *d == asset_ref)
+                                .ok_or(Error::Stale)?
+                                .1;
+                            let reason = match v.reason {
+                                SemanticKeyframeReason::Click => h::KeyframeReason::Click,
+                                SemanticKeyframeReason::ConsoleError => {
+                                    h::KeyframeReason::ConsoleError
+                                }
+                                SemanticKeyframeReason::NetworkError => {
+                                    h::KeyframeReason::NetworkError
+                                }
+                                SemanticKeyframeReason::DomChange => h::KeyframeReason::DomChange,
+                                SemanticKeyframeReason::RouteChange => {
+                                    h::KeyframeReason::RouteChange
+                                }
+                            };
+                            Ok((
+                                id,
+                                h::SemanticKeyframe {
+                                    t_ms: v.t_ms,
+                                    reason,
+                                    asset_ref,
+                                },
+                            ))
+                        })
+                        .collect::<Result<_>>()?;
+                    Some(br::TraceInput {
+                        samples: &samples,
+                        frames,
+                    })
+                } else {
+                    None
+                };
+                let draft = engine.visual_draft(frame, brush, trace).map_err(map)?;
+                require(!draft.bundle().auto_send_allowed())?;
+                self.draft = Some(draft);
+                Ok(A::VisualAnnotationBundleAccepted {
+                    session_id,
+                    document_epoch: epoch,
+                    element_count: self.picks.len() as u8,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+}

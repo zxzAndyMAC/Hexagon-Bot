@@ -775,13 +775,29 @@ async fn never_starts_on_busy_lock_or_untrusted_binary() -> Test {
     Ok(())
 }
 
+// Complete first-launch checks during installation, outside the protocol deadline.
+fn install_shell_fixture(path: &std::path::Path, body: &str) -> Test {
+    fs::write(
+        path,
+        format!("#!/bin/sh\nif [ \"$1\" = --fixture-check ]; then echo ready; exit 0; fi\n{body}"),
+    )?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let check = std::process::Command::new(path)
+        .arg("--fixture-check")
+        .env_clear()
+        .current_dir(path.parent().ok_or("fixture parent")?)
+        .output()?;
+    assert!(check.status.success());
+    assert_eq!(check.stdout, b"ready\n");
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancel_during_bootstrap_reaps_only_owned_child() -> Test {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let binary = home.join("hex-daemon");
-    fs::write(&binary, b"#!/bin/sh\nexec 3>started\nexec /bin/sleep 10\n")?;
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    install_shell_fixture(&binary, "exec 3>started\nexec /bin/sleep 10\n")?;
     let host = Arc::new(Host::new(home.clone(), binary));
     let client = host.clone();
     let start = tokio::spawn(async move { client.peer().await });

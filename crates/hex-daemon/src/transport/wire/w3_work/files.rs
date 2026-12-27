@@ -542,7 +542,8 @@ impl Root {
             .try_read()
             .map_err(|_| Error::Denied)?;
         let journal_dir = crate::upgrade::data_root(&k.store.root).join("patch-journals");
-        k.store.db.write(move |db| {
+        let root = self.clone();
+        let result = k.store.db.write(move |db| {
             self.check(db)?;
             context::writable(db, &self.session)?;
             content(&text)?;
@@ -572,7 +573,11 @@ impl Root {
                     bytes_written: safe(text.len() as u64)?,
                 },
             })
-        })
+        })?;
+        if let A::WorkspaceFileWritten { result: r } = &result {
+            p2::verify_write(k, root, &r.rel_path);
+        }
+        Ok(result)
     }
     pub fn lock(&self, path: &str, digest: &str) -> Result<Locked> {
         let (dir, target) = self.parent(path)?;
@@ -1755,15 +1760,20 @@ pub(in crate::transport::wire) fn chunked_command(k: &Kernel, s: &Session, c: C)
             let r_chk = root.clone();
             k.store.db.call(move |db| r_chk.check(db))?;
             let conflict_dir = crate::upgrade::data_root(&k.store.root).join("ide-conflicts");
-            shared_chunked_uploads().commit_with_conflict_dir(ChunkedCommitRequest {
-                session_id: &session_id,
-                root: &root,
-                upload_id: &upload_id,
-                expected_sha256,
-                content_sha256: &content_sha256,
-                conflict_dir: &conflict_dir,
-                now_ms: now()?.get(),
-            })
+            let result =
+                shared_chunked_uploads().commit_with_conflict_dir(ChunkedCommitRequest {
+                    session_id: &session_id,
+                    root: &root,
+                    upload_id: &upload_id,
+                    expected_sha256,
+                    content_sha256: &content_sha256,
+                    conflict_dir: &conflict_dir,
+                    now_ms: now()?.get(),
+                })?;
+            if let A::WorkspaceFileWriteCommitted { rel_path, .. } = &result {
+                p2::verify_write(k, root, rel_path);
+            }
+            Ok(result)
         }
         _ => Err(Error::Invalid),
     }

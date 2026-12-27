@@ -476,7 +476,7 @@ impl<'a> Worktrees<'a> {
             lease: Some(lease),
         })
     }
-    fn busy(&self, c: &Checkout) -> Result<bool> {
+    pub(crate) fn busy(&self, c: &Checkout) -> Result<bool> {
         let dir = c.identity.clone();
         let scope = format!("git-{}", c.spec.common_dir_id());
         self.db.db.call(move |db| {
@@ -830,6 +830,7 @@ impl<'a> Worktrees<'a> {
     }
 }
 mod hooks;
+pub(crate) use hooks::resolve_local_git_dirs;
 pub use hooks::{
     Action, DEFAULT_HOOK_TIMEOUT_SECS, HookExecOutput, HookPlan, Invocation,
     MAX_HOOK_OUTPUT_TAIL_BYTES, MAX_HOOK_TIMEOUT_SECS, MIN_HOOK_TIMEOUT_SECS, SetupHookConfig,

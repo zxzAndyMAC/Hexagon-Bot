@@ -32,6 +32,7 @@ const COLD_START: Duration = Duration::from_secs(10);
 pub(crate) const IDLE_REAP_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Host {
+    pub(crate) app: std::sync::OnceLock<std::sync::Weak<tauri::AppHandle>>,
     driver: Driver,
     pub(crate) provider: Option<crate::composer::Provider>,
     pub shell: crate::shell_env::Shell,
@@ -147,6 +148,7 @@ impl Host {
 
     pub fn with_driver(home: PathBuf, binary: PathBuf, driver: Driver) -> Self {
         Self {
+            app: Default::default(),
             driver,
             shell: Default::default(),
             provider: None,
@@ -168,6 +170,16 @@ impl Host {
 
     pub fn closing_receiver(&self) -> watch::Receiver<bool> {
         self.closing.subscribe()
+    }
+
+    /// Immediately dispatches the private authenticated UDS `ZeroSecretLeases` frame
+    /// to `hex-daemon` on macOS sleep or screen-lock (0 WebView involvement).
+    pub async fn dispatch_zero_secret_leases(
+        &self,
+        reason: hex_protocol::SecretLeaseZeroizeReason,
+    ) -> Result<()> {
+        let peer = self.current()?;
+        crate::wake_monitor::send_zero_secret_leases(&peer, reason).await
     }
 
     #[cfg(test)]

@@ -19,7 +19,10 @@ mod transport;
 pub use dev_proxy::DevProxy;
 pub use diagnostics::{ConsoleEntry, ConsoleSource, Diagnostics, NetworkEntry};
 pub use egress::{DevConnector, DevEgress, DevGrant, DevHop, DevSocket};
-pub use engine::{BrowserSession, MAX_DOM_SNAPSHOT_BYTES};
+pub use engine::{
+    BrowserSession, BrushInput, CssRevertTarget, CssStyleMutation, MAX_DOM_SNAPSHOT_BYTES,
+    MatchedStyle, PickedElement, StyleRange, StyleTarget, TraceInput, VisualDraft,
+};
 #[cfg(target_os = "macos")]
 pub use managed::{
     BrowserDriver, DEV_PROXY_BYPASS_LIST, dev_chromium_args, dev_egress_containment_check,

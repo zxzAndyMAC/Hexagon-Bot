@@ -69,7 +69,7 @@ pub(super) fn activate(db: &Connection) -> Result<()> {
         cache_read INTEGER,
         cache_creation INTEGER,
         regression_warning INTEGER NOT NULL DEFAULT 0,
-        masked_through_seq INTEGER);",
+        last_cache_touch_ms INTEGER NOT NULL DEFAULT 0,masked_through_seq INTEGER);",
     )?;
     Ok(())
 }

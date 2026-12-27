@@ -93,6 +93,7 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Resul
             "/dev/null",
         ]);
     }
+    binding.add_dirs(command);
     Ok(None)
 }
 
@@ -338,6 +339,8 @@ impl<H: NativeHost> Run<'_, H> {
             && (used.len() < MAX_ACP_CALLS || used.contains_key(cid))
             && used.insert(cid.to_owned(), AcpCall::Retired).is_none()
             && (call["rawInput"].is_object() || location_read)
+            && self.binding().may_mutate(floor, (call["kind"]=="edit").then(|| call["rawInput"]["file_path"].as_str().or_else(||call["rawInput"]["path"].as_str())).flatten())
+            && call["locations"].as_array().is_none_or(|ls|ls.iter().all(|l|self.binding().may_mutate(floor,l["path"].as_str())))
             && let Some(allow) = acp_option(options, "allow_once")
             && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {

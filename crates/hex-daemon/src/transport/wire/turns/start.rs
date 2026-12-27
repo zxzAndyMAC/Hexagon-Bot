@@ -381,6 +381,7 @@ impl Lane {
             let assembled = context::assemble::assemble(
                 db,
                 context::assemble::AssembleInput {
+                    extras: None,
                     session: s,
                     bot: &bot,
                     backend_id: &self.active.summary.backend_id,

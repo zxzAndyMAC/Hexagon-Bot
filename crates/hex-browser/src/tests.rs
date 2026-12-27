@@ -732,6 +732,32 @@ fn regression_reload_requires_a_new_commit_and_matching_load() -> Result<()> {
 }
 
 #[test]
+fn incremental_diagnostics_distinguish_same_time_and_late_status() {
+    let f = filter();
+    let mut rings = Rings::default();
+    let console =
+        json!({"type":"error","timestamp":10,"args":[{"type":"string","value":"render failed"}]});
+    rings.collect(&f, "Runtime.consoleAPICalled", &console);
+    rings.collect(&f,"Network.requestWillBeSent",&json!({"requestId":"A","timestamp":1,"request":{"url":"https://one.test/path","method":"GET"}}));
+    let (cursor, first) = rings.export_since(&f, 0);
+    assert_eq!(first.console.len(), 1);
+    assert_eq!(first.network[0].status, None);
+    rings.collect(&f, "Runtime.consoleAPICalled", &console);
+    rings.collect(
+        &f,
+        "Network.responseReceived",
+        &json!({"requestId":"A","timestamp":2,"response":{"status":500}}),
+    );
+    let (end, delta) = rings.export_since(&f, cursor);
+    assert!(end > cursor);
+    assert_eq!(delta.console.len(), 1);
+    assert_eq!(delta.network.len(), 1);
+    assert_eq!(delta.network[0].status, Some(500));
+    let (_, empty) = rings.export_since(&f, end);
+    assert!(empty.console.is_empty() && empty.network.is_empty());
+}
+
+#[test]
 fn regression_redirects_close_each_hop_before_reusing_id() {
     let f = filter();
     let mut rings = Rings::default();
@@ -2004,4 +2030,32 @@ fn dev_dom_snapshot_redaction_12kib_utf8_stale_epoch_and_degenerate_box() -> Res
     assert_eq!(mouse_events.lock().map_err(|_| Error::Protocol)?.len(), 2);
     sess.close()?;
     Ok(())
+}
+
+#[test]
+fn visual_edits_are_dev_only_even_with_a_current_frame() -> Result<()> {
+    let (mut public, trace) = open(Mode::Normal)?;
+    let frame = public.capture()?.id;
+    assert_eq!(public.pick_element_at(point()).err(), Some(Error::Denied));
+    assert_eq!(
+        public.preview_css_edits(frame.document_epoch(), &[]).err(),
+        Some(Error::Denied)
+    );
+    assert_eq!(
+        public.revert_css_edits(frame.document_epoch(), CssRevertTarget::All),
+        Err(Error::Denied)
+    );
+    assert_eq!(
+        public.visual_draft(frame, None, None).err(),
+        Some(Error::Denied)
+    );
+    assert!(
+        !trace
+            .methods
+            .lock()
+            .map_err(|_| Error::Protocol)?
+            .iter()
+            .any(|m| m.starts_with("CSS."))
+    );
+    public.close()
 }

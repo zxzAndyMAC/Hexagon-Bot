@@ -36,17 +36,6 @@ fn approval(binding: &NativeBinding) -> Value {
     }
 }
 
-fn sandbox(binding: &NativeBinding) -> Value {
-    if binding.mode() == Mode::ReadOnlyPlan {
-        json!({"type":"readOnly","networkAccess":false})
-    } else {
-        json!({
-            "type":"workspaceWrite","writableRoots":[binding.root],
-            "networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true
-        })
-    }
-}
-
 fn input(text: &str) -> Value {
     json!([{"type":"text","text":text,"text_elements":[]}])
 }
@@ -166,13 +155,17 @@ impl<H: NativeHost> Run<'_, H> {
                 .get("approvalPolicy")
                 .is_some_and(|v| *v != approval(self.binding()))
             || !policy.is_null()
-                && (policy["type"] != sandbox(self.binding())["type"]
+                && (policy["type"] != self.binding().codex_sandbox()["type"]
                     || policy["networkAccess"] == true
-                    || policy["writableRoots"].as_array().is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|root| root.as_str() != self.binding().root.to_str())
-                    }))
+                    || !policy["writableRoots"].is_null()
+                        && policy["writableRoots"].as_array().is_none_or(|paths| {
+                            let expected = self.binding().codex_sandbox();
+                            paths.iter().any(|root| {
+                                expected["writableRoots"]
+                                    .as_array()
+                                    .is_none_or(|list| !list.contains(root))
+                            })
+                        }))
         {
             return Err(Stale);
         }
@@ -183,7 +176,7 @@ impl<H: NativeHost> Run<'_, H> {
     pub(super) async fn codex_turn(&mut self, turn: &mut NativeTurn) -> Result<()> {
         let mut params = json!({
             "threadId":self.id, "cwd":self.binding().root,"input":input(&turn.prompt),
-            "approvalPolicy":approval(self.binding()),"sandboxPolicy":sandbox(self.binding())
+            "approvalPolicy":approval(self.binding()),"sandboxPolicy":self.binding().codex_sandbox()
         });
         if let Some(extra) = self
             .prompt_payload

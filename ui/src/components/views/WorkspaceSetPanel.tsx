@@ -1,0 +1,302 @@
+// ADE-CORE-P2 Wave P2-B: Multi-Repo `WorkspaceSetPanel`.
+// Manages `primary` + up to 8 independently authorized `linked` repos (`read_only` toggle,
+// independent scope status badge, `<alias>://rel/path` preview hint, never merges parent dir).
+import { useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { FolderGit2, Link2, Plus, ShieldCheck, Trash2 } from 'lucide-react'
+import { MAX_LINKED_WORKSPACE_ROOTS, type LinkedWorkspaceRoot } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import {
+  EMPTY_WORKSPACE_SETS,
+  formatCrossRepoUri,
+  validateWorkspaceAlias,
+} from '@/stores/workspaceWorkbenchSlice'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+
+export function WorkspaceSetPanel() {
+  const { t } = useTranslation()
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const workspaceSets = useAppStore((s) => s.workspaceSets ?? EMPTY_WORKSPACE_SETS)
+  const workbenchP2Error = useAppStore((s) => s.workbenchP2Error)
+  const refreshWorkspaceSets = useAppStore((s) => s.refreshWorkspaceSets)
+  const upsertWorkspaceSet = useAppStore((s) => s.upsertWorkspaceSet)
+  const deleteWorkspaceSet = useAppStore((s) => s.deleteWorkspaceSet)
+
+  const [displayName, setDisplayName] = useState('')
+  const [primaryScopeId, setPrimaryScopeId] = useState('')
+  const [linkedRoots, setLinkedRoots] = useState<LinkedWorkspaceRoot[]>([])
+  const [newAlias, setNewAlias] = useState('')
+  const [newLinkedScopeId, setNewLinkedScopeId] = useState('')
+  const [newReadOnly, setNewReadOnly] = useState(true)
+  const [localError, setLocalError] = useState<string | null>(null)
+
+  useEffect(() => {
+    void refreshWorkspaceSets()
+  }, [refreshWorkspaceSets])
+
+  const boundScopeMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const ws of boundWorkspaces) {
+      map.set(ws.scope_id, readableWorkspaceName(ws, ws.scope_id))
+    }
+    return map
+  }, [boundWorkspaces])
+
+  const effectivePrimary = primaryScopeId || boundWorkspaces[0]?.scope_id || ''
+
+  const handleAddLinkedRoot = () => {
+    const alias = newAlias.trim().toLowerCase()
+    if (!validateWorkspaceAlias(alias)) {
+      setLocalError(t('p2b.workspaceSetAliasInvalid'))
+      return
+    }
+    if (!newLinkedScopeId || newLinkedScopeId === effectivePrimary) {
+      setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
+      return
+    }
+    if (linkedRoots.length >= MAX_LINKED_WORKSPACE_ROOTS) {
+      setLocalError(t('p2b.workspaceSetMaxLinked', { max: MAX_LINKED_WORKSPACE_ROOTS }))
+      return
+    }
+    if (
+      linkedRoots.some((r) => r.alias === alias || r.workspace_scope_id === newLinkedScopeId)
+    ) {
+      setLocalError(t('p2b.workspaceSetDuplicate'))
+      return
+    }
+    setLocalError(null)
+    setLinkedRoots((prev) => [
+      ...prev,
+      {
+        alias,
+        workspace_scope_id: newLinkedScopeId,
+        display_name: boundScopeMap.get(newLinkedScopeId) ?? newLinkedScopeId,
+        read_only: newReadOnly,
+      },
+    ])
+    setNewAlias('')
+    setNewLinkedScopeId('')
+  }
+
+  const handleSaveSet = async () => {
+    if (!displayName.trim() || !effectivePrimary) return
+    const saved = await upsertWorkspaceSet({
+      displayName: displayName.trim(),
+      primaryScopeId: effectivePrimary,
+      linkedRoots,
+    })
+    if (saved) {
+      setDisplayName('')
+      setLinkedRoots([])
+      setLocalError(null)
+    }
+  }
+
+  return (
+    <section
+      data-slot="workspace-set-panel"
+      aria-label={t('p2b.workspaceSetTitle')}
+      className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <FolderGit2 className="size-4 text-ink-2" />
+          <h3 className="text-[13.5px] font-semibold text-ink">{t('p2b.workspaceSetTitle')}</h3>
+          <Badge variant="neutral">
+            {t('p2b.workspaceSetLimitBadge', { max: MAX_LINKED_WORKSPACE_ROOTS })}
+          </Badge>
+        </div>
+        <span className="inline-flex items-center gap-1 text-[11.5px] text-ink-3">
+          <ShieldCheck className="size-3.5 text-green-ink" />
+          {t('p2b.workspaceSetIsolationNotice')}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        <Input
+          value={displayName}
+          onChange={(e) => setDisplayName(e.target.value)}
+          placeholder={t('p2b.workspaceSetNamePlaceholder')}
+          aria-label={t('p2b.workspaceSetNamePlaceholder')}
+          data-ws-set-name-input
+        />
+        <Select value={effectivePrimary} onValueChange={setPrimaryScopeId}>
+          <SelectTrigger aria-label={t('p2b.workspaceSetPrimaryLabel')} data-ws-set-primary-select>
+            <SelectValue placeholder={t('p2b.workspaceSetPrimaryLabel')} />
+          </SelectTrigger>
+          <SelectContent>
+            {boundWorkspaces.map((ws) => (
+              <SelectItem key={ws.scope_id} value={ws.scope_id}>
+                {readableWorkspaceName(ws, ws.scope_id)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div className="flex flex-col gap-2 rounded-[var(--r-sm)] bg-inset p-2.5">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-[120px_1fr_auto_auto]">
+          <Input
+            value={newAlias}
+            onChange={(e) => setNewAlias(e.target.value)}
+            placeholder={t('p2b.workspaceSetAliasPlaceholder')}
+            aria-label={t('p2b.workspaceSetAliasPlaceholder')}
+            data-ws-set-alias-input
+            className="font-mono text-[12px]"
+          />
+          <Select value={newLinkedScopeId} onValueChange={setNewLinkedScopeId}>
+            <SelectTrigger aria-label={t('p2b.workspaceSetLinkedScopeLabel')} data-ws-set-linked-select>
+              <SelectValue placeholder={t('p2b.workspaceSetLinkedScopeLabel')} />
+            </SelectTrigger>
+            <SelectContent>
+              {boundWorkspaces
+                .filter((ws) => ws.scope_id !== effectivePrimary)
+                .map((ws) => (
+                  <SelectItem key={ws.scope_id} value={ws.scope_id}>
+                    {readableWorkspaceName(ws, ws.scope_id)}
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+          <label className="flex items-center gap-1.5 text-[12px] text-ink-2">
+            <Switch
+              checked={newReadOnly}
+              onCheckedChange={setNewReadOnly}
+              aria-label={t('p2b.workspaceSetReadOnly')}
+              data-ws-set-readonly-switch
+            />
+            <span>{t('p2b.workspaceSetReadOnly')}</span>
+          </label>
+          <Button
+            size="sm"
+            variant="default"
+            disabled={linkedRoots.length >= MAX_LINKED_WORKSPACE_ROOTS}
+            data-ws-set-add-linked-btn
+            onClick={handleAddLinkedRoot}
+          >
+            <Plus className="size-3.5" />
+            {t('p2b.workspaceSetAddLinked')}
+          </Button>
+        </div>
+
+        {linkedRoots.length > 0 && (
+          <div className="flex flex-col gap-1.5" data-ws-set-draft-linked-list>
+            {linkedRoots.map((root, idx) => (
+              <div
+                key={root.alias}
+                data-ws-set-draft-root={root.alias}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-xs)] bg-surface px-2.5 py-1.5 text-[12px]"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="info" shape="sq" className="font-mono">
+                    {formatCrossRepoUri(root.alias, 'rel/path')}
+                  </Badge>
+                  <span className="text-ink">{root.display_name || root.workspace_scope_id}</span>
+                  <Badge variant={root.read_only ? 'warn' : 'ok'}>
+                    {root.read_only ? t('p2b.workspaceSetReadOnly') : t('p2b.workspaceSetReadWrite')}
+                  </Badge>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Switch
+                    checked={Boolean(root.read_only)}
+                    aria-label={t('p2b.workspaceSetToggleReadOnly', { alias: root.alias })}
+                    data-ws-set-toggle-ro={root.alias}
+                    onCheckedChange={(checked) => {
+                      setLinkedRoots((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, read_only: checked } : item)),
+                      )
+                    }}
+                  />
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => setLinkedRoots((prev) => prev.filter((_, i) => i !== idx))}
+                  >
+                    <Trash2 className="size-3" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {(localError || workbenchP2Error) && (
+        <p role="alert" data-ws-set-error className="text-[12px] text-red-ink">
+          {localError ?? workbenchP2Error?.message}
+        </p>
+      )}
+
+      <div className="flex justify-end">
+        <Button
+          size="sm"
+          variant="primary"
+          disabled={!displayName.trim() || !effectivePrimary}
+          data-ws-set-save-btn
+          onClick={() => void handleSaveSet()}
+        >
+          <Link2 className="size-3.5" />
+          {t('p2b.workspaceSetSave')}
+        </Button>
+      </div>
+
+      {workspaceSets.length > 0 && (
+        <div className="flex flex-col gap-2 border-t border-line-soft pt-2.5" data-ws-set-saved-list>
+          {workspaceSets.map((wsSet) => {
+            const primaryValid = boundScopeMap.has(wsSet.primary_scope_id)
+            return (
+              <div
+                key={wsSet.set_id}
+                data-ws-set-card={wsSet.set_id}
+                className="flex flex-col gap-1.5 rounded-[var(--r-sm)] bg-inset p-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[13px] font-medium text-ink">{wsSet.display_name}</span>
+                    <Badge variant={primaryValid ? 'ok' : 'warn'}>
+                      {primaryValid ? t('p2b.scopeValid') : t('p2b.scopeStale')}
+                    </Badge>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    data-ws-set-delete-btn={wsSet.set_id}
+                    onClick={() => void deleteWorkspaceSet(wsSet.set_id)}
+                  >
+                    <Trash2 className="size-3" />
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(wsSet.linked_roots ?? []).map((r) => {
+                    const valid = boundScopeMap.has(r.workspace_scope_id)
+                    return (
+                      <Badge
+                        key={r.alias}
+                        variant={valid ? (r.read_only ? 'warn' : 'info') : 'err'}
+                        shape="sq"
+                        className="font-mono"
+                      >
+                        {r.alias}:// · {r.read_only ? t('p2b.readOnlyShort') : t('p2b.readWriteShort')}
+                      </Badge>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </section>
+  )
+}

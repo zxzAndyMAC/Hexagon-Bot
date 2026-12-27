@@ -46,7 +46,7 @@ pub struct Diagnostics {
 pub(super) struct Filter(pub SecretRedactor);
 impl Filter {
     // Conservative input/annotation checks are separate from diagnostic rendering.
-    fn allowed_input(&self, raw: &str) -> bool {
+    pub(super) fn allowed_input(&self, raw: &str) -> bool {
         if self.0.inspect(raw).is_err() || raw.chars().any(char::is_control) {
             return false;
         }
@@ -145,6 +145,7 @@ fn push<T>(ring: &mut VecDeque<T>, value: T) {
 // A CDP requestId spans a redirect chain. Only the most recent hop can
 // receive updates. Dropping a ring entry drops its correlation state too.
 struct Hop {
+    cursor: u64,
     key: u64,
     started: f64,
     last: f64,
@@ -212,7 +213,8 @@ fn console_text(filter: &Filter, args: &Value) -> Option<String> {
 
 #[derive(Default)]
 pub(super) struct Rings {
-    console: VecDeque<ConsoleEntry>,
+    console: VecDeque<(u64, ConsoleEntry)>,
+    cursor: u64,
     network: VecDeque<Hop>,
     hash: RandomState,
     sequence: u64,
@@ -220,6 +222,7 @@ pub(super) struct Rings {
 
 impl Rings {
     pub fn collect(&mut self, filter: &Filter, method: &str, params: &Value) {
+        self.cursor = self.cursor.saturating_add(1);
         match method {
             "Log.entryAdded" => {
                 let entry = &params["entry"];
@@ -237,13 +240,16 @@ impl Rings {
                 let text = filter.exception(details);
                 push(
                     &mut self.console,
-                    ConsoleEntry {
-                        level: "error".into(),
-                        text,
-                        source: ConsoleSource::BrowserLog,
-                        category: Some("exception".into()),
-                        timestamp_ms: params["timestamp"].as_f64().unwrap_or_default() as u64,
-                    },
+                    (
+                        self.cursor,
+                        ConsoleEntry {
+                            level: "error".into(),
+                            text,
+                            source: ConsoleSource::BrowserLog,
+                            category: Some("exception".into()),
+                            timestamp_ms: params["timestamp"].as_f64().unwrap_or_default() as u64,
+                        },
+                    ),
                 );
             }
             "Runtime.consoleAPICalled" => {
@@ -284,13 +290,16 @@ impl Rings {
         let text = f.message(text);
         push(
             &mut self.console,
-            ConsoleEntry {
-                level,
-                text,
-                source,
-                category: category.and_then(|s| f.text(s)),
-                timestamp_ms: ms as u64,
-            },
+            (
+                self.cursor,
+                ConsoleEntry {
+                    level,
+                    text,
+                    source,
+                    category: category.and_then(|s| f.text(s)),
+                    timestamp_ms: ms as u64,
+                },
+            ),
         );
     }
 
@@ -318,6 +327,9 @@ impl Rings {
                 return;
             }
             hop.advance(time);
+            if method != "Network.loadingFinished" {
+                hop.cursor = self.cursor;
+            }
             match method {
                 "Network.responseReceived" => hop.response(f, &p["response"]),
                 "Network.loadingFailed" => {
@@ -340,6 +352,7 @@ impl Rings {
             {
                 return;
             }
+            hop.cursor = self.cursor;
             hop.response(f, &p["redirectResponse"]);
             hop.advance(time);
             hop.terminal = true;
@@ -358,6 +371,7 @@ impl Rings {
         push(
             &mut self.network,
             Hop {
+                cursor: self.cursor,
                 key,
                 started: time,
                 last: time,
@@ -376,32 +390,40 @@ impl Rings {
     }
 
     pub fn export(&self, f: &Filter) -> Diagnostics {
-        Diagnostics {
-            console: self
-                .console
-                .iter()
-                .filter(|e| {
-                    f.0.inspect(&e.text).is_ok()
-                        && f.safe(&e.level)
-                        && e.category.as_deref().is_none_or(|s| f.safe(s))
-                })
-                .cloned()
-                .collect(),
-            network: self
-                .network
-                .iter()
-                .map(|hop| &hop.entry)
-                .filter(|e| {
-                    f.safe(&e.request_id)
-                        && f.safe(&e.method)
-                        && f.0.inspect(&e.url).is_ok()
-                        && e.mime.as_deref().is_none_or(|s| f.safe(s))
-                        && e.failed_error
-                            .as_deref()
-                            .is_none_or(|s| f.0.inspect(s).is_ok())
-                })
-                .cloned()
-                .collect(),
-        }
+        self.export_since(f, 0).1
+    }
+    pub fn export_since(&self, f: &Filter, seq: u64) -> (u64, Diagnostics) {
+        (
+            self.cursor,
+            Diagnostics {
+                console: self
+                    .console
+                    .iter()
+                    .filter_map(|(at, e)| (*at > seq).then_some(e))
+                    .filter(|e| {
+                        f.0.inspect(&e.text).is_ok()
+                            && f.safe(&e.level)
+                            && e.category.as_deref().is_none_or(|s| f.safe(s))
+                    })
+                    .cloned()
+                    .collect(),
+                network: self
+                    .network
+                    .iter()
+                    .filter(|hop| hop.cursor > seq)
+                    .map(|hop| &hop.entry)
+                    .filter(|e| {
+                        f.safe(&e.request_id)
+                            && f.safe(&e.method)
+                            && f.0.inspect(&e.url).is_ok()
+                            && e.mime.as_deref().is_none_or(|s| f.safe(s))
+                            && e.failed_error
+                                .as_deref()
+                                .is_none_or(|s| f.0.inspect(s).is_ok())
+                    })
+                    .cloned()
+                    .collect(),
+            },
+        )
     }
 }

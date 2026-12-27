@@ -13,6 +13,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Trees {
+    pools: Mutex<HashMap<WorkspaceScopeId, crate::p2::worktree_pool::WorktreePool>>,
     pending: Mutex<HashMap<HookPlanId, Pending>>,
     entries: Mutex<HashMap<WorktreeId, Arc<Tree>>>,
 }
@@ -217,8 +218,33 @@ impl Kernel {
                 // Place selectable checkouts beside it, never beneath it.
                 let base = git.managed_base()?;
                 crate::upgrade::private(&base)?;
-                let path = base.join(fresh());
-                git.create_from(&root.checkout, &path, &branch_name, base_ref.as_deref())?;
+                let pooled = if base_ref.is_none() {
+                    let mut pools = self
+                        .resources
+                        .trees
+                        .pools
+                        .lock()
+                        .map_err(|_| Error::Stopped)?;
+                    if let Some(pool) = pools.get_mut(&scope) {
+                        let head = git.inspect(&root.checkout)?.0;
+                        match pool.lease(&p2::connect(&self.store)?, &branch_name, &head) {
+                            Ok(lease) => Some(pool.path(&lease)?.to_owned()),
+                            Err(Error::Exhausted) => None,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let path = if let Some(p) = pooled {
+                    p
+                } else {
+                    let path = base.join(fresh());
+                    git.create_from(&root.checkout, &path, &branch_name, base_ref.as_deref())?;
+                    path
+                };
                 let item = git
                     .managed_child(&root.checkout, &path)?
                     .ok_or(Error::OutcomeUnknown)?;
@@ -691,5 +717,240 @@ impl Kernel {
             return Err(Error::Denied);
         }
         hook_resource(&plan.summary, &tree)
+    }
+}
+
+impl Kernel {
+    pub(super) fn pool_status(&self, s: &Session, scope: WorkspaceScopeId) -> Result<R> {
+        let path = self.directory(&scope)?;
+        self.owner(s, None, Some(scope.clone()))?;
+        let key = scope
+            .as_str()
+            .strip_prefix("git-")
+            .ok_or(Error::Denied)?
+            .to_owned();
+        let id = scope.clone();
+        let slots=self.store.db.call(move|db|{
+            let mut stmt=db.prepare("SELECT slot_id,state,leased_worktree_id,cow_seeded,updated_at_ms FROM worktree_pool_slots WHERE workspace_scope_id=? ORDER BY slot_id")?;
+            let mut rows=stmt.query([key])?;
+            let mut slots=vec![];
+            while let Some(r)=rows.next()?{
+                slots.push(WorktreePoolSlotView{workspace_scope_id:id.clone(),slot_id:r.get(0)?,state:decode(json(&r.get::<_,String>(1)?)?)?,leased_worktree_id:r.get::<_,Option<String>>(2)?.map(WorktreeId::new),cow_seeded:r.get(3)?,updated_at_ms:safe(r.get::<_,i64>(4)? as u64)?});
+            }
+            Ok(slots)
+        })?;
+        Ok(R::WorktreePoolStatus {
+            workspace_scope_id: scope,
+            slots,
+            low_disk_paused: p2::free(&path)? < hex_core::MIN_COW_FREE_BYTES,
+        })
+    }
+    pub(super) fn pool_command(&self, s: &Session, c: C) -> Result<A> {
+        use crate::p2::worktree_pool::{WorktreePool, seed_dependencies};
+        let git = self.store.worktrees(&self.gate, self.principal(s)?);
+        match c {
+            C::WarmWorktreePool {
+                workspace_scope_id: scope,
+                target_slots,
+            } => {
+                let n = target_slots.unwrap_or(2);
+                valid((2..=3).contains(&n))?;
+                let owner = self.owner(s, None, Some(scope.clone()))?;
+                let path = self.directory(&scope)?;
+                let root = self.remember_tree(&git, &owner, &path, None)?;
+                let key = root.checkout.spec().common_dir_id().to_string();
+                require(scope.as_str() == format!("git-{key}"))?;
+                let base = git.managed_base()?;
+                crate::upgrade::private(&base)?;
+                let low_disk_paused = p2::free(&base)? < hex_core::MIN_COW_FREE_BYTES;
+                if !low_disk_paused {
+                    let mut pools = self
+                        .resources
+                        .trees
+                        .pools
+                        .lock()
+                        .map_err(|_| Error::Stopped)?;
+                    if !pools.contains_key(&scope) {
+                        let mut db = p2::connect(&self.store)?;
+                        let mut paths=db.prepare("SELECT worktree_path FROM worktree_pool_slots WHERE workspace_scope_id=? ORDER BY slot_id")?.query_map([&key],|r|r.get::<_,String>(0).map(std::path::PathBuf::from))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        let mut seeded = vec![];
+                        if paths.is_empty() {
+                            for _ in 0..n {
+                                let id = fresh();
+                                let dst = base.join(&id);
+                                git.create(&root.checkout, &dst, &format!("hx-pool-{id}"))?;
+                                for name in ["node_modules", ".venv"] {
+                                    if matches!(
+                                        seed_dependencies(&path, &dst, name),
+                                        Ok(hex_core::CowSeedDecision::Clone)
+                                    ) {
+                                        seeded.push(dst.clone());
+                                    }
+                                }
+                                paths.push(dst);
+                            }
+                        }
+                        require(
+                            paths.iter().all(|p| p.parent() == Some(&base))
+                                && self.directory(&scope)? == path,
+                        )?;
+                        let pool = WorktreePool::warm(&self.store, &mut db, &paths)?;
+                        for p in seeded {
+                            db.execute(
+                                "UPDATE worktree_pool_slots SET cow_seeded=1 WHERE worktree_path=?",
+                                [p.to_str().ok_or(Error::Denied)?],
+                            )?;
+                        }
+                        pools.insert(scope.clone(), pool);
+                    }
+                }
+                let R::WorktreePoolStatus { slots, .. } = self.pool_status(s, scope.clone())?
+                else {
+                    return Err(Error::Invalid);
+                };
+                Ok(A::WorktreePoolWarmed {
+                    workspace_scope_id: scope,
+                    slots,
+                    low_disk_paused,
+                })
+            }
+            C::ReleaseWorktreePoolSlot {
+                workspace_scope_id,
+                worktree_id,
+            } => {
+                let tree = self.access(s, &worktree_id)?;
+                require(tree.scope()? == &workspace_scope_id)?;
+                let mut pools = self
+                    .resources
+                    .trees
+                    .pools
+                    .lock()
+                    .map_err(|_| Error::Stopped)?;
+                let pool = pools.get_mut(&workspace_scope_id).ok_or(Error::Stale)?;
+                let lease = pool.current_lease(tree.checkout.spec().worktree_id())?;
+                let _admission = self
+                    .store
+                    .scm
+                    .admission
+                    .try_write()
+                    .map_err(|_| Error::Denied)?;
+                let live = git
+                    .inspect(&tree.checkout)
+                    .ok()
+                    .map(|(_, _, n)| n)
+                    .filter(|_| git.busy(&tree.checkout).is_ok_and(|b| !b));
+                let pending = self
+                    .resources
+                    .trees
+                    .pending
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .values()
+                    .any(|p| p.tree.owner == tree.owner && p.valid());
+                let mut trash = false;
+                let result = pool.release(
+                    &p2::connect(&self.store)?,
+                    lease,
+                    |_| {
+                        let active_turns = live?;
+                        (self.cleanup_check)().then_some((
+                            core::ReclaimPrecheck {
+                                active_turns,
+                                unsaved_approvals: pending.into(),
+                                ..Default::default()
+                            },
+                            0,
+                        ))
+                    },
+                    |_, _| {
+                        trash = true;
+                        Ok(())
+                    },
+                )?;
+                drop(_admission);
+                if trash && live == Some(0) && !pending && (self.cleanup_check)() {
+                    let _ = git.reclaim(&tree.checkout, core::ReclaimPrecheck::default());
+                }
+                self.resources
+                    .trees
+                    .entries
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .remove(&worktree_id);
+                Ok(A::WorktreePoolSlotReleased {
+                    workspace_scope_id,
+                    worktree_id,
+                    reused: result == hex_core::PoolReturn::Reused,
+                })
+            }
+            C::CloneRepository {
+                clone_id,
+                repository_url,
+                parent_workspace_scope_id: scope,
+                target_dir_name,
+                shallow,
+            } => {
+                let path = self.directory(&scope)?;
+                let clone = crate::p2::safe_clone::SafeClone::prepare(
+                    &self.gate,
+                    self.principal(s)?,
+                    &path,
+                    &target_dir_name,
+                    &repository_url,
+                )?
+                .shallow(shallow);
+                let mut db = p2::connect(&self.store)?;
+                let accepted_at_ms = now()?;
+                let session=db.query_row("SELECT id FROM workspace_sessions JOIN workspace_bindings USING(generation) WHERE scope=? ORDER BY id LIMIT 1",[scope.as_str()],|r|r.get::<_,String>(0)).ok().map(SessionId::new);
+                let gate = self.gate.clone();
+                let slot = std::sync::OnceLock::new();
+                gate.host_session(s, &slot)?;
+                let principal = slot.into_inner().ok_or(Error::Denied)?;
+                let store = self.store.clone();
+                let changes = self.changes.clone();
+                let id = clone_id.clone();
+                self.resources.tasks.start("safe-clone", move |cancel| {
+                    let publish = |stage, percent, workspace: Option<WorkspaceScope>| {
+                        if let Some(sid) = session.clone()
+                            && let Ok(updated_at_ms) = now()
+                        {
+                            let event = CloneProgressEvent {
+                                clone_id: id.clone(),
+                                stage,
+                                percent,
+                                message: String::new(),
+                                workspace,
+                                updated_at_ms,
+                            };
+                            let _ = store.db.write(move |db| {
+                                p2::emit(db, &sid, |seq| StreamDeltaEvent::CloneProgress {
+                                    session_id: sid.clone(),
+                                    event,
+                                    seq,
+                                })
+                            });
+                            changes.notify();
+                        }
+                    };
+                    let mut last = 0;
+                    match clone
+                        .cancellable(cancel)
+                        .execute(&mut db, &gate, &principal, |v| {
+                            if v > last {
+                                last = v;
+                                publish(CloneProgressStage::ReceivingObjects, v, None);
+                            }
+                        }) {
+                        Ok(scope) => publish(CloneProgressStage::Completed, 100, Some(scope)),
+                        Err(_) => publish(CloneProgressStage::Failed, last, None),
+                    }
+                })?;
+                Ok(A::RepositoryCloneStarted {
+                    clone_id,
+                    accepted_at_ms,
+                })
+            }
+            _ => Err(Error::Invalid),
+        }
     }
 }

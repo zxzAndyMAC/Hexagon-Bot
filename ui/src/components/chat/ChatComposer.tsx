@@ -31,6 +31,7 @@ import { EpochConfirmBanner } from './EpochConfirmBanner'
 import { UnifiedModelPickerPopover } from './UnifiedModelPickerPopover'
 import { GroupMemberRoutesCapsule, GroupReplyTargetControl, PermissionShieldControl, QuickReplyBar } from './ChatComposerExtras'
 import { ComposerVoiceBar, ComposerVoiceMicTrigger, ComposerVoicePolishCapsule } from './ComposerVoiceBar'
+import { DraftConflictMergeBar } from './DraftConflictMergeBar'
 
 const COMPOSER_MIN_HEIGHT = 44
 const COMPOSER_MAX_HEIGHT = 220
@@ -179,6 +180,7 @@ export function ChatComposer(props: ChatComposerProps) {
   const recentMentionIds = useAppStore((s) => s.recentMentionIds)
 
   const setSessionDraft = useAppStore((s) => s.setSessionDraft)
+  const flushPendingDraftSave = useAppStore((s) => s.flushPendingDraftSave)
   const addPastedSnippet = useAppStore((s) => s.addPastedSnippet)
   const removePastedSnippet = useAppStore((s) => s.removePastedSnippet)
   const addAttachment = useAppStore((s) => s.addAttachment)
@@ -795,6 +797,8 @@ export function ChatComposer(props: ChatComposerProps) {
           />
         )}
 
+        <DraftConflictMergeBar sessionId={sessionId} />
+
         {draftSaveWarning && (
           <div
             role="status"
@@ -902,6 +906,9 @@ export function ChatComposer(props: ChatComposerProps) {
           value={draft}
           aria-activedescendant={activeDescendantId}
           onChange={(e) => updateDraft(e.target.value)}
+          onBlur={() => {
+            if (sessionId) void flushPendingDraftSave(sessionId)
+          }}
           onSelect={(e) => {
             savedSelRef.current = { start: e.currentTarget.selectionStart ?? 0, end: e.currentTarget.selectionEnd ?? 0 }
           }}

@@ -398,6 +398,14 @@ fn apply_patch_inner(
         .execute_patch_batch(effective_mode, approval, &redactor, &parsed.ops, &opts)
         .map_err(|e| format!("Atomic batch patch failed: {e}"))?;
 
+    let window = crate::transport::wire::p2::code_intel::Edit::begin(
+        &ctx.rt.store,
+        &ctx.root.scope,
+        &ctx.active.session_id,
+        &ctx.active.turn_id,
+        primary,
+    )
+    .ok();
     // 2b. Durably record exact post-write file digests into the active turn's `Pending`
     // shadow record so reopen recovery can distinguish attributed managed writes from
     // external edits without ever synthesizing attribution on reopen (`INV-ADE-22`).
@@ -469,7 +477,19 @@ fn apply_patch_inner(
     ctx.rt.changes.notify();
 
     // 4. Run debounced post-edit diagnostics (timeout NEVER fails apply_patch).
-    let diag_tail = ctx.diagnostics.run_post_edit(&diag_req, &redactor);
+    let mut delta = Vec::new();
+    let diag_tail = ctx.diagnostics.run_delta(&diag_req, &redactor, &mut delta);
+    let pulse = window.and_then(|w| w.finish(&ctx.rt.store, delta, &redactor).ok());
+    if let Some((_, stop)) = pulse.as_ref() {
+        ctx.rt.changes.notify();
+        if *stop {
+            ctx.cancel.cancel();
+        }
+    }
+    let diag_tail = pulse
+        .map(|(body, _)| body)
+        .filter(|s| !s.is_empty())
+        .or(diag_tail);
 
     let mut summary =
         if let (Some(hunk_n), Some(first)) = (single_hunk_count, committed.applied_files.first()) {

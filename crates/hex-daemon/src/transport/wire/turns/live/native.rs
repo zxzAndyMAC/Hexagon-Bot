@@ -185,13 +185,28 @@ impl Host {
             self.lane.active.session_id.clone(),
             self.lane.active.summary.bot_id.clone(),
         );
+        let issuer = match protocol {
+            hex_agent::live::NativeProtocol::CodexAppServer
+            | hex_agent::live::NativeProtocol::LegacyCodex => Some("openai"),
+            hex_agent::live::NativeProtocol::ClaudeStream => Some("anthropic"),
+            _ => None,
+        };
+        if let Some(provider) = issuer {
+            p2::accounts_drafts::bind(&self.rt.store, &sid_e, &bid_e, provider)?;
+        }
         let skill_root = root.clone();
-        let (active_ctx, skills) = self.rt.store.db.call(move |db| {
+        let (active_ctx, skills, linked_roots, account) = self.rt.store.db.call(move |db| {
             let session = SessionSummary::get(db, &sid_e)?;
             let bot = Bot::get(db, &bid_e)?;
+            let active = context::epochs::active_for_bot(db, &sid_e, &bid_e)?;
+            let linked = p2::native_roots(db, &session, skill_root.as_ref().map(|r| r.path()))?;
+            let account =
+                p2::accounts_drafts::cli_home(db, &sid_e, &bid_e, active.epoch_no, protocol)?;
             Ok((
-                context::epochs::active_for_bot(db, &sid_e, &bid_e)?,
+                active,
                 skills::resolve_bound_skills_for_turn(db, &session, &bot, skill_root.as_ref())?,
+                linked,
+                account,
             ))
         })?;
         let mut scope = core::sha256(json(&(scope, anchor.identity()?))?.as_bytes()).to_hex();
@@ -207,6 +222,24 @@ impl Host {
         {
             scope = core::sha256(json(&(scope, cid.as_str()))?.as_bytes()).to_hex();
         }
+        if !linked_roots.is_empty() || account.is_some() {
+            let versions: Vec<_> = linked_roots
+                .iter()
+                .map(|r| (&r.alias, r.identity, r.read_only))
+                .collect();
+            scope = core::sha256(json(&(scope, versions, &account))?.as_bytes()).to_hex();
+        }
+        let account_home_override = account
+            .map(|rel| -> Result<_> {
+                let base = crate::upgrade::data_root(&self.rt.store.root)
+                    .canonicalize()?
+                    .join("account-homes");
+                crate::upgrade::private(&base)?;
+                let home = base.join(rel);
+                crate::upgrade::private(&home)?;
+                Ok(home)
+            })
+            .transpose()?;
         let private = private_dir::Private::new(false)?;
         let private_home = private.path();
         require(!private_home.starts_with(path))?;
@@ -280,6 +313,8 @@ impl Host {
         });
         let ade = launcher.as_ref().map(|g| g.binding_pair());
         let binding = NativeBinding {
+            linked_roots,
+            account_home_override,
             subject: fence.token.bot_id,
             session: fence.token.session_id,
             generation: u64::from_be_bytes(
@@ -686,7 +721,12 @@ impl Host {
             input.scenario = core::PromptScenario::CustomBotOrGroup;
             input.group_room_history = room_history;
         }
-        let compiled = core::prompt_engine::compile_prompt_with_skills(&input, active_skills);
+        let compiled = core::prompt_engine::compile_prompt_full(
+            &input,
+            active_skills,
+            self.extras.map.as_ref(),
+            self.extras.pulse.as_ref(),
+        );
         let _audit = compiled.audit;
         let payload = match protocol {
             NativeProtocol::CodexAppServer => {

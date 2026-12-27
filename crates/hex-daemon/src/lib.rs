@@ -6,6 +6,7 @@ pub mod assets;
 pub mod auth;
 pub mod hiring;
 pub mod hooks;
+pub mod p2;
 pub mod scm;
 pub mod search;
 pub mod upgrade;

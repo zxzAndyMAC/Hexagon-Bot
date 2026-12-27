@@ -25,6 +25,7 @@ pub(in crate::transport) struct Resources {
     pub(in crate::transport) ade_mcp: Mutex<HashMap<SessionId, AdeMcpEntry>>,
     next_ade_mcp_listener_id: AtomicU64,
     pub(super) principal: std::sync::OnceLock<Session>,
+    pub(super) tasks: p2::Workers,
     pub(super) trees: worktrees::Trees,
     // One Git memory scope can have several explicitly picked directories.
     // Only the last selection supplies the PTY/SCM working directory.
@@ -43,6 +44,7 @@ impl Default for Resources {
             ade_mcp: Mutex::new(HashMap::new()),
             next_ade_mcp_listener_id: AtomicU64::new(1),
             principal: Default::default(),
+            tasks: Default::default(),
             trees: Default::default(),
             paths: Default::default(),
             terminals: Default::default(),
@@ -52,6 +54,7 @@ impl Default for Resources {
 }
 impl Drop for Resources {
     fn drop(&mut self) {
+        self.tasks.stop();
         self.browser.revoke_all_dev_sessions();
         if let Err(err) = self.shutdown_ade_mcp() {
             let _ = std::io::Write::write_fmt(

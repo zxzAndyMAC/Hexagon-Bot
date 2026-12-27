@@ -75,6 +75,10 @@ mod mac {
             pub(crate) fn wake_epoch() -> u64;
             #[unsafe(method(isSleeping))]
             pub(crate) fn is_sleeping() -> i32;
+            #[unsafe(method(secretZeroizeEpoch))]
+            pub(crate) fn secret_zeroize_epoch() -> u64;
+            #[unsafe(method(secretZeroizeReason))]
+            pub(crate) fn secret_zeroize_reason() -> i32;
             #[unsafe(method(bindMain:))]
             pub(crate) fn bind_main(identity: usize);
             #[unsafe(method(focus))]
@@ -160,6 +164,32 @@ pub fn is_sleeping() -> bool {
     #[cfg(not(target_os = "macos"))]
     {
         false
+    }
+}
+
+pub fn secret_zeroize_epoch() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        Native::secret_zeroize_epoch()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn secret_zeroize_reason() -> Option<hex_protocol::SecretLeaseZeroizeReason> {
+    #[cfg(target_os = "macos")]
+    {
+        match Native::secret_zeroize_reason() {
+            1 => Some(hex_protocol::SecretLeaseZeroizeReason::Sleep),
+            2 => Some(hex_protocol::SecretLeaseZeroizeReason::ScreenLocked),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
     }
 }
 pub fn cancelled() -> ProtocolError {

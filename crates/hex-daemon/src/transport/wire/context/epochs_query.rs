@@ -122,7 +122,9 @@ pub(super) fn load_epoch_capsule(
     let (v, raw) = db
         .query_row(q, params![cap_id.as_str(), sid.as_str()], |r| {
             let gs = match r.get::<_, String>(5)?.as_str() {
-                "speculative_reuse" => CapsuleGenerationSource::SpeculativeReuse,
+                "speculative_reuse" | "shadow_precompact" => {
+                    CapsuleGenerationSource::SpeculativeReuse
+                }
                 "semantic_ai" => CapsuleGenerationSource::SemanticAi,
                 _ => CapsuleGenerationSource::OfflineDeterministic,
             };

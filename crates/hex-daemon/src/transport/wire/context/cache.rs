@@ -119,14 +119,14 @@ pub(in crate::transport::wire) fn record_cache_telemetry(
         false
     };
     db.execute(
-        "INSERT INTO temp.context_cache(session,backend_id,model_id,l0_digest,l1_digest,l2_digest,prefix_tokens,hit_rate_bps,cache_read,cache_creation,regression_warning)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        "INSERT INTO temp.context_cache(session,backend_id,model_id,l0_digest,l1_digest,l2_digest,prefix_tokens,hit_rate_bps,cache_read,cache_creation,regression_warning,last_cache_touch_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
          ON CONFLICT(session) DO UPDATE SET
            backend_id=excluded.backend_id, model_id=excluded.model_id,
            l0_digest=excluded.l0_digest, l1_digest=excluded.l1_digest, l2_digest=excluded.l2_digest,
            prefix_tokens=excluded.prefix_tokens, hit_rate_bps=excluded.hit_rate_bps,
            cache_read=excluded.cache_read, cache_creation=excluded.cache_creation,
-           regression_warning=excluded.regression_warning",
+           last_cache_touch_ms=excluded.last_cache_touch_ms,regression_warning=excluded.regression_warning",
         params![
             session.as_str(),
             meta.backend_id.as_str(),
@@ -138,7 +138,7 @@ pub(in crate::transport::wire) fn record_cache_telemetry(
             hit_rate_bps.map(i64::from),
             counts.cache_read.map(|v| v as i64),
             counts.cache_write.map(|v| v as i64),
-            i64::from(regression_warning),
+            i64::from(regression_warning),now()?.get() as i64,
         ],
     )?;
     Ok(())

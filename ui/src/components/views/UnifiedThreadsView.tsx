@@ -1,0 +1,277 @@
+// ADE-CORE-P2 Wave P2-B: Zero-Body Cross-Workspace Unified Threads View.
+// Displays multi-facet filters (Running / NeedsYou / VerifyAlert / Failed / Workspace / Engine),
+// cursor pagination, and full keyboard navigation (ArrowUp / ArrowDown / Enter / Escape).
+// Strictly never hydrates message bodies (`INV-P2-11`).
+import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import { AlertTriangle, BellDot, GitBranch, Layers, RefreshCw, X } from 'lucide-react'
+import type { ThreadStatusFacet } from '@hexagon/protocol-ts'
+import { useAppStore } from '@/store'
+import { EMPTY_UNIFIED_THREADS } from '@/stores/workspaceWorkbenchSlice'
+import { bindingFor } from '@/keymap'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { IconButton } from '@/components/ui/icon-button'
+import { ShortcutKbd } from '@/components/ui/kbd'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogIcon,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+
+const STATUS_FACETS: Array<{ value: ThreadStatusFacet | 'all'; labelKey: string }> = [
+  { value: 'all', labelKey: 'p2b.facetAll' },
+  { value: 'running', labelKey: 'p2b.facetRunning' },
+  { value: 'needs_you', labelKey: 'p2b.facetNeedsYou' },
+  { value: 'verify_alert', labelKey: 'p2b.facetVerifyAlert' },
+  { value: 'failed', labelKey: 'p2b.facetFailed' },
+  { value: 'idle', labelKey: 'p2b.facetIdle' },
+]
+
+function facetVariant(facet: ThreadStatusFacet): 'info' | 'warn' | 'err' | 'neutral' {
+  switch (facet) {
+    case 'running':
+      return 'info'
+    case 'needs_you':
+    case 'verify_alert':
+      return 'warn'
+    case 'failed':
+      return 'err'
+    default:
+      return 'neutral'
+  }
+}
+
+export function UnifiedThreadsView() {
+  const { t } = useTranslation()
+  const open = useAppStore((s) => s.unifiedThreadsOpen)
+  const setOpen = useAppStore((s) => s.setUnifiedThreadsOpen)
+  const rows = useAppStore((s) => s.unifiedThreads ?? EMPTY_UNIFIED_THREADS)
+  const hasMore = useAppStore((s) => s.unifiedThreadsHasMore)
+  const filter = useAppStore((s) => s.unifiedThreadsFilter)
+  const loading = useAppStore((s) => Boolean(s.workbenchP2BusyByKey['unified_threads:list']))
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
+  const backends = useAppStore((s) => s.backends)
+  const setUnifiedThreadsFilter = useAppStore((s) => s.setUnifiedThreadsFilter)
+  const refreshUnifiedThreads = useAppStore((s) => s.refreshUnifiedThreads)
+  const selectSession = useAppStore((s) => s.selectSession)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+
+  const [selectedIndex, setSelectedIndex] = useState(0)
+
+  useEffect(() => {
+    if (!open) return
+    void refreshUnifiedThreads({ append: false })
+  }, [open, filter.statusFacet, filter.workspaceScopeId, filter.backendId, refreshUnifiedThreads])
+
+  const clampedIdx = rows.length > 0 ? Math.min(selectedIndex, rows.length - 1) : 0
+
+  const openThread = async (sessionId: string) => {
+    setOpen(false)
+    setActiveView('chat')
+    await selectSession(sessionId)
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent
+        data-slot="unified-threads-view"
+        className="flex h-[min(640px,84vh)] w-[min(760px,calc(100vw-32px))] flex-col overflow-hidden p-0"
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            setSelectedIndex((prev) => (rows.length > 0 ? Math.min(rows.length - 1, prev + 1) : 0))
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            setSelectedIndex((prev) => Math.max(0, prev - 1))
+          } else if (e.key === 'Enter' && rows[clampedIdx]) {
+            e.preventDefault()
+            void openThread(rows[clampedIdx].session_id)
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            setOpen(false)
+          }
+        }}
+      >
+        <div className="shrink-0 border-b border-line-soft px-5 py-3.5">
+          <DialogHeader>
+            <DialogIcon tone="mute">
+              <Layers className="size-4" />
+            </DialogIcon>
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="flex items-center gap-2">
+                <span>{t('p2b.unifiedThreadsTitle')}</span>
+                <ShortcutKbd binding={bindingFor('unifiedThreads')} />
+              </DialogTitle>
+              <DialogDescription>{t('p2b.unifiedThreadsSubtitle')}</DialogDescription>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                size="xs"
+                variant="ghost"
+                loading={loading}
+                onClick={() => void refreshUnifiedThreads({ append: false })}
+              >
+                <RefreshCw className="size-3" />
+              </Button>
+              <IconButton label={t('common.close')} size="sm" onClick={() => setOpen(false)}>
+                <X className="size-3.5" />
+              </IconButton>
+            </div>
+          </DialogHeader>
+        </div>
+
+        <div className="flex shrink-0 flex-col gap-2 border-b border-line-soft bg-inset px-5 py-2.5">
+          <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label={t('p2b.facetFilterLabel')}>
+            {STATUS_FACETS.map((item) => {
+              const active =
+                (item.value === 'all' && filter.statusFacet === null) ||
+                filter.statusFacet === item.value
+              return (
+                <Button
+                  key={item.value}
+                  size="xs"
+                  variant={active ? 'primary' : 'default'}
+                  data-threads-facet={item.value}
+                  onClick={() => {
+                    setSelectedIndex(0)
+                    setUnifiedThreadsFilter({
+                      statusFacet: item.value === 'all' ? null : item.value,
+                    })
+                  }}
+                >
+                  {t(item.labelKey)}
+                </Button>
+              )
+            })}
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <Select
+              value={filter.workspaceScopeId ?? '__all__'}
+              onValueChange={(v) => {
+                setSelectedIndex(0)
+                setUnifiedThreadsFilter({ workspaceScopeId: v === '__all__' ? null : v })
+              }}
+            >
+              <SelectTrigger aria-label={t('p2b.filterWorkspace')} data-threads-workspace-filter>
+                <SelectValue placeholder={t('p2b.allWorkspaces')} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__all__">{t('p2b.allWorkspaces')}</SelectItem>
+                {boundWorkspaces.map((ws) => (
+                  <SelectItem key={ws.scope_id} value={ws.scope_id}>
+                    {readableWorkspaceName(ws, ws.scope_id)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select
+              value={filter.backendId ?? '__all__'}
+              onValueChange={(v) => {
+                setSelectedIndex(0)
+                setUnifiedThreadsFilter({ backendId: v === '__all__' ? null : v })
+              }}
+            >
+              <SelectTrigger aria-label={t('p2b.filterEngine')} data-threads-engine-filter>
+                <SelectValue placeholder={t('p2b.allEngines')} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__all__">{t('p2b.allEngines')}</SelectItem>
+                {backends.map((b) => (
+                  <SelectItem key={b.backend_id} value={b.backend_id}>
+                    {b.display_name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3" role="listbox" aria-label={t('p2b.unifiedThreadsTitle')}>
+          {rows.length === 0 ? (
+            <div className="rounded-[var(--r-card)] bg-inset px-4 py-8 text-center text-[12.5px] text-ink-3">
+              {loading ? t('p2b.unifiedThreadsLoading') : t('p2b.unifiedThreadsEmpty')}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-1.5">
+              {rows.map((row, idx) => {
+                const selected = idx === clampedIdx
+                return (
+                  <button
+                    key={row.session_id}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    data-unified-thread-row={row.session_id}
+                    data-selected={selected ? 'true' : 'false'}
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => void openThread(row.session_id)}
+                    className={[
+                      'hx-focus flex w-full cursor-pointer items-center justify-between gap-3 rounded-[var(--r-sm)] px-3 py-2 text-left transition-colors',
+                      selected ? 'bg-hover-2 text-ink' : 'bg-surface hover:bg-hover',
+                    ].join(' ')}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[13px] font-medium text-ink">
+                          {row.title}
+                        </span>
+                        <Badge variant={facetVariant(row.status_facet)}>
+                          {t(`p2b.facet.${row.status_facet}`)}
+                        </Badge>
+                        {row.has_needs_you && <BellDot className="size-3.5 shrink-0 text-orange-ink" />}
+                        {row.has_verify_alert && (
+                          <AlertTriangle className="size-3.5 shrink-0 text-orange-ink" />
+                        )}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-3">
+                        {row.workspace_label && <span>{row.workspace_label}</span>}
+                        {row.worktree_branch && (
+                          <span className="inline-flex items-center gap-1 font-mono">
+                            <GitBranch className="size-3" />
+                            {row.worktree_branch}
+                          </span>
+                        )}
+                        {row.backend_id && <span className="font-mono">{row.backend_id}</span>}
+                        <span className="font-mono tabular-nums">
+                          {t('p2b.epochBadge', { epoch: row.active_epoch_no ?? 1 })}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          {hasMore && (
+            <div className="mt-3 flex justify-center">
+              <Button
+                size="xs"
+                variant="default"
+                loading={loading}
+                data-threads-load-more
+                onClick={() => void refreshUnifiedThreads({ append: true })}
+              >
+                {t('p2b.loadMoreThreads')}
+              </Button>
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}

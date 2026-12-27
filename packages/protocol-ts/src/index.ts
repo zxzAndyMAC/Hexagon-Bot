@@ -1,6 +1,8 @@
 export type * from "./bindings";
 
 import type {
+  AccountProfileInput,
+  AllowlistedFixId,
   ApprovalReceiptId,
   AskWizardDraftAnswer,
   AttachmentToken,
@@ -18,6 +20,8 @@ import type {
   ConfigImportMode,
   ContextUsage,
   CredentialReceiptId,
+  CssRevertTarget,
+  CssStyleMutation,
   DiffAnnotationRef,
   DoubaoTtsResourceId,
   EpochCapsuleDigest,
@@ -27,15 +31,20 @@ import type {
   EpochRotationScope,
   EpochTriggerSource,
   FallbackChainId,
+  FrameId,
   GitStashOp,
   GitSyncOp,
   GroupId,
   GroupTaskId,
   HiringCancelReason,
   HiringId,
+  ImagePoint,
+  LinkedWorkspaceRoot,
+  LspPosition,
   ManagedProcessId,
   McpServerDraftInput,
   McpServerId,
+  MultiElementAnnotationBundle,
   NativeExecutionMode,
   PersonaOverlay,
   QueryRequest,
@@ -55,6 +64,7 @@ import type {
   SttEngineId,
   SubscriptionId,
   TextHighlightRange,
+  ThreadStatusFacet,
   TurnId,
   UiResumeState,
   UserToolHookSpec,
@@ -3162,4 +3172,372 @@ export function createUpsertCliAdapterManifestFrame(
     manifest,
     host_approval_receipt_id: hostApprovalReceiptId ?? null,
   });
+}
+
+// ADE-CORE-P2 operational bounds & frame constructors
+export const MAX_LIVE_LSPS = 2 as const;
+export const MAX_LSP_LOCATIONS = 256 as const;
+export const MAX_LSP_HOVER_BYTES = 16_384 as const;
+export const MAX_REPO_MAP_TOKENS = 1_024 as const;
+export const MAX_REPO_MAP_STATIC_TOKENS = 600 as const;
+export const MAX_REPO_MAP_DYNAMIC_TOKENS = 400 as const;
+export const MAX_REPO_MAP_BYTES = 16_384 as const;
+export const MAX_REPO_MAP_MENTIONED_PATHS = 64 as const;
+export const MAX_VERIFY_PULSE_CARDS = 32 as const;
+export const MAX_VERIFY_PULSE_RENDERED_BYTES = 2_048 as const;
+export const MAX_MULTI_SELECTED_ELEMENTS = 8 as const;
+export const MAX_BRUSH_STROKES = 64 as const;
+export const MAX_BRUSH_POINTS_PER_STROKE = 256 as const;
+export const MAX_BRUSH_COORD_PERMILLE = 1_000 as const;
+export const MAX_CURSOR_TRACE_SAMPLES = 200 as const;
+export const MIN_SEMANTIC_KEYFRAMES = 3 as const;
+export const MAX_SEMANTIC_KEYFRAMES = 6 as const;
+export const MAX_CURSOR_TRACE_DURATION_MS = 10_000 as const;
+export const MIN_WORKTREE_POOL_SLOTS = 2 as const;
+export const MAX_WORKTREE_POOL_SLOTS = 3 as const;
+export const MAX_LINKED_WORKSPACE_ROOTS = 8 as const;
+export const MAX_UNIFIED_THREADS_LIMIT = 100 as const;
+export const MAX_CSS_MUTATIONS_PER_REQUEST = 32 as const;
+export const MAX_DOCTOR_CHECKS = 16 as const;
+export const MAX_ACCOUNT_PROFILES = 64 as const;
+export const MAX_SECRET_REF_URI_BYTES = 256 as const;
+export const MAX_ACCOUNT_LABEL_BYTES = 128 as const;
+export const MAX_WINDOW_ID_BYTES = 128 as const;
+export const SECRET_LEASE_TTL_MS = 300_000 as const;
+
+export function createLspGotoDefinitionFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  position: LspPosition,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "lsp_goto_definition",
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    position,
+  });
+}
+
+export function createLspHoverFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  position: LspPosition,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "lsp_hover",
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    position,
+  });
+}
+
+export function createLspFindReferencesFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  relPath: string,
+  position: LspPosition,
+  includeDeclaration = false,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "lsp_find_references",
+    workspace_scope_id: workspaceScopeId,
+    rel_path: relPath,
+    position,
+    include_declaration: includeDeclaration,
+  });
+}
+
+export function createGetRepoMapFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  options?: { sessionId?: SessionId | null; mentionedPaths?: string[] },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_repo_map",
+    workspace_scope_id: workspaceScopeId,
+    session_id: options?.sessionId ?? null,
+    mentioned_paths: options?.mentionedPaths ?? [],
+  });
+}
+
+export function createGetLspHostStatusFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "get_lsp_host_status" });
+}
+
+export function createGetVerifyPulseFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_verify_pulse",
+    session_id: sessionId,
+  });
+}
+
+export function createGetShadowPrecompactStatusFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  botId?: BotId | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_shadow_precompact_status",
+    session_id: sessionId,
+    bot_id: botId ?? null,
+  });
+}
+
+export function createPickBrowserElementFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  frameId: FrameId,
+  point: ImagePoint,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "pick_browser_element",
+    session_id: sessionId,
+    frame_id: frameId,
+    point,
+  });
+}
+
+export function createPreviewBrowserCssEditsFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  expectedDocumentEpoch: SafeU64,
+  edits: CssStyleMutation[],
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "preview_browser_css_edits",
+    session_id: sessionId,
+    expected_document_epoch: assertSafeU64(expectedDocumentEpoch, "expected_document_epoch"),
+    edits,
+  });
+}
+
+export function createRevertBrowserCssEditsFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  expectedDocumentEpoch: SafeU64,
+  target: CssRevertTarget,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "revert_browser_css_edits",
+    session_id: sessionId,
+    expected_document_epoch: assertSafeU64(expectedDocumentEpoch, "expected_document_epoch"),
+    target,
+  });
+}
+
+export function createSubmitVisualAnnotationBundleFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  bundle: MultiElementAnnotationBundle,
+  humanConfirmed: boolean,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "submit_visual_annotation_bundle",
+    session_id: sessionId,
+    bundle,
+    human_confirmed: humanConfirmed,
+  });
+}
+
+export function createGetWorktreePoolStatusFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "get_worktree_pool_status",
+    workspace_scope_id: workspaceScopeId,
+  });
+}
+
+export function createWarmWorktreePoolFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  targetSlots?: number | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "warm_worktree_pool",
+    workspace_scope_id: workspaceScopeId,
+    target_slots: targetSlots ?? null,
+  });
+}
+
+export function createReleaseWorktreePoolSlotFrame(
+  requestId: RequestId,
+  workspaceScopeId: WorkspaceScopeId,
+  worktreeId: WorktreeId,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "release_worktree_pool_slot",
+    workspace_scope_id: workspaceScopeId,
+    worktree_id: worktreeId,
+  });
+}
+
+export function createCloneRepositoryFrame(
+  requestId: RequestId,
+  cloneId: UuidV7,
+  repositoryUrl: string,
+  parentWorkspaceScopeId: WorkspaceScopeId,
+  targetDirName: string,
+  shallow = false,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "clone_repository",
+    clone_id: cloneId,
+    repository_url: repositoryUrl,
+    parent_workspace_scope_id: parentWorkspaceScopeId,
+    target_dir_name: targetDirName,
+    shallow,
+  });
+}
+
+export function createListWorkspaceSetsFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "list_workspace_sets" });
+}
+
+export function createUpsertWorkspaceSetFrame(
+  requestId: RequestId,
+  displayName: string,
+  primaryScopeId: WorkspaceScopeId,
+  linkedRoots: LinkedWorkspaceRoot[] = [],
+  setId?: UuidV7 | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "upsert_workspace_set",
+    set_id: setId ?? null,
+    display_name: displayName,
+    primary_scope_id: primaryScopeId,
+    linked_roots: linkedRoots,
+  });
+}
+
+export function createDeleteWorkspaceSetFrame(
+  requestId: RequestId,
+  setId: UuidV7,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "delete_workspace_set",
+    set_id: setId,
+  });
+}
+
+export function createListUnifiedThreadsFrame(
+  requestId: RequestId,
+  options?: {
+    statusFacet?: ThreadStatusFacet | null;
+    workspaceScopeId?: WorkspaceScopeId | null;
+    backendId?: BackendId | null;
+    cursor?: string | null;
+    limit?: number | null;
+  },
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_unified_threads",
+    status_facet: options?.statusFacet ?? null,
+    workspace_scope_id: options?.workspaceScopeId ?? null,
+    backend_id: options?.backendId ?? null,
+    cursor: options?.cursor ?? null,
+    limit: options?.limit ?? null,
+  });
+}
+
+export function createRunDoctorChecksFrame(
+  requestId: RequestId,
+  includeAiGuidance = false,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "run_doctor_checks",
+    include_ai_guidance: includeAiGuidance,
+  });
+}
+
+export function createApplyDoctorFixFrame(
+  requestId: RequestId,
+  fixId: AllowlistedFixId,
+  workspaceScopeId?: WorkspaceScopeId | null,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "apply_doctor_fix",
+    fix_id: fixId,
+    workspace_scope_id: workspaceScopeId ?? null,
+  });
+}
+
+export function createListAccountProfilesFrame(
+  requestId: RequestId,
+  provider?: string | null,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "list_account_profiles",
+    provider: provider ?? null,
+  });
+}
+
+export function createUpsertAccountProfileFrame(
+  requestId: RequestId,
+  profile: AccountProfileInput,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "upsert_account_profile",
+    profile,
+  });
+}
+
+export function createDeleteAccountProfileFrame(
+  requestId: RequestId,
+  accountId: string,
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "delete_account_profile",
+    account_id: accountId,
+  });
+}
+
+export function createPreviewAccountSwitchFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  botId: BotId,
+  targetAccountId: string,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, {
+    op: "preview_account_switch",
+    session_id: sessionId,
+    bot_id: botId,
+    target_account_id: targetAccountId,
+  });
+}
+
+export function createSwitchSessionAccountFrame(
+  requestId: RequestId,
+  sessionId: SessionId,
+  botId: BotId,
+  targetAccountId: string,
+  options?: {
+    useShadowDraft?: boolean;
+    hostApprovalReceiptId?: ApprovalReceiptId | null;
+  },
+): Extract<ClientFrame, { type: "command" }> {
+  return createCommandFrame(requestId, {
+    op: "switch_session_account",
+    session_id: sessionId,
+    bot_id: botId,
+    target_account_id: targetAccountId,
+    use_shadow_draft: options?.useShadowDraft ?? false,
+    host_approval_receipt_id: options?.hostApprovalReceiptId ?? null,
+  });
+}
+
+export function createGetSecretProviderStatusFrame(
+  requestId: RequestId,
+): Extract<ClientFrame, { type: "query" }> {
+  return createQueryFrame(requestId, { op: "get_secret_provider_status" });
 }

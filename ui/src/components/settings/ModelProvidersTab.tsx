@@ -12,6 +12,8 @@ import { Badge } from '@/components/ui/badge'
 import { Dot } from '@/components/ui/dot'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { AccountProfilesSection } from './AccountProfilesSection'
+import { SecretProvidersSection } from './SecretProvidersSection'
 
 function honestServiceStatus(
   svc: ServiceView,
@@ -411,6 +413,9 @@ export function ModelProvidersTab() {
           ))}
         </div>
       </section>
+
+      <AccountProfilesSection />
+      <SecretProvidersSection />
     </div>
   )
 }

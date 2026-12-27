@@ -4,7 +4,7 @@
 // P1-5: NeedsYou nav item shows a 6px bg-orange micro-dot when unresolved items exist.
 import { useMemo, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BellDot, FolderGit2, PanelRightClose, PanelRightOpen, UserPlus } from 'lucide-react'
+import { BellDot, FolderGit2, Layers, PanelRightClose, PanelRightOpen, Stethoscope, UserPlus } from 'lucide-react'
 import type { WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore, type MainView } from '@/store'
 import { isHiringDraftUnfinished } from '@/lib/hiringHelpers'
@@ -27,6 +27,8 @@ import { ShortcutKbd } from '@/components/ui/kbd'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { CuaStatusCapsule } from '@/components/views/CuaStatusCapsule'
 import { ScmHookApprovalDialog } from '@/components/views/WorktreeGitHubPanel'
+import { UnifiedThreadsView } from '@/components/views/UnifiedThreadsView'
+import { DoctorModal } from '@/components/views/DoctorModal'
 import { CommandPalette } from './CommandPalette'
 import { ConnectionStatusBanner } from './ConnectionStatusBanner'
 import { GlobalSearchModal } from './GlobalSearchModal'
@@ -70,6 +72,8 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
   const focusMode = useAppStore((s) => s.focusMode)
   const cuaAnnouncement = useAppStore((s) => s.cuaAnnouncement)
   const createNewSession = useAppStore((s) => s.createNewSession)
+  const setUnifiedThreadsOpen = useAppStore((s) => s.setUnifiedThreadsOpen)
+  const setDoctorModalOpen = useAppStore((s) => s.setDoctorModalOpen)
   const needsYouEntries = useAppStore((s) => s.needsYouEntries)
   const needsYouCount = needsYouEntries.length
   const sessions = useAppStore((s) => s.sessions)
@@ -279,6 +283,54 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
             )
           })}
         </nav>
+
+        <div className="mt-1 flex flex-col gap-0.5 px-2">
+          {sidebarCollapsed ? (
+            <>
+              <IconButton
+                label={t('p2b.unifiedThreadsTitle')}
+                action="unifiedThreads"
+                data-open-unified-threads-btn
+                onClick={() => setUnifiedThreadsOpen(true)}
+                className="mx-auto flex"
+              >
+                <Layers className="size-4" />
+              </IconButton>
+              <IconButton
+                label={t('p2b.doctorTitle')}
+                data-open-doctor-btn
+                onClick={() => setDoctorModalOpen(true)}
+                className="mx-auto flex"
+              >
+                <Stethoscope className="size-4" />
+              </IconButton>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-open-unified-threads-btn
+                onClick={() => setUnifiedThreadsOpen(true)}
+                title={`${t('p2b.unifiedThreadsTitle')} · ${formatBinding(bindingFor('unifiedThreads'))}`}
+                className="hx-focus hx-press flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-[13px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              >
+                <Layers className="size-[15px] shrink-0" />
+                <span className="min-w-0 flex-1 truncate text-left">{t('p2b.unifiedThreadsTitle')}</span>
+                <ShortcutKbd binding={bindingFor('unifiedThreads')} />
+              </button>
+              <button
+                type="button"
+                data-open-doctor-btn
+                onClick={() => setDoctorModalOpen(true)}
+                title={t('p2b.doctorTitle')}
+                className="hx-focus hx-press flex h-8 w-full cursor-pointer items-center gap-2 rounded-[var(--r-sm)] px-2.5 text-[13px] text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+              >
+                <Stethoscope className="size-[15px] shrink-0" />
+                <span className="min-w-0 flex-1 truncate text-left">{t('p2b.doctorTitle')}</span>
+              </button>
+            </>
+          )}
+        </div>
 
         {!sidebarCollapsed ? (
           <>
@@ -505,6 +557,8 @@ export function AppShell({ children, macOverride }: { children: ReactNode; macOv
       <GlobalSettingsDialog />
       <EcosystemImportPanel />
       <ScmHookApprovalDialog />
+      <UnifiedThreadsView />
+      <DoctorModal />
     </div>
   )
 }

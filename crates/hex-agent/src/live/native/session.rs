@@ -23,7 +23,17 @@ pub enum NativeProtocol {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+pub struct LinkedNativeRoot {
+    pub alias: String,
+    pub root: PathBuf,
+    pub identity: (u64, u64),
+    pub read_only: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct NativeBinding {
+    pub linked_roots: Vec<LinkedNativeRoot>,
+    pub account_home_override: Option<PathBuf>,
     pub subject: BotId,
     pub session: SessionId,
     pub generation: u64,
@@ -42,38 +52,7 @@ pub struct NativeBinding {
     pub ade: Option<(PathBuf, ContentDigest)>,
 }
 
-impl NativeBinding {
-    pub fn mode(&self) -> Mode {
-        let mode = self
-            .requested
-            .resolve_effective(
-                self.organization.to_autonomy_level(),
-                Some(self.ancestor.to_autonomy_level()),
-            )
-            .min(self.capability);
-        if self.protocol == NativeProtocol::LegacyCodex {
-            Mode::ReadOnlyPlan
-        } else {
-            mode
-        }
-    }
-
-    fn current(&self, host: &impl NativeHost, cancel: &TurnCancel) -> Result<()> {
-        if cancel.is_cancelled()
-            || Instant::now() >= self.expires
-            || self.generation == 0
-            || host.binding()? != *self
-            || self.root.canonicalize().map_err(|_| Stale)? != self.root
-        {
-            return Err(Stale);
-        }
-        let meta = self.root.symlink_metadata().map_err(|_| Stale)?;
-        if !meta.is_dir() || (meta.dev(), meta.ino()) != self.identity {
-            return Err(Stale);
-        }
-        Ok(())
-    }
-}
+mod binding;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct NativeCall {
@@ -394,6 +373,7 @@ impl Installation {
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
         cmd.env("HOME", private).env("TMPDIR", private);
+        binding.account_env(&mut cmd)?;
         binding.current(host, &cancel)?;
         host.register(&binding, &cancel)?;
         let lease = Lease {

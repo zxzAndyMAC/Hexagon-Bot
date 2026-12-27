@@ -179,6 +179,8 @@ fn oc_fixture(
     let root = host.dir.path().canonicalize()?;
     let meta = root.metadata()?;
     let binding = NativeBinding {
+        linked_roots: vec![],
+        account_home_override: None,
         session: spec.fence.token.session_id,
         subject: spec.fence.token.bot_id,
         root,

@@ -3,7 +3,7 @@
 // without ever auto-unbinding workspaces (#232).
 import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BookmarkPlus, Code2, ExternalLink, Pin, PinOff, Search, Terminal, Unlink } from 'lucide-react'
+import { BookmarkPlus, Code2, Download, ExternalLink, Pin, PinOff, Search, Terminal, Unlink } from 'lucide-react'
 import type { ProjectEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
@@ -17,6 +17,8 @@ import { Card } from '@/components/ui/card'
 import { Input, Textarea } from '@/components/ui/input'
 import { StyledSelect } from '@/components/ui/native-select'
 import { Empty } from '@/components/ui/empty'
+import { WorkspaceSetPanel } from './WorkspaceSetPanel'
+import { SafeCloneDialog } from './SafeCloneDialog'
 
 export function ProjectsView() {
   const { t } = useTranslation()
@@ -40,6 +42,7 @@ export function ProjectsView() {
   const openProjectInBuiltinIde = useAppStore((s) => s.openProjectInBuiltinIde)
   const openProjectInExternalEditor = useAppStore((s) => s.openProjectInExternalEditor)
   const openProjectInTerminal = useAppStore((s) => s.openProjectInTerminal)
+  const setSafeCloneDialogOpen = useAppStore((s) => s.setSafeCloneDialogOpen)
 
   const editorName = formatPreferredEditorName(preferredEditor)
   const externalEditorLabel = editorName
@@ -208,6 +211,15 @@ export function ProjectsView() {
             <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-ink">{t('projects.title')}</h1>
             <p className="mt-0.5 text-[12.5px] text-ink-2">{t('projects.subtitle')}</p>
           </div>
+          <Button
+            size="sm"
+            variant="default"
+            data-projects-safe-clone-btn
+            onClick={() => setSafeCloneDialogOpen(true)}
+          >
+            <Download className="size-3.5" />
+            {t('p2b.safeCloneTitle')}
+          </Button>
           <div className="flex flex-wrap items-center gap-2">
             {(projects.length > 0 || boundWorkspaces.length > 0) && (
               <div className="relative w-52">
@@ -551,7 +563,10 @@ export function ProjectsView() {
             </div>
           </div>
         )}
+
+        <WorkspaceSetPanel />
       </div>
+      <SafeCloneDialog />
     </section>
   )
 }

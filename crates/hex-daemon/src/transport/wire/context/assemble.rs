@@ -22,6 +22,7 @@ pub(in crate::transport::wire) struct AssembledPrompt {
 }
 
 pub(in crate::transport::wire) struct AssembleInput<'a> {
+    pub extras: Option<&'a p2::code_intel::Extras>,
     pub session: &'a SessionSummary,
     pub bot: &'a Bot,
     pub backend_id: &'a BackendId,
@@ -150,6 +151,23 @@ pub(in crate::transport::wire) fn assemble(
     if let Some(fenced_mem) = format_fenced_memory(&mem_texts) {
         l1_parts.push(fenced_mem);
     }
+    let map = inp.extras.and_then(|x| x.map.as_ref());
+    if let Some(m) = map.filter(|m| !m.l1().is_empty()) {
+        l1_parts.push(m.l1().to_owned());
+        entry_versions.push(m.entry_version());
+    }
+    let pulse = inp.extras.and_then(|x| x.pulse.as_ref());
+    let mut tail = String::new();
+    if map.is_some() || pulse.is_some() {
+        let quoted =
+            hex_core::prompt_engine::compile_prompt_with_context(&Default::default(), map, pulse);
+        for frag in quoted.untrusted_fragments {
+            tail.push_str(&hex_core::prompt_engine::render_untrusted(
+                &frag.label,
+                &frag.content,
+            ));
+        }
+    }
     let base_l1 = super::cache::conservative_rendered_tokens(&l1_parts.join("\n\n"));
     let fixed = et(l0.constitution_text()).saturating_add(base_l1 + l.tools + l.reserve);
     let anchor_budget = (working.saturating_sub(fixed) as usize)
@@ -205,6 +223,7 @@ pub(in crate::transport::wire) fn assemble(
     let used_tokens = prefix_tokens
         .saturating_add(l2_raw)
         .saturating_add(et(inp.current_user_input))
+        .saturating_add(et(&tail))
         .saturating_add(inp.diff_annotations_tail.map_or(0, et))
         .saturating_add(inp.media_tokens.min(u64::from(u32::MAX)) as u32)
         .saturating_add(l.reserve);
@@ -265,6 +284,7 @@ pub(in crate::transport::wire) fn assemble(
         citations: inp.citations,
     };
     gated.append_to_l3(&mut l3);
+    l3.current_user_input.push_str(&tail);
     let l3_user_input = l3.current_user_input.clone();
     let envelope = PromptEnvelope::new(l0, l1, l2, l3).map_err(|_| Error::Invalid)?;
     let cache_key = envelope.cache_key();
@@ -393,6 +413,7 @@ mod tests {
         let be = BackendId::new(fresh());
         let run = |bot: &Bot, intent: TurnIntent| {
             let inp = AssembleInput {
+                extras: None,
                 session: &session,
                 bot,
                 backend_id: &be,

@@ -84,8 +84,13 @@ impl AgentRef {
         if self.agent() == Agent::Claude {
             cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
+        binding.account_env(&mut cmd).map_err(|_| Error::Denied)?;
         if self.agent() == Agent::Codex && binding.protocol == NativeProtocol::CodexAppServer {
-            append_codex_mcp_disables(&mut cmd, home);
+            if let Some(config) = &binding.account_home_override {
+                disable_codex_mcp_from(&mut cmd, &config.join("config.toml"));
+            } else {
+                append_codex_mcp_disables(&mut cmd, home);
+            }
         }
         cmd.current_dir(&binding.root)
             .stdin(Stdio::piped())
@@ -167,8 +172,16 @@ impl Live {
 /// for every unmanaged user MCP server so direct Codex app-server sessions cannot spawn external
 /// side-channel MCP processes (e.g., `node_repl`) while keeping user auth and model settings intact.
 fn append_codex_mcp_disables(cmd: &mut Command, home: &Path) {
+    disable_codex_mcp_from(cmd, &home.join(".codex/config.toml"));
+}
+fn disable_codex_mcp_from(cmd: &mut Command, path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt;
     const MAX_CONFIG_BYTES: u64 = 256 * 1024;
-    let Ok(file) = File::open(home.join(".codex/config.toml")) else {
+    let Ok(file) = File::options()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    else {
         return;
     };
     let mut raw = Vec::new();

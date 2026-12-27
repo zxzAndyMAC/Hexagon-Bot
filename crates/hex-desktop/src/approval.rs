@@ -155,6 +155,7 @@ pub fn native_frame(body: &InvokeBody) -> Result<ClientFrame> {
 
 #[derive(Serialize, PartialEq, Eq, Clone, Copy)]
 pub enum Kind {
+    SwitchSessionAccount,
     TestServiceMinimalGeneration,
     SetSessionPermissionMode,
     ResolveToolApproval,
@@ -533,7 +534,8 @@ pub async fn run(
 fn is_w34a_gated(c: &C) -> bool {
     matches!(
         c,
-        C::PrepareAppUpdateRestart { .. }
+        C::SwitchSessionAccount { .. }
+            | C::PrepareAppUpdateRestart { .. }
             | C::ApplyConfigBackupImport { .. }
             | C::ApplyEcosystemImport { .. }
             | C::CreateGitHubPullRequest { .. }
@@ -630,6 +632,51 @@ pub(crate) async fn git_review(peer: &Peer, c: &C) -> Result<(String, [u8; 32])>
 async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
     let lang = native::text::current();
     match c {
+        C::SwitchSessionAccount {
+            session_id,
+            bot_id,
+            target_account_id,
+            use_shadow_draft,
+            host_approval_receipt_id: None,
+        } => {
+            let QueryResponse::AccountSwitchPreview { preview } = crate::bridge::query(
+                peer,
+                QueryRequest::PreviewAccountSwitch {
+                    session_id: session_id.clone(),
+                    bot_id: bot_id.clone(),
+                    target_account_id: target_account_id.clone(),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            if !preview.requires_user_confirm
+                || preview.action_digest.is_none()
+                || *use_shadow_draft && !preview.has_shadow_draft
+            {
+                return Err(denied());
+            }
+            let resource = digest(&preview)?;
+            let decision = digest(&("SwitchSessionAccount", &preview, use_shadow_draft))?;
+            let body = format!(
+                "{} → {}\n{} tokens · {} µUSD\n{}",
+                preview.from_account_id,
+                preview.to_account_id,
+                preview.est_cache_rebuild_tokens.get(),
+                preview.est_cost_microusd.get(),
+                lang.decision_hash((&hex(&decision),))?
+            );
+            Ok(W34aReview {
+                required: true,
+                kind: Kind::SwitchSessionAccount,
+                target: session_id.to_string(),
+                expected: hex(&resource),
+                resource,
+                decision,
+                body,
+            })
+        }
         C::PrepareAppUpdateRestart {
             target_version,
             expected_sha256,
@@ -1034,7 +1081,11 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
 ) -> Result<Instant> {
     // Never trust any pre-populated receipt from the caller; always clear first.
     match c {
-        C::PrepareAppUpdateRestart {
+        C::SwitchSessionAccount {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::PrepareAppUpdateRestart {
             host_approval_receipt_id,
             ..
         }
@@ -1100,7 +1151,11 @@ async fn authorize_w34a<F: Future<Output = Result<()>>>(
     })
     .await?;
     match c {
-        C::PrepareAppUpdateRestart {
+        C::SwitchSessionAccount {
+            host_approval_receipt_id,
+            ..
+        }
+        | C::PrepareAppUpdateRestart {
             host_approval_receipt_id,
             ..
         }

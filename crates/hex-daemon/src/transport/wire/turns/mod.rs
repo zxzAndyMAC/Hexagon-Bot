@@ -50,6 +50,7 @@ enum Job {
     ),
     Revoke(Vec<TurnId>),
     DrainOutbox,
+    Shadow(context::speculative::Clock),
 }
 struct ActiveSessionTree {
     root: teardown::AgentTreeTeardownGuard,
@@ -176,7 +177,7 @@ impl Engine {
         let services = live::LiveServices {
             approvals: approvals.clone(),
             acp_capabilities: acp_capabilities.clone(),
-            diagnostics: live::tools::diagnostics::DiagnosticsCoordinator::default(),
+            diagnostics: store.p2.diagnostics.clone(),
         };
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let tx = std::sync::Arc::new(tx);
@@ -187,6 +188,7 @@ impl Engine {
             .name("offline-driver".into())
             .spawn(move || {
                 let mut lanes = Lanes::new();
+                let mut clocks = HashMap::new();
                 let mut running = live::Workers::new(worker_cancels, services);
                 let runtime = live::Runtime {
                     store: store.clone(),
@@ -197,13 +199,18 @@ impl Engine {
                 };
                 drain_speculative_outbox(&store, "offline-driver", 2);
                 loop {
-                    let deadline = lanes.values().map(|l| l.due).min();
+                    let shadow = context::speculative::tick(&runtime, &mut clocks);
+                    let deadline = lanes.values().map(|l| l.due).chain(shadow).min();
                     let msg = match deadline {
                         Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
                         None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                     };
                     match msg {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Ok(Job::Shadow(clock)) => {
+                            clocks.insert(clock.session.session_id.clone(), clock);
+                            continue;
+                        }
                         Ok(Job::DrainOutbox) => {
                             worker_drain_pending.store(false, std::sync::atomic::Ordering::Release);
                             running.collect();
@@ -388,6 +395,7 @@ impl Engine {
                         }
                     }
                 }
+                context::speculative::shutdown(&store);
             })?;
         Ok(Self {
             decisions: Default::default(),

@@ -129,6 +129,9 @@ import { DemoW3Controller } from './demoW3Handlers'
 import { DemoW32bController } from './demoW32bHandlers'
 import { DemoP1bController } from './demoP1bHandlers'
 import { DemoP1cController } from './demoP1cHandlers'
+import { DemoP2aController } from './demoP2aHandlers'
+import { DemoP2bController } from './demoP2bHandlers'
+import { DemoP2cController } from './demoP2cHandlers'
 import {
   handleDemoW3ServiceCommand,
   handleDemoW3ServiceQuery,
@@ -342,6 +345,9 @@ export class DemoTransport implements HexClient {
   public readonly w32b: DemoW32bController
   public readonly p1b: DemoP1bController
   public readonly p1c: DemoP1cController
+  public readonly p2a: DemoP2aController
+  public readonly p2b: DemoP2bController
+  public readonly p2c: DemoP2cController
   private navigateHandler: DesktopNavigateHandler | null = null
   private attachmentsHandler: DesktopAttachmentsHandler | null = null
   private mediaBatchHandler: DesktopMediaBatchStartedHandler | null = null
@@ -1287,6 +1293,27 @@ export class DemoTransport implements HexClient {
       emit: (predicate, payload) => this.emit(predicate, payload),
     })
     this.backends = this.p1c.enrichBackends(this.backends)
+    this.p2a = new DemoP2aController({
+      nowMs,
+      nextStreamSeq: () => ++this.streamSeq,
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    })
+    this.p2b = new DemoP2bController({
+      nowMs,
+      nextStreamSeq: () => ++this.streamSeq,
+      listSessions: () => [...this.sessions.values()],
+      listWorkspaces: () => [...this.boundWorkspaces],
+      registerClonedWorkspace: (ws) => {
+        if (ws.kind !== 'unbound') this.upsertBoundWorkspace(ws)
+      },
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    })
+    this.p2c = new DemoP2cController({
+      nowMs,
+      nextStreamSeq: () => ++this.streamSeq,
+      sessionDrafts: this.w3.w33b.sessionDrafts,
+      emit: (predicate, payload) => this.emit(predicate, payload),
+    })
   }
 
   private w3ServicesCtx(): DemoW3ServicesContext {
@@ -2238,6 +2265,12 @@ export class DemoTransport implements HexClient {
         if (p1bRes) return p1bRes
         const p1cRes = this.p1c.handleQuery(req)
         if (p1cRes) return p1cRes
+        const p2aRes = this.p2a.handleQuery(req)
+        if (p2aRes) return p2aRes
+        const p2bRes = this.p2b.handleQuery(req)
+        if (p2bRes) return p2bRes
+        const p2cRes = this.p2c.handleQuery(req)
+        if (p2cRes) return p2cRes
         // Fail-closed: reject unsupported/unknown query ops rather than falling off the switch.
         // Uses a narrow cast so TypeScript compiles cleanly both when all QueryRequest variants
         // are handled above (`never`) and when newer protocol unions add additional query ops.
@@ -2423,6 +2456,7 @@ export class DemoTransport implements HexClient {
 
         this.streamDemoReply(snap, botId, turnId, backendId, modelId, req.text, routingRationale)
         this.w3.w33b.onSessionMessageSent(req.session_id)
+        this.p2c.onSessionDraftCleared(req.session_id)
 
         return {
           op: 'message_accepted',
@@ -3292,8 +3326,17 @@ export class DemoTransport implements HexClient {
           }
           return w3SvcRes
         }
+        if (req.op === 'save_session_draft') {
+          const conflict = this.p2c.checkDraftCas(req, ts)
+          if (conflict) return conflict
+        }
         const w3Res = this.w3.handleCommand(req)
-        if (w3Res) return w3Res
+        if (w3Res) {
+          if (req.op === 'save_session_draft' && w3Res.op === 'session_draft_saved') {
+            return this.p2c.finalizeDraftSave(req, w3Res, ts)
+          }
+          return w3Res
+        }
         const afterForceClose =
           req.op === 'update_group_task' ? this.p1b.checkGroupTaskCloseGuard(req, ts) : null
         const w32bRes = this.w32b.handleCommand(req, ts)
@@ -3312,13 +3355,20 @@ export class DemoTransport implements HexClient {
               }
             }
           }
-          if (w32bRes.op === 'session_deleted') this.w3.w33b.onSessionDeleted(w32bRes.session_id)
+          if (w32bRes.op === 'session_deleted') {
+            this.w3.w33b.onSessionDeleted(w32bRes.session_id)
+            this.p2c.onSessionDraftCleared(w32bRes.session_id)
+          }
           return w32bRes
         }
         const p1bRes = this.p1b.handleCommand(req, ts)
         if (p1bRes) return p1bRes
         const p1cRes = this.p1c.handleCommand(req, ts)
         if (p1cRes) return p1cRes
+        const p2bRes = this.p2b.handleCommand(req, ts)
+        if (p2bRes) return p2bRes
+        const p2cRes = this.p2c.handleCommand(req, ts)
+        if (p2cRes) return p2cRes
         // Fail-closed: host-only commands (e.g. raw path binding) cannot be dispatched from renderer.
         throw new ProtocolErrorException({
           code: 'unauthorized',
@@ -3486,6 +3536,9 @@ export class DemoTransport implements HexClient {
     this.w3.dispose()
     this.p1b.reset()
     this.p1c.reset()
+    this.p2a.reset()
+    this.p2b.reset()
+    this.p2c.reset()
     for (const t of this.timers) clearTimeout(t)
     this.timers.clear()
     for (const [id, sub] of this.subs.entries()) {

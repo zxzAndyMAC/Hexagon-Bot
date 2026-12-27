@@ -98,6 +98,10 @@ import { createSessionEpochSlice, type SessionEpochSlice } from './stores/sessio
 import { createMcpHooksSlice, type McpHooksSlice } from './stores/mcpHooksSlice'
 import { createAskCollabSlice, type AskCollabSlice } from './stores/askCollabSlice'
 import { createEnginesD61Slice, type EnginesD61Slice } from './stores/enginesD61Slice'
+import { createCodeIntelPulseSlice, type CodeIntelPulseSlice } from './stores/codeIntelPulseSlice'
+import { createVisualOverlaySlice, type VisualOverlaySlice } from './stores/visualOverlaySlice'
+import { createWorkspaceWorkbenchSlice, type WorkspaceWorkbenchSlice } from './stores/workspaceWorkbenchSlice'
+import { createAccountsSecretsSlice, type AccountsSecretsSlice } from './stores/accountsSecretsSlice'
 import type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 import { readPersistedDrafts, readPersistedStashedDrafts } from './stores/draftPersistence'
 import {
@@ -118,6 +122,10 @@ export type { SessionEpochSlice } from './stores/sessionEpochSlice'
 export type { McpHooksSlice } from './stores/mcpHooksSlice'
 export type { AskCollabSlice } from './stores/askCollabSlice'
 export type { EnginesD61Slice } from './stores/enginesD61Slice'
+export type { CodeIntelPulseSlice } from './stores/codeIntelPulseSlice'
+export type { VisualOverlaySlice } from './stores/visualOverlaySlice'
+export type { WorkspaceWorkbenchSlice } from './stores/workspaceWorkbenchSlice'
+export type { AccountsSecretsSlice } from './stores/accountsSecretsSlice'
 export type { WorkbenchIdeExtensions } from './stores/workbenchSlice'
 export type {
   EnginesFilterKey,
@@ -337,7 +345,7 @@ function pruneInvalidOverrides(
   return changed ? next : overrides
 }
 
-export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice {
+export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'>, BrowserCuaSlice, WorktreeGitHubSlice, AdeP0Slice, WorkbenchIdeExtensions, IdeWorkspaceSlice, GitSearchSlice, SessionEpochSlice, McpHooksSlice, AskCollabSlice, EnginesD61Slice, CodeIntelPulseSlice, VisualOverlaySlice, WorkspaceWorkbenchSlice, AccountsSecretsSlice {
   // Transport & connection readiness (no undefined events; probed via protocol_info)
   client: HexClient
   connected: boolean
@@ -785,6 +793,10 @@ export const useAppStore = create<AppState>((set, get) => {
       get().dismissGroupTaskCloseGuard()
       get().resetAskCollabState()
       get().resetEnginesD61Transient()
+      get().resetCodeIntelPulseTransient()
+      get().resetVisualOverlayTransient()
+      get().resetWorkspaceWorkbenchTransient()
+      get().resetAccountsSecretsTransient()
       get().recordResyncRecoverySummary(notice)
       const activeSessionId = get().activeSessionId
       const [boundWsRes, sessRes, backendsRes, debugRes, cuaGlobalRes, chainsRes, botsRes, activeSessSnap] = await Promise.all([
@@ -924,6 +936,10 @@ export const useAppStore = create<AppState>((set, get) => {
     ...createMcpHooksSlice((partial) => set(partial), () => get()),
     ...createAskCollabSlice((partial) => set(partial), () => get()),
     ...createEnginesD61Slice((partial) => set(partial), () => get()),
+    ...createCodeIntelPulseSlice((partial) => set(partial), () => get()),
+    ...createVisualOverlaySlice((partial) => set(partial), () => get()),
+    ...createWorkspaceWorkbenchSlice((partial) => set(partial), () => get()),
+    ...createAccountsSecretsSlice((partial) => set(partial), () => get()),
 
     client: initialClient,
     connected: false,
@@ -1049,6 +1065,10 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetArtifactsTransient()
       get().resetAdeP0Transient()
       get().resetEnginesD61State()
+      get().resetCodeIntelPulseState()
+      get().resetVisualOverlayState()
+      get().resetWorkspaceWorkbenchState()
+      get().resetAccountsSecretsState()
       await prevClient.dispose().catch(() => {})
       bindClientHandlers(client)
       sessionLoadToken += 1
@@ -1466,6 +1486,10 @@ export const useAppStore = create<AppState>((set, get) => {
       get().resetMcpHooksState()
       get().resetAskCollabState()
       get().resetEnginesD61State()
+      get().resetCodeIntelPulseState()
+      get().resetVisualOverlayState()
+      get().resetWorkspaceWorkbenchState()
+      get().resetAccountsSecretsState()
       await client.dispose().catch(() => {})
     },
 
@@ -2619,6 +2643,9 @@ export const useAppStore = create<AppState>((set, get) => {
   },
 
   applyStreamDelta: (delta) => {
+    if (delta.kind === 'verify_pulse_updated' || delta.kind === 'shadow_precompact_ready') { get().applyCodeIntelStreamDelta(delta); return }
+    if (delta.kind === 'clone_progress') { get().applyCloneProgressStreamDelta(delta); return }
+    if (delta.kind === 'session_draft_updated') { get().applySessionDraftUpdated(delta); return }
     const sessionId = delta.kind === 'switchover' ? delta.trace.session_id : delta.session_id
     const state = get()
 

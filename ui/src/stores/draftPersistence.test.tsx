@@ -230,4 +230,81 @@ describe('W33B-UI Round-1 Audit Regressions (B1, B2, N1)', () => {
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
     expect(useAppStore.getState().queuedMessagesBySession[sid]?.map((m) => m.text)).toEqual(['Queued despite missing alert'])
   })
+
+  it('P2-C: uses 250ms debounce, zero localStorage draft reads/writes in Live mode, ignores self window_id echo, and surfaces base_revision CAS conflicts', async () => {
+    expect(DRAFT_DEBOUNCE_MS).toBe(250)
+    vi.useFakeTimers()
+    const backing = new DemoTransport({ streamDelayMs: 0 })
+    const live = createLiveProxy(backing)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem')
+    const querySpy = vi.spyOn(live, 'query')
+    const cmdSpy = vi.spyOn(live, 'command')
+
+    await act(async () => {
+      await useAppStore.getState().setClient(live)
+      await useAppStore.getState().bootstrap()
+    })
+    const sid = useAppStore.getState().activeSessionId!
+    const selfWindowId = useAppStore.getState().selfWindowId
+    expect(selfWindowId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+
+    setItemSpy.mockClear()
+    getItemSpy.mockClear()
+    cmdSpy.mockClear()
+
+    // Typing triggers SaveSessionDraft at 250ms with base_revision & window_id and ZERO localStorage draft access
+    await act(async () => { useAppStore.getState().setSessionDraft(sid, 'Live SQLite draft v1') })
+    await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS - 1) })
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'save_session_draft')).toBe(false)
+
+    await act(async () => { vi.advanceTimersByTime(1) })
+    await flushMicrotasks()
+
+    const saveCall = cmdSpy.mock.calls.find(([c]) => c.op === 'save_session_draft')?.[0]
+    expect(saveCall && saveCall.op === 'save_session_draft' && saveCall.base_revision).toBe(0)
+    expect(saveCall && saveCall.op === 'save_session_draft' && saveCall.window_id).toBe(selfWindowId)
+    expect(useAppStore.getState().draftRevisionBySession[sid]).toBe(1)
+
+    const draftStorageWrites = setItemSpy.mock.calls.filter(([k]) => k.includes('persistedSessionDrafts') || k.includes('stashedDraftBySession'))
+    const draftStorageReads = getItemSpy.mock.calls.filter(([k]) => k.includes('persistedSessionDrafts') || k.includes('stashedDraftBySession'))
+    expect(draftStorageWrites).toHaveLength(0)
+    expect(draftStorageReads).toHaveLength(0)
+
+    // Echo filter: session_draft_updated from selfWindowId MUST NOT trigger re-hydration
+    querySpy.mockClear()
+    await act(async () => {
+      useAppStore.getState().applyStreamDelta({
+        kind: 'session_draft_updated',
+        session_id: sid,
+        revision: 1,
+        writer_window_id: selfWindowId,
+        updated_at_ms: Date.now(),
+        cleared: false,
+        seq: 101,
+      })
+    })
+    await flushMicrotasks()
+    expect(querySpy.mock.calls.some(([q]) => q.op === 'get_session_draft')).toBe(false)
+
+    // Another window writes revision 2 -> local save using stale base_revision=1 returns SessionDraftConflict without dropping local text!
+    const otherWindowId = '0194f000-0000-7000-8000-00000000abcd'
+    backing.p2c.simulateExternalWindowDraftUpdate(sid, 'Updated in window B', otherWindowId)
+    await act(async () => { useAppStore.getState().setSessionDraft(sid, 'Local conflicting edit in window A') })
+    await act(async () => { vi.advanceTimersByTime(DRAFT_DEBOUNCE_MS) })
+    await flushMicrotasks()
+
+    expect(useAppStore.getState().draftsBySession[sid]).toBe('Local conflicting edit in window A')
+    expect(useAppStore.getState().draftConflictBySession[sid]?.server_revision).toBe(2)
+    expect(useAppStore.getState().draftConflictBySession[sid]?.server_text).toBe('Updated in window B')
+
+    // Resolving conflict with concat_both saves cleanly against server_revision=2 -> revision 3!
+    await act(async () => {
+      await useAppStore.getState().resolveDraftConflict(sid, 'concat_both')
+    })
+    await flushMicrotasks()
+    expect(useAppStore.getState().draftConflictBySession[sid]).toBeNull()
+    expect(useAppStore.getState().draftsBySession[sid]).toBe('Updated in window B\n\nLocal conflicting edit in window A')
+    expect(useAppStore.getState().draftRevisionBySession[sid]).toBe(3)
+  })
 })

@@ -396,7 +396,10 @@ fn has_url_userinfo(text: &str) -> bool {
     authority.contains('@')
 }
 
-fn resolve_local_git_dirs(target: &Path, is_bare_git_dir: bool) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn resolve_local_git_dirs(
+    target: &Path,
+    is_bare_git_dir: bool,
+) -> Result<(PathBuf, PathBuf)> {
     let git_dir = if is_bare_git_dir {
         let meta = target.symlink_metadata().map_err(|_| Error::Denied)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {

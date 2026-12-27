@@ -469,6 +469,11 @@ fn needs_schema(db: &Connection) -> Result<bool> {
         "question_bubbles",
         "cli_interop_leases",
         "cli_adapter_manifests",
+        "lsp_symbol_cache",
+        "shadow_compaction_drafts",
+        "worktree_pool_slots",
+        "workspace_sets",
+        "account_profiles",
     ] {
         if !db.table_exists(None, table)? {
             return Ok(true);
@@ -476,6 +481,8 @@ fn needs_schema(db: &Connection) -> Result<bool> {
     }
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='resume_queue')
+       OR (SELECT count(*) < 2 FROM pragma_table_info('session_drafts')
+           WHERE name IN ('revision','writer_window_id'))
        OR EXISTS(SELECT 1 FROM effects e WHERE e.status='OutcomeUnknown' AND NOT EXISTS
           (SELECT 1 FROM resume_checkpoints c WHERE c.turn=e.turn_id AND c.action=e.action_key))",
         [],

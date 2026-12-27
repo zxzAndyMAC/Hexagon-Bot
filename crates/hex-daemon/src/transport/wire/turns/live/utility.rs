@@ -654,6 +654,8 @@ fn run_one_shot_native(
     let private_home = TempPrivateHome::new(&ro_dir.path, &host_home)?;
     let run_uuid = uid();
     let binding = NativeBinding {
+        linked_roots: vec![],
+        account_home_override: None,
         subject: target_bot,
         session: target_session,
         generation: u64::from_be_bytes(

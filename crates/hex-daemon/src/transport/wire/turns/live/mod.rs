@@ -270,6 +270,17 @@ impl Workers {
                 services.clone(),
             );
             let run_result = host.execute();
+            if run_result.is_ok()
+                && !is_maint
+                && let Some(sender) = relay.upgrade()
+                && let Ok(Some(clock)) = context::speculative::clock(
+                    &worker,
+                    &host.lane.active.session_id,
+                    &host.lane.active.summary,
+                )
+            {
+                let _ = sender.try_send(Job::Shadow(clock));
+            }
             // Release per-turn temp directories before publishing TurnFailed or handing off.
             drop(host.cwd.take());
             drop(host.images.take());
@@ -363,6 +374,7 @@ struct Host {
     coalescer: coalesce::DeltaCoalescer,
     cache_meta: Option<context::cache::CacheMeta>,
     native_prompt: Option<core::PromptCompileInput>,
+    extras: p2::code_intel::Extras,
     has_exact_usage: bool,
     queue: VecDeque<agent::Outbound>,
     bound: Option<agent::TurnDispatch>,
@@ -1778,6 +1790,7 @@ impl Host {
             coalescer: coalesce::DeltaCoalescer::default(),
             cache_meta: None,
             native_prompt: None,
+            extras: Default::default(),
             has_exact_usage: false,
             queue: Default::default(),
             bound: None,
@@ -1969,6 +1982,7 @@ impl Host {
         );
         let through = capsule.manifest.high_watermark.get();
         let observed_at_ms = now().map_or(0, |n| n.get());
+        let extras = self.extras.clone();
         let (mut assembled, native_ctx) = self.rt.store.db.write(move |db| {
             let s = SessionSummary::get(db, &a.session_id)?;
             let b = Bot::get(db, &a.summary.bot_id)?;
@@ -1987,6 +2001,7 @@ impl Host {
             let out = context::assemble::assemble(
                 db,
                 context::assemble::AssembleInput {
+                    extras: Some(&extras),
                     session: &s,
                     bot: &b,
                     backend_id: &a.summary.backend_id,
@@ -2123,6 +2138,19 @@ impl Host {
         let regular = self.lane.draft.is_none() && self.lane.utility.is_none();
         let mut declarations = 0;
         let mut extra_tool_bytes = 0usize;
+        self.extras = if regular && let Some(root) = &self.lane.resources.root {
+            let root = root.to_work_root(self.lane.active.session_id.clone())?;
+            p2::code_intel::extras(&self.rt.store, &root, &self.lane.text)
+        } else {
+            Default::default()
+        };
+        if regular {
+            self.rt.providers.for_account(
+                &self.rt.store,
+                &self.lane.active.session_id,
+                &self.lane.active.summary.bot_id,
+            );
+        }
         let native_agent = route.native();
         self.cache_meta = None;
         self.native_prompt = None;

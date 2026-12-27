@@ -52,6 +52,8 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     promptHistoryCursorBySession: {},
     stashedDraftBySession: {},
     draftSaveWarningBySession: {},
+    draftRevisionBySession: {},
+    draftConflictBySession: {},
     lastSteerOutcomeBySession: {},
     steeringInFlightBySession: {},
     ...draftHandlers,

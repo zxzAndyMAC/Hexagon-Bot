@@ -292,7 +292,11 @@ impl NativeRun {
             .registered
             .load(Ordering::Acquire)
             .then(|| self.checkpoint.clone());
+        let expected = self.binding.linked_roots.clone();
+        let path = self.binding.root.clone();
         let current = self.rt.store.db.call(move |db| {
+            let session = SessionSummary::get(db, &lane.active.session_id)?;
+            require(p2::native_roots(db, &session, Some(&path))? == expected)?;
             if let Some(claim) = claim {
                 claim.check(db)?;
             }
