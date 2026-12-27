@@ -107,6 +107,12 @@ fn authority(
     resource: Digest,
 ) -> Result<(Option<String>, Digest)> {
     let (scope, inner) = match kind {
+        "SwitchSessionAccount" => {
+            let sid = SessionId::new(target);
+            SessionSummary::get(db, &sid)?;
+            check(expected == hex(resource))?;
+            (None, resource)
+        }
         TOOL => {
             let (entry, inner) = w3_bots::pending_tool(db, &ToolApprovalId::new(target))?;
             check(entry.rev.get().to_string() == expected && digest(&entry)? == resource)?;

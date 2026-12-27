@@ -183,6 +183,23 @@ impl<P: Provider> SecretProviderRegistry<P> {
         st.redactor = SecretRedactor::new();
         self.wake.notify_all();
     }
+    pub(crate) fn status(&self) -> Result<(u64, [u32; 3])> {
+        let mut st = self.state.lock().map_err(|_| Error::Stopped)?;
+        st.expire((self.clock)());
+        let mut count = [0; 3];
+        for (uri, entry) in &st.entries {
+            if entry.is_some() {
+                count[if uri.starts_with("op://") {
+                    1
+                } else if uri.starts_with("env://") {
+                    2
+                } else {
+                    0
+                }] += 1;
+            }
+        }
+        Ok((st.epoch.current(), count))
+    }
     pub fn lease_count(&self) -> Result<usize> {
         let mut st = self.state.lock().map_err(|_| Error::Stopped)?;
         st.expire((self.clock)());

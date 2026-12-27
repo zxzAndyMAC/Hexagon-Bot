@@ -152,6 +152,7 @@ pub struct GroupExit {
 /// display::<hex_agent::live::HttpBinding>();
 /// ```
 pub struct HttpBinding {
+    on_response: Option<Box<AccountResponse>>,
     url: reqwest::Url,
     api: Api,
     // Only local_no_key may bind an empty key.
@@ -159,7 +160,19 @@ pub struct HttpBinding {
     requested: Option<Effort>,
     confirmed: Option<ConfirmedEffort>,
 }
+type AccountResponse =
+    dyn FnMut(u16, &[(String, String)]) -> Result<Option<Zeroizing<String>>> + Send;
 impl HttpBinding {
+    /// The host may replace only the credential, never the vetted endpoint.
+    pub fn with_account_router(
+        mut self,
+        handler: impl FnMut(u16, &[(String, String)]) -> Result<Option<Zeroizing<String>>>
+        + Send
+        + 'static,
+    ) -> Self {
+        self.on_response = Some(Box::new(handler));
+        self
+    }
     pub fn https(api: Api, endpoint: &str, credential: String) -> Result<Self> {
         let key = Zeroizing::new(credential);
         let (url, local) = provider_loopback::parse(endpoint)?;
@@ -180,6 +193,7 @@ impl HttpBinding {
             key,
             requested: None,
             confirmed: None,
+            on_response: None,
         })
     }
     /// Attach the choice and host-verified capability to this single authorized request.
@@ -204,6 +218,7 @@ impl HttpBinding {
             key: Zeroizing::default(),
             requested: None,
             confirmed: None,
+            on_response: None,
         })
     }
     /// Test fixture only. Sends a fixed synthetic credential to the root path.
@@ -217,6 +232,7 @@ impl HttpBinding {
             key: Zeroizing::new("fixture-only-canary".into()),
             requested: None,
             confirmed: None,
+            on_response: None,
         })
     }
 }

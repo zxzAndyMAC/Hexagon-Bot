@@ -222,3 +222,71 @@ impl VerifyPulse {
         Ok(Pulse { envelope, stop })
     }
 }
+
+impl Pulse {
+    pub(crate) fn project(
+        &self,
+        sid: &SessionId,
+        scope: &hex_protocol::WorkspaceScopeId,
+        at: SafeU64,
+    ) -> Result<hex_protocol::VerifyPulseEnvelope> {
+        use hex_protocol as p;
+        let to_diag = |d: &PulseDiagnostic| -> Result<_> {
+            Ok(p::VerifyPulseDiagnostic {
+                layer: match d.layer {
+                    PulseLayer::Compile => p::VerifyPulseLayer::Compile,
+                    PulseLayer::Browser => p::VerifyPulseLayer::Browser,
+                    PulseLayer::Server => p::VerifyPulseLayer::Server,
+                },
+                path: d.path.clone(),
+                code_or_status: d.code_or_status.clone(),
+                message: d.message.clone(),
+                at_ms: SafeU64::new(d.at_ms).map_err(|_| Error::Invalid)?,
+                fingerprint: p::Sha256Hex::new(d.fingerprint.0.to_hex()),
+            })
+        };
+        let trust = p::ContentTrust::UntrustedWebContent;
+        let mut cards = vec![];
+        let mut size = 0;
+        for c in self.envelope.cards().iter().take(p::MAX_VERIFY_PULSE_CARDS) {
+            let card = p::RootCauseCard {
+                trust,
+                primary: to_diag(&c.primary)?,
+                correlated_browser_symptoms: c
+                    .correlated_browser_symptom
+                    .iter()
+                    .take(8)
+                    .map(to_diag)
+                    .collect::<Result<_>>()?,
+            };
+            size += serde_json::to_vec(&card).map_err(|_| Error::Invalid)?.len();
+            if size > 48000 {
+                break;
+            }
+            cards.push(card);
+        }
+        let circuit_breaker = match &self.stop {
+            None => p::VerifyPulseCircuitBreakerState::Armed,
+            Some(stop) => p::VerifyPulseCircuitBreakerState::Tripped {
+                repeated_rounds: stop.repeated_rounds,
+                fingerprints: stop
+                    .fingerprints
+                    .iter()
+                    .take(32)
+                    .map(|f| p::Sha256Hex::new(f.0.to_hex()))
+                    .collect(),
+            },
+        };
+        Ok(p::VerifyPulseEnvelope {
+            session_id: sid.clone(),
+            workspace_scope_id: Some(scope.clone()),
+            workspace_edit_gen: SafeU64::new(self.envelope.workspace_edit_gen)
+                .map_err(|_| Error::Invalid)?,
+            trust,
+            cards,
+            circuit_breaker,
+            rendered_l3_bytes: self.envelope.render().len() as u32,
+            updated_at_ms: at,
+        })
+    }
+}

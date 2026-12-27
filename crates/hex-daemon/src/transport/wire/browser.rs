@@ -14,7 +14,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     )?;
     Ok(())
 }
-fn map(e: B) -> Error {
+pub(super) fn map(e: B) -> Error {
     match e {
         B::Denied => Error::Denied,
         B::Cancelled => Error::Rpc(ErrorCode::UserCancelled),
@@ -47,7 +47,7 @@ fn viewport(v: BrowserViewport) -> br::Viewport {
         dpr_milli: v.dpr_milli,
     }
 }
-fn point(p: ImagePoint) -> br::ImagePoint {
+pub(super) fn point(p: ImagePoint) -> br::ImagePoint {
     br::ImagePoint {
         x: p.x,
         y: p.y,
@@ -67,6 +67,10 @@ fn target(c: &C) -> Option<&SessionId> {
         | C::CloseBrowserSession { session_id }
         | C::NavigateBrowser { session_id, .. }
         | C::CaptureBrowserFrame { session_id }
+        | C::PickBrowserElement { session_id, .. }
+        | C::PreviewBrowserCssEdits { session_id, .. }
+        | C::RevertBrowserCssEdits { session_id, .. }
+        | C::SubmitVisualAnnotationBundle { session_id, .. }
         | C::AnnotateBrowserElement { session_id, .. }
         | C::DispatchBrowserInput { session_id, .. } => Some(session_id),
         _ => None,
@@ -82,7 +86,7 @@ pub(in crate::transport) struct Browser {
     launch: Arc<Launch>,
     slot: Mutex<Slot>,
     // Isolated dev-egress session pool (separate from legacy public browser).
-    dev_sessions: Mutex<std::collections::HashMap<SessionId, DevActive>>,
+    pub(super) dev_sessions: DevSessions,
     // The UI concurrently reads status-driven chunks, summary and diagnostics.
     // These observations share one mutable CDP link. Serialize them with
     // each other, but never queue them behind a page load or a write.
@@ -91,10 +95,12 @@ pub(in crate::transport) struct Browser {
     view: Mutex<std::collections::HashMap<SessionId, (SafeU64, Owner, BrowserStatusEvent)>>,
 }
 
-struct DevActive {
+pub(super) type DevSessions = Arc<Mutex<std::collections::HashMap<SessionId, DevActive>>>;
+pub(super) struct DevActive {
     scope: WorkspaceScopeId,
     generation: String,
-    session: br::BrowserSession,
+    pub(super) session: br::BrowserSession,
+    visual: p2::visual_workspace::Visual,
 }
 
 struct VerifiedDevSocket(std::net::SocketAddr);
@@ -831,6 +837,31 @@ impl Kernel {
         let id = target(&c).ok_or(Error::Invalid)?.clone();
         let browser = &self.resources.browser;
         let owner = self.browser_owner(s, &id)?;
+        if matches!(
+            c,
+            C::CaptureBrowserFrame { .. }
+                | C::PickBrowserElement { .. }
+                | C::PreviewBrowserCssEdits { .. }
+                | C::RevertBrowserCssEdits { .. }
+                | C::SubmitVisualAnnotationBundle { .. }
+        ) {
+            let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+            if let Some(dev) = sessions.get_mut(&id) {
+                require(
+                    owner.scope.as_ref() == Some(&dev.scope)
+                        && owner.generation.as_ref() == Some(&dev.generation),
+                )?;
+                dev.session.check_ready(&core(&id)?).map_err(map)?;
+                let key =
+                    self.store
+                        .claim_browser_request(self.epoch, &id, request, "dispatching")?;
+                let result = dev.visual.command(&mut dev.session, &self.store, c);
+                self.store.record_browser_write(key, &result)?;
+                drop(sessions);
+                require(self.browser_owner(s, &id)? == owner)?;
+                return result;
+            }
+        }
         if let C::OpenBrowserSession { viewport, .. } = c {
             return self.open_browser(s, id, owner, request, viewport.unwrap_or_default());
         }
@@ -955,6 +986,29 @@ impl Kernel {
         }
     }
     pub(super) fn frame_summary(&self, s: &Session, id: SessionId) -> Result<R> {
+        let owner = self.browser_owner(s, &id)?;
+        if let Some(dev) = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get_mut(&id)
+        {
+            require(
+                owner.scope.as_ref() == Some(&dev.scope)
+                    && owner.generation.as_ref() == Some(&dev.generation),
+            )?;
+            let frame = dev
+                .visual
+                .current(&mut dev.session)?
+                .map(|(_, v)| v.clone());
+            return Ok(R::BrowserFrameSummary {
+                session_id: id,
+                state: State::Ready,
+                frame,
+            });
+        }
         let (_, mut event) = self.browser_status(s, &id)?;
         // Opening and Closing, and subscriptions to lifecycle changes, must
         // remain observable while a command holds the driver.
@@ -998,6 +1052,25 @@ impl Kernel {
     ) -> Result<R> {
         let owner = self.browser_owner(s, &id)?;
         valid((1..=MAX_BROWSER_FRAME_CHUNK_BYTES).contains(&max.get()))?;
+        if let Some(dev) = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get_mut(&id)
+        {
+            require(
+                owner.scope.as_ref() == Some(&dev.scope)
+                    && owner.generation.as_ref() == Some(&dev.generation),
+            )?;
+            let (shot, frame) = dev
+                .visual
+                .current(&mut dev.session)?
+                .filter(|(_, f)| f.frame_id.sequence == sequence)
+                .ok_or(Error::Stale)?;
+            return Self::chunk(shot, frame, offset, max);
+        }
         let _reads = self
             .resources
             .browser
@@ -1032,10 +1105,22 @@ impl Kernel {
             .filter(|(_, f)| f.frame_id.sequence == sequence)
             .ok_or_else(missing)?;
         valid(offset.get() <= summary.png_byte_len.get())?;
-        let start = usize::try_from(offset.get()).map_err(|_| Error::Invalid)?;
         let key = shot.id;
         self.validate_snapshot(active, key)?;
         let (shot, frame) = active.latest.as_ref().ok_or_else(missing)?;
+        require(self.browser_owner(s, &id)? == owner)?;
+        Self::chunk(shot, frame, offset, max)
+    }
+    fn chunk(
+        shot: &br::Snapshot,
+        frame: &BrowserFrameSummary,
+        offset: SafeU64,
+        max: SafeU64,
+    ) -> Result<R> {
+        let id = frame.frame_id.session_id.clone();
+        let sequence = frame.frame_id.sequence;
+        valid(offset.get() <= frame.png_byte_len.get())?;
+        let start = offset.get() as usize;
         let png = shot.host_png();
         let end = png.len().min(start + max.get() as usize);
         let done = end == png.len();
@@ -1044,7 +1129,7 @@ impl Kernel {
         } else {
             crate::assets::chunks::base64(&png[start..end])?
         };
-        require(self.browser_owner(s, &id)? == owner)?;
+
         Ok(R::BrowserFrameChunk {
             session_id: id,
             sequence,
@@ -1229,6 +1314,7 @@ impl Kernel {
         if let Some(mut replaced) = sessions.insert(
             session_id.clone(),
             DevActive {
+                visual: Default::default(),
                 scope,
                 generation,
                 session,
@@ -1444,46 +1530,58 @@ impl Kernel {
         ))
     }
 }
+pub(super) fn summary(
+    store: &Store,
+    session_id: SessionId,
+    shot: &br::Snapshot,
+) -> Result<BrowserFrameSummary> {
+    let key = shot.id;
+    let frame_id = FrameId {
+        session_id,
+        target_generation: safe(key.target_generation())?,
+        document_epoch: safe(key.document_epoch())?,
+        // CDP sequence restarts at one on every open. The frozen
+        // query carries no target generation. Persist just a single
+        // high-water mark across opens and boots, never pixel data.
+        sequence: store.db.write(|db| {
+            let n: i64 = db.query_row(
+                "INSERT INTO wire_records VALUES('BrowserFrameCounter','singleton','1')
+                             ON CONFLICT(kind,id) DO UPDATE SET body=body+1
+                             RETURNING CAST(body AS INTEGER)",
+                [],
+                |r| r.get(0),
+            )?;
+            safe(n as u64)
+        })?,
+    };
+    let viewport_box = ViewportBbox {
+        x: 0.,
+        y: 0.,
+        width: f64::from(shot.viewport.width),
+        height: f64::from(shot.viewport.height),
+    };
+    // Snapshot has no authoritative origin. Never promote a
+    // subresource or pre-redirect request URL into page identity.
+    let frame = BrowserFrameSummary {
+        frame_id,
+        viewport: BrowserViewport {
+            width: shot.viewport.width,
+            height: shot.viewport.height,
+            dpr_milli: shot.viewport.dpr_milli,
+        },
+        viewport_box,
+        origin: String::new(),
+        png_byte_len: safe(shot.host_png().len() as u64)?,
+        captured_at_ms: now()?,
+    };
+    Ok(frame)
+}
 impl Active {
     fn capture(&mut self, store: &Store) -> Result<BrowserFrameSummary> {
         let session_id = self.id.clone();
         self.latest = None;
         let shot = self.engine.capture().map_err(map)?;
-        let key = shot.id;
-        let frame_id = FrameId {
-            session_id,
-            target_generation: safe(key.target_generation())?,
-            document_epoch: safe(key.document_epoch())?,
-            // CDP sequence restarts at one on every open. The frozen
-            // query carries no target generation. Persist just a single
-            // high-water mark across opens and boots, never pixel data.
-            sequence: store.db.write(|db| {
-                let n: i64 = db.query_row(
-                    "INSERT INTO wire_records VALUES('BrowserFrameCounter','singleton','1')
-                             ON CONFLICT(kind,id) DO UPDATE SET body=body+1
-                             RETURNING CAST(body AS INTEGER)",
-                    [],
-                    |r| r.get(0),
-                )?;
-                safe(n as u64)
-            })?,
-        };
-        let viewport_box = ViewportBbox {
-            x: 0.,
-            y: 0.,
-            width: f64::from(shot.viewport.width),
-            height: f64::from(shot.viewport.height),
-        };
-        // Snapshot has no authoritative origin. Never promote a
-        // subresource or pre-redirect request URL into page identity.
-        let frame = BrowserFrameSummary {
-            frame_id,
-            viewport: self.viewport,
-            viewport_box,
-            origin: String::new(),
-            png_byte_len: safe(shot.host_png().len() as u64)?,
-            captured_at_ms: now()?,
-        };
+        let frame = summary(store, session_id, &shot)?;
         self.latest = Some((shot, frame.clone()));
         Ok(frame)
     }
@@ -1599,6 +1697,22 @@ impl Active {
             _ => Err(Error::Invalid),
         }
     }
+}
+
+pub(super) fn incremental(
+    store: &Store,
+    sid: &SessionId,
+    scope: &WorkspaceScopeId,
+    seq: u64,
+) -> Result<Option<(u64, br::Diagnostics)>> {
+    let Some(dev) = store.p2.dev.get() else {
+        return Ok(None);
+    };
+    let sessions = dev.lock().map_err(|_| Error::Stopped)?;
+    let Some(entry) = sessions.get(sid).filter(|v| v.scope == *scope) else {
+        return Ok(None);
+    };
+    entry.session.export_since(seq).map(Some).map_err(map)
 }
 
 #[cfg(test)]

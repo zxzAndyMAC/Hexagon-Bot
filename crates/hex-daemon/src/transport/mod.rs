@@ -135,6 +135,9 @@ pub enum Request {
     AbortMedia {
         upload_id: Uuid,
     },
+    ZeroSecretLeases {
+        reason: hex_protocol::SecretLeaseZeroizeReason,
+    },
     DepositCredential {
         receipt_id: Uuid,
         binding_digest: [u8; 32],
@@ -521,6 +524,12 @@ impl Kernel {
                         Reply::Rejected
                     };
                     send(io, &reply)?;
+                }
+                Ok(Request::ZeroSecretLeases { reason }) => {
+                    self.gate.application(s)?;
+                    self.authorize(s, s.subject(), Op::Keychain)?;
+                    self.store.p2.zeroize(reason)?;
+                    send(io, &Reply::Ok)?;
                 }
                 Ok(Request::DepositCredential {
                     receipt_id,
@@ -954,6 +963,7 @@ fn serve_configured(
         telemetry,
     });
     let turn_host = kernel.turn_host.attach(&kernel)?;
+    kernel.store.p2.attach(&kernel, key)?;
     wire::install_default_ade_browser(&kernel);
     let listener = UnixListener::bind(&path)?;
     let _guard = Endpoint(path.clone());
@@ -1286,7 +1296,7 @@ impl Request {
             Install(id) => (*id, Op::Install),
             PreviewInstall => (subject, Op::Install),
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
-            CompleteMcpOAuthCallback { .. } => (subject, Op::Keychain),
+            ZeroSecretLeases { .. } | CompleteMcpOAuthCallback { .. } => (subject, Op::Keychain),
             SubscribeVoiceSynth => (subject, Op::Read),
             ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
             PrepareWorkspaceTrash { .. }

@@ -1331,6 +1331,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: sid_a.clone(),
                 text: "a".repeat(30 * 1024),
                 attachment_tokens: vec![],
@@ -1344,6 +1346,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: sid_a.clone(),
                 text: "bad\0nul".into(),
                 attachment_tokens: vec![],
@@ -1357,6 +1361,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: SessionId::new(fresh_id()),
                 text: "orphan".into(),
                 attachment_tokens: vec![],
@@ -1378,6 +1384,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid_a.clone(),
             text: "draft text A".into(),
             attachment_tokens: vec![tok_a],
@@ -1398,6 +1406,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: sid_b.clone(),
                 text: "steal attempt".into(),
                 attachment_tokens: vec![fresh_tok_b.clone()],
@@ -1414,6 +1424,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid_b.clone(),
             text: "draft B sharing same content hash".into(),
             attachment_tokens: vec![fresh_tok_b],
@@ -1527,6 +1539,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let _ = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid_c.clone(),
             text: "temp".into(),
             attachment_tokens: vec![tok_c],
@@ -1537,6 +1551,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let A::SessionDraftSaved { cleared, .. } = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid_c.clone(),
             text: String::new(),
             attachment_tokens: vec![],
@@ -1561,6 +1577,8 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let _ = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid_d.clone(),
             text: "has lost blob".into(),
             attachment_tokens: vec![tok_d],
@@ -2328,6 +2346,8 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: sid.clone(),
                 text: "partial batch".into(),
                 attachment_tokens: vec![valid_tok.clone(), AttachmentToken::new("bogus-token")],
@@ -2347,6 +2367,8 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                base_revision: None,
+                window_id: None,
                 session_id: sid.clone(),
                 text: "duplicate batch".into(),
                 attachment_tokens: vec![valid_tok.clone(), valid_tok.clone()],
@@ -2365,6 +2387,8 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            base_revision: None,
+            window_id: None,
             session_id: sid.clone(),
             text: "redeemed intact token".into(),
             attachment_tokens: vec![valid_tok],

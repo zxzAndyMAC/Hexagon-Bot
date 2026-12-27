@@ -111,7 +111,13 @@ impl Fixture {
                     model_id = b.available_models.first().ok_or("model")?.clone();
                     break;
                 }
-                assert!(start.elapsed() < Duration::from_secs(15));
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "fixture readiness {:?}",
+                    all.iter()
+                        .find(|b| b.display_name == "codex")
+                        .map(|b| (&b.orthogonal, b.capabilities.streaming))
+                );
                 thread::sleep(Duration::from_millis(20));
             }
         }
@@ -203,7 +209,22 @@ esac
 done
 "#.replace("@CAPTURE@",home.join("capture").to_str().ok_or("path")?).replace("@PATHS@",&serde_json::to_string(&paths)?);
     fs::write(&exe, script)?;
-    fs::set_permissions(exe, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    // Finish macOS first-launch validation before timing daemon discovery of an installed CLI.
+    let start = Instant::now();
+    let check = std::process::Command::new(&exe)
+        .env_clear()
+        .env("HOME", home)
+        .current_dir(home)
+        .arg("--version")
+        .output()?;
+    assert!(check.status.success());
+    assert_eq!(check.stdout, b"0.177.4\n");
+    writeln!(
+        std::io::stderr(),
+        "DF1 fixture first launch {:?}",
+        start.elapsed()
+    )?;
     Ok(())
 }
 fn http_request(listener: &TcpListener) -> Test<String> {

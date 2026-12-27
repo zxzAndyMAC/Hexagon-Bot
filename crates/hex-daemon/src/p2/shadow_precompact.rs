@@ -27,13 +27,18 @@ impl ShadowJob {
 
 impl ShadowSession {
     pub fn anchor(&self, db: &Connection) -> Result<ShadowAnchor> {
+        self.checked_anchor(db, false)
+    }
+    pub(crate) fn checked_anchor(&self, db: &Connection, active: bool) -> Result<ShadowAnchor> {
         let raw: String = db.query_row(
             "SELECT body FROM wire_records WHERE kind='SessionSummary' AND id=?",
             [&self.session_id],
             |r| r.get(0),
         )?;
         let s: SessionSummary = serde_json::from_str(&raw).map_err(|_| Error::Invalid)?;
-        if s.session_id.as_str() != self.session_id || s.is_running || s.archived || s.has_needs_you
+        if s.session_id.as_str() != self.session_id
+            || (!active && (s.is_running || s.has_needs_you))
+            || s.archived
         {
             return Err(Error::Stale);
         }
@@ -171,25 +176,14 @@ impl ShadowSession {
             resume_shadow_draft(now, expires, draft, self.anchor(&tx)?)
         };
         if decision == ShadowResume::Promote {
-            if sha256(raw.as_bytes()).to_hex() != hash {
-                return Err(Error::Invalid);
-            }
-            let cap = Uuid::now_v7().to_string();
-            let epoch = self.rotate(&tx, seq, Some(&cap), now)?;
+            let epoch = self.insert_capsule(&tx, seq, raw, hash, now)?;
             tx.execute(
-                "INSERT INTO epoch_capsules(capsule_id,session_id,bot_id,context_epoch_id,
-                 source_through_seq,generation_source,digest_json,capsule_sha256,updated_at_ms)
-                 VALUES(?,?,?,?,?,'shadow_precompact',?,?,?)",
-                params![
-                    cap,
-                    self.session_id,
-                    self.bot_id,
-                    epoch,
-                    super::sql_int(seq)?,
-                    raw,
-                    hash,
-                    super::sql_int(now)?
-                ],
+                "INSERT INTO wire_records(kind,id,body)
+                SELECT 'EpochAccount',e.session_id||'/'||e.bot_id||'/'||e.epoch_no,w.body
+                FROM bot_context_epochs e JOIN wire_records w
+                  ON w.id=e.session_id||'/'||e.bot_id||'/'||(e.epoch_no-1)
+                WHERE e.context_epoch_id=? AND w.kind='EpochAccount'",
+                [epoch],
             )?;
         }
         tx.execute(
@@ -200,6 +194,45 @@ impl ShadowSession {
         Ok(Some(decision))
     }
 
+    pub(super) fn promote(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        a: ShadowAnchor,
+        now: u64,
+    ) -> Result<String> {
+        let (raw,hash)=tx.query_row("SELECT digest_json,capsule_sha256 FROM shadow_compaction_drafts WHERE session_id=? AND bot_id=? AND source_through_seq=? AND workspace_generation=? AND plan_fingerprint=?",params![self.session_id,self.bot_id,super::sql_int(a.source_through_seq)?,super::sql_int(a.workspace_generation)?,a.approved_plan_fp.to_hex()],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        self.insert_capsule(tx, a.source_through_seq, raw, hash, now)
+    }
+    fn insert_capsule(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        seq: u64,
+        raw: String,
+        hash: String,
+        now: u64,
+    ) -> Result<String> {
+        if sha256(raw.as_bytes()).to_hex() != hash {
+            return Err(Error::Invalid);
+        }
+        let cap = Uuid::now_v7().to_string();
+        let epoch = self.rotate(tx, seq, Some(&cap), now)?;
+        tx.execute(
+            "INSERT INTO epoch_capsules(capsule_id,session_id,bot_id,context_epoch_id,
+                 source_through_seq,generation_source,digest_json,capsule_sha256,updated_at_ms)
+                 VALUES(?,?,?,?,?,'shadow_precompact',?,?,?)",
+            params![
+                cap,
+                self.session_id,
+                self.bot_id,
+                &epoch,
+                super::sql_int(seq)?,
+                raw,
+                hash,
+                super::sql_int(now)?
+            ],
+        )?;
+        Ok(epoch)
+    }
     pub(super) fn rotate(
         &self,
         db: &rusqlite::Transaction<'_>,

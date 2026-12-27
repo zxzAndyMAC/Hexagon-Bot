@@ -17,7 +17,7 @@ pub mod workspace_set;
 pub mod worktree_pool;
 
 pub fn init_p2_tables(db: &Connection) -> Result<()> {
-    crate::store::runtime::drafts::init(db)?;
+    crate::store::runtime::drafts::migrate(db)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS lsp_symbol_cache (
     workspace_scope_id TEXT NOT NULL,
     rel_path TEXT NOT NULL,
@@ -85,20 +85,6 @@ CREATE TABLE IF NOT EXISTS account_profiles (
 CREATE INDEX IF NOT EXISTS account_profiles_provider_prio
     ON account_profiles (provider, enabled, priority ASC);
 ")?;
-    for (name, declaration) in [
-        ("revision", "INTEGER NOT NULL DEFAULT 1"),
-        ("writer_window_id", "TEXT NOT NULL DEFAULT ''"),
-    ] {
-        if !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_drafts') WHERE name=?)",
-            [name],
-            |r| r.get::<_, bool>(0),
-        )? {
-            db.execute_batch(&format!(
-                "ALTER TABLE session_drafts ADD COLUMN {name} {declaration}"
-            ))?;
-        }
-    }
     Ok(())
 }
 
@@ -115,7 +101,7 @@ fn directory(path: &Path) -> Result<File> {
     crate::scm::open_dir_nofollow(path)
 }
 
-fn shield(dir: &File) -> Result<hex_core::PrivacyShield> {
+pub(crate) fn shield(dir: &File) -> Result<hex_core::PrivacyShield> {
     use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
     if matches!(
         fstatat(dir, ".hexignore", AtFlags::AT_SYMLINK_NOFOLLOW),
@@ -132,9 +118,18 @@ fn shield(dir: &File) -> Result<hex_core::PrivacyShield> {
     hex_core::PrivacyShield::from_hexignore(&raw).map_err(|_| Error::Denied)
 }
 fn run_child(
+    cmd: std::process::Command,
+    stderr: bool,
+    seconds: u64,
+    consume: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    run_cancellable(cmd, stderr, seconds, None, consume)
+}
+fn run_cancellable(
     mut cmd: std::process::Command,
     stderr: bool,
     seconds: u64,
+    cancel: Option<&hex_agent::live::TurnCancel>,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     use crate::platform::{Cleanup, RunRef, ready};
@@ -155,7 +150,16 @@ fn run_child(
     let mut buf = zeroize::Zeroizing::new([0u8; 4096]);
     let end = Instant::now() + Duration::from_secs(seconds);
     loop {
-        match ready(&reader, nix::poll::PollFlags::POLLIN, end) {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            return Err(Error::Stopped);
+        }
+        let until = if cancel.is_some() {
+            end.min(Instant::now() + Duration::from_millis(100))
+        } else {
+            end
+        };
+        match ready(&reader, nix::poll::PollFlags::POLLIN, until) {
+            Err(Error::Timeout) if until < end => continue,
             Ok(()) => {
                 let n = reader.read(&mut *buf)?;
                 if n == 0 {

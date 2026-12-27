@@ -497,6 +497,8 @@ impl RecordingHost {
         let private_home = private_home.canonicalize()?;
         let meta = root.metadata()?;
         let binding = session::NativeBinding {
+            linked_roots: vec![],
+            account_home_override: None,
             subject: hex_core::BotId::from_uuid(hex_core::UuidV7::from_parts(1, 0, [1; 8])),
             session: hex_core::SessionId::from_uuid(hex_core::UuidV7::from_parts(2, 0, [2; 8])),
             generation: 1,
@@ -648,6 +650,8 @@ read -r _eof || true
     let meta = root.metadata()?;
     let host = RecordingHost {
         binding: session::NativeBinding {
+            linked_roots: vec![],
+            account_home_override: None,
             subject: hex_core::BotId::from_uuid(hex_core::UuidV7::from_parts(3, 0, [3; 8])),
             session: hex_core::SessionId::from_uuid(hex_core::UuidV7::from_parts(4, 0, [4; 8])),
             generation: 1,
@@ -959,6 +963,8 @@ impl AcpTestHost {
             queue: Default::default(),
         };
         let binding = session::NativeBinding {
+            linked_roots: vec![],
+            account_home_override: None,
             subject: bot_id,
             session: session_id,
             generation: 1,
@@ -1279,5 +1285,63 @@ read -r _eof || true
         reply.text
     );
     assert!(chunks.concat().trim().is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_root_permissions_and_account_homes() -> Check {
+    use hex_core::ToolRiskClass;
+    use std::os::unix::fs::DirBuilderExt;
+    let (dir, host) = RecordingHost::dummy()?;
+    let mut b = host.binding;
+    let parent = dir.path().canonicalize()?;
+    for (alias, read_only) in [("lib", true), ("app", false)] {
+        let root = parent.join(alias);
+        fs::create_dir(&root)?;
+        let m = root.metadata()?;
+        b.linked_roots.push(session::LinkedNativeRoot {
+            root,
+            identity: (m.dev(), m.ino()),
+            alias: alias.into(),
+            read_only,
+        });
+    }
+    let mut cmd = Command::new("fixture");
+    b.add_dirs(&mut cmd);
+    let args = cmd.get_args().collect::<Vec<_>>();
+    assert_eq!(args.len(), 4);
+    for (pair, r) in args.as_chunks::<2>().0.iter().zip(&b.linked_roots) {
+        assert_eq!(pair[0], "--add-dir");
+        assert_eq!(pair[1], r.root);
+    }
+    for (r, expected) in b.linked_roots.iter().zip([false, true]) {
+        assert_eq!(
+            b.may_mutate(ToolRiskClass::WorkspaceWrite, r.root.join("new").to_str()),
+            expected
+        );
+    }
+    let mode = SessionPermissionMode::WorkspaceAuto;
+    (b.requested, b.ancestor, b.organization, b.capability) = (mode, mode, mode, mode);
+    let policy = b.codex_sandbox();
+    assert_eq!(
+        policy["writableRoots"],
+        serde_json::json!([b.root, b.linked_roots[1].root])
+    );
+    for (protocol, var) in [
+        (session::NativeProtocol::CodexAppServer, "CODEX_HOME"),
+        (session::NativeProtocol::ClaudeStream, "CLAUDE_CONFIG_DIR"),
+    ] {
+        let home = parent.join(var);
+        fs::DirBuilder::new().mode(0o700).create(&home)?;
+        b.protocol = protocol;
+        b.account_home_override = Some(home.clone());
+        b.account_env(&mut cmd)?;
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == var && value == Some(home.as_os_str()))
+        );
+    }
+    b.account_home_override = Some(b.root.clone());
+    assert!(b.account_env(&mut cmd).is_err());
     Ok(())
 }

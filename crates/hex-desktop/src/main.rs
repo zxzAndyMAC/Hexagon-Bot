@@ -20,6 +20,9 @@ mod notices;
 mod notifications;
 mod oauth_callback;
 pub mod onboard;
+#[cfg(test)]
+#[path = "tests/p1bc_desktop.rs"]
+mod p1bc_desktop;
 mod pair;
 mod permissions;
 mod rpc;
@@ -40,9 +43,6 @@ mod v38_ide_git;
 #[cfg(test)]
 #[path = "tests/v38_session_rotation.rs"]
 mod v38_session_rotation;
-#[cfg(test)]
-#[path = "tests/p1bc_desktop.rs"]
-mod p1bc_desktop;
 mod voice;
 mod wake_monitor;
 mod wire;
@@ -243,6 +243,33 @@ impl Desktop {
         let deadline = bridge::probe_deadline(&frame, started);
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(unavailable());
+        }
+        if matches!(
+            &frame,
+            ClientFrame::Command {
+                command: CommandRequest::SwitchSessionAccount {
+                    host_approval_receipt_id: None,
+                    ..
+                },
+                ..
+            }
+        ) {
+            let app = self
+                .host
+                .app
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(unavailable)?;
+            let window = app.get_webview_window("main").ok_or_else(unavailable)?;
+            return approval::run(
+                window,
+                page,
+                native::epoch(),
+                self.host.current()?,
+                approval::Intent::Command(Box::new(frame)),
+                started,
+            )
+            .await;
         }
         if bridge::urgent(&frame) {
             let peer = self.host.current()?;

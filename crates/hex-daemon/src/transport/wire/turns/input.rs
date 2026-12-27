@@ -264,6 +264,7 @@ fn submit(
     )?;
     context::refresh_mcp(k, s, session_id)?;
     resources.workspace_instructions = context::refresh_instructions(k, s, session_id)?;
+    context::speculative::resume(&k.store, session_id)?;
     let advice = match attempt {
         Some(context::routing::Attempted(advice)) => advice,
         None => context::routing::prepare(k, &c)?,

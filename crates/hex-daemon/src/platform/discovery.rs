@@ -1096,7 +1096,7 @@ impl AgentRef {
             } else {
                 return Err(Denied);
             };
-        let policy = sandbox_policy(
+        let mut policy = sandbox_policy(
             &binding.root,
             Some([program, script.as_path(), interpreter]),
         )?;
@@ -1111,6 +1111,33 @@ impl AgentRef {
             sandbox
                 .arg("-D")
                 .arg(format!("{name}={}", path.to_str().ok_or(Denied)?));
+        }
+        for (i, linked) in binding.linked_roots.iter().enumerate() {
+            let parent = checked_parent(&linked.root)?;
+            let m = linked.root.symlink_metadata()?;
+            if !m.is_dir()
+                || (m.dev(), m.ino()) != linked.identity
+                || Path::new("/private/tmp").starts_with(&linked.root)
+            {
+                return Err(Denied);
+            }
+            let depth = "/[^/]+".repeat(parent.components().skip(1).count());
+            sandbox
+                .arg("-D")
+                .arg(format!("LINK{i}={}", linked.root.to_str().ok_or(Denied)?));
+            // The host commits writes after approval. Linked roots have the primary root's read filter.
+            policy.push_str(&format!(r#"
+                (allow file-read* (subpath (param "LINK{i}")))
+                (deny file-read-data (require-all (subpath (param "LINK{i}"))
+                    (require-any (regex #"^{depth}(/[^/]+)*/(\.[^/]+|credentials\..*|secrets\..*|service-account\.json|terraform\.tfstate.*|id_[^/]+)(/|$)")
+                        (regex #"\.(pem|key|p12|pfx|jks|keystore|kdbx|ovpn|ppk|age|gpg|asc)$"))))"#));
+        }
+        if let Some(home) = &binding.account_home_override {
+            checked_parent(home)?;
+            sandbox
+                .arg("-D")
+                .arg(format!("ACCOUNT_HOME={}", home.to_str().ok_or(Denied)?));
+            policy.push_str(r#" (allow file-read* file-write* (subpath (param "ACCOUNT_HOME")))"#);
         }
         sandbox.arg("-p").arg(policy).arg(program);
         if self.verified_node().is_some() {
@@ -1133,6 +1160,7 @@ impl AgentRef {
         if binding.protocol == hex_agent::live::NativeProtocol::CodexAppServer {
             sandbox.env("CODEX_HOME", binding.private_home.join(".codex"));
         }
+        binding.account_env(&mut sandbox).map_err(|_| Denied)?;
         Ok(sandbox)
     }
 }

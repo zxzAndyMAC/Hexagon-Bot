@@ -126,6 +126,46 @@ impl Daemon {
         }
     }
 
+    // ReconcileCliPtyExit(Some(0)) represents a natural exit, not a request
+    // to terminate a newly launched process before its transcript is durable.
+    fn wait_clean_exit(&self, id: Option<&hex_protocol::PtySessionId>) -> Test {
+        use hex_protocol::{ProcessCleanupStatus, PtyStreamEvent, StreamPayload, StreamTopic};
+        let id = id.ok_or("PTY owner has no terminal")?;
+        let mut cursor = None;
+        let until = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < until {
+            let frame = self.client()?.ping(ClientFrame::Subscribe {
+                subscription_id: Uuid::now_v7().to_string().into(),
+                topic: StreamTopic::PtyOutput {
+                    pty_session_id: id.clone(),
+                },
+                since_seq: cursor,
+            })?;
+            let ServerFrame::StreamEvent {
+                seq,
+                payload: StreamPayload::PtyOutput { event },
+                ..
+            } = frame
+            else {
+                return Err("expected PTY stream event".into());
+            };
+            if let PtyStreamEvent::Exited {
+                pty_session_id,
+                exit_code,
+                cleanup,
+                ..
+            } = event
+            {
+                assert_eq!(&pty_session_id, id);
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(cleanup, ProcessCleanupStatus::Confirmed);
+                return Ok(());
+            }
+            cursor = Some(seq);
+        }
+        Err("PTY did not exit".into())
+    }
+
     fn db_path(&self) -> PathBuf {
         self.home.join(".hexagon/v2/db/main.sqlite")
     }
@@ -455,6 +495,7 @@ exit 0
     else {
         return Err("expected CliPtySwitched (path 1)".into());
     };
+    daemon.wait_clean_exit(l1.pty_session_id.as_ref())?;
     let A::CliPtyExitReconciled {
         lease: l1_done,
         summary: s1,
@@ -500,6 +541,7 @@ exit 0
     else {
         return Err("expected CliPtySwitched (path 2a)".into());
     };
+    daemon.wait_clean_exit(l2a.pty_session_id.as_ref())?;
     let A::CliPtyExitReconciled { summary: s2a, .. } = daemon.command(C::ReconcileCliPtyExit {
         session_id: sid.clone(),
         lease_id: l2a.lease_id,
@@ -567,6 +609,7 @@ exit 0
     else {
         return Err("expected CliPtySwitched (path 2b)".into());
     };
+    daemon.wait_clean_exit(l2b.pty_session_id.as_ref())?;
     let A::CliPtyExitReconciled { summary: s2b, .. } = daemon.command(C::ReconcileCliPtyExit {
         session_id: sid.clone(),
         lease_id: l2b.lease_id,
@@ -604,6 +647,7 @@ exit 0
     else {
         return Err("expected CliPtySwitched (path 3)".into());
     };
+    daemon.wait_clean_exit(l3.pty_session_id.as_ref())?;
     let A::CliPtyExitReconciled { summary: s3, .. } = daemon.command(C::ReconcileCliPtyExit {
         session_id: sid.clone(),
         lease_id: l3.lease_id,

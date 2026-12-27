@@ -49,7 +49,7 @@ pub(crate) fn prepare(store: &Store) -> Result<()> {
         group_tasks::init(db)?;
         history_search::init(db)?;
         session_ops::init(db)?;
-        drafts::init(db)?;
+        crate::p2::init_p2_tables(db)?;
         upgrade_ops::init(db)?;
         audit::init(db)?;
         crate::hiring::init(db)?;
@@ -117,7 +117,10 @@ impl Kernel {
             } => Op::Cua,
             ClientFrame::Command {
                 command:
-                    C::PrepareConnectorAuth { .. }
+                    C::SwitchSessionAccount { .. }
+                    | C::UpsertAccountProfile { .. }
+                    | C::DeleteAccountProfile { .. }
+                    | C::PrepareConnectorAuth { .. }
                     | C::CompleteConnectorAuth { .. }
                     | C::DisconnectConnector { .. }
                     | C::BeginCredentialEnrollment { .. }
@@ -159,7 +162,11 @@ impl Kernel {
             } => Op::Install,
             ClientFrame::Command {
                 command:
-                    C::StartPtySession { .. }
+                    C::WarmWorktreePool { .. }
+                    | C::ReleaseWorktreePoolSlot { .. }
+                    | C::CloneRepository { .. }
+                    | C::ApplyDoctorFix { .. }
+                    | C::StartPtySession { .. }
                     | C::WritePtyInput { .. }
                     | C::ResizePtySession { .. }
                     | C::TerminatePtySession { .. }
@@ -309,7 +316,11 @@ impl Kernel {
                 request_id,
                 {
                     let receipt = match &command {
-                        C::ConfirmBackendUpdate {
+                        C::SwitchSessionAccount {
+                            host_approval_receipt_id: Some(id),
+                            ..
+                        }
+                        | C::ConfirmBackendUpdate {
                             approval_receipt_id: id,
                             ..
                         }
@@ -404,8 +415,8 @@ impl Kernel {
         io.transmit(&encoded)
     }
 }
-mod audit;
 pub(crate) mod ask_wizard;
+mod audit;
 mod browser;
 mod cli_interop;
 pub(in crate::transport) mod cli_sock;
@@ -419,6 +430,7 @@ mod hiring;
 mod history_search;
 pub(in crate::transport) mod mcp_manage;
 mod media;
+pub(crate) mod p2;
 mod resources;
 mod session_ops;
 mod settings;
@@ -681,6 +693,20 @@ impl Kernel {
             Q::SearchHistory { .. } => history_search::query(self, s, q),
             Q::ExportSessionMarkdown { .. } => session_ops::query(self, s, q),
             Q::GetWorkspaceContextPolicy { .. } => workspace_policy::query(self, s, q),
+            Q::LspGotoDefinition { .. }
+            | Q::LspHover { .. }
+            | Q::LspFindReferences { .. }
+            | Q::GetRepoMap { .. }
+            | Q::GetLspHostStatus
+            | Q::GetVerifyPulse { .. }
+            | Q::GetShadowPrecompactStatus { .. }
+            | Q::GetWorktreePoolStatus { .. }
+            | Q::ListWorkspaceSets
+            | Q::ListUnifiedThreads { .. }
+            | Q::RunDoctorChecks { .. }
+            | Q::ListAccountProfiles { .. }
+            | Q::PreviewAccountSwitch { .. }
+            | Q::GetSecretProviderStatus => p2::query(self, s, q),
             Q::GetSessionDraft { session_id } => drafts::get(self, s, session_id),
             Q::GetActiveHiringSession => hiring::query(self, s, q),
             Q::GetSpeechConfig | Q::ListSttModels => voice::query(self, s, q),
@@ -745,6 +771,15 @@ impl Kernel {
                 term_res?;
                 return Ok(ack);
             }
+            C::WarmWorktreePool { .. }
+            | C::ReleaseWorktreePoolSlot { .. }
+            | C::CloneRepository { .. }
+            | C::UpsertWorkspaceSet { .. }
+            | C::DeleteWorkspaceSet { .. }
+            | C::ApplyDoctorFix { .. }
+            | C::UpsertAccountProfile { .. }
+            | C::DeleteAccountProfile { .. }
+            | C::SwitchSessionAccount { .. } => return p2::command(self, s, c),
             C::SaveSessionDraft { .. } => return drafts::save(self, s, c),
             C::SaveUiResumeState { state } => {
                 return upgrade_ops::save_ui_resume_state(&self.store, state);

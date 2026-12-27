@@ -1019,3 +1019,262 @@ fn inv_df1_08_reject_empty_online_goals() {
     assert!(!is_placeholder_capsule_goal("Build the weekly chart"));
     assert!(build_capsule_prompt_excerpt(&[]).is_empty());
 }
+
+use super::{Kernel, R, Store, now, p2, safe, turns};
+use crate::p2::shadow_precompact::{ShadowJob, ShadowSession};
+use hex_core::{PreCompactClockInput, ProviderCacheProfile as Profile, ShadowClockDecision};
+use hex_protocol::{ShadowPrecompactPhase, ShadowPrecompactStatus, StreamDeltaEvent, TurnSummary};
+use std::time::Instant;
+
+pub(in crate::transport::wire) struct Clock {
+    pub session: ShadowSession,
+    touch: u64,
+    expected: hex_core::ShadowAnchor,
+    profile: Profile,
+    due: Instant,
+}
+
+pub(in crate::transport::wire) struct Pending {
+    job: ShadowJob,
+    lease: outbox::OutboxLease,
+    session: ShadowSession,
+}
+
+pub(in crate::transport::wire) fn clock(
+    rt: &turns::live::Runtime,
+    sid: &SessionId,
+    t: &TurnSummary,
+) -> Result<Option<Clock>> {
+    let session = ShadowSession {
+        session_id: sid.to_string(),
+        bot_id: t.bot_id.to_string(),
+    };
+    let Some(route) = rt.providers.route(&t.backend_id) else {
+        return Ok(None);
+    };
+    let profile = match route.native() {
+        Some(crate::platform::Agent::Gemini) => Profile::GeminiImplicit5m,
+        Some(crate::platform::Agent::Claude) => Profile::Anthropic5m,
+        _ if route.api == hex_agent::Api::AnthropicMessages => Profile::Anthropic5m,
+        _ if t.model_id.starts_with("gpt-5.6") => Profile::OpenAi30m,
+        _ => Profile::OpenAiInMemory,
+    };
+    rt.store.db.call(move|db|{
+        let Some(touch)=db.query_row("SELECT last_cache_touch_ms FROM temp.context_cache WHERE session=? AND last_cache_touch_ms>0",[&session.session_id],|r|r.get::<_,i64>(0)).optional()? else{return Ok(None)};
+        let touch=touch as u64;
+        let delay=(touch+profile.trigger_at_ms()).saturating_sub(now()?.get());
+        Ok(Some(Clock{expected:session.anchor(db)?,session,profile,touch,due:Instant::now()+Duration::from_millis(delay)}))
+    })
+}
+
+fn start_shadow(rt: &turns::live::Runtime, c: Clock) -> Result<()> {
+    let mut jobs = rt.store.p2.shadows.lock().map_err(|_| Error::Stopped)?;
+    if jobs.contains_key(&c.session.session_id) {
+        return Ok(());
+    }
+    let providers = rt.providers.clone();
+    let session = c.session.clone();
+    let ts = now()?.get();
+    let (input,draft,lease)=rt.store.db.call(move |db|{
+        let sid=SessionId::new(&session.session_id);
+        let bid=BotId::new(&session.bot_id);
+        let s=SessionSummary::get(db,&sid)?;
+        let current=session.anchor(db)?;
+        let tokens=db.query_row("SELECT max(prefix_tokens,coalesce(cache_read,0)+coalesce(cache_creation,0)) FROM temp.context_cache WHERE session=? AND last_cache_touch_ms=?",params![sid.as_str(),c.touch as i64],|r|r.get::<_,i64>(0))?;
+        let usage=super::usage(db,&sid)?;
+        let pct=usage.used_tokens.get().saturating_mul(100)/usage.window_tokens.get().max(1);
+        let input=PreCompactClockInput{profile:c.profile,idle_ms:ts.saturating_sub(c.touch),cached_prefix_tokens:tokens as u64,used_pct:pct.min(100) as u8,
+            session_archived:s.archived,has_unfinished_plan:!current_plan_fingerprint(db,&sid)?.is_empty(),workspace_window_open:false,last_user_activity_age_ms:ts.saturating_sub(s.updated_at_ms.get()),
+            is_turn_idle:!s.is_running,has_unknown_side_effect:super::epochs::has_in_flight_blocker(db,&sid,&bid)?,has_pending_approval:s.has_needs_you,
+            spend_guard_triggered:!matches!(turns::spend::evaluate(db,ts as i64,None),Ok(false)),preempted:false,expected:c.expected,current};
+        if hex_core::evaluate_shadow_precompact_clock(&input)!=ShadowClockDecision::Allow{return Err(Error::Stale);}
+        let draft=prepare_epoch_capsule(db,&s,&bid,current.workspace_generation as i64,None,&providers)?;
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lane=OutboxLane::SpeculativeCompact;
+        let id=outbox::enqueue(&tx,EnqueueJob{lane,session_id:Some(sid.as_str()),dedupe_key:None,payload_json:"{\"shadow\":true}",priority:1,max_attempts:Some(1),now_ms:ts}).map_err(|_|Error::Stale)?;
+        let lease=outbox::claim_in_tx(&tx,lane,"shadow",ts,120000,4).map_err(|_|Error::Stale)?.filter(|l|l.job_id==id).ok_or(Error::Exhausted)?;
+        tx.commit()?;
+        Ok((input,draft,lease))
+    })?;
+    let providers = rt.providers.clone();
+    let started = c.session.schedule(
+        p2::connect(&rt.store)?,
+        input,
+        ts,
+        rt.store.p2.redactor()?,
+        move |cancel| match draft {
+            EpochCapsuleDraft::Ready(_, digest) => Ok(digest),
+            EpochCapsuleDraft::NeedsOnline {
+                backend,
+                prompt,
+                fallback,
+            } => {
+                let raw = backend.and_then(|be| {
+                    turns::live::utility::infer_bounded(
+                        providers,
+                        be,
+                        prompt,
+                        compact::compact_deadline(),
+                        Some(cancel.clone()),
+                    )
+                    .ok()
+                    .flatten()
+                });
+                Ok(raw
+                    .as_deref()
+                    .and_then(parse_and_redact_capsule_digest)
+                    .filter(|d| !is_placeholder_capsule_goal(&d.goal))
+                    .unwrap_or(fallback))
+            }
+        },
+    );
+    if let Ok(Some(job)) = started {
+        jobs.insert(
+            c.session.session_id.clone(),
+            Pending {
+                job,
+                lease,
+                session: c.session,
+            },
+        );
+    } else {
+        rt.store.db.write(move |db| {
+            outbox::revoke_job(db, &lease.job_id, ts).map_err(|_| Error::Stale)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub(in crate::transport::wire) fn tick(
+    rt: &turns::live::Runtime,
+    clocks: &mut std::collections::HashMap<String, Clock>,
+) -> Option<Instant> {
+    let instant = Instant::now();
+    for (_, clock) in clocks.extract_if(|_, v| v.due <= instant) {
+        let _ = start_shadow(rt, clock);
+    }
+    let mut jobs = rt.store.p2.shadows.lock().ok()?;
+    let done: Vec<_> = jobs.extract_if(|_, p| p.job.worker.is_finished()).collect();
+    let next = (!jobs.is_empty()).then_some(instant + Duration::from_millis(100));
+    drop(jobs);
+    for (_, pending) in done {
+        let ready = matches!(pending.job.worker.join(), Ok(Ok(true)));
+        let _ = rt.store.db.write(move |db| {
+            let ts = now()?.get();
+            let sid = SessionId::new(pending.session.session_id);
+            let bid = BotId::new(pending.session.bot_id);
+            if ready {
+                outbox::complete(db, &pending.lease, ts).map_err(|_| Error::Stale)?;
+                if let Some(status) = statuses(db, &sid, Some(&bid))?.pop() {
+                    p2::emit(db, &sid, |seq| StreamDeltaEvent::ShadowPrecompactReady {
+                        session_id: sid.clone(),
+                        status: Box::new(status),
+                        seq,
+                    })?;
+                }
+            } else {
+                outbox::revoke_job(db, &pending.lease.job_id, ts).map_err(|_| Error::Stale)?;
+            }
+            Ok(())
+        });
+        rt.changes.notify();
+    }
+    clocks.values().map(|v| v.due).chain(next).min()
+}
+
+pub(in crate::transport::wire) fn shutdown(store: &Store) {
+    let Ok(mut jobs) = store.p2.shadows.lock() else {
+        return;
+    };
+    for p in jobs.values() {
+        p.job.preempt();
+    }
+    for (_, p) in jobs.drain() {
+        let _ = p.job.worker.join();
+        let _ = store.db.write(move |db| {
+            outbox::revoke_job(db, &p.lease.job_id, now()?.get()).map_err(|_| Error::Stale)?;
+            Ok(())
+        });
+    }
+}
+
+pub(in crate::transport::wire) fn preempt(store: &Store, sid: &SessionId) {
+    if let Ok(jobs) = store.p2.shadows.lock()
+        && let Some(p) = jobs.get(sid.as_str())
+    {
+        p.job.preempt();
+    }
+}
+pub(in crate::transport::wire) fn resume(store: &Store, sid: &SessionId) -> Result<()> {
+    preempt(store, sid);
+    let id = sid.to_string();
+    store.db.call(move |db| {
+        let bots = db
+            .prepare("SELECT bot_id FROM shadow_compaction_drafts WHERE session_id=?")?
+            .query_map([&id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        for bot_id in bots {
+            let _ = ShadowSession {
+                session_id: id.clone(),
+                bot_id,
+            }
+            .resume(db, now()?.get())?;
+        }
+        Ok(())
+    })
+}
+
+fn statuses(
+    db: &Connection,
+    sid: &SessionId,
+    bid: Option<&BotId>,
+) -> Result<Vec<ShadowPrecompactStatus>> {
+    use hex_protocol::ProviderCacheProfile as P;
+    let mut stmt=db.prepare("SELECT bot_id,provider_profile,cache_expires_at_ms,source_through_seq,workspace_generation,capsule_sha256,created_at_ms FROM shadow_compaction_drafts WHERE session_id=?1 AND (?2 IS NULL OR bot_id=?2)")?;
+    let mut rows = stmt.query(params![sid.as_str(), bid.map(|v| v.as_str())])?;
+    let mut statuses = vec![];
+    while let Some(r) = rows.next()? {
+        let (profile, clock) = match r.get::<_, String>(1)?.as_str() {
+            "Anthropic5m" => (P::Anthropic5m, Profile::Anthropic5m),
+            "Anthropic1h" => (P::Anthropic1h, Profile::Anthropic1h),
+            "OpenAiInMemory" => (P::OpenAiInMemory, Profile::OpenAiInMemory),
+            "OpenAi30m" => (P::OpenAi30m, Profile::OpenAi30m),
+            "OpenAi12h" => (P::OpenAi12h, Profile::OpenAi12h),
+            "OpenAi24h" => (P::OpenAi24h, Profile::OpenAi24h),
+            "GeminiImplicit5m" => (P::GeminiImplicit5m, Profile::GeminiImplicit5m),
+            "GeminiExplicit60m" => (P::GeminiExplicit60m, Profile::GeminiExplicit60m),
+            _ => return Err(Error::Invalid),
+        };
+        let expires = r.get::<_, i64>(2)? as u64;
+        statuses.push(ShadowPrecompactStatus {
+            session_id: sid.clone(),
+            bot_id: BotId::new(r.get::<_, String>(0)?),
+            profile,
+            phase: ShadowPrecompactPhase::Ready,
+            trigger_at_ms: safe(
+                expires.saturating_sub(clock.effective_ttl_ms() - clock.trigger_at_ms()),
+            )?,
+            cache_expires_at_ms: safe(expires)?,
+            source_through_seq: safe(r.get::<_, i64>(3)? as u64)?,
+            workspace_generation: safe(
+                r.get::<_, i64>(4)? as u64 & hex_protocol::SafeU64::MAX.get(),
+            )?,
+            capsule_sha256: Some(hex_protocol::Sha256Hex::new(r.get::<_, String>(5)?)),
+            updated_at_ms: safe(r.get::<_, i64>(6)? as u64)?,
+        });
+    }
+    Ok(statuses)
+}
+pub(in crate::transport::wire) fn shadow_status(
+    k: &Kernel,
+    session_id: SessionId,
+    bid: Option<BotId>,
+) -> Result<R> {
+    k.store.db.call(move |db| {
+        Ok(R::ShadowPrecompactStatus {
+            statuses: statuses(db, &session_id, bid.as_ref())?,
+            session_id,
+        })
+    })
+}

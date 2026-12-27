@@ -67,6 +67,9 @@ pub struct SecretLease {
 }
 
 impl SecretLeaseEpoch {
+    pub fn current(&self) -> u64 {
+        self.0
+    }
     pub fn begin(&self, now_ms: u64) -> SecretLease {
         SecretLease {
             epoch: self.0,

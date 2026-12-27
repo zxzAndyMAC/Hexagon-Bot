@@ -232,8 +232,20 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
     let f = db.begin(s, bot)?;
     let key = ActionId::fresh();
     db.queue_note(f, key, "recover locally")?;
+    let database = db.actor().db_path().to_owned();
     drop(db);
     let _exec = DAEMON_EXEC.lock().map_err(|_| "exec")?;
+    // Validate the same executable before the timed authenticated startup. First
+    // launch may still be in dyld while macOS checks a freshly linked binary.
+    let before = hex_core::sha256(&fs::read(&database)?);
+    let rejected = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
+        .arg(&run)
+        .env("HOME", d.path())
+        .stdin(Stdio::null())
+        .status()?;
+    assert_eq!(rejected.code(), Some(1));
+    assert!(!run.join("daemon.sock").exists());
+    assert_eq!(hex_core::sha256(&fs::read(&database)?), before);
     let mut p = Command::new(env!("CARGO_BIN_EXE_hex-daemon"))
         .arg(&run)
         .env("HOME", d.path())

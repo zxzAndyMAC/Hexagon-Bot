@@ -416,6 +416,20 @@ fn probe_uncached(agent: &AgentRef, home: &Path, stop: &AtomicBool) -> ProbeRepo
     (rep.protocol, rep.observed) = (proto, Instant::now());
     rep
 }
+pub(crate) fn cached() -> Option<ProbeReport> {
+    let cache = CACHE.get()?.lock().ok()?;
+    if cache.0 != cache_epoch() {
+        return None;
+    }
+    cache
+        .1
+        .values()
+        .filter_map(|v| v.get())
+        .filter(|r| r.observed.elapsed() < CACHE_TTL)
+        .max_by_key(|r| r.observed)
+        .cloned()
+}
+
 pub fn probe_agent(agent: &AgentRef, home: &Path) -> ProbeReport {
     let Ok(key) = super::probe_cache::Key::verified(agent) else {
         return unknown();

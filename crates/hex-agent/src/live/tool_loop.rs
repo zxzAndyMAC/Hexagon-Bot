@@ -55,7 +55,7 @@ pub enum SteerDisposition {
 impl<H: LiveHost> LiveTurn<'_, H> {
     pub(super) async fn http(
         &mut self,
-        b: HttpBinding,
+        mut b: HttpBinding,
         mut req: HttpRequest,
         media: Media,
         observed: &mut Observation,
@@ -99,6 +99,21 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             let status = response.status().as_u16();
             observed.status = Some(status);
             let rl_headers = extract_rate_limit_headers(response.headers());
+            if !is_draft
+                && let Some(route) = b.on_response.as_mut()
+                && let Some(next) = route(status, &rl_headers)?
+            {
+                if status != 429 || next.is_empty() || !next.bytes().all(|v| v.is_ascii_graphic()) {
+                    return Err(Denied);
+                }
+                // Only a definitive refusal before streaming can be retried.
+                self.check()?;
+                b.key = next;
+                if let Protocol::Api(stream) = &mut self.session.protocol {
+                    stream.echo_guard = Some(b.key.clone());
+                }
+                continue;
+            }
             if !rl_headers.is_empty() {
                 observed.rate_limit_headers = rl_headers;
                 let fence = self.session.dispatch().clone();

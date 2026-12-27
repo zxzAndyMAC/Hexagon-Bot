@@ -22,6 +22,24 @@ pub fn init(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS draft_blob_gc_candidates (
             attachment_id TEXT PRIMARY KEY NOT NULL, preview_hash TEXT, queued_at_ms INTEGER NOT NULL);",
     )?;
+    Ok(())
+}
+pub(crate) fn migrate(db: &Connection) -> Result<()> {
+    init(db)?;
+    for (name, declaration) in [
+        ("revision", "INTEGER NOT NULL DEFAULT 1"),
+        ("writer_window_id", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_drafts') WHERE name=?)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )? {
+            db.execute_batch(&format!(
+                "ALTER TABLE session_drafts ADD COLUMN {name} {declaration}"
+            ))?;
+        }
+    }
     db.prepare("SELECT session_id,attachments_json FROM session_drafts LIMIT 1")?;
     db.prepare("SELECT attachment_id,preview_hash FROM draft_blob_gc_candidates LIMIT 1")?;
     Ok(())
@@ -60,6 +78,30 @@ fn queue_orphan_fallback(k: &Kernel, items: &[SessionDraftAttachment]) {
         Ok(())
     });
 }
+fn revision(
+    db: &Connection,
+    sid: &SessionId,
+    base: Option<SafeU64>,
+) -> Result<(SafeU64, Option<A>)> {
+    let row = db.query_row("SELECT revision,text,stashed_text,writer_window_id,updated_at_ms FROM session_drafts WHERE session_id=?",[sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()?.unwrap_or_default();
+    let server_revision = safe(row.0 as u64)?;
+    let conflict = if base.is_some_and(|r| r != server_revision) {
+        Some(A::SessionDraftConflict {
+            conflict: DraftConflict {
+                session_id: sid.clone(),
+                server_revision,
+                server_text: row.1,
+                server_stashed_text: row.2,
+                server_writer_window_id: row.3,
+                server_updated_at_ms: safe(row.4 as u64)?,
+            },
+        })
+    } else {
+        None
+    };
+    Ok((server_revision, conflict))
+}
+
 pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let C::SaveSessionDraft {
         session_id,
@@ -67,13 +109,18 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
         attachment_tokens: tokens,
         retained_attachment_ids: retained,
         stashed_text,
+        base_revision,
+        window_id,
     } = c
     else {
         return Err(Error::Invalid);
     };
     let owner = k.media_owner(s)?;
     let stash = stashed_text.as_deref().unwrap_or("");
-    let ok = valid_text(&text, MAX_SESSION_DRAFT_TEXT_BYTES)
+    let writer_window_id = window_id.unwrap_or_default();
+    let ok = writer_window_id.len() <= MAX_WINDOW_ID_BYTES
+        && !writer_window_id.chars().any(char::is_control)
+        && valid_text(&text, MAX_SESSION_DRAFT_TEXT_BYTES)
         && valid_text(stash, MAX_SESSION_DRAFT_STASHED_BYTES)
         && text.len() + stash.len() <= MAX_COMBINED_DRAFT_TEXT_BYTES
         && tokens.len() + retained.len() <= MAX_SESSION_DRAFT_ATTACHMENTS
@@ -82,16 +129,24 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
         && tokens.iter().all(|t| (1..=128).contains(&t.as_str().len()))
         && tokens.iter().collect::<HashSet<_>>().len() == tokens.len();
     valid(ok)?;
+    // Serialize the ownership check and single-use token delivery across windows.
+    // The transaction rechecks the revision in case a send retired the draft.
+    let _save = k.store.p2.draft_saves.lock().map_err(|_| Error::Stopped)?;
     // Anti-oracle guard BEFORE consuming any new attachment_tokens.
     let (sid_check, ret_check) = (session_id.clone(), retained.clone());
-    k.store.db.call(move |db| {
+    if let Some(conflict) = k.store.db.call(move |db| {
         let _ = SessionSummary::get(db, &sid_check)?;
+        if let (_, Some(c)) = revision(db, &sid_check, base_revision)? {
+            return Ok(Some(c));
+        }
         let cur = load_assets(db, &sid_check)?;
         let owned = ret_check
             .iter()
             .all(|id| cur.iter().any(|a| a.attachment_id == *id));
-        owned.then_some(()).ok_or(Error::Denied)
-    })?;
+        owned.then_some(None).ok_or(Error::Denied)
+    })? {
+        return Ok(conflict);
+    }
     // Non-destructive pre-check across ALL tokens before consuming any.
     for token in &tokens {
         let _ = k.assets.peek_attachment_kind(owner, &session_id, token)?;
@@ -110,10 +165,14 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
             }
         }
     }
+    let draft_sid = session_id.clone();
     let fallback = added.clone();
     let ts = now()?;
     let saved = k.store.db.write(move |db| {
         let _ = SessionSummary::get(db, &session_id)?;
+        let (current, conflict) = revision(db,&session_id,base_revision)?;
+        if let Some(c)=conflict {return Ok(c);}
+        let revision=current.checked_add(1).ok_or(Error::Exhausted)?;
         let prev = load_assets(db, &session_id)?;
         let mut kept = Vec::with_capacity(retained.len() + added.len());
         for id in &retained {
@@ -137,27 +196,22 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
         }
         let stashed = stashed_text.filter(|t| !t.is_empty());
         let cleared = text.is_empty() && stashed.is_none() && kept.is_empty();
-        if cleared {
-            db.execute(
-                "DELETE FROM session_drafts WHERE session_id=?",
-                [session_id.as_str()],
-            )?;
-        } else {
-            let (sid, att_json) = (session_id.as_str(), json(&kept)?);
-            db.execute(
-                "INSERT OR REPLACE INTO session_drafts(session_id,text,stashed_text,attachments_json,updated_at_ms)
-                 VALUES(?1,?2,?3,?4,?5)",
-                params![sid, text, stashed, att_json, ts.get() as i64],
-            )?;
-        }
+        // Keep the counter on clear so stale windows cannot recreate a deleted draft.
+        db.execute("INSERT INTO session_drafts(session_id,text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id) DO UPDATE SET text=?2,stashed_text=?3,attachments_json=?4,updated_at_ms=?5,revision=?6,writer_window_id=?7",
+                params![session_id.as_str(), text, stashed, json(&kept)?, ts.get() as i64, revision.get() as i64,writer_window_id])?;
+        streams::emit(db, &StreamTopic::SessionTimeline{session_id:session_id.clone()}, |seq|StreamPayload::SessionDelta{delta:StreamDeltaEvent::SessionDraftUpdated{session_id:session_id.clone(),seq,revision,writer_window_id:writer_window_id.clone(),updated_at_ms:ts,cleared}})?;
         Ok(A::SessionDraftSaved {
-            session_id,
+            session_id, revision, writer_window_id,
             updated_at_ms: ts,
             attachment_count: kept.len() as u32,
             cleared,
         })
     });
-    if saved.is_err() {
+    if matches!(saved, Ok(A::SessionDraftSaved { .. })) {
+        context::speculative::preempt(&k.store, &draft_sid);
+        k.changes.notify();
+    } else {
         queue_orphan_fallback(k, &fallback);
     }
     saved
@@ -165,13 +219,13 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
 pub(super) fn get(k: &Kernel, s: &Session, session_id: SessionId) -> Result<R> {
     let owner = k.media_owner(s)?;
     let sid = session_id.clone();
-    let row: Option<(String, Option<String>, String, i64)> = k.store.db.call(move |db| {
-        let sql = "SELECT text,stashed_text,attachments_json,updated_at_ms FROM session_drafts WHERE session_id=?";
-        db.query_row(sql, [sid.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+    let row = k.store.db.call(move |db| {
+        let sql = "SELECT text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id FROM session_drafts WHERE session_id=?";
+        db.query_row(sql, [sid.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get(5)?)))
             .optional()
             .map_err(Into::into)
     })?;
-    let Some((text, stashed_text, att_json, ts)) = row else {
+    let Some((text, stashed_text, att_json, ts, rev, writer_window_id)) = row else {
         return Ok(R::SessionDraft { draft: None });
     };
     let mut attachments: Vec<SessionDraftAttachment> = decode(att_json)?;
@@ -190,7 +244,9 @@ pub(super) fn get(k: &Kernel, s: &Session, session_id: SessionId) -> Result<R> {
             text,
             stashed_text,
             attachments,
-            updated_at_ms: safe(ts.max(0) as u64)?,
+            updated_at_ms: safe(ts as u64)?,
+            revision: safe(rev as u64)?,
+            writer_window_id,
         }),
     })
 }

@@ -300,6 +300,16 @@ impl BrowserSession {
         self.forward()
     }
 
+    pub fn export_since(&self, seq: u64) -> Result<(u64, Diagnostics)> {
+        self.link.check()?;
+        Ok(self
+            .link
+            .shared
+            .events()?
+            .rings
+            .export_since(&self.link.shared.filter, seq))
+    }
+
     pub fn diagnostics(&self) -> Result<Diagnostics> {
         self.link.check()?;
         Ok(self

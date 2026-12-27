@@ -332,6 +332,7 @@ impl Csr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepoMap {
+    pub tracked_tree_digest: ContentDigest,
     entry: (MemoryId, Revision, ContentDigest),
     l1: String,
     l3: String,
@@ -357,7 +358,8 @@ impl RepoMap {
             tree.update(&[f.lang as u8]);
             tree.update(f.digest.as_bytes());
         }
-        let entry = crate::prompt_engine::repo_memory_version(head, tree.finalize())?;
+        let tracked_tree_digest = tree.finalize();
+        let entry = crate::prompt_engine::repo_memory_version(head, tracked_tree_digest)?;
         let graph = Csr::build(&files)?;
         let l1 = graph.render(&files, None);
         let mut seeds: BTreeSet<_> = mentioned.iter().copied().collect();
@@ -373,7 +375,12 @@ impl RepoMap {
             let live: Vec<_> = index.values().copied().collect();
             Csr::build(&live)?.render(&live, Some(&seeds))
         };
-        Some(Self { entry, l1, l3 })
+        Some(Self {
+            tracked_tree_digest,
+            entry,
+            l1,
+            l3,
+        })
     }
 
     pub fn entry_version(&self) -> (MemoryId, Revision, ContentDigest) {
@@ -381,6 +388,12 @@ impl RepoMap {
     }
     pub fn l1(&self) -> &str {
         &self.l1
+    }
+    /// Warm semantic details remain in the untrusted, per-turn segment.
+    pub fn set_dynamic_tail(&mut self, tail: &str) {
+        if tail.starts_with(&self.l3) && crate::prompt_engine::estimate_tokens(tail) <= 400 {
+            self.l3 = tail.to_owned();
+        }
     }
     pub fn l3(&self) -> &str {
         &self.l3

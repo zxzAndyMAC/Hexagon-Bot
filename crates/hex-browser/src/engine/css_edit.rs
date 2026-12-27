@@ -12,6 +12,7 @@ pub struct CssStyleMutation<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum CssRevertTarget<'a> {
+    Element(u8),
     One {
         target: StyleTarget,
         property: &'a str,
@@ -119,6 +120,14 @@ impl BrowserSession {
             CssRevertTarget::All => {
                 for rule in &mut staged {
                     rule.edits.clear();
+                }
+            }
+            CssRevertTarget::Element(index) => {
+                if index == 0 || usize::from(index) > ledger.picks.len() {
+                    return Err(Error::InvalidInput);
+                }
+                for rule in &mut staged {
+                    rule.edits.retain(|_, e| e.ref_index != index);
                 }
             }
             CssRevertTarget::One { target, property } => {

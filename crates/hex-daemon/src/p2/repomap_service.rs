@@ -89,7 +89,7 @@ impl SymbolRow {
         Ok(())
     }
 }
-fn language(rel: &str) -> Option<(Lang, L)> {
+pub(crate) fn language(rel: &str) -> Option<(Lang, L)> {
     Some(match Path::new(rel).extension()?.to_str()? {
         "rs" => (Lang::Rust, L::Rust),
         "ts" | "tsx" => (Lang::TypeScript, L::TypeScript),
@@ -105,14 +105,16 @@ fn language(rel: &str) -> Option<(Lang, L)> {
 struct Entry {
     stamp: (u64, i64, u64),
     live: RepoFile,
-    base: Option<(String, RepoFile)>,
 }
 pub struct RepoMapService {
     root: PathBuf,
     scope: String,
     cache: BTreeMap<String, Entry>,
+    base: BTreeMap<String, (String, RepoFile)>,
 }
 pub struct Snapshot {
+    pub head: String,
+    pub used_warm_lsp: bool,
     pub map: RepoMap,
     pub rescanned: usize,
     pub l3_tail: String,
@@ -133,6 +135,7 @@ impl RepoMapService {
             root: root.into(),
             scope: scope.into(),
             cache: BTreeMap::new(),
+            base: BTreeMap::new(),
         })
     }
     pub fn build(
@@ -215,22 +218,7 @@ impl RepoMapService {
                     .save(db)?;
                     live
                 };
-                let base = if let Some(&oid) = tracked.get(rel) {
-                    if let Some(cached) = old.and_then(|v| v.base).filter(|(id, _)| id == oid) {
-                        Some(cached)
-                    } else {
-                        let blob = blobs
-                            .read_blob(&git_dir, oid, &shield, None)?
-                            .ok_or(Error::Stale)?;
-                        std::str::from_utf8(&blob.bytes)
-                            .ok()
-                            .and_then(|s| RepoFile::scan(rel, lang, s, &shield))
-                            .map(|f| (oid.into(), f))
-                    }
-                } else {
-                    None
-                };
-                next.insert(rel.to_owned(), Entry { stamp, live, base });
+                next.insert(rel.to_owned(), Entry { stamp, live });
                 Ok(())
             })();
             failure = result.err();
@@ -240,18 +228,58 @@ impl RepoMapService {
             return Err(err);
         }
         self.cache = next;
-        let base: Vec<_> = self
-            .cache
-            .values()
-            .filter_map(|v| v.base.as_ref().map(|(_, b)| b.clone()))
-            .collect();
+        let ignore = fs_walk::read_regular_utf8_nofollow(
+            &fd,
+            ".gitignore",
+            hex_core::MAX_HEXIGNORE_BYTES as u64,
+        )
+        .and_then(|text| hex_core::gitignore_matcher::GitignoreMatcher::parse(&text).ok());
+        // HEAD includes paths that are currently deleted, oversized or being replaced.
+        let mut base = BTreeMap::new();
+        for (rel, oid) in tracked {
+            let Some((lang, _)) = language(rel) else {
+                continue;
+            };
+            if !fs_walk::check_path_allowed(&shield, rel, false)
+                || ignore
+                    .as_ref()
+                    .is_some_and(|gi| !gi.allows(&shield, rel, false))
+                || Path::new(rel).ancestors().skip(1).any(|p| {
+                    p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(hex_core::is_index_noise_dir)
+                        || ignore.as_ref().is_some_and(|g| {
+                            !p.as_os_str().is_empty()
+                                && !g.allows(&shield, p.to_str().unwrap_or_default(), true)
+                        })
+                })
+            {
+                continue;
+            }
+            if let Some(hit) = self.base.remove(rel).filter(|(id, _)| id == oid) {
+                base.insert(rel.to_owned(), hit);
+                continue;
+            }
+            let blob = blobs
+                .read_blob(&git_dir, oid, &shield, None)?
+                .ok_or(Error::Stale)?;
+            if let Some(file) = std::str::from_utf8(&blob.bytes)
+                .ok()
+                .and_then(|s| RepoFile::scan(rel, lang, s, &shield))
+            {
+                base.insert(rel.to_owned(), (oid.to_owned(), file));
+            }
+        }
+        self.base = base;
+        let base: Vec<_> = self.base.values().map(|(_, b)| b.clone()).collect();
         let edits: Vec<_> = self
             .cache
             .iter()
             .filter(|(k, _)| mentioned.contains(&k.as_str()))
             .map(|(_, v)| v.live.clone())
             .collect();
-        let map = RepoMap::build(head, &base, &edits, mentioned).ok_or(Error::Invalid)?;
+        let mut map = RepoMap::build(head, &base, &edits, mentioned).ok_or(Error::Invalid)?;
+        let mut used_warm_lsp = false;
         let mut tail = map.l3().to_owned();
         for &rel in mentioned.iter().take(8) {
             if let Some(entry) = self.cache.get(rel)
@@ -266,6 +294,7 @@ impl RepoMapService {
                 )
                 && let Some(list) = value.as_array()
             {
+                used_warm_lsp = true;
                 for item in list {
                     if let Some(name) = item["name"].as_str()
                         && entry.live.definitions().contains_key(name)
@@ -283,7 +312,10 @@ impl RepoMapService {
                 }
             }
         }
+        map.set_dynamic_tail(&tail);
         Ok(Snapshot {
+            head: head.into(),
+            used_warm_lsp,
             map,
             rescanned: scanned,
             l3_tail: tail,

@@ -24,9 +24,12 @@ struct Slot {
 }
 impl Slot {
     fn matches(&self) -> Result<bool> {
-        Ok(super::directory(&self.root).is_ok()
-            && scm::resolve_git_dir(&self.root)? == self.admin
-            && resolve_git_roots(&self.root)? == self.target
+        // Re-read the exact admin and common directory pointers as in SCM config audit.
+        super::directory(&self.root)?;
+        let (admin, common) = scm::resolve_local_git_dirs(&self.root, false)?;
+        Ok(admin == self.admin
+            && common == Path::new(&self.target.canonical_common_dir)
+            && self.root == Path::new(&self.target.canonical_worktree)
             && fingerprint(&self.root, &self.admin)? == self.fingerprint)
     }
 
@@ -102,8 +105,8 @@ fn status(root: &Path) -> Result<Vec<u8>> {
     )
 }
 
-pub struct WorktreePool<'a> {
-    store: &'a Store,
+pub struct WorktreePool {
+    registry: std::sync::Arc<scm::Registry>,
     scope: WorkspaceScopeId,
     slots: Vec<Slot>,
     machine: WorktreePoolStateMachine,
@@ -112,13 +115,9 @@ pub struct Lease {
     index: usize,
     id: WorktreeId,
 }
-impl WorktreePool<'_> {
+impl WorktreePool {
     /// Enroll two or three dedicated, already created linked checkouts, never the main tree.
-    pub fn warm<'a>(
-        store: &'a Store,
-        db: &mut Connection,
-        paths: &[PathBuf],
-    ) -> Result<WorktreePool<'a>> {
+    pub fn warm(store: &Store, db: &mut Connection, paths: &[PathBuf]) -> Result<WorktreePool> {
         if !(2..=3).contains(&paths.len()) {
             return Err(Error::Invalid);
         }
@@ -172,7 +171,7 @@ impl WorktreePool<'_> {
         }
         tx.commit()?;
         Ok(WorktreePool {
-            store,
+            registry: store.scm.clone(),
             scope,
             slots,
             machine,
@@ -192,8 +191,7 @@ impl WorktreePool<'_> {
             .ok_or(Error::Exhausted)?;
         let slot = &self.slots[index];
         let _guard = self
-            .store
-            .scm
+            .registry
             .acquire_leases(std::slice::from_ref(&slot.target), true)?;
         let id: WorktreeId = Uuid::now_v7()
             .to_string()
@@ -232,6 +230,25 @@ impl WorktreePool<'_> {
             slot.transition(db, "leased", "quarantined", id)?;
             return Err(e);
         }
+        db.execute(
+            "UPDATE managed_worktrees SET id=?,head=?,branch=? WHERE directory=? AND admin=?",
+            params![
+                id.to_string(),
+                base_oid,
+                branch,
+                crate::auth::workspace::fingerprint(&slot.root)?,
+                text(&slot.admin)?
+            ],
+        )?;
+        Ok(Lease { index, id })
+    }
+    pub(crate) fn current_lease(&self, id: WorktreeId) -> Result<Lease> {
+        let index = self
+            .machine
+            .slots()
+            .iter()
+            .position(|s| *s == hex_core::PoolSlot::Leased(id))
+            .ok_or(Error::Stale)?;
         Ok(Lease { index, id })
     }
     pub fn path(&self, lease: &Lease) -> Result<&Path> {
@@ -253,8 +270,7 @@ impl WorktreePool<'_> {
         let slot = &self.slots[lease.index];
         let id = lease.id;
         let guard = self
-            .store
-            .scm
+            .registry
             .acquire_leases(std::slice::from_ref(&slot.target), true)?;
         slot.transition(db, "leased", "releasing", id)?;
         self.machine.begin_release(id).ok_or(Error::Stale)?;

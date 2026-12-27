@@ -200,6 +200,39 @@ impl WorkspaceSet {
         Ok(launch)
     }
 
+    pub(crate) fn links(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.linked
+            .iter()
+            .map(|g| (g.alias.as_str(), g.scope_id.as_str(), g.read_only))
+    }
+    pub(crate) fn bindings(
+        &self,
+        db: &Connection,
+        primary: &Path,
+    ) -> Result<Vec<hex_agent::live::LinkedNativeRoot>> {
+        if self.primary.open(db)?.path != primary {
+            return Err(Error::Stale);
+        }
+        self.linked
+            .iter()
+            .map(|g| {
+                let r = g.open(db)?;
+                if !matches!(
+                    r.shield.state(),
+                    hex_core::HexignoreState::Absent
+                        | hex_core::HexignoreState::Active { rule_count: 0 }
+                ) {
+                    return Err(Error::Denied);
+                }
+                Ok(hex_agent::live::LinkedNativeRoot {
+                    alias: g.alias.clone(),
+                    root: r.path,
+                    identity: g.dev_ino,
+                    read_only: g.read_only,
+                })
+            })
+            .collect()
+    }
     pub fn resolve(&self, db: &Connection, uri: &str, access: RootAccess) -> Result<PathBuf> {
         let (alias, _) = uri.split_once("://").ok_or(Error::Invalid)?;
         let grant = std::iter::once(&self.primary)

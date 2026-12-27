@@ -2284,6 +2284,7 @@ mod ade_p0_tools_tests {
                 let l1_v1 = assemble(
                     db,
                     AssembleInput {
+                        extras:None,
                         session: &summary_c,
                         bot: &bot_c,
                         backend_id: &backend_c,
@@ -2373,6 +2374,7 @@ mod ade_p0_tools_tests {
                 let l1_v2 = assemble(
                     db,
                     AssembleInput {
+                        extras: None,
                         session: &fresh_summary,
                         bot: &bot_c,
                         backend_id: &backend_c,

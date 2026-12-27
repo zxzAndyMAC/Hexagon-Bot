@@ -468,23 +468,26 @@ impl Providers {
         let challenge = gate.challenge()?;
         let app_proof = crate::auth::AppKey::new(key).prove(challenge.bytes());
         let session = gate.accept(challenge, &app_proof)?;
-        Ok(Self(Some(Arc::new(Policy {
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            vault: None,
-            evidence: Arc::new(evidence),
-            routes: std::sync::RwLock::new(vec![Arc::new(Route {
-                id: BackendId::new(profile.id.to_string()),
-                model,
-                pool: profile.id.to_string(),
-                composer: false,
-                api: Api::OpenAiChat,
-                binding: Binding::Native(profile, selection),
-                dynamic_native: None,
-            })]),
-        }))))
+        Ok(Self(
+            Some(Arc::new(Policy {
+                registry: Default::default(),
+                controls: None,
+                gate,
+                session,
+                vault: None,
+                evidence: Arc::new(evidence),
+                routes: std::sync::RwLock::new(vec![Arc::new(Route {
+                    id: BackendId::new(profile.id.to_string()),
+                    model,
+                    pool: profile.id.to_string(),
+                    composer: false,
+                    api: Api::OpenAiChat,
+                    binding: Binding::Native(profile, selection),
+                    dynamic_native: None,
+                })]),
+            })),
+            None,
+        ))
     }
 }
 
@@ -613,19 +616,22 @@ mod tests {
                 dynamic_native: None,
             }))
         };
-        let providers = Providers(Some(Arc::new(Policy {
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            vault: None,
-            evidence: Arc::new(evidence),
-            routes: std::sync::RwLock::new(vec![
-                mk_route(codex_id, Agent::Codex, codex_pin, "1.0.0", "codex-m")?,
-                mk_route(claude_id, Agent::Claude, claude_pin, "2.1.248", "claude-m")?,
-                mk_route(gemini_id, Agent::Gemini, gemini_pin, "0.38.0", "gemini-m")?,
-            ]),
-        })));
+        let providers = Providers(
+            Some(Arc::new(Policy {
+                registry: Default::default(),
+                controls: None,
+                gate,
+                session,
+                vault: None,
+                evidence: Arc::new(evidence),
+                routes: std::sync::RwLock::new(vec![
+                    mk_route(codex_id, Agent::Codex, codex_pin, "1.0.0", "codex-m")?,
+                    mk_route(claude_id, Agent::Claude, claude_pin, "2.1.248", "claude-m")?,
+                    mk_route(gemini_id, Agent::Gemini, gemini_pin, "0.38.0", "gemini-m")?,
+                ]),
+            })),
+            None,
+        );
         let resources = input::Resources::with_test_image();
         assert!(
             resources
@@ -719,15 +725,18 @@ mod tests {
         )?;
         let (agy_id, agy_route) = mk_dyn(Agent::Agy, "1.4.2", &["gemini-2.5-pro"])?;
 
-        let providers = Providers(Some(Arc::new(Policy {
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            vault: None,
-            evidence: Default::default(),
-            routes: std::sync::RwLock::new(vec![claude_route, gemini_route, agy_route]),
-        })));
+        let providers = Providers(
+            Some(Arc::new(Policy {
+                registry: Default::default(),
+                controls: None,
+                gate,
+                session,
+                vault: None,
+                evidence: Default::default(),
+                routes: std::sync::RwLock::new(vec![claude_route, gemini_route, agy_route]),
+            })),
+            None,
+        );
 
         let slot = |backend_id: &BackendId, model_id: &str| FallbackSlot {
             backend_id: backend_id.clone(),

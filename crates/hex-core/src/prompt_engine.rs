@@ -367,7 +367,7 @@ fn bound_instructions_precede_untrusted_memory() {
     );
 }
 
-fn render_untrusted(label: &str, content: &str) -> String {
+pub fn render_untrusted(label: &str, content: &str) -> String {
     format!("\n\n<untrusted_context label=\"{label}\">\n{content}\n</untrusted_context>")
 }
 

@@ -49,6 +49,7 @@ pub enum Query {
     Hover,
     Definition,
     References,
+    ReferencesOnly,
     DocumentSymbols,
 }
 
@@ -232,6 +233,14 @@ impl LspMuxHost {
             Condvar::new(),
         ))))
     }
+    pub(crate) fn status(&self) -> Result<Vec<(PathBuf, LspLanguageId, u64, Duration)>> {
+        let pool = self.0.0.lock().map_err(|_| Error::Stopped)?;
+        Ok(pool
+            .live
+            .iter()
+            .map(|s| (s.root.clone(), s.language, s.rss(), s.used.elapsed()))
+            .collect())
+    }
     pub fn groups(&self) -> Result<Vec<i32>> {
         Ok(self
             .0
@@ -353,8 +362,8 @@ impl LspMuxHost {
         let method = match query {
             Query::Hover => "hover",
             Query::Definition => "definition",
-            Query::References => {
-                params["context"] = json!({"includeDeclaration":true});
+            Query::References | Query::ReferencesOnly => {
+                params["context"] = json!({"includeDeclaration":matches!(query,Query::References)});
                 "references"
             }
             Query::DocumentSymbols => "documentSymbol",
@@ -386,4 +395,22 @@ impl Drop for LspMuxHost {
         }
         OWNED.store(false, Ordering::Release);
     }
+}
+
+pub(crate) fn local_path(uri: &str, root: &Path) -> Option<String> {
+    let mut raw = uri.strip_prefix("file://")?.bytes();
+    let mut path = vec![];
+    while let Some(b) = raw.next() {
+        path.push(if b == b'%' {
+            let pair = [raw.next()?, raw.next()?];
+            u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()?
+        } else {
+            b
+        });
+    }
+    let path = PathBuf::from(String::from_utf8(path).ok()?);
+    let rel = path.strip_prefix(root).ok()?.to_str()?;
+    rel.split('/')
+        .all(|p| !matches!(p, "" | ".." | "."))
+        .then(|| rel.into())
 }

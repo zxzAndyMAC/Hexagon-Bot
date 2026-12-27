@@ -499,10 +499,19 @@ impl DiagnosticsCoordinator {
     }
 
     /// Runs `300ms` debounced single-flight Fast-before-Incremental diagnostics and publishes to IDE.
+    #[cfg(test)]
     pub fn run_post_edit(
         &self,
         req: &DiagEditRequest<'_>,
         redactor: &SecretRedactor,
+    ) -> Option<String> {
+        self.run_delta(req, redactor, &mut Vec::new())
+    }
+    pub(in crate::transport::wire) fn run_delta(
+        &self,
+        req: &DiagEditRequest<'_>,
+        redactor: &SecretRedactor,
+        delta: &mut Vec<WorkspaceDiagnosticEntry>,
     ) -> Option<String> {
         if req.turn_cancel.is_cancelled() {
             return None;
@@ -601,6 +610,21 @@ impl DiagnosticsCoordinator {
             None,
         );
         let post = entries_to_multiset(&allowed_entries);
+        let mut remaining = baseline.clone().unwrap_or_default();
+        for e in allowed_entries {
+            let Some((key, _)) = entries_to_multiset(std::slice::from_ref(&e))
+                .into_iter()
+                .next()
+            else {
+                continue;
+            };
+            let count = remaining.entry(key).or_default();
+            if *count > 0 {
+                *count -= 1;
+            } else if baseline.is_some() || patched_files.contains(&e.rel_path) {
+                delta.push(e);
+            }
+        }
         format_diagnostic_delta(baseline.as_ref(), &post, &patched_files, redactor)
     }
 

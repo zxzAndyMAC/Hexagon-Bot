@@ -54,7 +54,7 @@ impl Providers {
 }
 
 impl Route {
-    pub(in crate::transport::wire::turns) fn charge(
+    pub(in crate::transport::wire) fn charge(
         &self,
         providers: &Providers,
         subscription: bool,

@@ -94,6 +94,23 @@ impl Kernel {
         }
         Ok(a)
     }
+    pub(super) fn consume_account_switch(
+        &self,
+        s: &Session,
+        id: &ApprovalReceiptId,
+        p: &AccountSwitchPreview,
+        use_draft: bool,
+    ) -> Result<()> {
+        let a = self.consume_approval(s, id, None)?;
+        let resource = digest(p)?;
+        require(
+            a.kind == "SwitchSessionAccount"
+                && a.target == p.session_id.as_str()
+                && a.resource == resource
+                && a.inner == resource
+                && a.decision == digest(&("SwitchSessionAccount", p, use_draft))?,
+        )
+    }
     pub(super) fn approve_app_update_restart(
         &self,
         s: &Session,

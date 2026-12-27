@@ -13,7 +13,9 @@ use std::{
 };
 
 pub struct SafeClone {
+    cancel: Option<hex_agent::live::TurnCancel>,
     url: String,
+    shallow: bool,
     destination: PathBuf,
     parent_id: String,
 }
@@ -41,12 +43,22 @@ impl SafeClone {
             return Err(Error::Denied);
         }
         Ok(Self {
+            cancel: None,
             url: url.into(),
+            shallow: false,
             destination,
             parent_id: workspace::fingerprint(parent)?,
         })
     }
 
+    pub(crate) fn cancellable(mut self, cancel: hex_agent::live::TurnCancel) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+    pub(crate) fn shallow(mut self, shallow: bool) -> Self {
+        self.shallow = shallow;
+        self
+    }
     fn command(&self) -> Command {
         let mut cmd = Command::new("/usr/bin/git");
         cmd.env_clear()
@@ -75,8 +87,9 @@ impl SafeClone {
                 "http.followRedirects=false",
                 "clone",
                 "--progress",
-                "--",
             ])
+            .args(self.shallow.then_some("--depth=1"))
+            .arg("--")
             .arg(&self.url)
             .arg(&self.destination);
         cmd
@@ -106,7 +119,7 @@ impl SafeClone {
         }
         // Emit only numeric progress. No remote-controlled text crosses the boundary.
         let mut digits = None::<u16>;
-        super::run_child(self.command(), true, 600, |chunk| {
+        super::run_cancellable(self.command(), true, 600, self.cancel.as_ref(), |chunk| {
             for &b in chunk {
                 if b.is_ascii_digit() {
                     digits = Some(

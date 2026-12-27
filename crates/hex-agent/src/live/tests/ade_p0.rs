@@ -97,10 +97,16 @@ impl NativeHost for Broker {
                     binding.root.display()
                 ));
             }
+            // These fixtures are shell scripts. Invoke their exact interpreter inside
+            // the sandbox so macOS startup of a new executable cannot eat the review TTL.
+            let script = fs::read(cmd.get_program()).map_err(|_| Denied)?;
+            assert!(script.starts_with(b"#!/bin/sh\n"));
+            assert_eq!(c::sha256(&script), binding.binary);
             let mut confined = Command::new("/usr/bin/sandbox-exec");
             confined
                 .arg("-p")
                 .arg(policy)
+                .arg("/bin/sh")
                 .arg(cmd.get_program())
                 .args(cmd.get_args())
                 .env_clear()
@@ -241,6 +247,8 @@ fn fixture(
     fs::write(root.join("source.rs"), "sourceOK\n")?;
     let meta = root.metadata()?;
     let binding = NativeBinding {
+        linked_roots: vec![],
+        account_home_override: None,
         session: spec.fence.token.session_id,
         subject: spec.fence.token.bot_id,
         root,

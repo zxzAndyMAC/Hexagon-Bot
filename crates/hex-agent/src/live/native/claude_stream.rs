@@ -33,6 +33,7 @@ pub(super) fn configure(
             "--strict-mcp-config",
             "--disable-slash-commands",
         ]);
+    binding.add_dirs(command);
     if let Some((path, _)) = &binding.ade {
         let launcher = path.to_str().ok_or(Denied)?;
         let config = json!({"mcpServers":{"ade":{"command":launcher,"args":[]}}});
@@ -90,6 +91,9 @@ impl<H: NativeHost> Run<'_, H> {
             !self.id.is_empty()
                 && request["subtype"] == "can_use_tool"
                 && request["input"].is_object()
+                && self
+                    .binding()
+                    .may_mutate(floor, request["input"]["file_path"].as_str())
                 && self.permit(id, request, floor).await?
         } else {
             false

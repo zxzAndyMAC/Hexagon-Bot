@@ -527,7 +527,10 @@ fn pool_checks_real_porcelain_approvals_holders_and_unknowns() -> Test {
     }
     assert!(WorktreePool::warm(&store, &mut db, &paths[..1]).is_err());
     let mut pool = WorktreePool::warm(&store, &mut db, &paths)?;
+    let started = Instant::now();
     let first = pool.lease(&db, "fresh", &oid)?;
+    use std::io::Write;
+    writeln!(std::io::stderr(),"WorktreePool::lease {:?}", started.elapsed())?;
     assert_eq!(pool.path(&first)?, paths[0]);
     let clean = |_: &Path| Some((core::ReclaimPrecheck::default(), 0));
     let refuse = |_: &Path, _| Err(hex_daemon::Error::Denied);

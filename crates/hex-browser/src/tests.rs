@@ -732,6 +732,32 @@ fn regression_reload_requires_a_new_commit_and_matching_load() -> Result<()> {
 }
 
 #[test]
+fn incremental_diagnostics_distinguish_same_time_and_late_status() {
+    let f = filter();
+    let mut rings = Rings::default();
+    let console =
+        json!({"type":"error","timestamp":10,"args":[{"type":"string","value":"render failed"}]});
+    rings.collect(&f, "Runtime.consoleAPICalled", &console);
+    rings.collect(&f,"Network.requestWillBeSent",&json!({"requestId":"A","timestamp":1,"request":{"url":"https://one.test/path","method":"GET"}}));
+    let (cursor, first) = rings.export_since(&f, 0);
+    assert_eq!(first.console.len(), 1);
+    assert_eq!(first.network[0].status, None);
+    rings.collect(&f, "Runtime.consoleAPICalled", &console);
+    rings.collect(
+        &f,
+        "Network.responseReceived",
+        &json!({"requestId":"A","timestamp":2,"response":{"status":500}}),
+    );
+    let (end, delta) = rings.export_since(&f, cursor);
+    assert!(end > cursor);
+    assert_eq!(delta.console.len(), 1);
+    assert_eq!(delta.network.len(), 1);
+    assert_eq!(delta.network[0].status, Some(500));
+    let (_, empty) = rings.export_since(&f, end);
+    assert!(empty.console.is_empty() && empty.network.is_empty());
+}
+
+#[test]
 fn regression_redirects_close_each_hop_before_reusing_id() {
     let f = filter();
     let mut rings = Rings::default();

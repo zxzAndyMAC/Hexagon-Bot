@@ -236,6 +236,19 @@ impl AccountRouter {
         approval: ConsumedHumanApproval,
         now: u64,
     ) -> Result<()> {
+        self.confirm_with_draft(db, target, tokens, rate, approval, now, false)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn confirm_with_draft(
+        &mut self,
+        db: &mut Connection,
+        target: &str,
+        tokens: u64,
+        rate: u64,
+        approval: ConsumedHumanApproval,
+        now: u64,
+        use_draft: bool,
+    ) -> Result<()> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let accounts = profiles(&tx)?;
         let candidate = accounts
@@ -248,9 +261,12 @@ impl AccountRouter {
             .confirm_switch(&candidate, tokens, rate, approval)
             .ok_or(Error::Denied)?;
         let (epoch, provider) = (new.epoch_no, new.provider.to_owned());
-        let id = self
-            .session
-            .rotate(&tx, new.anchor.source_through_seq, None, now)?;
+        let id = if use_draft {
+            self.session.promote(&tx, new.anchor, now)?
+        } else {
+            self.session
+                .rotate(&tx, new.anchor.source_through_seq, None, now)?
+        };
         let assigned: i64 = tx.query_row(
             "SELECT epoch_no FROM bot_context_epochs WHERE context_epoch_id=?",
             [id],

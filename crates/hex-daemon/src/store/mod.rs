@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Store {
+    pub(crate) p2: std::sync::Arc<crate::transport::wire::p2::State>,
     pub(crate) root: std::path::PathBuf,
     pub(crate) db: Actor,
     pub(crate) mcp: std::sync::Arc<crate::mcp::Hub>,
@@ -110,6 +111,7 @@ impl Store {
         lease: std::sync::Arc<crate::upgrade::Lease>,
     ) -> Result<Self> {
         let store = Self {
+            p2: Default::default(),
             mcp: Default::default(),
             scm: Default::default(),
             root: root.to_path_buf(),

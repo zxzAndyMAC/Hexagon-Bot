@@ -694,7 +694,6 @@ fn shell_env_real_two_phase_probe_reaps_process_groups_on_timeout() -> Test {
     let fast_p1_slow_p2 = home.join("fake-shell-p1-ok");
     let script_p1_ok = format!(
         concat!(
-            "#!/bin/sh\n",
             "if [ \"$1\" = \"-lc\" ]; then\n",
             "  printf '\\000HEX_PATH\\000{}\\000'\n",
             "  exit 0\n",
@@ -705,8 +704,7 @@ fn shell_env_real_two_phase_probe_reaps_process_groups_on_timeout() -> Test {
         ),
         trusted_dir.display()
     );
-    std::fs::write(&fast_p1_slow_p2, script_p1_ok)?;
-    std::fs::set_permissions(&fast_p1_slow_p2, std::fs::Permissions::from_mode(0o700))?;
+    install_shell_fixture(&fast_p1_slow_p2, &script_p1_ok)?;
 
     let base: OsString = "/usr/bin:/bin".into();
     let (path_ok, status_ok) = shell_env::probe_two_phase_with(
@@ -730,11 +728,10 @@ fn shell_env_real_two_phase_probe_reaps_process_groups_on_timeout() -> Test {
 
     // Fake shell where BOTH phases spawn background children and time out.
     let both_slow = home.join("fake-shell-both-timeout");
-    std::fs::write(
+    install_shell_fixture(
         &both_slow,
-        "#!/bin/sh\n/bin/sleep 15 &\necho $! >\"$HOME/child$1.pid\"\nexec /bin/sleep 15\n",
+        "/bin/sleep 15 &\necho $! >\"$HOME/child$1.pid\"\nexec /bin/sleep 15\n",
     )?;
-    std::fs::set_permissions(&both_slow, std::fs::Permissions::from_mode(0o700))?;
 
     let (path_to, status_to) = shell_env::probe_two_phase_with(
         base.clone(),

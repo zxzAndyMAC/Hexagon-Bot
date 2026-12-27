@@ -107,7 +107,7 @@ pub(crate) enum InternalRoutePolicy {
 }
 
 #[derive(Clone, Default)]
-pub(in crate::transport) struct Providers(Option<Arc<Policy>>);
+pub(in crate::transport) struct Providers(Option<Arc<Policy>>, Option<(Store, SessionId, BotId)>);
 impl Providers {
     pub(in crate::transport) fn load(key: [u8; 32], synthetic: Option<&[u8]>) -> Result<Self> {
         let gate = AuthGate::new(key);
@@ -161,15 +161,18 @@ impl Providers {
             valid(seen.insert(&r.id))?;
             parse::<core::BackendId>(r.id.as_str())?;
         }
-        Ok(Self(Some(Arc::new(Policy {
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            routes: std::sync::RwLock::new(routes.into_iter().map(Arc::new).collect()),
-            vault: None,
-            evidence: Default::default(),
-        }))))
+        Ok(Self(
+            Some(Arc::new(Policy {
+                registry: Default::default(),
+                controls: None,
+                gate,
+                session,
+                routes: std::sync::RwLock::new(routes.into_iter().map(Arc::new).collect()),
+                vault: None,
+                evidence: Default::default(),
+            })),
+            None,
+        ))
     }
     #[cfg(test)]
     pub(in crate::transport::wire) fn with_test_routes(
@@ -313,6 +316,9 @@ impl Providers {
             Ok(())
         })
     }
+    pub(super) fn for_account(&mut self, store: &Store, sid: &SessionId, bid: &BotId) {
+        self.1 = Some((store.clone(), sid.clone(), bid.clone()));
+    }
     pub(super) fn policy_id(&self) -> Result<Uuid> {
         Ok(self.0.as_ref().ok_or(Error::Denied)?.session.subject())
     }
@@ -349,7 +355,51 @@ impl Providers {
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
         r.service_access_for_turn(background)?;
+        let account = self.1.as_ref().filter(|_| !background);
+        let endpoint = match &r.binding {
+            Binding::Service(v, _, Some(_), _) => Some(v.endpoint_display.as_str()),
+            Binding::Https(url, _, until) => {
+                require(now()?.get() < *until)?;
+                Some(url.as_str())
+            }
+            _ => None,
+        };
+        let selected = if let Some((store, sid, bid)) = account {
+            let provider = match (endpoint, r.api, &r.binding) {
+                (Some(url), Api::AnthropicMessages, _)
+                    if url.starts_with("https://api.anthropic.com/") =>
+                {
+                    Some("anthropic")
+                }
+                (Some(url), Api::OpenAiChat | Api::OpenAiResponses, _)
+                    if url.starts_with("https://api.openai.com/") =>
+                {
+                    Some("openai")
+                }
+                (_, _, Binding::Loopback(..)) => Some("fixture"),
+                (_, _, Binding::Native(p, _)) => match p.agent {
+                    Agent::Codex => Some("openai"),
+                    Agent::Claude => Some("anthropic"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = provider {
+                p2::accounts_drafts::bind(store, sid, bid, name)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let binding = match &r.binding {
+            Binding::Service(_, _, Some(_), _) | Binding::Https(..) if selected.is_some() => {
+                let (store, _, _) = account.ok_or(Error::Denied)?;
+                let (_, uri, _) = selected.as_ref().ok_or(Error::Denied)?;
+                *guard = store.p2.secrets.get().ok_or(Error::Stopped)?.resolve(uri)?;
+                let value = std::str::from_utf8(guard).map_err(|_| Error::Denied)?;
+                HttpBinding::https(r.api, endpoint.ok_or(Error::Denied)?, value.into())
+            }
             Binding::Service(v, _, Some(key), _) => {
                 *guard = policy
                     .vault
@@ -399,7 +449,36 @@ impl Providers {
         } else {
             None
         };
-        Ok(Transport::Http(binding.with_effort(requested, confirmed)))
+        let mut binding = binding.with_effort(requested, confirmed);
+        if let Some((mut router, _, anchor)) = selected
+            && let Some((store, _, _)) = account
+        {
+            let store = store.clone();
+            let fixture = matches!(r.binding, Binding::Loopback(..));
+            let mut retried = false;
+            binding = binding.with_account_router(move |status, headers| {
+                if headers.is_empty() || (retried && status == 429) {
+                    return Ok(None);
+                }
+                let result = p2::accounts_drafts::response(
+                    &store,
+                    &mut router,
+                    anchor,
+                    status,
+                    headers,
+                    fixture,
+                );
+                match result {
+                    Ok(Some(key)) if !retried => {
+                        retried = true;
+                        Ok(Some(key))
+                    }
+                    Err(_) if status == 429 => Err(hex_agent::AgentError::Denied),
+                    _ => Ok(None),
+                }
+            });
+        }
+        Ok(Transport::Http(binding))
     }
 }
 
@@ -703,15 +782,18 @@ impl Providers {
         let evidence = Arc::new(evidence);
         let initial = evidence.clone();
         let routes = store.db.call(move |db| services::routes(db, &initial))?;
-        Ok(Self(Some(Arc::new(Policy {
-            evidence,
-            registry: Default::default(),
-            controls: None,
-            gate,
-            session,
-            routes: std::sync::RwLock::new(routes),
-            vault: Some(vault),
-        }))))
+        Ok(Self(
+            Some(Arc::new(Policy {
+                evidence,
+                registry: Default::default(),
+                controls: None,
+                gate,
+                session,
+                routes: std::sync::RwLock::new(routes),
+                vault: Some(vault),
+            })),
+            None,
+        ))
     }
     pub(in crate::transport::wire) fn dynamic(&self) -> bool {
         self.0.as_ref().is_some_and(|p| p.vault.is_some())

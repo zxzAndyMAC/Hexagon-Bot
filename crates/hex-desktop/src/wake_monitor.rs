@@ -321,6 +321,8 @@ pub async fn send_zero_secret_leases(
 /// and screen-lock notifications from `native.m` into `Host::wake`, emitting `hex://system-wake`,
 /// and immediately dispatching private UDS `ZeroSecretLeases` frames to `hex-daemon`.
 pub fn spawn_observer(app: AppHandle, host: Arc<crate::host::Host>) {
+    let app = Arc::new(app);
+    let _ = host.app.set(Arc::downgrade(&app));
     drop(tauri::async_runtime::spawn(async move {
         let mut closing = host.closing_receiver();
         let monitor = host.wake_monitor();

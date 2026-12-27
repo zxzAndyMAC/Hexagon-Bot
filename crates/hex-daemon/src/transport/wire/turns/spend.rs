@@ -56,7 +56,11 @@ fn policy(g: SpendGuardrails) -> Result<SpendPolicy> {
     ))
 }
 
-fn evaluate(db: &Connection, at: i64, pending: Option<u64>) -> Result<bool> {
+pub(in crate::transport::wire) fn evaluate(
+    db: &Connection,
+    at: i64,
+    pending: Option<u64>,
+) -> Result<bool> {
     let g = settings::load(db)?.spend_guardrails;
     let hard = g.daily_hard_cap_micro_usd.is_some() || g.monthly_hard_cap_micro_usd.is_some();
     if !hard && g.daily_warn_micro_usd.is_none() {
