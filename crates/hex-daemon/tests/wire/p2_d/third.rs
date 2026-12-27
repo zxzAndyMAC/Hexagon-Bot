@@ -18,6 +18,7 @@ pub(super) fn tool_tokens(body: &Value) -> Test<u32> {
     assert_eq!(
         names,
         [
+            "ask_question",
             "ask_user",
             "count",
             "hex_session_policy_set",

@@ -13,8 +13,12 @@ pub(super) mod accounts_drafts;
 pub(super) mod code_intel;
 pub(super) mod visual_workspace;
 
+type ImageProof = (std::sync::Weak<turns::providers::Route>, String, bool);
 #[derive(Default)]
 pub(crate) struct State {
+    pub(super) acp_vision: Mutex<HashMap<BackendId, ImageProof>>,
+    pub(super) terminals: OnceLock<terminal::Pool>,
+    pub(super) host: OnceLock<Arc<context::TurnHost>>,
     pub(super) diagnostics: turns::live::tools::diagnostics::DiagnosticsCoordinator,
     pub(super) draft_saves: Mutex<()>,
     mux: Mutex<Option<Arc<LspMuxHost>>>,
@@ -25,7 +29,23 @@ pub(crate) struct State {
     pub(super) shadows: Mutex<HashMap<String, context::speculative::Pending>>,
 }
 impl State {
+    pub(super) fn evict_idle_maps(&self) {
+        if let Ok(mut proofs) = self.acp_vision.try_lock() {
+            proofs.retain(|_, (route, _, _)| route.strong_count() > 0);
+            proofs.shrink_to_fit();
+        }
+        if let Ok(mut maps) = self.maps.try_lock() {
+            *maps = HashMap::new();
+        }
+    }
     pub(in crate::transport) fn attach(&self, k: &Kernel, key: [u8; 32]) -> Result<()> {
+        self.host
+            .set(k.turn_host.clone())
+            .map_err(|_| Error::Stale)?;
+        self.terminals
+            .set(k.resources.terminals.clone())
+            .map_err(|_| Error::Stale)?;
+        k.turns.wake_outbox();
         self.dev
             .set(k.resources.browser.dev_sessions.clone())
             .map_err(|_| Error::Stale)?;
@@ -177,6 +197,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             let applied = match fix_id {
                 AllowlistedFixId::RefreshProbeCache => {
                     crate::platform::probe::invalidate_cache();
+                    k.scan_bounded(Some(false), true)?;
                     true
                 }
                 _ => false,
@@ -184,10 +205,12 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             Ok(A::DoctorFixApplied {
                 fix_id,
                 applied,
-                summary: if applied {
+                summary: if !applied {
+                    "Manual action required."
+                } else if crate::platform::probe::cached().is_some() {
                     "Probe cache refreshed."
                 } else {
-                    "Manual action required."
+                    "Scan finished without a cached probe."
                 }
                 .into(),
             })
@@ -197,8 +220,24 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
 }
 
 fn doctor(k: &Kernel) -> Result<DoctorReport> {
-    use crate::platform::probe;
-    let report = probe::cached();
+    let ready = k.backends(false)?.iter().any(|b| {
+        matches!(b.kind, BackendKind::Cli | BackendKind::Acp)
+            && matches!(
+                b.orthogonal.installation,
+                InstallationState::Available { .. }
+            )
+            && matches!(
+                b.orthogonal.protocol,
+                ProtocolState::Cli | ProtocolState::Acp
+            )
+            && matches!(
+                b.orthogonal.auth,
+                AuthState::Authenticated | AuthState::Configured
+            )
+    }) || k.providers.all().iter().any(|r| {
+        r.native().is_some()
+            && (r.is_tier2_direct_native_ready() || r.status().0 == AuthState::Authenticated)
+    });
     let free_bytes = free(&k.store.root)?;
     let obs = engines::doctor::Observations {
         runtime_ready: k.turn_host.running().is_ok(),
@@ -216,7 +255,7 @@ fn doctor(k: &Kernel) -> Result<DoctorReport> {
             .iter()
             .any(|r| r.status().0 == AuthState::Authenticated),
     };
-    let checks = engines::doctor::report(report.as_ref(), &obs, &hex_core::SecretRedactor::new())
+    let checks = engines::doctor::aggregate(ready, &obs, &hex_core::SecretRedactor::new())
         .into_iter()
         .map(|v| {
             use hex_core::{AllowlistedFixId as F, DoctorDomain as D, DoctorSeverity as S};
@@ -237,14 +276,17 @@ fn doctor(k: &Kernel) -> Result<DoctorReport> {
                 },
                 plain_cause_i18n_key: v.plain_cause_i18n_key.into(),
                 impact_i18n_key: v.impact_i18n_key.into(),
-                suggested_fix_id: v.suggested_fix_id.map(|f| match f {
-                    F::RefreshProbeCache => AllowlistedFixId::RefreshProbeCache,
-                    F::PruneDiagCache => AllowlistedFixId::PruneDiagCache,
-                    F::OpenKeychainAccessGuide => AllowlistedFixId::OpenKeychainAccessGuide,
-                    F::ReinitWorktreePoolSlot => AllowlistedFixId::ReinitWorktreePoolSlot,
-                    F::ResetStaleSocket => AllowlistedFixId::ResetStaleSocket,
-                    F::OpenCliLoginEscapeHatch => AllowlistedFixId::OpenCliLoginEscapeHatch,
-                }),
+                suggested_fix_id: v
+                    .suggested_fix_id
+                    .or_else(|| (v.domain == D::CliAcpEngines).then_some(F::RefreshProbeCache))
+                    .map(|f| match f {
+                        F::RefreshProbeCache => AllowlistedFixId::RefreshProbeCache,
+                        F::PruneDiagCache => AllowlistedFixId::PruneDiagCache,
+                        F::OpenKeychainAccessGuide => AllowlistedFixId::OpenKeychainAccessGuide,
+                        F::ReinitWorktreePoolSlot => AllowlistedFixId::ReinitWorktreePoolSlot,
+                        F::ResetStaleSocket => AllowlistedFixId::ResetStaleSocket,
+                        F::OpenCliLoginEscapeHatch => AllowlistedFixId::OpenCliLoginEscapeHatch,
+                    }),
                 detail_redacted: v.detail_redacted,
             }
         })

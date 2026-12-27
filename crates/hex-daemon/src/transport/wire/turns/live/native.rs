@@ -3,6 +3,7 @@ mod approval;
 mod approval_parse;
 mod chat_dir;
 mod host;
+mod metadata_guard;
 mod private_dir;
 
 use super::*;
@@ -89,7 +90,6 @@ struct NativeRun {
     guard: AgentTreeTeardownGuard,
     root: Option<w3_work::files::Root>,
     installation: AgentRef,
-    staging: tempfile::TempDir,
     private: private_dir::Private,
     anchor: private_dir::Anchor,
     route: Arc<providers::Route>,
@@ -121,6 +121,44 @@ struct EffectCalls {
     calls: std::collections::BTreeMap<String, Option<crate::hooks::HookEvalRequest>>,
 }
 
+fn preserve_failed_approvals(
+    db: &Connection,
+    session_id: &SessionId,
+    turn: &TurnId,
+    text: String,
+    revoked_without_effect: bool,
+) -> Result<()> {
+    let settled = tools::approval_broker::settled_receipts_for_turn(db, session_id, turn)?;
+    if !settled.is_empty()
+        && let Ok(active) = Active::get(db, turn)
+    {
+        let emitted = emitted_tool_receipts_for_turn(db, session_id, turn)?;
+        // The broker has already persisted the rejection and emitted its ToolEvent.
+        // A revoked, unanswered approval alone is not an assistant reply.
+        if revoked_without_effect
+            && text.is_empty()
+            && emitted.iter().chain(&settled).all(|r| {
+                r.status == ToolExecutionStatus::Failed
+                    && matches!(
+                        &r.payload,
+                        Some(ToolReceiptPayload::Approval {
+                            resolution: Some(ToolApprovalResolution::Rejected),
+                            ..
+                        })
+                    )
+            })
+        {
+            return Ok(());
+        }
+        active.publish_tools_batch(
+            db,
+            merge_emitted_and_settled(emitted, settled, None),
+            Some(text),
+        )?;
+    }
+    Ok(())
+}
+
 impl Host {
     pub(super) fn request_native(
         &mut self,
@@ -136,15 +174,21 @@ impl Host {
             .clone()
             .filter(InferenceLease::current)
             .ok_or(Error::Denied)?;
+        let home = channel.direct_home().ok_or(Error::Denied)?;
         let route = &plan.route;
         let rights = plan.rights.clone();
-        require(
-            self.lane.resources.image_count() == 0
-                && self.lane.utility.is_none()
-                && self.lane.draft.is_none(),
-        )?;
+        require(self.lane.utility.is_none() && self.lane.draft.is_none())?;
         let installation = route.native_installation()?;
         let protocol = plan.protocol;
+        if self.lane.resources.image_count() > 0
+            && !route.accepts_images(
+                &self.rt.store,
+                home,
+                Some(&self.lane.active.summary.model_id),
+            )
+        {
+            return Err(Error::Rpc(ErrorCode::Unsupported));
+        }
         let root = self
             .lane
             .resources
@@ -155,16 +199,12 @@ impl Host {
         let path = Path::new(self.cwd.as_ref().ok_or(Error::Denied)?.path()?);
         if let Some(root) = &root {
             require(path == root.path())?;
-        } else {
-            require(channel.direct_home().is_some())?;
         }
 
         let meta = path.symlink_metadata()?;
         let fence = spec.fence.clone();
         let mut stamp = self.rt.providers.binding_stamp(&route.id)?;
-        if channel.direct_home().is_some() {
-            stamp.push_str(":direct");
-        }
+        stamp.push_str(":direct");
         let scope = core::sha256(
             json(&(
                 &self.lane.active.session_id,
@@ -263,9 +303,6 @@ impl Host {
         } else {
             None
         };
-        let staging = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&self.rt.store.root)?;
         let has_http_utility = self
             .rt
             .providers
@@ -276,7 +313,15 @@ impl Host {
             ade_server::{AdeMcpServer, AdeMcpSessionBinding},
         };
         let owner = Arc::new(std::sync::OnceLock::<std::sync::Weak<NativeRun>>::new());
-        let launcher = channel.direct_home().and_then(|home| {
+        let coord = crate::mcp::ade_server::GroupCoordBinding::capture(
+            &self.rt.store,
+            &self.lane.active.session_id,
+            &self.lane.active.summary.bot_id,
+        )?;
+        if coord.is_some() && protocol == LegacyCodex {
+            return Err(Error::Rpc(ErrorCode::Unsupported));
+        }
+        let launcher = route.live_probe().filter(|p| p.direct()).and_then(|_| {
             let bot = self.lane.active.summary.bot_id.clone();
             if let Some(root) = root.as_ref()
                 && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
@@ -306,7 +351,7 @@ impl Host {
                     return AdeMcpLauncherGuard::bind(server, home).ok();
                 }
             }
-            if has_http_utility {
+            if has_http_utility && coord.is_none() {
                 return None;
             }
             crate::mcp::ade_server::SessionControlLauncherGuard::start(
@@ -317,6 +362,9 @@ impl Host {
             )
             .ok()
         });
+        if coord.is_some() && launcher.is_none() {
+            return Err(Error::Rpc(ErrorCode::Unsupported));
+        }
         let ade = launcher.as_ref().map(|g| g.binding_pair());
         let binding = NativeBinding {
             linked_roots,
@@ -342,11 +390,7 @@ impl Host {
                 rights.capability
             },
             workspace_bound: root.is_some(),
-            expires: if channel.direct_home().is_some() {
-                channel.expires()
-            } else {
-                Instant::now() + Duration::from_secs(60)
-            },
+            expires: channel.expires(),
             ade,
         };
         agent::validate_capsule(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
@@ -413,7 +457,6 @@ impl Host {
             guard: AgentTreeTeardownGuard::new(TeardownScope::Turn, None),
             root,
             installation,
-            staging,
             private,
             anchor,
             route: route.clone(),
@@ -443,7 +486,18 @@ impl Host {
             .set(Arc::downgrade(&bridge))
             .map_err(|_| Error::Stopped)?;
         let mut seq: u64 = 0;
-        let result = bridge.serve(install, prompt_text, || {
+        require((self.lane.resources.image_count() == 0) == self.images.is_none())?;
+        let images = self
+            .images
+            .as_ref()
+            .map(|s| s.dir.path().canonicalize())
+            .transpose()?;
+        let metadata = bridge
+            .root
+            .as_ref()
+            .filter(|_| bridge.binding.mode() != core::SessionPermissionMode::ReadOnlyPlan)
+            .map(|root| (root, metadata_guard::Snapshot::capture(root)));
+        let result = bridge.serve(install, prompt_text, images.as_deref(), || {
             while let Ok(chunk) = delta_rx.try_recv() {
                 require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
                 seq += 1;
@@ -460,6 +514,10 @@ impl Host {
             Ok(())
         });
         drop(launcher);
+        // serve joins the driver after quiesce/finish, including errors and cancellation.
+        if let Some((root, before)) = metadata {
+            before.reconcile(&bridge, root)?;
+        }
         let bridge = Arc::try_unwrap(bridge).map_err(|_| Error::Stopped)?;
         if bridge.registered.load(Ordering::Acquire) {
             self.native_spawn_attempted = true;
@@ -506,6 +564,8 @@ impl Host {
                 return Ok(agent::Stop::Completed);
             }
         }
+        let revoked_without_effect =
+            !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
             self.coalescer.close();
             if let Some(proof) = route.live_probe() {
@@ -533,14 +593,13 @@ impl Host {
                 let preserved_output = self.output.clone();
                 let _ = self.rt.store.db.write(move |db| {
                     let _ = checkpoint.settle(db, None);
-                    let settled =
-                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
-                    if !settled.is_empty()
-                        && let Ok(active) = Active::get(db, &turn)
-                    {
-                        active.publish_tools_batch(db, settled, Some(preserved_output))?;
-                    }
-                    Ok(())
+                    preserve_failed_approvals(
+                        db,
+                        &session_id,
+                        &turn,
+                        preserved_output,
+                        revoked_without_effect,
+                    )
                 });
                 let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
                     "native_effects_settled_quiesced"
@@ -583,14 +642,13 @@ impl Host {
                     if registered {
                         checkpoint.settle(db, None)?;
                     }
-                    let settled =
-                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
-                    if !settled.is_empty()
-                        && let Ok(active) = Active::get(db, &turn)
-                    {
-                        active.publish_tools_batch(db, settled, Some(preserved_output))?;
-                    }
-                    Ok(())
+                    preserve_failed_approvals(
+                        db,
+                        &session_id,
+                        &turn,
+                        preserved_output,
+                        revoked_without_effect,
+                    )
                 })?;
                 let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
                     "native_effects_settled_quiesced"
@@ -739,6 +797,7 @@ impl Host {
                         ),
                     });
                 }
+                agent::Attachment::Image { .. } if protocol != NativeProtocol::LegacyCodex => {}
                 agent::Attachment::Image { .. } | agent::Attachment::StagedImage { .. } => {
                     return Err(Error::Rpc(ErrorCode::Unsupported));
                 }
@@ -747,17 +806,37 @@ impl Host {
         let sid = self.lane.active.session_id.clone();
         let bid = self.lane.active.summary.bot_id.clone();
         let through = self.through.get();
-        let (active_ctx, capsule_json, room_history) = self.rt.store.db.call(move |db| {
-            let act = context::epochs::active_for_bot(db, &sid, &bid)?;
-            let cap = match act.capsule_id {
-                Some(ref cid) if act.epoch_no >= 2 => {
-                    context::epochs::active_capsule_digest_json(db, cid)?
-                }
-                _ => None,
-            };
-            let hist = load_group_room_history(db, &sid, &bid, through)?;
-            Ok((act, cap, hist))
-        })?;
+        let (active_ctx, capsule_json, room_history, coordination) =
+            self.rt.store.db.call(move |db| {
+                let act = context::epochs::active_for_bot(db, &sid, &bid)?;
+                let cap = match act.capsule_id {
+                    Some(ref cid) if act.epoch_no >= 2 => {
+                        context::epochs::active_capsule_digest_json(db, cid)?
+                    }
+                    _ => None,
+                };
+                let hist = load_group_room_history(db, &sid, &bid, through)?;
+                Ok((
+                    act,
+                    cap,
+                    hist,
+                    group_tasks::coordinator_prompt::render(
+                        db,
+                        &SessionSummary::get(db, &sid)?,
+                        &bid,
+                    )?,
+                ))
+            })?;
+        if !coordination.is_empty() {
+            if resumed {
+                input.user_message.push_str(&format!("\n\n{coordination}"));
+            } else {
+                input
+                    .soul_markdown
+                    .get_or_insert_default()
+                    .push_str(&format!("\n\n{coordination}"));
+            }
+        }
         if !active_ctx.inject_memory {
             input.memory_snippets.clear();
         }
@@ -969,10 +1048,18 @@ impl NativeRun {
         &self,
         install: agent::live::Installation,
         prompt: String,
+        images: Option<&Path>,
         mut on_tick: impl FnMut() -> Result<()>,
     ) -> Result<agent::live::NativeReply> {
         let (send, turns) = native_mailbox();
-        let (turn, steer, mut done) = NativeTurn::prepare(prompt);
+        let (mut turn, steer, mut done) = NativeTurn::prepare(prompt);
+        for item in &self.lane.resources.items {
+            if let agent::Attachment::Image { mime, bytes } = item {
+                turn.attach_image(images.ok_or(Error::Denied)?, mime, bytes)
+                    .map_err(|_| Error::Rpc(ErrorCode::Unsupported))?;
+            }
+        }
+        let image_support = turn.image_support();
         send.try_send(turn).map_err(|_| Error::Denied)?;
         drop(send);
         let cancel = self.guard.cancel_token();
@@ -1008,10 +1095,27 @@ impl NativeRun {
             }
             worker.join().map_err(|_| Error::OutcomeUnknown)
         })?;
+        if let Some(&supported) = image_support.get()
+            && matches!(
+                self.route.native(),
+                Some(Agent::Gemini | Agent::Agy | Agent::OpenCode)
+            )
+            && let Ok(mut proofs) = self.rt.store.p2.acp_vision.lock()
+        {
+            proofs.insert(
+                self.route.id.clone(),
+                (
+                    Arc::downgrade(&self.route),
+                    self.lane.active.summary.model_id.clone(),
+                    supported,
+                ),
+            );
+        }
         if let Some(err) = stream_err {
             return Err(err);
         }
         result.map_err(|e| match e {
+            agent::AgentError::UnsupportedAttachment => Error::Rpc(ErrorCode::Unsupported),
             agent::AgentError::TooLarge => Error::Rpc(ErrorCode::ContextOverflow),
             agent::AgentError::Timeout | agent::AgentError::Unavailable => {
                 Error::Rpc(ErrorCode::BackendUnavailable)

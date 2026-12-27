@@ -422,26 +422,19 @@ impl NativeHost for NativeRun {
         if !self.registered.load(Ordering::Acquire) || self.binding()? != *binding {
             return Err(Denied);
         }
-        if let Some(home) = self.channel.direct_home() {
-            let mut cmd = self
-                .installation
-                .direct_local_login(binding, command, home)
-                .map_err(|_| Denied)?;
-            if self.binding()? != *binding || !self.channel.current() {
-                return Err(Denied);
-            }
-            self.private.configured().map_err(|_| Denied)?;
-            return cmd.spawn().map_err(|_| agent::AgentError::Unavailable);
-        }
-        let mut sandbox = self
+        let home = self.channel.direct_home().ok_or(Denied)?;
+        let mut cmd = self
             .installation
-            .confined(binding, command, &self.staging)
+            .direct_local_login(binding, command, home)
             .map_err(|_| Denied)?;
-        if self.binding()? != *binding || !self.channel.current() {
+        self.private.configured().map_err(|_| Denied)?;
+        if self.binding()? != *binding
+            || !self.channel.current()
+            || !self.installation.current_identity()
+        {
             return Err(Denied);
         }
-        self.private.configured().map_err(|_| Denied)?;
-        sandbox.spawn().map_err(|_| agent::AgentError::Unavailable)
+        cmd.spawn().map_err(|_| agent::AgentError::Unavailable)
     }
 
     fn open_acp(
@@ -512,11 +505,22 @@ impl NativeHost for NativeRun {
     }
 
     fn classify(&self, request: &Value) -> agent::Result<(Risk, bool)> {
+        let Some(root) = &self.root else {
+            if self.binding.ade.as_ref().is_some_and(|(p, h)| {
+                crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
+            }) && let Some(op) =
+                approval_parse::parse_unbound_session_control_mcp(request, &self.redactor)
+                    .map_err(|_| Denied)?
+            {
+                return Ok((op.risk(), false));
+            }
+            return Err(Denied);
+        };
         let op = Operation::parse(
             request,
-            self.root.as_ref().ok_or(Denied)?,
+            root,
             &self.redactor,
-            self.channel.direct_home().is_some(),
+            self.route.live_probe().is_some_and(|p| p.direct()),
             self.policy.allow_shell,
         )
         .map_err(|_| Denied)?;

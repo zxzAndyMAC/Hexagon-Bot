@@ -80,6 +80,11 @@ impl NativeHost for Broker {
             name.to_str(),
             Some("HOME" | "TMPDIR" | "PATH" | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
         )));
+        let home = self._home.path().canonicalize().map_err(|_| Denied)?;
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "HOME" && v == Some(home.as_os_str()))
+        );
         *self.args.lock().map_err(|_| Denied)? = cmd
             .get_args()
             .map(|s| s.to_string_lossy().into_owned())
@@ -376,7 +381,7 @@ fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
                     "thread/start"
                 },
             )
-            .replace("POLICY", "untrusted")
+            .replace("POLICY", "on-request")
             .replace(
                 "SANDBOX",
                 if mode == Permission::ReadOnlyPlan {
@@ -522,7 +527,7 @@ async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
                 assert_eq!(args.iter().any(|v| v == "Read,Grep,Glob"), mode == MODES[0]);
             }
             if engine == GeminiAcp {
-                assert!(args.iter().any(|v| v == "--experimental-acp"));
+                assert!(args.iter().any(|v| v == "--acp"));
             }
             if mode == MODES[0] {
                 assert_eq!(host.reviews.load(Ordering::Acquire), 0);
@@ -585,7 +590,7 @@ async fn stale_resume_missing_bridge_refusal_and_late_approval_have_no_effect() 
 #[tokio::test]
 async fn cancellation_during_review_and_exited_leader_reap_descendants() -> Check {
     for exit in [false, true] {
-        let child = "sleep 30 &\necho $! > \"$HOME/pid\"\n";
+        let child = "sleep 30 &\necho $! > \"$TMPDIR/pid\"\n";
         let program = if exit {
             format!("{child}read -r row\nexit 1")
         } else {
@@ -1042,7 +1047,7 @@ a3=$(ans)
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","delta":"'"$a1,$a2,$a3"'"}}'
 "#;
     for (mode, sandbox) in [(MODES[0], "readOnly"), (MODES[1], "workspaceWrite")] {
-        let prog = codex_cmd_script("untrusted", sandbox, multi_body);
+        let prog = codex_cmd_script("on-request", sandbox, multi_body);
         let (inst, mut host) = fixture(CodexAppServer, mode, Response::Auto, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         let replies = exchange(inst, &host, None, 1).await?;
@@ -1086,13 +1091,13 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog_l0 = codex_cmd_script("untrusted", "readOnly", &body);
+        let prog_l0 = codex_cmd_script("on-request", "readOnly", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog_l0)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
         assert_eq!(host.reviews.load(Ordering::Acquire), 0);
 
-        let prog_l1 = codex_cmd_script("untrusted", "workspaceWrite", &body);
+        let prog_l1 = codex_cmd_script("on-request", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog_l1)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
@@ -1116,7 +1121,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("untrusted", "workspaceWrite", &body);
+        let prog = codex_cmd_script("on-request", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
@@ -1145,7 +1150,7 @@ emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId"
 emit '{"method":"item/agentMessage/delta","params":{"threadId":"bound1","turnId":"t","itemId":"msg_2","delta":"ANCHOR_9481"}}'
 emit '{"method":"item/completed","params":{"threadId":"bound1","turnId":"t","item":{"id":"msg_2","type":"agentMessage"}}}'
 "#;
-    let prog = codex_cmd_script("untrusted", "workspaceWrite", codex_two_msg);
+    let prog = codex_cmd_script("on-request", "workspaceWrite", codex_two_msg);
     let (inst, mut host) = fixture(CodexAppServer, MODES[1], Response::Auto, &prog)?;
     host.classify_risk = Risk::ReadOnlyProbe;
     let reply = &exchange(inst, &host, None, 1).await?[0].text;
@@ -1238,7 +1243,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("untrusted", "workspaceWrite", &body);
+        let prog = codex_cmd_script("on-request", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(
@@ -1484,5 +1489,172 @@ recv unused
         assert!(args.windows(2).any(|w| w == ["--approval-mode", "default"]));
         assert!(!args.iter().any(|a| a == "--policy"));
     }
+    Ok(())
+}
+
+async fn image_exchange(engine: NativeProtocol, supported: bool, crash: bool) -> Check {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let png: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2,
+        0, 0, 0, 18, 22, 241, 77, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 65,
+        48, 250, 63, 3, 0, 62, 213, 5, 251, 168, 46, 47, 77, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+        96, 130,
+    ];
+    let jpg: &[u8] = &[255, 216, 255, 224, 0, 255, 217];
+    for (data, ext) in [(png, "png"), (jpg, "jpg")] {
+        let p = root.join(format!("{}.{ext}", c::sha256(data)));
+        fs::write(&p, data)?;
+        fs::set_permissions(p, fs::Permissions::from_mode(0o400))?;
+    }
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+    let result = async {
+        let mode = Permission::WorkspaceAuto;
+        let mut body = script(engine, mode, false);
+        if supported {
+            body = body.replace(
+                "\"loadSession\":true",
+                "\"loadSession\":true,\"promptCapabilities\":{\"image\":true}",
+            );
+        }
+        let (recv, check) = match engine {
+            CodexAppServer => (
+                "recv turn/start",
+                r#"case "$row" in *additionalContext*) exit 81;; *'"type":"localImage"'*) ;; *) exit 82;; esac
+case "$row" in *.png*jpg*) ;; *) exit 83;; esac"#,
+            ),
+            ClaudeStream => (
+                r#"recv '"type":"user"'"#,
+                r#"case "$row" in *'"media_type":"image/png"'*'"media_type":"image/jpeg"'*) ;; *) exit 84;; esac"#,
+            ),
+            _ => (
+                "recv session/prompt",
+                r#"case "$row" in *'"mimeType":"image/png"'*'"mimeType":"image/jpeg"'*) ;; *) exit 85;; esac"#,
+            ),
+        };
+        // Use the fixture's existing sandboxed PID file to count received prompts.
+        body = body.replace(recv, &format!("{recv}\necho $$ >> \"$TMPDIR/pid\"\n{check}"));
+        if engine != CodexAppServer {
+            body = body.replace(check, &format!("{check}\ncase \"$row\" in *iVBOR*'/9j/'*) ;; *) exit 86;; esac"));
+        }
+        if crash {
+            body = body.replace("    effect\n", "    effect\n    exit 31\n");
+        }
+        let (install, host) = fixture(engine, mode, Response::Auto, &body)?;
+        let (mut request, mut done) = turn(engine == CodexAppServer)?;
+        request.attach_image(&root, "image/png", png)?;
+        request.attach_image(&root, "image/jpeg", jpg)?;
+        assert!(request.attach_image(&root, "image/jpeg", png).is_err());
+        let (tx, rx) = native_mailbox();
+        tx.try_send(request).map_err(|_| Denied)?;
+        drop(tx);
+        let cancel = TurnCancel::default();
+        let status = install.serve(&host, None, rx, cancel.clone()).await;
+        clean(&cancel).map_err(|_| Unavailable)?;
+        let dispatch = host.binding.private_home.join("pid");
+        if supported {
+            let pids = fs::read_to_string(dispatch)?;
+            assert_eq!(pids.lines().count(), 1);
+            assert!(pids.trim().parse::<u32>()? > 0);
+        } else {
+            assert!(!dispatch.exists());
+        }
+        if crash {
+            assert_eq!(status, Err(AgentError::UnknownWrite));
+            assert!(host.unresolved.load(Ordering::Acquire));
+            assert_eq!(fs::read(host.binding.root.join("approved"))?, b"ok\n");
+        } else if supported {
+            assert_eq!(status, Ok(()), "protocol {}", engine as u8);
+            assert_eq!(done.try_recv()?.text, "sourceOK [REDACTED] done");
+        } else {
+            assert_eq!(status, Err(AgentError::UnsupportedAttachment));
+            assert!(!host.unresolved.load(Ordering::Acquire));
+            assert_eq!(host.reviews.load(Ordering::Acquire), 0);
+            assert!(done.try_recv().is_err());
+            assert!(!host.binding.root.join("approved").exists());
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    result
+}
+
+#[tokio::test]
+async fn v42_images_cross_supported_stdio() -> Check {
+    for engine in ENGINES {
+        image_exchange(engine, true, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_missing_capability_refuses_before_dispatch() -> Check {
+    for engine in [GeminiAcp, AgyAcp] {
+        image_exchange(engine, false, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_text_does_not_require_image_capability() -> Check {
+    for engine in [GeminiAcp, AgyAcp] {
+        let mode = Permission::WorkspaceAuto;
+        let (installation, host) =
+            fixture(engine, mode, Response::Auto, &script(engine, mode, false))?;
+        let replies = exchange(installation, &host, None, 1).await?;
+        assert_eq!(replies[0].text, "sourceOK [REDACTED] done");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn v42_lost_reply_after_dispatch_preserves_unknown_write() -> Check {
+    image_exchange(GeminiAcp, true, true).await
+}
+
+#[tokio::test]
+async fn account_router_cannot_replace_a_credential_or_select_a_new_slot_on_429() -> Check {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let api = Api::OpenAiChat;
+    let observed = Arc::new(AtomicUsize::new(0));
+    let count = observed.clone();
+    let binding = HttpBinding::loopback(api, listener.local_addr()?)?.with_account_router(
+        move |status, headers| {
+            assert_eq!(status, 429);
+            assert!(
+                headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("retry-after") && v == "16")
+            );
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(zeroize::Zeroizing::new(
+                "synthetic-replacement".into(),
+            )))
+        },
+    );
+    let case = setup(Transport::Http(binding), http(api, "test"), false, false)?;
+    let server = async {
+        let (mut io, req) = read_request(&listener).await?;
+        assert!(req.contains("fixture-only-canary"));
+        assert!(!req.contains("synthetic-replacement"));
+        io.write_all(b"HTTP/1.1 429 Error\r\nRetry-After: 16\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"insufficient_quota\"}}").await?;
+        drop(io);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, std::io::Error>(())
+    };
+    let (out, served) = tokio::join!(case.run(), server);
+    served?;
+    let out = out?;
+    assert_eq!(out.observation.status, Some(429));
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+    assert!(out.lane.state().pending_target_slot().is_none());
+    let Stop::Failed(fault) = out.result? else {
+        return Err(Denied.into());
+    };
+    assert_eq!(fault.retry_after_ms, Some(16_000));
     Ok(())
 }

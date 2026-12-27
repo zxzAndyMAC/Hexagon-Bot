@@ -8654,15 +8654,15 @@ fn d58_native_execution_mode_readiness_and_recovery_actions_roundtrip() -> TestR
     assert_eq!(PROTOCOL_VERSION, 1);
     assert_eq!(
         NativeExecutionMode::default(),
-        NativeExecutionMode::Tier1ZeroNetRelay
+        NativeExecutionMode::Tier2LocalLoginDirect
     );
     assert_eq!(
         AppSettings::default().native_execution_mode,
-        NativeExecutionMode::Tier1ZeroNetRelay
+        NativeExecutionMode::Tier2LocalLoginDirect
     );
     assert_eq!(AppSettingsPatch::default().native_execution_mode, None);
 
-    // 1. Legacy JSON backward-compatibility: missing native_execution_mode -> Tier1ZeroNetRelay.
+    // 1. Legacy JSON backward-compatibility: missing native_execution_mode -> Tier2LocalLoginDirect.
     let legacy_settings: AppSettings = from_str(
         r#"{
             "default_autonomy_tier":"l1",
@@ -8677,11 +8677,11 @@ fn d58_native_execution_mode_readiness_and_recovery_actions_roundtrip() -> TestR
     )?;
     assert_eq!(
         legacy_settings.native_execution_mode,
-        NativeExecutionMode::Tier1ZeroNetRelay
+        NativeExecutionMode::Tier2LocalLoginDirect
     );
     assert_eq!(
         from_str::<AppSettings>("{}")?.native_execution_mode,
-        NativeExecutionMode::Tier1ZeroNetRelay
+        NativeExecutionMode::Tier2LocalLoginDirect
     );
     assert_eq!(
         from_str::<AppSettingsPatch>("{}")?.native_execution_mode,

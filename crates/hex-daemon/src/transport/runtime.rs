@@ -219,7 +219,7 @@ impl<'a> Runtime<'a> {
             return Err(Error::Denied);
         }
         let agent = self.bindings.get(&f.backend).ok_or(Error::Denied)?;
-        if matches!(agent.agent(), Agent::Codex | Agent::Claude) {
+        if matches!(agent.agent(), Agent::Codex | Agent::Claude | Agent::Devin) {
             return Err(Error::Denied);
         }
         timing.mark(Phase::Workspace);

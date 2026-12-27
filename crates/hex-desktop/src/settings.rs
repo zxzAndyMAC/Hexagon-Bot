@@ -218,7 +218,7 @@ mod tests {
         let legacy = AppSettings::default();
         assert_eq!(
             legacy.native_execution_mode,
-            NativeExecutionMode::Tier1ZeroNetRelay
+            NativeExecutionMode::Tier2LocalLoginDirect
         );
 
         let to_direct = AppSettingsPatch {

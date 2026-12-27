@@ -1,6 +1,5 @@
 //! Privileged resources never enter a client command or the durable lane record.
 use super::*;
-use crate::platform::Agent;
 use hex_agent::Attachment;
 use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -72,6 +71,19 @@ pub(super) struct Root {
 }
 
 impl Root {
+    pub(super) fn restore(db: &Connection, scope: &WorkspaceScopeId) -> Result<Self> {
+        let r = workspace::persisted_roots(db, scope)?
+            .into_iter()
+            .next()
+            .ok_or(Error::Denied)?;
+        require(workspace::fingerprint(&r.canonical_path)? == r.directory)?;
+        Ok(Self {
+            scope: scope.clone(),
+            generation: r.generation,
+            fingerprint: r.directory,
+            path: r.canonical_path,
+        })
+    }
     pub(super) fn load(
         k: &Kernel,
         s: &Session,
@@ -302,6 +314,8 @@ fn submit(
     if has_image {
         let sid = session_id.clone();
         let routes = k.providers.clone();
+        let home = k.home()?;
+        let store = k.store.clone();
         let requested = (override_backend_id.clone(), override_model_id.clone());
         let recipients = bots.clone();
         let demo = start::demo_command(text);
@@ -322,25 +336,26 @@ fn submit(
                     .1
                     .as_ref()
                     .or_else(|| choice.as_ref().map(|v| &v.1));
-                let primary = chain
-                    .slots
-                    .iter()
-                    .find(|slot| {
-                        backend.is_none_or(|b| *b == slot.backend_id)
-                            && model.is_none_or(|m| *m == slot.model_id)
-                            && routes.selectable(slot, true, &[])
-                            && match slot.health {
-                                FallbackSlotHealth::Ready => true,
-                                FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= at,
-                                _ => false,
-                            }
-                    })
-                    .map(|slot| &slot.backend_id)
-                    .or(backend);
+                let primary = chain.slots.iter().find(|slot| {
+                    backend.is_none_or(|b| *b == slot.backend_id)
+                        && model.is_none_or(|m| *m == slot.model_id)
+                        && routes.selectable(slot, true, &[])
+                        && match slot.health {
+                            FallbackSlotHealth::Ready => true,
+                            FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= at,
+                            _ => false,
+                        }
+                });
+                let selected = model.or_else(|| primary.map(|slot| &slot.model_id));
                 let route = primary
+                    .map(|slot| &slot.backend_id)
+                    .or(backend)
                     .and_then(|id| routes.route(id))
                     .ok_or(Error::Rpc(ErrorCode::Unsupported))?;
-                if demo || route.native() == Some(Agent::Agy) || !routes.vision_at(&route, at)? {
+                if demo
+                    || !routes.vision_at(&route, at)?
+                    || !route.accepts_images(&store, &home, Some(selected.unwrap_or(&route.model)))
+                {
                     return Err(Error::Rpc(ErrorCode::Unsupported));
                 }
             }
@@ -425,6 +440,13 @@ impl Resources {
         self.item_names.push(display_name.clone());
         self.items.push(match asset_kind {
             AttachmentKind::Image => {
+                // AssetStore normalizes both fresh and restored PNG/JPEG uploads to fitted PNGs.
+                const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+                valid(
+                    bytes.len() <= MAX_IMAGE_BYTES
+                        && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+                        && bytes.ends_with(b"IEND\xaeB`\x82"),
+                )?;
                 self.images += 1;
                 valid(self.images <= 10)?;
                 Attachment::Image {
@@ -521,9 +543,7 @@ impl Resources {
         if self.items.is_empty() {
             return Ok(());
         }
-        if self.images > 0
-            && (route.native() == Some(Agent::Agy) || !providers.vision_at(route, at)?)
-        {
+        if self.images > 0 && !providers.vision_at(route, at)? {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
         Ok(())

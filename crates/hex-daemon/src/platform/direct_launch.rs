@@ -3,7 +3,7 @@
 use super::{Agent, AgentRef, TrustTier};
 use super::{
     Auth,
-    probe_cache::{Handshake, InferenceLease, InferenceTarget, Live, NativeLaunchMode},
+    probe_cache::{Handshake, InferenceLease, InferenceTarget, Live},
 };
 use crate::{Error, Result};
 use hex_agent::live::{NativeBinding, NativeProtocol};
@@ -18,7 +18,7 @@ use std::{
     process::{Command, Stdio},
 };
 #[derive(Clone)]
-pub(super) struct DirectHome(std::path::PathBuf);
+pub(super) struct DirectHome(pub(super) std::path::PathBuf);
 pub(super) struct ActiveBudget {
     until: Instant,
     waiting: Option<(Instant, usize)>,
@@ -48,7 +48,6 @@ impl InferenceLease {
     ) -> Self {
         Self {
             budget: None,
-            launch_mode: NativeLaunchMode::Tier1Confined,
             host_home: None,
             target: std::sync::Arc::new(target.clone()),
             expires,
@@ -88,15 +87,10 @@ impl InferenceLease {
     }
 
     pub(crate) fn direct_home(&self) -> Option<&std::path::Path> {
-        match self.launch_mode {
-            NativeLaunchMode::Tier1Confined => None,
-            NativeLaunchMode::Tier2LocalLoginDirect => {
-                self.host_home.as_ref().map(|home| home.0.as_path())
-            }
-        }
+        self.host_home.as_ref().map(|home| home.0.as_path())
     }
     pub(crate) fn direct_revocation(&self) -> Option<&hex_agent::live::TurnCancel> {
-        (self.launch_mode == NativeLaunchMode::Tier2LocalLoginDirect).then_some(&self.revoked)
+        self.direct_home().map(|_| &self.revoked)
     }
     pub(crate) fn expires(&self) -> Instant {
         self.expires
@@ -105,6 +99,110 @@ impl InferenceLease {
 pub(crate) struct Execution {
     pub home: std::path::PathBuf,
 }
+fn configure_env(
+    cmd: &mut Command,
+    home: &Path,
+    tmp: &Path,
+    name: &str,
+    environment: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<()> {
+    const ALLOW: &[&str] = &[
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "CLOUD_ML_REGION",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_PROFILE",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    let mut dirs: Vec<_> = [
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    .map(std::path::PathBuf::from)
+    .into();
+    for sub in [".local/bin", ".cargo/bin", ".volta/bin", "go/bin"] {
+        let dir = home.join(sub);
+        if dir.canonicalize().is_ok_and(|p| p == dir)
+            && dir
+                .metadata()
+                .is_ok_and(|m| m.is_dir() && m.uid() == geteuid().as_raw() && m.mode() & 0o022 == 0)
+        {
+            dirs.push(dir);
+        }
+    }
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("USER", name)
+        .env("LOGNAME", name)
+        .env(
+            "PATH",
+            std::env::join_paths(dirs).map_err(|_| Error::Denied)?,
+        )
+        .env("TMPDIR", tmp)
+        .env("NO_COLOR", "1")
+        .env("LANG", "en_US.UTF-8")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("NODE_OPTIONS");
+    for k in [
+        "BASH_ENV",
+        "ENV",
+        "PYTHONSTARTUP",
+        "PERL5OPT",
+        "RUBYOPT",
+        "GIT_SSH_COMMAND",
+        "IFS",
+        "CDPATH",
+        "ZDOTDIR",
+    ] {
+        cmd.env_remove(k);
+    }
+    for (key, value) in environment {
+        let Some(key) = key.to_str() else { continue };
+        if key.starts_with("DYLD_") || key.starts_with("LD_") {
+            cmd.env_remove(key);
+        } else if (ALLOW.contains(&key)
+            || key.strip_prefix("AZURE_OPENAI_").is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }))
+            && value
+                .to_str()
+                .is_some_and(|v| !v.chars().any(char::is_control))
+        {
+            cmd.env(key, value);
+        }
+    }
+    Ok(())
+}
+
 impl AgentRef {
     pub(crate) fn direct_local_login(
         &self,
@@ -132,7 +230,11 @@ impl AgentRef {
             || private.uid() != geteuid().as_raw()
             || binding.private_home.canonicalize()? != binding.private_home
             || home.canonicalize()? != home
+            || home != self.home
             || !home.is_dir()
+            || home.metadata()?.uid() != geteuid().as_raw()
+            || home.metadata()?.mode() & 0o022 != 0
+            || home == binding.private_home
             || cmd.get_args().any(|v| v == "--bare")
         {
             return Err(Error::Denied);
@@ -140,17 +242,13 @@ impl AgentRef {
         let user = User::from_uid(geteuid())
             .map_err(|_| Error::Denied)?
             .ok_or(Error::Denied)?;
-        cmd.env_clear()
-            .env("HOME", home)
-            .env("USER", &user.name)
-            .env("LOGNAME", &user.name)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("TMPDIR", &binding.private_home)
-            .env("NO_COLOR", "1")
-            .env("LANG", "en_US.UTF-8");
-        if self.agent() == Agent::Claude {
-            cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
-        }
+        configure_env(
+            &mut cmd,
+            home,
+            &binding.private_home,
+            &user.name,
+            std::env::vars_os(),
+        )?;
         binding.account_env(&mut cmd).map_err(|_| Error::Denied)?;
         if self.agent() == Agent::Codex && binding.protocol == NativeProtocol::CodexAppServer {
             if let Some(config) = &binding.account_home_override {
@@ -215,28 +313,6 @@ impl Live {
             self.direct_revoked.clone(),
         );
         lease.limit_active_time(Duration::from_secs(900));
-        lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
-        lease.host_home = Some(DirectHome(execution.home.clone()));
-        Ok(lease)
-    }
-    /// Short-lived, read-only Tier 2 direct lease for internal AI utility turns
-    /// (hiring, compose, semantic compaction, voice polish).
-    /// NEVER calls `self.record(...)` or mutates `Live::negotiated`.
-    pub(crate) fn direct_ephemeral_lease(
-        &self,
-        target: &InferenceTarget,
-        ttl: Duration,
-    ) -> Result<InferenceLease> {
-        if ttl.is_zero()
-            || ttl > Duration::from_secs(120)
-            || target.mode != hex_core::SessionPermissionMode::ReadOnlyPlan
-        {
-            return Err(Error::Denied);
-        }
-        let execution = self.check_direct_eligibility(target)?;
-        let mut lease =
-            InferenceLease::new(target, Instant::now() + ttl, self.direct_revoked.clone());
-        lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
         lease.host_home = Some(DirectHome(execution.home.clone()));
         Ok(lease)
     }
@@ -463,134 +539,46 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
     }
 
     #[test]
-    fn direct_ephemeral_lease_bounds_isolation_and_revocation() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::Builder::new()
-            .prefix("hx-d77-eph-")
-            .tempdir_in("/private/tmp")?;
-        let base = tmp.path().canonicalize()?;
-        let home = base.join("home");
-        let bin = home.join(".local/bin");
-        std::fs::create_dir_all(&bin)?;
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
-        std::fs::set_permissions(home.join(".local"), std::fs::Permissions::from_mode(0o700))?;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
-        let codex_bin = bin.join("codex");
-        std::fs::write(&codex_bin, "#!/bin/sh\necho 0.177.4\n")?;
-        std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
-        let opencode_bin = bin.join("opencode");
-        std::fs::write(&opencode_bin, "#!/bin/sh\necho 1.0.0\n")?;
-        std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o700))?;
-
-        let id = uuid::Uuid::now_v7();
-        let inst = crate::platform::inspect(
-            Agent::Codex,
-            &home,
-            std::ffi::OsStr::new(""),
-            id.try_into()?,
-            1,
-            None,
-        )?
-        .selected()?;
-        let report = crate::platform::probe::ProbeReport {
-            legacy_codex: false,
-            version: Some("0.177.4".into()),
-            auth: Auth::Authenticated,
-            protocol: crate::platform::Protocol::Cli,
-            available_models: vec!["gpt-5.4".into()],
-            model_catalog: vec![],
-            observed: Instant::now(),
-        };
-        let mut live = Live::new(
-            inst.clone(),
-            report.clone(),
-            crate::platform::probe::cache_epoch(),
-        );
-        live.execution = Some(Execution { home: home.clone() });
-
-        let mk_target = |agent: Agent, mode: hex_core::SessionPermissionMode| InferenceTarget {
-            agent,
-            backend: id.to_string(),
-            model: "gpt-5.4".into(),
-            session: "s1".into(),
-            subject: "b1".into(),
-            request: "r1".into(),
-            protocol: NativeProtocol::CodexAppServer,
-            mode,
-            binary: inst.binary_sha256(),
-            installation: inst.identity_stamp(),
-            root: (1, 1),
-        };
-        let ro_target = mk_target(Agent::Codex, hex_core::SessionPermissionMode::ReadOnlyPlan);
-
-        // Pre-seed Live::negotiated via a chat direct_lease + handshake record.
-        let chat_lease = live.direct_lease(&ro_target, 10)?;
-        // Simulate 901s elapsed without introducing a real-time scheduling dependency.
-        let wait = chat_lease.pause_for_human()?.ok_or(Error::Invalid)?;
-        {
-            let mut b = wait.0.lock().map_err(|_| Error::Stopped)?;
-            b.until -= Duration::from_secs(901);
-            b.waiting.as_mut().ok_or(Error::Invalid)?.0 -= Duration::from_secs(901);
-        }
-        assert!(chat_lease.clone().current());
-        drop(wait);
-        assert!(chat_lease.current());
-        live.record(
-            10,
-            Handshake {
-                channel: Some(chat_lease.clone()),
-                tools: true,
-                resume: true,
-                mcp: false,
-                steer: true,
-                acp: false,
-            },
-        )?;
-
-        // Reject zero TTL, > 120s TTL, non-ReadOnlyPlan mode, and OpenCode.
-        assert!(
-            live.direct_ephemeral_lease(&ro_target, Duration::ZERO)
-                .is_err()
-        );
-        assert!(
-            live.direct_ephemeral_lease(&ro_target, Duration::from_secs(121))
-                .is_err()
-        );
-        let write_target = mk_target(Agent::Codex, hex_core::SessionPermissionMode::WorkspaceAuto);
-        assert!(
-            live.direct_ephemeral_lease(&write_target, Duration::from_secs(30))
-                .is_err()
-        );
-        let oc_target = mk_target(
-            Agent::OpenCode,
-            hex_core::SessionPermissionMode::ReadOnlyPlan,
-        );
-        assert!(
-            live.direct_ephemeral_lease(&oc_target, Duration::from_secs(30))
-                .is_err()
-        );
-
-        // Valid ephemeral lease succeeds and NEVER mutates Live::negotiated.
-        let eph = live.direct_ephemeral_lease(&ro_target, Duration::from_secs(120))?;
-        assert!(eph.current());
-        assert!(eph.direct_home().is_some());
-        let hs = live.handshake()?;
-        assert!(
-            hs.tools && hs.resume && hs.steer,
-            "Live::negotiated must stay untouched"
-        );
-
-        // Tier 2 -> Tier 1 downgrade immediately revokes in-flight ephemeral leases.
-        live.revoke_direct();
-        assert!(!eph.current(), "revoke_direct must cancel ephemeral lease");
-        assert!(
-            !chat_lease.current(),
-            "revoke_direct must cancel direct lease"
-        );
-        assert!(
-            live.direct_ephemeral_lease(&ro_target, Duration::from_secs(30))
-                .is_err()
-        );
+    fn direct_environment_is_allowlisted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cmd = Command::new("/usr/bin/true");
+        let good = [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "AWS_PROFILE",
+            "AZURE_OPENAI_ENDPOINT",
+            "https_proxy",
+            "NODE_EXTRA_CA_CERTS",
+        ];
+        let bad = [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "NODE_OPTIONS",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "ENV",
+            "PYTHONSTARTUP",
+            "PERL5OPT",
+            "RUBYOPT",
+            "GIT_SSH_COMMAND",
+            "IFS",
+            "CDPATH",
+            "ZDOTDIR",
+            "AZURE_OPENAI_",
+            "AZURE_OPENAI_BAD-KEY",
+            "OTHER",
+        ];
+        let vars = good
+            .iter()
+            .chain(&bad)
+            .map(|&k| (k.into(), "synthetic".into()))
+            .chain([("AWS_REGION".into(), "invalid\nvalue".into())]);
+        cmd.env("NODE_OPTIONS", "untrusted").env("OTHER", "no");
+        configure_env(&mut cmd, tmp.path(), tmp.path(), "fixture", vars)?;
+        let present = |key: &str| cmd.get_envs().any(|(k, v)| k == key && v.is_some());
+        assert!(good.iter().all(|k| present(k)));
+        assert!(bad.iter().all(|k| !present(k)));
+        assert!(!present("AWS_REGION"));
         Ok(())
     }
 
@@ -653,18 +641,12 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
             root: (1, 1),
         };
 
-        // Past 25s CACHE_TTL, Tier 2 direct_lease & direct_ephemeral_lease still succeed!
+        // Past 25s CACHE_TTL, Tier 2 direct_lease still succeeds.
         let live_ok = mk_live(Auth::Authenticated);
         assert!(!live_ok.current(), "probe must be past 25s CACHE_TTL");
         assert!(live_ok.direct_live());
         let lease = live_ok.direct_lease(&target, 1)?;
         assert!(lease.current());
-        assert!(
-            live_ok
-                .direct_ephemeral_lease(&target, Duration::from_secs(30))
-                .is_ok()
-        );
-
         // SignedOut & Expired map honestly to AuthExpired (not PolicyHardRefusal/Denied).
         for auth in [Auth::SignedOut, Auth::Expired] {
             let live_auth = mk_live(auth);

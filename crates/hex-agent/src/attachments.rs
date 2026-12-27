@@ -294,12 +294,132 @@ pub(crate) fn staged(root: PathBuf, digest: ContentDigest, mime: &str) -> Result
     let ext = match mime {
         "image/png" => "png",
         "image/jpeg" => "jpg",
-
         _ => return Err(UnsupportedAttachment),
     };
     Ok(root.join(format!("{}.{ext}", digest.to_hex())))
 }
 
+#[cfg(unix)]
+pub(crate) use native_images::NativeImageInput;
+#[cfg(unix)]
+mod native_images {
+    use super::*;
+    use crate::live::{NativeProtocol, NativeTurn};
+    use serde_json::Value;
+    use std::{
+        fs::File,
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        path::Path,
+        process::{Command, Stdio},
+    };
+    // The agent crate only enables nix's signal feature. Match native trust's uid check.
+    fn staging_uid() -> Result<u32> {
+        static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        UID.get_or_init(|| {
+            let out = Command::new("/usr/bin/id")
+                .arg("-u")
+                .env_clear()
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+        })
+        .ok_or(Denied)
+    }
+
+    pub(crate) struct NativeImageInput {
+        path: PathBuf,
+        mime: String,
+        bytes: Vec<u8>,
+    }
+    impl NativeTurn {
+        pub fn attach_image(&mut self, dir: &Path, mime: &str, bytes: &[u8]) -> Result<()> {
+            const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+            if self.images.len() >= 10
+                || bytes.len() > MAX_IMAGE_BYTES
+                || self.images.iter().map(|i| i.bytes.len()).sum::<usize>() + bytes.len()
+                    > 20 * 1024 * 1024
+            {
+                return Err(AgentError::TooLarge);
+            }
+            check_image(mime, bytes)?;
+            let digest = hex_core::sha256(bytes);
+            let path = staged(dir.into(), digest, mime)?;
+            let meta = dir.symlink_metadata().map_err(|_| Denied)?;
+            if !meta.is_dir()
+                || meta.mode() & 0o777 != 0o500
+                || dir.canonicalize().map_err(|_| Denied)? != dir
+                || meta.uid() != staging_uid()?
+            {
+                return Err(Denied);
+            }
+            let file = File::options()
+                .read(true)
+                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+                .open(&path)
+                .map_err(|_| Denied)?;
+            let m = file.metadata().map_err(|_| Denied)?;
+            if !m.is_file()
+                || m.mode() & 0o777 != 0o400
+                || m.nlink() != 1
+                || m.uid() != meta.uid()
+                || m.len() != bytes.len() as u64
+            {
+                return Err(Denied);
+            }
+            let mut data = Vec::new();
+            file.take(m.len() + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| Denied)?;
+            if data != bytes {
+                return Err(Denied);
+            }
+            self.images.push(NativeImageInput {
+                path,
+                mime: mime.into(),
+                bytes: data,
+            });
+            Ok(())
+        }
+
+        pub(crate) fn check_images(&self, supported: bool) -> Result<()> {
+            let _ = self.image_support.set(supported);
+            if !supported && !self.images.is_empty() {
+                return Err(UnsupportedAttachment);
+            }
+            Ok(())
+        }
+        pub(crate) fn append_images(
+            &self,
+            blocks: &mut Value,
+            protocol: NativeProtocol,
+            supported: bool,
+        ) -> Result<()> {
+            self.check_images(supported)?;
+            if self.images.is_empty() {
+                return Ok(());
+            }
+            let blocks = blocks.as_array_mut().ok_or(Denied)?;
+            for img in &self.images {
+                use NativeProtocol::*;
+                use serde_json::json;
+                let encode = || base64(String::new(), &img.bytes);
+                blocks.push(match protocol{
+                CodexAppServer=>json!({"type":"localImage","path":img.path}),
+                ClaudeStream=>json!({"type":"image","source":{"type":"base64","media_type":img.mime,"data":encode()}}),
+                GeminiAcp|AgyAcp|OpenCodeAcp=>json!({"type":"image","mimeType":img.mime,"data":encode()}),
+                LegacyCodex=>return Err(AgentError::UnsupportedAttachment)
+            });
+            }
+            Ok(())
+        }
+    }
+}
 fn check_image(mime: &str, bytes: &[u8]) -> Result<()> {
     if bytes.len() > TOTAL {
         return Err(TooLarge);

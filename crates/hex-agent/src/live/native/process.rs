@@ -1,4 +1,5 @@
 use super::*;
+use crate::attachments::NativeImageInput;
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
@@ -266,17 +267,24 @@ pub fn native_mailbox() -> (NativeMailbox, mpsc::Receiver<NativeTurn>) {
 }
 
 pub struct NativeTurn {
+    pub(crate) images: Vec<NativeImageInput>,
+    pub(crate) image_support: std::sync::Arc<std::sync::OnceLock<bool>>,
     pub prompt: String,
     pub steer: mpsc::Receiver<SteerPayload>,
     pub done: oneshot::Sender<NativeReply>,
 }
 
 impl NativeTurn {
+    pub fn image_support(&self) -> std::sync::Arc<std::sync::OnceLock<bool>> {
+        self.image_support.clone()
+    }
     pub fn prepare(prompt: String) -> (Self, NativeSteer, NativeResult) {
         let (tx, steer) = mpsc::channel(8);
         let (done, reply) = oneshot::channel();
         (
             Self {
+                images: vec![],
+                image_support: Default::default(),
                 prompt,
                 steer,
                 done,
@@ -321,8 +329,28 @@ impl Channel {
     }
 
     pub(super) async fn write(&mut self, frame: Value) -> Result<()> {
-        let Outbound::Rpc(line) = crate::wire::rpc(frame)? else {
-            return Err(Denied);
+        let media = if frame["method"] == "session/prompt" {
+            &frame["params"]["prompt"]
+        } else if frame["type"] == "user" {
+            &frame["message"]["content"]
+        } else {
+            &Value::Null
+        };
+        let line = if media
+            .as_array()
+            .is_some_and(|v| v.iter().any(|b| b["type"] == "image"))
+        {
+            let mut data = serde_json::to_vec(&frame).map_err(|_| Denied)?;
+            if data.len() > crate::attachments::MEDIA_BODY {
+                return Err(AgentError::TooLarge);
+            }
+            data.push(b'\n');
+            data
+        } else {
+            let Outbound::Rpc(line) = crate::wire::rpc(frame)? else {
+                return Err(Denied);
+            };
+            line
         };
         self.input
             .as_mut()

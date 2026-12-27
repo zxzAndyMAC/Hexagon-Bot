@@ -113,6 +113,7 @@ impl SharedMcpDefinitions {
     pub fn prune_dead(&self) -> usize {
         let mut map = self.lock();
         map.retain(|_, w| w.strong_count() > 0);
+        map.shrink_to_fit();
         map.len()
     }
 }
@@ -433,12 +434,127 @@ impl ExternalCatalog {
     }
 }
 
+use super::ade_server::{
+    AdeMcpSessionBinding, TOOL_HEX_PLAN_UPDATE_STEP, TOOL_HEX_PROC_LIST_PORTS,
+    TOOL_HEX_PROC_READ_LOG, TOOL_HEX_PROC_START, TOOL_HEX_PROC_STOP, TOOL_HEX_SESSION_POLICY_SET,
+    TOOL_HEX_SESSION_ROTATE,
+};
+use crate::{
+    store::Store,
+    transport::wire::{browser_tools::*, effective_session_permission},
+};
+use hex_protocol::{BotId, SessionId, WorkspaceScopeId};
+use std::path::PathBuf;
+
+/// Least-privilege tool surface exposed by an [`super::ade_server::AdeMcpServer`] instance (`item:692`, §1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdeToolSurface {
+    FullWorkspaceAde,
+    FullWorkspaceWithExternalMcp,
+    SessionControlOnly,
+}
+
+/// All 10 tools exposed by the full workspace-bound local ADE MCP server.
+pub const ADE_MCP_TOOLS: [&str; 10] = [
+    TOOL_BROWSER_OPEN,
+    TOOL_BROWSER_NAVIGATE,
+    TOOL_BROWSER_SNAPSHOT,
+    TOOL_BROWSER_DIAGNOSTICS,
+    TOOL_BROWSER_INTERACT,
+    TOOL_HEX_PROC_START,
+    TOOL_HEX_PROC_READ_LOG,
+    TOOL_HEX_PROC_LIST_PORTS,
+    TOOL_HEX_PROC_STOP,
+    TOOL_HEX_PLAN_UPDATE_STEP,
+];
+
+/// Compile-time allowlist for pure BYOS `SessionControlOnly` MCP surface (0 browser/proc/fs/shell).
+pub const SESSION_CONTROL_MCP_TOOLS: [&str; 2] =
+    [TOOL_HEX_SESSION_ROTATE, TOOL_HEX_SESSION_POLICY_SET];
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct GroupCoordBinding {
+    pub session: SessionId,
+    pub bot: BotId,
+    pub bot_rev: hex_protocol::SafeU64,
+    pub group_rev: hex_protocol::SafeU64,
+    pub turn: hex_protocol::TurnId,
+    pub attempt: hex_protocol::SafeU64,
+    pub group: hex_protocol::GroupId,
+    pub lead: BotId,
+    pub scope: Option<WorkspaceScopeId>,
+    pub root: Option<(String, String, PathBuf)>,
+}
+impl GroupCoordBinding {
+    pub(super) fn matches_rpc(
+        &self,
+        store: &Store,
+        binding: &AdeMcpSessionBinding,
+        params: &Value,
+    ) -> bool {
+        let b = self;
+        let same = |key: &str, want: Option<&str>| {
+            params
+                .get(key)
+                .is_none_or(|v| v.is_string() && v.as_str() == want)
+        };
+        params
+            .get("attempt_epoch")
+            .is_none_or(|v| v.as_u64() == Some(b.attempt.get()))
+            && same("bot_id", Some(b.bot.as_str()))
+            && same("turn_id", Some(b.turn.as_str()))
+            && same("session_id", Some(b.session.as_str()))
+            && same("workspace_scope_id", b.scope.as_ref().map(|v| v.as_str()))
+            && same("generation", b.root.as_ref().map(|v| v.0.as_str()))
+            && same("group_id", Some(b.group.as_str()))
+            && (binding.workspace_scope_id.as_str().is_empty()
+                || (b.scope.as_ref() == Some(&binding.workspace_scope_id)
+                    && b.root.as_ref().is_some_and(|r| {
+                        r.0 == binding.generation && r.2 == binding.workspace_path
+                    })))
+            && GroupCoordBinding::capture(store, &b.session, &b.bot)
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(b)
+    }
+    pub(super) fn invoke_ade(
+        &self,
+        store: &Store,
+        name: &str,
+        args: Value,
+        token: &str,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::result::Result<String, (i32, String)> {
+        use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
+        let deny = || (-32003, "Group operation denied".to_owned());
+        if args.to_string().contains(token) {
+            return Err(deny());
+        }
+        let (args, hook) = if let (Some(scope), Some((_, _, path))) = (&self.scope, &self.root) {
+            let sid = self.session.clone();
+            let mode = store
+                .db
+                .call(move |db| effective_session_permission(db, &sid))
+                .map_err(|_| deny())?;
+            run_ade_pre_tool(store, &self.session, scope, path, mode, name, args)
+                .map_err(|_| deny())?
+        } else {
+            (args, None)
+        };
+        if args.to_string().contains(token) {
+            return Err(deny());
+        }
+        let mut out = self.call(store, name, args, revoked).map_err(|_| deny());
+        run_ade_post_tool(store, hook.as_ref(), &mut out);
+        out
+    }
+}
 pub(super) fn ade_tools(
     surface: super::AdeToolSurface,
     store: &super::Store,
     external: Option<&super::registry::Route>,
 ) -> Vec<Value> {
-    use super::ade_server::{ADE_MCP_TOOLS, AdeToolSurface, SESSION_CONTROL_MCP_TOOLS};
     let list: &[&str] = match surface {
         AdeToolSurface::FullWorkspaceAde | AdeToolSurface::FullWorkspaceWithExternalMcp => {
             &ADE_MCP_TOOLS

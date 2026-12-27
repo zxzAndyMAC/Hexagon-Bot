@@ -99,21 +99,10 @@ impl<H: LiveHost> LiveTurn<'_, H> {
             let status = response.status().as_u16();
             observed.status = Some(status);
             let rl_headers = extract_rate_limit_headers(response.headers());
-            if !is_draft
-                && let Some(route) = b.on_response.as_mut()
-                && let Some(next) = route(status, &rl_headers)?
-            {
-                if status != 429 || next.is_empty() || !next.bytes().all(|v| v.is_ascii_graphic()) {
-                    return Err(Denied);
-                }
-                // Only a definitive refusal before streaming can be retried.
-                self.check()?;
-                b.key = next;
-                if let Protocol::Api(stream) = &mut self.session.protocol {
-                    stream.echo_guard = Some(b.key.clone());
-                }
-                continue;
-            }
+            let observation = b
+                .on_response
+                .as_mut()
+                .map(|route| route(status, &rl_headers));
             if !rl_headers.is_empty() {
                 observed.rate_limit_headers = rl_headers;
                 let fence = self.session.dispatch().clone();
@@ -132,6 +121,14 @@ impl<H: LiveHost> LiveTurn<'_, H> {
                     .and_then(|v| v.to_str().ok()?.trim().parse().ok());
             }
 
+            // A credential-bound 429 is terminal. Do not let a provider error body
+            // turn it into a cross-slot quota transfer or consume a replacement key.
+            if status == 429
+                && (b.url.scheme() == "https" || !matches!(observation, None | Some(Ok(None))))
+            {
+                return self.eof();
+            }
+            observation.transpose()?;
             let mut ended_round = false;
             while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
                 if let Err(err) = self.feed(&chunk) {

@@ -361,7 +361,7 @@ fn failed_dispatch_and_cancellation_return_the_last_document_slot() -> Test {
     // Invalid model rolls back the writer's transfer to Active. Replay also
     // exercises failure during redemption, before the dispatch transaction.
     assert_eq!(p.call(bad.clone())?, Err(ErrorCode::BackendUnavailable));
-    assert_eq!(p.call(bad)?, Err(ErrorCode::Unauthorized));
+    assert_eq!(p.call(bad)?, Err(ErrorCode::ValidationFailed));
     assert!(p.load(&id)?.entries.is_empty());
     let mut events = d.client()?;
     events.sub("cancel", timeline(&id), None)?;

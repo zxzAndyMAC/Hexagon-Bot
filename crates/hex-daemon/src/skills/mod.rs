@@ -110,6 +110,58 @@ fn read_document(fd: &fs::File, root: &Path, name: &str) -> Result<String> {
     Ok(data)
 }
 
+/// Resolve only the bound global file. No workspace or bot overrides participate.
+pub(crate) fn read_global_skill(root: &Path, name: &str) -> Result<(Summary, String)> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
+    {
+        return Err(Error::Denied);
+    }
+    let fd = directory(root)?;
+    matches_file(root, &fd)?;
+    let data = read_document(&fd, root, name)?;
+    matches_file(root, &fd)?;
+    let entry = parse(&data, SkillScope::Global)?;
+    if entry.0.manifest.name() != name {
+        return Err(Error::Denied);
+    }
+    Ok(entry)
+}
+
+#[test]
+fn global_skill_rejects_links_path_traversal_and_writable_files() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?.join("skills");
+    let dir = root.join("demo");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("SKILL.md");
+    let body = "---
+name: demo
+description: Review
+---
+Review this";
+    fs::write(&file, body)?;
+    let (entry, _) = read_global_skill(&root, "demo")?;
+    assert_eq!(entry.manifest.content_digest(), sha256(body.as_bytes()));
+    assert!(read_global_skill(&root, "../skills/demo").is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o666))?;
+    assert!(read_global_skill(&root, "demo").is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let other = tmp.path().join("outside");
+    fs::rename(&file, &other)?;
+    symlink(&other, &file)?;
+    assert!(read_global_skill(&root, "demo").is_err());
+    fs::remove_file(&file)?;
+    fs::rename(&other, &file)?;
+    fs::rename(&dir, &other)?;
+    symlink(&other, dir)?;
+    assert!(read_global_skill(&root, "demo").is_err());
+    Ok(())
+}
+
 /// The caller supplies an identity-checked workspace descriptor and live shield.
 pub(crate) fn read_workspace_skill(
     base: &fs::File,

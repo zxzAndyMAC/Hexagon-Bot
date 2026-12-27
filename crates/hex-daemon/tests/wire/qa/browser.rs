@@ -534,7 +534,7 @@ fn qa_browser_placeholder_is_not_a_session() -> Test {
     refused(
         &d,
         chunk(&known, SafeU64::ZERO, 0, 1)?,
-        ErrorCode::BrowserUnavailable,
+        ErrorCode::NotFound,
     )?;
     let session_id = SessionId::from("sess-browser-default");
     c.sub(

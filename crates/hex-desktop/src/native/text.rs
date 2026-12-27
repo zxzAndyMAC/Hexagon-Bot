@@ -27,9 +27,34 @@ fn select(tag: &str) -> Language {
     }
 }
 
+const LANGUAGES: [Language; 7] = [
+    Language::Hans,
+    Language::Hant,
+    Language::En,
+    Language::Ja,
+    Language::Es,
+    Language::Pt,
+    Language::Fr,
+];
+static LOCALE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+fn requested(tag: Option<&str>) -> Option<Language> {
+    tag.filter(|s| matches!(*s, "en" | "zh-CN" | "zh-TW" | "ja" | "es" | "fr" | "pt"))
+        .map(select)
+}
+pub(crate) fn sync_locale(tag: Option<&str>) {
+    LOCALE.store(
+        requested(tag).map_or(u8::MAX, |l| l as u8),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
 pub fn current() -> Language {
-    static LANGUAGE: std::sync::OnceLock<Language> = std::sync::OnceLock::new();
-    *LANGUAGE.get_or_init(|| {
+    if let Some(lang) = LANGUAGES.get(usize::from(
+        LOCALE.load(std::sync::atomic::Ordering::Relaxed),
+    )) {
+        return *lang;
+    }
+    {
         #[cfg(target_os = "macos")]
         {
             let mut tag = [0; 4096];
@@ -39,19 +64,547 @@ pub fn current() -> Language {
             }
         }
         select("en")
-    })
+    }
 }
 
 impl Language {
+    pub(crate) fn fact_label(self, key: &str) -> String {
+        match key {
+            "display_name" => {
+                ["名称", "名稱", "Name", "名前", "Nombre", "Nome", "Nom"][self as usize].into()
+            }
+            "command" => [
+                "执行命令",
+                "執行命令",
+                "Command",
+                "コマンド",
+                "Comando",
+                "Comando",
+                "Commande",
+            ][self as usize]
+                .into(),
+            "args" => [
+                "参数",
+                "參數",
+                "Arguments",
+                "引数",
+                "Argumentos",
+                "Argumentos",
+                "Arguments",
+            ][self as usize]
+                .into(),
+            "scope" => [
+                "范围", "範圍", "Scope", "範囲", "Ámbito", "Escopo", "Portée",
+            ][self as usize]
+                .into(),
+            "workspace_scope_id" => [
+                "工作区",
+                "工作區",
+                "Workspace",
+                "ワークスペース",
+                "Espacio",
+                "Espaço",
+                "Espace",
+            ][self as usize]
+                .into(),
+            "group_id" => [
+                "群组",
+                "群組",
+                "Group",
+                "グループ",
+                "Grupo",
+                "Grupo",
+                "Groupe",
+            ][self as usize]
+                .into(),
+            "bot_id" => {
+                ["机器人", "機器人", "Bot", "ボット", "Bot", "Bot", "Bot"][self as usize].into()
+            }
+            "task_id" => {
+                ["任务", "任務", "Task", "タスク", "Tarea", "Tarefa", "Tâche"][self as usize].into()
+            }
+            "expected_rev" => [
+                "版本", "版本", "Revision", "版", "Versión", "Versão", "Version",
+            ][self as usize]
+                .into(),
+            "status" => {
+                ["状态", "狀態", "Status", "状態", "Estado", "Estado", "État"][self as usize].into()
+            }
+            "force_reason" => [
+                "强制关闭原因",
+                "強制關閉原因",
+                "Reason to override",
+                "強制終了の理由",
+                "Motivo",
+                "Motivo",
+                "Motif",
+            ][self as usize]
+                .into(),
+            "kind" => {
+                ["类型", "類型", "Type", "種類", "Tipo", "Tipo", "Type"][self as usize].into()
+            }
+            "env_keys" => [
+                "环境变量",
+                "環境變數",
+                "Environment keys",
+                "環境変数",
+                "Variables de entorno",
+                "Variáveis de ambiente",
+                "Variables d’environnement",
+            ][self as usize]
+                .into(),
+            "secret_refs" => [
+                "密钥引用",
+                "密鑰參照",
+                "Secret references",
+                "秘密情報の参照",
+                "Referencias secretas",
+                "Referências secretas",
+                "Références secrètes",
+            ][self as usize]
+                .into(),
+            "shared_across_sessions" => [
+                "跨会话共享",
+                "跨工作階段共用",
+                "Share across sessions",
+                "会話間で共有",
+                "Compartir entre sesiones",
+                "Compartilhar entre sessões",
+                "Partager entre sessions",
+            ][self as usize]
+                .into(),
+            "endpoint_or_cmd" => [
+                "端点或命令",
+                "端點或命令",
+                "Endpoint or command",
+                "接続先またはコマンド",
+                "Destino o comando",
+                "Destino ou comando",
+                "Adresse ou commande",
+            ][self as usize]
+                .into(),
+            "timeout_ms" => [
+                "超时 (ms)",
+                "逾時 (ms)",
+                "Timeout (ms)",
+                "制限時間 (ms)",
+                "Espera (ms)",
+                "Espera (ms)",
+                "Délai (ms)",
+            ][self as usize]
+                .into(),
+            "hook_id" => {
+                ["钩子", "掛鉤", "Hook", "フック", "Hook", "Hook", "Hook"][self as usize].into()
+            }
+            "on_failure" => [
+                "失败处理",
+                "失敗處理",
+                "On failure",
+                "失敗時",
+                "En caso de error",
+                "Em caso de falha",
+                "En cas d’échec",
+            ][self as usize]
+                .into(),
+            "tool_matcher_glob" => [
+                "适用工具",
+                "適用工具",
+                "Matching tools",
+                "対象ツール",
+                "Herramientas",
+                "Ferramentas",
+                "Outils",
+            ][self as usize]
+                .into(),
+            "path_matcher_glob" => [
+                "适用路径",
+                "適用路徑",
+                "Matching paths",
+                "対象パス",
+                "Rutas",
+                "Caminhos",
+                "Chemins",
+            ][self as usize]
+                .into(),
+            "run_async" => [
+                "后台执行",
+                "背景執行",
+                "Run in background",
+                "バックグラウンド実行",
+                "Ejecutar en segundo plano",
+                "Executar em segundo plano",
+                "Exécuter en arrière-plan",
+            ][self as usize]
+                .into(),
+            "enabled" => [
+                "启用", "啟用", "Enabled", "有効", "Activado", "Ativado", "Activé",
+            ][self as usize]
+                .into(),
+            "event" => [
+                "触发条件",
+                "觸發條件",
+                "Trigger",
+                "トリガー",
+                "Activador",
+                "Acionador",
+                "Déclencheur",
+            ][self as usize]
+                .into(),
+            "native_execution_mode" => [
+                "本地引擎运行方式",
+                "本機引擎執行方式",
+                "Local engine mode",
+                "実行モード",
+                "Modo local",
+                "Modo local",
+                "Mode local",
+            ][self as usize]
+                .into(),
+            "default_autonomy_tier" => [
+                "默认自主权限",
+                "預設自主權限",
+                "Default permissions",
+                "既定の権限",
+                "Permisos iniciales",
+                "Permissões iniciais",
+                "Autorisations par défaut",
+            ][self as usize]
+                .into(),
+            "spend_guardrails" => [
+                "支出限制",
+                "支出限制",
+                "Spending limits",
+                "費用上限",
+                "Límites de gasto",
+                "Limites de gastos",
+                "Limites de dépenses",
+            ][self as usize]
+                .into(),
+            "daily_warn_micro_usd" => [
+                "每日支出提醒",
+                "每日支出提醒",
+                "Daily spending warning",
+                "1 日の支出警告",
+                "Aviso de gasto diario",
+                "Aviso de gasto diário",
+                "Alerte de dépenses journalières",
+            ][self as usize]
+                .into(),
+            "daily_hard_cap_micro_usd" => [
+                "每日支出上限",
+                "每日支出上限",
+                "Daily spending cap",
+                "1 日の支出上限",
+                "Límite de gasto diario",
+                "Limite de gastos diários",
+                "Plafond de dépenses journalier",
+            ][self as usize]
+                .into(),
+            "monthly_hard_cap_micro_usd" => [
+                "每月支出上限",
+                "每月支出上限",
+                "Monthly spending cap",
+                "月間支出上限",
+                "Límite de gasto mensual",
+                "Limite de gastos mensais",
+                "Plafond de dépenses mensuel",
+            ][self as usize]
+                .into(),
+            "max_tool_steps_per_turn" => [
+                "每回合工具步数上限",
+                "每回合工具步數上限",
+                "Tool step limit per turn",
+                "ターンごとのツール実行上限",
+                "Límite de pasos por turno",
+                "Limite de passos por turno",
+                "Limite d’étapes par tour",
+            ][self as usize]
+                .into(),
+            "group_loop_breaker_enabled" => [
+                "防止群聊循环",
+                "防止群聊循環",
+                "Prevent group loops",
+                "グループのループ防止",
+                "Evitar bucles de grupo",
+                "Evitar ciclos no grupo",
+                "Éviter les boucles de groupe",
+            ][self as usize]
+                .into(),
+            "require_hook_sha256_verification" => [
+                "校验钩子 SHA-256",
+                "驗證掛鉤 SHA-256",
+                "Verify hook SHA-256",
+                "フックの SHA-256 を確認",
+                "Verificar SHA-256 del hook",
+                "Verificar SHA-256 do hook",
+                "Vérifier le SHA-256 du hook",
+            ][self as usize]
+                .into(),
+            "anti_poisoning_guard_enabled" => [
+                "防止记忆污染",
+                "防止記憶污染",
+                "Protect memory",
+                "メモリ保護",
+                "Proteger memoria",
+                "Proteger memória",
+                "Protéger la mémoire",
+            ][self as usize]
+                .into(),
+            other => other.replace('_', " "),
+        }
+    }
     pub fn flag(self, value: bool) -> &'static str {
         if value { self.yes() } else { self.no() }
     }
 
     pub fn tool_label(self, tool_name: &str) -> &str {
-        match tool_name {
+        match tool_name.strip_prefix("mcp__ade__").unwrap_or(tool_name) {
             "native_write" => self.tool_native_write(),
-            "native_command" => self.tool_native_command(),
-            other => other,
+            "native_command" | "run_shell" => self.tool_native_command(),
+            "read_file" => [
+                "读取文件",
+                "讀取檔案",
+                "Read file",
+                "ファイルを読む",
+                "Leer archivo",
+                "Ler arquivo",
+                "Lire le fichier",
+            ][self as usize],
+            "list_dir" => [
+                "列出目录",
+                "列出目錄",
+                "List folder",
+                "フォルダ一覧",
+                "Listar carpeta",
+                "Listar pasta",
+                "Lister le dossier",
+            ][self as usize],
+            "find_files" => [
+                "查找文件",
+                "尋找檔案",
+                "Find files",
+                "ファイル検索",
+                "Buscar archivos",
+                "Buscar arquivos",
+                "Rechercher des fichiers",
+            ][self as usize],
+            "grep_files" => [
+                "搜索文件内容",
+                "搜尋檔案內容",
+                "Search file contents",
+                "内容を検索",
+                "Buscar en archivos",
+                "Pesquisar nos arquivos",
+                "Rechercher dans les fichiers",
+            ][self as usize],
+            "apply_patch" => [
+                "应用补丁",
+                "套用修補",
+                "Apply patch",
+                "パッチ適用",
+                "Aplicar parche",
+                "Aplicar patch",
+                "Appliquer le correctif",
+            ][self as usize],
+            "proc_start" | "hex_proc_start" => [
+                "启动进程",
+                "啟動程序",
+                "Start process",
+                "プロセス開始",
+                "Iniciar proceso",
+                "Iniciar processo",
+                "Démarrer le processus",
+            ][self as usize],
+            "proc_read_log" | "hex_proc_read_log" => [
+                "读取日志",
+                "讀取日誌",
+                "Read log",
+                "ログを読む",
+                "Leer registro",
+                "Ler registro",
+                "Lire le journal",
+            ][self as usize],
+            "proc_list_ports" | "hex_proc_list_ports" => [
+                "列出端口",
+                "列出連接埠",
+                "List ports",
+                "ポート一覧",
+                "Listar puertos",
+                "Listar portas",
+                "Lister les ports",
+            ][self as usize],
+            "proc_stop" | "hex_proc_stop" => [
+                "停止进程",
+                "停止程序",
+                "Stop process",
+                "プロセス停止",
+                "Detener proceso",
+                "Parar processo",
+                "Arrêter le processus",
+            ][self as usize],
+            "plan_update_step" | "hex_plan_update_step" => [
+                "更新计划步骤",
+                "更新計畫步驟",
+                "Update plan step",
+                "計画の手順を更新",
+                "Actualizar paso",
+                "Atualizar etapa",
+                "Mettre à jour l’étape",
+            ][self as usize],
+            "hex_browser_open" => [
+                "打开浏览器",
+                "開啟瀏覽器",
+                "Open browser",
+                "ブラウザを開く",
+                "Abrir navegador",
+                "Abrir navegador",
+                "Ouvrir le navigateur",
+            ][self as usize],
+            "hex_browser_navigate" => [
+                "访问网页",
+                "前往網頁",
+                "Visit page",
+                "ページを開く",
+                "Visitar página",
+                "Visitar página",
+                "Visiter la page",
+            ][self as usize],
+            "hex_browser_snapshot" => [
+                "截取网页",
+                "擷取網頁",
+                "Capture page",
+                "ページを撮影",
+                "Capturar página",
+                "Capturar página",
+                "Capturer la page",
+            ][self as usize],
+            "hex_browser_diagnostics" => [
+                "检查浏览器",
+                "檢查瀏覽器",
+                "Inspect browser",
+                "ブラウザ診断",
+                "Revisar navegador",
+                "Verificar navegador",
+                "Inspecter le navigateur",
+            ][self as usize],
+            "hex_browser_interact" => [
+                "操作网页",
+                "操作網頁",
+                "Interact with page",
+                "ページを操作",
+                "Interactuar con la página",
+                "Interagir com a página",
+                "Agir sur la page",
+            ][self as usize],
+            "mcp_invoke" => [
+                "调用 MCP 工具",
+                "呼叫 MCP 工具",
+                "Run MCP tool",
+                "MCPツールを実行",
+                "Ejecutar herramienta MCP",
+                "Executar ferramenta MCP",
+                "Exécuter l’outil MCP",
+            ][self as usize],
+            "tool_search" => [
+                "查找工具",
+                "尋找工具",
+                "Find tools",
+                "ツール検索",
+                "Buscar herramientas",
+                "Procurar ferramentas",
+                "Chercher des outils",
+            ][self as usize],
+            "group_list_members" => [
+                "查看群成员",
+                "查看群組成員",
+                "List members",
+                "メンバー一覧",
+                "Ver miembros",
+                "Listar membros",
+                "Lister les membres",
+            ][self as usize],
+            "group_list_tasks" => [
+                "查看群任务",
+                "查看群組任務",
+                "List tasks",
+                "タスク一覧",
+                "Ver tareas",
+                "Listar tarefas",
+                "Lister les tâches",
+            ][self as usize],
+            "group_create_task" => [
+                "创建群任务",
+                "建立群組任務",
+                "Create task",
+                "タスクを作成",
+                "Crear tarea",
+                "Criar tarefa",
+                "Créer une tâche",
+            ][self as usize],
+            "group_delegate_bot" => [
+                "分派任务",
+                "分派任務",
+                "Delegate task",
+                "タスクを割り当てる",
+                "Delegar tarea",
+                "Delegar tarefa",
+                "Déléguer une tâche",
+            ][self as usize],
+            "group_update_task" => [
+                "更新任务",
+                "更新任務",
+                "Update task",
+                "タスクを更新",
+                "Actualizar tarea",
+                "Atualizar tarefa",
+                "Modifier la tâche",
+            ][self as usize],
+            "hex_session_rotate" => [
+                "切换会话上下文",
+                "切換工作階段內容",
+                "Rotate session context",
+                "会話の文脈を更新",
+                "Renovar contexto",
+                "Renovar contexto",
+                "Renouveler le contexte",
+            ][self as usize],
+            "hex_session_policy_set" => [
+                "修改会话策略",
+                "修改工作階段原則",
+                "Change session policy",
+                "会話ポリシーを変更",
+                "Cambiar política",
+                "Alterar política",
+                "Changer la politique",
+            ][self as usize],
+            "ask_question" => [
+                "请求确认",
+                "請求確認",
+                "Ask a question",
+                "質問する",
+                "Preguntar",
+                "Perguntar",
+                "Poser une question",
+            ][self as usize],
+            "list_question_bubbles" => [
+                "查看待答问题",
+                "查看待答問題",
+                "List questions",
+                "質問一覧",
+                "Ver preguntas",
+                "Ver perguntas",
+                "Lister les questions",
+            ][self as usize],
+            "answer_question_bubble" => [
+                "回答问题",
+                "回答問題",
+                "Answer question",
+                "回答する",
+                "Responder pregunta",
+                "Responder pergunta",
+                "Répondre à la question",
+            ][self as usize],
+            _ => tool_name,
         }
     }
 
@@ -155,6 +708,9 @@ messages! {
     session_required => ["请先选择会话","請先選擇對話","Select a session first","先に会話を選択してください","Selecciona una sesión primero","Selecione uma sessão primeiro","Sélectionnez d’abord une session"];
     stage_failed => ["附件暂存失败","附件暫存失敗","Could not stage attachment","添付を準備できません","No se pudo preparar el adjunto","Não foi possível preparar o anexo","Préparation de la pièce jointe impossible"];
 
+    hook_action => ["允许执行以下钩子？请核对命令和生效范围。","允許執行以下掛鉤？請核對命令和範圍。","Allow these hooks to run? Check the commands and scope.","フックの実行を許可しますか？コマンドと範囲を確認してください。","¿Permitir estos hooks? Revisa los comandos y el alcance.","Permitir estes hooks? Confira os comandos e o escopo.","Autoriser ces hooks ? Vérifiez les commandes et leur portée."];
+    force_close => ["仍要强制关闭任务？阻塞项可能尚未解决。","仍要強制關閉任務？阻塞項可能尚未解決。","Force close this task? Blockers may remain unresolved.","タスクを強制終了しますか？未解決の問題が残る可能性があります。","¿Forzar el cierre de esta tarea? Puede haber bloqueos pendientes.","Forçar o encerramento da tarefa? Pode haver bloqueios pendentes.","Forcer la clôture de cette tâche ? Des obstacles peuvent subsister."];
+    global_scope => ["所有工作区","所有工作區","All workspaces","すべてのワークスペース","Todos los espacios","Todos os espaços","Tous les espaces"];
     tool_action => ["授权工具调用。请核对目标与授权期限。","授權工具呼叫。請核對目標與授權期限。","Allow tool use. Check the target and duration.","ツール利用の対象と期間を確認してください。","Autorizar herramienta. Revisa destino y duración.","Autorizar ferramenta. Confira destino e duração.","Autoriser l’outil. Vérifiez la cible et la durée."];
     tool_native_write => ["写入文件","寫入檔案","Write file","ファイル書き込み","Escribir archivo","Escrever arquivo","Écrire un fichier"];
     tool_native_command => ["执行命令","執行命令","Run command","コマンド実行","Ejecutar comando","Executar comando","Exécuter une commande"];
@@ -442,4 +998,48 @@ fn probe_names_the_charge_and_never_interprets_model_placeholders() -> Result<()
         assert_eq!(render(invalid, &[("model", &"m")]), Err(denied()));
     }
     Ok(())
+}
+
+#[test]
+fn locale_header_is_exact_and_labels_cover_seven_languages() {
+    for (tag, lang) in ["zh-CN", "zh-TW", "en", "ja", "es", "pt", "fr"]
+        .into_iter()
+        .zip(LANGUAGES)
+    {
+        assert_eq!(requested(Some(tag)), Some(lang));
+        for name in [
+            "read_file",
+            "list_dir",
+            "find_files",
+            "grep_files",
+            "apply_patch",
+            "proc_start",
+            "proc_read_log",
+            "proc_list_ports",
+            "proc_stop",
+            "plan_update_step",
+            "hex_browser_open",
+            "hex_browser_navigate",
+            "hex_browser_snapshot",
+            "hex_browser_diagnostics",
+            "hex_browser_interact",
+            "mcp_invoke",
+            "tool_search",
+            "group_list_members",
+            "group_list_tasks",
+            "group_create_task",
+            "group_delegate_bot",
+            "group_update_task",
+            "hex_session_rotate",
+            "hex_session_policy_set",
+            "ask_question",
+            "list_question_bubbles",
+            "answer_question_bubble",
+        ] {
+            assert_ne!(lang.tool_label(name), name);
+        }
+    }
+    for tag in [None, Some("zh"), Some("zh-CN\n"), Some("fr-FR")] {
+        assert_eq!(requested(tag), None);
+    }
 }

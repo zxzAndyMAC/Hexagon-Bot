@@ -155,8 +155,14 @@ fn evaluate_policy(
 ) -> Result<(AutonomyTier, SessionPermissionMode, CoreMode, Verdict, bool)> {
     let sid = active.session_id.clone();
     let bid = active.summary.bot_id.clone();
+    let tid = active.turn_id.clone();
     rt.store.db.call(move |db| {
         let bot = Bot::get(db, &bid)?;
+        if let Some(wave) = CoordinatorWaveState::find(db, &sid)?
+            && let Some(p) = wave.batch.iter().find(|p| p.turn.as_ref() == Some(&tid))
+        {
+            require(p.bot == bid && p.bot_rev == bot.soul.soul_rev)?;
+        }
         let mode = approval::effective_session_permission(db, &sid)?;
         let effective_mode = approval::from_core_mode(mode);
         let tier = match mode {
@@ -1094,8 +1100,7 @@ pub(crate) fn invoke_session_policy_set_tool(
         })
 }
 
-/// Dispatches the 2 non-workspace Direct HTTP session-control tools (`hex_session_rotate`,
-/// `hex_session_policy_set`) without requiring a workspace `work_root`.
+/// Internal control tools are scoped to a live turn, including unbound group chats.
 pub(super) fn dispatch_session_control_tool(
     rt: &Runtime,
     active: &Active,
@@ -1104,6 +1109,13 @@ pub(super) fn dispatch_session_control_tool(
     call: ToolCallIntent,
 ) -> Result<ToolCallExecution> {
     let outcome = match call.name.as_str() {
+        name if schema::GROUP_TOOLS.contains(&name) => {
+            use crate::mcp::ade_server::GroupCoordBinding;
+            GroupCoordBinding::capture(&rt.store, &active.session_id, &active.summary.bot_id)
+                .and_then(|b| b.filter(|b| b.turn == active.turn_id && b.attempt == active.summary.attempt_epoch).ok_or(Error::Denied))
+                .and_then(|b| b.call(&rt.store, name, call.args, Default::default()))
+                .map_err(|_| (-32003, "Group operation denied. Check task revision, membership, ownership and limits.".into()))
+        }
         TOOL_HEX_SESSION_ROTATE => invoke_session_rotate_tool(
             &rt.store,
             &active.session_id,
@@ -2277,7 +2289,7 @@ mod ade_p0_tools_tests {
         let store = crate::store::Store::open(dir.path())?;
 
         let sid = SessionId::new(uuid::Uuid::now_v7().to_string());
-        let ws = WorkspaceScopeId::new("dir-plan-l1");
+        let ws = WorkspaceScopeId::new(format!("dir-{}", "b".repeat(64)));
         let bot_id = BotId::new("bot-plan-l1");
         let backend_id = BackendId::new("bk-plan-l1");
         let plan_id = ProposedPlanId::new(uuid::Uuid::now_v7().to_string());

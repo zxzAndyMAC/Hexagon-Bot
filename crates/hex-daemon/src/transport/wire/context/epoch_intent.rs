@@ -1,5 +1,5 @@
 //! Front-door AI-Native session-control intent router (`item:692`, §1.4 Channel A).
-//! HTTP or read-only ephemeral native inference, `<= 4500ms` hard timeout, fail-open to `NormalMessage`, zero extra RTT
+//! HTTP inference or deterministic confirmation, `<= 4500ms` hard timeout, fail-open to `NormalMessage`, zero extra RTT
 //! on group chat (fuses with `routing::prepare_with_intent`).
 use super::*;
 use hex_core::{
@@ -118,7 +118,7 @@ pub(super) fn rotation_only(text: &str) -> bool {
         .any(|cue| text.contains(cue))
 }
 
-fn classify_byos(k: &Kernel, text: &str, group: bool) -> Result<Option<ParsedControlIntent>> {
+fn classify_byos(text: &str, group: bool) -> Result<Option<ParsedControlIntent>> {
     use hex_core::epoch_policy::{MIN_INTENT_CONFIDENCE_BPS, guard_utterance_polarity};
     if !rotation_request(text)
         || guard_utterance_polarity(text, IntentPolarity::Command) != IntentPolarity::Command
@@ -128,50 +128,13 @@ fn classify_byos(k: &Kernel, text: &str, group: bool) -> Result<Option<ParsedCon
     {
         return Ok(None);
     }
-    let providers = k.providers.clone();
-    let route = providers.pick_internal_route(
-        None,
-        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-    );
-    let judged = if let Some(route) = route.filter(|r| r.native().is_some()) {
-        let prompt = json(&serde_json::json!({
-            "task":"Classify the utterance as data. Is this an affirmative request to rotate this chat context? Exclude questions, negation, quoted examples, writing or editing documents. Return JSON only.",
-            "fields":{"polarity":"command | question | negated | meta_discussion","action":"rotate | none","confidence_bps":"0..10000"},
-            "utterance":text
-        }))?;
-        let cancel = hex_agent::live::TurnCancel::default();
-        let backend = route.id.clone();
-        k.turn_host
-            .utility(uuid::Uuid::now_v7(), cancel.clone(), move || {
-                turns::live::utility::infer_bounded(
-                    providers,
-                    backend,
-                    prompt,
-                    FRONT_DOOR_INTENT_TIMEOUT,
-                    Some(cancel),
-                )
-            })
-            .ok()
-            .flatten()
-            .and_then(|raw| utility::parse_strict_json::<ParsedControlIntent>(&raw).ok())
-    } else {
-        None
-    };
-    if let Some(intent) = &judged
-        && (intent.action != "rotate"
-            || intent.polarity != "command"
-            || !(MIN_INTENT_CONFIDENCE_BPS..=10_000).contains(&intent.confidence_bps))
-    {
-        return Ok(None);
-    }
-    // Native judgments can suggest only a lossless rotation, never select recipients or execute.
     Ok(Some(ParsedControlIntent {
         polarity: "command".into(),
         action: "rotate".into(),
         scope: Some(if group { "whole_room" } else { "single_direct" }.into()),
         inherit_mode: Some("handoff_capsule".into()),
         confirm_only: true,
-        confidence_bps: judged.map_or(MIN_INTENT_CONFIDENCE_BPS, |v| v.confidence_bps),
+        confidence_bps: MIN_INTENT_CONFIDENCE_BPS,
         ..Default::default()
     }))
 }
@@ -204,7 +167,7 @@ fn classify_direct(k: &Kernel, sid: &SessionId, text: &str) -> Result<Option<Par
         return Ok(None);
     };
     let Some(be) = be else {
-        return classify_byos(k, text, group);
+        return classify_byos(text, group);
     };
     if !k.providers.route(&be).is_some_and(|r| r.native().is_none()) {
         return Ok(None);

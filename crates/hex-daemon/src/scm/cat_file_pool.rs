@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_WORKERS_PER_REPO: usize = 2;
-pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30);
 pub const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CAT_FILE_BLOB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_LINE_BYTES: usize = 1024;
@@ -150,6 +150,7 @@ impl RepoSlot {
 type BucketMap = HashMap<PathBuf, Arc<Mutex<RepoSlot>>>;
 
 pub struct CatFileBatchPool {
+    pub(crate) activity: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     buckets: Mutex<BucketMap>,
     idle_ttl: Duration,
     batch_timeout: Duration,
@@ -167,6 +168,7 @@ impl CatFileBatchPool {
     #[must_use]
     pub fn with_limits(idle_ttl: Duration, batch_timeout: Duration) -> Self {
         Self {
+            activity: Default::default(),
             buckets: Mutex::default(),
             idle_ttl,
             batch_timeout,
@@ -265,6 +267,9 @@ impl CatFileBatchPool {
         match f(&mut w) {
             Ok(v) => {
                 w.last_used = Instant::now();
+                if let Some(notify) = self.activity.get() {
+                    notify();
+                }
                 *slot = Some(w);
                 Ok(v)
             }
@@ -286,6 +291,7 @@ impl CatFileBatchPool {
             g.active() > 0
         });
         if total > 0 {
+            map.shrink_to_fit();
             self.reap_count.fetch_add(total as u64, Ordering::Relaxed);
         }
         total

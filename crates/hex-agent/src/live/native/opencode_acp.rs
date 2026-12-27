@@ -21,6 +21,7 @@ pub struct OpenCodeAuthChallenge {
 }
 
 pub(super) struct PersistentOpenCode {
+    pub(super) image: bool,
     wire: Acp,
     used: HashMap<String, bool>, // true only between approval and the first terminal update
     prompt: Value,
@@ -175,7 +176,9 @@ impl<H: NativeHost> Run<'_, H> {
         augment_initialize_for_opencode(&mut init)?;
         self.send(init).await?;
         let mut h = crate::harness::Harness::default();
-        let (_, n1) = wire.receive(&self.oc_reply(1).await?, "", &mut h, self.guard())?;
+        let init = self.oc_reply(1).await?;
+        let image = init["result"]["agentCapabilities"]["promptCapabilities"]["image"] == true;
+        let (_, n1) = wire.receive(&init, "", &mut h, self.guard())?;
         let mut open = rpc_val(n1.ok_or(Denied)?)?;
         let cwd = open["params"]["cwd"].as_str().ok_or(Denied)?;
         if Path::new(cwd).canonicalize().map_err(|_| Stale)? != self.binding().root {
@@ -217,6 +220,7 @@ impl<H: NativeHost> Run<'_, H> {
         let prompt = rpc_val(n2.ok_or(Denied)?)?;
         let (used, resumed) = (HashMap::new(), resume.is_some());
         Ok(PersistentOpenCode {
+            image,
             wire,
             used,
             prompt,
@@ -296,6 +300,11 @@ impl<H: NativeHost> Run<'_, H> {
             _ => turn.prompt.clone(),
         };
         prompt["params"]["prompt"][0]["text"] = json!(text);
+        turn.append_images(
+            &mut prompt["params"]["prompt"],
+            self.binding().protocol,
+            st.image,
+        )?;
         self.send(prompt).await?;
         let (mut h, mut rej, mut done) = (crate::harness::Harness::default(), false, 0u32);
         let rej_msg = Value::String("Requested action was rejected.".into());

@@ -12,6 +12,7 @@ use std::{
 
 type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Writer {
+    activity: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
     path: PathBuf,
     queue: Option<mpsc::SyncSender<Job>>,
     handle: Option<thread::JoinHandle<()>>,
@@ -61,7 +62,7 @@ impl Actor {
             return Err(Error::Invalid);
         }
         db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
+            "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-512; PRAGMA mmap_size=0; PRAGMA temp_store=FILE;",
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected = i32::from_be_bytes(identity);
@@ -99,6 +100,7 @@ impl Actor {
                 }
             })?;
         Ok(Self(Arc::new(Writer {
+            activity: Default::default(),
             path: resolved,
             queue: Some(queue),
             handle: Some(handle),
@@ -107,6 +109,9 @@ impl Actor {
             reclaim_pending,
             _lease: lease,
         })))
+    }
+    pub(crate) fn on_activity(&self, notify: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.0.activity.set(notify);
     }
     pub fn incremental_vacuum_enabled(&self) -> bool {
         self.0.incremental_vacuum_enabled.load(Ordering::Acquire)
@@ -135,6 +140,11 @@ impl Actor {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        if let Some(notify) = self.0.activity.get()
+            && matches!(thread::current().name(), None | Some("live-turn"))
+        {
+            notify();
+        }
         let (tx, rx) = mpsc::sync_channel(1);
         self.0.pending_jobs.fetch_add(1, Ordering::AcqRel);
         let counter = Arc::clone(&self.0.pending_jobs);

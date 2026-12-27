@@ -168,6 +168,15 @@ impl WorkspaceSet {
     }
 
     pub fn native_roots(&self, db: &Connection, plan_only: bool) -> Result<NativeRoots> {
+        self.native_roots_for(db, plan_only, hex_agent::live::NativeProtocol::ClaudeStream)
+    }
+
+    pub fn native_roots_for(
+        &self,
+        db: &Connection,
+        plan_only: bool,
+        protocol: hex_agent::live::NativeProtocol,
+    ) -> Result<NativeRoots> {
         let p = self.primary.open(db)?;
         let roots = self
             .linked
@@ -188,7 +197,7 @@ impl WorkspaceSet {
         };
         for (grant, root) in self.linked.iter().zip(roots) {
             launch.add_dir_args.extend([
-                "--add-dir".into(),
+                protocol.directory_flag().into(),
                 root.path.to_str().ok_or(Error::Invalid)?.into(),
             ]);
             if plan_only || grant.read_only {

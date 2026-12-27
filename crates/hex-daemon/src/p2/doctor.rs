@@ -27,21 +27,23 @@ pub fn report(
     obs: &Observations,
     redactor: &SecretRedactor,
 ) -> [DoctorCheck; 6] {
+    let ready = probe.is_some_and(|p| {
+        matches!(p.protocol, Protocol::Cli | Protocol::Acp)
+            && matches!(
+                p.auth,
+                Auth::Authenticated | Auth::Configured | Auth::NotRequired
+            )
+    });
+    aggregate(ready, obs, redactor)
+}
+
+pub fn aggregate(ready: bool, obs: &Observations, redactor: &SecretRedactor) -> [DoctorCheck; 6] {
     use DoctorDomain::*;
     DoctorDomain::ALL.map(|domain| {
         let (ok, detail) = match domain {
             RuntimeAndSandbox => (obs.runtime_ready, "The app needs to restart."),
             GitSshAuth => (obs.git_signed_in, "Sign in to sync changes."),
-            CliAcpEngines => (
-                probe.is_some_and(|p| {
-                    matches!(p.protocol, Protocol::Cli | Protocol::Acp)
-                        && matches!(
-                            p.auth,
-                            Auth::Authenticated | Auth::Configured | Auth::NotRequired
-                        )
-                }),
-                "Check the installed coding tool and sign in.",
-            ),
+            CliAcpEngines => (ready, "Check the installed coding tool and sign in."),
             KeychainAndSecrets => (obs.secrets_unlocked, "Unlock saved passwords."),
             DiskAndBuildCache => (
                 obs.free_bytes >= hex_core::MIN_COW_FREE_BYTES,

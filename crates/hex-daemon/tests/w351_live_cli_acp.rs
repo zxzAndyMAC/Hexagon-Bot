@@ -485,8 +485,8 @@ fn install_mock_clis(home: &Path, signed_in: bool) -> Test {
     let gem_dir = home.join(".gemini");
     fs::create_dir_all(&gem_dir)?;
     fs::write(
-        gem_dir.join("oauth_creds.json"),
-        r#"{"access_token":"tok","expiry_date":4102444800000}"#,
+        gem_dir.join("settings.json"),
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
     )?;
     let oc_dir = home.join(".opencode/bin");
     fs::create_dir_all(&oc_dir)?;
@@ -517,7 +517,7 @@ fn install_mock_clis(home: &Path, signed_in: bool) -> Test {
 }
 
 // Groups 3 & 4: Dynamic Binding::Native sync, Providers::commit preservation,
-// opencode exclusion, default-vs-evidence enforcement, and Kernel::guide boundary.
+// OpenCode foreground support, default-vs-evidence enforcement, and Kernel::guide boundary.
 #[test]
 fn w351_dynamic_native_sync_commit_preservation_and_guide_boundary() -> Test {
     let _probe_guard = PROBE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -555,8 +555,17 @@ fn w351_dynamic_native_sync_commit_preservation_and_guide_boundary() -> Test {
         .find(|b| b.display_name == "opencode")
         .ok_or("opencode missing")?;
     assert_eq!(opencode.orthogonal.auth, AuthState::Authenticated);
-    assert!(opencode.available_models.is_empty());
-    assert!(!opencode.capabilities.streaming);
+    assert_eq!(
+        opencode.orthogonal.protocol,
+        hex_protocol::ProtocolState::Acp
+    );
+    assert_eq!(
+        opencode.dispatch_readiness,
+        Some(hex_protocol::BackendDispatchReadiness::ReadyDirect)
+    );
+    assert_eq!(opencode.ui_status.primary, BackendUiPrimaryState::Ready);
+    assert_eq!(opencode.available_models, ["default"]);
+    assert!(opencode.capabilities.streaming);
 
     let codex_id = backends
         .iter()
@@ -883,15 +892,20 @@ fn w351_probe_guardrails_reap_cap_redaction_cache_and_parsers() -> Test {
     fs::create_dir_all(&gdir)?;
     assert_eq!(probe::inspect_gemini_auth(&home, 1_000), Auth::SignedOut);
     fs::write(gdir.join("oauth_creds.json"), r#"{"expiry_date":2000}"#)?;
-    assert_eq!(
-        probe::inspect_gemini_auth(&home, 1_000),
-        Auth::Authenticated
-    );
-    assert_eq!(probe::inspect_gemini_auth(&home, 3_000), Auth::Expired);
-    fs::remove_file(gdir.join("oauth_creds.json"))?;
     fs::write(
         gdir.join("google_accounts.json"),
         r#"{"active":"user@example.invalid"}"#,
+    )?;
+    let settings = gdir.join("settings.json");
+    fs::write(
+        &settings,
+        r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
+    )?;
+    assert_eq!(probe::inspect_gemini_auth(&home, 1_000), Auth::SignedOut);
+    assert_eq!(probe::inspect_gemini_auth(&home, 3_000), Auth::SignedOut);
+    fs::write(
+        &settings,
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
     )?;
     assert_eq!(
         probe::inspect_gemini_auth(&home, 1_000),
@@ -1095,8 +1109,8 @@ fn w351_r2_p0_1_dynamic_native_model_selection_and_verified_cli_args() -> Test {
     let gem_dir = home.join(".gemini");
     fs::create_dir_all(&gem_dir)?;
     fs::write(
-        gem_dir.join("oauth_creds.json"),
-        r#"{"access_token":"tok","expiry_date":4102444800000}"#,
+        gem_dir.join("settings.json"),
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
     )?;
     for script in [bin.join("claude"), bin.join("gemini")] {
         let _ = Command::new(script)

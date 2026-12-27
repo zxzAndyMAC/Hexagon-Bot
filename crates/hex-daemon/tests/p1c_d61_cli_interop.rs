@@ -2,7 +2,7 @@
 //! - Tier 0 declarative CLI Manifest CRUD & `validate_cli_manifest` redlines
 //! - 5-state single-writer lease lifecycle & `Conflict` enforcement (no dual-write!)
 //! - All 3 `waitpid`-confirmed exit reconciliation paths:
-//!   - Path 1: 0 new turns -> `probe::invalidate_cache()` + 0 chat timeline clutter
+//!   - Path 1: 0 new turns -> `probe::invalidate_cache()` + one receipt for a non-empty tail
 //!   - Path 2a: Built-in native CLI (`claude`) new JSONL turn via `hex-telemetry/local` cursor ->
 //!     immutable `canonical_events` (`cli_interop_delta`) + `wire_timeline` card + `synced_through_seq`
 //!   - Path 2b: Tier 0 CLI with `> 4 KiB` ANSI + secret canary PTY output + `git diff --stat` ->
@@ -483,7 +483,7 @@ exit 0
     };
     assert_eq!(freed_lease.state, CliInteropLeaseState::StructuredActive);
 
-    // === Path 1: 0 new turns (/login only) -> invalidates probe cache, 0 timeline clutter ===
+    // === Path 1: 0 new turns (/login only) -> invalidates probe cache, one receipt for a non-empty tail ===
     let before_epoch = probe::cache_epoch();
     let A::CliPtySwitched { lease: l1 } = daemon.command(C::SwitchToCliPty {
         session_id: sid.clone(),
@@ -521,12 +521,18 @@ exit 0
     else {
         return Err("expected SessionLoaded (path 1)".into());
     };
-    assert!(
-        !snap1
-            .entries
+    let deltas = |entries: &[hex_protocol::TimelineEntry]| {
+        entries
             .iter()
-            .any(|e| matches!(e.kind, TimelineEntryKind::CliInteropDelta { .. })),
-        "Path 1 must not pollute timeline"
+            .filter_map(|e| match &e.kind {
+                TimelineEntryKind::CliInteropDelta { lease_id, .. } => Some(lease_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        deltas(&snap1.entries),
+        [freed_lease.lease_id.clone(), l1_done.lease_id.clone()]
     );
 
     // === Path 2a: Built-in native CLI new turn via hex-telemetry/local cursor ===
@@ -578,7 +584,11 @@ exit 0
         [],
         |r| r.get(0),
     )?;
-    assert_eq!(ev_count, 1);
+    assert_eq!(ev_count, 3);
+    assert_eq!(
+        deltas(&snap2a.entries),
+        [freed_lease.lease_id, l1_done.lease_id, s2a.lease_id]
+    );
     let synced_seq: i64 = db.query_row(
         "SELECT max(synced_through_seq) FROM backend_bindings",
         [],
@@ -632,7 +642,7 @@ exit 0
         st.query_map([], |r| r.get(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?
     };
-    assert_eq!(ev_bodies.len(), 2);
+    assert_eq!(ev_bodies.len(), 4);
     assert!(ev_bodies.iter().all(|b| !b.contains(secret)));
 
     // === Path 3: Claude Code rules drift (`CLAUDE.md`) -> explicit ContextEpoch suggestion ===

@@ -62,14 +62,15 @@ pub(in crate::transport::wire) fn valid_question(input: &Value) -> bool {
 }
 
 pub fn is_session_control_tool(name: &str) -> bool {
-    matches!(
-        name,
-        TOOL_HEX_SESSION_ROTATE
-            | TOOL_HEX_SESSION_POLICY_SET
-            | TOOL_ASK_QUESTION
-            | ANSWER_BUBBLE
-            | LIST_BUBBLES
-    )
+    GROUP_TOOLS.contains(&name)
+        || matches!(
+            name,
+            TOOL_HEX_SESSION_ROTATE
+                | TOOL_HEX_SESSION_POLICY_SET
+                | TOOL_ASK_QUESTION
+                | ANSWER_BUBBLE
+                | LIST_BUBBLES
+        )
 }
 
 pub fn collaboration_tools(bound: bool) -> Vec<ToolDefinition> {
@@ -442,4 +443,56 @@ pub(in crate::transport::wire) fn matches_schema(schema: &Value, value: &Value) 
             .is_some_and(|a| a.iter().all(|v| matches_schema(rule, v))),
         _ => false,
     })
+}
+
+pub(in crate::transport::wire) const GROUP_TOOLS: [&str; 5] = [
+    "group_list_members",
+    "group_list_tasks",
+    "group_create_task",
+    "group_delegate_bot",
+    "group_update_task",
+];
+
+pub(in crate::transport::wire) fn group_tools() -> Vec<ToolDefinition> {
+    let s = json!({"type":"string"});
+    let paths = json!({"type":"array","items":s});
+    let rev = json!({"type":"integer"});
+    let priority = json!({"type":"string","enum":["low","medium","high"]});
+    let spec = [
+        (
+            "Read active members and their permissions",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "Read the latest 32 tasks for this session",
+            json!({}),
+            json!([]),
+        ),
+        (
+            "Lead only. Create and dispatch to owner by default. Include an instruction.",
+            json!({
+                "title":s,"done_means":s,"priority":priority,"owner_bot_id":s,"delegate":{"type":"boolean"},"instruction":s,"linked_rel_paths":paths
+            }),
+            json!(["title"]),
+        ),
+        (
+            "Lead only. Assign an existing task for work or verification.",
+            json!({
+                "task_id":s,"target_bot_id":s,"instruction":s,"rev":rev
+            }),
+            json!(["task_id", "target_bot_id", "instruction"]),
+        ),
+        (
+            "Update a task at the current revision or append a comment. Only the lead may change owners.",
+            json!({
+                "task_id":s,"rev":rev,"comment":s,"title":s,"done_means":s,"priority":priority,
+                "owner_bot_id":s,"linked_rel_paths":paths,"status":{"type":"string","enum":["planned","in_progress","waiting","needs_you","done","cancelled"]}
+            }),
+            json!(["task_id", "rev"]),
+        ),
+    ];
+    GROUP_TOOLS.into_iter().zip(spec).map(|(name,(description,properties,required))|ToolDefinition{
+        name:name.into(),schema:json!({"type":"object","description":description,"properties":properties,"required":required,"additionalProperties":false})
+    }).collect()
 }

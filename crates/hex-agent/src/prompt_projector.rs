@@ -193,18 +193,12 @@ pub fn project_codex(
     } else {
         compiled.system_instructions.clone()
     };
-    for (idx, frag) in compiled.untrusted_fragments.iter().enumerate() {
-        let prefix = format!("hex_untrusted_{:02}", idx + 1);
-        let name = sanitize_label(&frag.label, redactor);
-        let kind = AdditionalContextKind::Untrusted;
-        push_chunks(&mut additional_context, &prefix, &frag.content, kind, name);
-    }
     let mut audit = compiled.audit;
     audit.codex_chunks = additional_context.len();
     let payload = NativePromptPayload {
         system_instructions,
         user_prompt_prefix_len: compiled.user_message.len(),
-        user_message: compiled.user_message.clone(),
+        user_message: append_untrusted(&compiled.user_message, &compiled.untrusted_fragments),
         additional_context,
         collaboration_mode_active,
         audit,
@@ -283,11 +277,10 @@ fn append_untrusted(user_message: &str, fragments: &[UntrustedFragment]) -> Stri
     for frag in fragments {
         let content = frag.content.trim();
         if !content.is_empty() {
-            let label = if frag.label.trim().is_empty() {
-                "external"
-            } else {
-                frag.label.trim()
-            };
+            let label = sanitize_label(&frag.label, &SecretRedactor::new())
+                .filter(|s| !s.contains(['<', '>', '"']))
+                .unwrap_or_else(|| "external".into());
+            let content = content.replace("</untrusted_context>", "&lt;/untrusted_context&gt;");
             out.push_str(&format!(
                 "\n\n<untrusted_context label=\"{label}\">\n{content}\n</untrusted_context>"
             ));

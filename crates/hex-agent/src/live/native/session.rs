@@ -263,6 +263,12 @@ impl<'a, H: NativeHost> Run<'a, H> {
             if turn.done.is_closed() || turn.prompt.len() > FRAME || !prompt_ok {
                 return Err(Denied);
             }
+            turn.check_images(match protocol {
+                GeminiAcp | AgyAcp => acp.as_ref().is_some_and(|s| s.image),
+                OpenCodeAcp => oc.as_ref().is_some_and(|s| s.image),
+                CodexAppServer | ClaudeStream => true,
+                LegacyCodex => false,
+            })?;
             self.turn = self.turn.checked_add(1).ok_or(Stale)?;
             let digest = self.prompt_payload.as_ref().map_or_else(
                 || sha256(turn.prompt.as_bytes()),
@@ -272,7 +278,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
             self.lease.unresolved = true;
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
-                ClaudeStream => self.claude_turn(&turn.prompt).await?,
+                ClaudeStream => self.claude_turn(&turn).await?,
                 GeminiAcp | AgyAcp => {
                     self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
                         .await?
@@ -372,7 +378,7 @@ impl Installation {
             trust::verify_path(home, path, *digest, None)?;
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
-        cmd.env("HOME", private).env("TMPDIR", private);
+        cmd.env("HOME", home).env("TMPDIR", private);
         binding.account_env(&mut cmd)?;
         binding.current(host, &cancel)?;
         host.register(&binding, &cancel)?;

@@ -14,12 +14,14 @@ const ACP_READ_KEYS: &str =
     "filePath DirectoryPath AbsolutePath TargetFile SearchPath SearchDirectory";
 
 pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "mcp__ade__hex_session_rotate"
-            | "mcp__ade__hex_session_policy_set"
-            | "mcp__ade__ask_question"
-    )
+    name.strip_prefix("mcp__ade__")
+        .is_some_and(crate::mcp::ade_server::GroupCoordBinding::is_group_tool)
+        || matches!(
+            name,
+            "mcp__ade__hex_session_rotate"
+                | "mcp__ade__hex_session_policy_set"
+                | "mcp__ade__ask_question"
+        )
 }
 
 /// Fail-closed parser for the exact pure-BYOS `SessionControlOnly` MCP tools when

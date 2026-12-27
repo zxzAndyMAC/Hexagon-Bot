@@ -745,6 +745,9 @@ fn unicode_history_compacts_before_exceeding_host_bytes_even_with_tokens_left() 
     let mut c = d.client()?;
     let id = live::configure(&mut c, &[route])?;
     let mut events = d.client()?;
+    // The default host window is now 96 KiB. Trigger compaction at 90% of
+    // a session budget that still fits two uncompressed turns and the tools.
+    review::set_budget(&mut c, &id, 13_600)?;
     events.sub("long", timeline(&id), None)?;
     let mut seq = 1;
     for n in 0..8 {
@@ -752,9 +755,11 @@ fn unicode_history_compacts_before_exceeding_host_bytes_even_with_tokens_left() 
         c.chat(&id, &text)?;
         let (mut io, body) = live::accept_body(&listener)?;
         assert!(body.contains(&text));
-        if n == 7 {
-            assert!(body.contains("第0项") && body.len() < 32 * 1024);
-        }
+        assert!(
+            body.contains("第0项") && body.len() < 32 * 1024,
+            "turn {n}, {} bytes",
+            body.len()
+        );
         live::headers(&mut io)?;
         live::delta(&mut io, json!({"content":"已核对"}))?;
         live::done(&mut io)?;

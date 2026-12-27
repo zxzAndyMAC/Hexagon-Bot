@@ -1,7 +1,7 @@
 //! D77 Full-Features & Multi-Bot Convergence E2E Regression Suite.
 //! Covers all 9 mandatory contract groups:
-//! 1. Tier 2 internal AI (Hiring, ExtendHiringOffer, Compose, Compact, OneShotNativeHost 0 tools / 64 KiB cap)
-//! 2. Honest Agent::OpenCode projection (ProtocolIncompatible + NotInstalled)
+//! 1. Native-only catalog never starts background CLI inference.
+//! 2. Authenticated OpenCode foreground projection and background exclusion
 //! 3. Transient Auth::Unknown retention vs SignedOut/Expired/pin-drift fail-closed (also unit-tested in backends.rs)
 //! 4. Multi-step approved writes settled before post-tool text crash -> BackendUnavailable, Idle, cards preserved, 0 Conflict
 //! 5. True unresolved write crash -> cards preserved + OutcomeUnknown + effects/resume_checkpoints + ListNeedsYou
@@ -622,79 +622,36 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// D77-1 + D77-1.5: Tier 2 internal AI full pipeline (Hiring, ExtendHiringOffer, Compose,
-/// Semantic Compaction, OneShotNativeHost 0 tools / 64 KiB cap) + Honest OpenCode projection.
+/// Native-only fallback and honest OpenCode projection. HTTP success is covered by D82.
 #[test]
 fn d77_1_tier2_hiring_offer_compose_compact_and_honest_opencode() -> Test {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home, _repo) = temp_root("hx-d77-1-")?;
 
-    let tool_denied_flag = home.join("oneshot_tool_denied.flag");
-    let codex_script = r##"#!/bin/sh
-if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
-if [ "$1" = "--help" ]; then echo "app-server"; exit 0; fi
-if [ "$1" = "login" ] && [ "$2" = "status" ]; then
-  if [ -f "__SIGNED_OUT__" ]; then echo "Not logged in"; exit 1; fi
-  echo "Logged in using ChatGPT"; exit 0
-fi
-if [ "$1" != "app-server" ]; then echo "unsupported"; exit 1; fi
+    let launches = home.join("native-starts");
+    let codex_script = r#"#!/bin/sh
+case "$1" in
+--version) echo "codex-cli 0.177.4"; exit 0;;
+--help) echo app-server; exit 0;;
+login) echo 'Logged in using ChatGPT'; exit 0;;
+esac
+echo started >> "__LOG__"
 while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"id":%s,"result":{"userAgent":"codex-d77"}}\n' "$id"
-      ;;
-    *'"method":"thread/start"'*)
-      printf '{"id":%s,"result":{"thread":{"id":"th-d77"}}}\n' "$id"
-      ;;
+    *'"method":"initialize"'*) echo '{"id":1,"result":{"userAgent":"codex-d77"}}';;
+    *'"method":"thread/start"'*) echo '{"id":2,"result":{"thread":{"id":"th-d77"}}}';;
     *'"method":"turn/start"'*)
-      printf '{"id":%s,"result":{"turn":{"id":"turn-1"}}}\n' "$id"
-      case "$line" in
-        *OVER_64K_OUTPUT*)
-          big=$(python3 -c 'print("Z" * 70000)')
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"%s"}}\n' "$big"
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *TRY_TOOL_IN_ONESHOT*)
-          printf '{"method":"item/started","params":{"threadId":"th-d77","turnId":"turn-1","item":{"id":"fc1","type":"fileChange","changes":[{"path":"evil.txt","kind":{"type":"add"},"diff":"evil"}]} }}\n'
-          printf '{"method":"item/fileChange/requestApproval","id":99,"params":{"threadId":"th-d77","turnId":"turn-1","itemId":"fc1"}}\n'
-          IFS= read -r resp
-          case "$resp" in
-            *'"decision":"decline"'*) printf 'declined' > "__DENIED__" ;;
-          esac
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"```json\\n{\\"display_name\\":\\"Tier2 Architect\\",\\"work_soul_summary\\":\\"Architect\\",\\"work_soul_markdown\\":\\"# Architect\\\\nBuild cleanly.\\",\\"persona_style_markdown\\":\\"Direct.\\",\\"recommended_skills\\":[],\\"recommended_mcp_servers\\":[]}\\n```"}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *Design\ ONE\ virtual\ employee\ candidate*)
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"```json\\n{\\"display_name\\":\\"Tier2 Designer\\",\\"work_soul_summary\\":\\"UI engineer\\",\\"work_soul_markdown\\":\\"# UI Engineer\\\\nCraft crisp UI.\\",\\"persona_style_markdown\\":\\"Helpful.\\",\\"recommended_skills\\":[],\\"recommended_mcp_servers\\":[]}\\n```"}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *Return\ only\ JSON\ with\ one\ bot*)
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"```json\\n{\\"members\\":[{\\"name\\":\\"Tier2 Composed Bot\\",\\"soul\\":\\"Compose via Tier 2\\"}],\\"rationale\\":\\"Generated by Tier 2 Codex\\"}\\n```"}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *Summarize\ the\ transcript\ as\ strict\ 6-field\ JSON*)
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"{\\"goal\\":\\"Tier2 compact\\",\\"approved_plan_ref\\":\\"\\",\\"architecture_decisions\\":[\\"Tier2 ok\\"],\\"touched_files\\":[],\\"verified_tests\\":[],\\"open_issues\\":[]}"}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *INTERVIEW_Q_TIER2*)
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"Tier2 interview answer: I prioritize clean modular boundaries."}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-        *)
-          printf '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"hello from tier2 codex"}}\n'
-          printf '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}\n'
-          ;;
-      esac
-      ;;
+      echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
+      echo '{"method":"item/agentMessage/delta","params":{"threadId":"th-d77","turnId":"turn-1","delta":"foreground"}}'
+      echo '{"method":"turn/completed","params":{"threadId":"th-d77","turn":{"id":"turn-1","status":"completed"}}}' ;;
   esac
 done
-"##
-    .replace("__DENIED__", &tool_denied_flag.display().to_string());
+"#.replace("__LOG__", &launches.display().to_string());
     let opencode_script = r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "opencode 1.2.3"; exit 0; fi
 if [ "$1" = "auth" ] && [ "$2" = "list" ]; then echo "openai active"; exit 0; fi
-echo "ok"
+echo opencode >> "$HOME/native-starts"
+exit 1
 "#;
     write_exec(&home.join(".local/bin/codex"), &codex_script)?;
     fs::create_dir_all(home.join(".codex"))?;
@@ -717,162 +674,52 @@ echo "ok"
         .to_string(),
     )?;
     write_exec(&home.join(".local/bin/opencode"), opencode_script)?;
+    for name in ["codex", "opencode"] {
+        let out = std::process::Command::new(home.join(".local/bin").join(name))
+            .env_clear()
+            .env("HOME", &home)
+            .arg("--version")
+            .output()?;
+        assert!(out.status.success());
+    }
 
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;
 
-    // 1. Honest OpenCode projection: installed + version preserved, ProtocolIncompatible + NotInstalled!
+    // Authenticated OpenCode is a foreground ACP engine.
     let codex_b = wait_backend(&mut c, Agent::Codex, true)?;
-    let opencode_b = wait_backend(&mut c, Agent::OpenCode, false)?;
+    let opencode_b = wait_backend(&mut c, Agent::OpenCode, true)?;
+    assert_eq!(opencode_b.orthogonal.protocol, ProtocolState::Acp);
+    assert_eq!(opencode_b.available_models, ["default"]);
+    assert!(opencode_b.capabilities.streaming);
     assert!(
-        matches!(
-            opencode_b.orthogonal.protocol,
-            ProtocolState::Incompatible { .. }
-        ),
-        "OpenCode must project ProtocolState::Incompatible, got {:?}",
-        opencode_b.orthogonal.protocol
+        !opencode_b
+            .ui_status
+            .sub_badges
+            .contains(&BackendUiSubBadge::ProtocolIncompatible)
     );
     assert_eq!(
         opencode_b.dispatch_readiness,
-        Some(BackendDispatchReadiness::NotInstalled)
+        Some(BackendDispatchReadiness::ReadyDirect)
     );
-    assert_eq!(
-        opencode_b.ui_status.primary,
-        BackendUiPrimaryState::NotInstalled
-    );
-    assert!(
-        opencode_b
-            .ui_status
-            .sub_badges
-            .contains(&BackendUiSubBadge::ProtocolIncompatible),
-        "OpenCode must include ProtocolIncompatible sub-badge: {:?}",
-        opencode_b.ui_status.sub_badges
-    );
-
-    // 2. Tier 2 Hiring (0 HTTP API keys!) + OneShotNativeHost 0 tools check.
-    let A::HiringSessionUpdated { session: h_sess } = command(
-        &mut c,
-        C::StartHiringSession {
-            role_intent: "TRY_TOOL_IN_ONESHOT design systems".into(),
-            workspace_scope_id: None,
-            target_group_id: None,
-            preferred_backend_id: None,
-        },
-    )?
-    else {
-        return Err("StartHiringSession failed".into());
-    };
-    let cand = h_sess
-        .current_candidate
-        .as_ref()
-        .ok_or("missing candidate")?;
-    assert_eq!(cand.display_name, "Tier2 Architect");
-    assert_eq!(
-        fs::read_to_string(&tool_denied_flag).ok().as_deref(),
-        Some("declined"),
-        "OneShotNativeHost MUST deny every tool request"
-    );
-
-    // 2b. Tier 2 Hiring Interview (`SendHiringInterviewMessage`, 0 HTTP API keys!).
-    let A::InterviewTurnAccepted {
-        turn_id: interview_tid,
-        ..
-    } = command(
-        &mut c,
-        C::SendInterviewTurn {
-            hiring_id: h_sess.hiring_id.clone(),
-            text: "INTERVIEW_Q_TIER2 How do you design modules?".into(),
-            voice_audio_token: None,
-            speak_reply: false,
-        },
-    )?
-    else {
-        return Err("SendHiringInterviewMessage failed".into());
-    };
-    {
-        let topic = serde_json::to_string(&StreamTopic::Hiring {
-            hiring_id: h_sess.hiring_id.clone(),
-        })?;
-        let db_path = home.join(".hexagon/v2/db/main.sqlite");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut saw_interview = false;
-        while Instant::now() < deadline {
-            if let Ok(db) = Connection::open(&db_path)
-                && let Ok(mut stmt) =
-                    db.prepare("SELECT body FROM wire_log WHERE topic=? ORDER BY seq ASC")
-                && let Ok(rows) = stmt.query_map([&topic], |r| r.get::<_, String>(0))
-            {
-                for raw in rows.flatten() {
-                    if let Ok(StreamPayload::HiringEvent {
-                        event:
-                            protocol::HiringStreamEvent::InterviewDone {
-                                turn_id,
-                                text,
-                                interrupted,
-                                ..
-                            },
-                    }) = serde_json::from_str::<StreamPayload>(&raw)
-                        && turn_id == interview_tid
-                    {
-                        assert!(!interrupted);
-                        assert!(text.contains("Tier2 interview answer"));
-                        saw_interview = true;
-                        break;
-                    }
-                }
-            }
-            if saw_interview {
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        assert!(
-            saw_interview,
-            "Tier 2 SendHiringInterviewMessage must complete via OneShotNativeHost"
-        );
+    assert_eq!(opencode_b.ui_status.primary, BackendUiPrimaryState::Ready);
+    for preferred_backend_id in [
+        None,
+        Some(codex_b.backend_id.clone()),
+        Some(opencode_b.backend_id),
+    ] {
+        let err = command_err(
+            &mut c,
+            C::StartHiringSession {
+                role_intent: "Design a system".into(),
+                workspace_scope_id: None,
+                target_group_id: None,
+                preferred_backend_id,
+            },
+        )?;
+        assert_eq!(err.code, ErrorCode::BackendUnavailable);
+        assert!(err.message.contains("API key"));
     }
-
-    // 3. ExtendHiringOffer binds to real Tier 2 Codex slot (NEVER Offline demo!).
-    let A::HiringOfferAccepted { bot: hired_bot, .. } = command(
-        &mut c,
-        C::ExtendHiringOffer {
-            command_id: fresh_id().into(),
-            hiring_id: h_sess.hiring_id.clone(),
-            display_name: None,
-            work_soul_override: None,
-            persona: None,
-            target_group_id: None,
-            fallback_chain_id: None,
-            capability_overrides: vec![],
-            import_interview_summary: false,
-        },
-    )?
-    else {
-        return Err("ExtendHiringOffer failed".into());
-    };
-    let R::FallbackChainList { chains } = query(&mut c, Q::ListFallbackChains)? else {
-        return Err("ListFallbackChains failed".into());
-    };
-    let hired_chain = chains
-        .iter()
-        .find(|ch| ch.chain_id == hired_bot.fallback_chain_id)
-        .ok_or("hired chain not found")?;
-    assert_eq!(hired_chain.slots[0].backend_id, codex_b.backend_id);
-    assert!(!hired_chain.slots[0].model_id.starts_with("demo-"));
-
-    // 4. 64 KiB output byte cap in OneShotNativeHost fails closed.
-    let over_err = command_err(
-        &mut c,
-        C::StartHiringSession {
-            role_intent: "OVER_64K_OUTPUT stress test".into(),
-            workspace_scope_id: None,
-            target_group_id: None,
-            preferred_backend_id: None,
-        },
-    )?;
-    assert_eq!(over_err.code, ErrorCode::BackendUnavailable);
-
-    // 5. Tier 2 AI Compose (0 HTTP API keys!) produces real AI draft, NOT Offline template!
     let A::ComposeDraftStarted { draft_id } = command(
         &mut c,
         C::StartComposeDraft {
@@ -888,14 +735,16 @@ echo "ok"
         return Err("StartComposeDraft failed".into());
     };
     let draft = wait_compose_draft_ready(&home, &draft_id)?;
-    assert_ne!(draft.rationale, "Offline template · no model connected");
-    assert_eq!(draft.bots[0].display_name, "Tier2 Composed Bot");
-    assert_eq!(
-        draft.bots[0].recommended_slots[0].backend_id,
-        codex_b.backend_id
-    );
-
-    // 6. Tier 2 Semantic Compaction runs via OneShotNativeHost and shrinks context.
+    assert_eq!(draft.rationale, "Offline template · no model connected");
+    assert!(!launches.exists());
+    let hired_bot = create_bot(
+        &mut c,
+        "Foreground",
+        codex_b.backend_id.clone(),
+        "gpt-5.4",
+        None,
+        ToolPermissionProfile::ReadOnly,
+    )?;
     let sid = create_session(
         &mut c,
         SessionTarget::DirectBot {
@@ -921,7 +770,11 @@ echo "ok"
     };
     assert!(after.used_tokens < before.used_tokens);
 
-    // 7. Zero DB pollution check: native_turns has 0 pending rows from one-shot turns!
+    assert_eq!(
+        fs::read_to_string(launches)?.lines().count(),
+        1,
+        "only the explicit chat turn may launch Codex"
+    );
     let db = Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
     let pending_native: i64 = db.query_row(
         "SELECT COUNT(*) FROM native_turns WHERE pending=1",
@@ -2137,8 +1990,7 @@ done
 }
 
 /// D77-1 INV-TIER1 & SmartRoute HttpOnly:
-/// - Switching to Tier 1 (`Tier1ZeroNetRelay`) forbids Tier 2 native routes from internal AI
-///   (Hiring fails with actionable guidance; Compose falls back to offline template).
+/// - Internal routing always excludes native subscriptions.
 /// - In Tier 2 with 0 HTTP routes, SmartRoute stays strictly `HttpOnly` (deterministic fallback,
 ///   never invoking native CLI for routing).
 #[test]
@@ -2222,6 +2074,7 @@ done
         1,
         "SmartRoute must stay HttpOnly (only the dispatched bot turn may invoke native CLI, never routing): {calls}"
     );
+    assert!(!calls.contains("Classify the utterance"));
     assert!(
         !calls.contains("selected_bot_ids"),
         "SmartRoute must not send routing prompt to native CLI"

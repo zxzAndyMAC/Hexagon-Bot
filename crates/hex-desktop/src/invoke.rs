@@ -863,6 +863,15 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
             invoke.resolver.reject(denied());
             return true;
         };
+        if view.label() == "main" {
+            native::text::sync_locale(
+                invoke
+                    .message
+                    .headers()
+                    .get("X-Hexagon-Locale")
+                    .and_then(|h| h.to_str().ok()),
+            );
+        }
         let epoch = native::epoch();
         let body = invoke.message.payload();
         let name = invoke.message.command();

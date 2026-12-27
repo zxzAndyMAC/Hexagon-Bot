@@ -7,10 +7,7 @@ use crate::hooks::{run_ade_post_tool, run_ade_pre_tool};
 use crate::transport::wire::ask_wizard::{self, ade::Binding as AskBinding};
 use crate::transport::wire::{AdeWorkRoot, browser_tools, effective_session_permission};
 use crate::{Error, Result, auth::workspace, pty::proc_host::ManagedProcHost, store::Store};
-use browser_tools::{
-    TOOL_BROWSER_DIAGNOSTICS, TOOL_BROWSER_INTERACT, TOOL_BROWSER_NAVIGATE, TOOL_BROWSER_OPEN,
-    TOOL_BROWSER_SNAPSHOT,
-};
+use browser_tools::TOOL_BROWSER_INTERACT;
 use hex_core::SessionPermissionMode as CoreMode;
 use hex_protocol::{BotId, SessionId, WorkspaceScopeId};
 use ring::hmac;
@@ -36,32 +33,8 @@ pub const TOOL_HEX_SESSION_ROTATE: &str = "hex_session_rotate";
 pub const TOOL_HEX_SESSION_POLICY_SET: &str = "hex_session_policy_set";
 pub const MAX_ADE_MCP_LINE_BYTES: usize = 64 * 1024;
 
-/// Least-privilege tool surface exposed by an [`AdeMcpServer`] instance (`item:692`, §1.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdeToolSurface {
-    FullWorkspaceAde,
-    FullWorkspaceWithExternalMcp,
-    SessionControlOnly,
-}
-
-/// All 10 tools exposed by the full workspace-bound local ADE MCP server.
-pub const ADE_MCP_TOOLS: [&str; 10] = [
-    TOOL_BROWSER_OPEN,
-    TOOL_BROWSER_NAVIGATE,
-    TOOL_BROWSER_SNAPSHOT,
-    TOOL_BROWSER_DIAGNOSTICS,
-    TOOL_BROWSER_INTERACT,
-    TOOL_HEX_PROC_START,
-    TOOL_HEX_PROC_READ_LOG,
-    TOOL_HEX_PROC_LIST_PORTS,
-    TOOL_HEX_PROC_STOP,
-    TOOL_HEX_PLAN_UPDATE_STEP,
-];
-
-/// Compile-time allowlist for pure BYOS `SessionControlOnly` MCP surface (0 browser/proc/fs/shell).
-pub const SESSION_CONTROL_MCP_TOOLS: [&str; 2] =
-    [TOOL_HEX_SESSION_ROTATE, TOOL_HEX_SESSION_POLICY_SET];
-
+pub(crate) use super::exposure::GroupCoordBinding;
+pub use super::exposure::{ADE_MCP_TOOLS, AdeToolSurface, SESSION_CONTROL_MCP_TOOLS};
 #[derive(Clone, Debug)]
 pub struct AdeMcpSessionBinding {
     pub session_id: SessionId,
@@ -74,6 +47,7 @@ pub(crate) type ApproveMcp =
     Arc<dyn Fn(&str, bool, CoreMode, &AtomicBool) -> Result<()> + Send + Sync>;
 
 pub struct AdeMcpServer {
+    group_coord: Option<GroupCoordBinding>,
     ask: Option<AskBinding>,
     approve_mcp: Option<ApproveMcp>,
     surface: AdeToolSurface,
@@ -125,6 +99,7 @@ impl AdeMcpServer {
         } else {
             AdeToolSurface::FullWorkspaceAde
         };
+        server.group_coord = GroupCoordBinding::single(&server.store, &binding.session_id);
         server.external = external;
         server.binding = AdeMcpSessionBinding {
             workspace_path: canonical,
@@ -157,6 +132,8 @@ impl AdeMcpServer {
             Arc::new(AdeBrowserGateway::new(None)),
         )?;
         server.ask = AskBinding::capture(&server.store, &server.binding.session_id, Some(&bot));
+        server.group_coord =
+            GroupCoordBinding::capture(&server.store, &server.binding.session_id, &bot)?;
         server.bot_id = Some(bot);
         server.external = Some(route);
         server.approve_mcp = Some(approve);
@@ -170,7 +147,13 @@ impl AdeMcpServer {
         bot_id: Option<BotId>,
     ) -> Result<Self> {
         let (token, token_mac_key, token_tag) = mint_session_token()?;
+        let group_coord = bot_id
+            .as_ref()
+            .map(|b| GroupCoordBinding::capture(&store, &session_id, b))
+            .transpose()?
+            .flatten();
         Ok(Self {
+            group_coord,
             surface: AdeToolSurface::SessionControlOnly,
             external: None,
             ask: AskBinding::capture(&store, &session_id, bot_id.as_ref()),
@@ -237,6 +220,9 @@ impl AdeMcpServer {
             "tools/list" => {
                 let mut tools =
                     super::exposure::ade_tools(self.surface, &self.store, self.external.as_ref());
+                if self.coordinator(&params).is_some() {
+                    tools.extend(GroupCoordBinding::definitions());
+                }
                 if self.ask_binding(&params).is_some() {
                     ask_wizard::append_ade_tool_if_enabled(&mut tools);
                 }
@@ -247,6 +233,11 @@ impl AdeMcpServer {
         }
     }
 
+    fn coordinator(&self, params: &Value) -> Option<&GroupCoordBinding> {
+        self.group_coord
+            .as_ref()
+            .filter(|b| b.matches_rpc(&self.store, &self.binding, params))
+    }
     fn ask_binding(&self, params: &Value) -> Option<&AskBinding> {
         self.ask
             .as_ref()
@@ -291,6 +282,13 @@ impl AdeMcpServer {
         }
         if !self.scope_ok(&args) {
             return rpc_err(id, -32001, "Cross-session or cross-workspace call denied");
+        }
+        if GroupCoordBinding::is_group_tool(name) {
+            let Some(b) = self.coordinator(params) else {
+                return rpc_err(id, -32003, "Group coordination unavailable");
+            };
+            let out = b.invoke_ade(&self.store, name, args, &self.token, self.revoked.clone());
+            return self.format_tool_result(id, out);
         }
         if name == ask_wizard::TOOL_ASK_QUESTION {
             let Some(ask) = self.ask_binding(params) else {

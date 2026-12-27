@@ -116,6 +116,17 @@ impl Binding {
             return Ok((digest, body));
         }
         require(!self.created)?;
+        if matches!(self.scope, SkillScope::Global) {
+            // The daemon database is under db/ or the legacy run/ directory.
+            let database = std::path::Path::new(db.path().ok_or(Error::Denied)?);
+            require(database.ends_with("db/main.sqlite") || database.ends_with("run/main.sqlite"))?;
+            let data = database.ancestors().nth(2).ok_or(Error::Denied)?;
+            let (summary, body) = crate::skills::read_global_skill(&data.join("skills"), name)
+                .map_err(|_| Error::Denied)?;
+            let digest = summary.manifest.content_digest();
+            require(digest.to_hex() == self.binding.content_digest.as_str())?;
+            return Ok((digest, body));
+        }
         let SkillScope::Workspace {
             workspace_scope_id: scope,
         } = &self.scope

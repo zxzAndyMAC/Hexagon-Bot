@@ -1,5 +1,5 @@
 //! Account routing within a context epoch. Bind the selected account once at
-//! epoch creation. Only confirmation or a long 429 may replace that binding.
+//! epoch creation. Only human confirmation may replace that binding.
 use crate::{BotId, ConsumedHumanApproval, ContentDigest, SessionId, Sha256, ShadowAnchor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,37 +131,15 @@ impl<'a> EpochAccount<'a> {
         status: u16,
         retry_after_ms: Option<u64>,
         now_ms: u64,
-        accounts: &[AccountCandidate<'a>],
-        shadow: Option<ShadowAnchor>,
+        _accounts: &[AccountCandidate<'a>],
+        _shadow: Option<ShadowAnchor>,
     ) -> (AccountSwitchDecision<'a>, Option<AccountHealth>) {
-        use AccountSwitchDecision::*;
-        let Some(delay) = retry_after_ms
-            .filter(|&d| d > 15_000 && status == 429 && responding_account_id == self.account_id)
-        else {
-            return (StaySticky, None);
-        };
-        let cooldown = AccountHealth::CooldownUntil {
-            until_ms: now_ms.saturating_add(delay),
-        };
-        let target = accounts
-            .iter()
-            .filter(|a| {
-                a.enabled
-                    && !a.account_id.is_empty()
-                    && a.account_id != self.account_id
-                    && !self.provider.is_empty()
-                    && a.provider == self.provider
-                    && match a.health {
-                        AccountHealth::Healthy => true,
-                        AccountHealth::CooldownUntil { until_ms } => now_ms >= until_ms,
-                        _ => false,
-                    }
-            })
-            .min_by_key(|a| (a.priority, a.account_id));
-        let decision = target.map_or(AllExhausted, |a| FailoverNow {
-            target_account_id: a.account_id,
-            use_shadow_draft: shadow == Some(self.anchor),
+        // Without Retry-After, impose a one-second minimum before another user request.
+        let health = (status == 429 && responding_account_id == self.account_id).then(|| {
+            AccountHealth::CooldownUntil {
+                until_ms: now_ms.saturating_add(retry_after_ms.unwrap_or(1_000)),
+            }
         });
-        (decision, Some(cooldown))
+        (AccountSwitchDecision::StaySticky, health)
     }
 }

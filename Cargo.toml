@@ -36,3 +36,8 @@ await_holding_lock = "deny"
 let_underscore_future = "deny"
 disallowed_methods = "deny"
 disallowed_types = "deny"
+
+[profile.release]
+lto = "thin"
+opt-level = "z"
+strip = "symbols"
