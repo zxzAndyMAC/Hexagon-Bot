@@ -1627,10 +1627,14 @@ describe('P1-B R2 Root-Cause Closure Regressions (B1–B7 & N1–N5)', () => {
       serverId: 'srv-oauth-1',
       extraScopes: ['repo:read', 'issues:write'],
     })
-    expect(invoke).toHaveBeenCalledWith('hex_mcp_oauth_start', {
-      serverId: 'srv-oauth-1',
-      extraScopes: ['repo:read', 'issues:write'],
-    })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_mcp_oauth_start',
+      {
+        serverId: 'srv-oauth-1',
+        extraScopes: ['repo:read', 'issues:write'],
+      },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
     expect(okRes.server_id).toBe('srv-oauth-1')
 
     // user_cancelled mapping

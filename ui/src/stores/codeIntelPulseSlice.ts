@@ -32,6 +32,107 @@ export const EMPTY_VERIFY_PULSE_CARDS: readonly RootCauseCard[] = Object.freeze(
 export const EMPTY_SHADOW_PRECOMPACT_STATUSES: readonly ShadowPrecompactStatus[] = Object.freeze([])
 export const EMPTY_CODE_INTEL_BUSY_MAP: Readonly<Record<string, boolean>> = Object.freeze({})
 
+export const MAX_REPO_MAP_MENTIONED_PATHS_UI = 64 as const
+
+const REPO_MAP_INDEXABLE_EXTS: ReadonlySet<string> = new Set([
+  'rs',
+  'ts',
+  'tsx',
+  'mts',
+  'cts',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'go',
+  'py',
+  'swift',
+  'cc',
+  'cpp',
+  'cxx',
+  'hpp',
+  'h',
+  'c',
+  'm',
+  'mm',
+])
+
+const REPO_MAP_BLOCKED_SEGMENTS: ReadonlySet<string> = new Set([
+  '.',
+  '..',
+  '.git',
+  '.hg',
+  '.svn',
+  '.hexagon',
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.gcloud',
+  '.1password',
+  '.env',
+  '.npmrc',
+  '.netrc',
+  '.pypirc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.git-credentials',
+  '.pgpass',
+  '.my.cnf',
+  'node_modules',
+  'target',
+  '__pycache__',
+])
+
+function hasPathControlChar(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i)
+    if (c <= 0x1f || (c >= 0x7f && c <= 0x9f)) return true
+  }
+  return false
+}
+
+/**
+ * V42-P1-3 (INV-V42-07): Filters `mentioned_paths` for `GetRepoMap` strictly to safe,
+ * RepoMap-indexable source extensions, dropping virtual `attached/*` and high-risk segments
+ * and capping at 64 items.
+ */
+export function filterRepoMapMentionedPaths(
+  paths: readonly string[] | undefined,
+  maxItems = MAX_REPO_MAP_MENTIONED_PATHS_UI,
+): string[] {
+  if (!paths || paths.length === 0) return []
+  const cap = Math.max(0, Math.min(MAX_REPO_MAP_MENTIONED_PATHS_UI, maxItems))
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of paths) {
+    if (out.length >= cap) break
+    const trimmed = raw.trim()
+    if (!trimmed || trimmed.length > 512 || trimmed.startsWith('/') || trimmed.includes('\\') || hasPathControlChar(trimmed)) {
+      continue
+    }
+    if (trimmed.startsWith('attached/')) continue
+    const segments = trimmed.split('/')
+    if (segments.some((seg) => !seg || seg.length > 255)) continue
+    const blocked = segments.some((seg) => {
+      const lower = seg.toLowerCase()
+      return REPO_MAP_BLOCKED_SEGMENTS.has(lower) || lower.startsWith('.env.')
+    })
+    if (blocked) continue
+    const fileName = segments[segments.length - 1]
+    const dotIdx = fileName.lastIndexOf('.')
+    if (dotIdx <= 0 || dotIdx === fileName.length - 1) continue
+    const ext = fileName.slice(dotIdx + 1).toLowerCase()
+    if (!REPO_MAP_INDEXABLE_EXTS.has(ext)) continue
+    if (seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
 export interface ProviderCacheProfileMeta {
   providerLabel: string
   ttlLabel: string
@@ -312,7 +413,7 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
           op: 'get_repo_map',
           workspace_scope_id: scopeId,
           session_id: opts?.sessionId ?? null,
-          mentioned_paths: opts?.mentionedPaths ?? [],
+          mentioned_paths: filterRepoMapMentionedPaths(opts?.mentionedPaths),
         })
         if (!isFresh(busyKey, seq, client)) return null
         if (res.op !== 'repo_map_snapshot') return null

@@ -44,7 +44,11 @@ import {
   BrowserDiagnosticsPanel,
   type BrowserDiagnosticsElementItem,
 } from '@/components/browser/BrowserDiagnosticsPanel'
-import { VisualOverlayCanvas } from '@/components/browser/VisualOverlayCanvas'
+import {
+  VisualOverlayCanvas,
+  VisualOverlaySvgLayer,
+  type OverlayTool,
+} from '@/components/browser/VisualOverlayCanvas'
 import { CssLiveTweakDrawer } from '@/components/browser/CssLiveTweakDrawer'
 import { CursorReplayBar } from '@/components/browser/CursorReplayBar'
 import { countBrowserDiagnosticIssues } from '@/stores/adeP0Slice'
@@ -130,6 +134,8 @@ export function BrowserCuaSidecar() {
   const toggleFullWidth = useAppStore((s) => s.toggleSidecarFullWidth)
   const setSidecarOpen = useAppStore((s) => s.setSidecarOpen)
   const browserLifecycle = useAppStore((s) => s.browserLifecycle)
+  const browserAttemptGen = useAppStore((s) => s.browserAttemptGen)
+  const browserNavigatedInGen = useAppStore((s) => s.browserNavigatedInGen)
   const browserClosingPending = useAppStore((s) => s.browserClosingPending)
   const browserFrame = useAppStore((s) => s.browserFrame)
   const browserFrameBlobUrl = useAppStore((s) => s.browserFrameBlobUrl)
@@ -138,6 +144,7 @@ export function BrowserCuaSidecar() {
   const browserLastOpenError = useAppStore((s) => s.browserLastOpenError)
   const browserFrameResetSeq = useAppStore((s) => s.browserFrameResetSeq)
   const browserDiagnostics = useAppStore((s) => s.browserDiagnostics)
+  const syncVisualDocumentEpoch = useAppStore((s) => s.syncVisualDocumentEpoch)
   const openBrowserSession = useAppStore((s) => s.openBrowserSession)
   const closeBrowserSession = useAppStore((s) => s.closeBrowserSession)
   const navigateBrowser = useAppStore((s) => s.navigateBrowser)
@@ -182,6 +189,9 @@ export function BrowserCuaSidecar() {
   const annotateNoteRef = useRef<HTMLInputElement | null>(null)
   const [pageInputDraft, setPageInputDraft] = useState('')
   const [replayCursorIdx, setReplayCursorIdx] = useState(0)
+  const [overlayTool, setOverlayTool] = useState<OverlayTool>('select')
+  const [overlayTextLabel, setOverlayTextLabel] = useState('')
+  const [brokenBlobUrl, setBrokenBlobUrl] = useState<string | null>(null)
 
   // Lifecycle invariant (W2-QA-FIX-UI B1):
   // - NEVER fabricate a fake session ID ('sess-browser-default' is banned by daemon UUIDv7 validation).
@@ -217,6 +227,13 @@ export function BrowserCuaSidecar() {
       void refreshBrowserDiagnostics(activeSessionId)
     }
   }, [devToolsOpen, activeSessionId, browserLifecycle, refreshBrowserDiagnostics])
+
+  const activeFrameDocEpoch = browserFrame?.frame_id.document_epoch ?? null
+  useEffect(() => {
+    if (activeFrameDocEpoch !== null) {
+      syncVisualDocumentEpoch(activeFrameDocEpoch)
+    }
+  }, [activeFrameDocEpoch, syncVisualDocumentEpoch])
 
   const { width: viewportWidth, height: viewportHeight } = frameCssDimensions(browserFrame)
 
@@ -467,6 +484,33 @@ export function BrowserCuaSidecar() {
     insertComposerText(formattedBlock)
     setActiveView('chat')
     toastOk(t('browser.devtoolsSent'))
+  }
+
+  const trimmedOrigin = browserFrame?.origin?.trim() ?? ''
+  const isAboutBlankOrigin =
+    !browserFrame ||
+    !trimmedOrigin ||
+    trimmedOrigin === 'about:blank' ||
+    trimmedOrigin === 'null'
+  const headerOriginLabel =
+    trimmedOrigin || (browserNavigatedInGen === browserAttemptGen ? browserUrl : 'about:blank')
+  const isFrameImgBroken = Boolean(browserFrameBlobUrl && brokenBlobUrl === browserFrameBlobUrl)
+
+  const handleVisualBundleSentToDraft = () => {
+    const st = useAppStore.getState()
+    const elemCount = st.pickedElements.length
+    const strokeCount = st.brushStrokes.length
+    const cssCount = st.cssDiffPatch?.entries?.length ?? 0
+    insertComposerText(
+      t('browser.visualBundleSentDraft', {
+        url: trimmedOrigin || browserUrl,
+        elements: elemCount,
+        strokes: strokeCount,
+        css: cssCount,
+      }),
+    )
+    setActiveView('chat')
+    toastOk(t('browser.annotateInserted'))
   }
 
   return (
@@ -805,8 +849,8 @@ export function BrowserCuaSidecar() {
 
             <Card className="relative flex flex-col gap-3 p-4" data-browser-canvas>
               <div className="flex items-center justify-between border-b border-line-soft pb-2">
-                <span className="truncate font-mono text-[11.5px] text-ink-3">
-                  {browserFrame?.origin ?? browserUrl}
+                <span className="truncate font-mono text-[11.5px] text-ink-3" data-browser-origin-label>
+                  {headerOriginLabel}
                 </span>
                 <Badge variant="line" data-browser-preview-badge>
                   {t('browser.previewBadge')}
@@ -816,7 +860,7 @@ export function BrowserCuaSidecar() {
               {/* R3 real-machine QA tail fix: reopened session lands safely on about:blank while keeping prior URL in bar.
                   Never silently auto-navigate; show explicit gentle prompt to press Enter or click Load. */}
               {isReady &&
-                (!browserFrame || browserFrame.origin === 'about:blank' || browserFrame.origin === 'null') &&
+                isAboutBlankOrigin &&
                 urlDraft.trim().length > 0 &&
                 urlDraft.trim() !== 'about:blank' && (
                   <div
@@ -882,12 +926,18 @@ export function BrowserCuaSidecar() {
                     style={{ aspectRatio: `${viewportWidth} / ${viewportHeight}` }}
                     className="relative w-full overflow-hidden rounded-[var(--r-sm)] bg-canvas ring-1 ring-line"
                   >
-                    {browserFrameBlobUrl ? (
+                    {browserFrameBlobUrl && !isFrameImgBroken ? (
                       <img
                         data-browser-frame-img
                         src={browserFrameBlobUrl}
-                        alt={browserFrame?.origin ?? browserUrl}
+                        alt={headerOriginLabel}
                         draggable={false}
+                        onError={() => {
+                          setBrokenBlobUrl(browserFrameBlobUrl)
+                          if (activeSessionId && browserFrame) {
+                            void fetchBrowserFrameBlob(activeSessionId, browserFrame)
+                          }
+                        }}
                         className="block h-full w-full object-contain select-none"
                       />
                     ) : browserFrameLoading ? (
@@ -898,19 +948,22 @@ export function BrowserCuaSidecar() {
                         <Spinner size={18} />
                         <span>{t('browser.frameLoading')}</span>
                       </div>
-                    ) : browserFrameError ? (
+                    ) : browserFrameError || isFrameImgBroken ? (
                       <div
                         data-slot="browser-frame-error"
                         className="flex h-full w-full flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-red-ink"
                       >
                         <Icon name="warn" size={18} />
-                        <span>{browserFrameError}</span>
+                        <span>{browserFrameError ?? t('browser.frameLoadFailed')}</span>
                         {browserFrame && (
                           <Button
                             size="xs"
                             variant="default"
                             data-browser-retry-btn
-                            onClick={() => void fetchBrowserFrameBlob(activeSessionId, browserFrame)}
+                            onClick={() => {
+                              setBrokenBlobUrl(null)
+                              void fetchBrowserFrameBlob(activeSessionId, browserFrame)
+                            }}
                           >
                             {t('common.retry')}
                           </Button>
@@ -979,6 +1032,21 @@ export function BrowserCuaSidecar() {
                           </g>
                         ))}
                       </svg>
+                    )}
+
+                    {/* V42-P1-1: Layer P2-B VisualOverlayCanvas SVG directly over <img data-browser-frame-img> */}
+                    {annotateMode && browserFrame && activeSessionId && (
+                      <VisualOverlaySvgLayer
+                        sessionId={activeSessionId}
+                        frameId={activeFrameId()}
+                        viewportWidth={viewportWidth}
+                        viewportHeight={viewportHeight}
+                        tool={overlayTool}
+                        textLabel={overlayTextLabel}
+                        onTextLabelConsumed={() => setOverlayTextLabel('')}
+                        replayCursorIndex={replayCursorIdx}
+                        className="absolute inset-0 z-30 h-full w-full cursor-crosshair select-none"
+                      />
                     )}
                   </div>
 
@@ -1122,6 +1190,12 @@ export function BrowserCuaSidecar() {
                 viewportWidth={viewportWidth}
                 viewportHeight={viewportHeight}
                 replayCursorIndex={replayCursorIdx}
+                tool={overlayTool}
+                onToolChange={setOverlayTool}
+                textLabel={overlayTextLabel}
+                onTextLabelChange={setOverlayTextLabel}
+                hideEmbeddedStage
+                onSent={handleVisualBundleSentToDraft}
               />
               <CssLiveTweakDrawer sessionId={activeSessionId} />
               <CursorReplayBar

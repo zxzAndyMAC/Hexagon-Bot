@@ -119,6 +119,14 @@ export function clampPermille(value: number): number {
   return Math.max(0, Math.min(MAX_BRUSH_COORD_PERMILLE, Math.round(value)))
 }
 
+/** Clamps a normalized 0..=1000 coordinate strictly into `[0, span - 1] + 0.5` (never `== span`). */
+export function clampOverlayPickCoord(permille: number, span: number): number {
+  const safeSpan = Math.max(1, Math.floor(span))
+  const maxIdx = Math.max(0, safeSpan - 1)
+  const rawIdx = Math.floor((clampPermille(permille) / MAX_BRUSH_COORD_PERMILLE) * safeSpan)
+  return Math.max(0, Math.min(maxIdx, rawIdx)) + 0.5
+}
+
 /**
  * Anchors a normalized `0..=1000` brush stroke to the nearest picked element `#1..#8`
  * using element viewport bboxes. Always returns 1-based indices within `1..=elements.length`.
@@ -317,6 +325,21 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set((s) => {
           const sameEpoch = s.visualDocumentEpoch === null || s.visualDocumentEpoch === el.document_epoch
           const base = sameEpoch ? s.pickedElements : []
+          const existingIdx = base.findIndex(
+            (item) =>
+              item.css_selector === el.css_selector &&
+              (item.style_sheet_id ?? null) === (el.style_sheet_id ?? null),
+          )
+          if (existingIdx >= 0) {
+            const next = base.slice()
+            next[existingIdx] = el
+            return {
+              visualDocumentEpoch: el.document_epoch,
+              pickedElements: next,
+              cssStaleEpochWarning: false,
+              visualError: null,
+            } as Partial<T>
+          }
           if (base.length >= MAX_MULTI_SELECTED_ELEMENTS) return {} as Partial<T>
           return {
             visualDocumentEpoch: el.document_epoch,
@@ -469,28 +492,47 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       if (cur.brushStrokes.length >= MAX_BRUSH_STROKES) return false
       const rawPoints = stroke.points ?? []
       if (rawPoints.length === 0) return false
-      const clampedPoints: BrushPoint[] = rawPoints
+      if (
+        (stroke.kind.kind === 'rectangle' || stroke.kind.kind === 'arrow') &&
+        rawPoints.length < 2
+      ) {
+        return false
+      }
+      const clampedRaw: BrushPoint[] = rawPoints
         .slice(0, MAX_BRUSH_POINTS_PER_STROKE)
         .map((pt) => ({
           x_permille: clampPermille(pt.x_permille),
           y_permille: clampPermille(pt.y_permille),
         }))
-      const explicitAnchors = (stroke.anchored_element_indices ?? []).filter(
-        (i) => i >= 1 && i <= Math.max(1, cur.pickedElements.length),
-      )
-      const anchors =
-        explicitAnchors.length > 0
-          ? explicitAnchors
-          : anchorStrokeToElements(
-              clampedPoints,
-              cur.pickedElements,
-              viewport?.width ?? 1280,
-              viewport?.height ?? 750,
-            )
+      const clampedPoints: BrushPoint[] =
+        stroke.kind.kind === 'rectangle' || stroke.kind.kind === 'arrow'
+          ? [clampedRaw[0], clampedRaw[clampedRaw.length - 1]]
+          : stroke.kind.kind === 'text'
+            ? [clampedRaw[0]]
+            : clampedRaw
+      const elemCount = cur.pickedElements.length
+      let anchors: number[] = []
+      if (elemCount > 0) {
+        const explicitAnchors = [
+          ...new Set(
+            (stroke.anchored_element_indices ?? []).filter((i) => i >= 1 && i <= elemCount),
+          ),
+        ]
+        anchors =
+          explicitAnchors.length > 0
+            ? explicitAnchors
+            : anchorStrokeToElements(
+                clampedPoints,
+                cur.pickedElements,
+                viewport?.width ?? 1280,
+                viewport?.height ?? 750,
+              )
+        if (anchors.length === 0) anchors = [1]
+      }
       const normalized: BrushStroke = {
         kind: stroke.kind,
         points: clampedPoints,
-        anchored_element_indices: anchors.length > 0 ? anchors : [1],
+        anchored_element_indices: anchors,
       }
       set((s) => ({ brushStrokes: [...s.brushStrokes, normalized] }) as Partial<T>)
       return true
@@ -517,15 +559,17 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       if (last && sample.kind === 'move' && sample.t_ms - last.t_ms < CURSOR_SAMPLE_INTERVAL_MS) {
         return false
       }
+      const elemCount = get().pickedElements.length
       const clamped: CursorSample = {
         t_ms: Math.floor(sample.t_ms),
         x_permille: clampPermille(sample.x_permille),
         y_permille: clampPermille(sample.y_permille),
         kind: sample.kind,
         target_ref_idx:
+          elemCount > 0 &&
           sample.target_ref_idx != null &&
           sample.target_ref_idx >= 1 &&
-          sample.target_ref_idx <= MAX_MULTI_SELECTED_ELEMENTS
+          sample.target_ref_idx <= elemCount
             ? sample.target_ref_idx
             : null,
       }
@@ -559,11 +603,11 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       }
       if (inFlightSubmit) return false
       const s = get()
-      if (s.pickedElements.length === 0 || s.visualDocumentEpoch === null) {
+      if (s.visualDocumentEpoch === null) {
         set({
           visualError: {
             code: 'validation_failed',
-            message: 'Select at least one element before sending',
+            message: 'No active browser document epoch available',
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -571,28 +615,78 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         return false
       }
       const epoch = s.visualDocumentEpoch
+      const elemCount = s.pickedElements.length
+      const normalizedStrokes: BrushStroke[] = s.brushStrokes.map((stroke) => {
+        if (elemCount === 0) {
+          return { ...stroke, anchored_element_indices: [] }
+        }
+        const deduped = [
+          ...new Set(
+            (stroke.anchored_element_indices ?? []).filter((i) => i >= 1 && i <= elemCount),
+          ),
+        ]
+        return {
+          ...stroke,
+          anchored_element_indices: deduped.length > 0 ? deduped : [1],
+        }
+      })
       const validBrush =
-        s.brushStrokes.length > 0 && s.brushScreenshotRef && isValidSha256Hex(s.brushScreenshotRef)
+        normalizedStrokes.length > 0 && s.brushScreenshotRef && isValidSha256Hex(s.brushScreenshotRef)
           ? {
               trust: 'untrusted_web_content' as const,
               document_epoch: epoch,
               screenshot_ref: s.brushScreenshotRef,
-              strokes: s.brushStrokes,
+              strokes: normalizedStrokes,
               requires_human_confirmation: true,
             }
           : null
+      // Contract §2.2: `elements.is_empty()` is allowed ONLY when `bundle.brush.is_some()`
+      // (non-empty strokes + valid 64-hex PNG SHA-256 `screenshot_ref` + `human_confirmed === true`).
+      if (elemCount === 0 && !validBrush) {
+        set({
+          visualError: {
+            code: 'validation_failed',
+            message:
+              s.brushStrokes.length > 0
+                ? 'Waiting for screenshot digest before sending brush annotations'
+                : 'Select at least one element or draw a brush annotation before sending',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          },
+        } as Partial<T>)
+        return false
+      }
+      const sanitizedSamples: CursorSample[] = s.cursorSamples.map((sample) => ({
+        ...sample,
+        target_ref_idx:
+          elemCount > 0 &&
+          sample.target_ref_idx != null &&
+          sample.target_ref_idx >= 1 &&
+          sample.target_ref_idx <= elemCount
+            ? sample.target_ref_idx
+            : null,
+      }))
       const validTrace =
-        s.cursorSamples.length > 0 &&
+        sanitizedSamples.length > 0 &&
         s.cursorKeyframes.length >= MIN_SEMANTIC_KEYFRAMES &&
         s.cursorKeyframes.length <= MAX_SEMANTIC_KEYFRAMES
           ? {
               trust: 'untrusted_web_content' as const,
               document_epoch: epoch,
-              samples: s.cursorSamples,
+              samples: sanitizedSamples,
               keyframes: s.cursorKeyframes,
               requires_human_confirmation: true,
             }
           : null
+      const validCssEntries =
+        elemCount > 0 && s.cssDiffPatch?.entries?.length
+          ? s.cssDiffPatch.entries.filter(
+              (entry) =>
+                entry.ref_index >= 1 &&
+                entry.ref_index <= elemCount &&
+                s.pickedElements[entry.ref_index - 1]?.css_selector === entry.selector,
+            )
+          : []
 
       const bundle: MultiElementAnnotationBundle = {
         trust: 'untrusted_web_content',
@@ -602,13 +696,15 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
           trust: 'untrusted_web_content',
           requires_human_confirmation: true,
         })),
-        css_diffs: s.cssDiffPatch
-          ? {
-              ...s.cssDiffPatch,
-              trust: 'untrusted_web_content',
-              requires_human_confirmation: true,
-            }
-          : null,
+        css_diffs:
+          s.cssDiffPatch && validCssEntries.length > 0
+            ? {
+                ...s.cssDiffPatch,
+                entries: validCssEntries,
+                trust: 'untrusted_web_content',
+                requires_human_confirmation: true,
+              }
+            : null,
         brush: validBrush,
         cursor_trace: validTrace,
         requires_human_confirmation: true,

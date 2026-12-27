@@ -269,13 +269,40 @@ export function validateSpeakerId(raw: string): SpeakerIdValidation {
 
 export interface PassiveHiringSuggestion {
   roleTitleKey: string
+  customTitle?: string | null
   roleIntent: string
   summaryKey: string
+  customSummary?: string | null
   suggestedSkills: string[]
 }
 
 const HIRING_GAP_RE =
-  /(?:还缺什么角色|缺一个|补一个|招一个|招聘|增补.*?(?:角色|岗位|工程师|评审)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot)|missing role|hire a )/i
+  /(?:还缺什么角色|缺一个|补一个|招一个|招聘|增补.*?(?:角色|岗位|工程师|评审)|need a (?:[A-Za-z0-9_-]+\s+){0,5}(?:specialist|reviewer|engineer|bot|host|narrator|writer|analyst|designer)|missing role|hire a )/i
+
+const QA_HIRING_RE = /\b(?:qa|test(?:ing|er)?|regression|e2e|quality\s+assurance)\b|测试|回归|质检|验收/i
+
+function extractNamedRoleFromIntent(text: string): string | null {
+  const zhMatch =
+    /(?:招一个|缺一个|补一个|招聘(?:一个|一名)?|增补(?:一个|一名)?|需要(?:一个|一名)?)\s*([^，。！？,.!?\n;；:：]{2,28})/.exec(
+      text,
+    )
+  if (zhMatch?.[1]) {
+    const cleaned = zhMatch[1]
+      .replace(/^(?:专门|专业|懂|负责|做)\s*/, '')
+      .replace(/(?:来.*|负责.*|帮忙.*|吧|吗|呢)$/, '')
+      .trim()
+    if (cleaned.length >= 2 && cleaned.length <= 24) return cleaned
+  }
+  const enMatch =
+    /(?:need|hire)\s+an?\s+(?:dedicated\s+)?([A-Za-z0-9][A-Za-z0-9 &/_-]{1,40}?)(?=\s+(?:on|for|to|who|that)\b|[.,!?;:\n]|$)/i.exec(
+      text,
+    )
+  if (enMatch?.[1]) {
+    const cleaned = enMatch[1].trim()
+    if (cleaned.length >= 2) return cleaned
+  }
+  return null
+}
 
 export function detectPassiveHiringSuggestion(entries: readonly TimelineEntry[]): PassiveHiringSuggestion | null {
   if (entries.length === 0) return null
@@ -303,11 +330,22 @@ export function detectPassiveHiringSuggestion(entries: readonly TimelineEntry[])
         suggestedSkills: ['design-tokens', 'a11y-check'],
       }
     }
+    if (QA_HIRING_RE.test(compact)) {
+      return {
+        roleTitleKey: 'hiring.suggestQaTitle',
+        roleIntent: compact,
+        summaryKey: 'hiring.suggestQaSummary',
+        suggestedSkills: ['test-matrix', 'regression-audit'],
+      }
+    }
+    const namedRole = extractNamedRoleFromIntent(compact)
     return {
-      roleTitleKey: 'hiring.suggestQaTitle',
+      roleTitleKey: 'hiring.suggestCustomTitle',
+      customTitle: namedRole,
       roleIntent: compact,
-      summaryKey: 'hiring.suggestQaSummary',
-      suggestedSkills: ['test-matrix', 'regression-audit'],
+      summaryKey: 'hiring.suggestCustomSummary',
+      customSummary: compact,
+      suggestedSkills: [],
     }
   }
   return null

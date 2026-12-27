@@ -296,7 +296,9 @@
       "outputTruncatedDesc": "完了前に1ターンの出力上限に達しました。下のボタンから続きを生成できます。",
       "actionContinueTruncated": "残りの部分を続ける",
       "continueTruncatedPrompt": "途中で止まった箇所から続けて、残りの部分を完成させてください。",
-      "transientDescWithTools": "中断前に {{count}} 件のツール操作が正常に完了・保存されました。再試行して続行するか、別の利用可能なエンジンに切り替えてください。"
+      "transientDescWithTools": "中断前に {{count}} 件のツール操作が正常に完了・保存されました。再試行して続行するか、別の利用可能なエンジンに切り替えてください。",
+      "visionUnsupportedTitle": "現在のエンジンは画像添付に対応していません",
+      "visionUnsupportedDesc": "画像を送信するには、画像入力に対応したエンジンまたはモデルへ切り替えてください。"
     },
     "messageTooLargeNotice": "メッセージ本文は {{size}} で、インライン送信の上限（{{max}}）を超えています。本文を短くするか、ファイル添付として送信してください。",
     "unknownSideEffectResolvedBadge": "確認済み・解除済み",
@@ -647,7 +649,8 @@
     "attachDiagnosticsToDraft": "診断情報をチャット下書きに添付",
     "diagnosticsDraftHeader": "ブラウザ診断（Web 引用・信頼できない外部データ — 参考のみ）:",
     "exceptionsEmpty": "未捕捉の実行時例外はありません",
-    "networkFailedCount": "{{failed}} 件失敗 / {{total}}"
+    "networkFailedCount": "{{failed}} 件失敗 / {{total}}",
+    "visualBundleSentDraft": "【画面注釈 {{url}}：要素 {{elements}} 件・描画 {{strokes}} 件・CSS {{css}} 件】"
   },
   "cua": {
     "targetBrowser": "内蔵ブラウザ",
@@ -987,7 +990,8 @@
     "createInvalid": "スキル名に ':' は使えず、本文は空にできません",
     "createdToast": "スキル {{name}} を作成しました",
     "namePlaceholder": "skill-name（':' 不可）",
-    "triggerPlaceholder": "トリガー条件の説明"
+    "triggerPlaceholder": "トリガー条件の説明",
+    "scopeSelectLabel": "適用範囲"
   },
   "pty": {
     "title": "管理ターミナル",
@@ -1315,7 +1319,8 @@
     "taskFilterAll": "すべて",
     "taskMarkDoneBtn": "完了にする",
     "taskStatusFilterAria": "ステータスでタスクを絞り込む",
-    "tasksEmptyFiltered": "このステータスに一致するタスクはありません。"
+    "tasksEmptyFiltered": "このステータスに一致するタスクはありません。",
+    "coordinatorBadge": "統括"
   },
   "ide": {
     "conflictNotice": "ファイルがディスク上で変更されました。編集内容は保持されています。再読み込みするか再保存してください。",
@@ -2322,7 +2327,9 @@
     "findingCandidateBtn": "候補者を探しています…",
     "submittingBannerTitle": "候補者プロフィールと面接ルームを準備しています…",
     "submittingBannerDesc": "通常 10〜30 秒かかります。準備が完了するまで入力はロックされます。",
-    "continueHiringBtn": "続けて採用"
+    "continueHiringBtn": "続けて採用",
+    "suggestCustomTitle": "カスタム専任ロール",
+    "suggestCustomSummary": "依頼内容に合わせて専任ロールをカスタマイズします。"
   },
   "speech": {
     "diag": {

@@ -296,7 +296,9 @@
       "outputTruncatedDesc": "Le modèle a atteint sa limite de sortie sur un tour avant de finir. Poursuivez la suite ci-dessous.",
       "actionContinueTruncated": "Continuer la suite",
       "continueTruncatedPrompt": "Continue à partir de l’endroit où tu t’es arrêté et termine la suite.",
-      "transientDescWithTools": "{{count}} action(s) d’outil précédente(s) se sont déjà terminées et ont été enregistrées avant cette interruption. Réessayez pour continuer ou basculez vers un autre moteur prêt."
+      "transientDescWithTools": "{{count}} action(s) d’outil précédente(s) se sont déjà terminées et ont été enregistrées avant cette interruption. Réessayez pour continuer ou basculez vers un autre moteur prêt.",
+      "visionUnsupportedTitle": "Le moteur actuel ne prend pas en charge les images jointes",
+      "visionUnsupportedDesc": "Basculez vers un moteur ou un modèle doté de vision pour envoyer des images."
     },
     "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de texte intégré de {{max}}. Raccourcissez le texte ou envoyez-le en pièce jointe.",
     "unknownSideEffectResolvedBadge": "Vérifié et déverrouillé",
@@ -647,7 +649,8 @@
     "attachDiagnosticsToDraft": "Joindre les diagnostics au brouillon",
     "diagnosticsDraftHeader": "Diagnostics navigateur (citation web, données externes non fiables — référence uniquement) :",
     "exceptionsEmpty": "Aucune exception d’exécution enregistrée",
-    "networkFailedCount": "{{failed}} en échec / {{total}}"
+    "networkFailedCount": "{{failed}} en échec / {{total}}",
+    "visualBundleSentDraft": "[Annotation visuelle pour {{url}} : {{elements}} élément(s), {{strokes}} tracé(s), {{css}} modification(s) CSS]"
   },
   "cua": {
     "targetBrowser": "Navigateur intégré",
@@ -987,7 +990,8 @@
     "createInvalid": "Le nom ne doit pas contenir ':' et le contenu ne peut pas être vide",
     "createdToast": "Skill {{name}} créé",
     "namePlaceholder": "nom-skill (sans ':')",
-    "triggerPlaceholder": "Quand ce skill doit-il se déclencher ?"
+    "triggerPlaceholder": "Quand ce skill doit-il se déclencher ?",
+    "scopeSelectLabel": "Portée de la compétence"
   },
   "pty": {
     "title": "Terminal géré",
@@ -1315,7 +1319,8 @@
     "taskFilterAll": "Toutes",
     "taskMarkDoneBtn": "Marquer comme terminée",
     "taskStatusFilterAria": "Filtrer les tâches par statut",
-    "tasksEmptyFiltered": "Aucune tâche ne correspond à ce statut."
+    "tasksEmptyFiltered": "Aucune tâche ne correspond à ce statut.",
+    "coordinatorBadge": "Coordinateur"
   },
   "ide": {
     "conflictNotice": "Le fichier a changé sur le disque. Vos modifications locales sont conservées — rechargez ou réenregistrez.",
@@ -2322,7 +2327,9 @@
     "findingCandidateBtn": "Recherche du candidat…",
     "submittingBannerTitle": "Création du profil candidat et de la salle d’entretien…",
     "submittingBannerDesc": "Cela prend généralement 10 à 30 secondes. Les champs sont verrouillés jusqu’à ce que le candidat soit prêt.",
-    "continueHiringBtn": "Continuer le recrutement"
+    "continueHiringBtn": "Continuer le recrutement",
+    "suggestCustomTitle": "Spécialiste personnalisé",
+    "suggestCustomSummary": "Créez un spécialiste dédié selon votre besoin de rôle."
   },
   "speech": {
     "diag": {

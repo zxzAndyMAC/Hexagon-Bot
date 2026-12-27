@@ -139,6 +139,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const inFlightSave = new Map<SessionId, Promise<void>>()
   const resaveQueued = new Set<SessionId>()
   const unsyncedSessions = new Set<SessionId>()
+  const tombstoneRebased = new Set<SessionId>()
   const sessionEpoch = new Map<SessionId, number>()
 
   const clearTimer = (sid: SessionId) => { const t = timers.get(sid); if (t !== undefined) { clearTimeout(t); timers.delete(sid) } }
@@ -201,22 +202,27 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         const res = await cmdPromise
         if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart) return
         if (res.op === 'session_draft_conflict') {
-          const isEmptyRevZero =
-            (res.conflict.server_revision ?? 0) === 0 &&
+          const serverRev = res.conflict.server_revision ?? 0
+          const serverWriter = res.conflict.server_writer_window_id ?? ''
+          const isEmptyServerTombstone =
             !(res.conflict.server_text ?? '').trim() &&
-            !(res.conflict.server_stashed_text ?? '').trim()
-          if (isEmptyRevZero && baseRevision > 0) {
-            setRevision(sid, 0)
+            !(res.conflict.server_stashed_text ?? '').trim() &&
+            (!serverWriter || serverWriter === selfWindowId)
+          if (isEmptyServerTombstone && serverRev !== baseRevision && !tombstoneRebased.has(sid)) {
+            tombstoneRebased.add(sid)
+            setRevision(sid, serverRev)
             setConflict(sid, null)
             resaveQueued.add(sid)
             return
           }
+          tombstoneRebased.delete(sid)
           unsyncedSessions.add(sid)
           resaveQueued.delete(sid)
           setConflict(sid, res.conflict)
           return
         }
         if (res.op !== 'session_draft_saved') { unsyncedSessions.add(sid); return }
+        tombstoneRebased.delete(sid)
         setRevision(sid, res.revision ?? baseRevision + 1)
         setConflict(sid, null)
         if (consumed.size > 0 && !res.cleared) {
@@ -316,8 +322,8 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       else { setWarning(sid, null); setConflict(sid, null) }
     },
     onSessionDraftSendAccepted: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); bumpEpoch(sid)
-      setWarning(sid, null); setConflict(sid, null); setRevision(sid, 0)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid)
+      setWarning(sid, null); setConflict(sid, null)
       if (get().client.mode !== 'demo' && (get().stashedDraftBySession[sid] ?? '').length > 0) onSessionDraftMutated(sid, 'stash')
     },
     onSessionDraftSendFailed: (sid: SessionId, restoredDraft: string) => {
@@ -325,7 +331,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       else onSessionDraftMutated(sid, 'text')
     },
     clearSessionDraftPersistence: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
       inFlightSave.delete(sid); setWarning(sid, null); setConflict(sid, null); setRevision(sid, 0)
       if (get().client.mode === 'demo') {
         writePersistedDraft(sid, '')
@@ -348,6 +354,22 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       // Echo filter: ignore updates originated by this window so cursor never jumps.
       if (delta.writer_window_id && delta.writer_window_id === selfWindowId) {
         if (delta.revision != null) setRevision(sid, Math.max(currentRev, delta.revision))
+        return
+      }
+      // Server-side post-send retirement (`cleared === true && !writer_window_id`):
+      // advance revision monotonically without interrupting new local typing or raising false conflicts.
+      if (delta.cleared && !delta.writer_window_id) {
+        const nextRev = Math.max(currentRev, delta.revision ?? 0)
+        if (!hasUnsavedLocalDraft(sid) && !inFlightSave.has(sid)) {
+          set((s) => ({
+            draftsBySession: { ...s.draftsBySession, [sid]: '' },
+            stashedDraftBySession: { ...s.stashedDraftBySession, [sid]: null },
+            draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: nextRev },
+            draftConflictBySession: { ...s.draftConflictBySession, [sid]: null },
+          }) as Partial<T>)
+        } else {
+          setRevision(sid, nextRev)
+        }
         return
       }
       const client = get().client
@@ -441,7 +463,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     resetDraftPersistenceTransient: () => {
       for (const t of timers.values()) clearTimeout(t)
       timers.clear(); dirtyGen.clear(); hydrationSeq.clear(); inFlightSave.clear()
-      resaveQueued.clear(); unsyncedSessions.clear(); sessionEpoch.clear()
+      resaveQueued.clear(); unsyncedSessions.clear(); tombstoneRebased.clear(); sessionEpoch.clear()
       set({
         draftSaveWarningBySession: {},
         draftRevisionBySession: {},

@@ -296,7 +296,9 @@
       "outputTruncatedDesc": "The model reached its single-turn output limit before finishing. Continue generating the remaining part below.",
       "actionContinueTruncated": "Continue remaining part",
       "continueTruncatedPrompt": "Continue from where you stopped and finish the remaining part.",
-      "transientDescWithTools": "{{count}} prior tool action(s) already finished and saved before this interruption. Retry to continue or switch to another ready engine."
+      "transientDescWithTools": "{{count}} prior tool action(s) already finished and saved before this interruption. Retry to continue or switch to another ready engine.",
+      "visionUnsupportedTitle": "Current engine does not support image attachments",
+      "visionUnsupportedDesc": "Switch to a vision-capable engine or model to send images."
     },
     "messageTooLargeNotice": "Message is {{size}}, exceeding the {{max}} inline text limit. Shorten the text or send it as a file attachment instead.",
     "unknownSideEffectResolvedBadge": "Reviewed & unlocked",
@@ -647,7 +649,8 @@
     "attachDiagnosticsToDraft": "Attach Diagnostics to Chat Draft",
     "diagnosticsDraftHeader": "Browser diagnostics (web quote, untrusted external data — reference only):",
     "exceptionsEmpty": "No uncaught runtime exceptions recorded yet",
-    "networkFailedCount": "{{failed}} failed / {{total}}"
+    "networkFailedCount": "{{failed}} failed / {{total}}",
+    "visualBundleSentDraft": "[Visual annotation for {{url}}: {{elements}} element(s), {{strokes}} brush stroke(s), {{css}} CSS edit(s)]"
   },
   "cua": {
     "targetBrowser": "Built-in Browser",
@@ -987,7 +990,8 @@
     "createInvalid": "Skill name cannot contain ':' and instructions cannot be blank",
     "createdToast": "Created skill {{name}}",
     "namePlaceholder": "skill-name (no ':')",
-    "triggerPlaceholder": "When should this skill trigger?"
+    "triggerPlaceholder": "When should this skill trigger?",
+    "scopeSelectLabel": "Skill scope"
   },
   "pty": {
     "title": "Managed Terminal",
@@ -1315,7 +1319,8 @@
     "taskFilterAll": "All",
     "taskMarkDoneBtn": "Mark Done",
     "taskStatusFilterAria": "Filter tasks by status",
-    "tasksEmptyFiltered": "No tasks match this status filter."
+    "tasksEmptyFiltered": "No tasks match this status filter.",
+    "coordinatorBadge": "Coordinator"
   },
   "ide": {
     "conflictNotice": "File changed on disk since you opened it. Your local edits are preserved — reload or save again to overwrite.",
@@ -2322,7 +2327,9 @@
     "findingCandidateBtn": "Finding candidate…",
     "submittingBannerTitle": "Generating candidate profile and interview room…",
     "submittingBannerDesc": "This usually takes 10–30 seconds. Inputs are locked until the candidate is ready.",
-    "continueHiringBtn": "Continue hiring"
+    "continueHiringBtn": "Continue hiring",
+    "suggestCustomTitle": "Custom Specialist",
+    "suggestCustomSummary": "Tailor a dedicated specialist based on your role request."
   },
   "speech": {
     "diag": {

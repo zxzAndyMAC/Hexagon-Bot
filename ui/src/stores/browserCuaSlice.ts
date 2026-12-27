@@ -6,7 +6,7 @@ import {
   type BrowserInputAction, type BrowserNavigationAction, type BrowserSessionLifecycleState,
   type BrowserViewport, type CuaControlAction, type CuaEmergencyStopAck, type CuaGlobalSnapshot,
   type CuaRunSnapshot, type FrameId, type ImagePoint, type ProtocolError, type SafeU64,
-  type SessionId, type SessionSummary,
+  type SessionId, type SessionSummary, type Sha256Hex,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { clampBrowserViewport } from '@/lib/browserViewport'
@@ -54,9 +54,30 @@ function decodeBase64Strict(raw: string): Uint8Array | null {
   } catch { return null }
 }
 
+async function computeChunksSha256Hex(chunks: readonly Uint8Array[], totalBytes: number): Promise<Sha256Hex | null> {
+  if (typeof globalThis.crypto?.subtle?.digest !== 'function') return null
+  try {
+    const merged = new Uint8Array(totalBytes)
+    let pos = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, pos)
+      pos += chunk.byteLength
+    }
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', merged)
+    const bytes = new Uint8Array(digest)
+    let hex = ''
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i].toString(16).padStart(2, '0')
+    }
+    return hex.length === 64 ? hex : null
+  } catch {
+    return null
+  }
+}
+
 export interface BrowserCuaSlice {
   sidecarTab: 'browser' | 'git' | 'ide'; browserAnnotateMode: boolean; browserDevToolsOpen: boolean; browserUrl: string
-  browserSessionId: SessionId | null; browserAttemptGen: number; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
+  browserSessionId: SessionId | null; browserAttemptGen: number; browserNavigatedInGen: number | null; browserClosingPending: boolean; browserLifecycle: BrowserSessionLifecycleState
   browserFrame: BrowserFrameSummary | null; browserFrameBlobUrl: string | null; browserFrameLoading: boolean
   browserFrameError: string | null; browserLastOpenError: string | null; browserFrameResetSeq: number
   browserDiagnostics: BrowserDiagnosticsSnapshot | null; browserLastDraft: BrowserAnnotationDraft | null
@@ -89,6 +110,7 @@ export interface BrowserCuaHostState extends BrowserCuaSlice {
   daemonInstanceEpoch: SafeU64 | null
   sidecarOpen: boolean
   openWorkbenchTab: (kind: 'browser' | 'ide' | 'diff' | 'worktree' | 'terminal' | 'launcher' | 'artifact', title?: string) => void
+  setBrushScreenshotRef?: (sha256: Sha256Hex | null) => void
 }
 
 export interface BrowserSubRef {
@@ -118,10 +140,12 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
     activeBrowserFrameFetchKey = null
     loadedBrowserFrameKey = null
     if (opts?.bumpOpenGen) { browserOpenGen += 1; browserOpGen += 1 }
+    if (opts?.clearFrame) get().setBrushScreenshotRef?.(null)
     revokeBrowserBlobUrl(get().browserFrameBlobUrl)
     set((s) => ({
       browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
       browserFrame: opts?.clearFrame ? null : s.browserFrame,
+      browserNavigatedInGen: opts?.bumpOpenGen ? null : s.browserNavigatedInGen,
       browserLastOpenError: opts?.clearOpenError ? null : s.browserLastOpenError,
       browserFrameResetSeq: opts?.bumpResetSeq ? s.browserFrameResetSeq + 1 : s.browserFrameResetSeq,
     }) as Partial<T>)
@@ -259,7 +283,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
 
   const slice: BrowserCuaSlice = {
     sidecarTab: 'browser', browserAnnotateMode: false, browserDevToolsOpen: false,
-    browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0,
+    browserUrl: 'http://localhost:1420/demo-app', browserSessionId: null, browserAttemptGen: 0, browserNavigatedInGen: null,
     browserClosingPending: false, browserLifecycle: 'closed', browserFrame: null,
     browserFrameBlobUrl: null, browserFrameLoading: false, browserFrameError: null,
     browserLastOpenError: null, browserFrameResetSeq: 0, browserDiagnostics: null, browserLastDraft: null,
@@ -287,7 +311,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       invalidateBrowserSurface({ clearFrame: true, clearOpenError: true, bumpResetSeq: true })
       const clampedViewport = viewport ? clampBrowserViewport(viewport) : null
       set({
-        browserAttemptGen: openGen, browserSessionId: sessionId, browserLifecycle: 'opening',
+        browserAttemptGen: openGen, browserNavigatedInGen: null, browserSessionId: sessionId, browserLifecycle: 'opening',
         browserClosingPending: false, browserLastOpenError: null, browserLastDraft: null,
         browserDiagnostics: prevSessionId && prevSessionId !== sessionId ? null : get().browserDiagnostics,
       } as Partial<T>)
@@ -438,11 +462,13 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
             if (assembled !== expectedTotal) throw failFrame()
             if (!isFenceValid()) return null
             const blobUrl = URL.createObjectURL(new Blob(chunks as BlobPart[], { type: 'image/png' }))
+            const sha256Hex = await computeChunksSha256Hex(chunks, assembled)
             if (!isFenceValid()) { revokeBrowserBlobUrl(blobUrl); return null }
             const latestPrev = get().browserFrameBlobUrl
             if (latestPrev && latestPrev !== blobUrl) revokeBrowserBlobUrl(latestPrev)
             if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
             loadedBrowserFrameKey = fetchKey
+            if (sha256Hex) get().setBrushScreenshotRef?.(sha256Hex)
             set({ browserFrameBlobUrl: blobUrl, browserFrameLoading: false, browserFrameError: null } as Partial<T>)
             return blobUrl
           }
@@ -469,6 +495,7 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       try {
         await client.command({ op: 'navigate_browser', session_id: sessionId, action: safeAction })
         if (openGen !== browserOpenGen || opGen !== browserOpGen || get().client !== client) return
+        if (safeAction.kind === 'navigate') set({ browserNavigatedInGen: openGen } as Partial<T>)
         const [frameRes, diagRes] = await Promise.all([
           client.query({ op: 'get_browser_frame_summary', session_id: sessionId }).catch(() => null),
           client.query({ op: 'get_browser_diagnostics', session_id: sessionId, limit: 128 }).catch(() => null),

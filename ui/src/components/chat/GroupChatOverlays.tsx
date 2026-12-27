@@ -8,6 +8,7 @@ import type { Group, SessionId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
+import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { GroupTasksDrawer } from './GroupTasksDrawer'
 
@@ -18,12 +19,31 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
   const resolveAvatar = useAvatarResolver(avatarHashes)
   const taskTotalCount = useAppStore((s) => s.groupTaskMetaByGroup[group.group_id]?.totalCount ?? 0)
   const renameGroup = useAppStore((s) => s.renameGroup)
+  const listGroupTasks = useAppStore((s) => s.listGroupTasks)
+  const subscribeGroupTasks = useAppStore((s) => s.subscribeGroupTasks)
+  const unsubscribeGroupTasks = useAppStore((s) => s.unsubscribeGroupTasks)
 
   const [membersOpen, setMembersOpen] = useState(false)
   const [tasksOpen, setTasksOpen] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [nameDraft, setNameDraft] = useState(group.display_name)
   const containerRef = useRef<HTMLDivElement | null>(null)
+
+  const leadBotId = group.policy.routing_mode.kind === 'lead_bot' ? group.policy.routing_mode.lead_bot_id : null
+
+  // V42-P0-1 (INV-V42-03): Keep group task count & stream subscribed even while drawer is closed
+  // so header task badge updates immediately (0 -> N) when the coordinator creates/delegates tasks.
+  useEffect(() => {
+    void listGroupTasks(group.group_id, { sessionId, includeClosed: false })
+  }, [group.group_id, sessionId, listGroupTasks])
+
+  useEffect(() => {
+    if (tasksOpen) return
+    void subscribeGroupTasks(group.group_id)
+    return () => {
+      void unsubscribeGroupTasks()
+    }
+  }, [group.group_id, tasksOpen, subscribeGroupTasks, unsubscribeGroupTasks])
 
   useEffect(() => {
     if (!membersOpen) return
@@ -144,7 +164,9 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
         <CheckSquare className="size-3.5 shrink-0" />
         <span className="hidden @lg:inline">{t('group.tasksTitle')}</span>
         {taskTotalCount > 0 && (
-          <span className="font-mono text-[10.5px] text-ink-3 tabular-nums">{taskTotalCount}</span>
+          <span data-group-tasks-badge className="font-mono text-[10.5px] text-ink-3 tabular-nums">
+            {taskTotalCount}
+          </span>
         )}
       </button>
 
@@ -180,6 +202,11 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
                   cutoutBg="inset"
                 />
                 <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">{bot.display_name}</span>
+                {leadBotId === bot.bot_id && (
+                  <Badge variant="info" data-group-coordinator-badge={bot.bot_id} className="shrink-0">
+                    {t('group.coordinatorBadge')}
+                  </Badge>
+                )}
               </div>
             ))}
           </div>

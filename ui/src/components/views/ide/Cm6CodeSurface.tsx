@@ -553,6 +553,9 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
       view.dispatch({
         changes: { from: 0, to: currentDoc.length, insert: value },
       })
+      const head = view.state.selection.main.head
+      const lineObj = view.state.doc.lineAt(head)
+      callbacksRef.current.onCursorChange?.({ line: lineObj.number, col: head - lineObj.from + 1 })
     } finally {
       suppressOnChangeRef.current = false
     }

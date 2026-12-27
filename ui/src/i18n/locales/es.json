@@ -296,7 +296,9 @@
       "outputTruncatedDesc": "El modelo alcanzó su límite de salida en un turno antes de terminar. Continúa generando el resto abajo.",
       "actionContinueTruncated": "Continuar el resto",
       "continueTruncatedPrompt": "Continúa desde donde te detuviste y completa la parte restante.",
-      "transientDescWithTools": "{{count}} acción(es) de herramienta anterior(es) ya finalizaron y se guardaron antes de esta interrupción. Reintenta para continuar o cambia a otro motor listo."
+      "transientDescWithTools": "{{count}} acción(es) de herramienta anterior(es) ya finalizaron y se guardaron antes de esta interrupción. Reintenta para continuar o cambia a otro motor listo.",
+      "visionUnsupportedTitle": "El motor actual no admite archivos adjuntos de imagen",
+      "visionUnsupportedDesc": "Cambia a un motor o modelo con capacidad visual para enviar imágenes."
     },
     "messageTooLargeNotice": "El mensaje ocupa {{size}} y supera el límite de texto en línea de {{max}}. Acorta el texto o envíalo como archivo adjunto.",
     "unknownSideEffectResolvedBadge": "Revisado y desbloqueado",
@@ -647,7 +649,8 @@
     "attachDiagnosticsToDraft": "Adjuntar diagnósticos al borrador",
     "diagnosticsDraftHeader": "Diagnósticos del navegador (cita web, datos externos no confiables — solo referencia):",
     "exceptionsEmpty": "Aún no se registraron excepciones de ejecución",
-    "networkFailedCount": "{{failed}} con error / {{total}}"
+    "networkFailedCount": "{{failed}} con error / {{total}}",
+    "visualBundleSentDraft": "[Anotación visual para {{url}}: {{elements}} elemento(s), {{strokes}} trazo(s), {{css}} cambio(s) CSS]"
   },
   "cua": {
     "targetBrowser": "Navegador integrado",
@@ -987,7 +990,8 @@
     "createInvalid": "El nombre no puede contener ':' y el contenido no puede estar vacío",
     "createdToast": "Skill {{name}} creado",
     "namePlaceholder": "nombre-skill (sin ':')",
-    "triggerPlaceholder": "¿Cuándo debe activarse?"
+    "triggerPlaceholder": "¿Cuándo debe activarse?",
+    "scopeSelectLabel": "Ámbito de la habilidad"
   },
   "pty": {
     "title": "Terminal gestionada",
@@ -1315,7 +1319,8 @@
     "taskFilterAll": "Todas",
     "taskMarkDoneBtn": "Marcar como hecha",
     "taskStatusFilterAria": "Filtrar tareas por estado",
-    "tasksEmptyFiltered": "No hay tareas que coincidan con este estado."
+    "tasksEmptyFiltered": "No hay tareas que coincidan con este estado.",
+    "coordinatorBadge": "Coordinador"
   },
   "ide": {
     "conflictNotice": "El archivo cambió en disco. Tus ediciones locales se conservaron — recarga o guarda de nuevo.",
@@ -2322,7 +2327,9 @@
     "findingCandidateBtn": "Buscando candidato…",
     "submittingBannerTitle": "Generando perfil del candidato y sala de entrevista…",
     "submittingBannerDesc": "Esto suele tardar entre 10 y 30 segundos. Los campos están bloqueados hasta que el candidato esté listo.",
-    "continueHiringBtn": "Seguir contratando"
+    "continueHiringBtn": "Seguir contratando",
+    "suggestCustomTitle": "Especialista personalizado",
+    "suggestCustomSummary": "Configura un especialista dedicado según tu solicitud de rol."
   },
   "speech": {
     "diag": {

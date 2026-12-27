@@ -71,7 +71,20 @@ export function WorkspaceSetPanel() {
     return map
   }, [boundWorkspaces])
 
-  const effectivePrimary = primaryScopeId || boundWorkspaces[0]?.scope_id || ''
+  const linkedScopeIds = useMemo(
+    () => new Set(linkedRoots.map((r) => r.workspace_scope_id)),
+    [linkedRoots],
+  )
+
+  const fallbackPrimary = useMemo(
+    () =>
+      boundWorkspaces.find((ws) => !linkedScopeIds.has(ws.scope_id))?.scope_id ??
+      boundWorkspaces[0]?.scope_id ??
+      '',
+    [boundWorkspaces, linkedScopeIds],
+  )
+
+  const effectivePrimary = primaryScopeId || fallbackPrimary
 
   const handleAddLinkedRoot = () => {
     const alias = newAlias.trim().toLowerCase()
@@ -93,6 +106,9 @@ export function WorkspaceSetPanel() {
       setLocalError(t('p2b.workspaceSetDuplicate'))
       return
     }
+    if (!primaryScopeId && effectivePrimary) {
+      setPrimaryScopeId(effectivePrimary)
+    }
     setLocalError(null)
     setLinkedRoots((prev) => [
       ...prev,
@@ -113,12 +129,17 @@ export function WorkspaceSetPanel() {
       setLocalError(t('p2b.workspaceSetMaxLinked', { max: MAX_LINKED_WORKSPACE_ROOTS }))
       return
     }
+    // V42-P1-7 (INV-V42-11): Pin primaryScopeId BEFORE pickAndBindWorkspace head-inserts into boundWorkspaces[0].
+    const lockedPrimary = primaryScopeId || fallbackPrimary
+    if (!primaryScopeId && lockedPrimary) {
+      setPrimaryScopeId(lockedPrimary)
+    }
     setPickingLinked(true)
     try {
       const picked = await pickAndBindWorkspace(null, { registerOnly: true })
       if (!picked || picked.status !== 'bound' || picked.scope.kind === 'unbound') return
       const pickedScope = picked.scope
-      if (pickedScope.scope_id === effectivePrimary) {
+      if (pickedScope.scope_id === lockedPrimary) {
         setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
         return
       }

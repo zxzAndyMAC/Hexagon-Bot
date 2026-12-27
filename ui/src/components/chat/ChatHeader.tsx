@@ -237,13 +237,14 @@ export function ChatHeader({
       (hasEligibleNativeBackend || enabledTier0Manifest !== null),
   )
   const isCliOwner = cliLeasePhase === 'cli_pty_owner'
+  const canRetryCliReturn = cliLeasePhase === 'error' && Boolean(cliLease?.lease_id)
   const isCliTransitioning =
     cliLeaseBusy || cliLeasePhase === 'quiescing_for_cli' || cliLeasePhase === 'reconciling_on_exit'
 
   const handleToggleNativeCli = () => {
     if (!sessionId || !primaryBotForCli || isCliTransitioning) return
-    if (isCliOwner) {
-      void reconcileSessionCliPtyExit(sessionId, cliLease?.lease_id ?? null, 0)
+    if (isCliOwner || canRetryCliReturn) {
+      void reconcileSessionCliPtyExit(sessionId, cliLease?.lease_id ?? null, null)
       return
     }
     if (!canSwitchToCli || isStreaming) return
@@ -340,7 +341,7 @@ export function ChatHeader({
                 setTitleDraft(sessionTitle)
                 setRenaming(true)
               }}
-              className="group/title hx-focus inline-flex min-w-0 @[200px]:min-w-[72px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
+              className="group/title hx-focus inline-flex min-w-0 @[180px]:min-w-[72px] @[220px]:min-w-[88px] @[360px]:min-w-[112px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
               <span className="min-w-0 truncate">{sessionTitle}</span>
               <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
@@ -476,16 +477,16 @@ export function ChatHeader({
             type="button"
             data-d61-cli-toggle-btn
             data-d61-lease-state={cliLeasePhase}
-            disabled={isCliTransitioning || (!isCliOwner && (!canSwitchToCli || isStreaming))}
+            disabled={isCliTransitioning || (!isCliOwner && !canRetryCliReturn && (!canSwitchToCli || isStreaming))}
             aria-label={
-              isCliOwner
+              isCliOwner || canRetryCliReturn
                 ? t('cliInterop.returnToChat')
                 : canSwitchToCli
                   ? t('cliInterop.switchToCli')
                   : t('cliInterop.noEligibleCliTitle')
             }
             title={
-              isCliOwner
+              isCliOwner || canRetryCliReturn
                 ? t('cliInterop.returnToChat')
                 : canSwitchToCli
                   ? t('cliInterop.switchToCli')
@@ -493,8 +494,8 @@ export function ChatHeader({
             }
             onClick={handleToggleNativeCli}
             className={[
-              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @lg:px-2.5',
-              isCliOwner
+              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @2xl:px-2.5',
+              isCliOwner || canRetryCliReturn
                 ? 'cursor-pointer bg-hover-2 font-medium text-ink ring-line-strong'
                 : isCliTransitioning || (!canSwitchToCli || isStreaming)
                   ? 'cursor-not-allowed bg-inset text-ink-3 opacity-60 ring-line-soft'
@@ -506,12 +507,12 @@ export function ChatHeader({
             ) : (
               <Terminal className="size-3 shrink-0" aria-hidden="true" />
             )}
-            <span className="hidden whitespace-nowrap @lg:inline">
+            <span className="hidden whitespace-nowrap @2xl:inline">
               {cliLeasePhase === 'quiescing_for_cli'
                 ? t('cliInterop.switchingToCli')
                 : cliLeasePhase === 'reconciling_on_exit'
                   ? t('cliInterop.reconcilingExit')
-                  : isCliOwner
+                  : isCliOwner || canRetryCliReturn
                     ? t('cliInterop.returnToChat')
                     : t('cliInterop.switchToCli')}
             </span>

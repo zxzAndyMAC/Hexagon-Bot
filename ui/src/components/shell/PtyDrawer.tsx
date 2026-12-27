@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { Plus, X } from 'lucide-react'
 import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   findPtyLinksInLine,
   sanitizePtyChunks,
@@ -64,6 +65,9 @@ export function PtyDrawer() {
   )
   const activeCliLeaseBusy = useAppStore((s) =>
     s.activeSessionId ? Boolean(s.cliLeaseBusyBySession[s.activeSessionId]) : false,
+  )
+  const activeCliLeaseError = useAppStore((s) =>
+    s.activeSessionId ? (s.cliLeaseErrorBySession[s.activeSessionId] ?? null) : null,
   )
   const reconcileSessionCliPtyExit = useAppStore((s) => s.reconcileSessionCliPtyExit)
   const ptyTabs = useAppStore((s) => s.ptyTabs)
@@ -290,7 +294,8 @@ export function PtyDrawer() {
       activeCliLease &&
       (activeCliLeasePhase === 'cli_pty_owner' ||
         activeCliLeasePhase === 'quiescing_for_cli' ||
-        activeCliLeasePhase === 'reconciling_on_exit'),
+        activeCliLeasePhase === 'reconciling_on_exit' ||
+        activeCliLeasePhase === 'error'),
   )
 
   const handleRun = async () => {
@@ -454,6 +459,11 @@ export function PtyDrawer() {
                   ? t('cliInterop.modeShared')
                   : t('cliInterop.modeExclusive')}
               </Badge>
+              {activeCliLeaseError && (
+                <span data-pty-d61-lease-error className="truncate text-red-ink">
+                  {formatProtocolErrorMessage(activeCliLeaseError)}
+                </span>
+              )}
             </div>
             <Button
               size="xs"
@@ -465,13 +475,15 @@ export function PtyDrawer() {
                 void reconcileSessionCliPtyExit(
                   activeSessionId,
                   activeCliLease.lease_id,
-                  ptyExited?.exit_code ?? 0,
+                  ptyExited?.exit_code ?? null,
                 )
               }
             >
               {activeCliLeasePhase === 'reconciling_on_exit'
                 ? t('cliInterop.reconcilingExit')
-                : t('cliInterop.returnToChat')}
+                : activeCliLeasePhase === 'error'
+                  ? t('common.retry')
+                  : t('cliInterop.returnToChat')}
             </Button>
           </div>
         )}

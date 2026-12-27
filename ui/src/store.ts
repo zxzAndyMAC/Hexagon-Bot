@@ -488,6 +488,7 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
   // D18 + P0-4 Multi-Tab Managed Terminal PTY + OSC 7501 actions
   setPtyDrawerOpen: (open: boolean) => void
   togglePtyDrawer: () => void
+  attachPtySession: (pty: PtySessionSummary, initialLabel?: string | null) => Promise<PtySessionSummary | null>
   startPtySession: (dimensions?: PtyDimensions, initialLabel?: string | null) => Promise<PtySessionSummary | null>
   switchPtyTab: (ptySessionId: PtySessionId) => void
   closePtyTab: (ptySessionId: PtySessionId, force?: boolean) => Promise<boolean>
@@ -1715,95 +1716,67 @@ export const useAppStore = create<AppState>((set, get) => {
   setPtyDrawerOpen: (ptyDrawerOpen) => set({ ptyDrawerOpen }),
   togglePtyDrawer: () => set((s) => ({ ptyDrawerOpen: !s.ptyDrawerOpen })),
 
+  attachPtySession: async (pty, initialLabel = null) => {
+    const client = get().client
+    const tabIndex = get().ptyTabs.length + 1
+    const newTab: PtyTabState = {
+      id: pty.pty_session_id,
+      title: pty.title?.trim() || initialLabel?.trim() || `${i18n.t('pty.tabLabel')} ${tabIndex}`,
+      session: pty, chunks: [], totalChunksReceived: 0, oscEvents: [], backpressure: null, exited: null,
+    }
+    set((s) => ({
+      ptyDrawerOpen: true,
+      ...mirrorActivePtyTab([...s.ptyTabs.filter((t) => t.id !== pty.pty_session_id), newTab], pty.pty_session_id),
+    }))
+    const prevSub = subRegistry.ptySubs.get(pty.pty_session_id)
+    if (prevSub) { subRegistry.ptySubs.delete(pty.pty_session_id); await prevSub.unsubscribe().catch(() => {}) }
+    const sub = await client.subscribe(
+      { kind: 'pty_output', pty_session_id: pty.pty_session_id },
+      {
+        onEvent: (payload) => {
+          if (get().client !== client || payload.channel !== 'pty_output') return
+          const ev = payload.event
+          const targetId = ev.kind === 'osc7501' ? ev.event.pty_session_id : ev.pty_session_id
+          if (targetId !== pty.pty_session_id) return
+          set((s) => {
+            const idx = s.ptyTabs.findIndex((t) => t.id === targetId)
+            if (idx === -1) return s
+            const tab = s.ptyTabs[idx]
+            let updated: PtyTabState = tab
+            if (ev.kind === 'output_chunk') {
+              updated = { ...tab, chunks: [...tab.chunks.slice(-400), ev.data], totalChunksReceived: tab.totalChunksReceived + 1, backpressure: ev.backpressure ?? tab.backpressure }
+            } else if (ev.kind === 'osc7501') {
+              if (tab.session.state !== 'running') return s
+              updated = { ...tab, oscEvents: [...tab.oscEvents.slice(-50), ev.event], backpressure: ev.event.truncated ? (tab.backpressure ?? { dropped_bytes: 0, truncated: true, coalesced_chunks: 1 }) : tab.backpressure }
+            } else if (ev.kind === 'exited') {
+              const hasNumericExit = ev.exit_code != null
+              updated = { ...tab, session: { ...tab.session, state: hasNumericExit ? 'exited' : 'terminated' }, exited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup }, oscEvents: hasNumericExit ? tab.oscEvents : [] }
+            }
+            const nextTabs = s.ptyTabs.slice()
+            nextTabs[idx] = updated
+            return mirrorActivePtyTab(nextTabs, s.activePtyTabId)
+          })
+        },
+      },
+      { sinceSeq: null },
+    )
+    if (get().client !== client || !get().ptyTabs.some((t) => t.id === pty.pty_session_id)) {
+      await sub.unsubscribe().catch(() => {})
+      return null
+    }
+    subRegistry.ptySubs.set(pty.pty_session_id, sub)
+    return pty
+  },
+
   startPtySession: async (dimensions = { cols: 100, rows: 24 }, initialLabel = null) => {
     const state = get()
     const client = state.client
     const activeSnap = state.activeSessionId ? state.snapshots[state.activeSessionId] : undefined
-    const wsId =
-      activeSnap && activeSnap.summary.workspace.kind !== 'unbound'
-        ? activeSnap.summary.workspace.scope_id
-        : null
+    const wsId = activeSnap && activeSnap.summary.workspace.kind !== 'unbound' ? activeSnap.summary.workspace.scope_id : null
     try {
-      const res = await client.command({
-        op: 'start_pty_session',
-        session_id: state.activeSessionId,
-        workspace_scope_id: wsId,
-        dimensions,
-        initial_label: initialLabel,
-      })
-      if (get().client !== client) return null
-      if (res.op === 'pty_session_started') {
-        const pty = res.pty
-        const tabIndex = get().ptyTabs.length + 1
-        const newTab: PtyTabState = {
-          id: pty.pty_session_id,
-          title: pty.title?.trim() || initialLabel?.trim() || `${i18n.t('pty.tabLabel')} ${tabIndex}`,
-          session: pty,
-          chunks: [],
-          totalChunksReceived: 0,
-          oscEvents: [],
-          backpressure: null,
-          exited: null,
-        }
-        set((s) => ({
-          ptyDrawerOpen: true,
-          ...mirrorActivePtyTab([...s.ptyTabs.filter((t) => t.id !== pty.pty_session_id), newTab], pty.pty_session_id),
-        }))
-        const sub = await client.subscribe(
-          { kind: 'pty_output', pty_session_id: pty.pty_session_id },
-          {
-            onEvent: (payload) => {
-              if (get().client !== client) return
-              if (payload.channel !== 'pty_output') return
-              const ev = payload.event
-              const targetId = ev.kind === 'osc7501' ? ev.event.pty_session_id : ev.pty_session_id
-              if (targetId !== pty.pty_session_id) return
-              set((s) => {
-                const idx = s.ptyTabs.findIndex((t) => t.id === targetId)
-                if (idx === -1) return s
-                const tab = s.ptyTabs[idx]
-                let updated: PtyTabState = tab
-                if (ev.kind === 'output_chunk') {
-                  updated = {
-                    ...tab,
-                    chunks: [...tab.chunks.slice(-400), ev.data],
-                    totalChunksReceived: tab.totalChunksReceived + 1,
-                    backpressure: ev.backpressure ?? tab.backpressure,
-                  }
-                } else if (ev.kind === 'osc7501') {
-                  if (tab.session.state !== 'running') return s
-                  updated = {
-                    ...tab,
-                    oscEvents: [...tab.oscEvents.slice(-50), ev.event],
-                    backpressure: ev.event.truncated
-                      ? (tab.backpressure ?? { dropped_bytes: 0, truncated: true, coalesced_chunks: 1 })
-                      : tab.backpressure,
-                  }
-                } else if (ev.kind === 'exited') {
-                  const hasNumericExit = ev.exit_code != null
-                  updated = {
-                    ...tab,
-                    session: { ...tab.session, state: hasNumericExit ? 'exited' : 'terminated' },
-                    exited: { exit_code: ev.exit_code ?? null, cleanup: ev.cleanup },
-                    oscEvents: hasNumericExit ? tab.oscEvents : [],
-                  }
-                }
-                const nextTabs = s.ptyTabs.slice()
-                nextTabs[idx] = updated
-                return mirrorActivePtyTab(nextTabs, s.activePtyTabId)
-              })
-            },
-          },
-          { sinceSeq: null },
-        )
-        if (get().client !== client || !get().ptyTabs.some((t) => t.id === pty.pty_session_id)) {
-          await sub.unsubscribe().catch(() => {})
-          return null
-        }
-        subRegistry.ptySubs.set(pty.pty_session_id, sub)
-        return pty
-      }
-      return null
+      const res = await client.command({ op: 'start_pty_session', session_id: state.activeSessionId, workspace_scope_id: wsId, dimensions, initial_label: initialLabel })
+      if (get().client !== client || res.op !== 'pty_session_started') return null
+      return await get().attachPtySession(res.pty, initialLabel)
     } catch (err) {
       if (get().client === client) pushErrorToast(normalizeProtocolError(err))
       return null

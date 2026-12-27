@@ -135,6 +135,7 @@ export function ChatMessageItem({
   const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
   const requestInspectUnknownSideEffect = useAppStore((s) => s.requestInspectUnknownSideEffect)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
@@ -373,6 +374,7 @@ export function ChatMessageItem({
             botLabel={botLabel}
             resolved={isResolvedUnknown}
             canRetryTurn={canRetryNoticeTurn}
+            retrying={Boolean(sessionId && sessionDeepOpPending === `retry:${sessionId}`)}
             continuing={continuingTruncated}
             onAction={handleNoticeAction}
             onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}

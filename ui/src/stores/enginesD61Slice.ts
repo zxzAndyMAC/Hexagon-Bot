@@ -16,6 +16,7 @@ import {
   type EpochRotationScope,
   type EpochTriggerSource,
   type ProtocolError,
+  type PtySessionSummary,
   type SessionId,
   type UuidV7,
 } from '@hexagon/protocol-ts'
@@ -254,6 +255,7 @@ export interface EnginesD61SliceHost extends EnginesD61Slice {
   client: HexClient
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
   setPtyDrawerOpen: (open: boolean) => void
+  attachPtySession: (pty: PtySessionSummary, initialLabel?: string | null) => Promise<PtySessionSummary | null>
   probeAllBackends: () => Promise<unknown>
   refreshSessionSnapshot: (sessionId: SessionId) => Promise<unknown>
   rotateContextEpoch: (input: {
@@ -430,6 +432,8 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         if (!isFresh(key, seq, client)) return null
         if (res.op !== 'cli_pty_switched') return null
         const lease = res.lease
+        const cols = opts?.cols ?? 100
+        const rows = opts?.rows ?? 24
         set((s) => ({
           cliLeaseBySession: { ...s.cliLeaseBySession, [sessionId]: lease },
           cliLeasePhaseBySession: {
@@ -438,7 +442,21 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
           },
           cliLeaseErrorBySession: { ...s.cliLeaseErrorBySession, [sessionId]: null },
         }) as Partial<T>)
-        get().setPtyDrawerOpen(true)
+        if (lease.pty_session_id) {
+          await get().attachPtySession(
+            {
+              pty_session_id: lease.pty_session_id,
+              session_id: sessionId,
+              title: lease.backend_id,
+              state: 'running',
+              dimensions: { cols, rows },
+              started_at_ms: lease.started_at_ms,
+            },
+            lease.backend_id,
+          )
+        } else {
+          get().setPtyDrawerOpen(true)
+        }
         return lease
       } catch (err) {
         if (isFresh(key, seq, client)) {
@@ -455,7 +473,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
       }
     },
 
-    reconcileSessionCliPtyExit: async (sessionId, leaseId, exitCode = 0) => {
+    reconcileSessionCliPtyExit: async (sessionId, leaseId, exitCode = null) => {
       if (leaseBusySessions.has(sessionId)) return null
       const activeLease = get().cliLeaseBySession[sessionId]
       const targetLeaseId = leaseId ?? activeLease?.lease_id ?? null
