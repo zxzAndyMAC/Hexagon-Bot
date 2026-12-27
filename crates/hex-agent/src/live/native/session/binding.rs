@@ -97,7 +97,7 @@ impl NativeBinding {
         {
             return Err(Stale);
         }
-        if self.linked_roots.len() >= 8 || (!self.workspace_bound && !self.linked_roots.is_empty())
+        if self.linked_roots.len() > 8 || (!self.workspace_bound && !self.linked_roots.is_empty())
         {
             return Err(Denied);
         }

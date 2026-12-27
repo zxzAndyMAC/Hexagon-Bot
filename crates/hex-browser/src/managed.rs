@@ -1,4 +1,4 @@
-//! macOS, pinned Chrome for Testing 159.0.8154.59 mac-arm64. See README.
+//! macOS signed Chrome/Chromium bundles and session-private CDP pipes.
 //! Provision the bundle in a trusted, private, non-writable-by-others location.
 //! Verification is independent of session startup and is shared on warm reopen.
 use crate::{
@@ -17,9 +17,8 @@ use nix::{
     unistd::{Pid, getpgid},
 };
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     os::{
         fd::AsFd,
@@ -36,10 +35,8 @@ use std::{
 };
 use tempfile::TempDir;
 
-const TREE: &str = "a5c305c39cd5e15970a77530db09d7ed3ac3acf799f601741a682f12115de8da";
-const EXE: &str = "Contents/MacOS/Google Chrome for Testing";
+const CFT: &str = "Google Chrome for Testing.app";
 const MAX_PACKET: usize = 24 * 1024 * 1024;
-const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Mandatory proxy bypass list for dev-egress sessions so Chromium cannot
 /// silently bypass the controlled loopback proxy for `127.0.0.1` / `localhost`.
@@ -55,7 +52,8 @@ pub fn dev_chromium_args(proxy_port: u16) -> Result<Vec<String>> {
         format!("--proxy-bypass-list={DEV_PROXY_BYPASS_LIST}"),
         "--disable-quic".to_owned(),
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1".to_owned(),
-        "--disable-features=ServiceWorkerBypassFetchHandler,AsyncDns".to_owned(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
+        "--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,OptimizationHints,Translate,BackForwardCache,GlobalMediaControls,AutofillServerCommunication,ServiceWorkerBypassFetchHandler,SpareRendererForSitePerProcess".to_owned(),
     ])
 }
 
@@ -80,8 +78,7 @@ pub fn dev_seatbelt_profile(proxy_port: u16, profile_dir: &Path) -> Result<Strin
     ))
 }
 
-/// Fail-closed check (`INV-ADE-17`): verifies macOS egress containment can be
-/// enforced before launching a dev-egress renderer.
+/// Compatibility helper for profile consumers. Chrome helpers must initialize their own sandbox.
 pub fn dev_egress_containment_check(
     proxy_port: u16,
     profile_dir: &Path,
@@ -101,69 +98,150 @@ fn stamp(m: &fs::Metadata) -> Stamp {
 
 struct Bundle {
     root: PathBuf,
+    exe: PathBuf,
     files: Vec<(PathBuf, Stamp)>,
+}
+
+fn candidates(data: &Path, executable: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = vec![data.join(CFT)];
+    if let Some(contents) = executable.and_then(|p| {
+        p.ancestors().find(|a| {
+            a.ends_with("Contents")
+                && a.parent()
+                    .and_then(Path::extension)
+                    .is_some_and(|e| e == "app")
+        })
+    }) {
+        paths.push(contents.join("Resources").join(CFT));
+    }
+    paths.push(Path::new("/Applications").join(CFT));
+    if let Some(cache) = home.map(|h| h.join("Library/Caches/ms-playwright"))
+        && cache.canonicalize().is_ok_and(|p| p == cache)
+        && let Ok(versions) = fs::read_dir(cache)
+    {
+        let mut versions: Vec<_> = versions
+            .flatten()
+            .filter_map(|e| {
+                let n = e
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("chromium-")?
+                    .parse::<u64>()
+                    .ok()?;
+                Some((std::cmp::Reverse(n), e.path()))
+            })
+            .collect();
+        versions.sort();
+        for (_, dir) in versions {
+            let platform = if cfg!(target_arch = "aarch64") {
+                "chrome-mac-arm64"
+            } else {
+                "chrome-mac-x64"
+            };
+            paths.push(dir.join(platform).join(CFT));
+        }
+    }
+    paths.push("/Applications/Google Chrome.app".into());
+    paths.push("/Applications/Chromium.app".into());
+    paths
+}
+
+fn trusted(m: &fs::Metadata, uid: u32, user: bool) -> bool {
+    (m.uid() == uid || !user && m.uid() == 0)
+        && (m.file_type().is_symlink() || m.mode() & 0o002 == 0)
 }
 
 impl Bundle {
     fn verify(root: &Path) -> io::Result<Self> {
-        let mut bundle = Bundle {
-            root: root.canonicalize()?,
-            files: Vec::new(),
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if !root.is_absolute() || root.canonicalize()?.as_os_str() != root.as_os_str() {
+            return Err(invalid());
+        }
+        let user = root.components().any(|c| c.as_os_str() == "ms-playwright");
+        let uid = Command::new("/usr/bin/id").env_clear().arg("-u").output()?;
+        if !uid.status.success() {
+            return Err(invalid());
+        }
+        let uid = String::from_utf8_lossy(&uid.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| invalid())?;
+        for dir in root.ancestors().skip(1) {
+            let m = dir.symlink_metadata()?;
+            let cache_dir = user && dir.components().any(|c| c.as_os_str() == "ms-playwright");
+            if !trusted(&m, uid, cache_dir)
+                && !(m.uid() == 0 && !cache_dir && m.mode() & 0o1000 != 0)
+            {
+                return Err(invalid());
+            }
+        }
+        let requirement = match root.file_name().and_then(|n| n.to_str()) {
+            Some(CFT) => {
+                r#"anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" and identifier "com.google.chrome.for.testing""#
+            }
+            Some("Google Chrome.app") => {
+                r#"anchor apple generic and certificate leaf[subject.OU] = "EQHXZ8M8AV" and identifier "com.google.Chrome""#
+            }
+            Some("Chromium.app") => {
+                r#"anchor apple generic and identifier "org.chromium.Chromium" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#
+            }
+            _ => return Err(invalid()),
         };
-        let mut hash = Sha256::new();
-        bundle.walk(Path::new(""), &mut hash)?;
-        if hash
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-            != TREE
-        {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(bundle)
-    }
-
-    fn walk(&mut self, relative: &Path, hash: &mut Sha256) -> io::Result<()> {
-        let dir = self.root.join(relative);
-        self.files
-            .push((dir.clone(), stamp(&fs::symlink_metadata(&dir)?)));
-        let mut children = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
-        children.sort_by_key(|file| file.file_name());
-        for child in children {
-            let rel = relative.join(child.file_name());
-            hash.update(rel.as_os_str().as_encoded_bytes());
-            hash.update([0]);
-            let path = child.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.is_dir() {
-                hash.update(b"D");
-                self.walk(&rel, hash)?;
-                continue;
+        let mut files = Vec::new();
+        let mut todo = vec![root.to_owned()];
+        while let Some(path) = todo.pop() {
+            let m = fs::symlink_metadata(&path)?;
+            if !trusted(&m, uid, user) {
+                return Err(invalid());
             }
-            self.files.push((path.clone(), stamp(&meta)));
-            if meta.is_symlink() {
-                hash.update(b"L");
-                hash.update(fs::read_link(path)?.as_os_str().as_encoded_bytes());
-                hash.update([0]);
-            } else if meta.is_file() {
-                hash.update(b"F");
-                let mut file = File::open(path)?;
-                let mut content = Sha256::new();
-                let mut buffer = [0; 65536];
-                loop {
-                    let n = file.read(&mut buffer)?;
-                    if n == 0 {
-                        break;
-                    }
-                    content.update(&buffer[..n]);
+            if m.is_symlink() {
+                if !path.canonicalize()?.starts_with(root) {
+                    return Err(invalid());
                 }
-                hash.update(content.finalize());
-            } else {
-                return Err(io::ErrorKind::InvalidData.into());
+            } else if m.is_dir() {
+                for e in fs::read_dir(&path)? {
+                    todo.push(e?.path());
+                }
+            } else if !m.is_file() {
+                return Err(invalid());
             }
+            files.push((path, stamp(&m)));
         }
-        Ok(())
+        let plist = root.join("Contents/Info.plist");
+        if plist.canonicalize()? != plist {
+            return Err(invalid());
+        }
+        let name = Command::new("/usr/bin/plutil")
+            .env_clear()
+            .args(["-extract", "CFBundleExecutable", "raw", "-o", "-"])
+            .arg(plist)
+            .output()?;
+        let executable = std::str::from_utf8(&name.stdout)
+            .map_err(|_| invalid())?
+            .trim_end_matches('\n');
+        if !name.status.success() || root.file_stem().is_none_or(|s| s != executable) {
+            return Err(invalid());
+        }
+        let exe = root.join("Contents/MacOS").join(executable);
+        if exe.canonicalize()? != exe || !exe.is_file() || exe.metadata()?.mode() & 0o111 == 0 {
+            return Err(invalid());
+        }
+        let status = Command::new("/usr/bin/codesign")
+            .env_clear()
+            .arg("--verify")
+            .arg(format!("-R={requirement}"))
+            .arg(root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            root: root.to_owned(),
+            exe,
+            files,
+        })
     }
 
     fn executable(&self) -> Result<PathBuf> {
@@ -172,7 +250,7 @@ impl Bundle {
                 return Err(Error::Unverified);
             }
         }
-        Ok(self.root.join(EXE))
+        Ok(self.exe.clone())
     }
 }
 
@@ -183,6 +261,7 @@ pub struct BrowserDriver {
     bundle: Arc<Bundle>,
     temp_root: PathBuf,
     gate: Arc<Gate>,
+    controls: Vec<u16>,
 }
 impl BrowserDriver {
     pub fn verify(app: &Path, temp_root: &Path) -> Result<Self> {
@@ -191,7 +270,32 @@ impl BrowserDriver {
             bundle: Arc::new(bundle),
             temp_root: temp_root.canonicalize().map_err(|_| Error::InvalidInput)?,
             gate: Arc::default(),
+            controls: Vec::new(),
         })
+    }
+
+    pub fn discover(data: &Path, temp_root: &Path) -> Option<Self> {
+        candidates(
+            data,
+            std::env::current_exe().ok().as_deref(),
+            std::env::home_dir().as_deref(),
+        )
+        .into_iter()
+        .find_map(|path| Self::verify(&path, temp_root).ok())
+    }
+    // Launch Services may change the executable ctime. Reauthenticate the
+    // complete bundle on drift without replacing the live ownership gate.
+    pub fn refresh(&mut self) -> Result<()> {
+        if self.bundle.executable().is_err() {
+            self.wait_for_cleanup()?;
+            self.bundle =
+                Arc::new(Bundle::verify(&self.bundle.root).map_err(|_| Error::Unverified)?);
+        }
+        Ok(())
+    }
+    pub fn with_control_ports(mut self, ports: &[u16]) -> Self {
+        self.controls = ports.to_vec();
+        self
     }
 
     pub fn open(
@@ -212,8 +316,7 @@ impl BrowserDriver {
     }
 
     /// Opens an isolated dev-egress Chromium session forced through `proxy`
-    /// with Seatbelt single-port TCP containment and `Network.setBypassServiceWorker(true)`.
-    /// Fails closed (`Error::Unsupported`) if renderer egress cannot be constrained (`INV-ADE-17`).
+    /// while preserving Chromium’s own multi-process sandbox.
     pub fn open_dev(
         &self,
         session: SessionId,
@@ -224,10 +327,6 @@ impl BrowserDriver {
         let proxy_port = proxy.port();
         if proxy_port == 0 || proxy.is_revoked() {
             return Err(Error::Denied);
-        }
-        if !Path::new(SANDBOX_EXEC).is_file() {
-            proxy.revoke();
-            return Err(Error::Unsupported);
         }
         let opening = Opening::new(cancel);
         let config = self.clone();
@@ -292,6 +391,7 @@ impl Drop for Owner {
 
 struct Pipe {
     owner: Owner,
+    public_proxy: Option<DevProxy>,
     reader: io::PipeReader,
     writer: io::PipeWriter,
     data: Vec<u8>,
@@ -330,68 +430,28 @@ fn start_owned(
     Ok(owner)
 }
 
-fn browser_command(exe: PathBuf, path: &Path) -> Command {
+fn browser_command(exe: PathBuf, path: &Path, proxy_port: u16) -> Result<Command> {
+    let cache = path.join("cache");
+    fs::create_dir(&cache).map_err(|_| Error::Denied)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).map_err(|_| Error::Denied)?;
+    for dir in [path, &cache] {
+        let m = dir.symlink_metadata().map_err(|_| Error::Denied)?;
+        if !m.is_dir()
+            || m.mode() & 0o777 != 0o700
+            || dir.canonicalize().map_err(|_| Error::Denied)? != dir
+        {
+            return Err(Error::Denied);
+        }
+    }
+    // macOS forbids a second Seatbelt initialization in Chromium helpers.
     let mut command = Command::new(exe);
     command
         .env_clear()
+        .env("PATH", "/usr/bin:/bin")
         .env("HOME", path)
         .env("TMPDIR", path)
-        .current_dir(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--remote-debugging-pipe",
-            "--incognito",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-sync",
-            "--disable-extensions",
-            "--disable-crashpad-for-testing",
-            "--disable-breakpad",
-            "--disable-crash-reporter",
-            "--disable-default-apps",
-            "--disable-domain-reliability",
-            // A single on-demand target does not need a speculative spare
-            // renderer. Site isolation and the sandbox remain enabled.
-            "--disable-features=MediaRouter,OptimizationHints,SpareRendererForSitePerProcess",
-            "--password-store=basic",
-            "--use-mock-keychain",
-            "--disk-cache-size=1",
-            "--window-size=800,600",
-        ])
-        .arg({
-            let mut arg = std::ffi::OsString::from("--user-data-dir=");
-            arg.push(path);
-            arg
-        });
-    #[cfg(test)]
-    command
-        .arg("--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
-        .arg("--no-proxy-server");
-    command
-}
-
-fn browser_command_dev(
-    exe: PathBuf,
-    path: &Path,
-    proxy_port: u16,
-    seatbelt_profile: &str,
-) -> Result<Command> {
-    let dev_args = dev_chromium_args(proxy_port)?;
-    let mut command = Command::new(SANDBOX_EXEC);
-    command
-        .arg("-p")
-        .arg(seatbelt_profile)
-        .arg(exe)
-        .env_clear()
-        .env("HOME", path)
-        .env("TMPDIR", path)
+        .env("CFFIXED_USER_HOME", path)
+        .env("MAC_CHROMIUM_TMPDIR", path)
         .current_dir(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -417,64 +477,28 @@ fn browser_command_dev(
             "--use-mock-keychain",
             "--disk-cache-size=1",
             "--window-size=800,600",
+            "--disable-client-side-phishing-detection",
+            "--disable-notifications",
+            "--mute-audio",
         ])
-        .args(dev_args)
-        .arg({
-            let mut arg = std::ffi::OsString::from("--user-data-dir=");
-            arg.push(path);
-            arg
-        });
+        .args(dev_chromium_args(proxy_port)?);
+    for (prefix, p) in [("--user-data-dir=", path), ("--disk-cache-dir=", &cache)] {
+        let mut arg = std::ffi::OsString::from(prefix);
+        arg.push(p);
+        command.arg(arg);
+    }
     Ok(command)
 }
 
 impl Pipe {
-    fn launch_dev(driver: &BrowserDriver, proxy_port: u16, opening: &Opening) -> Result<Self> {
-        let exe = driver.bundle.executable()?;
-        opening.check()?;
-        let (input, writer) = io::pipe().map_err(|_| Error::Disconnected)?;
-        let (reader, output) = io::pipe().map_err(|_| Error::Disconnected)?;
-        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|_| Error::Disconnected)?;
-        let profile = tempfile::Builder::new()
-            .prefix("hex-cdp-dev-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(&driver.temp_root)
-            .map_err(|_| Error::Denied)?;
-        let owner = start_owned(
-            profile,
-            opening,
-            |path| {
-                let seatbelt =
-                    dev_egress_containment_check(proxy_port, path, Path::new(SANDBOX_EXEC))?;
-                let mut command = browser_command_dev(exe, path, proxy_port, &seatbelt)?;
-                command
-                    .arg("about:blank")
-                    .fd_mappings(vec![
-                        FdMapping {
-                            parent_fd: input.into(),
-                            child_fd: 3,
-                        },
-                        FdMapping {
-                            parent_fd: output.into(),
-                            child_fd: 4,
-                        },
-                    ])
-                    .map_err(|_| Error::Disconnected)?;
-                Ok(command)
-            },
-            TempDir::close,
-        )?;
-        Ok(Self {
-            owner,
-            reader,
-            writer,
-            data: Vec::new(),
-            start: 0,
-            scanned: 0,
-        })
+    fn launch(driver: &BrowserDriver, opening: &Opening) -> Result<Self> {
+        let proxy = DevProxy::public(&driver.controls)?;
+        let mut pipe = Self::launch_dev(driver, proxy.port(), opening)?;
+        pipe.public_proxy = Some(proxy);
+        Ok(pipe)
     }
 
-    fn launch(driver: &BrowserDriver, opening: &Opening) -> Result<Self> {
-        let exe = driver.bundle.executable()?;
+    fn launch_dev(driver: &BrowserDriver, proxy_port: u16, opening: &Opening) -> Result<Self> {
         opening.check()?;
         let (input, writer) = io::pipe().map_err(|_| Error::Disconnected)?;
         let (reader, output) = io::pipe().map_err(|_| Error::Disconnected)?;
@@ -488,7 +512,7 @@ impl Pipe {
             profile,
             opening,
             |path| {
-                let mut command = browser_command(exe, path);
+                let mut command = browser_command(driver.bundle.executable()?, path, proxy_port)?;
                 command
                     .arg("about:blank")
                     .fd_mappings(vec![
@@ -508,6 +532,7 @@ impl Pipe {
         )?;
         Ok(Self {
             owner,
+            public_proxy: None,
             reader,
             writer,
             data: Vec::new(),
@@ -519,6 +544,10 @@ impl Pipe {
 
 impl CdpTransport for Pipe {
     fn send(&mut self, packet: Value) -> Result<()> {
+        let method = packet["method"].as_str().ok_or(Error::Protocol)?;
+        if method.starts_with("Runtime.") && method != "Runtime.enable" {
+            return Err(Error::Denied);
+        }
         let mut frame = serde_json::to_vec(&packet).map_err(|_| Error::Protocol)?;
         if frame.len() > 32768 {
             return Err(Error::InvalidInput);
@@ -683,6 +712,119 @@ mod startup_tests {
         );
         assert_eq!(next.err(), Some(Error::CleanupUnconfirmed));
         sandbox.close()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    type Test = std::result::Result<(), Box<dyn std::error::Error>>;
+    #[test]
+    fn both_proxy_modes_share_the_isolated_launch_contract() -> Test {
+        for port in [23456, 45678] {
+            let d = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let profile = d.path().canonicalize()?;
+            let exe = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+            let cmd = browser_command(exe.clone(), &profile, port)?;
+            assert_eq!(cmd.get_program(), exe);
+            assert_eq!(cmd.get_current_dir(), Some(profile.as_path()));
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            assert_eq!(env.len(), 5);
+            for key in ["MAC_CHROMIUM_TMPDIR", "CFFIXED_USER_HOME", "HOME", "TMPDIR"] {
+                assert_eq!(env[std::ffi::OsStr::new(key)], Some(profile.as_os_str()));
+            }
+            assert_eq!(
+                env[std::ffi::OsStr::new("PATH")],
+                Some(std::ffi::OsStr::new("/usr/bin:/bin"))
+            );
+            let args: Vec<_> = cmd.get_args().filter_map(|a| a.to_str()).collect();
+            for arg in [
+                "--headless=new",
+                "--incognito",
+                "--remote-debugging-pipe",
+                "--no-first-run",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-quic",
+                "--disable-default-apps",
+                "--disable-domain-reliability",
+                "--disable-extensions",
+                "--use-mock-keychain",
+                "--password-store=basic",
+                "--disable-client-side-phishing-detection",
+                "--disable-notifications",
+                "--mute-audio",
+                "--disable-crash-reporter",
+                "--no-default-browser-check",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                "--proxy-bypass-list=<-loopback>",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                &format!("--proxy-server=http://127.0.0.1:{port}"),
+                &format!("--user-data-dir={}", profile.display()),
+                &format!("--disk-cache-dir={}/cache", profile.display()),
+            ] {
+                assert!(args.contains(&arg), "{arg}");
+            }
+            assert_eq!(
+                args.iter()
+                    .filter(|a| a.starts_with("--proxy-server="))
+                    .count(),
+                1
+            );
+            assert!(args.iter().all(|a| !a.contains("sandbox")
+                && !a.starts_with("--remote-debugging-port")
+                && !a.contains("no-proxy-server")
+                && !a.contains("direct://")
+                && !a.contains("single-process")));
+            assert_eq!(profile.join("cache").metadata()?.mode() & 0o777, 0o700);
+        }
+        Ok(())
+    }
+    #[test]
+    fn order_permissions_escape_and_stamp() -> Test {
+        let d = tempfile::tempdir()?;
+        let root = d.path().canonicalize()?;
+        let cache = root.join("Library/Caches/ms-playwright");
+        for ver in ["999", "1000", "other"] {
+            fs::create_dir_all(cache.join(format!("chromium-{ver}")))?;
+        }
+        let paths = candidates(
+            &root,
+            Some(Path::new(
+                "/Applications/Hexagon.app/Contents/MacOS/hex-daemon",
+            )),
+            Some(&root),
+        );
+        assert_eq!(paths.len(), 7);
+        assert_eq!(paths[0], root.join(CFT));
+        assert!(paths[1].starts_with("/Applications/Hexagon.app/Contents/Resources"));
+        assert_eq!(paths[2], Path::new("/Applications").join(CFT));
+        assert!(paths[3].starts_with(cache.join("chromium-1000")));
+        assert!(paths[4].starts_with(cache.join("chromium-999")));
+        assert!(paths[5].ends_with("Google Chrome.app") && paths[6].ends_with("Chromium.app"));
+        fs::create_dir(&paths[0])?;
+        fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o777))?;
+        let meta = paths[0].metadata()?;
+        assert!(!trusted(&meta, meta.uid(), true));
+        assert!(Bundle::verify(&paths[0]).is_err());
+        fs::set_permissions(&paths[0], fs::Permissions::from_mode(0o700))?;
+        std::os::unix::fs::symlink(&cache, paths[0].join("escape"))?;
+        assert!(Bundle::verify(&paths[0]).is_err());
+        let exe = root.join("executable");
+        fs::write(&exe, "original")?;
+        let bundle = Bundle {
+            root,
+            exe: exe.clone(),
+            files: vec![(exe.clone(), stamp(&exe.metadata()?))],
+        };
+        assert_eq!(bundle.executable()?, exe);
+        fs::rename(&exe, bundle.root.join("old"))?;
+        fs::write(&exe, "replaced")?;
+        assert_eq!(bundle.executable(), Err(Error::Unverified));
         Ok(())
     }
 }

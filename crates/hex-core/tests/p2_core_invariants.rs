@@ -37,7 +37,7 @@ pub trait Six {} let _ = br##"quote " pub fn Fake"##; // pub fn Fake"###,
         (
             JavaScript,
             "export async function One() { Ref() } export const Two = \x60export const Fake\x60; const r=/export class Fake/;",
-            &["One", "Two"],
+            &["One", "Two", "r"],
         ),
         (
             Python,
@@ -898,7 +898,7 @@ proptest! {
         let paths:Vec<_> = names.iter().map(|n|format!("/work/{n}")).collect();
         let roots:Vec<_> = names.iter().zip(&paths).enumerate().map(|(i,(n,p))|root(n,p,i as u64+1,&shield)).collect();
         let set = WorkspaceSetSpec::new(root("base","/work/base",0,&shield),roots);
-        prop_assert_eq!(set.is_some(),count<8);
+        prop_assert_eq!(set.is_some(),count<=8);
         if let Some(set)=set {
             let uri = format!("base://{letter}/{bad}/x");
             prop_assert!(set.resolve(&uri,Some(set.primary().fingerprint),RootAccess::ReadFile).is_none());

@@ -117,7 +117,7 @@ impl WorkspaceSet {
         linked: Vec<Grant>,
         now: u64,
     ) -> Result<Self> {
-        if linked.len() >= 8 || primary.read_only {
+        if linked.len() > 8 || primary.read_only {
             return Err(Error::Invalid);
         }
         primary.alias = "primary".into();

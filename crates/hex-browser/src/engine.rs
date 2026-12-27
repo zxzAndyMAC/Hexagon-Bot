@@ -163,6 +163,11 @@ impl BrowserSession {
     }
 
     fn attach_inner(mut link: Link, id: SessionId, dev_proxy: Option<DevProxy>) -> Result<Self> {
+        link.call(
+            "Browser.setDownloadBehavior",
+            json!({"behavior":"deny"}),
+            None,
+        )?;
         let targets = link.call("Target.getTargets", json!({}), None)?;
         let mut pages = targets["targetInfos"]
             .as_array()
@@ -184,13 +189,11 @@ impl BrowserSession {
             link.call(method, json!({}), None)?;
         }
         link.call("Network.enable", json!({"maxPostDataSize":0}), None)?;
-        if dev_proxy.is_some() {
-            link.call(
-                "Network.setBypassServiceWorker",
-                json!({"bypass":true}),
-                None,
-            )?;
-        }
+        link.call(
+            "Network.setBypassServiceWorker",
+            json!({"bypass":true}),
+            None,
+        )?;
         link.call(
             "Page.setLifecycleEventsEnabled",
             json!({"enabled":true}),
@@ -284,6 +287,9 @@ impl BrowserSession {
             && !raw.contains(['@', '\\', '#'])
             && !raw.chars().any(|c| c.is_whitespace() || c.is_control())
             && sch
+            && raw
+                .strip_prefix(&orig)
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?']))
             && proxy.allows_origin(&orig)
         {
             Ok(())
@@ -370,30 +376,16 @@ impl BrowserSession {
     // actual peers. Never use this route for ADE or developer services.
     fn browser_destination(&self, raw: &str) -> Result<url::Url> {
         let url = self.link.shared.filter.destination(raw)?;
-        match url.host() {
-            Some(url::Host::Domain(domain)) => {
-                let domain = domain.trim_end_matches('.');
-                if !domain.contains('.')
-                    || domain.ends_with(".localhost")
-                    || domain.ends_with(".local")
-                    || domain.ends_with(".internal")
-                {
-                    return Err(Error::Denied);
-                }
-            }
-            Some(url::Host::Ipv4(ip))
-                if !ip.is_private()
-                    && !ip.is_link_local()
-                    && !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast() => {}
-            Some(url::Host::Ipv6(ip)) if ip.to_ipv4().is_none() && ip.segments()[0] >> 13 == 1 => {}
-            _ => return Err(Error::Denied),
+        if !crate::dev_proxy::public_host(&url) {
+            return Err(Error::Denied);
         }
         Ok(url)
     }
 
     pub fn navigate(&mut self, url: &str) -> Result<()> {
+        if self.dev.is_some() {
+            return self.navigate_dev(url);
+        }
         let url = self.browser_destination(url)?;
         let epoch = self.link.shared.events()?.epoch;
         let main = self
@@ -497,6 +489,14 @@ impl BrowserSession {
     fn document(&mut self) -> Result<Document> {
         let tree = self.link.call("Page.getFrameTree", json!({}), None)?;
         let frame = &tree["frameTree"]["frame"];
+        let raw = field(&frame["url"])?;
+        if raw != "about:blank" {
+            if self.dev.is_some() {
+                self.validate_dev_url(DevHop::Navigation, raw)?;
+            } else {
+                self.browser_destination(raw)?;
+            }
+        }
         Ok(Document {
             frame: field(&frame["id"])?.to_owned(),
             loader: field(&frame["loaderId"])?.to_owned(),
