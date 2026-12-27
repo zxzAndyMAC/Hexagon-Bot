@@ -241,7 +241,6 @@ fn submit(
 ) -> Result<A> {
     let C::SendMessage {
         session_id,
-        attachments,
         attachment_tokens,
         diff_annotations,
         ..
@@ -255,13 +254,15 @@ fn submit(
         diff_annotations_l3,
         ..Default::default()
     };
-    resources.redeem(
-        k,
-        s,
-        session_id,
-        attachments,
-        std::mem::take(attachment_tokens),
-    )?;
+    let mut has_image = false;
+    let owner = k.media_owner(s)?;
+    for token in attachment_tokens.iter() {
+        has_image |= k
+            .assets
+            .peek_attachment_kind(owner, session_id, token)
+            .map_err(drafts::attachment_error)?
+            == AttachmentKind::Image;
+    }
     context::refresh_mcp(k, s, session_id)?;
     resources.workspace_instructions = context::refresh_instructions(k, s, session_id)?;
     context::speculative::resume(&k.store, session_id)?;
@@ -285,6 +286,73 @@ fn submit(
         mentions,
         reply_target.clone(),
         advice.clone(),
+    )?;
+    let C::SendMessage {
+        session_id,
+        attachment_tokens,
+        attachments,
+        override_backend_id,
+        override_model_id,
+        text,
+        ..
+    } = &mut c
+    else {
+        return Err(Error::Invalid);
+    };
+    if has_image {
+        let sid = session_id.clone();
+        let routes = k.providers.clone();
+        let requested = (override_backend_id.clone(), override_model_id.clone());
+        let recipients = bots.clone();
+        let demo = start::demo_command(text);
+        k.store.db.call(move |db| {
+            let at = now()?;
+            for bot in recipients {
+                let chain = FallbackChain::get(db, &bot.fallback_chain_id)?;
+                let choice = if requested == (None, None) {
+                    selection::next_choice(db, &sid, &bot.bot_id)?
+                } else {
+                    None
+                };
+                let backend = requested
+                    .0
+                    .as_ref()
+                    .or_else(|| choice.as_ref().map(|v| &v.0));
+                let model = requested
+                    .1
+                    .as_ref()
+                    .or_else(|| choice.as_ref().map(|v| &v.1));
+                let primary = chain
+                    .slots
+                    .iter()
+                    .find(|slot| {
+                        backend.is_none_or(|b| *b == slot.backend_id)
+                            && model.is_none_or(|m| *m == slot.model_id)
+                            && routes.selectable(slot, true, &[])
+                            && match slot.health {
+                                FallbackSlotHealth::Ready => true,
+                                FallbackSlotHealth::CoolingDown { until_ms } => until_ms <= at,
+                                _ => false,
+                            }
+                    })
+                    .map(|slot| &slot.backend_id)
+                    .or(backend);
+                let route = primary
+                    .and_then(|id| routes.route(id))
+                    .ok_or(Error::Rpc(ErrorCode::Unsupported))?;
+                if demo || route.native() == Some(Agent::Agy) || !routes.vision_at(&route, at)? {
+                    return Err(Error::Rpc(ErrorCode::Unsupported));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    resources.redeem(
+        k,
+        s,
+        session_id,
+        attachments,
+        std::mem::take(attachment_tokens),
     )?;
     k.resources.track_managed_proc_session(session_id.clone());
     if let Some(scope) = &scope {
@@ -425,7 +493,10 @@ impl Resources {
         let mut total = 0;
         let mut text = 0;
         for token in tokens {
-            let (asset, bytes) = k.assets.consume_for_delivery(owner, id, &token)?;
+            let (asset, bytes) = k
+                .assets
+                .consume_for_delivery(owner, id, &token)
+                .map_err(drafts::attachment_error)?;
             self.push_staged_asset(&asset, bytes, &ws_shield, (&mut total, &mut text))?;
             refs.push(asset);
         }

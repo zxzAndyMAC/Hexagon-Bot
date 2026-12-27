@@ -84,6 +84,15 @@ pub fn sanitize_for_model(raw: &str, secret: &[u8]) -> String {
     safe
 }
 
+pub(super) fn is_protected_workspace_metadata_path(path: &str) -> bool {
+    path.split(['/', '\\', '=']).any(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            ".hexagon" | ".hexignore" | ".git" | ".env"
+        ) || hex_core::is_builtin_high_risk_segment(s)
+    })
+}
+
 /// Validates fail-closed `.hexignore` state, all ancestor directories, and the target entry.
 /// Never echoes blocked or restricted filenames in error messages (`INV-ADE-04`).
 pub(super) fn check_ancestors_and_file(
@@ -580,7 +589,11 @@ pub(super) fn check_shell_candidate(
     canon: &std::path::Path,
     sh: &PrivacyShield,
 ) -> bool {
-    if c.chars().any(char::is_control) || c.contains("..") || c.starts_with('~') {
+    if is_protected_workspace_metadata_path(c)
+        || c.chars().any(char::is_control)
+        || c.contains("..")
+        || c.starts_with('~')
+    {
         return false;
     }
     if c == "/dev/null" {
@@ -759,7 +772,8 @@ fn preflight_apply_patch_paths(ctx: &ToolExecCtx<'_>, parsed: &patch_tool::Parse
     let redactor = redactor_with_canary(ctx.secret);
     parsed.ops.iter().all(|op| {
         let (rel, j) = (op.rel_path(), canon.join(op.rel_path()));
-        files::validate_rel_path(rel).is_ok()
+        !is_protected_workspace_metadata_path(rel)
+            && files::validate_rel_path(rel).is_ok()
             && check_ancestors_and_file(&sh, rel, false).is_ok()
             && redactor.inspect(rel).is_ok()
             && !j
@@ -1468,7 +1482,7 @@ pub(super) fn dispatch_coding_tool(
                     });
                 }
             };
-            if review && !ctx.private_shell(&parsed.command) {
+            if !ctx.private_shell(&parsed.command, None) {
                 return Ok(blocked("Replacement denied by PrivacyShield"));
             }
             let risk = classify_shell_risk(&parsed.command);
@@ -1576,7 +1590,7 @@ pub(super) fn dispatch_coding_tool(
                     is_error: true,
                 }),
                 ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession => {
-                    if review && !ctx.private_shell(&parsed.command) {
+                    if !ctx.private_shell(&parsed.command, None) {
                         return Ok(blocked("Workspace privacy changed before execution"));
                     }
                     run_shell_with_shadow_taint(&ctx, &call.call_id, &parsed)
@@ -1593,6 +1607,9 @@ pub(super) fn dispatch_coding_tool(
                     });
                 }
             };
+            if !ctx.private_shell(&parsed.command, parsed.cwd_rel.as_deref()) {
+                return Ok(blocked("Command denied by workspace privacy policy"));
+            }
             let risk = match classify_shell_risk(&parsed.command) {
                 Risk::DestructiveMutation => Risk::DestructiveMutation,
                 _ => Risk::CommandExec,
@@ -1726,6 +1743,9 @@ fn run_shell_with_shadow_taint(
     parsed: &bash_tool::RunShellArgs,
 ) -> Result<ToolCallExecution> {
     super::mark_turn_shadow_opaque_exec(&ctx.rt.store, &ctx.active.turn_id)?;
+    if !ctx.private_shell(&parsed.command, None) {
+        return Ok(blocked("Command denied by workspace privacy policy"));
+    }
     Ok(execute_run_shell(ctx, call_id, parsed))
 }
 
@@ -1735,6 +1755,9 @@ fn proc_start_with_shadow_taint(
     parsed: &proc_tools::ProcStartArgs,
 ) -> Result<ToolCallExecution> {
     super::mark_turn_shadow_opaque_exec(&ctx.rt.store, &ctx.active.turn_id)?;
+    if !ctx.private_shell(&parsed.command, parsed.cwd_rel.as_deref()) {
+        return Ok(blocked("Command denied by workspace privacy policy"));
+    }
     Ok(execute_proc_start(ctx, call_id, parsed))
 }
 
@@ -1746,12 +1769,12 @@ pub(super) fn wait_for_approval(
 ) -> Result<ToolApprovalResolution> {
     loop {
         if cancel.is_cancelled() {
-            broker.remove(approval_id);
+            broker.remove(approval_id)?;
             return Err(Error::Stale);
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(res) => {
-                broker.remove(approval_id);
+                broker.remove(approval_id)?;
                 return if cancel.is_cancelled() {
                     Err(Error::Stale)
                 } else {
@@ -1760,7 +1783,7 @@ pub(super) fn wait_for_approval(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                broker.remove(approval_id);
+                broker.remove(approval_id)?;
                 return Err(Error::Stale);
             }
         }

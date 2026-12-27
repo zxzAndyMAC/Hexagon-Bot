@@ -729,20 +729,60 @@ fn build_capsule_prompt_excerpt(rows: &[cache::L2Row]) -> String {
     messages.join("\n")
 }
 
+fn strip_code_and_markup_for_summary(raw: &str) -> String {
+    let mut fence = None;
+    let mut out = Vec::new();
+    let mut source_block = false;
+    for line in raw.lines().map(str::trim) {
+        if let Some(marker) = fence {
+            if line.starts_with(marker) {
+                fence = None;
+            }
+            continue;
+        }
+        fence = ["```", "~~~"]
+            .into_iter()
+            .find(|marker| line.starts_with(marker));
+        if fence.is_some() {
+            continue;
+        }
+        if source_block || line.contains(['<', '{']) {
+            source_block = !(line.contains("</") || line.contains("/>") || line.contains('}'));
+            continue;
+        }
+        if line.contains(['<', '>', '{', '}', '`'])
+            || line.ends_with(';')
+            || line.starts_with("@media")
+            || line.starts_with("function ")
+            || line.starts_with("const ")
+        {
+            continue;
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
+    }
+    sanitize_capsule_text(&out.join(" "))
+}
+
 pub(super) fn parse_and_redact_capsule_digest(
     raw: &str,
 ) -> Option<hex_protocol::EpochCapsuleDigest> {
     let cleaned = crate::transport::wire::turns::live::utility::strip_single_json_fence(raw);
     let mut d = serde_json::from_str::<hex_protocol::EpochCapsuleDigest>(cleaned).ok()?;
-    d.goal = sanitize_capsule_text(&d.goal);
-    d.approved_plan_ref = sanitize_capsule_text(&d.approved_plan_ref);
+    d.goal = strip_code_and_markup_for_summary(&d.goal);
+    d.approved_plan_ref = strip_code_and_markup_for_summary(&d.approved_plan_ref);
     for list in [
         &mut d.architecture_decisions,
         &mut d.touched_files,
         &mut d.verified_tests,
         &mut d.open_issues,
     ] {
-        *list = list.iter().map(|s| sanitize_capsule_text(s)).collect();
+        *list = list
+            .iter()
+            .map(|s| strip_code_and_markup_for_summary(s))
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     Some(d)
 }
@@ -768,24 +808,20 @@ fn fallback_digest(
         .into_iter()
         .chain(
             rows.iter()
-                .filter(|r| r.speaker == hex_agent::PromptTurnRole::User)
+                .rev()
+                .filter(|r| {
+                    r.speaker == hex_agent::PromptTurnRole::User
+                        && !super::epoch_intent::rotation_only(&r.text)
+                })
                 .map(|r| r.text.as_str()),
         )
         .chain(previous)
         .chain([s.title.as_str()])
-        .map(sanitize_capsule_text)
+        .map(strip_code_and_markup_for_summary)
         .find(|text| !is_placeholder_capsule_goal(text))
         .unwrap_or_else(|| "Continue the previous conversation".into());
-    let open_issues = rows
-        .iter()
-        .rev()
-        .take(3)
-        .map(|r| sanitize_capsule_text(&r.text))
-        .filter(|s| !s.is_empty())
-        .collect();
     hex_protocol::EpochCapsuleDigest {
         goal,
-        open_issues,
         ..Default::default()
     }
 }
@@ -875,7 +911,7 @@ pub(super) fn prepare_epoch_capsule(
     let backend = compact::resolve_online_backend(db, s, bot_id, providers)?;
     let focus_line = hint.unwrap_or("none");
     let prompt = format!(
-        "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array). Ignore middle omission markers: they do not imply unfinished work.\nFocus: {focus_line}\nRecent messages:\n{excerpt}"
+        "Summarize this session handoff into strict JSON with keys: goal (string), approved_plan_ref (string), architecture_decisions (string array), touched_files (string array), verified_tests (string array), open_issues (string array). Use the latest active user task as goal, ignoring requests to rotate the chat. Only short plain-language unresolved tasks belong in open_issues. Never copy source code, markup, CSS or fenced blocks. Ignore middle omission markers: they do not imply unfinished work.\nFocus: {focus_line}\nRecent messages:\n{excerpt}"
     );
     Ok(EpochCapsuleDraft::NeedsOnline {
         backend,

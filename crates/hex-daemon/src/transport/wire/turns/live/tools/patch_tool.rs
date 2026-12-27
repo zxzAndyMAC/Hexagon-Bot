@@ -348,6 +348,9 @@ fn apply_patch_inner(
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
     for op in &parsed.ops {
+        if super::is_protected_workspace_metadata_path(op.rel_path()) {
+            return Err("Protected workspace metadata".into());
+        }
         check_ancestors_and_file(&shield, op.rel_path(), false)?;
     }
 

@@ -61,6 +61,7 @@ struct Sub {
     sent_cum_bytes: u64,
     cum_initialized: bool,
     dirty: bool,
+    refresh: Option<Instant>,
     last: Vec<StreamPayload>,
     observed: std::collections::HashMap<CuaRunId, cua::Terminal>,
 }
@@ -110,6 +111,7 @@ impl Streams {
             sent_cum_bytes,
             cum_initialized,
             dirty: true,
+            refresh: None,
             last: vec![],
             observed: Default::default(),
         });
@@ -409,7 +411,6 @@ impl Changes {
         Ok(Listener {
             read,
             _write: write,
-            refresh: Instant::now() + METER_REFRESH,
         })
     }
     pub(super) fn notify(&self) {
@@ -425,7 +426,6 @@ const METER_REFRESH: Duration = Duration::from_secs(2);
 pub(in crate::transport) struct Listener {
     read: UnixStream,
     _write: Arc<UnixStream>,
-    refresh: Instant,
 }
 impl Listener {
     pub(in crate::transport) fn wait(
@@ -434,26 +434,13 @@ impl Listener {
         subs: &mut Streams,
         timeout: Option<Duration>,
     ) -> Result<bool> {
-        // Expiration is a state change even when there is no traffic.
-        let metered = |s: &Sub| {
-            matches!(
-                s.topic,
-                StreamTopic::UsageMicroCard
-                    | StreamTopic::BackendStatus
-                    | StreamTopic::QuotaWindows { .. }
-                    | StreamTopic::KeepAwake
-            )
-        };
-        let watching = subs.0.iter().any(metered);
-        let timeout = if watching {
-            Some(
-                timeout
-                    .unwrap_or(Duration::MAX)
-                    .min(self.refresh.saturating_duration_since(Instant::now())),
-            )
-        } else {
-            timeout
-        };
+        let timeout = subs
+            .0
+            .iter()
+            .filter_map(|s| s.refresh)
+            .map(|due| due.saturating_duration_since(Instant::now()))
+            .chain(timeout)
+            .min();
         let ms = if subs.pending() {
             PollTimeout::ZERO
         } else {
@@ -471,9 +458,9 @@ impl Listener {
             Err(_) => return Err(Error::Stopped),
         }
         // Incoming Pings can indefinitely prevent an idle poll timeout.
-        if watching && Instant::now() >= self.refresh {
-            self.refresh = Instant::now() + METER_REFRESH;
-            for sub in subs.0.iter_mut().filter(|sub| metered(sub)) {
+        for sub in &mut subs.0 {
+            if sub.refresh.is_some_and(|due| due <= Instant::now()) {
+                sub.refresh = None;
                 sub.dirty = true;
             }
         }
@@ -564,6 +551,32 @@ impl Sub {
         if rev.is_some_and(|n| n > self.cursor) {
             self.last.clear();
         }
+        if matches!(
+            self.topic,
+            StreamTopic::UsageMicroCard | StreamTopic::QuotaWindows { .. }
+        ) {
+            let at = now()?.get();
+            let reset = items
+                .iter()
+                .filter_map(|p| match p {
+                    StreamPayload::QuotaWindowsChanged { windows, .. } => windows
+                        .iter()
+                        .filter_map(|w| w.reset_at_ms)
+                        .filter(|t| t.get() > at)
+                        .map(|t| Duration::from_millis(t.get() - at))
+                        .min(),
+                    _ => None,
+                })
+                .min();
+            self.refresh = k
+                .turns
+                .has_active_turns()
+                .then_some(METER_REFRESH)
+                .into_iter()
+                .chain(reset)
+                .min()
+                .and_then(|delay| Instant::now().checked_add(delay));
+        }
         self.last.retain(|p| items.contains(p));
         let mut changed = items.into_iter().filter(|p| !self.last.contains(p));
         let Some(payload) = changed.next() else {
@@ -630,6 +643,7 @@ fn inv_df1_09_metered_idle_is_bounded_and_notify_is_immediate() -> Result<()> {
         sent_cum_bytes: 0,
         cum_initialized: true,
         dirty: false,
+        refresh: Some(Instant::now() + METER_REFRESH),
         last: vec![],
         observed: Default::default(),
     });
@@ -637,6 +651,8 @@ fn inv_df1_09_metered_idle_is_bounded_and_notify_is_immediate() -> Result<()> {
     listener.wait(&socket, &mut subs, None)?;
     assert!(subs.pending() && start.elapsed() >= Duration::from_millis(1900));
     subs.0[0].dirty = false;
+    listener.wait(&socket, &mut subs, Some(Duration::from_millis(20)))?;
+    assert!(!subs.pending());
     changes.notify();
     let start = Instant::now();
     listener.wait(&socket, &mut subs, None)?;

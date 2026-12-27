@@ -48,7 +48,7 @@ pub struct Key {
 
 impl Key {
     pub fn verified(agent: &AgentRef) -> Result<Self> {
-        agent.verify_content()?;
+        agent.recheck()?;
         let meta = agent.path().symlink_metadata()?;
         let mtime = meta
             .mtime()
@@ -69,23 +69,36 @@ impl Key {
     }
 
     pub fn load(&self, db: &Connection) -> Result<Option<probe::ProbeReport>> {
+        self.load_snapshot(db, false)
+    }
+    pub(crate) fn load_snapshot(
+        &self,
+        db: &Connection,
+        direct: bool,
+    ) -> Result<Option<probe::ProbeReport>> {
         let now = clock()?;
         let row = db.query_row(
             "SELECT report,expires_ms FROM probe_cache JOIN probe_generations USING(agent,generation)
              WHERE agent=? AND canonical_path=? AND binary_sha256=? AND mtime_ns=?
-             AND fingerprint=? AND identity=? AND expires_ms>? AND length(CAST(report AS BLOB))<=65536",
+             AND fingerprint=? AND identity=? AND (expires_ms>? OR ?) AND length(CAST(report AS BLOB))<=65536",
             params![self.agent.binary(), self.path.to_str(), self.binary, self.mtime,
-                    self.fingerprint, self.identity, now],
+                    self.fingerprint, self.identity, now,direct],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         ).optional()?;
         let Some((body, expires)) = row else {
             return Ok(None);
         };
-        let Some(age) = probe::CACHE_TTL.checked_sub(Duration::from_millis((expires - now) as u64))
-        else {
+        let Some(age) = probe::CACHE_TTL.checked_sub(Duration::from_millis(
+            expires.saturating_sub(now).max(0) as u64,
+        )) else {
             return Ok(None);
         };
-        let observed = Instant::now().checked_sub(age).ok_or(Error::Stale)?;
+        // A durable match is for display only. Authentication is re-established at launch.
+        let observed = if direct {
+            Instant::now()
+        } else {
+            Instant::now().checked_sub(age).ok_or(Error::Stale)?
+        };
         Ok(super::model_probe::decode(&body, observed))
     }
 
@@ -172,31 +185,12 @@ pub(crate) enum NativeLaunchMode {
 }
 #[derive(Clone)]
 pub struct InferenceLease {
+    pub(super) budget: Option<std::sync::Arc<std::sync::Mutex<super::direct_launch::ActiveBudget>>>,
     pub(super) launch_mode: NativeLaunchMode,
     pub(super) host_home: Option<super::direct_launch::DirectHome>,
     pub(super) target: std::sync::Arc<InferenceTarget>,
     pub(super) expires: Instant,
     pub(super) revoked: hex_agent::live::TurnCancel,
-}
-
-impl InferenceLease {
-    pub fn new(
-        target: &InferenceTarget,
-        expires: Instant,
-        revoked: hex_agent::live::TurnCancel,
-    ) -> Self {
-        Self {
-            launch_mode: NativeLaunchMode::Tier1Confined,
-            host_home: None,
-            target: std::sync::Arc::new(target.clone()),
-            expires,
-            revoked,
-        }
-    }
-
-    pub(crate) fn current(&self) -> bool {
-        Instant::now() < self.expires && !self.revoked.is_cancelled()
-    }
 }
 
 pub(crate) type InferenceSource =
@@ -211,6 +205,7 @@ pub struct Live {
     pub(super) direct_revoked: hex_agent::live::TurnCancel,
     epoch: u64,
     retired: AtomicBool,
+    pub(crate) refresh_requested: AtomicBool,
     observed: std::sync::Mutex<Instant>,
     negotiated: std::sync::Mutex<(u128, Handshake)>,
 }
@@ -233,6 +228,7 @@ impl Live {
             report,
             epoch,
             retired: AtomicBool::new(false),
+            refresh_requested: AtomicBool::new(false),
             direct_revoked: Default::default(),
             negotiated: Default::default(),
             inference: None,
@@ -240,6 +236,11 @@ impl Live {
         }
     }
 
+    pub(crate) fn request_refresh(&self) {
+        if self.direct() && !self.refresh_requested.swap(true, Ordering::AcqRel) {
+            probe::notify_workers();
+        }
+    }
     pub(crate) fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }

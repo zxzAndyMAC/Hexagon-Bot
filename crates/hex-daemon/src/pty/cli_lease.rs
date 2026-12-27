@@ -88,7 +88,12 @@ fn core_m<'a>(
 
 /// Validates a Tier 0 `CliAdapterManifest` via `hex_core::cli_interop::validate_cli_manifest`.
 pub fn validate_protocol_manifest(m: &CliAdapterManifest, sha: ContentDigest) -> Result<()> {
-    let inv = || Error::Rpc(ErrorCode::ValidationFailed);
+    let inv = || {
+        Error::Public(
+            ErrorCode::ValidationFailed,
+            "Check the CLI identifier and manifest field limits.",
+        )
+    };
     let len = serde_json::to_vec(m).map_err(|_| inv())?.len();
     let ok = !m.manifest_id.is_empty()
         && m.manifest_id.len() <= 64
@@ -107,7 +112,21 @@ pub fn validate_protocol_manifest(m: &CliAdapterManifest, sha: ContentDigest) ->
     let nr: Vec<&str> = m.new_args.iter().map(String::as_str).collect();
     let rr: Vec<&str> = m.resume_args.iter().map(String::as_str).collect();
     let er: Vec<&str> = m.env_allowlist.iter().map(String::as_str).collect();
-    validate_cli_manifest(&core_m(m, sha, &nr, &rr, &er), &[(&m.bin_path, sha)]).map_err(|_| inv())
+    validate_cli_manifest(&core_m(m, sha, &nr, &rr, &er), &[(&m.bin_path, sha)]).map_err(|err| {
+        use hex_core::cli_interop::CliManifestError::*;
+        Error::Public(
+            ErrorCode::ValidationFailed,
+            match err {
+                Binary => "Use an absolute executable path with a matching SHA-256 digest.",
+                Arguments => {
+                    "Use literal arguments and exactly one {session_id} in resume arguments."
+                }
+                Environment => "Only LANG and LC_ALL are supported.",
+                SessionPattern => "Use a supported session ID pattern such as ^[A-Za-z0-9_-]+$.",
+                Transcript => "Use a safe workspace-relative transcript glob.",
+            },
+        )
+    })
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf> {

@@ -29,13 +29,8 @@ pub(super) struct PersistentOpenCode {
 
 /// Maps Hexagon's 4-tier `SessionPermissionMode` to OpenCode ACP mode identifiers.
 #[must_use]
-pub const fn mode_id_for_permission(mode: SessionPermissionMode, bound: bool) -> &'static str {
-    match (bound, mode) {
-        (false, _) | (true, SessionPermissionMode::ReadOnlyPlan) => "plan",
-        (true, SessionPermissionMode::ControlledApproval) => "default",
-        (true, SessionPermissionMode::WorkspaceAuto) => "accept-edits",
-        (true, SessionPermissionMode::FullAutonomy) => "auto",
-    }
+pub const fn mode_id_for_permission(_: SessionPermissionMode, bound: bool) -> &'static str {
+    if bound { "default" } else { "plan" }
 }
 
 /// Injects `clientCapabilities.auth.terminal = true` into ACP `initialize` without `fs`/`terminal`.
@@ -213,6 +208,11 @@ impl<H: NativeHost> Run<'_, H> {
         {
             let p = json!({"sessionId":self.id,"modeId":mode});
             self.oc_set(&mut wire, "session/set_mode", p).await?;
+        } else if res["modes"]["currentModeId"]
+            .as_str()
+            .is_some_and(|current| current != mode)
+        {
+            return Err(Denied);
         }
         let prompt = rpc_val(n2.ok_or(Denied)?)?;
         let (used, resumed) = (HashMap::new(), resume.is_some());
@@ -234,6 +234,15 @@ impl<H: NativeHost> Run<'_, H> {
         let floor = match call["kind"].as_str() {
             Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
             Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
+            Some("execute")
+                if ["command", "cmd", "CommandLine"].iter().any(|k| {
+                    call["rawInput"][*k]
+                        .as_str()
+                        .is_some_and(super::gemini::status_probe)
+                }) =>
+            {
+                ToolRiskClass::ReadOnlyProbe
+            }
             Some("execute") => ToolRiskClass::CommandExec,
             Some("delete") => ToolRiskClass::DestructiveMutation,
             _ => ToolRiskClass::ExternalSideEffect,

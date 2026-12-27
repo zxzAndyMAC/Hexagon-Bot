@@ -246,14 +246,25 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
         C::UpsertUserHook {
             spec,
             host_approval_receipt_id: None,
-        } if spec.enabled && spec.scope == UserHookScope::UserGlobal => Ok(Some(Review::new(
-            Kind::UpsertUserHook,
-            spec.hook_id.clone(),
-            "global".into(),
-            digest(spec)?,
-            digest(&("UpsertUserHook", c))?,
-            format!("Enable this executable hook for all workspaces?\n{spec:?}"),
-        )?)),
+        } if spec.enabled => {
+            let (expected, location) = match &spec.scope {
+                UserHookScope::UserGlobal => ("global".into(), "all workspaces".to_owned()),
+                UserHookScope::Workspace { workspace_scope_id } => {
+                    let workspace = scope(peer, workspace_scope_id).await?;
+                    let label =
+                        workspace_display_name(&workspace).unwrap_or(workspace_scope_id.as_str());
+                    (workspace_scope_id.to_string(), format!("workspace {label}"))
+                }
+            };
+            Ok(Some(Review::new(
+                Kind::UpsertUserHook,
+                spec.hook_id.clone(),
+                expected,
+                digest(spec)?,
+                digest(&("UpsertUserHook", c))?,
+                format!("Enable this executable hook for {location}?\n{spec:?}"),
+            )?))
+        }
         C::ApproveWorkspaceHookConfig {
             workspace_scope_id,
             rel_path,

@@ -48,6 +48,8 @@ struct LiveTicket {
 }
 
 struct PendingWaiter {
+    store: Store,
+    changes: Changes,
     session_id: SessionId,
     turn_id: TurnId,
     requires_host_approval_receipt: bool,
@@ -142,6 +144,8 @@ impl ApprovalBroker {
             map.insert(
                 approval_id.clone(),
                 PendingWaiter {
+                    store: rt.store.clone(),
+                    changes: rt.changes.clone(),
                     session_id: spec.active.session_id.clone(),
                     turn_id: spec.active.turn_id.clone(),
                     requires_host_approval_receipt: spec.requires_host_approval_receipt,
@@ -277,7 +281,7 @@ impl ApprovalBroker {
             if let Ok(active) = Active::get(db, &tid)
                 && let Some(receipt) = build_settled_receipt(&ticket, res)
             {
-                let _ = active.publish_tool(db, receipt, None);
+                active.publish_tool(db, receipt, None)?;
             }
             Ok(A::ToolApprovalResolved {
                 session_id: sid,
@@ -301,15 +305,61 @@ impl ApprovalBroker {
     }
 
     pub(in crate::transport::wire::turns) fn cancel_turn(&self, turn_id: &TurnId) {
-        if let Ok(mut map) = self.pending.lock() {
-            map.retain(|_, w| w.turn_id != *turn_id);
+        let ids: Vec<_> = self
+            .pending
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, w)| w.turn_id == *turn_id)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in ids {
+            // The terminal ledger sweep is the fallback during teardown.
+            let _ = self.remove(&id);
         }
     }
 
-    pub(in crate::transport::wire::turns) fn remove(&self, approval_id: &ToolApprovalId) {
-        if let Ok(mut map) = self.pending.lock() {
-            map.remove(approval_id);
-        }
+    pub(in crate::transport::wire::turns) fn remove(
+        &self,
+        approval_id: &ToolApprovalId,
+    ) -> Result<()> {
+        let Some(waiter) = self
+            .pending
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .remove(approval_id)
+        else {
+            return Ok(());
+        };
+        let aid = approval_id.clone();
+        // A terminal reply and cancellation can race. Only the winner changes the ticket and inbox.
+        waiter.store.db.write(move |db| {
+            use rusqlite::OptionalExtension;
+            let rejected = ToolApprovalResolution::Rejected;
+            let row = db
+                .query_row(
+                    "UPDATE tool_approvals SET resolution=?,reusable=0
+                 WHERE id=? AND resolution IS NULL RETURNING body",
+                    params![json(&rejected)?, aid.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(body) = row {
+                let ticket: LiveTicket = decode(body)?;
+                w3_bots::refresh_pending(db, &waiter.session_id)?;
+                if let Some(active) = Active::find(db, &waiter.turn_id)?
+                    && let Some(mut receipt) = build_settled_receipt(&ticket, rejected)
+                {
+                    receipt.summary = "Approval closed without authorization".into();
+                    active.publish_tool(db, receipt, None)?;
+                }
+            }
+            Ok(())
+        })?;
+        waiter.changes.notify();
+        Ok(())
     }
 
     pub(in crate::transport::wire::turns) fn has_pending_for_turn(&self, turn_id: &TurnId) -> bool {
@@ -419,7 +469,11 @@ pub(in crate::transport::wire::turns::live) fn find_reusable_session_grant(
          ORDER BY rowid DESC",
     )?;
     for row in stmt.query_map(params![session_id.as_str(), scope_id.as_str()], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
     })? {
         let (raw_id, raw_body, raw_res) = row?;
         let Ok(ToolApprovalResolution::ApprovedSession) = serde_json::from_str(&raw_res) else {

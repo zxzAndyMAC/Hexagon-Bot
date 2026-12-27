@@ -1,4 +1,4 @@
-//! Local hook management. Workspace commands can only originate in a pinned config.
+//! Local hook management. Repository pins and individually reviewed workspace hooks have distinct origins.
 use super::*;
 use crate::hooks::registry::{self, CONFIG};
 use hex_protocol::{UserHookEvent as Event, UserHookScope as Scope, UserToolHookSpec as Spec};
@@ -79,12 +79,14 @@ fn validate(s: &Spec) -> Result<()> {
     Ok(())
 }
 
-fn save(db: &Connection, s: &Spec) -> Result<()> {
+fn save(db: &Connection, s: &Spec, manual: Option<&str>) -> Result<()> {
     validate(s)?;
     let (scope, id) = match &s.scope {
         Scope::UserGlobal => ("user_global", None),
         Scope::Workspace { workspace_scope_id } => ("workspace", Some(workspace_scope_id.as_str())),
     };
+    let source = manual.map(|g| format!("workspace_ui:{g}"));
+    let scope = source.as_deref().unwrap_or(scope);
     let event = if s.event == Event::PreToolUse {
         "pre_tool_use"
     } else {
@@ -96,9 +98,10 @@ fn save(db: &Connection, s: &Spec) -> Result<()> {
         "fail_closed"
     };
     let changed=db.execute("INSERT INTO user_hooks VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(hook_id) DO UPDATE SET event=excluded.event,on_failure=excluded.on_failure,
-        timeout_ms=excluded.timeout_ms,enabled=excluded.enabled,spec_json=excluded.spec_json,updated_at_ms=excluded.updated_at_ms
-        WHERE user_hooks.workspace_scope_id IS excluded.workspace_scope_id",
+        ON CONFLICT(hook_id) DO UPDATE SET scope=excluded.scope,event=excluded.event,on_failure=excluded.on_failure,
+        timeout_ms=excluded.timeout_ms,enabled=excluded.enabled,spec_json=excluded.spec_json,updated_at_ms=max(user_hooks.updated_at_ms+1,excluded.updated_at_ms)
+        WHERE user_hooks.workspace_scope_id IS excluded.workspace_scope_id
+        AND (user_hooks.scope=excluded.scope OR (user_hooks.scope GLOB 'workspace_ui:*' AND excluded.scope GLOB 'workspace_ui:*'))",
         params![s.hook_id,scope,id,event,policy,s.timeout_ms,s.enabled,json(s)?,now()?.get() as i64])?;
     require(changed == 1)?;
     let count: i64 = db.query_row(
@@ -118,11 +121,11 @@ fn approve(
     let id = &pin.workspace_scope_id;
     let generation = workspace::generation(db, id)?;
     db.execute(
-        "DELETE FROM user_hooks WHERE workspace_scope_id=?",
+        "DELETE FROM user_hooks WHERE scope='workspace' AND workspace_scope_id=?",
         [id.as_str()],
     )?;
     for spec in &specs {
-        save(db, spec)?;
+        save(db, spec, None)?;
     }
     let ts = now()?;
     db.execute("INSERT OR REPLACE INTO hook_workspace_approvals
@@ -170,11 +173,34 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     }
     k.authorize(s, s.subject(), Op::Run)?;
     k.authorize(s, s.subject(), Op::Write)?;
+    let workspace_id = match &c {
+        C::UpsertUserHook {
+            spec:
+                Spec {
+                    scope: Scope::Workspace { workspace_scope_id },
+                    ..
+                },
+            ..
+        }
+        | C::ApproveWorkspaceHookConfig {
+            workspace_scope_id, ..
+        } => Some(workspace_scope_id.clone()),
+        C::DeleteUserHook { hook_id } => {
+            let id = hook_id.clone();
+            k.store.db.call(move|db| Ok(db.query_row("SELECT workspace_scope_id FROM user_hooks WHERE hook_id=? AND scope!='workspace'",
+                [id], |r|r.get::<_,Option<String>>(0)).map_err(|_|Error::Denied)?.map(WorkspaceScopeId::new)))?
+        }
+        _ => None,
+    };
     let mut c = c;
     let proof = match &mut c {
         C::UpsertUserHook {
-            spec: Spec { enabled: true, .. },
+            spec,
+            host_approval_receipt_id: None,
+        } if !spec.enabled => None,
+        C::UpsertUserHook {
             host_approval_receipt_id,
+            ..
         }
         | C::ApproveWorkspaceHookConfig {
             host_approval_receipt_id,
@@ -185,8 +211,12 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
         }
         _ => None,
     };
+    let owner = k.owner(s, None, workspace_id)?;
     k.store.db.call(move |db| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(id)=&owner.scope {
+            require(owner.generation==Some(workspace::generation(&tx,id)?))?;
+        }
         let mut pinned = None;
         if let Some((grant, id)) = proof {
             if let C::ApproveWorkspaceHookConfig {
@@ -203,15 +233,16 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             C::UpsertUserHook {
                 spec,
                 host_approval_receipt_id: None,
-            } if spec.scope == Scope::UserGlobal => {
-                save(&tx, &spec)?;
+            } => {
+                save(&tx, &spec, owner.generation.as_deref())?;
                 A::UserHookSaved { spec }
             }
             C::DeleteUserHook { hook_id } => {
                 require(
                     tx.execute(
-                        "DELETE FROM user_hooks WHERE hook_id=? AND workspace_scope_id IS NULL",
-                        [&hook_id],
+                        "DELETE FROM user_hooks WHERE hook_id=? AND workspace_scope_id IS ? AND scope=?",
+                        params![hook_id,owner.scope.as_ref().map(WorkspaceScopeId::as_str),
+                            owner.generation.map_or_else(||"user_global".into(),|g|format!("workspace_ui:{g}"))],
                     )? == 1,
                 )?;
                 A::UserHookDeleted { hook_id }

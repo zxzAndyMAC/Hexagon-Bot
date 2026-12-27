@@ -259,6 +259,13 @@ impl ParseCtx<'_> {
                 Ok(Operation::Read(paths))
             }
             "Write" | "Edit" => {
+                require(obj_all(inp, |key, value| match key {
+                    "file_path" | "path" | "file" | "directory" => value.is_string(),
+                    "content" => name == "Write",
+                    "old_string" | "new_string" => name == "Edit",
+                    "replace_all" => name == "Edit" && value.is_boolean(),
+                    _ => false,
+                }))?;
                 let (rel, mut tot) = (self.wpath(str_any(inp, "file_path path file"))?, 0);
                 for key in ["file_path", "path", "file", "directory"] {
                     if let Some(value) = inp.get(key) {
@@ -284,7 +291,11 @@ impl ParseCtx<'_> {
                         .iter()
                         .all(|k| inp.get(k).is_none_or(|v| v == cmd)),
                 )?;
-                self.parse_cmd(cmd, inp["cwd"].as_str())
+                let cwd = inp["cwd"].as_str();
+                if let Some(read) = self.git_status(cmd, cwd)? {
+                    return Ok(read);
+                }
+                self.parse_cmd(cmd, cwd)
             }
             "mcp__ade__hex_session_rotate"
             | "mcp__ade__hex_session_policy_set"
@@ -436,6 +447,9 @@ impl ParseCtx<'_> {
                     "cwd" | "Cwd" => v.is_string() && v.as_str() == cwd,
                     _ => false,
                 }))?;
+                if let Some(read) = self.git_status(cmd, cwd)? {
+                    return Ok(read);
+                }
                 self.parse_cmd(cmd, cwd)
             }
             _ => Err(Error::Denied),
@@ -453,6 +467,10 @@ impl ParseCtx<'_> {
             require(!(p["approvalId"].is_null() && pc.is_some() && ic.is_some() && pc != ic))?;
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
             let cwd = pcwd.or(icwd);
+            if let Some(read) = self.git_status(cmd, cwd)? {
+                require(pc.is_none() || ic.is_none() || pc == ic)?;
+                return Ok(read);
+            }
             let inner = shell_lex::unwrap_single_login_shell(cmd);
             let skill = inner
                 .as_str()
@@ -479,12 +497,32 @@ impl ParseCtx<'_> {
         require(!chs.is_empty() && chs.len() <= 64)?;
         let (mut paths, mut tot, mut del) = (Vec::new(), 0, false);
         for ch in chs {
+            require(obj_all(ch, |k, _| {
+                matches!(k, "path" | "kind" | "diff" | "movePath" | "move_path")
+            }))?;
             paths.push(self.wpath(ch["path"].as_str())?);
-            match req_str(&ch["kind"], "type")? {
-                "add" => {}
-                "delete" => del = true,
-                "update" if ch["kind"]["move_path"].is_null() => {}
-                "update" => paths.push(self.wpath(ch["kind"]["move_path"].as_str())?),
+            let kind = &ch["kind"];
+            require(obj_all(kind, |k, _| {
+                matches!(k, "type" | "movePath" | "move_path")
+            }))?;
+            let mut dest = None;
+            for v in [
+                &kind["movePath"],
+                &kind["move_path"],
+                &ch["movePath"],
+                &ch["move_path"],
+            ]
+            .into_iter()
+            .filter(|v| !v.is_null())
+            {
+                let path = self.wpath(v.as_str())?;
+                require(dest.as_ref().is_none_or(|d| d == &path))?;
+                dest = Some(path);
+            }
+            match req_str(kind, "type")? {
+                "add" if dest.is_none() => {}
+                "delete" if dest.is_none() => del = true,
+                "update" => paths.extend(dest),
                 _ => return Err(Error::Denied),
             }
             if !ch["diff"].is_null() {
@@ -558,6 +596,47 @@ impl ParseCtx<'_> {
         }
         Ok(declared.then_some(paths))
     }
+    fn git_status(&self, cmd: &str, cwd: Option<&str>) -> Result<Option<Operation>> {
+        if cmd.len() > MAX_CMD
+            || !cmd
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+        {
+            return Ok(None);
+        }
+        let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+        let path = match args.as_slice() {
+            ["git" | "/usr/bin/git", "status", "--short" | "-s"] => ".",
+            [
+                "git" | "/usr/bin/git",
+                "-C",
+                path,
+                "status",
+                "--short" | "-s",
+            ] => *path,
+            _ => return Ok(None),
+        };
+        let base = cwd.unwrap_or(".");
+        check_cwd_path(base, self.root)?;
+        let dir = self.root.path().join(base).join(path);
+        check_cwd_path(dir.to_str().ok_or(Error::Denied)?, self.root)?;
+        // Resolve the same nearest repository as Git without walking above the workspace.
+        let dir = dir.canonicalize()?;
+        let mut repo = dir.as_path();
+        loop {
+            require(repo.starts_with(self.root.path()))?;
+            match repo.join(".git").symlink_metadata() {
+                Ok(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    repo = repo.parent().ok_or(Error::Denied)?
+                }
+                Err(_) => return Err(Error::Denied),
+            }
+        }
+        crate::scm::audit_wt_git_config(repo)?;
+        Ok(Some(Operation::Read(vec![])))
+    }
+
     fn parse_cmd(&self, cmd: &str, cwd: Option<&str>) -> Result<Operation> {
         require(self.shell && !cmd.trim().is_empty())?;
         let (hdr, docs) = unwrap_heredoc(cmd)?;
@@ -749,6 +828,7 @@ fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
         require(!t.starts_with("../"))?;
         t.strip_prefix("./").unwrap_or(t)
     };
+    require(!tools::is_protected_workspace_metadata_path(rel))?;
     let bad = rel.split('/').any(|s| s.is_empty() || s.starts_with('.'));
     require(!rel.is_empty() && rel.len() <= 240 && !rel.chars().any(char::is_control) && !bad)?;
     let j = c.join(rel);

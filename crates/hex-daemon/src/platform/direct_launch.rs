@@ -19,7 +19,74 @@ use std::{
 };
 #[derive(Clone)]
 pub(super) struct DirectHome(std::path::PathBuf);
+pub(super) struct ActiveBudget {
+    until: Instant,
+    waiting: Option<(Instant, usize)>,
+}
+
+pub(crate) struct HumanWait<'a>(&'a std::sync::Mutex<ActiveBudget>);
+impl Drop for HumanWait<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut budget) = self.0.lock()
+            && let Some((start, count)) = budget.waiting
+        {
+            if count == 1 {
+                budget.until += start.elapsed();
+                budget.waiting = None;
+            } else {
+                budget.waiting = Some((start, count - 1));
+            }
+        }
+    }
+}
+
 impl InferenceLease {
+    pub fn new(
+        target: &InferenceTarget,
+        expires: Instant,
+        revoked: hex_agent::live::TurnCancel,
+    ) -> Self {
+        Self {
+            budget: None,
+            launch_mode: NativeLaunchMode::Tier1Confined,
+            host_home: None,
+            target: std::sync::Arc::new(target.clone()),
+            expires,
+            revoked,
+        }
+    }
+
+    pub(super) fn limit_active_time(&mut self, active: Duration) {
+        self.budget = Some(std::sync::Arc::new(std::sync::Mutex::new(ActiveBudget {
+            until: Instant::now() + active,
+            waiting: None,
+        })));
+    }
+    pub(crate) fn pause_for_human(&self) -> Result<Option<HumanWait<'_>>> {
+        let Some(lock) = &self.budget else {
+            return Ok(None);
+        };
+        let mut b = lock.lock().map_err(|_| Error::Stopped)?;
+        let now = Instant::now();
+        if let Some((_, count)) = &mut b.waiting {
+            *count += 1;
+        } else if now < b.until {
+            b.waiting = Some((now, 1));
+        } else {
+            return Err(Error::Stale);
+        }
+        Ok(Some(HumanWait(lock)))
+    }
+    pub(crate) fn current(&self) -> bool {
+        let now = Instant::now();
+        now < self.expires
+            && !self.revoked.is_cancelled()
+            && self
+                .budget
+                .as_ref()
+                .is_none_or(|b| b.lock().is_ok_and(|b| b.waiting.is_some() || now < b.until))
+    }
+
     pub(crate) fn direct_home(&self) -> Option<&std::path::Path> {
         match self.launch_mode {
             NativeLaunchMode::Tier1Confined => None,
@@ -115,17 +182,22 @@ impl Live {
             )
             || !self.installation.in_controlled_root()
             || self.installation.trust_tier() == super::TrustTier::UserLocalUnsigned
-            || !self.installation.current_identity()
         {
             return Err(Error::Denied);
         }
-        self.installation.verify_content()?;
+        self.installation
+            .recheck()
+            .inspect_err(|_| self.request_refresh())?;
         match self.report.auth {
             Auth::Authenticated => Ok(execution),
             Auth::SignedOut | Auth::Expired => {
+                self.request_refresh();
                 Err(Error::Rpc(hex_protocol::ErrorCode::AuthExpired))
             }
-            Auth::Unknown => Err(Error::Rpc(hex_protocol::ErrorCode::BackendUnavailable)),
+            Auth::Unknown => {
+                self.request_refresh();
+                Err(Error::Rpc(hex_protocol::ErrorCode::BackendUnavailable))
+            }
             _ => Err(Error::Denied),
         }
     }
@@ -138,9 +210,11 @@ impl Live {
         self.record(generation, Handshake::default())?;
         let mut lease = InferenceLease::new(
             target,
-            Instant::now() + Duration::from_secs(900),
+            // Match the immutable native driver ceiling. Only active time consumes the 900s budget.
+            Instant::now() + Duration::from_secs(1800),
             self.direct_revoked.clone(),
         );
+        lease.limit_active_time(Duration::from_secs(900));
         lease.launch_mode = NativeLaunchMode::Tier2LocalLoginDirect;
         lease.host_home = Some(DirectHome(execution.home.clone()));
         Ok(lease)
@@ -451,6 +525,16 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
 
         // Pre-seed Live::negotiated via a chat direct_lease + handshake record.
         let chat_lease = live.direct_lease(&ro_target, 10)?;
+        // Simulate 901s elapsed without introducing a real-time scheduling dependency.
+        let wait = chat_lease.pause_for_human()?.ok_or(Error::Invalid)?;
+        {
+            let mut b = wait.0.lock().map_err(|_| Error::Stopped)?;
+            b.until -= Duration::from_secs(901);
+            b.waiting.as_mut().ok_or(Error::Invalid)?.0 -= Duration::from_secs(901);
+        }
+        assert!(chat_lease.clone().current());
+        drop(wait);
+        assert!(chat_lease.current());
         live.record(
             10,
             Handshake {

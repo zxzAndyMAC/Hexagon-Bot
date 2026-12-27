@@ -376,14 +376,7 @@ fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
                     "thread/start"
                 },
             )
-            .replace(
-                "POLICY",
-                match mode {
-                    Permission::ReadOnlyPlan | Permission::ControlledApproval => "untrusted",
-                    Permission::WorkspaceAuto => "on-request",
-                    Permission::FullAutonomy => "granular",
-                },
-            )
+            .replace("POLICY", "untrusted")
             .replace(
                 "SANDBOX",
                 if mode == Permission::ReadOnlyPlan {
@@ -1123,7 +1116,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("granular", "workspaceWrite", &body);
+        let prog = codex_cmd_script("untrusted", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(exchange(inst, &host, None, 1).await?[0].text, "dec");
@@ -1245,7 +1238,7 @@ a1=$(ans)
 emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound1","turnId":"t","delta":"'"$a1"'"}}}}'
 "#
         );
-        let prog = codex_cmd_script("granular", "workspaceWrite", &body);
+        let prog = codex_cmd_script("untrusted", "workspaceWrite", &body);
         let (inst, mut host) = fixture(CodexAppServer, MODES[3], Response::Human, &prog)?;
         host.classify_risk = Risk::ReadOnlyProbe;
         assert_eq!(
@@ -1420,7 +1413,7 @@ recv unused
         assert!(args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]));
     }
 
-    // 3. Gemini unbound (--approval-mode default + --policy DENY_TOOLS + RAII cleanup) vs bound Plan (--approval-mode plan).
+    // 3. Gemini unbound (--approval-mode default + --policy DENY_TOOLS + RAII cleanup) vs bound Plan (host-enforced).
     let gemini_unbound_script = format!(
         r#"{START}
 policy=""
@@ -1488,7 +1481,7 @@ recv unused
     let _ = exchange(inst, &host, None, 1).await?;
     {
         let args = host.args.lock().map_err(|_| Denied)?;
-        assert!(args.windows(2).any(|w| w == ["--approval-mode", "plan"]));
+        assert!(args.windows(2).any(|w| w == ["--approval-mode", "default"]));
         assert!(!args.iter().any(|a| a == "--policy"));
     }
     Ok(())

@@ -90,10 +90,17 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
     match c {
         C::UpsertCliAdapterManifest { mut manifest, .. } => {
-            clean_display_label(&manifest.display_name, 128)?;
-            let inv = || Error::Rpc(ErrorCode::ValidationFailed);
-            let exp = manifest.bin_sha256.as_ref().ok_or_else(inv)?;
-            let (_, sha) = verify_executable_sha256(&manifest.bin_path, Some(exp))?;
+            let invalid = |reason| Error::Public(ErrorCode::ValidationFailed, reason);
+            clean_display_label(&manifest.display_name, 128)
+                .map_err(|_| invalid("Enter a valid CLI display name."))?;
+            let (_, sha) =
+                verify_executable_sha256(&manifest.bin_path, manifest.bin_sha256.as_ref())
+                    .map_err(|_| {
+                        invalid(
+                            "Check the absolute executable path, permissions and SHA-256 digest.",
+                        )
+                    })?;
+            manifest.bin_sha256 = Some(sha.to_hex().into());
             validate_protocol_manifest(&manifest, sha)?;
             manifest.updated_at_ms = now()?;
             let (raw, m) = (json(&manifest)?, manifest.clone());
@@ -169,7 +176,11 @@ fn switch_to_cli(
     let ticket = fsm.request().ok_or(Error::Rpc(ErrorCode::Conflict))?;
     let (lid, started) = (UuidV7::new(fresh()), now()?);
     let (spec, agent, tier0) = if let Some(m) = manifest {
-        let (_, sha) = verify_executable_sha256(&m.bin_path, m.bin_sha256.as_ref())?;
+        let expected = m.bin_sha256.as_ref().ok_or(Error::Public(
+            ErrorCode::ValidationFailed,
+            "Save the CLI manifest to pin its executable first.",
+        ))?;
+        let (_, sha) = verify_executable_sha256(&m.bin_path, Some(expected))?;
         (
             build_tier0_cli_spec(&m, sha, nid.as_deref(), &root)?,
             None,

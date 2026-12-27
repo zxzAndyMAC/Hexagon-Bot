@@ -343,7 +343,12 @@ impl Desktop {
                 lane.authorized(&peer, &frame, None, &|| {
                     self.page() == page && deadline.is_none_or(|t| Instant::now() < t)
                 })
-                .await?
+                .await
+                .inspect_err(|error| {
+                    if deadline.is_some() {
+                        peer.tokens.rejected(page, command, error);
+                    }
+                })?
             } else {
                 lane.call_at(&peer, &frame, started, None).await?
             };

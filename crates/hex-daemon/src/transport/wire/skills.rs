@@ -437,6 +437,7 @@ impl Kernel {
         let mut view = self.skill_view(s, scope.clone(), bot.clone(), true)?;
         let mut manifests = view.discover()?;
         let mut checked = vec![];
+        let mut locals = std::collections::HashMap::new();
         if scope.is_none() {
             // A null filter is discovery over this launcher's live picks.
             // It never authorizes a workspace binding without its scope.
@@ -459,7 +460,8 @@ impl Kernel {
                 if manifests.len() > 256 {
                     return Err(Error::Exhausted);
                 }
-                checked.push((local.owner, paths));
+                checked.push((local.owner.clone(), paths));
+                locals.insert(local.owner.scope.clone().ok_or(Error::Denied)?, local);
             }
         }
         let mut bindings = Vec::new();
@@ -468,7 +470,13 @@ impl Kernel {
             let bot = self.store.db.call(move |db| Bot::get(db, &id))?;
             let keys = manifests
                 .iter()
-                .map(|m| view.key(&m.name))
+                .map(|m| match &m.scope {
+                    SkillScope::Workspace { workspace_scope_id } if scope.is_none() => locals
+                        .get(workspace_scope_id)
+                        .ok_or(Error::Denied)?
+                        .key(&m.name),
+                    _ => view.key(&m.name),
+                })
                 .collect::<Result<std::collections::BTreeSet<_>>>()?;
             let saved = self.store.db.call(move |db| {
                 keys.iter()
@@ -476,6 +484,12 @@ impl Kernel {
                     .collect::<Result<Vec<_>>>()
             })?;
             for mut entry in saved {
+                let view = match &entry.scope {
+                    SkillScope::Workspace { workspace_scope_id } if scope.is_none() => {
+                        locals.get_mut(workspace_scope_id).ok_or(Error::Denied)?
+                    }
+                    _ => &mut view,
+                };
                 let manifest = manifests
                     .iter()
                     .find(|m| m.scope == entry.scope && m.name == entry.binding.skill_name);

@@ -590,9 +590,23 @@ impl<'a> Worktrees<'a> {
     pub fn check_mutation(&self, c: &Checkout, kind: GitMutationKind) -> Result<()> {
         self.mutate(c, kind, None, || Ok(()))
     }
-    pub(crate) fn inspect(&self, c: &Checkout) -> Result<(String, String, u32)> {
+    pub(crate) fn inspect(&self, c: &Checkout) -> Result<(Option<String>, String, u32)> {
         self.verify(c)?;
-        let head = git(&c.path, &["rev-parse", "HEAD"])?;
+        audit_wt_git_config(&c.path)?;
+        let out = command(&c.path)
+            .args(WT_HARDENED_ARGS)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()?;
+        let head = match out.status.code() {
+            Some(0) => Some(
+                String::from_utf8(out.stdout)
+                    .map_err(|_| Error::Invalid)?
+                    .trim()
+                    .to_owned(),
+            ),
+            Some(1) if out.stderr.is_empty() => None,
+            _ => return Err(Error::Denied),
+        };
         let branch = git(&c.path, &["symbolic-ref", "--short", "HEAD"])?;
         let count = self.state()?.active.active_turn_count(c.spec.worktree_id());
         let scope = format!("git-{}", c.spec.common_dir_id());
@@ -866,7 +880,7 @@ pub(crate) mod wt_guard;
 pub(crate) use hooks::audit_wt_git_config;
 pub use wt_guard::validate_wt_rel_path;
 
-pub(crate) const WT_HARDENED_ARGS: [&str; 24] = [
+pub(crate) const WT_HARDENED_ARGS: [&str; 30] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -891,6 +905,12 @@ pub(crate) const WT_HARDENED_ARGS: [&str; 24] = [
     "commit.gpgSign=false",
     "-c",
     "tag.gpgSign=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "core.editor=true",
+    "-c",
+    "diff.external=",
 ];
 
 pub(crate) struct GitOut {

@@ -232,6 +232,12 @@ pub fn valid_attachments(legacy: &[MessageAttachment], keys: &[AttachmentToken])
             .any(|v| matches!(v, MessageAttachment::StagedAsset { .. }))
 }
 
+fn stale_attachment() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::ValidationFailed,
+        "Attachment unavailable. Please attach it again.",
+    )
+}
 struct Grant {
     page: u64,
     sid: Option<SessionId>,
@@ -279,7 +285,7 @@ impl Tokens {
         book.retain(|_, g| g.until > now);
         if let Some(existing) = book.get_mut(token) {
             if existing.used {
-                return Err(denied());
+                return Err(stale_attachment());
             }
             if existing.page == page
                 && existing.sid.as_ref() == Some(session_id)
@@ -327,12 +333,13 @@ impl Tokens {
         let mut images = 0;
         let mut deadline = None;
         for (i, key) in keys.iter().enumerate() {
-            let g = book.get(key).ok_or_else(denied)?;
+            let g = book.get(key).ok_or_else(stale_attachment)?;
+            if g.used || g.until <= Instant::now() {
+                return Err(stale_attachment());
+            }
             images += usize::from(g.kind == Kind::Image);
             if keys[..i].contains(key)
-                || g.used
                 || images > MAX_IMAGES
-                || g.until <= Instant::now()
                 || g.page != page
                 || g.sid.as_ref() != sid
             {
@@ -344,6 +351,34 @@ impl Tokens {
             book.get_mut(key).ok_or_else(denied)?.used = true;
         }
         Ok(deadline)
+    }
+    // Lane::authorized marks ambiguous writes UnknownSideEffectInFlight. Only a
+    // definite rejection can release a reservation. Ack and dropped futures keep it spent.
+    pub fn rejected(&self, page: u64, c: &CommandRequest, e: &ProtocolError) {
+        if e.code == ErrorCode::UnknownSideEffectInFlight {
+            return;
+        }
+        let (sid, keys) = match c {
+            CommandRequest::SendMessage {
+                session_id,
+                attachment_tokens,
+                ..
+            } => (Some(session_id), attachment_tokens.as_slice()),
+            CommandRequest::UploadAvatar {
+                attachment_token, ..
+            } => (None, std::slice::from_ref(attachment_token)),
+            _ => return,
+        };
+        if let Ok(mut book) = self.0.lock() {
+            for key in keys {
+                if let Some(g) = book.get_mut(key)
+                    && g.page == page
+                    && g.sid.as_ref() == sid
+                {
+                    g.used = false;
+                }
+            }
+        }
     }
 }
 
@@ -638,6 +673,24 @@ mod tests {
     }
 
     #[test]
+    fn rejected_send_can_retry_but_ack_and_ambiguous_write_are_spent()
+    -> std::result::Result<(), String> {
+        let book = Tokens::default();
+        let sid = SessionId::new("s");
+        let token = AttachmentToken::new("image");
+        book.register_draft_token(7, &sid, Kind::Image, &token, Duration::from_secs(30))
+            .map_err(|e| format!("{e:?}"))?;
+        let cmd:CommandRequest=serde_json::from_value(serde_json::json!({"op":"send_message","session_id":sid,"text":"image","mentions":[],"attachments":[],"attachment_tokens":[token]})).map_err(|e|e.to_string())?;
+        assert!(book.claim(7, &cmd).is_ok());
+        let error = ProtocolError::new(ErrorCode::Unsupported, "Unsupported");
+        book.rejected(8, &cmd, &error);
+        assert!(book.claim(7, &cmd).is_err());
+        book.rejected(7, &cmd, &error);
+        assert!(book.claim(7, &cmd).is_ok());
+        assert!(matches!(book.claim(7,&cmd),Err(e) if e.code==ErrorCode::ValidationFailed));
+        Ok(())
+    }
+    #[test]
     fn expired_and_duplicate_token_cannot_be_redeemed() {
         let book = Tokens::default();
         let key = AttachmentToken::new("avatar");
@@ -656,11 +709,13 @@ mod tests {
             used: false,
         };
         assert!(book.insert(&key, grant(Instant::now())).is_ok());
-        assert!(book.claim(1, &cmd).is_err());
+        assert!(matches!(book.claim(1, &cmd),Err(e) if e.code==ErrorCode::ValidationFailed));
         let until = Instant::now() + Duration::from_secs(1);
         assert!(book.insert(&key, grant(until)).is_ok());
         assert!(book.insert(&key, grant(until)).is_err());
         assert!(book.claim(1, &cmd).is_ok());
         assert!(book.claim(1, &cmd).is_err());
+        book.rejected(1, &cmd, &crate::bridge::unconfirmed());
+        assert!(matches!(book.claim(1,&cmd),Err(e) if e.code==ErrorCode::ValidationFailed));
     }
 }

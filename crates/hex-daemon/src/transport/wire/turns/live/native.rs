@@ -109,11 +109,16 @@ struct NativeRun {
     clean: AtomicBool,
     prompt: core::ContentDigest,
     pending: Mutex<Option<Approved>>,
-    post_hooks: Mutex<std::collections::HashMap<String, Option<crate::hooks::HookEvalRequest>>>,
+    post_hooks: Mutex<std::collections::HashMap<String, Option<EffectCalls>>>,
     in_flight_receipts: Mutex<VecDeque<(Option<String>, ToolReceiptSummary)>>,
     steer: steer::SteerMailbox,
     wake: Mutex<Option<std::task::Waker>>,
     delta_tx: std::sync::mpsc::Sender<String>,
+}
+
+#[derive(Default)]
+struct EffectCalls {
+    calls: std::collections::BTreeMap<String, Option<crate::hooks::HookEvalRequest>>,
 }
 
 impl Host {
@@ -463,9 +468,55 @@ impl Host {
             bridge.anchor.verify(&self.rt.store.root)?;
             Ok(reply)
         });
+        // Only a confirmed effect and a reaped, quiescent group can outlive a lost final frame.
+        if matches!(result, Err(Error::Rpc(ErrorCode::BackendUnavailable)))
+            && bridge.group_confirmed.load(Ordering::Acquire)
+            && !bridge.unresolved_direct_effect.load(Ordering::Acquire)
+            && bridge.effect_dispatched.load(Ordering::Acquire)
+            && bridge.in_flight_receipts.lock().is_ok_and(|q| q.is_empty())
+            && !self.token.is_cancelled()
+            && self.current(&fence)
+        {
+            let checkpoint = bridge.checkpoint.clone();
+            let active = self.lane.active.clone();
+            let committed = self.rt.store.db.write(move |db| {
+                let receipts =
+                    emitted_tool_receipts_for_turn(db, &active.session_id, &active.turn_id)?;
+                let confirmed = receipts.iter().any(|r| {
+                    r.status == ToolExecutionStatus::Committed
+                        && r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
+                });
+                if confirmed {
+                    checkpoint.settle(db, None)?;
+                }
+                Ok(confirmed)
+            })?;
+            if committed {
+                runtime
+                    .port(self)
+                    .emit(agent::Event {
+                        fence: fence.clone(),
+                        seq: seq + 1,
+                        origin: agent::Origin::Live,
+                        payload: agent::Payload::Terminal(agent::Stop::Completed),
+                    })
+                    .map_err(|_| Error::Stale)?;
+                self.coalescer.close();
+                self.lease.take();
+                return Ok(agent::Stop::Completed);
+            }
+        }
         if result.is_err() {
             self.coalescer.close();
             if let Some(proof) = route.live_probe() {
+                if matches!(
+                    result,
+                    Err(Error::Rpc(
+                        ErrorCode::AuthExpired | ErrorCode::BackendUnavailable
+                    ))
+                ) {
+                    proof.request_refresh();
+                }
                 let _ = proof.record(bridge.generation, Handshake::default());
                 self.rt.changes.notify();
             }
@@ -877,6 +928,7 @@ impl NativeRun {
                 && !review.deny_hard
                 && review.annotation.verdict != GuardianVerdictKind::DenyPolicy,
         )?;
+        let wait = self.channel.pause_for_human()?;
         let (id, rx) = self.approvals.register(
             &self.rt,
             tools::approval_broker::ApprovalRequestSpec {
@@ -905,7 +957,8 @@ impl NativeRun {
                 _ => break false,
             }
         };
-        self.approvals.remove(&id);
+        drop(wait);
+        self.approvals.remove(&id)?;
         require(approved && live())?;
         self.current()?;
         self.effect_dispatched.store(true, Ordering::Release);
@@ -929,9 +982,7 @@ impl NativeRun {
                 install.serve_blocking(self, self.resume.as_deref(), turns, cancel.clone())
             });
             while !worker.is_finished() {
-                if self.parent.is_cancelled()
-                    || (self.channel.direct_home().is_none() && !self.channel.current())
-                {
+                if self.parent.is_cancelled() || !self.channel.current() {
                     self.guard.trigger();
                 }
                 if stream_err.is_none()

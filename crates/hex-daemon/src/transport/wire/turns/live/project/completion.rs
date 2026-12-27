@@ -81,6 +81,10 @@ pub(super) fn finish(
 ) -> Result<()> {
     let a = &lane.active;
     let emitted = super::emitted_tool_receipts_for_turn(db, &a.session_id, &a.turn_id)?;
+    let confirmed = emitted.iter().any(|r| {
+        r.status == ToolExecutionStatus::Committed
+            && r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
+    });
     let (content, prior, remaining) = super::pending_projection(
         db,
         a,
@@ -120,7 +124,7 @@ pub(super) fn finish(
                 sessions::complete_approval(db, &s.session_id, seq, t, fold)?;
             }
             (seq, true)
-        } else if matches!(lane.tool_progress, ToolProgress::Question) {
+        } else if confirmed || matches!(lane.tool_progress, ToolProgress::Question) {
             (s.last_seq, false)
         } else {
             return Err(Error::Invalid);

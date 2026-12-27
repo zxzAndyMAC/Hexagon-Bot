@@ -843,6 +843,9 @@ pub(crate) fn locked_for_version(
             store.repair_memory()?;
             store.recover_moves()?;
             resume::recover(&store, observer)?;
+            store
+                .db
+                .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?))?;
             Ok(Boot {
                 store,
                 epoch,

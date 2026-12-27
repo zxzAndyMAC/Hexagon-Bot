@@ -121,6 +121,7 @@ struct Refresh {
 }
 
 pub(in crate::transport) struct ProbeGuard {
+    signal: Arc<mpsc::SyncSender<()>>,
     stop: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -129,6 +130,7 @@ impl Drop for ProbeGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.interrupt.store(true, Ordering::Release);
+        let _ = self.signal.try_send(());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -142,6 +144,7 @@ pub(in crate::transport) struct DiscoveryCache {
     snapshots: HashMap<BackendId, Arc<Live>>,
     candidates: HashMap<BackendId, Vec<(PathBuf, Pin, bool)>>,
     refresh: Option<mpsc::SyncSender<Refresh>>,
+    signal: Option<Arc<mpsc::SyncSender<()>>>,
     sessions: HashMap<BackendId, turns::providers::NativeEvidence>,
     inspected: Arc<std::sync::Condvar>,
     interrupt: Arc<AtomicBool>,
@@ -244,6 +247,9 @@ fn status(
 impl Drop for DiscoveryCache {
     fn drop(&mut self) {
         self.interrupt.store(true, Ordering::Release);
+        if let Some(signal) = &self.signal {
+            let _ = signal.try_send(());
+        }
         for proof in self.live.values() {
             proof.revoke_direct();
         }
@@ -588,6 +594,10 @@ impl Kernel {
         })?;
         let mut jobs = Vec::new();
         let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
+        let (signal, events) = mpsc::sync_channel(1);
+        let signal = Arc::new(signal);
+        probe::watch(&signal)?;
+        cache.signal = Some(signal.clone());
         cache.refresh = Some(tx);
         for (name, id, selection) in drivers {
             if name.starts_with("live/") {
@@ -628,12 +638,14 @@ impl Kernel {
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let kernel = self.clone();
+            let signal = signal.clone();
             let stop = stop.clone();
             let interrupt = interrupt.clone();
             std::thread::Builder::new()
                 .name("backend-probes".into())
                 .spawn(move || {
                     let mut request: Option<Refresh> = None;
+                    let mut targets = Vec::new();
                     let mut wake = ProbeEvent::Startup;
                     while !stop.load(Ordering::Acquire) {
                         // A committed managed update replaces DiscoveryCache.
@@ -648,6 +660,7 @@ impl Kernel {
                                 rx = next;
                                 request = None;
                                 cache.refresh = Some(tx);
+                                cache.signal = Some(signal.clone());
                                 cache.interrupt = interrupt.clone();
                                 cache.list.clone_from(&template);
                             }
@@ -661,16 +674,17 @@ impl Kernel {
                         }
                         let explicit = request.as_ref();
                         if explicit.is_some() {
+                            targets.clear();
                             wake = ProbeEvent::ExplicitRequest;
                         }
                         for route in kernel
                             .providers
                             .all()
                             .into_iter()
-                            .filter(|r| r.explicit_native())
+                            .filter(|r| targets.is_empty() && r.explicit_native())
                         {
                             let sample = route.native_installation().and_then(|agent| {
-                                agent.verify_content()?;
+                                agent.recheck()?;
                                 let value = route.session_sample()?;
                                 require(agent.current_identity())?;
                                 Ok(value)
@@ -685,19 +699,36 @@ impl Kernel {
                         }
                         let epoch = probe::cache_epoch();
                         let started = Instant::now();
+                        // Reuse this worker for the first shard. A cold scan needs just one helper.
+                        let selected: Vec<_> = jobs
+                            .iter()
+                            .filter(|(_, id)| targets.is_empty() || targets.contains(id))
+                            .collect();
                         let outcome = std::thread::scope(|scope| {
                             let kernel = kernel.as_ref();
                             let stop = interrupt.as_ref();
                             let inference = inference.as_ref();
                             let round = (epoch, wake, observer.as_ref());
-                            let mut handles = Vec::new();
-                            for (agent, id) in &jobs {
-                                handles.push(scope.spawn(move || {
-                                    kernel
-                                        .refresh_agent(*agent, id, explicit, round, stop, inference)
-                                }));
-                            }
-                            let mut result = Ok(());
+                            let size = if wake == ProbeEvent::Startup {
+                                selected.len().div_ceil(2).max(1)
+                            } else {
+                                1
+                            };
+                            let run = move |batch: &[&(Agent, BackendId)]| {
+                                let mut result = Ok(());
+                                for (agent, id) in batch {
+                                    result = result.and(kernel.refresh_agent(
+                                        *agent, id, explicit, round, stop, inference,
+                                    ));
+                                }
+                                result
+                            };
+                            let mut batches = selected.chunks(size);
+                            let first = batches.next().unwrap_or_default();
+                            let handles: Vec<_> = batches
+                                .map(|batch| scope.spawn(move || run(batch)))
+                                .collect();
+                            let mut result = run(first);
                             for handle in handles {
                                 result = result.and(handle.join().unwrap_or(Err(Error::Stopped)));
                             }
@@ -705,6 +736,48 @@ impl Kernel {
                         });
                         if let Some(request) = request.take() {
                             let _ = request.done.send(outcome.map(|_| true));
+                        }
+                        if wake == ProbeEvent::Startup {
+                            let _ = kernel
+                                .store
+                                .db
+                                .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?));
+                        }
+                        if inference.is_none() {
+                            // The notification is coalesced. The request queue, epoch and per-engine
+                            // flags are authoritative even when an event races a running batch.
+                            targets.clear();
+                            while !stop.load(Ordering::Acquire) {
+                                if events.recv().is_err() {
+                                    return;
+                                }
+                                if stop.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let Ok(next) = rx.try_recv() {
+                                    request = Some(next);
+                                    break;
+                                }
+                                let Ok(cache) = kernel.backends.lock() else {
+                                    return;
+                                };
+                                if cache.refresh.is_none() || epoch != probe::cache_epoch() {
+                                    wake = ProbeEvent::CacheInvalidated;
+                                    break;
+                                }
+                                for (id, v) in &cache.live {
+                                    if v.refresh_requested.swap(false, Ordering::AcqRel)
+                                        || !v.installation.current_identity()
+                                    {
+                                        targets.push(id.clone());
+                                    }
+                                }
+                                if !targets.is_empty() {
+                                    wake = ProbeEvent::IdentityDrift;
+                                    break;
+                                }
+                            }
+                            continue;
                         }
                         let installed = match kernel.backends.lock() {
                             Ok(cache) => cache.live.values().cloned().collect::<Vec<_>>(),
@@ -723,6 +796,8 @@ impl Kernel {
                         wake = ProbeEvent::Interrupted;
                         while !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
                             if Instant::now() >= until {
+                                #[cfg(debug_assertions)]
+                                probe::TIMER_WAKES.fetch_add(1, Ordering::Relaxed);
                                 wake = ProbeEvent::TimerPreRefresh;
                                 break;
                             }
@@ -760,6 +835,7 @@ impl Kernel {
                 })?
         };
         Ok(ProbeGuard {
+            signal,
             stop,
             interrupt,
             worker: Some(worker),
@@ -793,7 +869,11 @@ impl Kernel {
                     {
                         v.revoke_direct();
                         cache.candidates.remove(&id);
-                        cache.interrupt.store(true, Ordering::Release);
+                        if v.direct() {
+                            v.request_refresh();
+                        } else {
+                            cache.interrupt.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -817,6 +897,9 @@ impl Kernel {
             if let Some(observed) = live.get(&b.backend_id) {
                 let identity_ok = observed.installation.current_identity();
                 let alive = observed.current() || observed.direct_live();
+                if !identity_ok {
+                    observed.request_refresh();
+                }
                 if !identity_ok || !alive {
                     if !identity_ok || !observed.direct() {
                         observed.revoke_direct();
@@ -970,6 +1053,9 @@ impl Kernel {
                     })
                     .map_err(|_| Error::Exhausted)?;
                 cache.interrupt.store(true, Ordering::Release);
+                if let Some(signal) = &cache.signal {
+                    let _ = signal.try_send(());
+                }
             }
             // Wait for all path decisions. Slow auth/model probes keep their
             // full budgets and publish later on BackendStatus.
@@ -1038,8 +1124,11 @@ impl Kernel {
         {
             let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
             require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
-            if explicit.is_some() || !cache.candidates.contains_key(id) {
-                let keep_live = explicit.is_some()
+            if explicit.is_some()
+                || wake == probe::ProbeEvent::IdentityDrift
+                || !cache.candidates.contains_key(id)
+            {
+                let keep_live = (explicit.is_some() || wake == probe::ProbeEvent::IdentityDrift)
                     && cache.live.get(id).is_some_and(|old| {
                         (old.current() || old.direct_live())
                             && selected.as_ref().is_some_and(|a| {
@@ -1094,10 +1183,13 @@ impl Kernel {
                 o.record(wake);
             }
             let lookup = key.clone();
-            let (snapshot, generation) = self
-                .store
-                .db
-                .write(move |db| Ok((lookup.load(db)?, probe_cache::reserve(db, a)?)))?;
+            let direct = inference.is_none();
+            let (snapshot, generation) = self.store.db.write(move |db| {
+                Ok((
+                    lookup.load_snapshot(db, direct)?,
+                    probe_cache::reserve(db, a)?,
+                ))
+            })?;
             if let Some(snapshot) = snapshot.filter(|_| explicit.is_none()) {
                 let mut projected = b.clone();
                 project(&mut projected, &snapshot);
@@ -1116,7 +1208,7 @@ impl Kernel {
                     self.changes.notify();
                 }
             }
-            let age = if explicit.is_some() {
+            let age = if explicit.is_some() || direct {
                 Duration::ZERO
             } else {
                 probe::refresh_interval(a)
