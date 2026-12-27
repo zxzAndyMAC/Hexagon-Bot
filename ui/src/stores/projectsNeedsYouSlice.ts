@@ -1,6 +1,7 @@
 // Projects, Authoritative NeedsYou, Look-Around & Bot Settings Slice (<= 240 lines).
-import type { NeedsYouDecision } from '@hexagon/protocol-ts'
+import type { NeedsYouDecision, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeOptionalNote,
   normalizeProtocolError,
@@ -18,7 +19,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -244,11 +245,45 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
         }
         set({ resolvingToolApprovalId: null } as Partial<T>)
         if (res.op === 'tool_approval_resolved') {
-          set((s) => ({
-            needsYouEntries: s.needsYouEntries.filter(
+          set((s) => {
+            const nextNeedsYou = s.needsYouEntries.filter(
               (e) => !(e.detail.kind === 'tool_approval' && e.detail.approval_id === approvalId),
-            ),
-          }) as Partial<T>)
+            )
+            const liveTurns = (
+              s as unknown as {
+                liveTurns?: Record<string, { tool_receipts: ToolReceiptSummary[] } | undefined>
+              }
+            ).liveTurns
+            const live = liveTurns?.[sessionId]
+            if (!live) {
+              return { needsYouEntries: nextNeedsYou } as Partial<T>
+            }
+            let updatedAny = false
+            const nextReceipts = live.tool_receipts.map((receipt) => {
+              if (
+                receipt.payload?.kind === 'approval' &&
+                receipt.payload.approval_id === approvalId
+              ) {
+                updatedAny = true
+                return {
+                  ...receipt,
+                  status: resolution === 'rejected' ? ('failed' as const) : ('committed' as const),
+                  payload: { ...receipt.payload, resolution },
+                }
+              }
+              return receipt
+            })
+            if (!updatedAny) {
+              return { needsYouEntries: nextNeedsYou } as Partial<T>
+            }
+            return {
+              needsYouEntries: nextNeedsYou,
+              liveTurns: {
+                ...liveTurns,
+                [sessionId]: { ...live, tool_receipts: nextReceipts },
+              },
+            } as unknown as Partial<T>
+          })
           if (resolution !== 'rejected') {
             const st = get()
             const ws = st.snapshots[sessionId]?.summary.workspace ?? st.sessions.find((x) => x.session_id === sessionId)?.workspace

@@ -132,7 +132,8 @@
     "cmdCheckUpdatesRecovery": "Vérifier les mises à jour et la reprise",
     "gitRequiredHint": "Liez d'abord un dépôt Git pour gérer les worktrees et les vérifications GitHub.",
     "cmdSearchHistory": "Rechercher dans toutes les sessions",
-    "cmdExportMarkdown": "Exporter la session active en Markdown"
+    "cmdExportMarkdown": "Exporter la session active en Markdown",
+    "cmdWorkspaceSets": "Ensembles d’espaces multi-dépôts"
   },
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
@@ -294,13 +295,18 @@
       "outputTruncatedTitle": "Réponse mise en pause à la limite de sortie",
       "outputTruncatedDesc": "Le modèle a atteint sa limite de sortie sur un tour avant de finir. Poursuivez la suite ci-dessous.",
       "actionContinueTruncated": "Continuer la suite",
-      "continueTruncatedPrompt": "Continue à partir de l’endroit où tu t’es arrêté et termine la suite."
+      "continueTruncatedPrompt": "Continue à partir de l’endroit où tu t’es arrêté et termine la suite.",
+      "transientDescWithTools": "{{count}} action(s) d’outil précédente(s) se sont déjà terminées et ont été enregistrées avant cette interruption. Réessayez pour continuer ou basculez vers un autre moteur prêt."
     },
     "messageTooLargeNotice": "Le message fait {{size}}, ce qui dépasse la limite de texte intégré de {{max}}. Raccourcissez le texte ou envoyez-le en pièce jointe.",
     "unknownSideEffectResolvedBadge": "Vérifié et déverrouillé",
     "pasteOverBudgetNotice": "Le texte combiné ({{size}}) dépasse la limite de {{max}}. Convertissez-le en pièce jointe ou importez un fichier via +.",
     "pasteConvertToAttachment": "Convertir en pièce jointe",
-    "pasteImportViaPlus": "Importer un fichier via +"
+    "pasteImportViaPlus": "Importer un fichier via +",
+    "split1x1": "Volet unique (1×1)",
+    "split1x2": "Côte à côte (1×2)",
+    "split1x3": "Trois colonnes (1×3)",
+    "split2x2": "Grille à quatre volets (2×2)"
   },
   "bots": {
     "composePlaceholder": "Décrivez en une phrase le Bot ou le groupe souhaité…",
@@ -2315,7 +2321,8 @@
     "suggestQaSummary": "Conçoit des matrices de tests ciblées, reproduit les cas limites et sécurise les livraisons.",
     "findingCandidateBtn": "Recherche du candidat…",
     "submittingBannerTitle": "Création du profil candidat et de la salle d’entretien…",
-    "submittingBannerDesc": "Cela prend généralement 10 à 30 secondes. Les champs sont verrouillés jusqu’à ce que le candidat soit prêt."
+    "submittingBannerDesc": "Cela prend généralement 10 à 30 secondes. Les champs sont verrouillés jusqu’à ce que le candidat soit prêt.",
+    "continueHiringBtn": "Continuer le recrutement"
   },
   "speech": {
     "diag": {
@@ -2610,7 +2617,8 @@
     "timeoutRangeError": "Le délai doit être un entier entre {{min}} et {{max}} ms.",
     "workspaceRequiredError": "L’ID d’espace de travail est requis pour un hook d’espace de travail.",
     "deleteConfirmTitle": "Supprimer le hook personnalisé ?",
-    "deleteConfirmDesc": "Supprimer le hook « {{id}} » ? Il ne s’exécutera plus lors des appels correspondants."
+    "deleteConfirmDesc": "Supprimer le hook « {{id}} » ? Il ne s’exécutera plus lors des appels correspondants.",
+    "noBoundWorkspacesHint": "Autorisez d’abord un dossier de projet local avant de créer un hook d’espace de travail."
   },
   "askWizard": {
     "title": "Questions de l’assistant",
@@ -2731,7 +2739,10 @@
       "invalid_session_id_regex": "Le motif d'ID de session doit être une classe ancrée sûre comme ^[A-Za-z0-9_-]+$.",
       "invalid_transcript_glob": "Le motif de transcription doit être relatif à l'espace de travail sans '..'.",
       "payload_too_large": "La configuration de l'adaptateur CLI dépasse la taille maximale autorisée."
-    }
+    },
+    "binSha256Label": "SHA-256 du binaire (facultatif)",
+    "binSha256Placeholder": "Laisser vide pour vérifier et verrouiller automatiquement à l’enregistrement",
+    "binSha256Help": "Empreinte hexadécimale minuscule facultative de 64 caractères. Si ce champ reste vide, Hexagon vérifie l’exécutable et verrouille son SHA-256 automatiquement lors de l’enregistrement."
   },
   "p2a": {
     "lspPopoverTitle": "Détails du symbole",
@@ -2779,7 +2790,8 @@
       "ready": "Le brouillon ombre est prêt pour une reprise instantanée à expiration.",
       "promoted": "Le brouillon ombre a été promu en 0 ms après expiration du cache.",
       "discarded": "Le cache actif est resté chaud ; brouillon inutilisé écarté."
-    }
+    },
+    "lspL0FallbackNotice": "Le serveur de langage externe est en veille ; recherche lexicale locale affichée."
   },
   "p2b": {
     "overlayToolbar": "Outils de superposition visuelle",
@@ -2929,7 +2941,8 @@
       "none": "Aucun impact sur les sessions actives.",
       "cliProbeStale": "Les moteurs récemment installés ou connectés apparaîtront après actualisation.",
       "diskWarn": "Le préchauffage des worktrees peut se mettre en pause si l’espace libre baisse trop."
-    }
+    },
+    "workspaceSetPickLinkedRepo": "Ajouter un dépôt lié"
   },
   "p2c": {
     "secretProvidersTitle": "Fournisseurs de secrets externes",
@@ -2990,5 +3003,31 @@
     "draftConflictKeepLocal": "Garder local",
     "draftConflictUseLatest": "Utiliser le dernier",
     "draftConflictConcatBoth": "Concaténer les deux"
+  },
+  "doctor": {
+    "ready": "Tout fonctionne normalement.",
+    "noImpact": "Aucun impact sur les sessions actives.",
+    "appUnavailable": "Le service local en arrière-plan est indisponible.",
+    "cannotStart": "Les sessions et outils ne peuvent pas démarrer tant que le service n’est pas rétabli.",
+    "signInNeeded": "Une connexion au compte du dépôt est requise.",
+    "cannotSync": "La synchronisation distante et les demandes de fusion peuvent être indisponibles.",
+    "toolMissing": "L’outil de développement local est manquant ou déconnecté.",
+    "cannotRunTasks": "Les tâches automatisées ne peuvent pas s’exécuter tant qu’un moteur local n’est pas prêt.",
+    "accessLocked": "Le stockage d’identifiants du système est verrouillé ou inaccessible.",
+    "cannotSignIn": "Impossible de lire ou mettre à jour les identifiants enregistrés.",
+    "spaceLow": "L’espace disque disponible est faible.",
+    "cannotSave": "La préparation des arbres de travail et l’enregistrement local peuvent être mis en pause jusqu’à libération d’espace.",
+    "unreachable": "Les points de terminaison des modèles configurés sont actuellement injoignables.",
+    "cannotConnect": "Les réponses des modèles en ligne peuvent échouer tant que la connexion n’est pas rétablie.",
+    "fixProbeCacheRefreshed": "Cache d’état des moteurs actualisé.",
+    "fixManualActionRequired": "Une action manuelle est nécessaire pour terminer cette étape.",
+    "detail": {
+      "appRestart": "L’application doit redémarrer.",
+      "signInSync": "Connectez-vous pour synchroniser les modifications.",
+      "checkTool": "Vérifiez l’outil de développement installé et connectez-vous.",
+      "unlockPasswords": "Déverrouillez les mots de passe enregistrés.",
+      "freeSpace": "Libérez de l’espace avant de compiler.",
+      "checkConnection": "Vérifiez votre connexion réseau."
+    }
   }
 }

@@ -56,7 +56,7 @@ export function SidebarProjectsSection() {
     if (adding) return
     setAdding(true)
     try {
-      const picked = await pickAndBindWorkspace()
+      const picked = await pickAndBindWorkspace(null, { registerOnly: true })
       if (picked && picked.status === 'bound' && picked.scope.kind !== 'unbound') {
         const pickedScope = picked.scope
         const existing = useAppStore

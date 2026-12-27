@@ -72,7 +72,7 @@ import {
 import i18n from './i18n'
 import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './lib/attachments'
 import { formatBytes } from './lib/formatBytes'
-import { formatProtocolErrorMessage } from './lib/formatProtocolError'
+import { enrichTurnFailedProtocolError, formatProtocolErrorMessage } from './lib/formatProtocolError'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
 import {
   isBackendDispatchReady,
@@ -517,7 +517,10 @@ export interface AppState extends ThemeSlice, Omit<W3Slice, 'reviewProposedPlan'
   removeAttachment: (sessionId: SessionId, index: number) => void
   setSessionBackendOverride: (sessionId: SessionId, override: { backend_id: BackendId; model_id: string } | null) => void
   refreshBoundWorkspaces: () => Promise<void>
-  pickAndBindWorkspace: (sessionId?: SessionId | null) => Promise<PickWorkspaceResult | null>
+  pickAndBindWorkspace: (
+    sessionId?: SessionId | null,
+    opts?: { registerOnly?: boolean },
+  ) => Promise<PickWorkspaceResult | null>
   applyHostBoundWorkspace: (scope: WorkspaceScope) => Promise<void>
   unbindWorkspace: (workspaceScopeId: WorkspaceScopeId) => Promise<boolean>
   sendMessage: (
@@ -1602,11 +1605,31 @@ export const useAppStore = create<AppState>((set, get) => {
         if (botId == null) {
           set({ skillManifests: res.manifests })
         } else {
-          set((s) => ({
-            ...(opts?.preserveManifests ? {} : { skillManifests: res.manifests }),
-            skillBindings: res.bindings,
-            skillBindingsByBot: { ...s.skillBindingsByBot, [botId]: res.bindings },
-          }))
+          set((s) => {
+            const nextManifests = opts?.preserveManifests ? s.skillManifests : res.manifests
+            const wsNames = new Set(
+              [...s.skillManifests, ...res.manifests]
+                .filter((m) => m.scope.kind === 'workspace')
+                .map((m) => m.name),
+            )
+            const prevBot = s.skillBindingsByBot[botId] ?? []
+            const mergedBindings =
+              workspaceScopeId == null
+                ? [
+                    ...prevBot.filter(
+                      (b) =>
+                        wsNames.has(b.skill_name) &&
+                        !res.bindings.some((inc) => inc.skill_name === b.skill_name),
+                    ),
+                    ...res.bindings,
+                  ]
+                : res.bindings
+            return {
+              ...(opts?.preserveManifests ? {} : { skillManifests: nextManifests }),
+              skillBindings: mergedBindings,
+              skillBindingsByBot: { ...s.skillBindingsByBot, [botId]: mergedBindings },
+            }
+          })
         }
       }
     } catch (err) {
@@ -2245,7 +2268,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }))
   },
 
-  pickAndBindWorkspace: async (sessionId = null) => {
+  pickAndBindWorkspace: async (sessionId = null, opts) => {
     const { client } = get()
     set({ pickingWorkspace: true })
     try {
@@ -2265,9 +2288,8 @@ export const useAppStore = create<AppState>((set, get) => {
           boundWorkspaces: dedupeBoundWorkspaces([scope, ...s.boundWorkspaces]),
           boundWorkspacesLoaded: true,
         }))
-        const targetSessionId = sessionId ?? get().activeSessionId
-        if (targetSessionId) {
-          await get().bindWorkspace(targetSessionId, scope)
+        if (sessionId != null && !opts?.registerOnly) {
+          await get().bindWorkspace(sessionId, scope)
           if (get().client !== client) {
             set({ pickingWorkspace: false })
             return null
@@ -2954,6 +2976,17 @@ export const useAppStore = create<AppState>((set, get) => {
         const failedWs = currentState.snapshots[sessionId]?.summary.workspace ?? currentState.sessions.find((x) => x.session_id === sessionId)?.workspace
         if (failedWs && failedWs.kind !== 'unbound') currentState.bumpWorkspaceTreeVersion(failedWs.scope_id)
         get().clearCompletedWhileSteering(sessionId)
+        const activeLive = currentState.liveTurns[sessionId]
+        const fallbackSlot =
+          currentState.overrideBackendBySession[sessionId] ??
+          currentState.fallbackChains.find(
+            (c) => c.chain_id === currentState.bots.find((b) => b.bot_id === delta.bot_id)?.fallback_chain_id,
+          )?.slots[0]
+        const enrichedError = enrichTurnFailedProtocolError(delta.error, {
+          backendId: activeLive?.backend_id ?? fallbackSlot?.backend_id,
+          modelId: activeLive?.model_id ?? fallbackSlot?.model_id,
+          committedToolCount: activeLive?.tool_receipts.filter((r) => r.status === 'committed').length ?? 0,
+        })
         set((s) => {
           const nextLive = { ...s.liveTurns }
           delete nextLive[sessionId]
@@ -2965,7 +2998,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 session_id: sessionId,
                 turn_id: delta.turn_id,
                 bot_id: delta.bot_id,
-                error: delta.error,
+                error: enrichedError,
               },
             },
             sessions: s.sessions.map((x) => (x.session_id === sessionId ? { ...x, is_running: false } : x)),

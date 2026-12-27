@@ -39,21 +39,27 @@ export function BotCapabilitiesTab({
   const [savingPerm, setSavingPerm] = useState(false)
   const prevSettingsOpenRef = useRef(settingsOpen)
 
+  const effectiveWorkspaceScopeId =
+    bot.default_workspace_id ??
+    (activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
+      ? activeWorkspaceScope.scope_id
+      : null)
+
   useEffect(() => {
-    void refreshSkills(bot.default_workspace_id ?? null, bot.bot_id, {
-      preserveManifests: bot.default_workspace_id == null,
+    void refreshSkills(effectiveWorkspaceScopeId, bot.bot_id, {
+      preserveManifests: effectiveWorkspaceScopeId == null,
     })
-  }, [bot.bot_id, bot.default_workspace_id, refreshSkills])
+  }, [bot.bot_id, effectiveWorkspaceScopeId, refreshSkills])
 
   useEffect(() => {
     const wasOpen = prevSettingsOpenRef.current
     prevSettingsOpenRef.current = settingsOpen
     if (wasOpen && !settingsOpen) {
-      void refreshSkills(bot.default_workspace_id ?? null, bot.bot_id, {
-        preserveManifests: bot.default_workspace_id == null,
+      void refreshSkills(effectiveWorkspaceScopeId, bot.bot_id, {
+        preserveManifests: effectiveWorkspaceScopeId == null,
       })
     }
-  }, [settingsOpen, bot.bot_id, bot.default_workspace_id, refreshSkills])
+  }, [settingsOpen, bot.bot_id, effectiveWorkspaceScopeId, refreshSkills])
 
   const effectiveSkillBindings = useMemo(() => {
     if (botScopedBindings !== undefined) return botScopedBindings
@@ -159,9 +165,9 @@ export function BotCapabilitiesTab({
                 )
                 const busy = skillUpdatingKey === `${bot.bot_id}:${sk.name}`
                 const wsScopeId =
-                  activeWorkspaceScope && activeWorkspaceScope.kind !== 'unbound'
-                    ? activeWorkspaceScope.scope_id
-                    : null
+                  sk.scope.kind === 'workspace'
+                    ? sk.scope.workspace_scope_id
+                    : effectiveWorkspaceScopeId
                 return (
                   <Button
                     key={sk.name}

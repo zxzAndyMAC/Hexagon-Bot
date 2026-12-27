@@ -60,7 +60,7 @@ export function GlobalSettingsDialog() {
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         data-slot="global-settings-dialog"
-        className="flex h-[min(740px,86vh)] w-[min(860px,calc(100vw-32px))] flex-col overflow-hidden p-0"
+        className="flex h-[min(740px,86vh)] w-[min(900px,calc(100vw-32px))] flex-col overflow-hidden p-0"
         onEscapeKeyDown={(e) => {
           const target = (e.target instanceof HTMLElement ? e.target : document.activeElement) as HTMLElement | null
           const inlineGuard = target?.closest?.('[data-inline-edit-active="true"]') as HTMLElement | null
@@ -92,7 +92,7 @@ export function GlobalSettingsDialog() {
 
         {/* Conditional body mount for D40 low-memory footprint */}
         {open && (
-          <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden sm:grid-cols-[190px_1fr]">
+          <div className="grid min-h-0 flex-1 grid-cols-1 overflow-hidden sm:grid-cols-[224px_1fr]">
             <nav
               aria-label={t('settings.title')}
               className="flex min-h-0 gap-1 overflow-x-auto border-b border-line-soft bg-page px-2.5 py-2 sm:flex-col sm:overflow-x-visible sm:overflow-y-auto sm:border-r sm:border-b-0 sm:py-3"

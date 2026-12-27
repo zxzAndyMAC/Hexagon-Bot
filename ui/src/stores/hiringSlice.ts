@@ -213,6 +213,7 @@ export function createHiringSlice<T extends W3Slice & W3SliceHost>(
     },
 
     clearHiringEntryContext: () => set({ hiringEntryContext: null } as Partial<T>),
+    clearHiringLastOfferedBot: () => set({ hiringLastOfferedBot: null } as Partial<T>),
     dismissHiringDraftBanner: () => set({ hiringDraftBannerDismissed: true } as Partial<T>),
     dismissHiringSuggestion: (sessionId) =>
       set((s) => ({

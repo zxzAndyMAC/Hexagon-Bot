@@ -205,13 +205,34 @@ export function matches(e: KeyboardEvent | React.KeyboardEvent, binding: string,
   return evKey === key.toLowerCase()
 }
 
+export interface IdeWorkbenchSearchContext {
+  sidecarOpen: boolean
+  activeWorkbenchTabKind: string | null
+  hasWorkspaceScope: boolean
+}
+
+const NON_IDE_SEARCH_FOCUS_SELECTOR = [
+  '[data-composer-input]',
+  '[data-slot="chat-composer"]',
+  '[data-slot="sidebar-search"]',
+  '[data-sidebar-search]',
+  '[data-sidebar-search-input]',
+  'aside[data-slot="sidebar"]',
+  '[data-slot="session-list"]',
+].join(', ')
+
 /**
- * INV-V38-KEY-01 deterministic `shift+mod+F` focus-scope arbitration:
- * returns true ONLY when no global modal is open and focus sits inside `[data-hex-ide-workbench="true"]`.
+ * INV-V38-KEY-01 + V41-P1-9 deterministic `shift+mod+F` focus-scope arbitration:
+ * - Always false when a global modal is open.
+ * - Always true when focus sits inside `[data-hex-ide-workbench="true"]`.
+ * - When `ideCtx` indicates the IDE tab is open with a bound workspace, also routes `shift+mod+F`
+ *   to workspace search unless focus is explicitly inside sidebar history search or chat composer
+ *   (so `Esc` from `⌘P` landing on `document.body` stays in workspace search).
  */
 export function isIdeWorkbenchSearchFocus(
   activeEl: Element | null = typeof document !== 'undefined' ? document.activeElement : null,
   hasGlobalModal?: boolean,
+  ideCtx?: IdeWorkbenchSearchContext,
 ): boolean {
   const modalOpen =
     hasGlobalModal ??
@@ -222,8 +243,19 @@ export function isIdeWorkbenchSearchFocus(
         ),
       ))
   if (modalOpen) return false
-  if (!activeEl || typeof (activeEl as HTMLElement).closest !== 'function') return false
-  return Boolean(activeEl.closest('[data-hex-ide-workbench="true"]'))
+  if (activeEl && typeof (activeEl as HTMLElement).closest === 'function') {
+    if (activeEl.closest('[data-hex-ide-workbench="true"]')) return true
+  }
+  if (ideCtx && ideCtx.sidecarOpen && ideCtx.activeWorkbenchTabKind === 'ide' && ideCtx.hasWorkspaceScope) {
+    if (!activeEl || activeEl === document.body || activeEl === document.documentElement) {
+      return true
+    }
+    if (typeof (activeEl as HTMLElement).closest === 'function') {
+      if (activeEl.closest(NON_IDE_SEARCH_FOCUS_SELECTOR)) return false
+      if (activeEl.closest('[data-slot="workbench-pane"], [data-slot="sidecar"]')) return true
+    }
+  }
+  return false
 }
 
 export function isComposingEvent(e: KeyboardEvent | React.KeyboardEvent): boolean {

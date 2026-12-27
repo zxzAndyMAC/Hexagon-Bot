@@ -110,6 +110,7 @@ export interface HiringSlice {
   refreshActiveHiringSession: () => Promise<HiringSessionView | null>
   openHiringWithContext: (ctx?: HiringEntryContext | null) => void
   clearHiringEntryContext: () => void
+  clearHiringLastOfferedBot: () => void
   dismissHiringDraftBanner: () => void
   dismissHiringSuggestion: (sessionId: string) => void
   startHiringSession: (args: {

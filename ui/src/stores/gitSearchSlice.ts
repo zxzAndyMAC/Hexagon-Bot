@@ -21,6 +21,7 @@ import type {
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { validateSafeFindRegex } from '@/components/views/ide/regexSafety'
 import {
   normalizeProtocolError,
@@ -42,6 +43,7 @@ export interface BranchSwitchNotice {
 export interface GitSearchScopeBucket {
   gitStatus: GitWorkingStatus | null
   gitStatusLoading: boolean
+  gitStatusError: string | null
   gitOpBusy: boolean
   gitBusyOp: string | null
   workingDiffByKey: Record<string, DiffFileEntry | null>
@@ -182,6 +184,7 @@ export function createEmptyGitSearchBucket(): GitSearchScopeBucket {
   return {
     gitStatus: null,
     gitStatusLoading: false,
+    gitStatusError: null,
     gitOpBusy: false,
     gitBusyOp: null,
     workingDiffByKey: {},
@@ -359,7 +362,7 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
   const notifyErr = (err: unknown) => {
     const pe = normalizeProtocolError(err)
     if (pe.code === 'user_cancelled') return pe
-    get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+    get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
     return pe
   }
 
@@ -381,18 +384,32 @@ export function createGitSearchSlice<T extends GitSearchSliceHost>(
       const client = get().client
       const key = `status:${scopeId}`
       const seq = nextSeq(key)
-      patchBucket(scopeId, (b) => ({ ...b, gitStatusLoading: true }))
+      patchBucket(scopeId, (b) => ({ ...b, gitStatusLoading: true, gitStatusError: null }))
       try {
         const res = await client.query({ op: 'get_git_working_status', workspace_scope_id: scopeId })
         if (!isCurrentSeq(key, seq, client) || res.op !== 'git_working_status') return null
-        patchBucket(scopeId, (b) => ({ ...b, gitStatus: res.status, gitStatusLoading: false }))
+        patchBucket(scopeId, (b) => ({
+          ...b,
+          gitStatus: res.status,
+          gitStatusLoading: false,
+          gitStatusError: null,
+        }))
         set((s) => ({
           ideGitStatusByScope: { ...s.ideGitStatusByScope, [scopeId]: res.status },
         }) as Partial<T>)
         return res.status
-      } catch {
+      } catch (err) {
         if (isCurrentSeq(key, seq, client)) {
-          patchBucket(scopeId, (b) => ({ ...b, gitStatusLoading: false }))
+          const pe = normalizeProtocolError(err)
+          const formatted = formatProtocolErrorMessage(pe)
+          patchBucket(scopeId, (b) => ({
+            ...b,
+            gitStatusLoading: false,
+            gitStatusError: pe.code === 'unsupported' ? null : formatted,
+          }))
+          if (pe.code !== 'unsupported' && pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatted, code: pe.code })
+          }
         }
         return null
       }

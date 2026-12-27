@@ -340,7 +340,7 @@ export function ChatHeader({
                 setTitleDraft(sessionTitle)
                 setRenaming(true)
               }}
-              className="group/title hx-focus inline-flex min-w-0 max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
+              className="group/title hx-focus inline-flex min-w-0 @[200px]:min-w-[72px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
               <span className="min-w-0 truncate">{sessionTitle}</span>
               <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
@@ -451,16 +451,20 @@ export function ChatHeader({
             data-epoch-history-trigger
             aria-haspopup="dialog"
             aria-expanded={contextEpochBucket.drawerOpen}
+            aria-label={t('contextSegment.segmentN', { n: activeSegmentNo })}
+            title={t('contextSegment.segmentN', { n: activeSegmentNo })}
             onClick={() => setContextEpochDrawerOpen(sessionId, !contextEpochBucket.drawerOpen)}
             className={[
-              'hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-[12px] ring-1 transition-colors',
+              'hx-focus inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-full px-2 text-[12px] ring-1 transition-colors @md:px-2.5',
               contextEpochBucket.drawerOpen
                 ? 'bg-hover-2 text-ink ring-line-strong'
                 : 'bg-inset text-ink-2 ring-line-soft hover:bg-hover hover:text-ink',
             ].join(' ')}
           >
             <Layers className="size-[13px] shrink-0" aria-hidden="true" />
-            <span className="whitespace-nowrap">{t('contextSegment.segmentN', { n: activeSegmentNo })}</span>
+            <span className="hidden whitespace-nowrap @md:inline">
+              {t('contextSegment.segmentN', { n: activeSegmentNo })}
+            </span>
             <ChevronDown className="size-3 shrink-0 text-ink-3" aria-hidden="true" />
           </button>
         )}
@@ -473,6 +477,13 @@ export function ChatHeader({
             data-d61-cli-toggle-btn
             data-d61-lease-state={cliLeasePhase}
             disabled={isCliTransitioning || (!isCliOwner && (!canSwitchToCli || isStreaming))}
+            aria-label={
+              isCliOwner
+                ? t('cliInterop.returnToChat')
+                : canSwitchToCli
+                  ? t('cliInterop.switchToCli')
+                  : t('cliInterop.noEligibleCliTitle')
+            }
             title={
               isCliOwner
                 ? t('cliInterop.returnToChat')
@@ -482,7 +493,7 @@ export function ChatHeader({
             }
             onClick={handleToggleNativeCli}
             className={[
-              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2.5 text-[11.5px] ring-1 transition-colors',
+              'hx-focus inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full px-2 text-[11.5px] ring-1 transition-colors @lg:px-2.5',
               isCliOwner
                 ? 'cursor-pointer bg-hover-2 font-medium text-ink ring-line-strong'
                 : isCliTransitioning || (!canSwitchToCli || isStreaming)
@@ -495,7 +506,7 @@ export function ChatHeader({
             ) : (
               <Terminal className="size-3 shrink-0" aria-hidden="true" />
             )}
-            <span className="whitespace-nowrap">
+            <span className="hidden whitespace-nowrap @lg:inline">
               {cliLeasePhase === 'quiescing_for_cli'
                 ? t('cliInterop.switchingToCli')
                 : cliLeasePhase === 'reconciling_on_exit'

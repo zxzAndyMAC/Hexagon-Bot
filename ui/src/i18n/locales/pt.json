@@ -132,7 +132,8 @@
     "cmdCheckUpdatesRecovery": "Verificar atualizações e recuperação",
     "gitRequiredHint": "Vincule primeiro um repositório Git para gerenciar worktrees e verificações do GitHub.",
     "cmdSearchHistory": "Pesquisar em todas as sessões",
-    "cmdExportMarkdown": "Exportar sessão ativa em Markdown"
+    "cmdExportMarkdown": "Exportar sessão ativa em Markdown",
+    "cmdWorkspaceSets": "Conjuntos de espaços multirrepositório"
   },
   "chat": {
     "greetingTitle": "Pronto para começar. O que vamos construir?",
@@ -294,13 +295,18 @@
       "outputTruncatedTitle": "Resposta pausada no limite de saída",
       "outputTruncatedDesc": "O modelo atingiu o limite de saída em um turno antes de concluir. Continue gerando o restante abaixo.",
       "actionContinueTruncated": "Continuar parte restante",
-      "continueTruncatedPrompt": "Continue de onde parou e conclua a parte restante."
+      "continueTruncatedPrompt": "Continue de onde parou e conclua a parte restante.",
+      "transientDescWithTools": "{{count}} ação(ões) de ferramenta anterior(es) já foram concluídas e salvas antes desta interrupção. Tente novamente para continuar ou troque para outro motor pronto."
     },
     "messageTooLargeNotice": "A mensagem tem {{size}} e excede o limite de texto inline de {{max}}. Encurte o texto ou envie como anexo de arquivo.",
     "unknownSideEffectResolvedBadge": "Revisado e desbloqueado",
     "pasteOverBudgetNotice": "O texto combinado ({{size}}) excede o limite de {{max}}. Converta em anexo de arquivo ou importe via +.",
     "pasteConvertToAttachment": "Converter em anexo",
-    "pasteImportViaPlus": "Importar arquivo via +"
+    "pasteImportViaPlus": "Importar arquivo via +",
+    "split1x1": "Painel único (1×1)",
+    "split1x2": "Lado a lado (1×2)",
+    "split1x3": "Três colunas (1×3)",
+    "split2x2": "Grade de quatro (2×2)"
   },
   "bots": {
     "composePlaceholder": "Descreva em uma frase o Bot ou grupo que deseja criar…",
@@ -2315,7 +2321,8 @@
     "suggestQaSummary": "Cria matrizes de teste direcionadas, reproduz casos extremos e protege os portões de entrega.",
     "findingCandidateBtn": "Buscando candidato…",
     "submittingBannerTitle": "Gerando perfil do candidato e sala de entrevista…",
-    "submittingBannerDesc": "Isso normalmente leva de 10 a 30 segundos. Os campos ficam bloqueados até o candidato ficar pronto."
+    "submittingBannerDesc": "Isso normalmente leva de 10 a 30 segundos. Os campos ficam bloqueados até o candidato ficar pronto.",
+    "continueHiringBtn": "Continuar contratando"
   },
   "speech": {
     "diag": {
@@ -2610,7 +2617,8 @@
     "timeoutRangeError": "O tempo limite deve ser um inteiro entre {{min}} e {{max}} ms.",
     "workspaceRequiredError": "O ID do workspace é obrigatório para hooks de workspace.",
     "deleteConfirmTitle": "Excluir hook personalizado?",
-    "deleteConfirmDesc": "Excluir o hook \"{{id}}\"? Ele não será mais executado em chamadas correspondentes."
+    "deleteConfirmDesc": "Excluir o hook \"{{id}}\"? Ele não será mais executado em chamadas correspondentes.",
+    "noBoundWorkspacesHint": "Autorize primeiro uma pasta de projeto local antes de criar um hook de espaço de trabalho."
   },
   "askWizard": {
     "title": "Perguntas do assistente",
@@ -2731,7 +2739,10 @@
       "invalid_session_id_regex": "O padrão de ID de sessão deve ser uma classe ancorada segura como ^[A-Za-z0-9_-]+$.",
       "invalid_transcript_glob": "O padrão de transcrição deve ser relativo ao espaço de trabalho e sem '..'.",
       "payload_too_large": "A configuração do adaptador CLI excede o tamanho máximo permitido."
-    }
+    },
+    "binSha256Label": "SHA-256 do binário (opcional)",
+    "binSha256Placeholder": "Deixe em branco para verificar e fixar automaticamente ao salvar",
+    "binSha256Help": "Resumo hexadecimal minúsculo opcional de 64 caracteres. Quando deixado em branco, o Hexagon verifica o executável e fixa o SHA-256 automaticamente ao salvar."
   },
   "p2a": {
     "lspPopoverTitle": "Detalhes do símbolo",
@@ -2779,7 +2790,8 @@
       "ready": "Rascunho sombra pronto para recuperação instantânea se o cache expirar.",
       "promoted": "Rascunho sombra promovido em 0 ms após a expiração do cache.",
       "discarded": "O cache continuou ativo e o rascunho não utilizado foi descartado."
-    }
+    },
+    "lspL0FallbackNotice": "O servidor de linguagem externo está inativo; exibindo busca léxica local."
   },
   "p2b": {
     "overlayToolbar": "Ferramentas de sobreposição visual",
@@ -2929,7 +2941,8 @@
       "none": "Sem impacto nas sessões ativas.",
       "cliProbeStale": "Motores recém-instalados ou autenticados aparecerão após atualizar.",
       "diskWarn": "O pré-aquecimento de worktrees pode pausar se o espaço livre cair demais."
-    }
+    },
+    "workspaceSetPickLinkedRepo": "Adicionar repositório vinculado"
   },
   "p2c": {
     "secretProvidersTitle": "Provedores externos de segredos",
@@ -2990,5 +3003,31 @@
     "draftConflictKeepLocal": "Manter local",
     "draftConflictUseLatest": "Usar mais recente",
     "draftConflictConcatBoth": "Concatenar ambos"
+  },
+  "doctor": {
+    "ready": "Tudo está funcionando normalmente.",
+    "noImpact": "Sem impacto nas sessões ativas.",
+    "appUnavailable": "O serviço local em segundo plano está indisponível.",
+    "cannotStart": "Sessões e ferramentas não podem iniciar até que o serviço se recupere.",
+    "signInNeeded": "É necessário entrar na conta do repositório.",
+    "cannotSync": "A sincronização remota e as solicitações de alteração podem ficar indisponíveis.",
+    "toolMissing": "A ferramenta local de código está ausente ou desconectada.",
+    "cannotRunTasks": "Tarefas automatizadas não podem ser executadas até que um motor local esteja pronto.",
+    "accessLocked": "O armazenamento de credenciais do sistema está bloqueado ou inacessível.",
+    "cannotSignIn": "Não é possível ler ou atualizar as credenciais salvas.",
+    "spaceLow": "O espaço livre em disco está baixo.",
+    "cannotSave": "A preparação de árvores de trabalho e o salvamento local podem pausar até liberar espaço.",
+    "unreachable": "Os endpoints de modelo configurados estão inacessíveis no momento.",
+    "cannotConnect": "As respostas de modelos online podem falhar até a conexão ser restabelecida.",
+    "fixProbeCacheRefreshed": "Cache de status dos motores atualizado.",
+    "fixManualActionRequired": "É necessária uma ação manual para concluir esta etapa.",
+    "detail": {
+      "appRestart": "O aplicativo precisa ser reiniciado.",
+      "signInSync": "Entre para sincronizar as alterações.",
+      "checkTool": "Verifique a ferramenta de código instalada e faça login.",
+      "unlockPasswords": "Desbloqueie as senhas salvas.",
+      "freeSpace": "Libere espaço em disco antes de compilar.",
+      "checkConnection": "Verifique sua conexão de rede."
+    }
   }
 }

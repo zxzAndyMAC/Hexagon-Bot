@@ -11,6 +11,7 @@ import {
   formatCrossRepoUri,
   validateWorkspaceAlias,
 } from '@/stores/workspaceWorkbenchSlice'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -24,6 +25,21 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 
+function generateUniqueAlias(displayName: string, existingAliases: ReadonlySet<string>): string {
+  const base =
+    displayName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+      .slice(0, 24) || 'repo'
+  if (!existingAliases.has(base) && validateWorkspaceAlias(base)) return base
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${base.slice(0, 28)}-${i}`
+    if (!existingAliases.has(candidate) && validateWorkspaceAlias(candidate)) return candidate
+  }
+  return `repo-${existingAliases.size + 1}`
+}
+
 export function WorkspaceSetPanel() {
   const { t } = useTranslation()
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
@@ -32,6 +48,7 @@ export function WorkspaceSetPanel() {
   const refreshWorkspaceSets = useAppStore((s) => s.refreshWorkspaceSets)
   const upsertWorkspaceSet = useAppStore((s) => s.upsertWorkspaceSet)
   const deleteWorkspaceSet = useAppStore((s) => s.deleteWorkspaceSet)
+  const pickAndBindWorkspace = useAppStore((s) => s.pickAndBindWorkspace)
 
   const [displayName, setDisplayName] = useState('')
   const [primaryScopeId, setPrimaryScopeId] = useState('')
@@ -39,6 +56,7 @@ export function WorkspaceSetPanel() {
   const [newAlias, setNewAlias] = useState('')
   const [newLinkedScopeId, setNewLinkedScopeId] = useState('')
   const [newReadOnly, setNewReadOnly] = useState(true)
+  const [pickingLinked, setPickingLinked] = useState(false)
   const [localError, setLocalError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -89,6 +107,43 @@ export function WorkspaceSetPanel() {
     setNewLinkedScopeId('')
   }
 
+  const handlePickLinkedRepository = async () => {
+    if (pickingLinked) return
+    if (linkedRoots.length >= MAX_LINKED_WORKSPACE_ROOTS) {
+      setLocalError(t('p2b.workspaceSetMaxLinked', { max: MAX_LINKED_WORKSPACE_ROOTS }))
+      return
+    }
+    setPickingLinked(true)
+    try {
+      const picked = await pickAndBindWorkspace(null, { registerOnly: true })
+      if (!picked || picked.status !== 'bound' || picked.scope.kind === 'unbound') return
+      const pickedScope = picked.scope
+      if (pickedScope.scope_id === effectivePrimary) {
+        setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
+        return
+      }
+      if (linkedRoots.some((r) => r.workspace_scope_id === pickedScope.scope_id)) {
+        setLocalError(t('p2b.workspaceSetDuplicate'))
+        return
+      }
+      const existingAliases = new Set(linkedRoots.map((r) => r.alias))
+      const label = readableWorkspaceName(pickedScope, pickedScope.scope_id)
+      const alias = generateUniqueAlias(label, existingAliases)
+      setLocalError(null)
+      setLinkedRoots((prev) => [
+        ...prev,
+        {
+          alias,
+          workspace_scope_id: pickedScope.scope_id,
+          display_name: label,
+          read_only: newReadOnly,
+        },
+      ])
+    } finally {
+      setPickingLinked(false)
+    }
+  }
+
   const handleSaveSet = async () => {
     if (!displayName.trim() || !effectivePrimary) return
     const saved = await upsertWorkspaceSet({
@@ -105,6 +160,7 @@ export function WorkspaceSetPanel() {
 
   return (
     <section
+      id="workspace-set-panel"
       data-slot="workspace-set-panel"
       aria-label={t('p2b.workspaceSetTitle')}
       className="flex flex-col gap-3 rounded-[var(--r-card)] bg-surface p-4 shadow-[var(--shadow-card)]"
@@ -190,6 +246,23 @@ export function WorkspaceSetPanel() {
           </Button>
         </div>
 
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <Button
+            size="xs"
+            variant="default"
+            loading={pickingLinked}
+            disabled={linkedRoots.length >= MAX_LINKED_WORKSPACE_ROOTS}
+            data-ws-set-pick-linked-btn
+            onClick={() => void handlePickLinkedRepository()}
+          >
+            <Plus className="size-3" />
+            {t('p2b.workspaceSetPickLinkedRepo')}
+          </Button>
+          <span className="font-mono text-[11px] text-ink-3 tabular-nums">
+            {linkedRoots.length} / {MAX_LINKED_WORKSPACE_ROOTS}
+          </span>
+        </div>
+
         {linkedRoots.length > 0 && (
           <div className="flex flex-col gap-1.5" data-ws-set-draft-linked-list>
             {linkedRoots.map((root, idx) => (
@@ -234,7 +307,7 @@ export function WorkspaceSetPanel() {
 
       {(localError || workbenchP2Error) && (
         <p role="alert" data-ws-set-error className="text-[12px] text-red-ink">
-          {localError ?? workbenchP2Error?.message}
+          {localError ?? (workbenchP2Error ? formatProtocolErrorMessage(workbenchP2Error) : '')}
         </p>
       )}
 

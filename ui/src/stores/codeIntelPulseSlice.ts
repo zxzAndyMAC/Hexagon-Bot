@@ -23,6 +23,7 @@ import {
   type VerifyPulseEnvelope,
   type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
 
 export const EMPTY_LSP_LOCATIONS: readonly LspLocation[] = Object.freeze([])
@@ -87,6 +88,7 @@ export interface CodeIntelPulseSlice {
   lspReferencesTruncatedByKey: Record<string, boolean>
   lspHostStatus: LspHostStatus | null
   repoMapByScope: Record<WorkspaceScopeId, RepoMapSnapshot | null>
+  repoMapErrorByScope: Record<WorkspaceScopeId, string | null>
   repoMapDrawerOpen: boolean
   verifyPulseBySession: Record<SessionId, VerifyPulseEnvelope | null>
   shadowPrecompactBySession: Record<SessionId, ShadowPrecompactStatus[]>
@@ -166,6 +168,7 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
     lspReferencesTruncatedByKey: {},
     lspHostStatus: null,
     repoMapByScope: {},
+    repoMapErrorByScope: {},
     repoMapDrawerOpen: false,
     verifyPulseBySession: {},
     shadowPrecompactBySession: {},
@@ -315,13 +318,20 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         if (res.op !== 'repo_map_snapshot') return null
         set((s) => ({
           repoMapByScope: { ...s.repoMapByScope, [scopeId]: res.snapshot },
+          repoMapErrorByScope: { ...s.repoMapErrorByScope, [scopeId]: null },
           codeIntelError: null,
         }) as Partial<T>)
         return res.snapshot
       } catch (err) {
         if (isFresh(busyKey, seq, client)) {
           const pe = normalizeProtocolError(err)
-          set({ codeIntelError: pe.code === 'unsupported' ? null : pe } as Partial<T>)
+          set((s) => ({
+            repoMapErrorByScope: {
+              ...s.repoMapErrorByScope,
+              [scopeId]: pe.code === 'unsupported' ? null : formatProtocolErrorMessage(pe),
+            },
+            codeIntelError: pe.code === 'unsupported' ? null : pe,
+          }) as Partial<T>)
         }
         return null
       } finally {
@@ -425,7 +435,7 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
     resetCodeIntelPulseTransient: () => {
       reqSeq.clear()
       busyKeys.clear()
-      set({ codeIntelBusyByKey: {}, codeIntelError: null } as Partial<T>)
+      set({ codeIntelBusyByKey: {}, codeIntelError: null, repoMapErrorByScope: {} } as Partial<T>)
     },
 
     resetCodeIntelPulseState: () => {
@@ -438,6 +448,7 @@ export function createCodeIntelPulseSlice<T extends CodeIntelPulseSliceHost>(
         lspReferencesTruncatedByKey: {},
         lspHostStatus: null,
         repoMapByScope: {},
+        repoMapErrorByScope: {},
         repoMapDrawerOpen: false,
         verifyPulseBySession: {},
         shadowPrecompactBySession: {},

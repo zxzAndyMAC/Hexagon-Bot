@@ -132,7 +132,8 @@
     "cmdCheckUpdatesRecovery": "檢查更新與重啟復原任務",
     "gitRequiredHint": "請先綁定 Git 倉庫，再管理工作樹與 GitHub 檢查。",
     "cmdSearchHistory": "全域跨會話搜尋",
-    "cmdExportMarkdown": "匯出目前會話為 Markdown"
+    "cmdExportMarkdown": "匯出目前會話為 Markdown",
+    "cmdWorkspaceSets": "多倉工作區集合"
   },
   "chat": {
     "greetingTitle": "隨時開始，今天想推進什麼？",
@@ -294,13 +295,18 @@
       "outputTruncatedTitle": "本輪輸出達到長度上限，已暫停",
       "outputTruncatedDesc": "模型在完成前觸及單次輸出上限。點擊下方按鈕即可接著產生剩餘內容。",
       "actionContinueTruncated": "繼續產生剩餘部分",
-      "continueTruncatedPrompt": "請從上次中斷處繼續，完成剩餘部分。"
+      "continueTruncatedPrompt": "請從上次中斷處繼續，完成剩餘部分。",
+      "transientDescWithTools": "中斷前已有 {{count}} 項工具操作成功完成並寫入磁碟。你可以立即重試繼續，或切換至其他就緒引擎。"
     },
     "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。",
     "unknownSideEffectResolvedBadge": "已核查解鎖",
     "pasteOverBudgetNotice": "目前本文總計 {{size}}，已超出 {{max}} 文字傳送上限，建議轉為檔案附件或透過 + 匯入檔案。",
     "pasteConvertToAttachment": "轉為檔案附件",
-    "pasteImportViaPlus": "使用 + 匯入檔案"
+    "pasteImportViaPlus": "使用 + 匯入檔案",
+    "split1x1": "單窗格（1×1）",
+    "split1x2": "左右雙欄（1×2）",
+    "split1x3": "三欄並排（1×3）",
+    "split2x2": "四宮格（2×2）"
   },
   "bots": {
     "composePlaceholder": "用一句話描述想要的 Bot 或協作群組…",
@@ -2315,7 +2321,8 @@
     "suggestQaSummary": "設計定向測試矩陣、重現邊界情境並守住發佈門禁。",
     "findingCandidateBtn": "正在物色候選人…",
     "submittingBannerTitle": "正在產生候選人畫像與面試間…",
-    "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。"
+    "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。",
+    "continueHiringBtn": "繼續招聘"
   },
   "speech": {
     "diag": {
@@ -2610,7 +2617,8 @@
     "timeoutRangeError": "逾時必須為 {{min}} 到 {{max}} 毫秒之間的整數。",
     "workspaceRequiredError": "工作區層級的 Hook 必須提供工作區範圍 ID。",
     "deleteConfirmTitle": "刪除自訂 Hook？",
-    "deleteConfirmDesc": "確定要刪除 Hook「{{id}}」嗎？刪除後將不再於比對到的工具呼叫執行。"
+    "deleteConfirmDesc": "確定要刪除 Hook「{{id}}」嗎？刪除後將不再於比對到的工具呼叫執行。",
+    "noBoundWorkspacesHint": "請先授權至少一個本機專案資料夾，再建立工作區層級 Hook。"
   },
   "askWizard": {
     "title": "助理提問",
@@ -2731,7 +2739,10 @@
       "invalid_session_id_regex": "對話 ID 規則必須是安全的錨定字元類，如 ^[A-Za-z0-9_-]+$。",
       "invalid_transcript_glob": "紀錄檔比對規則必須是安全的工作區相對路徑，不可包含 '..'。",
       "payload_too_large": "CLI 轉接器設定超出允許的最大大小。"
-    }
+    },
+    "binSha256Label": "執行檔 SHA-256（選填）",
+    "binSha256Placeholder": "留空將在儲存時自動驗證並鎖定雜湊值",
+    "binSha256Help": "可選填 64 位小寫十六進位雜湊值；留空時，Hexagon 會在儲存時自動驗證執行檔並鎖定其 SHA-256。"
   },
   "p2a": {
     "lspPopoverTitle": "符號詳情",
@@ -2779,7 +2790,8 @@
       "ready": "影子草案已就緒，快取失效後可 0ms 切換恢復。",
       "promoted": "快取到期後已 0ms 晉升影子草案。",
       "discarded": "活躍快取仍然有效，已捨棄未使用的影子草案。"
-    }
+    },
+    "lspL0FallbackNotice": "外部語言服務目前休眠，正使用本機詞法索引提供定義與引用查詢。"
   },
   "p2b": {
     "overlayToolbar": "視覺覆蓋層工具",
@@ -2929,7 +2941,8 @@
       "none": "對目前對話無影響。",
       "cliProbeStale": "新安裝或剛登入的引擎需重新整理後才會顯示最新狀態。",
       "diskWarn": "若可用空間持續下降，工作樹預熱池會自動暫停。"
-    }
+    },
+    "workspaceSetPickLinkedRepo": "新增關聯儲存庫"
   },
   "p2c": {
     "secretProvidersTitle": "外部憑證提供方",
@@ -2990,5 +3003,31 @@
     "draftConflictKeepLocal": "保留本機",
     "draftConflictUseLatest": "採用最新",
     "draftConflictConcatBoth": "拼接兩者"
+  },
+  "doctor": {
+    "ready": "狀態正常，已就緒。",
+    "noImpact": "對目前工作階段無影響。",
+    "appUnavailable": "本機背景服務暫時無法使用。",
+    "cannotStart": "服務恢復前無法啟動工作階段與工具。",
+    "signInNeeded": "尚未登入儲存庫帳號。",
+    "cannotSync": "遠端儲存庫同步與合併請求功能可能暫時無法使用。",
+    "toolMissing": "未偵測到已登入的本機程式引擎。",
+    "cannotRunTasks": "請先設定並登入至少一個本機引擎後再執行任務。",
+    "accessLocked": "系統憑證庫已鎖定或無法存取。",
+    "cannotSignIn": "暫時無法讀取或儲存登入憑證。",
+    "spaceLow": "可用磁碟空間偏低。",
+    "cannotSave": "釋放空間前，工作樹預熱與本機儲存可能暫停。",
+    "unreachable": "目前無法連線至已設定的模型服務端點。",
+    "cannotConnect": "連線恢復前，線上模型回覆可能失敗。",
+    "fixProbeCacheRefreshed": "已重新整理引擎狀態快取。",
+    "fixManualActionRequired": "此項目需要手動完成處理。",
+    "detail": {
+      "appRestart": "需要重新啟動應用程式。",
+      "signInSync": "登入後即可同步變更。",
+      "checkTool": "請檢查已安裝的程式開發工具並完成登入。",
+      "unlockPasswords": "請先解鎖已儲存的系統憑證。",
+      "freeSpace": "建置前請先釋放部分磁碟空間。",
+      "checkConnection": "請檢查目前的網路連線。"
+    }
   }
 }

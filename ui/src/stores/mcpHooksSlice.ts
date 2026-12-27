@@ -21,6 +21,7 @@ import {
   type WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient, type McpOAuthStartOutcome } from '@/transport/client'
 import {
   requireNativeCommand,
@@ -242,7 +243,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ externalMcpError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return null
       } finally {
@@ -280,7 +283,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ externalMcpError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return false
       } finally {
@@ -343,12 +348,13 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
           get().pushToast({ tone: 'info', text: notice.text, code: 'user_cancelled' })
           return null
         }
-        const notice: McpOAuthNotice = { tone: 'err', text: pe.message, code: pe.code }
+        const formatted = formatProtocolErrorMessage(pe)
+        const notice: McpOAuthNotice = { tone: 'err', text: formatted, code: pe.code }
         set((s) => ({
           mcpOAuthNoticeByServer: { ...s.mcpOAuthNoticeByServer, [serverId]: notice },
           externalMcpError: pe,
         }) as Partial<T>)
-        get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+        get().pushToast({ tone: 'err', text: formatted, code: pe.code })
         return null
       } finally {
         if (get().client === client) setMcpBusy(busyKey, false)
@@ -402,13 +408,14 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
       } catch (err) {
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
+          const formatted = formatProtocolErrorMessage(pe)
           set((s) => ({
             mcpOAuthNoticeByServer: {
               ...s.mcpOAuthNoticeByServer,
-              [serverId]: { tone: 'err', text: pe.message, code: pe.code },
+              [serverId]: { tone: 'err', text: formatted, code: pe.code },
             },
           }) as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: formatted, code: pe.code })
         }
         return false
       } finally {
@@ -451,7 +458,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ externalMcpError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return null
       } finally {
@@ -568,7 +577,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ userHooksError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return null
       } finally {
@@ -598,7 +609,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ userHooksError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return false
       } finally {
@@ -641,7 +654,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ userHooksError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return null
       } finally {
@@ -685,7 +700,9 @@ export function createMcpHooksSlice<T extends McpHooksSliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ userHooksError: pe } as Partial<T>)
-          if (pe.code !== 'user_cancelled') get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          if (pe.code !== 'user_cancelled') {
+            get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
+          }
         }
         return null
       } finally {
