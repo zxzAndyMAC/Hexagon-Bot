@@ -110,12 +110,7 @@ async fn oauth_callback_rejects_bad_state_issuer_and_honors_cancel_and_timeout()
         .map_err(|e| format!("{e:?}"))?;
     let port = listener.port();
     let (tx, rx) = watch::channel(false);
-    let wait = tokio::spawn(listener.wait_once(
-        "s1".to_owned(),
-        None,
-        Duration::from_secs(60),
-        rx,
-    ));
+    let wait = tokio::spawn(listener.wait_once("s1".to_owned(), None, Duration::from_secs(60), rx));
     let _ = tx.send(true);
     assert_eq!(wait.await?, Err(OAuthCallbackError::Cancelled));
     assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
@@ -305,6 +300,7 @@ fn p1bc_validation_pairing_timeouts_and_streams_are_enforced() -> Test {
             linked_turn_id: None,
             linked_rel_paths: None,
             force_reason: Some("   ".to_owned()),
+            host_approval_receipt_id: None,
         },
     };
     assert!(Lane::Command.validate(&blank_force).is_err());
@@ -448,7 +444,10 @@ fn p1bc_validation_pairing_timeouts_and_streams_are_enforced() -> Test {
 #[test]
 fn p1bc_r2_system_wake_allowlisted_and_direct_start_oauth_blocked() -> Test {
     // P0-1: hex://system-wake is allowlisted in events::allowed.
-    assert!(events::allowed(events::SYSTEM_WAKE, &tauri::EventTarget::Any));
+    assert!(events::allowed(
+        events::SYSTEM_WAKE,
+        &tauri::EventTarget::Any
+    ));
     assert!(events::allowed(
         events::SYSTEM_WAKE,
         &tauri::EventTarget::labeled("main"),
@@ -481,7 +480,10 @@ async fn p1bc_r2_oauth_registry_bounds_and_noise_slowloris_tolerance() -> Test {
     let s1 = McpServerId::new("srv-1");
     let (tok1a, rx1a) = reg.register(s1.clone()).map_err(|e| format!("{e:?}"))?;
     let (tok1b, rx1b) = reg.register(s1.clone()).map_err(|e| format!("{e:?}"))?;
-    assert!(*rx1a.borrow(), "replacing same server_id must cancel previous listener");
+    assert!(
+        *rx1a.borrow(),
+        "replacing same server_id must cancel previous listener"
+    );
     assert!(!*rx1b.borrow());
     assert_eq!(reg.active_count(), 1);
     reg.finish(&s1, tok1a); // stale token must not remove replacement
@@ -536,7 +538,9 @@ async fn p1bc_r2_oauth_registry_bounds_and_noise_slowloris_tolerance() -> Test {
     // 3. Valid /callback still succeeds after Slowloris + 404 + 405 noise.
     let mut ok_cb = TcpStream::connect(("127.0.0.1", port)).await?;
     ok_cb
-        .write_all(b"GET /callback?code=code-r2-ok&state=state-r2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .write_all(
+            b"GET /callback?code=code-r2-ok&state=state-r2 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
         .await?;
     let mut ok_resp = Vec::new();
     ok_cb.read_to_end(&mut ok_resp).await?;
@@ -590,4 +594,55 @@ fn workspace_mcp_is_native_only_and_never_accepts_renderer_receipts() {
             accepted
         );
     }
+}
+
+#[test]
+fn executable_hook_and_force_require_native_review() -> Test {
+    for command in [
+        CommandRequest::ApproveWorkspaceHookConfig {
+            workspace_scope_id: WorkspaceScopeId::new(format!("dir-{}", "b".repeat(64))),
+            rel_path: ".hexagon/hooks.json".into(),
+            expected_sha256: Sha256Hex::new("a".repeat(64)),
+            host_approval_receipt_id: None,
+        },
+        CommandRequest::UpsertUserHook {
+            spec: serde_json::from_value(
+                serde_json::json!({"hook_id":"demo","command":"/usr/bin/true","scope":{"kind":"user_global"},"event":"pre_tool_use","tool_matcher_glob":"*","enabled":true,"on_failure":"fail_closed"}),
+            )?,
+            host_approval_receipt_id: None,
+        },
+        CommandRequest::UpdateGroupTask {
+            task_id: v7(1).into(),
+            expected_rev: SafeU64::from_u32(1),
+            title: None,
+            done_means: None,
+            status: Some(GroupTaskStatus::Done),
+            priority: None,
+            owner_bot_id: None,
+            linked_turn_id: None,
+            linked_rel_paths: None,
+            force_reason: Some("exception".into()),
+            host_approval_receipt_id: None,
+        },
+    ] {
+        assert!(bridge::renderer_command(&command).is_err());
+        assert!(crate::approval::review::handles(&command));
+        let frame = ClientFrame::Command {
+            request_id: RequestId::new(v7(2)),
+            command,
+        };
+        let mut input = serde_json::json!({"frame":frame});
+        let check = |v| {
+            crate::approval::intent("hex_native_command", &tauri::ipc::InvokeBody::Json(v)).is_ok()
+        };
+        assert!(check(input.clone()));
+        if input["frame"]["command"]["op"] == "approve_workspace_hook_config" {
+            let mut wrong = input.clone();
+            wrong["frame"]["command"]["rel_path"] = serde_json::json!(".hexagon/other.json");
+            assert!(!check(wrong));
+        }
+        input["frame"]["command"]["host_approval_receipt_id"] = serde_json::json!(v7(3));
+        assert!(!check(input));
+    }
+    Ok(())
 }

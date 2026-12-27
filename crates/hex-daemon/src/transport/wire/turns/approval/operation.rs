@@ -16,13 +16,105 @@ fn mcp_tool_risk(min_autonomy: AutonomyTier) -> Risk {
     }
 }
 
-fn live_args_digest(
+// The broker card contains no argument plaintext. Guardian hashes these same bytes.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct McpTarget<'a> {
+    server_id: &'a str,
+    tool_name: &'a str,
+    schema_sha256: String,
+    arguments_sha256: String,
+    minimum_autonomy: AutonomyTier,
+    hook_review: bool,
+}
+
+impl live::tools::LiveApprovalBroker {
+    pub(in crate::transport::wire::turns) fn mcp_target(
+        auth: &crate::mcp::exposure::InvokeAuthorization,
+        arguments: &serde_json::Value,
+        hook_review: bool,
+    ) -> Result<String> {
+        let target = json(&McpTarget {
+            server_id: &auth.spec.server_id,
+            tool_name: &auth.spec.tool_name,
+            schema_sha256: auth.spec.schema_sha256.to_hex(),
+            arguments_sha256: core::sha256(json(arguments)?.as_bytes()).to_hex(),
+            minimum_autonomy: auth.minimum_autonomy,
+            hook_review,
+        })?;
+        // register_with_bucket truncates display targets at 512 bytes.
+        valid(target.len() <= 512)?;
+        Ok(target)
+    }
+
+    pub(in crate::transport::wire::turns) fn check_mcp_dispatch(
+        db: &Connection,
+        active: &Active,
+        id: &ToolApprovalId,
+        call: &str,
+        target: &str,
+    ) -> Result<()> {
+        let ticket: Ticket = decode(db.query_row(
+            "SELECT body FROM tool_approvals WHERE id=? AND session=? AND reusable=0
+             AND resolution IN (?,?)",
+            params![
+                id.as_str(),
+                active.session_id.as_str(),
+                json(&ToolApprovalResolution::ApprovedOnce)?,
+                json(&ToolApprovalResolution::ApprovedSession)?
+            ],
+            |r| r.get(0),
+        )?)?;
+        let s = SessionSummary::get(db, &active.session_id)?;
+        require(
+            ticket.turn == active.summary
+                && ticket.call == call
+                && ticket.entry.workspace_scope_id == s.workspace.scope_id().cloned()
+                && matches!(&ticket.entry.detail, NeedsYouDetail::ToolApproval {
+                approval_id, turn_id: Some(turn), ..
+            } if approval_id == id && turn == &active.turn_id),
+        )?;
+        let p = ticket.validate(db, &s)?;
+        require(p.operation == "mcp_invoke" && p.target == target)?;
+        // A deterministic Guardian write is best effort. Require its actual matching row.
+        require(db.query_row(
+            "SELECT count(*)=1 FROM guardian_reviews WHERE session_id=? AND turn_id=?
+             AND tool_call_id=? AND tool_name='mcp_invoke' AND command_sha256=?
+             AND verdict='escalate_needs_you' AND parent_cancelled=0",
+            params![
+                active.session_id.as_str(),
+                active.turn_id.as_str(),
+                call,
+                core::ContentDigest::from_bytes(ticket.args).to_hex()
+            ],
+            |r| r.get(0),
+        )?)
+    }
+}
+
+fn live_args(
     proposal: &Proposal,
     mcp_min_autonomy: Option<AutonomyTier>,
-) -> Result<[u8; 32]> {
+) -> Result<([u8; 32], bool)> {
     match mcp_min_autonomy {
-        Some(min) => receipts::digest(&(proposal, min)),
-        None => receipts::digest(proposal),
+        Some(min) => {
+            let target: McpTarget<'_> =
+                serde_json::from_str(&proposal.target).map_err(|_| Error::Invalid)?;
+            require(proposal.operation == "mcp_invoke" && target.minimum_autonomy == min)?;
+            for digest in [target.arguments_sha256, target.schema_sha256] {
+                require(digest.parse::<core::ContentDigest>().is_ok())?;
+            }
+            let digest = core::sha256(proposal.target.as_bytes());
+            Ok((*digest.as_bytes(), target.hook_review))
+        }
+        None => {
+            // Hook-reviewed patches carry the complete JSON input, ordinary patches a path.
+            let patch = proposal.operation == "apply_patch"
+                && proposal.target.starts_with('{')
+                && serde_json::from_str(&proposal.target)
+                    .is_ok_and(|v| live::tools::patch_tool::parse_patch_args(&v).is_ok());
+            Ok((receipts::digest(proposal)?, patch))
+        }
     }
 }
 
@@ -164,6 +256,7 @@ impl Proposal {
             }
             "mcp_invoke" => {
                 let min_autonomy = mcp_min_autonomy.ok_or(Error::Invalid)?;
+                require(s.workspace.scope_id().is_some() && tier != AutonomyTier::L0)?;
                 require(bot.tool_permissions != ReadOnly || min_autonomy == AutonomyTier::L0)?;
                 mcp_tool_risk(min_autonomy)
             }
@@ -188,7 +281,7 @@ impl Proposal {
             target: target.to_owned(),
         };
         let (_, subject) = proposal.check_live_tool(&session, &bot, tier, mcp_min_autonomy)?;
-        Ok((live_args_digest(&proposal, mcp_min_autonomy)?, subject))
+        Ok((live_args(&proposal, mcp_min_autonomy)?.0, subject))
     }
 
     pub(super) fn execute(
@@ -263,10 +356,11 @@ impl Ticket {
         let (current, verdict) = decision_for_session(db, s, risk)?;
         // Only the host's live broker can create these tickets. Ordinary proposals
         // cannot select native_write or native_command, including via an agent-supplied call id.
-        let expected_human = matches!(tool_name.as_str(), "native_write" | "native_command")
+        let (expected_args, hook_review) = live_args(&proposal, self.mcp_min_autonomy)?;
+        let expected_human = hook_review
+            || matches!(tool_name.as_str(), "native_write" | "native_command")
             || verdict == Verdict::RequireHumanApproval
             || (verdict == Verdict::RequireScopedApproval && risk == Risk::CommandExec);
-        let expected_args = live_args_digest(&proposal, self.mcp_min_autonomy)?;
         require(
             verdict != Verdict::DenyReadOnlyPlan
                 && *tier == current

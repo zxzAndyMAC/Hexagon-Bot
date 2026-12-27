@@ -95,10 +95,10 @@ pub fn renderer_command(command: &CommandRequest) -> Result<()> {
             host_approval_receipt_id: Some(_),
             ..
         }
-        | ApproveWorkspaceHookConfig {
-            host_approval_receipt_id: Some(_),
-            ..
-        }
+        | UpsertUserHook{spec:hex_protocol::UserToolHookSpec{enabled:true,..},..}
+        | ApproveWorkspaceHookConfig {..}
+        | UpdateGroupTask{force_reason:Some(_),..}
+        | UpdateGroupTask{host_approval_receipt_id:Some(_),..}
         | UpsertCliAdapterManifest {
             host_approval_receipt_id: Some(_),
             ..
@@ -1152,12 +1152,14 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             stash_op,
         } => (valid_bounded_id(workspace_scope_id.as_str())
             && match stash_op {
-                hex_protocol::GitStashOp::Push { message, .. } => message.as_deref().is_none_or(|m| {
-                    !m.trim().is_empty()
-                        && m.len() <= 256
-                        && !m.chars().any(char::is_control)
-                        && crate::workspace::source_safe_text(m, 256)
-                }),
+                hex_protocol::GitStashOp::Push { message, .. } => {
+                    message.as_deref().is_none_or(|m| {
+                        !m.trim().is_empty()
+                            && m.len() <= 256
+                            && !m.chars().any(char::is_control)
+                            && crate::workspace::source_safe_text(m, 256)
+                    })
+                }
                 hex_protocol::GitStashOp::Pop { .. } | hex_protocol::GitStashOp::Apply { .. } => {
                     true
                 }
@@ -1233,8 +1235,8 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && valid_safe_rel_path(from_rel_path)
             && valid_safe_rel_path(to_rel_path)
             && from_rel_path != to_rel_path)
-        .then_some(())
-        .ok_or_else(invalid),
+            .then_some(())
+            .ok_or_else(invalid),
         C::RotateContextEpoch {
             command_id,
             session_id,
@@ -1360,12 +1362,13 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && crate::v3::endpoint(redirect_uri, true)
             && extra_scopes.len() <= hex_protocol::MAX_OAUTH_SCOPES
             && extra_scopes.iter().all(|s| {
-                !s.is_empty()
-                    && s.len() <= 256
-                    && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+                !s.is_empty() && s.len() <= 256 && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
             }))
         .then_some(())
         .ok_or_else(invalid),
+        C::ApproveWorkspaceHookConfig { rel_path, .. } if rel_path != ".hexagon/hooks.json" => {
+            Err(invalid())
+        }
         C::ApproveWorkspaceMcpConfig { rel_path, .. } if rel_path != ".mcp.json" => Err(invalid()),
         C::ApproveWorkspaceMcpConfig {
             workspace_scope_id,
@@ -1379,7 +1382,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             expected_sha256,
             host_approval_receipt_id,
         } => (valid_bounded_id(workspace_scope_id.as_str())
-            && valid_safe_rel_path(rel_path)
+            && (rel_path == ".hexagon/hooks.json" || valid_safe_rel_path(rel_path))
             && rel_path.len() <= hex_protocol::MAX_CONFIG_REL_PATH_BYTES
             && crate::pair::sha256_hex(expected_sha256.as_str())
             && host_approval_receipt_id
@@ -1397,8 +1400,8 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                     valid_bounded_id(workspace_scope_id.as_str())
                 }
             };
-            let async_ok = !spec.run_async
-                || spec.event == hex_protocol::UserHookEvent::PostToolUse;
+            let async_ok =
+                !spec.run_async || spec.event == hex_protocol::UserHookEvent::PostToolUse;
             (valid_bounded_id(&spec.hook_id)
                 && scope_ok
                 && async_ok
@@ -1435,9 +1438,9 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             .then_some(())
             .ok_or_else(invalid)
         }
-        C::DeleteUserHook { hook_id } => valid_bounded_id(hook_id)
-            .then_some(())
-            .ok_or_else(invalid),
+        C::DeleteUserHook { hook_id } => {
+            valid_bounded_id(hook_id).then_some(()).ok_or_else(invalid)
+        }
         C::SynthesizeUserHookDraft {
             prompt,
             workspace_scope_id,
@@ -1452,23 +1455,21 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         .then_some(())
         .ok_or_else(invalid),
         C::SaveAskWizardDraft { wizard_id, answers }
-        | C::SubmitAskWizard { wizard_id, answers } => {
-            (crate::approval::v7(wizard_id.as_str())
-                && answers.len() <= hex_protocol::MAX_ASK_WIZARD_QUESTIONS
-                && answers.iter().all(|a| {
-                    valid_bounded_id(&a.question_id)
-                        && a.selected_option_ids.len() <= hex_protocol::MAX_ASK_WIZARD_OPTIONS
-                        && a.selected_option_ids.iter().all(|o| valid_bounded_id(o))
-                        && a.custom_text.as_deref().is_none_or(|t| {
-                            crate::workspace::source_safe_text(
-                                t,
-                                hex_protocol::MAX_ASK_WIZARD_TEXT_BYTES,
-                            )
-                        })
-                }))
-            .then_some(())
-            .ok_or_else(invalid)
-        }
+        | C::SubmitAskWizard { wizard_id, answers } => (crate::approval::v7(wizard_id.as_str())
+            && answers.len() <= hex_protocol::MAX_ASK_WIZARD_QUESTIONS
+            && answers.iter().all(|a| {
+                valid_bounded_id(&a.question_id)
+                    && a.selected_option_ids.len() <= hex_protocol::MAX_ASK_WIZARD_OPTIONS
+                    && a.selected_option_ids.iter().all(|o| valid_bounded_id(o))
+                    && a.custom_text.as_deref().is_none_or(|t| {
+                        crate::workspace::source_safe_text(
+                            t,
+                            hex_protocol::MAX_ASK_WIZARD_TEXT_BYTES,
+                        )
+                    })
+            }))
+        .then_some(())
+        .ok_or_else(invalid),
         C::CancelAskWizard { wizard_id } => crate::approval::v7(wizard_id.as_str())
             .then_some(())
             .ok_or_else(invalid),
@@ -1545,10 +1546,9 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                 .env_allowlist
                 .iter()
                 .all(|k| valid_bounded_id(k) && !k.contains('='))
-            && manifest
-                .session_id_regex
-                .as_deref()
-                .is_none_or(|r| !r.is_empty() && r.len() <= 256 && !r.chars().any(char::is_control))
+            && manifest.session_id_regex.as_deref().is_none_or(|r| {
+                !r.is_empty() && r.len() <= 256 && !r.chars().any(char::is_control)
+            })
             && manifest.transcript_glob.as_deref().is_none_or(|g| {
                 !g.is_empty()
                     && g.len() <= 256
@@ -2098,9 +2098,9 @@ impl Lane {
                     limit,
                 } => {
                     if !valid_bounded_id(workspace_scope_id.as_str())
-                        || !cursor
-                            .as_deref()
-                            .is_none_or(|c| !c.is_empty() && c.len() <= 64 && !c.chars().any(char::is_control))
+                        || !cursor.as_deref().is_none_or(|c| {
+                            !c.is_empty() && c.len() <= 64 && !c.chars().any(char::is_control)
+                        })
                         || !limit.is_none_or(|n| {
                             (1..=hex_protocol::MAX_GIT_COMMIT_LOG_LIMIT).contains(&n)
                         })
@@ -2211,8 +2211,7 @@ impl Lane {
                     }
                     (Self::Query, request_id)
                 }
-                Q::ListAskWizards { session_id, .. }
-                | Q::GetCliInteropLease { session_id } => {
+                Q::ListAskWizards { session_id, .. } | Q::GetCliInteropLease { session_id } => {
                     if !crate::approval::v7(session_id.as_str()) {
                         return Err(invalid());
                     }

@@ -6,6 +6,9 @@ use rusqlite::OptionalExtension;
 const TOOL: &str = "ResolveToolApproval";
 const MODE: &str = "SetSessionPermissionMode";
 const SETTINGS: &str = "UpdateAppSettings";
+const GLOBAL_HOOK: &str = "UpsertUserHook";
+const PIN_HOOK: &str = "ApproveWorkspaceHookConfig";
+const FORCE_TASK: &str = "ForceCloseGroupTask";
 const MCP: &str = "AddMcpServer";
 const EXTERNAL_MCP: &str = "UpsertExternalMcpServer";
 const WORKSPACE_MCP: &str = "ApproveWorkspaceMcpConfig";
@@ -141,6 +144,41 @@ fn authority(
                     && digest(&settings::load(db)?)? == resource,
             )?;
             (None, resource)
+        }
+        GLOBAL_HOOK => {
+            check(expected == "global" && !target.trim().is_empty())?;
+            (None, resource)
+        }
+        PIN_HOOK => {
+            let scope = WorkspaceScopeId::new(target);
+            let pin = user_hooks::snapshot(db, &scope)?.0;
+            check(
+                pin.sha256.as_str() == expected
+                    && digest(&(&scope, &pin.rel_path, pin.dev, pin.ino, &pin.sha256))? == resource,
+            )?;
+            (Some(scope), resource)
+        }
+        FORCE_TASK => {
+            let task = group_tasks::load_task(db, &GroupTaskId::new(target))?;
+            check(
+                !task.status.is_closed()
+                    && task.rev.get().to_string() == expected
+                    && digest(&(
+                        &task.task_id,
+                        task.rev,
+                        &task.session_id,
+                        &task.group_id,
+                        &task.title,
+                    ))? == resource,
+            )?;
+            let scope = if let Some(sid) = &task.session_id {
+                let session = SessionSummary::get(db, sid)?;
+                workspace::check(db, &session)?;
+                session.workspace.scope_id().cloned()
+            } else {
+                None
+            };
+            (scope, resource)
         }
         WORKSPACE_MCP => {
             let scope = WorkspaceScopeId::new(target);
@@ -435,6 +473,19 @@ impl Kernel {
 }
 
 impl Grant {
+    pub(in crate::transport::wire) fn check_pin(&self, pin: &HookWorkspaceApproval) -> Result<()> {
+        check(
+            self.0.kind == PIN_HOOK
+                && self.0.resource
+                    == digest(&(
+                        &pin.workspace_scope_id,
+                        &pin.rel_path,
+                        pin.dev,
+                        pin.ino,
+                        &pin.sha256,
+                    ))?,
+        )
+    }
     pub(in crate::transport::wire) fn consume(self, db: &Connection, c: &C) -> Result<()> {
         let a = self.0;
         check(!db.is_autocommit())?;
@@ -459,6 +510,47 @@ impl Grant {
             C::UpdateAppSettings { patch, .. } => {
                 check(a.kind == SETTINGS)?;
                 digest(&(SETTINGS, patch))?
+            }
+            C::UpsertUserHook {
+                spec,
+                host_approval_receipt_id: None,
+            } => {
+                check(
+                    a.kind == GLOBAL_HOOK
+                        && a.target == spec.hook_id
+                        && spec.scope == UserHookScope::UserGlobal
+                        && spec.enabled
+                        && a.resource == digest(spec)?,
+                )?;
+                digest(&(GLOBAL_HOOK, c))?
+            }
+            C::ApproveWorkspaceHookConfig {
+                workspace_scope_id,
+                rel_path,
+                expected_sha256,
+                host_approval_receipt_id: None,
+            } => {
+                check(
+                    a.kind == PIN_HOOK
+                        && a.target == workspace_scope_id.as_str()
+                        && rel_path == crate::hooks::registry::CONFIG
+                        && a.expected == expected_sha256.as_str(),
+                )?;
+                digest(&(PIN_HOOK, c))?
+            }
+            C::UpdateGroupTask {
+                task_id,
+                expected_rev,
+                force_reason: Some(_),
+                host_approval_receipt_id: None,
+                ..
+            } => {
+                check(
+                    a.kind == FORCE_TASK
+                        && a.target == task_id.as_str()
+                        && a.expected == expected_rev.get().to_string(),
+                )?;
+                digest(&(FORCE_TASK, c))?
             }
             C::UpsertExternalMcpServer { input, .. } => {
                 check(

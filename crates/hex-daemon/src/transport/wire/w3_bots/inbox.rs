@@ -459,9 +459,20 @@ pub(super) fn resolve(
         }
         (Detail::BotQuestion { .. }, d) => {
             let id = item_id.clone();
-            k.store
-                .db
-                .write(move |db| Question::get(db, &id)?.answer(db, d))?;
+            let wizard=k.store.db.write(move |db|{
+                if db.prepare("SELECT 1 FROM ask_wizards WHERE needs_you_item_id=? AND state='expired_to_needs_you'")?.exists([id.as_str()])?{
+                    require(d==Decision::Dismiss)?;
+                    let wizard_id=UuidV7::new(id.as_str());
+                    Wizard::update(db,C::CancelAskWizard{wizard_id:wizard_id.clone()})?;
+                    return Ok(Some(wizard_id))
+                }
+                Question::get(db, &id)?.answer(db, d)?;
+                Ok(None)
+            })?;
+            if let Some(key) = wizard {
+                ask_wizard::wake(&key);
+                k.changes.notify();
+            }
         }
         _ => return Err(Error::Denied),
     }
@@ -513,4 +524,446 @@ pub(in crate::transport::wire) fn check_inbox(db: &Connection) -> Result<()> {
         return Err(Error::Rpc(ErrorCode::QuotaExhausted));
     }
     Ok(())
+}
+
+// Keep wizard persistence and the durable inbox projection on the same writer.
+use AskWizardState as State;
+use ask_wizard::{Input as WizardInput, Wizard};
+use rusqlite::{OptionalExtension, params};
+
+fn wizard_owner(
+    db: &Connection,
+    sid: &SessionId,
+    bot: &BotId,
+) -> Result<(Option<WorkspaceScopeId>, Option<String>)> {
+    let session = SessionSummary::get(db, sid)?;
+    workspace::check(db, &session)?;
+    let member = match &session.target {
+        SessionTarget::DirectBot { bot_id } => bot_id == bot,
+        SessionTarget::GroupChat { group_id } => {
+            Group::get(db, group_id)?.member_bot_ids.contains(bot)
+        }
+    };
+    if !member || session.archived {
+        return Err(Error::Denied);
+    }
+    let scope = session.workspace.scope_id().cloned();
+    let generation = scope
+        .as_ref()
+        .map(|s| workspace::generation(db, s))
+        .transpose()?;
+    Ok((scope, generation))
+}
+
+fn validate_questions(
+    questions: &[AskWizardQuestion],
+    start: u64,
+    timeout: Option<u64>,
+    id: &UuidV7,
+) -> Result<hex_core::AskWizard> {
+    valid(json(&questions)?.len() <= 32 * 1024)?;
+    let mut core = Vec::new();
+    for q in questions {
+        clean_identifier_token(&q.question_id, 48)?;
+        check_question_text(&q.header, MAX_ASK_WIZARD_HEADER_BYTES)?;
+        check_question_text(&q.prompt, MAX_ASK_WIZARD_TEXT_BYTES)?;
+        valid(q.context_refs.len() <= MAX_WIZARD_CONTEXT_REFS)?;
+        for r in &q.context_refs {
+            w3_work::files::validate_rel_path(&r.rel_path)?;
+            valid(
+                r.line_start != Some(0)
+                    && r.line_end
+                        .is_none_or(|end| end >= r.line_start.unwrap_or(1)),
+            )?;
+            if let Some(label) = &r.label {
+                check_question_text(label, 160)?;
+            }
+        }
+        let mut options = Vec::new();
+        for o in &q.options {
+            clean_identifier_token(&o.option_id, 48)?;
+            check_question_text(&o.label, MAX_ASK_WIZARD_TEXT_BYTES)?;
+            if let Some(d) = &o.description {
+                check_question_text(d, MAX_ASK_WIZARD_TEXT_BYTES)?;
+            }
+            options.push(hex_core::QuestionOption {
+                option_id: o.option_id.clone(),
+                label: o.label.clone(),
+                recommended: o.recommended,
+            });
+        }
+        core.push(hex_core::Question {
+            question_id: q.question_id.clone(),
+            prompt: q.prompt.clone(),
+            options,
+            multi_select: q.multi_select,
+            allow_custom_text: q.allow_custom_text,
+            context_refs: q.context_refs.iter().map(|r| r.rel_path.clone()).collect(),
+        });
+    }
+    hex_core::AskWizard::new(id.as_str(), core, start, timeout).map_err(|_| Error::Invalid)
+}
+
+impl Wizard {
+    pub(in crate::transport::wire) fn get(
+        db: &Connection,
+        id: &UuidV7,
+    ) -> Result<Option<AskWizardView>> {
+        let row=db.query_row("SELECT json_object('wizard_id',wizard_id,'session_id',session_id,'turn_id',turn_id,
+            'bot_id',bot_id,'state',state,'questions',json(questions_json),'draft_answers',json(draft_answers_json),
+            'created_at_ms',created_at_ms,'expires_at_ms',expires_at_ms,'updated_at_ms',updated_at_ms,
+            'needs_you_item_id',needs_you_item_id),workspace_scope_id,generation FROM ask_wizards WHERE wizard_id=?",
+            [id.as_str()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
+        let Some((raw, scope, generation)) = row else {
+            return Ok(None);
+        };
+        let w: AskWizardView = decode(raw)?;
+        let live = wizard_owner(db, &w.session_id, w.bot_id.as_ref().ok_or(Error::Denied)?)?;
+        if live != (scope.map(WorkspaceScopeId::new), generation) {
+            return Err(Error::Denied);
+        }
+        Ok(Some(w))
+    }
+
+    pub(in crate::transport::wire) fn open(
+        db: &Connection,
+        sid: SessionId,
+        scope: Option<WorkspaceScopeId>,
+        bot: Option<BotId>,
+        turn: Option<TurnId>,
+        input: WizardInput,
+    ) -> Result<(AskWizardView, bool)> {
+        let mut active = turns::active(db, &sid)?.into_iter().filter(|t| {
+            turn.as_ref().is_none_or(|id| id == &t.turn_id)
+                && bot.as_ref().is_none_or(|id| id == &t.bot_id)
+        });
+        let current = active.next().ok_or(Error::Denied)?;
+        require(active.next().is_none())?;
+        let (bound, generation) = wizard_owner(db, &sid, &current.bot_id)?;
+        require(bound == scope)?;
+        if let Some(id) = input.wizard_id {
+            let w = Self::get(db, &id)?.ok_or(Error::Denied)?;
+            require(
+                w.session_id == sid
+                    && w.bot_id.as_ref() == Some(&current.bot_id)
+                    && w.questions == input.questions
+                    && (w.turn_id == current.turn_id
+                        || w.state == State::ExpiredToNeedsYou
+                        || w.needs_you_item_id.is_some()),
+            )?;
+            return Ok((w, false));
+        }
+        let ts = now()?;
+        let id = UuidV7::new(fresh());
+        let model = validate_questions(&input.questions, ts.get(), input.timeout_ms, &id)?;
+        let expires = safe(model.expires_at_ms())?;
+        db.execute("INSERT INTO ask_wizards(wizard_id,session_id,turn_id,bot_id,questions_json,created_at_ms,
+            expires_at_ms,updated_at_ms,generation,workspace_scope_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?6,?8,?9)",
+            params![id.as_str(),sid.as_str(),current.turn_id.as_str(),current.bot_id.as_str(),json(&input.questions)?,
+                ts.get() as i64,expires.get() as i64,generation,scope.as_ref().map(|s|s.as_str())])?;
+        let w = Self::get(db, &id)?.ok_or(Error::Stale)?;
+        match (input.child_task_id, input.kind) {
+            (Some(task), Some(kind)) => group_tasks::bubble(db, &w, task, kind)?,
+            (None, None) => {}
+            _ => return Err(Error::Invalid),
+        }
+        Ok((w, true))
+    }
+
+    pub(in crate::transport::wire) fn publish(db: &Connection, id: &UuidV7) -> Result<()> {
+        let w = Self::get(db, id)?.ok_or(Error::Stale)?;
+        if !w.state.is_terminal() {
+            let session_id = w.session_id.clone();
+            streams::emit(
+                db,
+                &StreamTopic::SessionTimeline {
+                    session_id: session_id.clone(),
+                },
+                |seq| StreamPayload::SessionDelta {
+                    delta: StreamDeltaEvent::QuestionWizardOpened {
+                        session_id,
+                        turn_id: w.turn_id.clone(),
+                        wizard: Box::new(w),
+                        seq,
+                    },
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn persist(db: &Connection, w: &mut AskWizardView) -> Result<()> {
+        w.updated_at_ms = now()?;
+        let state = serde_json::to_value(w.state).map_err(|_| Error::Invalid)?;
+        require(db.execute("UPDATE ask_wizards SET state=?,draft_answers_json=?,needs_you_item_id=?,updated_at_ms=?
+            WHERE wizard_id=? AND state NOT IN ('submitted','cancelled')",
+            params![state.as_str().ok_or(Error::Invalid)?,json(&w.draft_answers)?,w.needs_you_item_id.as_ref().map(|i|i.as_str()),
+              w.updated_at_ms.get() as i64,w.wizard_id.as_str()])?==1)?;
+        if matches!(w.state, State::Submitted | State::Cancelled) {
+            group_tasks::withdraw_wizard(db, &w.wizard_id)?;
+            if let Some(id) = &w.needs_you_item_id {
+                let q = Question::get(db, id)?;
+                require(
+                    id.as_str() == w.wizard_id.as_str()
+                        && &q.entry.item_id == id
+                        && q.entry.bot_id == w.bot_id
+                        && matches!(&q.entry.detail, Detail::BotQuestion {
+                        session_id, turn_id: Some(turn), bot_id, ..
+                    } if session_id == &w.session_id && turn == &w.turn_id
+                        && Some(bot_id) == w.bot_id.as_ref()),
+                )?;
+                q.answer(db, Decision::Dismiss)?;
+            }
+        }
+        let session_id = w.session_id.clone();
+        streams::emit(
+            db,
+            &StreamTopic::SessionTimeline {
+                session_id: session_id.clone(),
+            },
+            |seq| StreamPayload::SessionDelta {
+                delta: StreamDeltaEvent::QuestionWizardUpdated {
+                    session_id,
+                    wizard_id: w.wizard_id.clone(),
+                    state: w.state,
+                    needs_you_item_id: w.needs_you_item_id.clone(),
+                    seq,
+                },
+            },
+        )?;
+        Ok(())
+    }
+
+    fn expire(db: &Connection, w: &mut AskWizardView) -> Result<()> {
+        if w.state.is_terminal() {
+            return Ok(());
+        }
+        let bot = w.bot_id.clone().ok_or(Error::Denied)?;
+        let (scope, generation) = wizard_owner(db, &w.session_id, &bot)?;
+        let item_id = NeedsYouEntryId::new(w.wizard_id.as_str());
+        let prompt = w.questions.first().ok_or(Error::Invalid)?.prompt.clone();
+        let entry = NeedsYouEntry {
+            item_id: item_id.clone(),
+            title: "WaitingForHuman".into(),
+            summary: prompt.clone(),
+            severity: NeedsYouSeverity::Medium,
+            workspace_scope_id: scope,
+            bot_id: Some(bot.clone()),
+            detail: Detail::BotQuestion {
+                session_id: w.session_id.clone(),
+                turn_id: Some(w.turn_id.clone()),
+                bot_id: bot.clone(),
+                question: prompt,
+                options: vec![],
+                allow_multiple: false,
+            },
+            requires_host_approval_receipt: false,
+            rev: SafeU64::from_u32(1),
+            created_at_ms: now()?,
+        };
+        Question {
+            entry,
+            generation,
+            answer: None,
+            soul_rev: Some(Bot::get(db, &bot)?.soul.soul_rev),
+            queued: None,
+            halt_group: None,
+        }
+        .save(db)?;
+        w.state = State::ExpiredToNeedsYou;
+        w.needs_you_item_id = Some(item_id);
+        Self::persist(db, w)?;
+        // The question was admitted before the wait. Never roll back its durable
+        // handoff on a full frame. overflow::project exposes the bounded prefix
+        // in row order and check_inbox still blocks new admissions until it drains.
+        refresh_pending(db, &w.session_id)
+    }
+
+    pub(in crate::transport::wire) fn recover(db: &Connection) -> Result<()> {
+        let mut stmt =
+            db.prepare("SELECT wizard_id FROM ask_wizards WHERE state IN ('pending','drafted')")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let key = UuidV7::new(id);
+            match Self::get(db, &key) {
+                Ok(Some(mut w)) => Self::expire(db, &mut w)?,
+                Err(Error::Denied | Error::Stale | Error::Rpc(ErrorCode::NotFound)) => {
+                    // A deleted session or revoked workspace must not brick restart or regain access.
+                    db.execute(
+                        "UPDATE ask_wizards SET state='cancelled' WHERE wizard_id=?",
+                        [key.as_str()],
+                    )?;
+                    group_tasks::withdraw_wizard(db, &key)?;
+                }
+                Err(e) => return Err(e),
+                Ok(None) => return Err(Error::Stale),
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::transport::wire) fn poll(
+        db: &Connection,
+        id: &UuidV7,
+        stop: bool,
+    ) -> Result<(Option<String>, bool)> {
+        let mut w = Self::get(db, id)?.ok_or(Error::Stale)?;
+        if stop && !matches!(w.state, State::Submitted | State::Cancelled) {
+            w.state = State::Cancelled;
+            Self::persist(db, &mut w)?;
+        } else if now()? >= w.expires_at_ms {
+            Self::expire(db, &mut w)?;
+        }
+        let text = match w.state {
+            State::Submitted => {
+                let bubble = db
+                    .query_row(
+                        "SELECT answer_text FROM question_bubbles WHERE bubble_id=?",
+                        [id.as_str()],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+                let bubble = bubble.filter(|_| {
+                    w.questions.first().is_some_and(|first| {
+                        !w.draft_answers
+                            .iter()
+                            .any(|a| a.question_id == first.question_id)
+                    })
+                });
+                Some(json(
+                    &serde_json::json!({"wizard_id":id,"answers":w.draft_answers,"answer_text":bubble}),
+                )?)
+            }
+            State::Cancelled => Some(json(
+                &serde_json::json!({"wizard_id":id,"state":"cancelled"}),
+            )?),
+            _ => None,
+        };
+        if let Some(text) = &text {
+            hex_core::SecretRedactor::new()
+                .inspect(text)
+                .map_err(|_| Error::Denied)?;
+        }
+        Ok((text, w.state.is_terminal()))
+    }
+
+    pub(in crate::transport::wire) fn finish_bubble(
+        db: &Connection,
+        id: &UuidV7,
+        answered: bool,
+    ) -> Result<()> {
+        let mut w = Self::get(db, id)?.ok_or(Error::Denied)?;
+        if answered && w.questions.len() > 1 {
+            // A bubble displays just question one. Other answers still need an explicit submit.
+            return Ok(());
+        }
+        w.draft_answers.clear();
+        w.state = if answered {
+            State::Submitted
+        } else {
+            State::Cancelled
+        };
+        Self::persist(db, &mut w)
+    }
+
+    pub(in crate::transport::wire) fn update(db: &Connection, c: C) -> Result<(A, bool)> {
+        let (id, answers, state) = match c {
+            C::SaveAskWizardDraft { wizard_id, answers } => (wizard_id, answers, State::Drafted),
+            C::SubmitAskWizard { wizard_id, answers } => (wizard_id, answers, State::Submitted),
+            C::CancelAskWizard { wizard_id } => (wizard_id, vec![], State::Cancelled),
+            _ => return Err(Error::Invalid),
+        };
+        let mut w = Self::get(db, &id)?.ok_or(Error::Denied)?;
+        if now()? >= w.expires_at_ms && state != State::Cancelled {
+            Self::expire(db, &mut w)?;
+        }
+        // Expiry closes chat drafts. NeedsYou owns the persisted handoff until settlement.
+        require(state != State::Drafted || !w.state.is_terminal())?;
+        let settled = matches!(w.state, State::Submitted | State::Cancelled);
+        if state != State::Cancelled {
+            // Validate the resumed answers independently of the elapsed chat deadline.
+            // An explicit response to a bubble can only settle question one.
+            let bubble = if state == State::Submitted {
+                db.query_row(
+                    "SELECT state IN ('answered_by_parent','answered_by_human') AND answer_text IS NOT NULL
+                     FROM question_bubbles WHERE bubble_id=?",
+                    [id.as_str()],
+                    |r| r.get::<_,bool>(0),
+                ).optional()?
+            } else {
+                None
+            };
+            let use_bubble = bubble == Some(true)
+                && w.questions.first().is_some_and(|first| {
+                    !answers.iter().any(|a| a.question_id == first.question_id)
+                });
+            let questions = if use_bubble {
+                w.questions.get(1..).ok_or(Error::Denied)?
+            } else {
+                &w.questions
+            };
+            let mut fsm = validate_questions(questions, 0, None, &id)?;
+            if use_bubble {
+                require(!questions.is_empty())?
+            }
+            let previous = if bubble.is_some() {
+                &[][..]
+            } else {
+                w.draft_answers.as_slice()
+            };
+            for batch in [previous, &answers] {
+                let mut seen = std::collections::HashSet::new();
+                for a in batch {
+                    valid(seen.insert(&a.question_id))?;
+                    if let Some(t) = &a.custom_text {
+                        clean_optional_catalog_text(t, MAX_ASK_WIZARD_TEXT_BYTES, true)?;
+                    }
+                    let custom = a.custom_text.as_ref().is_some_and(|s| !s.is_empty())
+                        && a.selected_option_ids.is_empty();
+                    let draft = hex_core::DraftAnswer {
+                        selected: a.selected_option_ids.clone(),
+                        custom_text: a.custom_text.clone(),
+                        use_custom: custom,
+                    };
+                    fsm.save(id.as_str(), &a.question_id, draft, 0)
+                        .map_err(|_| Error::Invalid)?;
+                }
+            }
+            if state == State::Submitted {
+                fsm.submit(id.as_str(), 0).map_err(|_| Error::Invalid)?;
+            }
+            let validated: Vec<_> = fsm
+                .drafts()
+                .iter()
+                .map(|(id, a)| AskWizardDraftAnswer {
+                    question_id: id.clone(),
+                    selected_option_ids: a.selected.clone(),
+                    custom_text: a.custom_text.clone(),
+                })
+                .collect();
+            hex_core::SecretRedactor::new()
+                .inspect(&json(&validated)?)
+                .map_err(|_| Error::Denied)?;
+            require(!settled || validated == w.draft_answers)?;
+            w.draft_answers = validated;
+        }
+        if settled {
+            require(w.state == state)?;
+        } else {
+            if w.state == State::ExpiredToNeedsYou {
+                require(w.needs_you_item_id.is_some())?;
+            }
+            w.state = state;
+            Self::persist(db, &mut w)?;
+        }
+        Ok((
+            A::AskWizardUpdated {
+                wizard: Box::new(w),
+            },
+            !settled,
+        ))
+    }
 }

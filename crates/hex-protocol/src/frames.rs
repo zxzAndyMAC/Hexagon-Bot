@@ -1756,6 +1756,9 @@ pub enum CommandRequest {
         /// Optional human-supplied force-close override reason audited into `group_task_comments` (P1-5).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         force_reason: Option<String>,
+        /// One-use native confirmation required only for a force-close.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_approval_receipt_id: Option<ApprovalReceiptId>,
     },
     /// Appends a user comment to a collaborative task (server-side author is always `User`).
     AddGroupTaskComment {

@@ -86,6 +86,28 @@ fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
 }
 
 impl<H: NativeHost> Run<'_, H> {
+    fn settle_tool(&mut self, v: &Value, active: &str) -> Result<()> {
+        let p = &v["params"];
+        if v["method"] == "item/completed"
+            && p["threadId"] == self.id
+            && p["turnId"] == active
+            && let Some(key) = p["item"]["id"].as_str()
+        {
+            let status = p["item"]["status"].as_str();
+            if self.in_flight_direct_effects.remove(key)
+                && !matches!(status, Some("failed" | "cancelled" | "declined"))
+            {
+                self.host().on_direct_effect_settled(key);
+            }
+            if matches!(status, Some("completed" | "failed")) {
+                let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
+                self.host()
+                    .on_tool_result(key, status == Some("failed") || exit != 0)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn request(&mut self, method: &str, params: Value) -> Result<u64> {
         self.sequence = self.sequence.checked_add(1).ok_or(Stale)?;
         self.send(json!({"method":method,"params":params,"id":self.sequence}))
@@ -215,18 +237,7 @@ impl<H: NativeHost> Run<'_, H> {
                 }
                 frame = self.pipe.read() => frame?,
             };
-            if v["method"] == "item/completed"
-                && v["params"]["threadId"] == self.id
-                && v["params"]["turnId"] == active
-                && let Some(key) = v["params"]["item"]["id"].as_str()
-                && self.in_flight_direct_effects.remove(key)
-                && !matches!(
-                    v["params"]["item"]["status"].as_str(),
-                    Some("failed" | "cancelled" | "declined")
-                )
-            {
-                self.host().on_direct_effect_settled(key);
-            }
+            self.settle_tool(&v, active)?;
             if let Err(err) = self.check() {
                 if self.binding_ok().is_ok() {
                     for _ in 0..64 {
@@ -235,18 +246,7 @@ impl<H: NativeHost> Run<'_, H> {
                         else {
                             break;
                         };
-                        if rem["method"] == "item/completed"
-                            && rem["params"]["threadId"] == self.id
-                            && rem["params"]["turnId"] == active
-                            && let Some(key) = rem["params"]["item"]["id"].as_str()
-                            && self.in_flight_direct_effects.remove(key)
-                            && !matches!(
-                                rem["params"]["item"]["status"].as_str(),
-                                Some("failed" | "cancelled" | "declined")
-                            )
-                        {
-                            self.host().on_direct_effect_settled(key);
-                        }
+                        self.settle_tool(&rem, active)?;
                     }
                 }
                 return Err(err);

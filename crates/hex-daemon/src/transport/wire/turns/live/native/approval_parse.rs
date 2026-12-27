@@ -1,12 +1,9 @@
 //! Dual-mode operation parser for Codex, Claude, and ACP native approval callbacks.
 use super::*;
-use hex_core::{
-    PrivacyBlockReason as Block, PrivacyDecision as Dec, PrivacyShield as Shield,
-    SecretRedactor as Red, ToolRiskClass as Risk,
-};
+use hex_core::{PrivacyShield as Shield, SecretRedactor as Red, ToolRiskClass as Risk};
 use serde_json::Value;
 use std::path::PathBuf;
-use tools::{shell_lex, shell_lex::ShellTokenKind as Kind, shell_risk};
+use tools::{shell_lex, shell_risk};
 use w3_work::files::Root;
 
 const MAX_PAYLOAD: usize = 512 * 1024;
@@ -19,11 +16,13 @@ const ACP_READ_KEYS: &str =
 pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
     matches!(
         name,
-        "mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set"
+        "mcp__ade__hex_session_rotate"
+            | "mcp__ade__hex_session_policy_set"
+            | "mcp__ade__ask_question"
     )
 }
 
-/// Fail-closed parser for the exact 2 pure-BYOS `SessionControlOnly` MCP tools when
+/// Fail-closed parser for the exact pure-BYOS `SessionControlOnly` MCP tools when
 /// `work_root` is `None`. Verifies exact full tool name (no prefix wildcards), zero privilege
 /// expansion (`additionalPermissions`, `networkApprovalContext`, `grantRoot`), and redaction.
 pub(super) fn parse_unbound_session_control_mcp(r: &Value, red: &Red) -> Result<Option<Operation>> {
@@ -41,15 +40,18 @@ pub(super) fn parse_unbound_session_control_mcp(r: &Value, red: &Red) -> Result<
         && params["networkApprovalContext"].is_null()
         && params["grantRoot"].is_null();
     require(no_expansion)?;
+    if name == "mcp__ade__ask_question" {
+        require(tools::schema::valid_question(&r["input"]))?;
+    }
     let raw = serde_json::to_string(&r["input"]).map_err(|_| Error::Denied)?;
     require(raw.len() <= MAX_PAYLOAD)?;
     red.inspect_workspace_source(&raw)
         .map_err(|_| Error::Denied)?;
-    Ok(Some(Operation::Read))
+    Ok(Some(Operation::Read(vec![])))
 }
 
 pub(super) enum Operation {
-    Read,
+    Read(Vec<String>),
     Write(String, String, Option<String>),
     DirectWrite(Vec<String>, String, bool),
     DirectCommand(String, String, Option<String>, Risk, bool),
@@ -57,7 +59,7 @@ pub(super) enum Operation {
 impl Operation {
     pub(super) fn risk(&self) -> Risk {
         match self {
-            Self::Read => Risk::ReadOnlyProbe,
+            Self::Read(_) => Risk::ReadOnlyProbe,
             Self::Write(_, _, Some(_)) | Self::DirectWrite(_, _, true) => Risk::DestructiveMutation,
             Self::Write(..) | Self::DirectWrite(..) => Risk::WorkspaceWrite,
             Self::DirectCommand(_, _, _, r, _) => *r,
@@ -73,6 +75,9 @@ impl Operation {
                 matches!(k, "sessionId" | "options" | "toolCall")
             }))?;
             return ctx.parse_acp(tc, dir);
+        }
+        if let Some(op) = parse_unbound_session_control_mcp(r, red)? {
+            return Ok(op);
         }
         if !dir {
             return ctx.parse_restricted(r);
@@ -109,6 +114,10 @@ impl Operation {
             Err(Error::Denied)
         }
     }
+}
+pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
+    ps.iter()
+        .try_for_each(|p| require(validate_read_path(p, root, false)?.as_ref() == Some(p)))
 }
 pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
@@ -153,21 +162,6 @@ fn format_batch_approval_paths(paths: &[String]) -> String {
     }
 }
 
-fn check_rel(rel: &str, canon: &Path, sh: &Shield) -> Result<bool> {
-    let hr = core::is_builtin_high_risk_segment;
-    require(!rel.split(['/', '\\']).any(hr))?;
-    match sh.evaluate(rel, false) {
-        Dec::Allowed => {
-            let j = canon.join(rel);
-            if j.exists() || j.symlink_metadata().is_ok() {
-                check_contained(&j, canon, sh)?;
-            }
-            Ok(true)
-        }
-        Dec::Blocked(Block::InvalidPath) => Ok(false),
-        Dec::Blocked(_) => Err(Error::Denied),
-    }
-}
 fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
     require(cmd.len() <= MAX_CMD + MAX_PAYLOAD && !cmd.contains('\0'))?;
     let u = shell_lex::unwrap_single_login_shell(cmd);
@@ -181,7 +175,12 @@ pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) 
     recheck_direct_command_inner(cmd, cwd, root).map(|_| ())
 }
 fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<bool> {
-    cwd.map_or(Ok(()), |c| check_cwd_path(c, root))?;
+    let base = if let Some(c) = cwd {
+        check_cwd_path(c, root)?;
+        root.path().join(c)
+    } else {
+        root.path().to_owned()
+    };
     let (hdr, docs) = unwrap_heredoc(cmd)?;
     let (mut py, mut scan_buf) = (false, String::new());
     if !docs.is_empty() {
@@ -199,42 +198,10 @@ fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Re
     let cands = shell_risk::expand_command_candidates(scan).ok_or(Error::Denied)?;
     let (canon, sh) = root_healthy(root)?;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
-    let hr = |s: &str| s.split(['/', '\\']).any(core::is_builtin_high_risk_segment);
-    let col = |s: &str| {
-        s.split('/')
-            .filter(|x| !x.is_empty() && *x != ".")
-            .collect::<Vec<_>>()
-            .join("/")
-    };
-    for (k, cand) in cands {
-        let c = cand.as_str();
-        require(!c.contains("..") && !c.starts_with('~'))?;
-        if c == "/dev/null" {
-            continue;
-        } else if k == Kind::RedirectTarget {
-            validate_path(c, root, false)?;
-        } else if c.starts_with('/') {
-            if k != Kind::Command || !(c.starts_with("/bin/") || c.starts_with("/usr/bin/")) {
-                validate_path(c, root, true)?;
-            }
-        } else {
-            require(!c.strip_prefix('$').is_some_and(hr))?;
-            let cl = c.strip_prefix("./").unwrap_or(c).trim_end_matches('/');
-            let skip = c.starts_with('-') || matches!(c, "." | "./") || cl.is_empty();
-            if skip || check_rel(cl, &canon, &sh)? {
-                continue;
-            }
-            let c1 = col(cl);
-            if !c1.is_empty() && c1 != cl {
-                check_rel(&c1, &canon, &sh)?;
-            }
-            if cl.contains('\\') {
-                let c2 = col(&cl.replace('\\', ""));
-                if !c2.is_empty() {
-                    check_rel(&c2, &canon, &sh)?;
-                }
-            }
-        }
+    for (kind, candidate) in cands {
+        require(tools::check_shell_candidate(
+            kind, &candidate, &base, &canon, &sh,
+        ))?;
     }
     Ok(py)
 }
@@ -266,14 +233,38 @@ impl ParseCtx<'_> {
         match name {
             "Read" | "Grep" | "Glob" => {
                 let dot = name != "Read";
-                match str_any(inp, "file_path path file directory") {
-                    Some(p) => validate_read_path(p, self.root, dot).map(|_| Operation::Read),
-                    None if dot => root_healthy(self.root).map(|_| Operation::Read),
-                    None => Err(Error::Denied),
+                let mut paths = vec![];
+                let mut whole_root = false;
+                for key in ["file_path", "path", "file", "directory"] {
+                    if let Some(p) = inp.get(key) {
+                        match validate_read_path(p.as_str().ok_or(Error::Denied)?, self.root, dot)?
+                        {
+                            Some(path) if !paths.contains(&path) => paths.push(path),
+                            None => whole_root = true,
+                            _ => {}
+                        }
+                    }
                 }
+                // Ordinary callbacks may name several endpoints. A skill grant is for one file.
+                if paths
+                    .iter()
+                    .any(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false))
+                {
+                    require(!whole_root && paths.len() == 1)?;
+                }
+                if paths.is_empty() {
+                    require(dot)?;
+                    root_healthy(self.root)?;
+                }
+                Ok(Operation::Read(paths))
             }
             "Write" | "Edit" => {
                 let (rel, mut tot) = (self.wpath(str_any(inp, "file_path path file"))?, 0);
+                for key in ["file_path", "path", "file", "directory"] {
+                    if let Some(value) = inp.get(key) {
+                        require(self.wpath(value.as_str())? == rel)?;
+                    }
+                }
                 let keys = if name == "Write" {
                     "content"
                 } else {
@@ -286,15 +277,22 @@ impl ParseCtx<'_> {
                 let sum = format!("{name} {rel}");
                 Ok(Operation::DirectWrite(vec![rel], sum, false))
             }
-            "Bash" => self.parse_cmd(
-                str_any(inp, "command cmd").ok_or(Error::Denied)?,
-                inp["cwd"].as_str(),
-            ),
-            "mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set" => {
+            "Bash" => {
+                let cmd = str_any(inp, "command cmd").ok_or(Error::Denied)?;
+                require(
+                    ["command", "cmd"]
+                        .iter()
+                        .all(|k| inp.get(k).is_none_or(|v| v == cmd)),
+                )?;
+                self.parse_cmd(cmd, inp["cwd"].as_str())
+            }
+            "mcp__ade__hex_session_rotate"
+            | "mcp__ade__hex_session_policy_set"
+            | "mcp__ade__ask_question" => {
                 let raw = serde_json::to_string(inp).map_err(|_| Error::Denied)?;
                 let mut tot = 0;
                 self.body(&mut tot, &raw)?;
-                Ok(Operation::Read)
+                Ok(Operation::Read(vec![]))
             }
             _ => Err(Error::Denied),
         }
@@ -456,24 +454,24 @@ impl ParseCtx<'_> {
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
             let cwd = pcwd.or(icwd);
             let inner = shell_lex::unwrap_single_login_shell(cmd);
-            if inner
+            let skill = inner
                 .as_str()
-                .is_some_and(shell_risk::workspace_skill_reader)
-            {
+                .is_some_and(shell_risk::workspace_skill_reader);
+            if skill {
                 require(
                     [pcwd, icwd]
                         .into_iter()
                         .flatten()
-                        .all(|p| matches!(p, "." | "./") || Path::new(p) == self.root.path()),
+                        .all(|c| matches!(c, "." | "./") || Path::new(c) == self.root.path()),
                 )?;
                 require(pc.is_none() || ic.is_none() || pc == ic)?;
-                require(self.codex_ro(cmd, pc, ic, p, item))?;
-                return Ok(Operation::Read);
+            } else {
+                recheck_direct_command(cmd, cwd, self.root)?;
             }
-            recheck_direct_command(cmd, cwd, self.root)?;
-            if self.codex_ro(cmd, pc, ic, p, item) {
-                return Ok(Operation::Read);
+            if let Some(paths) = self.codex_ro(cmd, pc, ic, p, item)? {
+                return Ok(Operation::Read(paths));
             }
+            require(!skill)?;
             return self.parse_cmd(cmd, cwd);
         }
         require(kind == "fileChange")?;
@@ -498,7 +496,14 @@ impl ParseCtx<'_> {
         let sum = format_batch_approval_paths(&paths);
         Ok(Operation::DirectWrite(paths, sum, del))
     }
-    fn codex_ro(&self, c: &str, pc: Option<&str>, ic: Option<&str>, p: &Value, i: &Value) -> bool {
+    fn codex_ro(
+        &self,
+        c: &str,
+        pc: Option<&str>,
+        ic: Option<&str>,
+        p: &Value,
+        i: &Value,
+    ) -> Result<Option<Vec<String>>> {
         let ok_h = codex_hdr_ok(p)
             && c.len() <= MAX_CMD
             && !c.contains('\0')
@@ -511,33 +516,47 @@ impl ParseCtx<'_> {
             || !(ia.is_null() || ia.is_array())
             || pa.as_array().is_some_and(Vec::is_empty)
         {
-            return false;
+            return Ok(None);
         }
-        let (mut cnt, mut ok_l) = (0usize, true);
-        for l in [pa, ia]
-            .into_iter()
-            .filter_map(|v| v.as_array().filter(|a| !a.is_empty()))
-        {
-            cnt += 1;
-            ok_l &= l.iter().all(|a| {
-                let p = a["path"].as_str();
-                let p_ok = a["path"].is_null()
-                    || p.is_some_and(|s| {
-                        s.is_empty() || validate_read_path(s, self.root, true).is_ok()
-                    });
-                p_ok && matches!(a["type"].as_str(), Some("read" | "listFiles" | "search"))
-            });
-        }
-        let u = shell_lex::unwrap_single_login_shell(c);
-        let ok = |ps: Vec<String>| {
-            ps.iter().all(|x| {
-                validate_read_path(x, self.root, true).is_ok() && self.red.inspect(x).is_ok()
-            })
+        let inner = shell_lex::unwrap_single_login_shell(c);
+        let Some(operands) = inner
+            .as_str()
+            .and_then(shell_risk::extract_readonly_inspection_paths)
+        else {
+            return Ok(None);
         };
-        ok_l && cnt > 0
-            && u.as_str()
-                .and_then(shell_risk::extract_readonly_inspection_paths)
-                .is_some_and(ok)
+        let mut paths = Vec::new();
+        for operand in operands {
+            self.red.inspect(&operand).map_err(|_| Error::Denied)?;
+            paths.extend(validate_read_path(&operand, self.root, true)?);
+        }
+        let skill = inner
+            .as_str()
+            .is_some_and(shell_risk::workspace_skill_reader);
+        let mut declared = false;
+        for action in [pa, ia].into_iter().filter_map(Value::as_array).flatten() {
+            if !matches!(
+                action["type"].as_str(),
+                Some("read" | "listFiles" | "search")
+            ) {
+                return Ok(None);
+            }
+            declared = true;
+            if !action["path"].is_null() && action["path"] != "" {
+                let path = validate_read_path(req_str(action, "path")?, self.root, true)?;
+                if skill {
+                    require(path.as_ref() == paths.first())?;
+                } else if let Some(path) = path {
+                    require(!core::privacy_shield::is_safe_workspace_skill_path(
+                        &path, false,
+                    ))?;
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        Ok(declared.then_some(paths))
     }
     fn parse_cmd(&self, cmd: &str, cwd: Option<&str>) -> Result<Operation> {
         require(self.shell && !cmd.trim().is_empty())?;
@@ -605,7 +624,7 @@ fn parse_acp_read(
         require(direct)?;
         root_healthy(root)?;
     }
-    Ok(Operation::Read)
+    Ok(Operation::Read(target.flatten().into_iter().collect()))
 }
 
 fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
@@ -644,13 +663,26 @@ impl ParseCtx<'_> {
         } else {
             return Err(Error::Denied);
         };
-        let raw = str_any(inp, "file_path path Path FilePath").ok_or(Error::Denied)?;
-        require(!raw.starts_with("./"))?;
-        if matches!(tool, "Read" | "Grep" | "Glob") {
-            validate_read_path(raw, root, false)?;
-            return Ok(Operation::Read);
+        let read = matches!(tool, "Read" | "Grep" | "Glob");
+        let validate = if read {
+            validate_read_path
+        } else {
+            validate_path
+        };
+        let mut target = None;
+        for key in ["file_path", "path", "Path", "FilePath"] {
+            if let Some(value) = inp.get(key) {
+                let raw = value.as_str().ok_or(Error::Denied)?;
+                require(!raw.starts_with("./"))?;
+                let path = validate(raw, root, false)?.ok_or(Error::Denied)?;
+                require(target.as_ref().is_none_or(|prior| prior == &path))?;
+                target = Some(path);
+            }
         }
-        let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
+        let path = target.ok_or(Error::Denied)?;
+        if read {
+            return Ok(Operation::Read(vec![path]));
+        }
         self.restricted_file(tool, inp, path)
     }
     fn restricted_file(&self, tool: &str, inp: &Value, path: String) -> Result<Operation> {
@@ -687,19 +719,7 @@ fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
     Ok((c, sh))
 }
 fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
-    let mut cur = joined;
-    while !cur.exists() && cur.symlink_metadata().is_err() {
-        cur = cur.parent().ok_or(Error::Denied)?;
-    }
-    let res = cur.canonicalize().map_err(|_| Error::Denied)?;
-    require(res.starts_with(canon))?;
-    if res != canon {
-        let rel = res.strip_prefix(canon).ok().and_then(Path::to_str);
-        let rel = rel.ok_or(Error::Denied)?;
-        require(!rel.split('/').any(|s| s.is_empty() || s.starts_with('.')))?;
-        tools::check_ancestors_and_file(sh, rel, res.is_dir()).map_err(|_| Error::Denied)?;
-    }
-    Ok(())
+    require(tools::path_contained(joined, canon, sh, true))
 }
 fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     let rel = Path::new(raw)
@@ -763,33 +783,193 @@ mod d84_tests {
     }
 
     #[test]
+    fn callback_paths_and_ade_ask_have_exact_scope() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let path = root.path();
+        std::fs::create_dir(path.join("real"))?;
+        std::fs::write(path.join(".hexignore"), "real/new.txt\n")?;
+        std::os::unix::fs::symlink(path.join("real"), path.join("alias"))?;
+        assert!(recheck_direct_command("cat alias/new.txt", None, &root).is_err());
+        assert!(!tools::mcp_input_allowed(
+            &root,
+            &json!({"alias/new.txt":"x"})
+        ));
+        assert!(!tools::mcp_input_allowed(
+            &root,
+            &json!({"x":["alias/new.txt"]})
+        ));
+        std::fs::remove_file(path.join("alias"))?;
+        std::os::unix::fs::symlink(path.parent().ok_or(Error::Invalid)?, path.join("alias"))?;
+        assert!(recheck_direct_command("cat alias/uncreated/leaf", None, &root).is_err());
+        let read = json!({"tool_name":"Read","input":{"file_path":"safe.txt","path":"second.txt"}});
+        assert!(
+            matches!(Operation::parse(&read,&root,&Red::new(),true,true)?,Operation::Read(paths) if paths==["safe.txt","second.txt"])
+        );
+        let r = json!({"tool_name":"mcp__ade__ask_question","input":{"questions":[{"question_id":"one","header":"test","prompt":"test","options":[{"option_id":"a","label":"A"},{"option_id":"b","label":"B"}]}]}});
+        assert!(parse_unbound_session_control_mcp(&r, &Red::new())?.is_some());
+        let mut extra = r.clone();
+        extra["grantRoot"] = json!("/");
+        assert!(parse_unbound_session_control_mcp(&extra, &Red::new()).is_err());
+        extra["tool_name"] = json!("mcp__ade__ask_question_more");
+        assert!(parse_unbound_session_control_mcp(&extra, &Red::new())?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn inv_df1_02_read_only_skill_paths() -> Result<()> {
         let (_tmp, root) = fixture()?;
         let path = ".hexagon/skills/demo/SKILL.md";
+        let file = root.path().join(path);
         std::fs::create_dir_all(root.path().join(".hexagon/skills/demo"))?;
-        std::fs::write(root.path().join(path), "safe text")?;
-        let read = |r: Value| Operation::parse(&r, &root, &Red::new(), true, true);
-        assert!(matches!(
-            read(json!({"tool_name":"Read","input":{"file_path":path}})),
-            Ok(Operation::Read)
-        ));
-        assert!(matches!(
-            read(json!({"toolCall":{"kind":"read","rawInput":{"path":path}}})),
-            Ok(Operation::Read)
-        ));
-        assert!(matches!(
-            read(
-                json!({"item":{"type":"commandExecution","command":format!("cat {path}"),"commandActions":[{"type":"read","path":path}]}})
-            ),
-            Ok(Operation::Read)
-        ));
+        std::fs::write(&file, "safe text")?;
+        let parse = |r: Value, direct| Operation::parse(&r, &root, &Red::new(), direct, true);
+        let read = |p: &str| json!({"tool_name":"Read","input":{"file_path":p}});
+        let codex = |cmd: &str, p: &str| json!({"item":{"type":"commandExecution","command":cmd,"commandActions":[{"type":"read","path":p}]}});
+        let check = |request: Value, direct| -> Result<()> {
+            let Operation::Read(paths) = parse(request, direct)? else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(paths, [path]);
+            recheck_read_paths(&paths, &root)
+        };
+        for direct in [true, false] {
+            check(read(path), direct)?;
+            check(
+                json!({"toolCall":{"kind":"read","rawInput":{"path":path}}}),
+                direct,
+            )?;
+            check(
+                json!({"tool_name":"Read","input":{"file_path":path,"path":file}}),
+                direct,
+            )?;
+            for blocked in [
+                ".hexagon/hooks.json",
+                ".hexagon/v2/main.sqlite",
+                "~/.hexagon/skills/demo/SKILL.md",
+                ".hexagon/skills/../SKILL.md",
+                ".hexagon/skills/demo/README.md",
+                ".hexagon/skills/a.b/SKILL.md",
+            ] {
+                assert!(parse(read(blocked), direct).is_err(), "{blocked}");
+            }
+            for key in [
+                "file_path",
+                "path",
+                if direct { "file" } else { "Path" },
+                if direct { "directory" } else { "FilePath" },
+            ] {
+                check(json!({"tool_name":"Read","input":{(key):path}}), direct)?;
+                let other = if key == "file_path" {
+                    "path"
+                } else {
+                    "file_path"
+                };
+                for value in [json!("other.txt"), json!(".hexagon/hooks.json"), json!(42)] {
+                    assert!(
+                        parse(
+                            json!({"tool_name":"Read","input":{(other):path,(key):value}}),
+                            direct
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            assert!(
+                parse(
+                    json!({"tool_name":"Write","input":{"file_path":path,"content":"bad"}}),
+                    direct
+                )
+                .is_err()
+            );
+        }
+        for cmd in ["cat", "head", "tail", "wc", "nl"] {
+            check(codex(&format!("{cmd} {path}"), path), true)?;
+        }
+        for cmd in [
+            format!("cat {path} > out"),
+            format!("cat {path} | wc"),
+            format!("sh {path}"),
+            format!("cat -n {path}"),
+        ] {
+            assert!(parse(codex(&cmd, path), true).is_err(), "{cmd}");
+        }
+        let cmd = format!("cat {path}");
+        assert!(parse(codex(&cmd, "other.txt"), true).is_err());
+        assert!(parse(codex("cat ordinary", path), true).is_err());
+        for params in [
+            json!({"grantRoot":root.path()}),
+            json!({"approvalId":"sub","command":"cat ordinary","commandActions":[{"type":"read","path":path}]}),
+            json!({"cwd":".hexagon"}),
+            json!({"commandActions":[{"type":"read","path":"other.txt"}]}),
+        ] {
+            let mut request = codex(&cmd, path);
+            request["request"] = json!({"params":params});
+            assert!(parse(request, true).is_err());
+        }
+        for request in [
+            json!({"tool_name":"Bash","input":{"command":"pwd","cmd":format!("sh {path}")}}),
+            json!({"toolCall":{"kind":"execute","rawInput":{"command":cmd}}}),
+            json!({"toolCall":{"kind":"edit","rawInput":{"path":path,"content":"bad"}}}),
+            json!({"item":{"type":"fileChange","changes":[{"path":path,"kind":{"type":"add"}}]}}),
+        ] {
+            assert!(parse(request, true).is_err());
+        }
+        assert!(recheck_direct_paths(&[path.into()], &root).is_err());
         assert!(
-            read(json!({"tool_name":"Write","input":{"file_path":path,"content":"bad"}})).is_err()
+            recheck_direct_command(&format!("cat >{path} <<'EOF'\na\nEOF"), None, &root).is_err()
         );
         assert!(recheck_direct_command(&format!("echo x > {path}"), None, &root).is_err());
         assert!(tools::fs_tools::read_file_at_root(&root, &json!({"rel_path":path}), &[]).is_ok());
-        std::fs::hard_link(root.path().join(path), root.path().join("other"))?;
+        std::fs::write(root.path().join(".hexignore"), "skills/")?;
+        assert!(parse(read(path), true).is_err());
+        assert!(recheck_read_paths(&[path.into()], &root).is_err());
+        std::fs::remove_file(root.path().join(".hexignore"))?;
+        std::fs::hard_link(&file, root.path().join("other"))?;
+        assert!(parse(read(path), true).is_err());
         assert!(validate_read_path(path, &root, false).is_err());
+        std::fs::remove_file(&file)?;
+        std::os::unix::fs::symlink("/private/tmp", &file)?;
+        assert!(parse(read(path), true).is_err());
+        assert!(recheck_read_paths(&[path.into()], &root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inv_df1_04_batch_approval_summary_lists_multiple_paths() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let changes = json!([{"path":"old.rs","kind":{"type":"update","move_path":"new.rs"}},
+            {"path":"public/页面.js","kind":{"type":"add"}},{"path":"new.rs","kind":{"type":"delete"}}]);
+        let req = json!({"item":{"type":"fileChange","changes":changes}});
+        let Operation::DirectWrite(paths, summary, true) =
+            Operation::parse(&req, &root, &Red::new(), true, true)?
+        else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(paths, ["old.rs", "new.rs", "public/页面.js"]);
+        assert_eq!(summary, "old.rs, new.rs, public/页面.js");
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_read_aliases_and_hidden_writes_are_denied() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let parse = |req: Value, direct| Operation::parse(&req, &root, &Red::new(), direct, true);
+        assert!(
+            parse(
+                json!({"tool_name":"Read","input":{"path":"one","FilePath":"two"}}),
+                false
+            )
+            .is_err()
+        );
+        for direct in [true, false] {
+            let req = json!({"tool_name":"Write","input":{"file_path":"safe.txt","path":".hexagon/hooks.json","content":"bad"}});
+            assert!(parse(req, direct).is_err());
+        }
+        let req = json!({"item":{"type":"commandExecution","command":"cat first.txt second.txt","commandActions":[{"type":"read","path":"third.txt"}]}});
+        let Operation::Read(paths) = parse(req, true)? else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(paths, ["first.txt", "second.txt", "third.txt"]);
         Ok(())
     }
 
@@ -950,7 +1130,7 @@ mod d84_tests {
             let denied = format!("{prefix}/{bad}/{name}.rs");
             let mut request = json!({"toolCall":{"kind":kind,"rawInput":{(key):ok},"locations":[{"path":ok}]}});
             let parse = |v:&Value| Operation::parse(v,&root,&Red::new(),direct,false);
-            prop_assert!(matches!(parse(&request),Ok(Operation::Read)));
+            prop_assert!(matches!(parse(&request),Ok(Operation::Read(_))));
             if in_location {
                 request["toolCall"]["locations"] = json!([{"path":ok},{"path":denied}]);
             } else {

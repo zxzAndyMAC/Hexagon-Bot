@@ -37,6 +37,22 @@ fn validate_optional_turn_id(raw: &str) -> Result<TurnId> {
 
 pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
+    let mut c = c;
+    let grant = match &mut c {
+        C::UpdateGroupTask {
+            force_reason: Some(_),
+            host_approval_receipt_id,
+            ..
+        } => {
+            k.authorize(s, s.subject(), Op::Write)?;
+            Some(k.take_grant(s, &host_approval_receipt_id.take().ok_or(Error::Denied)?)?)
+        }
+        C::UpdateGroupTask {
+            host_approval_receipt_id: Some(_),
+            ..
+        } => return Err(Error::Denied),
+        _ => None,
+    };
     let shield = match &c {
         C::CreateGroupTask {
             session_id: Some(sid),
@@ -60,7 +76,12 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
         }
         _ => PrivacyShield::absent(),
     };
-    let ack = k.store.db.write(move |db| apply(db, c, &shield))?;
+    let ack = k.store.db.write(move |db| {
+        if let Some(proof) = grant {
+            proof.consume(db, &c)?;
+        }
+        apply(db, c, &shield)
+    })?;
     k.changes.notify();
     Ok(ack)
 }
@@ -118,6 +139,9 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                 active_tool_summary: None,
                 started_at_ms: None,
             };
+            if status.is_closed() {
+                guard(db, &task, core_tasks::CloseActor::Human, None)?;
+            }
             db.execute(
                 "INSERT INTO group_tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
@@ -163,14 +187,29 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             linked_turn_id,
             linked_rel_paths,
             force_reason,
+            ..
         } => {
-            if force_reason.is_some() {
-                return Err(Error::Rpc(ErrorCode::Unsupported));
-            }
             let mut task = load_task(db, &task_id)?;
+            let closing = status.is_some_and(GroupTaskStatus::is_closed);
+            let reason = force_reason.as_deref().map(str::trim);
+            if let Some(reason) = reason {
+                if !closing
+                    || task.status.is_closed()
+                    || reason.is_empty()
+                    || reason.len() > MAX_GROUP_TASK_FORCE_REASON_BYTES
+                {
+                    return Err(Error::Denied);
+                }
+                core_tasks::validate_comment_body(reason, &redactor).map_err(map_err)?;
+            }
             let next_rev = core_tasks::check_optimistic_rev(task.rev.get(), expected_rev.get())
                 .map_err(map_err)?;
             let group = Group::get(db, &task.group_id)?;
+            if closing {
+                guard(db, &task, core_tasks::CloseActor::Human, reason)?;
+            }
+            let previous = task.linked_turn_id.clone();
+            let owner = task.owner_bot_id.clone();
             if let Some(next_status) = status {
                 let counts = group_counts(db, &task.group_id)?;
                 core_tasks::check_transition(
@@ -212,12 +251,24 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                 core_tasks::validate_linked_rel_paths(&paths, shield).map_err(map_err)?;
                 task.linked_rel_paths = paths;
             }
+            if task.status.is_closed() && previous != task.linked_turn_id {
+                guard(db, &task, core_tasks::CloseActor::Human, reason)?;
+            }
+            if closing || previous != task.linked_turn_id || owner != task.owner_bot_id {
+                withdraw_task(db, &task.task_id)?;
+            }
+            let audit = reason.map(|r| format!("Forced close — {r}"));
+            let comment = if let Some(body) = audit {
+                Some(append_comment(db, &mut task, body, None)?)
+            } else {
+                None
+            };
             task.rev = safe(next_rev)?;
             task.updated_at_ms =
                 now()?.max(task.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
             let updated = db.execute(
                 "UPDATE group_tasks SET title=?, done_means=?, status=?, priority=?,
-                 owner_bot_id=?, linked_turn_id=?, linked_rel_paths_json=?, rev=?, updated_at_ms=?
+                 owner_bot_id=?, linked_turn_id=?, linked_rel_paths_json=?, comment_count=?, rev=?, updated_at_ms=?
                  WHERE task_id=? AND rev=?",
                 params![
                     &task.title,
@@ -227,6 +278,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                     task.owner_bot_id.as_ref().map(|v| v.as_str()),
                     task.linked_turn_id.as_ref().map(|v| v.as_str()),
                     json(&task.linked_rel_paths)?,
+                    task.comment_count,
                     task.rev.get() as i64,
                     task.updated_at_ms.get() as i64,
                     task.task_id.as_str(),
@@ -242,7 +294,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
                     group_id: task.group_id.clone(),
                     session_id: task.session_id.clone(),
                     task: Some(task.clone()),
-                    comment: None,
+                    comment,
                     updated_at_ms: task.updated_at_ms,
                 },
             )?;
@@ -254,45 +306,10 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             reply_to_comment_id,
         } => {
             let mut task = load_task(db, &task_id)?;
-            core_tasks::check_comment_quota(task.comment_count as usize).map_err(map_err)?;
-            core_tasks::validate_comment_body(&body, &redactor).map_err(map_err)?;
-            if let Some(reply_id) = &reply_to_comment_id {
-                let exists: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM group_task_comments WHERE comment_id=? AND task_id=?)",
-                    params![reply_id.as_str(), task_id.as_str()],
-                    |r| r.get(0),
-                )?;
-                if !exists {
-                    return Err(Error::Rpc(ErrorCode::NotFound));
-                }
-            }
-            let ts = now()?;
-            let comment = GroupTaskComment {
-                comment_id: GroupTaskCommentId::new(fresh()),
-                task_id: task.task_id.clone(),
-                author_kind: GroupTaskCommentAuthorKind::User,
-                author_bot_id: None,
-                author_display: "User".to_owned(),
-                body,
-                reply_to_comment_id,
-                created_at_ms: ts,
-            };
-            task.comment_count = task.comment_count.checked_add(1).ok_or(Error::Invalid)?;
+            let comment = append_comment(db, &mut task, body, reply_to_comment_id)?;
+            let ts = comment.created_at_ms;
             task.rev = task.rev.checked_add(1).ok_or(Error::Invalid)?;
             task.updated_at_ms = ts.max(task.updated_at_ms.checked_add(1).ok_or(Error::Invalid)?);
-            db.execute(
-                "INSERT INTO group_task_comments VALUES(?,?,?,?,?,?,?,?)",
-                params![
-                    comment.comment_id.as_str(),
-                    comment.task_id.as_str(),
-                    author_kind_str(comment.author_kind),
-                    Option::<&str>::None,
-                    &comment.author_display,
-                    &comment.body,
-                    comment.reply_to_comment_id.as_ref().map(|v| v.as_str()),
-                    comment.created_at_ms.get() as i64,
-                ],
-            )?;
             db.execute(
                 "UPDATE group_tasks SET comment_count=?, rev=?, updated_at_ms=? WHERE task_id=?",
                 params![
@@ -326,6 +343,7 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
             let task = load_task(db, &task_id)?;
             core_tasks::check_optimistic_rev(task.rev.get(), expected_rev.get())
                 .map_err(map_err)?;
+            withdraw_task(db, &task_id)?;
             let deleted = db.execute(
                 "DELETE FROM group_tasks WHERE task_id=? AND rev=?",
                 params![task_id.as_str(), expected_rev.get() as i64],
@@ -348,4 +366,50 @@ fn apply(db: &Connection, c: C, shield: &PrivacyShield) -> Result<A> {
         }
         _ => Err(Error::Invalid),
     }
+}
+
+fn append_comment(
+    db: &Connection,
+    task: &mut GroupTask,
+    body: String,
+    reply_to_comment_id: Option<GroupTaskCommentId>,
+) -> Result<GroupTaskComment> {
+    core_tasks::check_comment_quota(task.comment_count as usize).map_err(map_err)?;
+    core_tasks::validate_comment_body(&body, &SecretRedactor::new()).map_err(map_err)?;
+    if let Some(reply_id) = &reply_to_comment_id {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_task_comments WHERE comment_id=? AND task_id=?)",
+            params![reply_id.as_str(), task.task_id.as_str()],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(Error::Rpc(ErrorCode::NotFound));
+        }
+    }
+    let ts = now()?;
+    let comment = GroupTaskComment {
+        comment_id: GroupTaskCommentId::new(fresh()),
+        task_id: task.task_id.clone(),
+        author_kind: GroupTaskCommentAuthorKind::User,
+        author_bot_id: None,
+        author_display: "User".to_owned(),
+        body,
+        reply_to_comment_id,
+        created_at_ms: ts,
+    };
+    task.comment_count = task.comment_count.checked_add(1).ok_or(Error::Invalid)?;
+    db.execute(
+        "INSERT INTO group_task_comments VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            comment.comment_id.as_str(),
+            comment.task_id.as_str(),
+            author_kind_str(comment.author_kind),
+            Option::<&str>::None,
+            &comment.author_display,
+            &comment.body,
+            comment.reply_to_comment_id.as_ref().map(|v| v.as_str()),
+            comment.created_at_ms.get() as i64,
+        ],
+    )?;
+    Ok(comment)
 }

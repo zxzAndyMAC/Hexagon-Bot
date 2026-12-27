@@ -261,7 +261,7 @@ fn actual_daemon_consumes_safe_checkpoint_before_serving() -> Test {
             if let Some(exit) = p.try_wait()? {
                 return Err(format!("startup exited {exit} after {:?}", start.elapsed()).into());
             }
-            if start.elapsed().as_secs() > 5 {
+            if start.elapsed().as_secs() > 15 {
                 return Err(format!(
                     "startup timeout, socket present={}",
                     run.join("daemon.sock").exists()

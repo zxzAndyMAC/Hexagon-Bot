@@ -148,17 +148,16 @@ impl HookIndex {
         let shield = PrivacyShield::absent();
         if self.has_hooks()
             && (shield.evaluate(tool, false).is_blocked()
-                || path.is_some_and(|p| shield.evaluate(p, false).is_blocked()))
+                || path.is_some_and(|p| !GitignoreMatcher::valid_hook_path(&shield, tool, p)))
         {
             return Err(HookError::InvalidTarget);
         }
         Ok(self.hooks.iter().filter_map(move |hook| {
             (hook.spec.event == event
                 && !hook.tool.allows(&shield, tool, false)
-                && hook
-                    .path
-                    .as_ref()
-                    .is_none_or(|pattern| path.is_some_and(|p| !pattern.allows(&shield, p, false))))
+                && hook.path.as_ref().is_none_or(|pattern| {
+                    path.is_some_and(|p| pattern.matches_hook_path(&shield, tool, p))
+                }))
             .then_some(&hook.spec)
         }))
     }

@@ -6,8 +6,11 @@
 use super::{
     shadow_diff::{ParsedFileDiff, parse_unified_diff},
     shadow_git::{SUBJECT_PREFIX, ShadowGit, turn_ref_name},
-    shadow_io::{dir_size_bytes, ensure_private_dir, open_dir_nofollow},
-    shadow_rollback::execute_setaside_rollback,
+    shadow_io::{
+        dir_size_bytes, ensure_private_dir, load_workspace_shield, open_dir_nofollow,
+        stream_vetted_files,
+    },
+    shadow_rollback::{RollbackOp, execute_setaside_rollback},
 };
 use crate::{Error, Result};
 use hex_protocol::ErrorCode;
@@ -130,8 +133,12 @@ impl ShadowCheckpointStore {
 
     /// Captures the pre-turn workspace tree, zero-copy reusing `refs/hex/latest` when unchanged.
     pub fn capture_pre_turn(&self) -> Result<ShadowPreTurnCapture> {
-        let (tree_oid, skipped_paths) = self.capture_tree()?;
-        if let Some((latest_commit, latest_tree)) = self.latest_commit_and_tree()?
+        let latest = self.latest_commit_and_tree()?;
+        let (tree_oid, skipped_paths) = self.git.capture_workspace_tree(
+            latest.as_ref().map(|(_, tree)| tree.clone()),
+            MAX_SHADOW_FILE_BYTES,
+        )?;
+        if let Some((latest_commit, latest_tree)) = latest
             && latest_tree == tree_oid
         {
             return Ok(ShadowPreTurnCapture {
@@ -163,8 +170,27 @@ impl ShadowCheckpointStore {
         pre: &ShadowPreTurnCapture,
     ) -> Result<ShadowPostTurnCapture> {
         let ref_name = turn_ref_name(turn_id)?;
-        let (tree_oid, skipped_paths) = self.capture_tree()?;
-        if tree_oid == pre.tree_oid {
+        let (latest, tree) = self.latest_commit_and_tree()?.ok_or(Error::Stale)?;
+        let entries = self.git.list_turn_ref_entries()?;
+        let previous = entries
+            .iter()
+            .any(|(_, name)| name == &ref_name)
+            .then(|| self.git.rev_parse_required(&ref_name))
+            .transpose()?;
+        // A standalone patch tool can report several times against one original pre-image.
+        if latest != pre.commit_oid {
+            if previous.as_ref() != Some(&latest)
+                || self.git.rev_parse_required(&format!("{latest}^1"))? != pre.commit_oid
+            {
+                return Err(Error::Stale);
+            }
+        } else if tree != pre.tree_oid {
+            return Err(Error::Stale);
+        }
+        let (tree_oid, skipped_paths) = self
+            .git
+            .capture_workspace_tree(Some(tree), MAX_SHADOW_FILE_BYTES)?;
+        if tree_oid == pre.tree_oid && latest == pre.commit_oid {
             return Ok(ShadowPostTurnCapture {
                 changed: false,
                 turn_commit_oid: None,
@@ -173,22 +199,54 @@ impl ShadowCheckpointStore {
             });
         }
         let idx = self.git.default_index();
-        let seq = self.next_turn_seq()?;
+        let seq = entries
+            .iter()
+            .map(|(seq, _)| *seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let subject = format!("{SUBJECT_PREFIX}{seq:020}:{turn_id}");
+        // Replay the inverse of the previous segment on this segment's starting
+        // tree. Intervening writes are now on both sides, never owned by the turn.
+        let mut base = pre.commit_oid.clone();
+        if let Some(previous) = previous.as_ref().filter(|_| latest == pre.commit_oid) {
+            let parent = self.git.rev_parse_required(&format!("{previous}^1"))?;
+            let index = super::shadow_git::TempIndex::new(&self.git.git_dir);
+            self.git.run(
+                &index.0,
+                &[
+                    "read-tree",
+                    "-i",
+                    "-m",
+                    "--aggressive",
+                    previous,
+                    &parent,
+                    &pre.commit_oid,
+                ],
+            )?;
+            // write-tree fails closed if a later writer touched an owned path.
+            let combined = self.git.run(&index.0, &["write-tree"])?;
+            base = self
+                .git
+                .run(&idx, &["commit-tree", &combined, "-m", "hex:pre-turn"])?;
+        }
         let post_oid = self.git.run(
             &idx,
-            &[
-                "commit-tree",
-                &tree_oid,
-                "-p",
-                &pre.commit_oid,
-                "-m",
-                &subject,
-            ],
+            &["commit-tree", &tree_oid, "-p", &base, "-m", &subject],
         )?;
-        self.git.run(&idx, &["update-ref", &ref_name, &post_oid])?;
-        self.git.run(&idx, &["update-ref", LATEST_REF, &post_oid])?;
-        self.prune_excess_turn_refs()?;
+        // Check both old tips and publish together. Only validated refs and Git OIDs enter stdin.
+        let update = match previous {
+            Some(old) => format!("update {ref_name} {post_oid} {old}"),
+            None => format!("create {ref_name} {post_oid}"),
+        };
+        self.git.run_stdin(
+            &idx,
+            &["update-ref", "--stdin"],
+            format!("{update}\nupdate {LATEST_REF} {post_oid} {latest}\n").as_bytes(),
+        )?;
+        if entries.len() >= self.max_turn_refs {
+            self.prune_excess_turn_refs()?;
+        }
         Ok(ShadowPostTurnCapture {
             changed: true,
             turn_commit_oid: Some(post_oid),
@@ -281,6 +339,29 @@ impl ShadowCheckpointStore {
         if ops.is_empty() {
             return Err(Error::Rpc(ErrorCode::NotFound));
         }
+        // A writer may have replaced a touched file while the wizard released the lease.
+        let paths = ops
+            .iter()
+            .map(|op| match op {
+                RollbackOp::RemoveCreated { rel_path }
+                | RollbackOp::RestoreFile { rel_path, .. } => rel_path.as_str(),
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let post = self.git.read_tree_map(&post_oid)?;
+        let root = open_dir_nofollow(&self.git.workspace_root)?;
+        let (shield, _) = load_workspace_shield(&root)?;
+        let mut live = std::collections::BTreeMap::new();
+        let skipped = stream_vetted_files(&root, &shield, MAX_SHADOW_FILE_BYTES, |file| {
+            if paths.contains(file.rel_path) {
+                live.insert(file.rel_path.to_owned(), (file.executable, file.blob_oid));
+            }
+            Ok(())
+        })?;
+        if paths.iter().any(|p| post.get(*p) != live.get(*p))
+            || skipped.iter().any(|p| paths.contains(p.as_str()))
+        {
+            return Err(Error::Denied);
+        }
         let reverted = execute_setaside_rollback(
             &self.git.workspace_root,
             &ops,
@@ -309,12 +390,6 @@ impl ShadowCheckpointStore {
         Ok(true)
     }
 
-    fn capture_tree(&self) -> Result<(String, Vec<String>)> {
-        let latest_tree = self.latest_commit_and_tree()?.map(|(_, tree)| tree);
-        self.git
-            .capture_workspace_tree(latest_tree, MAX_SHADOW_FILE_BYTES)
-    }
-
     fn latest_commit_and_tree(&self) -> Result<Option<(String, String)>> {
         let Some(commit) = self.git.rev_parse_optional(LATEST_REF)? else {
             return Ok(None);
@@ -327,17 +402,6 @@ impl ShadowCheckpointStore {
         let post_oid = self.git.rev_parse_required(&turn_ref_name(turn_id)?)?;
         let pre_oid = self.git.rev_parse_required(&format!("{post_oid}^1"))?;
         Ok((pre_oid, post_oid))
-    }
-
-    fn next_turn_seq(&self) -> Result<u64> {
-        Ok(self
-            .git
-            .list_turn_ref_entries()?
-            .into_iter()
-            .map(|(seq, _)| seq)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1))
     }
 
     fn prune_excess_turn_refs(&self) -> Result<()> {
@@ -353,4 +417,24 @@ impl ShadowCheckpointStore {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn intervening_overlapping_writer_cannot_be_attributed_to_resumed_turn() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let repo = tempfile::tempdir()?;
+    let root = repo.path().canonicalize()?;
+    let id = uuid::Uuid::now_v7().to_string();
+    let store = ShadowCheckpointStore::open(home.path(), &root)?;
+    let first = store.capture_pre_turn()?;
+    std::fs::write(root.join("one"), "original")?;
+    store.capture_post_turn(&id, &first)?;
+    std::fs::write(root.join("one"), "outside change")?;
+    let second = store.capture_pre_turn()?;
+    std::fs::write(root.join("two"), "mine")?;
+    assert!(store.capture_post_turn(&id, &second).is_err());
+    assert!(store.revert_turn_checkpoint(&id).is_err());
+    assert_eq!(std::fs::read_to_string(root.join("one"))?, "outside change");
+    Ok(())
 }

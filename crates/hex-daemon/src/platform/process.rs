@@ -79,9 +79,14 @@ pub struct RunRef {
 }
 impl RunRef {
     pub(crate) fn launch(command: &mut Command, may_detach: bool) -> Result<Self> {
-        let mut child = command.process_group(0).spawn()?;
+        Self::adopt(command.process_group(0).spawn()?, may_detach)
+    }
+    fn adopt(mut child: Child, may_detach: bool) -> Result<Self> {
         let group = Pid::from_raw(child.id() as i32);
-        if group.as_raw() <= 1 || getpgid(Some(group)) != Ok(group) {
+        // process_group(0) succeeded before spawn returned. Darwin may hide the
+        // exited leader before our first observation. Keep exclusive wait ownership.
+        let observed = getpgid(Some(group));
+        if group.as_raw() <= 1 || !(observed == Ok(group) || observed == Err(Errno::ESRCH)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(Error::Denied);
@@ -415,4 +420,25 @@ impl RunRef {
             auth: super::Auth::Unknown,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pre_observation_exit_preserves_wait_status() -> Result<()> {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 2"])
+        .process_group(0)
+        .spawn()?;
+    let group = Pid::from_raw(child.id() as i32);
+    let until = Instant::now() + Duration::from_secs(2);
+    while getpgid(Some(group)) != Err(Errno::ESRCH) {
+        if Instant::now() >= until {
+            let _ = child.wait();
+            return Err(Error::Stopped);
+        }
+        thread::yield_now();
+    }
+    let mut run = RunRef::adopt(child, false)?;
+    assert_eq!(run.stop().leader_exit.and_then(|s| s.code()), Some(2));
+    Ok(())
 }

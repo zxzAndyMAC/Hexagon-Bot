@@ -104,6 +104,10 @@ pub trait NativeHost: Sync {
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
     fn set_unresolved_direct_effects(&self, _unresolved: bool) {}
     fn on_direct_effect_settled(&self, _effect_key: &str) {}
+    /// A correlated terminal tool result. Permission and turn completion are not results.
+    fn on_tool_result(&self, _key: &str, _failed: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub use super::process::{
@@ -171,10 +175,6 @@ impl<'a, H: NativeHost> Run<'a, H> {
     }
     pub fn guard(&self) -> &SecretRedactor {
         self.lease.host.redactor()
-    }
-
-    pub async fn permit(&mut self, id: &Value, request: &Value, floor: Risk) -> Result<bool> {
-        Ok(self.permit_with_risk(id, request, floor).await?.is_some())
     }
 
     pub(super) async fn permit_with_risk(

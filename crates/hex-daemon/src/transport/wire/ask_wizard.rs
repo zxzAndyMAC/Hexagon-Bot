@@ -1,21 +1,21 @@
-//! P1-5 In-turn multi-question `ask_wizards` + `question_bubbles` tables,
-//! `AskQuestionDispatcher` zero-overlap trait seam, and Stage 1 stubs.
-
-use crate::store::Store;
-use crate::transport::{Kernel, Session};
-use crate::{Error, Result};
-use hex_protocol::{
-    BotId, CommandRequest as C, CommandResponse as A, ErrorCode, QueryRequest as Q,
-    QueryResponse as R, SessionId, WorkspaceScopeId,
-};
-use rusqlite::Connection;
+//! Shared DirectLlm and ADE wizard dispatch. Only IDs and wake signals cross the wait boundary.
+use super::*;
+use rusqlite::params;
 use serde_json::Value;
-use std::fmt;
-use std::sync::{Arc, OnceLock, RwLock, atomic::AtomicBool};
-
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
 /// Request payload dispatched when an agent calls the in-turn `ask_question` tool via ADE MCP.
 #[derive(Clone)]
 pub struct AskQuestionRequest {
+    pub(crate) binding: Option<ade::Binding>,
     pub store: Store,
     pub revoked: Arc<AtomicBool>,
     pub session_id: SessionId,
@@ -47,24 +47,21 @@ pub trait AskQuestionDispatcher: Send + Sync {
     ) -> std::result::Result<String, (i32, String)>;
 }
 
-struct NoopAskQuestionDispatcher;
-
-impl AskQuestionDispatcher for NoopAskQuestionDispatcher {
+struct Dispatcher;
+impl AskQuestionDispatcher for Dispatcher {
     fn is_enabled(&self) -> bool {
-        false
+        true
     }
-
     fn dispatch_ask_question(
         &self,
-        _req: &AskQuestionRequest,
+        req: &AskQuestionRequest,
     ) -> std::result::Result<String, (i32, String)> {
-        Err((-32601, "ask_question dispatcher not enabled in Stage 1".into()))
+        ade::dispatch(req).map_err(|_| (-32003, "Question unavailable".into()))
     }
 }
-
 fn dispatcher_registry() -> &'static RwLock<Arc<dyn AskQuestionDispatcher>> {
     static REGISTRY: OnceLock<RwLock<Arc<dyn AskQuestionDispatcher>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Arc::new(NoopAskQuestionDispatcher)))
+    REGISTRY.get_or_init(|| RwLock::new(Arc::new(Dispatcher)))
 }
 
 /// Returns the currently registered global [`AskQuestionDispatcher`].
@@ -92,38 +89,12 @@ pub fn append_ade_tool_if_enabled(tools: &mut Vec<Value>) {
         tools.push(serde_json::json!({
             "name": TOOL_ASK_QUESTION,
             "description": "Ask the user 1-4 structured questions in-turn",
-            "inputSchema": { "type": "object" }
+            "inputSchema": turns::live::tools::schema::question_schema()
         }));
     }
 }
 
-/// Attempts to dispatch `ask_question` through the global [`AskQuestionDispatcher`].
-pub fn try_dispatch_ade_ask(
-    store: &Store,
-    revoked: &Arc<AtomicBool>,
-    session_id: &SessionId,
-    workspace_scope_id: &WorkspaceScopeId,
-    bot_id: Option<&BotId>,
-    tool_name: &str,
-    args: &Value,
-) -> Option<std::result::Result<String, (i32, String)>> {
-    if tool_name != TOOL_ASK_QUESTION {
-        return None;
-    }
-    let disp = global_ask_dispatcher();
-    if !disp.is_enabled() {
-        return None;
-    }
-    Some(disp.dispatch_ask_question(&AskQuestionRequest {
-        store: store.clone(),
-        revoked: Arc::clone(revoked),
-        session_id: session_id.clone(),
-        workspace_scope_id: (!workspace_scope_id.as_str().is_empty())
-            .then(|| workspace_scope_id.clone()),
-        bot_id: bot_id.cloned(),
-        arguments: args.clone(),
-    }))
-}
+pub(crate) mod ade;
 
 pub(super) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -164,27 +135,177 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS question_bubbles_parent_idx
             ON question_bubbles(parent_session_id, state, updated_at_ms DESC);",
     )?;
-    Ok(())
+    if !db
+        .prepare("SELECT 1 FROM pragma_table_info('ask_wizards') WHERE name='generation'")?
+        .exists([])?
+    {
+        db.execute_batch(
+            "ALTER TABLE ask_wizards ADD COLUMN generation TEXT;
+        ALTER TABLE ask_wizards ADD COLUMN workspace_scope_id TEXT;",
+        )?;
+    }
+    Wizard::recover(db)
+}
+
+pub(super) struct Wizard;
+impl Wizard {
+    pub(super) fn visible(db: &Connection, id: &UuidV7) -> Result<Option<AskWizardView>> {
+        match Self::get(db, id) {
+            Err(Error::Denied | Error::Stale | Error::Rpc(ErrorCode::NotFound)) => Ok(None),
+            result => result,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Input {
+    pub questions: Vec<AskWizardQuestion>,
+    pub timeout_ms: Option<u64>,
+    pub wizard_id: Option<UuidV7>,
+    pub child_task_id: Option<GroupTaskId>,
+    pub kind: Option<QuestionBubbleKind>,
+}
+
+static WAITERS: Mutex<BTreeMap<UuidV7, mpsc::SyncSender<()>>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn wake(id: &UuidV7) {
+    if let Ok(map) = WAITERS.lock()
+        && let Some(tx) = map.get(id)
+    {
+        let _ = tx.try_send(());
+    }
+}
+
+struct Wait(UuidV7);
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Ok(mut map) = WAITERS.lock() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+pub(in crate::transport::wire) fn run(
+    req: &AskQuestionRequest,
+    turn: Option<TurnId>,
+    cancel: impl Fn() -> bool,
+    notify: impl Fn(),
+) -> Result<String> {
+    if cancel() {
+        return Err(Error::Stale);
+    }
+    valid(turns::live::tools::schema::valid_question(&req.arguments))?;
+    let args: Input = serde_json::from_value(req.arguments.clone()).map_err(|_| Error::Invalid)?;
+    let (sid, scope, bot) = (
+        req.session_id.clone(),
+        req.workspace_scope_id.clone(),
+        req.bot_id.clone(),
+    );
+    let store = &req.store;
+    let (wizard, created) = store.db.write({
+        let binding = req.binding.clone();
+        move |db| {
+            if let Some(bound) = binding {
+                bound.check(db)?;
+            }
+            Wizard::open(db, sid, scope, bot, turn, args)
+        }
+    })?;
+    let id = wizard.wizard_id.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    {
+        let mut map = WAITERS.lock().map_err(|_| Error::Stopped)?;
+        require(!map.contains_key(&id))?;
+        map.insert(id.clone(), tx);
+    }
+    let _wait = Wait(id.clone());
+    if created {
+        let key = id.clone();
+        store.db.write(move |db| Wizard::publish(db, &key))?;
+        notify();
+    }
+    loop {
+        let stop = cancel();
+        let key = id.clone();
+        let (reply, terminal) = store.db.write(move |db| Wizard::poll(db, &key, stop))?;
+        if terminal {
+            notify();
+        }
+        if let Some(text) = reply {
+            return Ok(text);
+        }
+        if stop {
+            return Err(Error::Stale);
+        }
+        // Cancellation and ADE revocation have no sender. Never park with a connection.
+        loop {
+            if rx.recv_timeout(Duration::from_millis(50)).is_ok()
+                || cancel()
+                || (!terminal && now()? >= wizard.expires_at_ms)
+            {
+                break;
+            }
+        }
+    }
 }
 
 pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
     k.gate.application(s)?;
-    match q {
-        Q::GetAskWizard { .. } | Q::ListAskWizards { .. } | Q::ListQuestionBubbles { .. } => {
-            Err(Error::Rpc(ErrorCode::Unsupported))
+    k.store.db.call(move |db| match q {
+        Q::GetAskWizard { wizard_id } => Ok(R::AskWizardDetail {
+            wizard: Wizard::get(db, &wizard_id)?.map(Box::new),
+        }),
+        Q::ListAskWizards {
+            session_id,
+            include_terminal,
+        } => {
+            let mut stmt = db.prepare(
+                "SELECT wizard_id FROM ask_wizards WHERE session_id=?
+                 AND (? OR state IN ('pending','drafted'))
+                 ORDER BY state IN ('pending','drafted') DESC,state='expired_to_needs_you' DESC,updated_at_ms DESC,rowid DESC",
+            )?;
+            let mut remaining=MAX_FRAME-1024;
+            let mut wizards = Vec::new();
+            for id in stmt.query_map(params![session_id.as_str(), include_terminal], |r| {
+                r.get::<_, String>(0)
+            })? {
+                if let Some(w)=Wizard::visible(db,&id?.into())? {
+                    let Some(left)=remaining.checked_sub(json(&w)?.len()+1) else {break};
+                    remaining=left;
+                    wizards.push(w);
+                }
+            }
+            Ok(R::AskWizardList {
+                session_id,
+                wizards,
+            })
         }
+        Q::ListQuestionBubbles {
+            parent_session_id,
+            include_resolved,
+        } => group_tasks::bubbles(db, parent_session_id, include_resolved),
         _ => Err(Error::Invalid),
-    }
+    })
 }
 
 pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
     k.gate.application(s)?;
-    match c {
-        C::SaveAskWizardDraft { .. }
-        | C::SubmitAskWizard { .. }
-        | C::CancelAskWizard { .. }
-        | C::AnswerQuestionBubble { .. }
-        | C::DismissQuestionBubble { .. } => Err(Error::Rpc(ErrorCode::Unsupported)),
-        _ => Err(Error::Invalid),
+    k.authorize(s, s.subject(), Op::Write)?;
+    let (ack, changed) = k.store.db.write(move |db| match c {
+        C::AnswerQuestionBubble { .. } | C::DismissQuestionBubble { .. } => {
+            Ok((group_tasks::answer(db, c, None)?, true))
+        }
+        _ => Wizard::update(db, c),
+    })?;
+    if !changed {
+        return Ok(ack);
     }
+    match &ack {
+        A::AskWizardUpdated { wizard } if wizard.state.is_terminal() => wake(&wizard.wizard_id),
+        A::QuestionBubbleUpdated { bubble } => wake(&bubble.bubble_id),
+        _ => {}
+    }
+    k.changes.notify();
+    Ok(ack)
 }

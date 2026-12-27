@@ -24,11 +24,90 @@ pub const TOOL_RUN_SHELL: &str = "run_shell";
 pub const TOOL_HEX_SESSION_ROTATE: &str = "hex_session_rotate";
 pub const TOOL_HEX_SESSION_POLICY_SET: &str = "hex_session_policy_set";
 
-pub fn is_session_control_tool(name: &str) -> bool {
-    matches!(name, TOOL_HEX_SESSION_ROTATE | TOOL_HEX_SESSION_POLICY_SET)
+use crate::transport::wire::ask_wizard::TOOL_ASK_QUESTION;
+pub const LIST_BUBBLES: &str = "list_question_bubbles";
+pub const ANSWER_BUBBLE: &str = "answer_question_bubble";
+
+fn context_refs() -> Value {
+    json!({"type":"array","items":{"type":"object","required":["rel_path"],"additionalProperties":false,
+        "properties":{"rel_path":{"type":"string"},"line_start":{"type":"integer"},"line_end":{"type":"integer"},"label":{"type":"string"}}}})
 }
 
-/// Returns the 2 non-workspace session-control tools (`item:692`, §1.4 Channel B).
+pub fn question_schema() -> Value {
+    json!({
+        "type":"object","additionalProperties":false,"required":["questions"],
+        "description":"Ask 1–4 questions in this turn. Give 2–4 options per question. Use a wizard_id only to resume a previous wizard.",
+        "properties":{
+            "wizard_id":{"type":"string"},"timeout_ms":{"type":"integer"},
+            "child_task_id":{"type":"string"},
+            "kind":{"type":"string","enum":["factual_clarification","product_or_risk_decision"]},
+            "questions":{"type":"array","items":{
+                "type":"object","additionalProperties":false,
+                "required":["question_id","header","prompt","options"],
+                "properties":{
+                    "question_id":{"type":"string"},"header":{"type":"string"},"prompt":{"type":"string"},
+                    "multi_select":{"type":"boolean"},"allow_custom_text":{"type":"boolean"},"context_refs":context_refs(),
+                    "options":{"type":"array","items":{
+                        "type":"object","additionalProperties":false,"required":["option_id","label"],
+                        "properties":{"option_id":{"type":"string"},"label":{"type":"string"},"description":{"type":"string"},"recommended":{"type":"boolean"}}
+                    }}
+                }
+            }}
+        }
+    })
+}
+
+pub(in crate::transport::wire) fn valid_question(input: &Value) -> bool {
+    matches_schema(&question_schema(), input)
+}
+
+pub fn is_session_control_tool(name: &str) -> bool {
+    matches!(
+        name,
+        TOOL_HEX_SESSION_ROTATE
+            | TOOL_HEX_SESSION_POLICY_SET
+            | TOOL_ASK_QUESTION
+            | ANSWER_BUBBLE
+            | LIST_BUBBLES
+    )
+}
+
+pub fn collaboration_tools(bound: bool) -> Vec<ToolDefinition> {
+    let mut schema = question_schema();
+    if !bound {
+        // Compact provider hint. The host validates the full nested schema before Pre.
+        schema["description"] = json!("Ask 1-4 questions. wizard_id resumes.");
+        schema["properties"]["questions"]["items"] = json!({
+            "type":"object","required":["question_id","header","prompt","options"],
+            "description":"2-4 options [{option_id,label,description?,recommended?:bool}]. Optional multi_select:bool, allow_custom_text:bool, context_refs:[{rel_path,line_start?,line_end?,label?}]."
+        });
+    }
+    let mut tools = vec![ToolDefinition {
+        name: TOOL_ASK_QUESTION.into(),
+        schema,
+    }];
+    if bound {
+        tools.extend([
+        ToolDefinition {
+            name: LIST_BUBBLES.into(),
+            schema: json!({"type":"object","description":"List pending child questions for this parent workspace.","properties":{},"additionalProperties":false}),
+        },
+        ToolDefinition {
+            name: ANSWER_BUBBLE.into(),
+            schema: json!({
+                "type":"object","additionalProperties":false,
+                "description":"Answer a factual child question from this parent workspace with file evidence.",
+                "required":["bubble_id","bubble_epoch","answer_text","evidence_refs"],
+                "properties":{"bubble_id":{"type":"string"},"bubble_epoch":{"type":"integer"},
+                    "answer_text":{"type":"string"},"evidence_refs":context_refs()}
+            }),
+        },
+        ]);
+    }
+    tools
+}
+
+/// Tools shared by bound and unbound DirectLlm sessions.
 pub fn session_control_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -321,4 +400,46 @@ pub fn coding_tools() -> Vec<ToolDefinition> {
             }),
         },
     ]
+}
+
+// Hook replacements bypass hex-agent's private parser. Reject unsupported schema constraints.
+pub(in crate::transport::wire) fn matches_schema(schema: &Value, value: &Value) -> bool {
+    let Some(fields) = schema.as_object() else {
+        return false;
+    };
+    fields.iter().all(|(keyword, rule)| match keyword.as_str() {
+        "title" | "description" => rule.is_string(),
+        "enum" => rule.as_array().is_some_and(|a| a.contains(value)),
+        "const" => rule == value,
+        "type" => match rule.as_str() {
+            Some("object") => value.is_object(),
+            Some("array") => value.is_array(),
+            Some("integer") => value.is_i64() || value.is_u64(),
+            Some("number") => value.is_number(),
+            Some("boolean") => value.is_boolean(),
+            Some("string") => value.is_string(),
+            Some("null") => value.is_null(),
+            _ => false,
+        },
+        "required" => rule.as_array().is_some_and(|names| {
+            names
+                .iter()
+                .all(|k| k.as_str().is_some_and(|s| value.get(s).is_some()))
+        }),
+        "properties" => rule.as_object().is_some_and(|p| {
+            p.iter()
+                .all(|(k, s)| value.get(k).is_none_or(|v| matches_schema(s, v)))
+        }),
+        "additionalProperties" => {
+            rule == true
+                || (rule == false
+                    && value.as_object().is_some_and(|args| {
+                        args.keys().all(|k| schema["properties"].get(k).is_some())
+                    }))
+        }
+        "items" => value
+            .as_array()
+            .is_some_and(|a| a.iter().all(|v| matches_schema(rule, v))),
+        _ => false,
+    })
 }

@@ -77,11 +77,11 @@ impl<H: NativeHost> Run<'_, H> {
             Some("Read" | "Grep" | "Glob") => Some(Risk::ReadOnlyProbe),
             Some("Edit" | "Write") => Some(Risk::WorkspaceWrite),
             Some("Bash") => Some(Risk::CommandExec),
-            Some("mcp__ade__hex_session_rotate" | "mcp__ade__hex_session_policy_set")
-                if self.binding().ade.is_some() =>
-            {
-                Some(Risk::ReadOnlyProbe)
-            }
+            Some(
+                "mcp__ade__hex_session_rotate"
+                | "mcp__ade__hex_session_policy_set"
+                | "mcp__ade__ask_question",
+            ) if self.binding().ade.is_some() => Some(Risk::ReadOnlyProbe),
             Some(tool) if tool.starts_with("mcp__ade__") && self.binding().ade.is_some() => {
                 Some(Risk::ExternalSideEffect)
             }
@@ -94,7 +94,7 @@ impl<H: NativeHost> Run<'_, H> {
                 && self
                     .binding()
                     .may_mutate(floor, request["input"]["file_path"].as_str())
-                && self.permit(id, request, floor).await?
+                && self.permit_with_risk(id, request, floor).await?.is_some()
         } else {
             false
         };
@@ -154,6 +154,21 @@ impl<H: NativeHost> Run<'_, H> {
                             separate = true;
                         }
                         _ => {}
+                    }
+                }
+                Some("user")
+                    if event["session_id"] == self.id && event["parent_tool_use_id"].is_null() =>
+                {
+                    for result in event["message"]["content"].as_array().into_iter().flatten() {
+                        if result["type"] == "tool_result"
+                            && let Ok(key) = identifier(&result["tool_use_id"])
+                        {
+                            let failed = match result.get("is_error") {
+                                Some(v) => v.as_bool().ok_or(Denied)?,
+                                None => false,
+                            };
+                            self.host().on_tool_result(key, failed)?;
+                        }
                     }
                 }
                 Some("result") => {

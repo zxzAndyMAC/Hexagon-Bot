@@ -542,6 +542,16 @@ impl NativeHost for NativeRun {
             .store(unresolved, Ordering::Release);
     }
 
+    fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
+        let hook = self
+            .post_hooks
+            .lock()
+            .map_err(|_| Denied)?
+            .get_mut(key)
+            .and_then(Option::take);
+        self.post_hook(hook.as_ref(), failed).map_err(|_| Denied)
+    }
+
     fn on_direct_effect_settled(&self, effect_key: &str) {
         let popped = self
             .in_flight_receipts

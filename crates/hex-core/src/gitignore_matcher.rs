@@ -82,9 +82,22 @@ impl GitignoreMatcher {
 
     #[must_use]
     pub fn allows(&self, shield: &PrivacyShield, path: &str, is_dir: bool) -> bool {
-        if shield.evaluate(path, is_dir).is_blocked() {
-            return false;
+        shield.evaluate(path, is_dir).is_allowed() && self.allows_by_rules(path, is_dir)
+    }
+
+    pub(crate) fn valid_hook_path(shield: &PrivacyShield, tool: &str, path: &str) -> bool {
+        if tool == "native_read" {
+            shield.evaluate_skill_readable(path, false).is_allowed()
+        } else {
+            shield.evaluate(path, false).is_allowed()
         }
+    }
+
+    pub(crate) fn matches_hook_path(&self, shield: &PrivacyShield, tool: &str, path: &str) -> bool {
+        Self::valid_hook_path(shield, tool, path) && !self.allows_by_rules(path, false)
+    }
+
+    fn allows_by_rules(&self, path: &str, is_dir: bool) -> bool {
         let parts: Vec<Vec<char>> = path.split('/').map(|s| s.chars().collect()).collect();
         let mut ignored = vec![false; parts.len()];
         let mut matched = vec![false; parts.len() + 1];
@@ -195,4 +208,58 @@ fn matches_segment(pattern: &[Atom], text: &[char]) -> bool {
         }
     }
     pattern[p..].iter().all(|a| matches!(a, Atom::Star))
+}
+
+#[test]
+fn align_native_read_skill_hook_globs() -> Result<(), crate::user_hooks::HookError> {
+    use crate::user_hooks::{HookError, HookEvent, HookIndex, UserToolHookSpec};
+    let skill = ".hexagon/skills/demo/SKILL.md";
+    for event in [HookEvent::PreToolUse, HookEvent::PostToolUse] {
+        let spec = |id: &str, glob: &str| {
+            let mut spec = UserToolHookSpec::new(id, event, "hook");
+            spec.path_matcher_glob = Some(glob.into());
+            spec
+        };
+        let hooks = HookIndex::compile(vec![
+            spec("exact", skill),
+            spec("other", ".hexagon/skills/other/SKILL.md"),
+            spec("wild", ".hexagon/skills/*/SKILL.md"),
+        ])?;
+        let ids: Vec<_> = hooks
+            .matching(event, "native_read", Some(skill), 0)?
+            .map(|s| s.hook_id.as_str())
+            .collect();
+        assert_eq!(ids, ["exact", "wild"]);
+        for tool in ["native_write", "native_command", "read_file"] {
+            assert!(matches!(
+                hooks.matching(event, tool, Some(skill), 0),
+                Err(HookError::InvalidTarget)
+            ));
+        }
+        for path in [
+            ".hexagon/hooks.json",
+            ".hexagon/v2/data",
+            ".hexagon/skills/../SKILL.md",
+            "~/.hexagon/skills/demo/SKILL.md",
+            ".hexagon/skills/id_rsa/SKILL.md",
+        ] {
+            assert!(matches!(
+                hooks.matching(event, "native_read", Some(path), 0),
+                Err(HookError::InvalidTarget)
+            ));
+        }
+    }
+    let empty = GitignoreMatcher::parse("").map_err(|_| HookError::InvalidMatcher)?;
+    assert!(!empty.allows(&PrivacyShield::absent(), skill, false));
+    for shield in [
+        PrivacyShield::fail_closed("unsafe"),
+        PrivacyShield::from_hexignore("skills/").map_err(|_| HookError::InvalidMatcher)?,
+    ] {
+        assert!(!GitignoreMatcher::valid_hook_path(
+            &shield,
+            "native_read",
+            skill
+        ));
+    }
+    Ok(())
 }

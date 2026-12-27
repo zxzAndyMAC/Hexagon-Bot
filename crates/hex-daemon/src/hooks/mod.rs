@@ -1,13 +1,14 @@
 //! User-defined `PreToolUse` / `PostToolUse` hook evaluator seam (P1-4).
-//!
-//! Stage 1 defines the zero-cost `HookEvaluator` trait and global registration entry point
-//! so Stage 2 (`P1B-BACKEND-HOOKS-COLLAB`) can install the sandboxed runner without touching
-//! `lib.rs` or `mcp/ade_server.rs`.
 
-use crate::{Result, store::Store};
+pub(crate) mod registry;
+mod runner;
+use crate::{Error, Result, store::Store};
+use hex_agent::live::TurnCancel;
 use hex_core::SessionPermissionMode;
+use hex_core::user_hooks::{HookDecision, HookEvent, merge_pre_tool_verdict};
 use hex_protocol::{SessionId, WorkspaceScopeId};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, RwLock},
@@ -51,7 +52,8 @@ pub trait HookEvaluator: Send + Sync {
     fn has_hooks(&self) -> bool;
 
     /// Evaluates matching `PreToolUse` hooks in deterministic order.
-    fn evaluate_pre_tool(&self, store: &Store, req: &HookEvalRequest) -> Result<HookPreToolVerdict>;
+    fn evaluate_pre_tool(&self, store: &Store, req: &HookEvalRequest)
+    -> Result<HookPreToolVerdict>;
 
     /// Evaluates matching `PostToolUse` hooks after tool execution finishes.
     fn evaluate_post_tool(
@@ -61,60 +63,228 @@ pub trait HookEvaluator: Send + Sync {
         output_preview: &str,
         is_error: bool,
     ) -> Result<HookPostToolOutcome>;
-}
-
-struct NoopHookEvaluator;
-
-impl HookEvaluator for NoopHookEvaluator {
-    fn has_hooks(&self) -> bool {
-        false
-    }
-
-    fn evaluate_pre_tool(
+    fn pre(
         &self,
-        _store: &Store,
-        _req: &HookEvalRequest,
+        store: &Store,
+        req: &HookEvalRequest,
+        _cancel: &TurnCancel,
     ) -> Result<HookPreToolVerdict> {
-        Ok(HookPreToolVerdict::Allow)
+        self.evaluate_pre_tool(store, req)
     }
-
-    fn evaluate_post_tool(
+    fn post(
         &self,
-        _store: &Store,
-        _req: &HookEvalRequest,
-        _output_preview: &str,
-        _is_error: bool,
+        store: &Store,
+        req: &HookEvalRequest,
+        output: &str,
+        error: bool,
+        _cancel: &TurnCancel,
     ) -> Result<HookPostToolOutcome> {
-        Ok(HookPostToolOutcome::default())
+        self.evaluate_post_tool(store, req, output, error)
     }
 }
 
-fn registry() -> &'static RwLock<Arc<dyn HookEvaluator>> {
-    static REGISTRY: OnceLock<RwLock<Arc<dyn HookEvaluator>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(Arc::new(NoopHookEvaluator)))
+static HAS_HOOKS: AtomicBool = AtomicBool::new(false);
+static CUSTOM: OnceLock<RwLock<Arc<dyn HookEvaluator>>> = OnceLock::new();
+struct Evaluator;
+
+#[inline]
+pub(crate) fn enabled() -> bool {
+    HAS_HOOKS.load(Ordering::Relaxed)
 }
 
-/// Returns the currently registered global [`HookEvaluator`] (defaults to zero-cost no-op in Stage 1).
 #[must_use]
 pub fn global_evaluator() -> Arc<dyn HookEvaluator> {
-    match registry().read() {
-        Ok(guard) => Arc::clone(&guard),
-        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    static DEFAULT: OnceLock<Arc<dyn HookEvaluator>> = OnceLock::new();
+    if let Some(lock) = CUSTOM.get() {
+        return Arc::clone(&lock.read().unwrap_or_else(|e| e.into_inner()));
     }
+    Arc::clone(DEFAULT.get_or_init(|| Arc::new(Evaluator)))
 }
 
-/// Installs the production [`HookEvaluator`] implementation (used by Stage 2 `P1B-BACKEND-HOOKS-COLLAB`).
 pub fn register_global_evaluator(evaluator: Arc<dyn HookEvaluator>) {
-    match registry().write() {
-        Ok(mut guard) => *guard = evaluator,
-        Err(poisoned) => *poisoned.into_inner() = evaluator,
+    let lock = CUSTOM.get_or_init(|| RwLock::new(evaluator.clone()));
+    *lock.write().unwrap_or_else(|e| e.into_inner()) = evaluator;
+    HAS_HOOKS.store(true, Ordering::Relaxed);
+}
+
+impl HookEvalRequest {
+    pub(crate) fn tool_args<'a>(&self, input: &'a Value) -> &'a Value {
+        if self.tool_name == crate::mcp::exposure::MCP_INVOKE_NAME {
+            &input["arguments"]
+        } else {
+            input
+        }
+    }
+
+    pub(crate) fn set_input(&mut self, args: &Value) {
+        let tool_args = self.tool_args(args);
+        self.target_path = ["rel_path", "path", "rel_dir", "cwd_rel"]
+            .iter()
+            .find_map(|key| tool_args.get(*key)?.as_str())
+            .filter(|p| *p != ".")
+            .map(str::to_owned);
+        self.input_json = args.to_string();
     }
 }
 
-/// Fast-path `PreToolUse` evaluation seam invoked by `mcp/ade_server.rs`.
-/// Returns `Ok((args, None))` with zero allocations when no hooks are installed.
-/// When a hook returns `RewriteInput`, parses and returns the rewritten JSON object for
-/// caller re-validation (`is_object() && scope_ok`) before tool dispatch.
+fn evaluate(
+    store: &Store,
+    req: &HookEvalRequest,
+    post: Option<(&str, bool)>,
+    cancel: &TurnCancel,
+) -> Result<runner::Reply> {
+    use HookDecision::*;
+    let mut result = runner::Reply {
+        decision: Allow,
+        updated: None,
+        feedback: String::new(),
+        warning: false,
+    };
+    let indexes = registry::indexes(store, req)?;
+    if indexes.is_empty() {
+        return Ok(result);
+    }
+    if std::env::var_os("HEX_HOOK_DEPTH").is_some_and(|d| d != "0") {
+        return Err(Error::Denied);
+    }
+    let event = if post.is_some() {
+        HookEvent::PostToolUse
+    } else {
+        HookEvent::PreToolUse
+    };
+    let cwd = req.workspace_path.as_deref().unwrap_or(Path::new("/"));
+    let args: Value = serde_json::from_str(&req.input_json).map_err(|_| Error::Invalid)?;
+    let mut paths = vec![req.target_path.as_deref()];
+    let endpoints = if req.tool_name.starts_with("native_") && args.get("files").is_some() {
+        &args["files"]
+    } else {
+        &args
+    };
+    registry::paths(endpoints, &mut paths);
+    let red = hex_core::SecretRedactor::new();
+    red.inspect_workspace_source(&req.input_json)
+        .map_err(|_| Error::Denied)?;
+    let payload = serde_json::json!({
+        "tool_name":req.tool_name,"tool_input":args,
+        "session_id":req.session_id,
+        "hook_event_name":if post.is_some(){"PostToolUse"}else{"PreToolUse"},
+        "tool_response":post.map(|(text,_)|hex_core::user_hooks::hook_feedback(text,&red)),
+        "is_error":post.is_some_and(|(_,error)|error)
+    })
+    .to_string();
+    let mut seen = std::collections::HashSet::new();
+    for index in &indexes {
+        for path in &paths {
+            let matches = index
+                .matching(event, &req.tool_name, *path, 0)
+                .map_err(|_| Error::Denied)?;
+            for spec in matches {
+                if !seen.insert(&spec.hook_id) {
+                    continue;
+                }
+                if spec.run_async {
+                    let (spec, cwd, input, cancel) = (
+                        spec.clone(),
+                        cwd.to_owned(),
+                        payload.clone(),
+                        cancel.clone(),
+                    );
+                    std::thread::Builder::new()
+                        .name("post-tool".into())
+                        .spawn(move || {
+                            let _ = runner::invoke(&spec, &cwd, input.as_bytes(), &cancel);
+                        })?;
+                    continue;
+                }
+                let reply = runner::invoke(spec, cwd, payload.as_bytes(), cancel)?;
+                result.warning |= reply.warning;
+                if reply.decision > result.decision
+                    || (reply.decision == result.decision && !reply.feedback.is_empty())
+                {
+                    result.feedback = reply.feedback;
+                }
+                result.decision = merge_pre_tool_verdict(result.decision, reply.decision);
+                if result.decision == Deny {
+                    return Ok(result);
+                }
+                if let Some(next) = reply.updated {
+                    if result.updated.as_ref().is_some_and(|v| v != &next) {
+                        return Err(Error::Denied);
+                    }
+                    result.updated = Some(next);
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+impl HookEvaluator for Evaluator {
+    fn has_hooks(&self) -> bool {
+        enabled()
+    }
+    fn evaluate_pre_tool(
+        &self,
+        store: &Store,
+        req: &HookEvalRequest,
+    ) -> Result<HookPreToolVerdict> {
+        if !enabled() {
+            return Ok(HookPreToolVerdict::Allow);
+        }
+        self.pre(store, req, &TurnCancel::default())
+    }
+    fn evaluate_post_tool(
+        &self,
+        store: &Store,
+        req: &HookEvalRequest,
+        output: &str,
+        error: bool,
+    ) -> Result<HookPostToolOutcome> {
+        if !enabled() {
+            return Ok(HookPostToolOutcome::default());
+        }
+        self.post(store, req, output, error, &TurnCancel::default())
+    }
+    fn pre(
+        &self,
+        store: &Store,
+        req: &HookEvalRequest,
+        cancel: &TurnCancel,
+    ) -> Result<HookPreToolVerdict> {
+        use HookPreToolVerdict::*;
+        let result = evaluate(store, req, None, cancel)?;
+        let reason = result.feedback;
+        Ok(match (result.decision, result.updated) {
+            (HookDecision::Deny, _) => Deny { reason },
+            (_, Some(input)) => RewriteInput {
+                updated_input_json: input.to_string(),
+            },
+            (HookDecision::Ask, None) => Ask { reason },
+            _ => Allow,
+        })
+    }
+    fn post(
+        &self,
+        store: &Store,
+        req: &HookEvalRequest,
+        output: &str,
+        error: bool,
+        cancel: &TurnCancel,
+    ) -> Result<HookPostToolOutcome> {
+        let result = evaluate(store, req, Some((output, error)), cancel)?;
+        if result.decision == HookDecision::Deny {
+            return Err(Error::Protocol(Box::new(hex_protocol::ProtocolError::new(
+                hex_protocol::ErrorCode::Unauthorized,
+                result.feedback,
+            ))));
+        }
+        Ok(HookPostToolOutcome {
+            feedback: (!result.feedback.is_empty()).then_some(result.feedback),
+            warning: result.warning.then(|| "PostToolUse warning".into()),
+        })
+    }
+}
+
 pub fn run_ade_pre_tool(
     store: &Store,
     session_id: &SessionId,
@@ -124,63 +294,54 @@ pub fn run_ade_pre_tool(
     tool_name: &str,
     args: Value,
 ) -> std::result::Result<(Value, Option<HookEvalRequest>), String> {
-    let eval = global_evaluator();
-    if !eval.has_hooks() {
+    if !enabled() {
         return Ok((args, None));
     }
-    let req = HookEvalRequest {
+    let mut req = HookEvalRequest {
         session_id: session_id.clone(),
         workspace_scope_id: Some(workspace_scope_id.clone()),
-        workspace_path: Some(workspace_path.to_path_buf()),
+        workspace_path: Some(workspace_path.to_owned()),
         permission_mode,
         tool_name: tool_name.to_owned(),
-        target_path: args
-            .get("path")
-            .or_else(|| args.get("rel_path"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
-        input_json: args.to_string(),
+        target_path: None,
+        input_json: String::new(),
     };
-    match eval.evaluate_pre_tool(store, &req) {
+    req.set_input(&args);
+    match global_evaluator().evaluate_pre_tool(store, &req) {
         Ok(HookPreToolVerdict::Allow) => Ok((args, Some(req))),
         Ok(HookPreToolVerdict::Deny { reason }) => Err(reason),
-        Ok(HookPreToolVerdict::Ask { reason }) => {
-            Err(format!("Approval required by user hook: {reason}"))
-        }
-        Ok(HookPreToolVerdict::RewriteInput { updated_input_json }) => {
-            let rewritten: Value = serde_json::from_str(&updated_input_json)
-                .map_err(|_| "User hook returned invalid JSON for updatedInput".to_owned())?;
-            if !rewritten.is_object() {
-                return Err("User hook updatedInput must be a JSON object".into());
-            }
-            let mut next_req = req;
-            next_req.input_json = updated_input_json;
-            Ok((rewritten, Some(next_req)))
-        }
+        // The ADE server has no broker capable of consuming an approval for replacement bytes.
+        Ok(_) => Err("User hook requires a new approval".into()),
         Err(_) => Err("User hook evaluation failed closed".into()),
     }
 }
 
-/// Fast-path `PostToolUse` evaluation seam invoked by `mcp/ade_server.rs`.
-/// Attaches any redacted hook feedback directly onto successful tool outputs.
+pub(crate) fn post_error(error: Error) -> String {
+    if let Error::Protocol(error) = error
+        && !error.message.is_empty()
+    {
+        return error.message;
+    }
+    "PostToolUse blocked the result".into()
+}
+
 pub fn run_ade_post_tool(
     store: &Store,
     req: Option<&HookEvalRequest>,
     out: &mut std::result::Result<String, (i32, String)>,
 ) {
-    let Some(req) = req else {
-        return;
+    let Some(req) = req else { return };
+    let (text, error) = match out {
+        Ok(text) => (text, false),
+        Err((_, msg)) => (msg, true),
     };
-    let (preview, is_error) = match out {
-        Ok(text) => (text.as_str(), false),
-        Err((_, msg)) => (msg.as_str(), true),
-    };
-    if let Ok(outcome) = global_evaluator().evaluate_post_tool(store, req, preview, is_error)
-        && let Some(feedback) = outcome.feedback
-        && !feedback.trim().is_empty()
-        && let Ok(text) = out
-    {
-        text.push_str("\n[hook-feedback] ");
-        text.push_str(feedback.trim());
+    match global_evaluator().evaluate_post_tool(store, req, text, error) {
+        Ok(outcome) => {
+            if let Some(feedback) = outcome.feedback {
+                text.push_str("\n[hook-feedback] ");
+                text.push_str(&feedback);
+            }
+        }
+        Err(error) => *out = Err((-32003, post_error(error))),
     }
 }

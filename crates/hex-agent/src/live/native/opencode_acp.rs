@@ -22,7 +22,7 @@ pub struct OpenCodeAuthChallenge {
 
 pub(super) struct PersistentOpenCode {
     wire: Acp,
-    used: HashMap<String, bool>,
+    used: HashMap<String, bool>, // true only between approval and the first terminal update
     prompt: Value,
     resumed: bool,
 }
@@ -248,8 +248,8 @@ impl<H: NativeHost> Run<'_, H> {
             && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {
             *rej = false;
+            used.insert(cid.to_owned(), true);
             if risk != ToolRiskClass::ReadOnlyProbe {
-                used.insert(cid.to_owned(), true);
                 self.in_flight_direct_effects.insert(cid.to_owned());
             }
             Some(allow)
@@ -299,19 +299,16 @@ impl<H: NativeHost> Run<'_, H> {
             if v["method"] == "session/update"
                 && v["params"]["sessionId"] == self.id
                 && upd["sessionUpdate"] == "tool_call_update"
-                && let Some(s @ ("completed" | "failed" | "cancelled")) = upd["status"].as_str()
+                && let Some(status) = upd["status"].as_str()
                 && let Ok(cid) = identifier(&upd["toolCallId"])
+                && settle_call(&mut st.used, cid, status, |key, failed| {
+                    self.host().on_tool_result(key, failed)
+                })?
+                && self.in_flight_direct_effects.remove(cid)
+                && status == "completed"
             {
-                if st.used.len() >= MAX_CALLS && !st.used.contains_key(cid) {
-                    return Err(Denied);
-                }
-                if st.used.insert(cid.to_owned(), false) == Some(true)
-                    && self.in_flight_direct_effects.remove(cid)
-                    && s == "completed"
-                {
-                    self.host().on_direct_effect_settled(cid);
-                    done += 1;
-                }
+                self.host().on_direct_effect_settled(cid);
+                done += 1;
             }
             self.check()?;
             if v["method"] == "session/request_permission" && v.get("id").is_some() {
@@ -356,4 +353,60 @@ impl<H: NativeHost> Run<'_, H> {
             }
         }
     }
+}
+
+fn settle_call(
+    used: &mut HashMap<String, bool>,
+    cid: &str,
+    status: &str,
+    post: impl FnOnce(&str, bool) -> Result<()>,
+) -> Result<bool> {
+    if !matches!(status, "completed" | "failed" | "cancelled") {
+        return Ok(false);
+    }
+    if used.len() >= MAX_CALLS && !used.contains_key(cid) {
+        return Err(Denied);
+    }
+    let pending = used.insert(cid.to_owned(), false) == Some(true);
+    if pending && status != "cancelled" {
+        post(cid, status == "failed")?;
+    }
+    Ok(pending)
+}
+
+#[test]
+fn align_opencode_post_only_once_for_approved_terminal_results() -> Result<()> {
+    let mut used = HashMap::from([
+        ("read".to_owned(), true),
+        ("write".to_owned(), true),
+        ("cancel".to_owned(), true),
+        ("denied".to_owned(), false),
+        ("approved_only".to_owned(), true),
+    ]);
+    let mut results = Vec::new();
+    for (id, status, pending) in [
+        ("unknown", "completed", false),
+        ("denied", "failed", false),
+        ("read", "in_progress", false),
+        ("read", "completed", true),
+        ("read", "failed", false),
+        ("write", "failed", true),
+        ("write", "completed", false),
+        ("cancel", "cancelled", true),
+        ("cancel", "completed", false),
+    ] {
+        assert_eq!(
+            settle_call(&mut used, id, status, |key, failed| {
+                results.push((key.to_owned(), failed));
+                Ok(())
+            })?,
+            pending
+        );
+    }
+    assert_eq!(
+        results,
+        [("read".to_owned(), false), ("write".to_owned(), true)]
+    );
+    assert_eq!(used.get("approved_only"), Some(&true));
+    Ok(())
 }

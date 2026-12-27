@@ -22,6 +22,15 @@ pub(crate) fn handles(c: &C) -> bool {
             | C::SetSessionPermissionMode { .. }
             | C::ReviewProposedPlan { .. }
             | C::UpdateAppSettings { .. }
+            | C::UpsertUserHook {
+                spec: UserToolHookSpec { enabled: true, .. },
+                ..
+            }
+            | C::ApproveWorkspaceHookConfig { .. }
+            | C::UpdateGroupTask {
+                force_reason: Some(_),
+                ..
+            }
             | C::AddMcpServer { .. }
             | C::UpsertExternalMcpServer {
                 input: McpServerDraftInput {
@@ -234,6 +243,108 @@ async fn inspect(peer: &Peer, c: &C) -> Result<Option<Review>> {
         C::SetSessionPermissionMode { .. } => session(peer, c).await,
         C::ReviewProposedPlan { .. } => proposed_plan(peer, c).await,
         C::UpdateAppSettings { .. } => settings(peer, c).await,
+        C::UpsertUserHook {
+            spec,
+            host_approval_receipt_id: None,
+        } if spec.enabled && spec.scope == UserHookScope::UserGlobal => Ok(Some(Review::new(
+            Kind::UpsertUserHook,
+            spec.hook_id.clone(),
+            "global".into(),
+            digest(spec)?,
+            digest(&("UpsertUserHook", c))?,
+            format!("Enable this executable hook for all workspaces?\n{spec:?}"),
+        )?)),
+        C::ApproveWorkspaceHookConfig {
+            workspace_scope_id,
+            rel_path,
+            expected_sha256,
+            host_approval_receipt_id: None,
+        } if rel_path == ".hexagon/hooks.json" => {
+            let workspace = scope(peer, workspace_scope_id).await?;
+            let S::UserHookList {
+                workspace_approvals,
+                hooks,
+            } = query(
+                peer,
+                Q::ListUserHooks {
+                    workspace_scope_id: Some(workspace_scope_id.clone()),
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            let [pin] = workspace_approvals.as_slice() else {
+                return Err(denied());
+            };
+            if &pin.workspace_scope_id != workspace_scope_id
+                || &pin.rel_path != rel_path
+                || &pin.sha256 != expected_sha256
+                || pin.hook_ids.iter().ne(hooks.iter().map(|h| &h.hook_id))
+            {
+                return Err(denied());
+            }
+            let resource = digest(&(
+                workspace_scope_id,
+                rel_path,
+                pin.dev,
+                pin.ino,
+                expected_sha256,
+            ))?;
+            Ok(Some(Review::new(
+                Kind::ApproveWorkspaceHookConfig,
+                workspace_scope_id.to_string(),
+                expected_sha256.to_string(),
+                resource,
+                digest(&("ApproveWorkspaceHookConfig", c))?,
+                format!(
+                    "Trust executable hooks in {workspace:?}?\n{rel_path}\ndev={} ino={}\nSHA-256 {expected_sha256}\n{hooks:?}",
+                    pin.dev, pin.ino
+                ),
+            )?))
+        }
+        C::UpdateGroupTask {
+            task_id,
+            expected_rev,
+            force_reason: Some(reason),
+            host_approval_receipt_id: None,
+            status: Some(status),
+            ..
+        } if status.is_closed() && !reason.trim().is_empty() => {
+            let S::GroupTaskDetail { task, .. } = query(
+                peer,
+                Q::GetGroupTask {
+                    task_id: task_id.clone(),
+                    comment_limit: Some(1),
+                    comment_offset: None,
+                },
+            )
+            .await?
+            else {
+                return Err(denied());
+            };
+            if task.task_id != *task_id || task.rev != *expected_rev || task.status.is_closed() {
+                return Err(denied());
+            }
+            let resource = digest(&(
+                &task.task_id,
+                task.rev,
+                &task.session_id,
+                &task.group_id,
+                &task.title,
+            ))?;
+            Ok(Some(Review::new(
+                Kind::ForceCloseGroupTask,
+                task_id.to_string(),
+                expected_rev.get().to_string(),
+                resource,
+                digest(&("ForceCloseGroupTask", c))?,
+                format!(
+                    "Override closing restrictions on {:?} in group {}?\n{c:?}",
+                    task.title, task.group_id
+                ),
+            )?))
+        }
         C::AddMcpServer { .. } => mcp(peer, c).await,
         C::UpsertExternalMcpServer {
             input,
@@ -776,6 +887,18 @@ pub(super) async fn authorize<F: Future<Output = Result<()>>>(
             ..
         }
         | C::UpdateAppSettings {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::UpsertUserHook {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::ApproveWorkspaceHookConfig {
+            host_approval_receipt_id: id,
+            ..
+        }
+        | C::UpdateGroupTask {
             host_approval_receipt_id: id,
             ..
         }
