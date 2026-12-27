@@ -27,6 +27,8 @@ import { InlineArtifactPreviewCard } from '@/components/artifacts/InlineArtifact
 import {
   INLINE_ARTIFACT_MAX_BYTES,
   inlineContentFingerprint,
+  isSvgSourceContent,
+  promoteStandaloneSvgBlocks,
 } from '@/components/artifacts/inlineArtifactPool'
 
 const inlineUtf8Encoder = new TextEncoder()
@@ -34,11 +36,11 @@ const inlineUtf8Encoder = new TextEncoder()
 function detectPreviewableArtifactKind(rawLang?: string, code?: string): ArtifactKind | null {
   const lower = (rawLang ?? '').trim().toLowerCase()
   if (lower === 'html' || lower === 'htm') return 'html'
-  if (lower === 'svg') return 'svg'
+  if (lower === 'svg' || lower === 'svg+xml' || lower === 'image/svg+xml') return 'svg'
   if (lower === 'mermaid') return 'mermaid'
   if (lower === 'csv') return 'csv'
   if (lower === 'markdown' || lower === 'md') return 'markdown'
-  if ((!lower || lower === 'xml') && code && /^\s*<svg[\s>]/i.test(code)) return 'svg'
+  if ((!lower || lower === 'xml') && code && isSvgSourceContent(code)) return 'svg'
   return null
 }
 
@@ -666,13 +668,17 @@ export const MarkdownBody = memo(function MarkdownBody({
       inlineMergedFileByFingerprint,
     ],
   )
+  const processedChildren = useMemo(
+    () => (allowInlineArtifactCard && !streaming ? promoteStandaloneSvgBlocks(children) : children),
+    [allowInlineArtifactCard, streaming, children],
+  )
   const content = (
     <ReactMarkdown
       remarkPlugins={plugins}
       urlTransform={markdownUrlTransform}
       components={components}
     >
-      {children}
+      {processedChildren}
     </ReactMarkdown>
   )
   return className ? <div className={className}>{content}</div> : content

@@ -119,6 +119,14 @@ export function clampPermille(value: number): number {
   return Math.max(0, Math.min(MAX_BRUSH_COORD_PERMILLE, Math.round(value)))
 }
 
+/** Clamps a normalized 0..=1000 coordinate strictly into `[0, span - 1] + 0.5` (never `== span`). */
+export function clampOverlayPickCoord(permille: number, span: number): number {
+  const safeSpan = Math.max(1, Math.floor(span))
+  const maxIdx = Math.max(0, safeSpan - 1)
+  const rawIdx = Math.floor((clampPermille(permille) / MAX_BRUSH_COORD_PERMILLE) * safeSpan)
+  return Math.max(0, Math.min(maxIdx, rawIdx)) + 0.5
+}
+
 /**
  * Anchors a normalized `0..=1000` brush stroke to the nearest picked element `#1..#8`
  * using element viewport bboxes. Always returns 1-based indices within `1..=elements.length`.
@@ -317,6 +325,21 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         set((s) => {
           const sameEpoch = s.visualDocumentEpoch === null || s.visualDocumentEpoch === el.document_epoch
           const base = sameEpoch ? s.pickedElements : []
+          const existingIdx = base.findIndex(
+            (item) =>
+              item.css_selector === el.css_selector &&
+              (item.style_sheet_id ?? null) === (el.style_sheet_id ?? null),
+          )
+          if (existingIdx >= 0) {
+            const next = base.slice()
+            next[existingIdx] = el
+            return {
+              visualDocumentEpoch: el.document_epoch,
+              pickedElements: next,
+              cssStaleEpochWarning: false,
+              visualError: null,
+            } as Partial<T>
+          }
           if (base.length >= MAX_MULTI_SELECTED_ELEMENTS) return {} as Partial<T>
           return {
             visualDocumentEpoch: el.document_epoch,
@@ -559,11 +582,11 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       }
       if (inFlightSubmit) return false
       const s = get()
-      if (s.pickedElements.length === 0 || s.visualDocumentEpoch === null) {
+      if (s.visualDocumentEpoch === null) {
         set({
           visualError: {
             code: 'validation_failed',
-            message: 'Select at least one element before sending',
+            message: 'No active browser document epoch available',
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -581,6 +604,21 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
               requires_human_confirmation: true,
             }
           : null
+      const hasCssDiffs = (s.cssDiffPatch?.entries?.length ?? 0) > 0
+      if (s.pickedElements.length === 0 && !validBrush && !hasCssDiffs) {
+        set({
+          visualError: {
+            code: 'validation_failed',
+            message:
+              s.brushStrokes.length > 0
+                ? 'Waiting for screenshot digest before sending brush annotations'
+                : 'Select at least one element or draw an annotation before sending',
+            retryable: false,
+            recovery_action: { kind: 'none' },
+          },
+        } as Partial<T>)
+        return false
+      }
       const validTrace =
         s.cursorSamples.length > 0 &&
         s.cursorKeyframes.length >= MIN_SEMANTIC_KEYFRAMES &&

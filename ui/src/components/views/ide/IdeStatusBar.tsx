@@ -17,6 +17,7 @@ export interface IdeStatusBarProps {
   onToggleProblems?: () => void
   cursorLine: number
   cursorCol: number
+  showCursor?: boolean
   wordWrap: boolean
   largeFileGuardActive: boolean
   languageLabel: string | null
@@ -38,6 +39,7 @@ export function IdeStatusBar({
   onToggleProblems,
   cursorLine,
   cursorCol,
+  showCursor = true,
   wordWrap,
   largeFileGuardActive,
   languageLabel,
@@ -141,14 +143,16 @@ export function IdeStatusBar({
 
         {hasActiveFile && (
           <>
-            <button
-              type="button"
-              data-ide-status-cursor
-              onClick={onOpenGotoLine}
-              className="hx-focus cursor-pointer rounded-[4px] px-1 hover:bg-hover hover:text-ink"
-            >
-              {t('ide.statusCursor', { line: cursorLine, col: cursorCol })}
-            </button>
+            {showCursor && (
+              <button
+                type="button"
+                data-ide-status-cursor
+                onClick={onOpenGotoLine}
+                className="hx-focus cursor-pointer rounded-[4px] px-1 hover:bg-hover hover:text-ink"
+              >
+                {t('ide.statusCursor', { line: cursorLine, col: cursorCol })}
+              </button>
+            )}
             <span className="hidden sm:inline">{t('ide.statusSpaces', { count: 2 })}</span>
             <span className="hidden sm:inline">UTF-8</span>
             <button

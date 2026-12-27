@@ -8,6 +8,7 @@ import { Download, Link2, Plug, Plus, RefreshCw, Sparkles, Terminal, Trash2, Unl
 import type { ConnectorKind, ConnectorStatus, McpServerState, SkillScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatBytes } from '@/lib/formatBytes'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { ProviderIcon } from '@/components/ProviderIcon'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -78,6 +79,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const addMcpServer = useAppStore((s) => s.addMcpServer)
   const removeMcpServer = useAppStore((s) => s.removeMcpServer)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const createSkill = useAppStore((s) => s.createSkill)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
@@ -99,6 +101,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const [showCreateSkill, setShowCreateSkill] = useState(false)
   const [skillName, setSkillName] = useState('')
   const [skillTrigger, setSkillTrigger] = useState('')
+  const [skillScopeValue, setSkillScopeValue] = useState('global')
   const [skillBody, setSkillBody] = useState('')
   const [skillCreating, setSkillCreating] = useState(false)
   const skillBodyRef = useRef<HTMLTextAreaElement | null>(null)
@@ -147,17 +150,21 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
 
   const handleCreateSkill = async () => {
     setSkillCreating(true)
+    const scope: SkillScope = skillScopeValue.startsWith('ws:')
+      ? { kind: 'workspace', workspace_scope_id: skillScopeValue.slice(3) }
+      : { kind: 'global' }
     try {
       const created = await createSkill({
         name: skillName,
         trigger_description: skillTrigger,
-        scope: { kind: 'global' },
+        scope,
         body_markdown: skillBody,
       })
       if (created) {
         setShowCreateSkill(false)
         setSkillName('')
         setSkillTrigger('')
+        setSkillScopeValue('global')
         setSkillBody('')
       }
     } finally {
@@ -434,7 +441,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
             data-slot="skill-create-form"
             className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3 ring-1 ring-line"
           >
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               <Input
                 value={skillName}
                 onChange={(e) => setSkillName(e.target.value)}
@@ -450,6 +457,20 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
                 aria-label={t('skills.triggerPlaceholder')}
                 data-skill-trigger-input
                 className="h-8 text-[12px]"
+              />
+              <StyledSelect
+                aria-label={t('skills.scopeSelectLabel')}
+                data-skill-scope-select
+                size="sm"
+                value={skillScopeValue}
+                onValueChange={setSkillScopeValue}
+                options={[
+                  { value: 'global', label: t('skills.scopeGlobal') },
+                  ...boundWorkspaces.map((ws) => ({
+                    value: `ws:${ws.scope_id}`,
+                    label: `${t('skills.scopeWorkspace')}: ${readableWorkspaceName(ws, ws.scope_id)}`,
+                  })),
+                ]}
               />
             </div>
             <div className="relative">

@@ -296,7 +296,9 @@
       "outputTruncatedDesc": "模型在完成前觸及單次輸出上限。點擊下方按鈕即可接著產生剩餘內容。",
       "actionContinueTruncated": "繼續產生剩餘部分",
       "continueTruncatedPrompt": "請從上次中斷處繼續，完成剩餘部分。",
-      "transientDescWithTools": "中斷前已有 {{count}} 項工具操作成功完成並寫入磁碟。你可以立即重試繼續，或切換至其他就緒引擎。"
+      "transientDescWithTools": "中斷前已有 {{count}} 項工具操作成功完成並寫入磁碟。你可以立即重試繼續，或切換至其他就緒引擎。",
+      "visionUnsupportedTitle": "目前引擎暫不支援圖片附件",
+      "visionUnsupportedDesc": "請切換至支援視覺理解的引擎或模型後再傳送圖片。"
     },
     "messageTooLargeNotice": "訊息大小為 {{size}}，超出單則內嵌文字 {{max}} 上限。請精簡文字，或改用檔案附件傳送。",
     "unknownSideEffectResolvedBadge": "已核查解鎖",
@@ -647,7 +649,8 @@
     "attachDiagnosticsToDraft": "附加診斷至對話草稿",
     "diagnosticsDraftHeader": "瀏覽器診斷（網頁引用，不可信外部資料 — 僅供參考）：",
     "exceptionsEmpty": "尚未擷取執行階段例外狀況",
-    "networkFailedCount": "{{failed}} 失敗 / {{total}}"
+    "networkFailedCount": "{{failed}} 失敗 / {{total}}",
+    "visualBundleSentDraft": "【頁面視覺標註 {{url}}：{{elements}} 個元素、{{strokes}} 條畫筆、{{css}} 項樣式調整】"
   },
   "cua": {
     "targetBrowser": "內建瀏覽器",
@@ -987,7 +990,8 @@
     "createInvalid": "技能名稱不可包含 ':'，且內容不可為空",
     "createdToast": "已建立技能 {{name}}",
     "namePlaceholder": "技能名稱（不可含 ':'）",
-    "triggerPlaceholder": "觸發條件說明"
+    "triggerPlaceholder": "觸發條件說明",
+    "scopeSelectLabel": "生效範圍"
   },
   "pty": {
     "title": "受管終端",
@@ -1315,7 +1319,8 @@
     "taskFilterAll": "全部",
     "taskMarkDoneBtn": "標記完成",
     "taskStatusFilterAria": "依狀態篩選任務",
-    "tasksEmptyFiltered": "目前狀態下沒有任務。"
+    "tasksEmptyFiltered": "目前狀態下沒有任務。",
+    "coordinatorBadge": "主控"
   },
   "ide": {
     "conflictNotice": "檔案在磁碟上已被外部修改。您的本機草稿已完整保留 — 可重新載入或再次儲存覆寫。",
@@ -2322,7 +2327,9 @@
     "findingCandidateBtn": "正在物色候選人…",
     "submittingBannerTitle": "正在產生候選人畫像與面試間…",
     "submittingBannerDesc": "通常需要 10–30 秒，候選人就緒前表單已鎖定，請稍候。",
-    "continueHiringBtn": "繼續招聘"
+    "continueHiringBtn": "繼續招聘",
+    "suggestCustomTitle": "客製專職角色",
+    "suggestCustomSummary": "依你的職務描述客製一位專屬角色。"
   },
   "speech": {
     "diag": {

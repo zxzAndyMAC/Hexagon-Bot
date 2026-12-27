@@ -55,6 +55,9 @@ const NO_READY_HIRING_ENGINE_RE =
 const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
 
+const VISION_UNSUPPORTED_RE =
+  /\b(?:image|images|vision|multimodal|attachment|attachments)\b|图片|图像|视觉|多模态|附件/i
+
 const CONFLICT_FALLBACK_CHAIN_RE = /referenced\s+by\s+(?:an?\s+)?(?:agent\s+)?fallback\s+chain/i
 const CONFLICT_BACKGROUND_ROUTE_RE =
   /(?:assigned\s+as\s+the|referenced\s+by(?:\s+the)?)\s+background\s+utility\s+route/i
@@ -420,6 +423,21 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (code === 'unsupported' && VISION_UNSUPPORTED_RE.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('chat.structuredErrors.visionUnsupportedTitle'),
+      reason: i18n.t('chat.structuredErrors.visionUnsupportedDesc'),
+      primaryAction: {
+        kind: 'switch_backend',
+        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+      },
+      secondaryAction: null,
+      rawCode: code,
+      rawDetails,
+    }
+  }
+
   if (code === 'validation_failed') {
     const localizedTitle = i18n.t('errors.validationFailed')
     const hasHumanDetail = Boolean(message && !BARE_ENUM_RE.test(message) && message !== localizedTitle)
@@ -606,7 +624,9 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     case 'invalid_frame':
       return i18n.t('errors.invalidFrame')
     case 'unsupported':
-      return i18n.t('errors.unsupported')
+      return VISION_UNSUPPORTED_RE.test(raw)
+        ? i18n.t('chat.structuredErrors.visionUnsupportedTitle')
+        : i18n.t('errors.unsupported')
     case 'safe_integer_overflow':
       return i18n.t('errors.validationFailed')
     case 'internal':

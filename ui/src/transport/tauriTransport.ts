@@ -37,6 +37,7 @@ import {
   type SubscriptionId,
   type VoiceTranscriptionResult,
 } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
 import { isWorkspaceScope } from '@/lib/workspaceScope'
 import {
   normalizeProtocolError,
@@ -97,7 +98,15 @@ import { ConnectionSupervisor, WAKE_RACE_WINDOW_MS } from './connectionSuperviso
 import { assertCommandChannelAllowed, hasForgedHostReceipt, normalizeCommandForWire } from './nativeCommandRouting'
 import { TauriDesktopBridge } from './tauriDesktopBridge'
 
-export type TauriInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+export interface TauriInvokeOptions {
+  headers?: Record<string, string>
+}
+
+export type TauriInvokeFn = <T>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  options?: TauriInvokeOptions,
+) => Promise<T>
 export type TauriUnlistenFn = () => void
 export type TauriListenFn = <T>(
   event: string,
@@ -107,6 +116,34 @@ export type TauriListenFn = <T>(
 export interface TauriBridge {
   invoke: TauriInvokeFn
   listen: TauriListenFn
+}
+
+function currentUiLocaleHeader(): string {
+  const active = (i18n.resolvedLanguage || i18n.language || '').trim()
+  if (active) return active
+  if (typeof localStorage !== 'undefined') {
+    const stored = localStorage.getItem('hexagon.lang')?.trim()
+    if (stored) return stored
+  }
+  return 'en'
+}
+
+function wrapBridgeWithLocaleHeader(bridge: TauriBridge): TauriBridge {
+  return {
+    listen: bridge.listen,
+    invoke: <T>(
+      cmd: string,
+      args?: Record<string, unknown>,
+      options?: TauriInvokeOptions,
+    ): Promise<T> =>
+      bridge.invoke<T>(cmd, args, {
+        ...options,
+        headers: {
+          ...options?.headers,
+          'X-Hexagon-Locale': currentUiLocaleHeader(),
+        },
+      }),
+  }
 }
 
 export interface TauriTransportOptions {
@@ -356,9 +393,14 @@ export class TauriTransport implements HexClient {
   }
 
   private getBridge(): Promise<TauriBridge> {
-    if (this.injectedBridge) return Promise.resolve(this.injectedBridge)
+    if (this.injectedBridge) {
+      if (!this.bridgePromise) {
+        this.bridgePromise = Promise.resolve(wrapBridgeWithLocaleHeader(this.injectedBridge))
+      }
+      return this.bridgePromise
+    }
     if (!this.bridgePromise) {
-      this.bridgePromise = loadDefaultBridge()
+      this.bridgePromise = loadDefaultBridge().then(wrapBridgeWithLocaleHeader)
     }
     return this.bridgePromise
   }

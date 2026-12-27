@@ -944,7 +944,7 @@ describe('V41-P1-9 (INV-V41-11 & INV-V41-12): i18n, Draft CAS, Approvals, ⇧⌘
     const settledReceipt = useAppStore
       .getState()
       .liveTurns[sid]?.tool_receipts.find((r) => r.call_id === 'call-appr-1')
-    expect(settledReceipt?.status).toBe('committed')
+    expect(settledReceipt?.status).toBe('running')
     expect(settledReceipt?.payload?.kind === 'approval' && settledReceipt.payload.resolution).toBe('approved_once')
 
     // Now emit turn_failed with backend_unavailable -> model & committed tool count preserved cleanly
@@ -976,7 +976,7 @@ describe('V41-P1-9 (INV-V41-11 & INV-V41-12): i18n, Draft CAS, Approvals, ⇧⌘
       backends: useAppStore.getState().backends,
     })
     expect(parsed.title).toContain('gpt-5.3-codex')
-    expect(parsed.reason).toContain('2')
+    expect(parsed.reason).toContain('1')
   })
 
   it('routes ⇧⌘F to IDE workspace search when IDE is active and focus is on document.body, but yields to composer', () => {

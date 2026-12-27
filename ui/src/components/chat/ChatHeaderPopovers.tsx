@@ -180,10 +180,11 @@ export function ChatWorkspacePopover({
               <button
                 type="button"
                 data-workspace-capsule
+                aria-label={readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
                 className="hx-focus inline-flex h-[26px] min-w-0 max-w-[130px] shrink cursor-pointer items-center gap-1.5 rounded-full bg-inset px-2 text-[11.5px] text-ink-2 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink @lg:max-w-[220px] @lg:px-2.5 @xl:max-w-[260px]"
               >
                 <Icon name="folder" size={12} className="shrink-0" />
-                <span className="min-w-0 truncate font-mono" data-workspace-display-name>
+                <span className="hidden min-w-0 truncate font-mono @md:inline" data-workspace-display-name>
                   {readableWorkspaceName(workspace, t('chat.workspaceBoundLabel'))}
                 </span>
                 {workspace.kind === 'git_repo' && workspace.branch && (

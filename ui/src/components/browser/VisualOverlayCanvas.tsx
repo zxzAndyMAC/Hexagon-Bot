@@ -3,12 +3,14 @@
 // brush strokes (freehand / rectangle / arrow / text), and spring-interpolated 20Hz cursor
 // STRICTLY on Hexagon's trusted frontend overlay (zero DOM/script injection into web page).
 // Enforces explicit human confirmation ("Send to Chat") with zero auto-send (`INV-P2-07`).
-import { useState, type PointerEvent as ReactPointerEvent } from 'react'
+import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowRight, Eraser, MousePointerClick, Pencil, Send, Square, Type, Undo2 } from 'lucide-react'
 import {
   MAX_BRUSH_COORD_PERMILLE,
   MAX_MULTI_SELECTED_ELEMENTS,
+  MAX_SEMANTIC_KEYFRAMES,
+  isValidSha256Hex,
   type BrushPoint,
   type BrushStrokeKind,
   type FrameId,
@@ -16,50 +18,55 @@ import {
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import {
+  clampOverlayPickCoord,
   clampPermille,
   EMPTY_BRUSH_STROKES,
   EMPTY_CURSOR_SAMPLES,
   EMPTY_PICKED_ELEMENTS,
+  EMPTY_SEMANTIC_KEYFRAMES,
 } from '@/stores/visualOverlaySlice'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
-type OverlayTool = 'select' | 'freehand' | 'rectangle' | 'arrow' | 'text'
+export type OverlayTool = 'select' | 'freehand' | 'rectangle' | 'arrow' | 'text'
 
-export interface VisualOverlayCanvasProps {
+export interface VisualOverlaySvgLayerProps {
   sessionId: SessionId | null
   frameId: FrameId | null
   viewportWidth: number
   viewportHeight: number
+  tool: OverlayTool
+  textLabel: string
+  onTextLabelConsumed?: () => void
   replayCursorIndex?: number | null
-  onSent?: () => void
+  className?: string
 }
 
-export function VisualOverlayCanvas({
+export function VisualOverlaySvgLayer({
   sessionId,
   frameId,
   viewportWidth,
   viewportHeight,
+  tool,
+  textLabel,
+  onTextLabelConsumed,
   replayCursorIndex = null,
-  onSent,
-}: VisualOverlayCanvasProps) {
+  className = 'h-full w-full cursor-crosshair select-none',
+}: VisualOverlaySvgLayerProps) {
   const { t } = useTranslation()
   const pickedElements = useAppStore((s) => s.pickedElements ?? EMPTY_PICKED_ELEMENTS)
   const brushStrokes = useAppStore((s) => s.brushStrokes ?? EMPTY_BRUSH_STROKES)
+  const brushScreenshotRef = useAppStore((s) => s.brushScreenshotRef)
   const cursorSamples = useAppStore((s) => s.cursorSamples ?? EMPTY_CURSOR_SAMPLES)
-  const visualSubmitting = useAppStore((s) => s.visualSubmitting)
-  const visualError = useAppStore((s) => s.visualError)
+  const cursorKeyframes = useAppStore((s) => s.cursorKeyframes ?? EMPTY_SEMANTIC_KEYFRAMES)
   const pickBrowserElement = useAppStore((s) => s.pickBrowserElement)
-  const removePickedElement = useAppStore((s) => s.removePickedElement)
   const addBrushStroke = useAppStore((s) => s.addBrushStroke)
-  const undoBrushStroke = useAppStore((s) => s.undoBrushStroke)
-  const clearBrushStrokes = useAppStore((s) => s.clearBrushStrokes)
-  const submitVisualAnnotationBundle = useAppStore((s) => s.submitVisualAnnotationBundle)
+  const recordCursorSample = useAppStore((s) => s.recordCursorSample)
+  const setCursorKeyframes = useAppStore((s) => s.setCursorKeyframes)
 
-  const [tool, setTool] = useState<OverlayTool>('select')
-  const [textLabel, setTextLabel] = useState('')
   const [draftPoints, setDraftPoints] = useState<BrushPoint[]>([])
+  const traceOriginMsRef = useRef<number | null>(null)
 
   const vw = Math.max(1, viewportWidth)
   const vh = Math.max(1, viewportHeight)
@@ -74,27 +81,57 @@ export function VisualOverlayCanvas({
     }
   }
 
+  const recordTraceSample = (pt: BrushPoint, kind: 'move' | 'click') => {
+    const now = Date.now()
+    if (cursorSamples.length === 0 || traceOriginMsRef.current === null) {
+      traceOriginMsRef.current = now
+    }
+    const tMs = Math.max(0, now - traceOriginMsRef.current)
+    recordCursorSample({
+      t_ms: tMs,
+      x_permille: pt.x_permille,
+      y_permille: pt.y_permille,
+      kind,
+      target_ref_idx: pickedElements.length > 0 ? Math.min(pickedElements.length, MAX_MULTI_SELECTED_ELEMENTS) : null,
+    })
+    if (
+      kind === 'click' &&
+      brushScreenshotRef &&
+      isValidSha256Hex(brushScreenshotRef) &&
+      cursorKeyframes.length < MAX_SEMANTIC_KEYFRAMES
+    ) {
+      setCursorKeyframes([
+        ...cursorKeyframes,
+        { t_ms: tMs, reason: 'click', asset_ref: brushScreenshotRef },
+      ])
+    }
+  }
+
   const handlePointerDown = (e: ReactPointerEvent<SVGSVGElement>) => {
     if (!sessionId || !frameId) return
     const pt = toPermille(e)
+    recordTraceSample(pt, 'click')
     if (tool === 'select') {
-      const cssX = Math.round((pt.x_permille / MAX_BRUSH_COORD_PERMILLE) * vw)
-      const cssY = Math.round((pt.y_permille / MAX_BRUSH_COORD_PERMILLE) * vh)
+      const cssX = clampOverlayPickCoord(pt.x_permille, vw)
+      const cssY = clampOverlayPickCoord(pt.y_permille, vh)
       void pickBrowserElement(sessionId, frameId, { x: cssX, y: cssY, width: vw, height: vh })
       return
     }
     if (tool === 'text') {
       const label = textLabel.trim() || t('p2b.brushDefaultLabel')
       addBrushStroke({ kind: { kind: 'text', label }, points: [pt] }, { width: vw, height: vh })
-      setTextLabel('')
+      onTextLabelConsumed?.()
       return
     }
     setDraftPoints([pt])
   }
 
   const handlePointerMove = (e: ReactPointerEvent<SVGSVGElement>) => {
-    if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
     const pt = toPermille(e)
+    if (sessionId && frameId) {
+      recordTraceSample(pt, 'move')
+    }
+    if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
     if (tool === 'freehand') {
       setDraftPoints((prev) => [...prev, pt])
     } else {
@@ -118,6 +155,184 @@ export function VisualOverlayCanvas({
     replayCursorIndex != null && cursorSamples[replayCursorIndex]
       ? cursorSamples[replayCursorIndex]
       : cursorSamples[cursorSamples.length - 1] ?? null
+
+  return (
+    <svg
+      data-slot="visual-overlay-svg"
+      viewBox={`0 0 ${MAX_BRUSH_COORD_PERMILLE} ${MAX_BRUSH_COORD_PERMILLE}`}
+      preserveAspectRatio="none"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      className={className}
+    >
+      {pickedElements.map((el, idx) => {
+        const x = clampPermille(((el.bbox.x ?? 0) / vw) * MAX_BRUSH_COORD_PERMILLE)
+        const y = clampPermille(((el.bbox.y ?? 0) / vh) * MAX_BRUSH_COORD_PERMILLE)
+        const w = clampPermille(((el.bbox.width ?? 0) / vw) * MAX_BRUSH_COORD_PERMILLE)
+        const h = clampPermille(((el.bbox.height ?? 0) / vh) * MAX_BRUSH_COORD_PERMILLE)
+        return (
+          <g key={`el-${idx}-${el.css_selector}`} data-picked-element-box={idx + 1}>
+            <rect
+              x={x}
+              y={y}
+              width={Math.max(20, w)}
+              height={Math.max(20, h)}
+              fill="none"
+              stroke="var(--accent)"
+              strokeWidth={6}
+              rx={8}
+            />
+            <rect x={x} y={Math.max(0, y - 28)} width={44} height={26} rx={6} fill="var(--accent)" />
+            <text x={x + 8} y={Math.max(18, y - 9)} fill="white" fontSize={18} fontWeight={600}>
+              #{idx + 1}
+            </text>
+          </g>
+        )
+      })}
+
+      {brushStrokes.map((stroke, idx) => {
+        const pts = stroke.points ?? []
+        if (pts.length === 0) return null
+        if (stroke.kind.kind === 'rectangle' && pts.length >= 2) {
+          const p0 = pts[0]
+          const p1 = pts[pts.length - 1]
+          return (
+            <rect
+              key={`stroke-${idx}`}
+              data-brush-stroke-idx={idx}
+              x={Math.min(p0.x_permille, p1.x_permille)}
+              y={Math.min(p0.y_permille, p1.y_permille)}
+              width={Math.abs(p1.x_permille - p0.x_permille)}
+              height={Math.abs(p1.y_permille - p0.y_permille)}
+              fill="none"
+              stroke="var(--orange)"
+              strokeWidth={6}
+            />
+          )
+        }
+        if (stroke.kind.kind === 'arrow' && pts.length >= 2) {
+          const p0 = pts[0]
+          const p1 = pts[pts.length - 1]
+          return (
+            <line
+              key={`stroke-${idx}`}
+              data-brush-stroke-idx={idx}
+              x1={p0.x_permille}
+              y1={p0.y_permille}
+              x2={p1.x_permille}
+              y2={p1.y_permille}
+              stroke="var(--orange)"
+              strokeWidth={6}
+              strokeLinecap="round"
+            />
+          )
+        }
+        if (stroke.kind.kind === 'text') {
+          return (
+            <text
+              key={`stroke-${idx}`}
+              data-brush-stroke-idx={idx}
+              x={pts[0].x_permille}
+              y={pts[0].y_permille}
+              fill="var(--red-ink)"
+              fontSize={22}
+              fontWeight={600}
+            >
+              {stroke.kind.label}
+            </text>
+          )
+        }
+        const poly = pts.map((p) => `${p.x_permille},${p.y_permille}`).join(' ')
+        return (
+          <polyline
+            key={`stroke-${idx}`}
+            data-brush-stroke-idx={idx}
+            points={poly}
+            fill="none"
+            stroke="var(--orange)"
+            strokeWidth={6}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )
+      })}
+
+      {draftPoints.length >= 2 && (
+        <polyline
+          points={draftPoints.map((p) => `${p.x_permille},${p.y_permille}`).join(' ')}
+          fill="none"
+          stroke="var(--orange)"
+          strokeWidth={5}
+          strokeDasharray="10 6"
+          strokeLinecap="round"
+        />
+      )}
+
+      {activeCursor && (
+        <circle
+          data-slot="replay-cursor-dot"
+          cx={activeCursor.x_permille}
+          cy={activeCursor.y_permille}
+          r={12}
+          fill="var(--red)"
+          stroke="white"
+          strokeWidth={4}
+        />
+      )}
+    </svg>
+  )
+}
+
+export interface VisualOverlayCanvasProps {
+  sessionId: SessionId | null
+  frameId: FrameId | null
+  viewportWidth: number
+  viewportHeight: number
+  replayCursorIndex?: number | null
+  tool?: OverlayTool
+  onToolChange?: (tool: OverlayTool) => void
+  textLabel?: string
+  onTextLabelChange?: (label: string) => void
+  hideEmbeddedStage?: boolean
+  onSent?: () => void
+}
+
+export function VisualOverlayCanvas({
+  sessionId,
+  frameId,
+  viewportWidth,
+  viewportHeight,
+  replayCursorIndex = null,
+  tool: controlledTool,
+  onToolChange,
+  textLabel: controlledTextLabel,
+  onTextLabelChange,
+  hideEmbeddedStage = false,
+  onSent,
+}: VisualOverlayCanvasProps) {
+  const { t } = useTranslation()
+  const pickedElements = useAppStore((s) => s.pickedElements ?? EMPTY_PICKED_ELEMENTS)
+  const brushStrokes = useAppStore((s) => s.brushStrokes ?? EMPTY_BRUSH_STROKES)
+  const cssDiffPatch = useAppStore((s) => s.cssDiffPatch)
+  const visualSubmitting = useAppStore((s) => s.visualSubmitting)
+  const visualError = useAppStore((s) => s.visualError)
+  const removePickedElement = useAppStore((s) => s.removePickedElement)
+  const undoBrushStroke = useAppStore((s) => s.undoBrushStroke)
+  const clearBrushStrokes = useAppStore((s) => s.clearBrushStrokes)
+  const submitVisualAnnotationBundle = useAppStore((s) => s.submitVisualAnnotationBundle)
+
+  const [internalTool, setInternalTool] = useState<OverlayTool>('select')
+  const [internalTextLabel, setInternalTextLabel] = useState('')
+  const tool = controlledTool ?? internalTool
+  const setTool = onToolChange ?? setInternalTool
+  const textLabel = controlledTextLabel ?? internalTextLabel
+  const setTextLabel = onTextLabelChange ?? setInternalTextLabel
+
+  const hasCssDiffs = (cssDiffPatch?.entries?.length ?? 0) > 0
+  const canSendVisual = Boolean(
+    sessionId && (pickedElements.length > 0 || brushStrokes.length > 0 || hasCssDiffs),
+  )
 
   const handleHumanConfirmSend = async () => {
     if (!sessionId) return
@@ -205,7 +420,7 @@ export function VisualOverlayCanvas({
             size="xs"
             variant="primary"
             loading={visualSubmitting}
-            disabled={!sessionId || pickedElements.length === 0}
+            disabled={!canSendVisual}
             data-visual-send-btn
             onClick={() => void handleHumanConfirmSend()}
           >
@@ -227,121 +442,20 @@ export function VisualOverlayCanvas({
         </div>
       )}
 
-      <div className="relative aspect-[16/9] w-full overflow-hidden rounded-[var(--r-sm)] bg-inset">
-        <svg
-          data-slot="visual-overlay-svg"
-          viewBox={`0 0 ${MAX_BRUSH_COORD_PERMILLE} ${MAX_BRUSH_COORD_PERMILLE}`}
-          preserveAspectRatio="none"
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          className="h-full w-full cursor-crosshair select-none"
-        >
-          {pickedElements.map((el, idx) => {
-            const x = clampPermille(((el.bbox.x ?? 0) / vw) * MAX_BRUSH_COORD_PERMILLE)
-            const y = clampPermille(((el.bbox.y ?? 0) / vh) * MAX_BRUSH_COORD_PERMILLE)
-            const w = clampPermille(((el.bbox.width ?? 0) / vw) * MAX_BRUSH_COORD_PERMILLE)
-            const h = clampPermille(((el.bbox.height ?? 0) / vh) * MAX_BRUSH_COORD_PERMILLE)
-            return (
-              <g key={`el-${idx}-${el.css_selector}`} data-picked-element-box={idx + 1}>
-                <rect
-                  x={x}
-                  y={y}
-                  width={Math.max(20, w)}
-                  height={Math.max(20, h)}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth={6}
-                  rx={8}
-                />
-                <rect x={x} y={Math.max(0, y - 28)} width={44} height={26} rx={6} fill="var(--accent)" />
-                <text x={x + 8} y={Math.max(18, y - 9)} fill="white" fontSize={18} fontWeight={600}>
-                  #{idx + 1}
-                </text>
-              </g>
-            )
-          })}
-
-          {brushStrokes.map((stroke, idx) => {
-            const pts = stroke.points ?? []
-            if (pts.length === 0) return null
-            if (stroke.kind.kind === 'rectangle' && pts.length >= 2) {
-              const p0 = pts[0]
-              const p1 = pts[pts.length - 1]
-              return (
-                <rect
-                  key={`stroke-${idx}`}
-                  data-brush-stroke-idx={idx}
-                  x={Math.min(p0.x_permille, p1.x_permille)}
-                  y={Math.min(p0.y_permille, p1.y_permille)}
-                  width={Math.abs(p1.x_permille - p0.x_permille)}
-                  height={Math.abs(p1.y_permille - p0.y_permille)}
-                  fill="none"
-                  stroke="var(--orange)"
-                  strokeWidth={6}
-                />
-              )
-            }
-            if (stroke.kind.kind === 'arrow' && pts.length >= 2) {
-              const p0 = pts[0]
-              const p1 = pts[pts.length - 1]
-              return (
-                <line
-                  key={`stroke-${idx}`}
-                  data-brush-stroke-idx={idx}
-                  x1={p0.x_permille}
-                  y1={p0.y_permille}
-                  x2={p1.x_permille}
-                  y2={p1.y_permille}
-                  stroke="var(--orange)"
-                  strokeWidth={6}
-                  strokeLinecap="round"
-                />
-              )
-            }
-            if (stroke.kind.kind === 'text') {
-              return (
-                <text
-                  key={`stroke-${idx}`}
-                  data-brush-stroke-idx={idx}
-                  x={pts[0].x_permille}
-                  y={pts[0].y_permille}
-                  fill="var(--red-ink)"
-                  fontSize={22}
-                  fontWeight={600}
-                >
-                  {stroke.kind.label}
-                </text>
-              )
-            }
-            const poly = pts.map((p) => `${p.x_permille},${p.y_permille}`).join(' ')
-            return (
-              <polyline
-                key={`stroke-${idx}`}
-                data-brush-stroke-idx={idx}
-                points={poly}
-                fill="none"
-                stroke="var(--orange)"
-                strokeWidth={6}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            )
-          })}
-
-          {activeCursor && (
-            <circle
-              data-slot="replay-cursor-dot"
-              cx={activeCursor.x_permille}
-              cy={activeCursor.y_permille}
-              r={12}
-              fill="var(--red)"
-              stroke="white"
-              strokeWidth={4}
-            />
-          )}
-        </svg>
-      </div>
+      {!hideEmbeddedStage && (
+        <div className="relative aspect-[16/9] w-full overflow-hidden rounded-[var(--r-sm)] bg-inset">
+          <VisualOverlaySvgLayer
+            sessionId={sessionId}
+            frameId={frameId}
+            viewportWidth={viewportWidth}
+            viewportHeight={viewportHeight}
+            tool={tool}
+            textLabel={textLabel}
+            onTextLabelConsumed={() => setTextLabel('')}
+            replayCursorIndex={replayCursorIndex}
+          />
+        </div>
+      )}
 
       {pickedElements.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5" data-picked-elements-chips>

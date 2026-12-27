@@ -22,7 +22,10 @@ import { readExplicitStoredIdeTreeCollapsed } from '@/stores/ideWorkspaceSlice'
 import { selectGitSearchBucket } from '@/stores/gitSearchSlice'
 import { bindingFor, formatBinding, isComposingEvent, isIdeWorkbenchSearchFocus, isMac, matches } from '@/keymap'
 import { formatBytes } from '@/lib/formatBytes'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { inferIdeLanguageInfo, isMarkdownPath } from '@/lib/codeHighlight'
+import { filterRepoMapMentionedPaths } from '@/stores/codeIntelPulseSlice'
+import { normalizeProtocolError } from '@/transport/client'
 import type { Limits } from '@/layout'
 import { FileTypeIcon } from '@/components/FileTypeIcon'
 import { MarkdownBody } from '@/components/MarkdownBody'
@@ -74,6 +77,19 @@ function readStoredBool(key: string, fallback: boolean): boolean {
   if (raw === 'true') return true
   if (raw === 'false') return false
   return fallback
+}
+
+function clampCursorToContent(
+  pos: { line: number; col: number } | undefined,
+  content: string,
+): { line: number; col: number } {
+  if (!pos) return { line: 1, col: 1 }
+  const lines = content.split('\n')
+  const maxLine = Math.max(1, lines.length)
+  const line = Math.max(1, Math.min(maxLine, Math.trunc(pos.line) || 1))
+  const lineLen = lines[line - 1]?.length ?? 0
+  const col = Math.max(1, Math.min(lineLen + 1, Math.trunc(pos.col) || 1))
+  return { line, col }
 }
 
 interface InlineEditState {
@@ -182,9 +198,11 @@ export default function IdeEditorPane() {
   const [selectedSnippet, setSelectedSnippet] = useState<(Cm6SelectionSnippet & { path: string }) | null>(null)
   const [markdownModeByPath, setMarkdownModeByPath] = useState<Record<string, 'preview' | 'source'>>({})
   const [reauthorizing, setReauthorizing] = useState(false)
-  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 })
+  const [cursorPosByPath, setCursorPosByPath] = useState<Record<string, { line: number; col: number }>>({})
   const [largeFileGuardActive, setLargeFileGuardActive] = useState(false)
   const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
+  const [diffErrorByKey, setDiffErrorByKey] = useState<Record<string, string | null>>({})
+  const [diffRetryNonce, setDiffRetryNonce] = useState(0)
   const [problemsOpen, setProblemsOpen] = useState(false)
   const [lspPopoverOpen, setLspPopoverOpen] = useState(false)
   const [lspTriggerPos, setLspTriggerPos] = useState<{ line: number; character: number } | null>(null)
@@ -617,17 +635,64 @@ export default function IdeEditorPane() {
   }, [activeSessionId, effectiveActivePath, turnDiffBySession])
 
   const diffLoading = Boolean(ideDiffMode && gitDiffKey && !isVirtual && loadedDiffKey !== gitDiffKey)
+  const activeDiffError = gitDiffKey ? (diffErrorByKey[gitDiffKey] ?? null) : null
 
   useEffect(() => {
     if (!ideDiffMode || !scopeId || !effectiveActivePath || isVirtual || !gitDiffKey) return
     let cancelled = false
-    void loadIdeWorkingDiff(scopeId, effectiveActivePath, false).finally(() => {
-      if (!cancelled) setLoadedDiffKey(gitDiffKey)
-    })
+    void loadIdeWorkingDiff(scopeId, effectiveActivePath, false)
+      .then(async (entry) => {
+        if (cancelled) return
+        if (entry !== null) {
+          setDiffErrorByKey((prev) => (prev[gitDiffKey] ? { ...prev, [gitDiffKey]: null } : prev))
+          return
+        }
+        if (activeFileHasUncommittedChanges && !isDirty) {
+          try {
+            await client.query({
+              op: 'get_git_working_diff',
+              workspace_scope_id: scopeId,
+              rel_path: effectiveActivePath,
+              staged: false,
+            })
+            if (!cancelled) {
+              setDiffErrorByKey((prev) => (prev[gitDiffKey] ? { ...prev, [gitDiffKey]: null } : prev))
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setDiffErrorByKey((prev) => ({
+                ...prev,
+                [gitDiffKey]: formatProtocolErrorMessage(normalizeProtocolError(err)),
+              }))
+            }
+          }
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadedDiffKey(gitDiffKey)
+      })
     return () => {
       cancelled = true
     }
-  }, [ideDiffMode, scopeId, effectiveActivePath, isVirtual, gitDiffKey, loadIdeWorkingDiff])
+  }, [
+    ideDiffMode,
+    scopeId,
+    effectiveActivePath,
+    isVirtual,
+    gitDiffKey,
+    diffRetryNonce,
+    activeFileHasUncommittedChanges,
+    isDirty,
+    client,
+    loadIdeWorkingDiff,
+  ])
+
+  const effectiveCursorPos = useMemo(
+    () => clampCursorToContent(effectiveActivePath ? cursorPosByPath[effectiveActivePath] : undefined, activeContent),
+    [effectiveActivePath, cursorPosByPath, activeContent],
+  )
+  const isEditableCodeSurface = Boolean(effectiveActivePath && !ideDiffMode && !isMarkdownPreview)
+  const repoMapMentionedPaths = useMemo(() => filterRepoMapMentionedPaths(ideOpenTabs), [ideOpenTabs])
 
   // INV-V38-DROP-01 & INV-V38-DROP-02: Native drag hover (zero-path) & Stage 1 drop subscriptions.
   const clearDragHover = useCallback(() => {
@@ -1846,6 +1911,11 @@ export default function IdeEditorPane() {
                     gitDiffEntry={activeGitDiffEntry}
                     checkpointDiffEntry={activeCheckpointDiffEntry}
                     loading={diffLoading}
+                    errorMessage={activeDiffError}
+                    onRetry={() => {
+                      setLoadedDiffKey('')
+                      setDiffRetryNonce((n) => n + 1)
+                    }}
                     onAskAiReview={(prompt) => {
                       insertComposerText(prompt)
                       setActiveView('chat')
@@ -1893,7 +1963,15 @@ export default function IdeEditorPane() {
                     onSelectSnippet={(snippet) =>
                       setSelectedSnippet(snippet && effectiveActivePath ? { ...snippet, path: effectiveActivePath } : null)
                     }
-                    onCursorChange={setCursorPos}
+                    onCursorChange={(pos) => {
+                      if (!effectiveActivePath) return
+                      const clamped = clampCursorToContent(pos, activeContent)
+                      setCursorPosByPath((prev) => {
+                        const cur = prev[effectiveActivePath]
+                        if (cur && cur.line === clamped.line && cur.col === clamped.col) return prev
+                        return { ...prev, [effectiveActivePath]: clamped }
+                      })
+                    }}
                     onGuardChange={setLargeFileGuardActive}
                     onViewReady={handleViewReady}
                     onQuoteToChat={(snippet) => {
@@ -1936,7 +2014,7 @@ export default function IdeEditorPane() {
         <RepoMapDrawer
           workspaceScopeId={scopeId}
           sessionId={activeSessionId}
-          mentionedPaths={ideOpenTabs}
+          mentionedPaths={repoMapMentionedPaths}
           onOpenPath={(relPath, line) => {
             if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
           }}
@@ -1951,8 +2029,8 @@ export default function IdeEditorPane() {
             relPath={effectiveActivePath}
             position={
               lspTriggerPos ?? {
-                line: Math.max(0, cursorPos.line - 1),
-                character: Math.max(0, cursorPos.col - 1),
+                line: Math.max(0, effectiveCursorPos.line - 1),
+                character: Math.max(0, effectiveCursorPos.col - 1),
               }
             }
             onClose={() => {
@@ -2011,8 +2089,9 @@ export default function IdeEditorPane() {
         warningCount={diagWarningCount}
         problemsOpen={problemsOpen}
         onToggleProblems={() => setProblemsOpen((v) => !v)}
-        cursorLine={cursorPos.line}
-        cursorCol={cursorPos.col}
+        cursorLine={effectiveCursorPos.line}
+        cursorCol={effectiveCursorPos.col}
+        showCursor={isEditableCodeSurface}
         wordWrap={wordWrap}
         largeFileGuardActive={largeFileGuardActive}
         languageLabel={activeLangInfo?.label ?? null}

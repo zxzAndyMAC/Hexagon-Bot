@@ -24,6 +24,8 @@ export interface IdeDiffSurfaceProps {
   gitDiffEntry: DiffFileEntry | null
   checkpointDiffEntry: DiffFileEntry | null
   loading?: boolean
+  errorMessage?: string | null
+  onRetry?: () => void
   onAskAiReview: (diffSummary: string) => void
   onClose: () => void
   onOpenGitPanel?: () => void
@@ -129,6 +131,8 @@ export function IdeDiffSurface({
   gitDiffEntry,
   checkpointDiffEntry,
   loading = false,
+  errorMessage = null,
+  onRetry,
   onAskAiReview,
   onClose,
   onOpenGitPanel,
@@ -269,10 +273,13 @@ export function IdeDiffSurface({
           onClose()
         }
       }}
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface outline-none"
+      className="@container flex min-h-0 flex-1 flex-col overflow-hidden bg-surface outline-none"
     >
-      {/* Lightweight Diff Sub-Toolbar */}
-      <div className="flex h-8 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-line-soft bg-inset px-2.5 text-[11.5px]">
+      {/* Lightweight Diff Sub-Toolbar (container-responsive wrapping & label collapse for <= 280px panes) */}
+      <div
+        data-slot="ide-diff-toolbar"
+        className="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 overflow-x-auto border-b border-line-soft bg-inset px-2.5 py-1 text-[11.5px]"
+      >
         <div className="flex shrink-0 items-center gap-2">
           <div className="inline-flex shrink-0 items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
             <button
@@ -314,15 +321,17 @@ export function IdeDiffSurface({
             <button
               type="button"
               data-ide-diff-layout-btn="inline"
+              aria-label={t('ide.diffInline')}
+              title={t('ide.diffInline')}
               aria-pressed={effectiveLayout === 'inline'}
               onClick={() => setRequestedLayout('inline')}
               className={[
-                'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors',
+                'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-medium transition-colors @[420px]:px-2',
                 effectiveLayout === 'inline' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
               ].join(' ')}
             >
               <Rows2 className="size-3 shrink-0" aria-hidden="true" />
-              <span>{t('ide.diffInline')}</span>
+              <span className="hidden @[420px]:inline">{t('ide.diffInline')}</span>
             </button>
 
             <Tooltip>
@@ -331,18 +340,20 @@ export function IdeDiffSurface({
                   <button
                     type="button"
                     data-ide-diff-layout-btn="split"
+                    aria-label={t('ide.diffSideBySide')}
+                    title={t('ide.diffSideBySide')}
                     aria-pressed={effectiveLayout === 'split'}
                     disabled={splitDisabled}
                     onClick={() => {
                       if (!splitDisabled) setRequestedLayout('split')
                     }}
                     className={[
-                      'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                      'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-1.5 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 @[420px]:px-2',
                       effectiveLayout === 'split' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
                     ].join(' ')}
                   >
                     <Columns2 className="size-3 shrink-0" aria-hidden="true" />
-                    <span>{t('ide.diffSideBySide')}</span>
+                    <span className="hidden @[420px]:inline">{t('ide.diffSideBySide')}</span>
                   </button>
                 </span>
               </TooltipTrigger>
@@ -377,20 +388,40 @@ export function IdeDiffSurface({
             size="xs"
             variant="default"
             data-ide-diff-ask-ai
+            aria-label={t('ide.diffAskAiReview')}
+            title={t('ide.diffAskAiReview')}
             disabled={!diffPair.hasChanges}
             className="shrink-0 whitespace-nowrap"
             onClick={handleAskAiReview}
           >
             <Sparkles className="size-3 shrink-0" />
-            <span>{t('ide.diffAskAiReview')}</span>
+            <span className="hidden @[380px]:inline">{t('ide.diffAskAiReview')}</span>
           </Button>
         </div>
       </div>
 
-      {/* Diff Content or Honest Empty State */}
+      {/* Diff Content or Honest Error / Empty State */}
       {loading ? (
         <div className="flex flex-1 items-center justify-center p-6 text-[12px] text-ink-3">
           {t('ide.loading')}
+        </div>
+      ) : errorMessage && !diffPair.hasChanges ? (
+        <div
+          role="alert"
+          data-slot="ide-diff-error"
+          className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
+        >
+          <p className="text-[12.5px] text-red-ink">{errorMessage}</p>
+          <div className="flex items-center gap-2">
+            {onRetry && (
+              <Button size="xs" variant="default" data-ide-diff-retry onClick={onRetry}>
+                {t('common.retry')}
+              </Button>
+            )}
+            <Button size="xs" variant="primary" data-ide-diff-return-edit onClick={onClose}>
+              {t('ide.diffReturnEdit')}
+            </Button>
+          </div>
         </div>
       ) : !diffPair.hasChanges ? (
         <div

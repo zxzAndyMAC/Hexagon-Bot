@@ -305,9 +305,13 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
       document.querySelector<HTMLButtonElement>('[data-login-confirm-open]')!.click()
     })
     await flush()
-    expect(invoke).toHaveBeenCalledWith('hex_open_external_https', {
-      href: 'https://auth.codex.example/device?code=1234',
-    })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_open_external_https',
+      {
+        href: 'https://auth.codex.example/device?code=1234',
+      },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
 
     // Empty Enter submits exact 1-byte "\n"
     const form = document.querySelector<HTMLFormElement>('[data-slot="backend-login-terminal"] form')!
@@ -316,10 +320,14 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })
     await flush()
-    expect(invoke).toHaveBeenCalledWith('hex_backend_login_write', {
-      sessionId: 'sess-pty-1',
-      input: '\n',
-    })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_backend_login_write',
+      {
+        sessionId: 'sess-pty-1',
+        input: '\n',
+      },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
 
     // Non-empty device code sends `${input}\n` and clears input
     await act(async () => {
@@ -329,10 +337,14 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })
     await flush()
-    expect(invoke).toHaveBeenCalledWith('hex_backend_login_write', {
-      sessionId: 'sess-pty-1',
-      input: 'DEV-9988\n',
-    })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_backend_login_write',
+      {
+        sessionId: 'sess-pty-1',
+        input: 'DEV-9988\n',
+      },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
     expect(input.value).toBe('')
 
     // Exit event triggers automatic probeAllBackends() and displays auth success banner
@@ -377,7 +389,11 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
       document.querySelector<HTMLButtonElement>('[data-login-cancel-close]')!.click()
     })
     await flush()
-    expect(invoke).toHaveBeenCalledWith('hex_backend_login_close', { sessionId: 'sess-active-2' })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_backend_login_close',
+      { sessionId: 'sess-active-2' },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
     expect(unlistenOut).toHaveBeenCalledTimes(1)
     expect(unlistenExit).toHaveBeenCalledTimes(1)
     expect(onClose).toHaveBeenCalledTimes(1)
@@ -468,7 +484,11 @@ describe('W351 Test 2: Tauri BackendLoginTerminal lifecycle, ring buffer, URL sa
     })
     await flush()
 
-    expect(invoke).toHaveBeenCalledWith('hex_backend_login_close', { sessionId: 'sess-late-3' })
+    expect(invoke).toHaveBeenCalledWith(
+      'hex_backend_login_close',
+      { sessionId: 'sess-late-3' },
+      { headers: { 'X-Hexagon-Locale': expect.any(String) } },
+    )
     expect(unlistenOut).toHaveBeenCalledTimes(1)
     expect(unlistenExit).toHaveBeenCalledTimes(1)
     expect(document.querySelector('[data-login-input]')?.hasAttribute('disabled')).toBe(true)

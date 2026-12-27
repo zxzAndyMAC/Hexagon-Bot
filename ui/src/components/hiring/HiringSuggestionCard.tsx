@@ -29,12 +29,12 @@ export function HiringSuggestionCard({
       <div className="flex flex-wrap items-center gap-2">
         <UserPlus className="size-3.5 shrink-0 text-ink-2" aria-hidden="true" />
         <span className="text-[13.5px] font-semibold text-ink" data-hiring-suggestion-title>
-          {t(suggestion.roleTitleKey)}
+          {suggestion.customTitle?.trim() || t(suggestion.roleTitleKey)}
         </span>
         <Badge variant="neutral">{t('hiring.suggestionBadge')}</Badge>
       </div>
       <p className="line-clamp-2 text-[12.5px] leading-snug text-ink-2" data-hiring-suggestion-summary>
-        {t(suggestion.summaryKey)}
+        {suggestion.customSummary?.trim() || t(suggestion.summaryKey)}
       </p>
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
         <div className="flex flex-wrap gap-1">

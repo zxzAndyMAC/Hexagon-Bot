@@ -27,6 +27,7 @@ import { isComposingEvent } from '@/keymap'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
 import { Textarea } from '@/components/ui/input'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { VoiceDictationControl } from '@/components/voice/VoiceDictationControl'
@@ -155,9 +156,13 @@ export function CandidateInterviewStage({
             <Button
               size="xs"
               variant="default"
+              loading={submitting}
+              disabled={submitting}
               data-hiring-swap-btn
-              aria-expanded={swapOpen}
-              onClick={() => setSwapOpen((v) => !v)}
+              aria-expanded={swapOpen && !submitting}
+              onClick={() => {
+                if (!submitting) setSwapOpen((v) => !v)
+              }}
             >
               <RefreshCw className="size-3" />
               <span>{t('hiring.swapBtn')}</span>
@@ -168,7 +173,7 @@ export function CandidateInterviewStage({
               )}
             </Button>
 
-            {swapOpen && (
+            {swapOpen && !submitting && (
               <div
                 role="dialog"
                 aria-label={t('hiring.swapPopoverTitle')}
@@ -257,11 +262,12 @@ export function CandidateInterviewStage({
               <Button
                 size="xs"
                 variant="default"
+                disabled={submitting}
                 data-hiring-peer-review-btn
-                aria-disabled={!hasEligibleVeterans ? 'true' : undefined}
+                aria-disabled={!hasEligibleVeterans || submitting ? 'true' : undefined}
                 className={!hasEligibleVeterans ? 'opacity-50' : ''}
                 onClick={() => {
-                  if (!hasEligibleVeterans) return
+                  if (!hasEligibleVeterans || submitting) return
                   onOpenPeerReview()
                 }}
               >
@@ -275,12 +281,32 @@ export function CandidateInterviewStage({
           </Tooltip>
 
           {/* 1-click Offer CTA */}
-          <Button size="xs" variant="ink" data-hiring-offer-btn onClick={onOpenOffer}>
+          <Button
+            size="xs"
+            variant="ink"
+            disabled={submitting}
+            data-hiring-offer-btn
+            onClick={() => {
+              if (!submitting) onOpenOffer()
+            }}
+          >
             <UserCheck className="size-3" />
             <span>{t('hiring.extendOfferBtn')}</span>
           </Button>
         </div>
       </header>
+
+      {submitting && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-hiring-submitting-status
+          className="flex shrink-0 items-center gap-2 border-b border-line-soft bg-inset px-4 py-1.5 text-[12px] text-ink-2"
+        >
+          <Spinner size={13} />
+          <span className="truncate">{t('hiring.submittingBannerTitle')}</span>
+        </div>
+      )}
 
       {/* Main interview column */}
       <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">

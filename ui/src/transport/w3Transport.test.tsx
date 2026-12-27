@@ -199,14 +199,14 @@ describe('Wave 3 TauriTransport & Store IPC Contracts', () => {
 
     const s1 = await t.cliStatus()
     expect(s1.status).toBe('unavailable')
-    expect(invoke).toHaveBeenNthCalledWith(1, 'hex_cli_status', {})
+    expect(invoke).toHaveBeenNthCalledWith(1, 'hex_cli_status', {}, { headers: { 'X-Hexagon-Locale': expect.any(String) } })
 
     const s2 = await t.installCli()
     expect(s2.status).toBe('unavailable')
-    expect(invoke).toHaveBeenNthCalledWith(2, 'hex_install_cli', {})
+    expect(invoke).toHaveBeenNthCalledWith(2, 'hex_install_cli', {}, { headers: { 'X-Hexagon-Locale': expect.any(String) } })
 
     await t.enableNotifications()
-    expect(invoke).toHaveBeenNthCalledWith(3, 'hex_enable_notifications', {})
+    expect(invoke).toHaveBeenNthCalledWith(3, 'hex_enable_notifications', {}, { headers: { 'X-Hexagon-Locale': expect.any(String) } })
   })
 
   it('routes CompleteConnectorAuth strictly by plan.uses_local_delegate (false -> nativeCommand, true -> command)', async () => {

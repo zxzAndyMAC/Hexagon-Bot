@@ -69,6 +69,8 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
   const [allTabsPos, setAllTabsPos] = useState<CSSProperties | null>(null)
 
   const activeTab = workbenchTabs.find((tb) => tb.id === activeWorkbenchTabId) ?? workbenchTabs[0] ?? null
+  const hasBrowserTab = workbenchTabs.some((tb) => tb.kind === 'browser')
+  const isBrowserActive = activeTab?.kind === 'browser'
   const workspace = activeSessionId
     ? (snapshots[activeSessionId]?.summary.workspace ??
         sessions.find((s) => s.session_id === activeSessionId)?.workspace ??
@@ -358,7 +360,16 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
 
       {/* Active Workbench Body */}
       <div className="min-h-0 flex-1 overflow-hidden">
-        {!activeTab || activeTab.kind === 'launcher' ? (
+        {hasBrowserTab && (
+          <div
+            data-slot="workbench-browser-keepalive"
+            aria-hidden={!isBrowserActive || undefined}
+            className={isBrowserActive ? 'h-full min-h-0 w-full overflow-hidden' : 'hidden'}
+          >
+            <BrowserCuaSidecar />
+          </div>
+        )}
+        {isBrowserActive ? null : !activeTab || activeTab.kind === 'launcher' ? (
           <div
             data-slot="workbench-launcher"
             className="flex h-full flex-col items-center justify-center overflow-y-auto p-6"
@@ -395,8 +406,6 @@ export function RightWorkbench({ clearMacTrafficLights = false }: { clearMacTraf
               </div>
             </div>
           </div>
-        ) : activeTab.kind === 'browser' ? (
-          <BrowserCuaSidecar />
         ) : activeTab.kind === 'ide' ? (
           <Suspense
             fallback={

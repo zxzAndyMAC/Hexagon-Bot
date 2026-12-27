@@ -314,8 +314,12 @@ export function HiringDrawer() {
           onComposerDraftChange={setComposerDraft}
           onSendTurn={(text, speakReply) => void sendHiringInterviewTurn({ text, speakReply })}
           onSwapCandidate={(tags, note) => void swapHiringCandidate({ negativeTags: tags, note })}
-          onOpenPeerReview={() => setHiringPeerReviewOpen(true)}
-          onOpenOffer={() => setOfferOpen(true)}
+          onOpenPeerReview={() => {
+            if (!hiringSubmitting) setHiringPeerReviewOpen(true)
+          }}
+          onOpenOffer={() => {
+            if (!hiringSubmitting) setOfferOpen(true)
+          }}
           onRequestExit={() => setDiscardOpen(true)}
         />
       ) : (

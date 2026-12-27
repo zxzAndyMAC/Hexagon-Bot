@@ -98,7 +98,135 @@ export function inlineContentFingerprint(kind: InlineArtifactKind, content: stri
 const WRITE_TOOLS = new Set(['apply_patch', 'native_write', 'write_file'])
 const EXT_RE = /\.(html?|svg)$/i
 const FENCE_RE = /(?:^|\n)[ \t]*(```+|~~~+)[ \t]*([^\s`~]*)[ \t]*\n([\s\S]*?)\n[ \t]*\1[ \t]*(?=\n|$)/g
+const SVG_SOURCE_START_RE = /^\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:<!DOCTYPE\s+svg\b[^>]*>\s*)?(?:<!--[\s\S]*?-->\s*)*<svg[\s>]/i
+const SVG_LANG_RE = /^(?:svg|svg\+xml|image\/svg\+xml)$/i
 const utf8Enc = new TextEncoder()
+
+export function isSvgSourceContent(code: string): boolean {
+  return SVG_SOURCE_START_RE.test(code)
+}
+
+function chooseSafeBacktickFence(body: string): string {
+  let maxRun = 2
+  const matches = body.match(/`+/g)
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) maxRun = m.length
+    }
+  }
+  return '`'.repeat(maxRun + 1)
+}
+
+function findBalancedSvgEnd(source: string, openSvgStart: number): number {
+  const tagRe = /<(\/?)svg\b[^>]*>/gi
+  tagRe.lastIndex = openSvgStart
+  let depth = 0
+  for (let m = tagRe.exec(source); m !== null; m = tagRe.exec(source)) {
+    const isClose = m[1] === '/'
+    const isSelfClosing = !isClose && /\/\s*>$/.test(m[0])
+    if (isClose) {
+      depth -= 1
+      if (depth === 0) return tagRe.lastIndex
+    } else if (!isSelfClosing) {
+      depth += 1
+    } else if (depth === 0) {
+      return tagRe.lastIndex
+    }
+  }
+  return -1
+}
+
+/**
+ * V42-P1-8 (INV-V42-12): Pure-JS preprocessor that promotes standalone balanced `<svg>...</svg>`
+ * blocks (outside fenced code blocks and inline backticks) into fenced ```svg blocks so they
+ * render inside sandboxed `<InlineArtifactPreviewCard kind="svg" />` (0 `rehype-raw`, 0 `dangerouslySetInnerHTML`).
+ */
+export function promoteStandaloneSvgBlocks(markdown: string): string {
+  if (!markdown || !/<svg[\s>]/i.test(markdown)) return markdown
+  const out: string[] = []
+  let i = 0
+  let activeFenceChar = ''
+  let activeFenceLen = 0
+  let inlineTickLen = 0
+
+  while (i < markdown.length) {
+    const atLineStart = i === 0 || markdown[i - 1] === '\n'
+
+    // Track fenced code blocks line-by-line (never mutate anything inside fences).
+    if (atLineStart && inlineTickLen === 0) {
+      let j = i
+      while (j < markdown.length && (markdown[j] === ' ' || markdown[j] === '\t')) j += 1
+      const ch = markdown[j]
+      if (ch === '`' || ch === '~') {
+        let k = j
+        while (k < markdown.length && markdown[k] === ch) k += 1
+        const runLen = k - j
+        if (runLen >= 3) {
+          const lineEnd = markdown.indexOf('\n', k)
+          const endIdx = lineEnd === -1 ? markdown.length : lineEnd + 1
+          const rest = markdown.slice(k, lineEnd === -1 ? markdown.length : lineEnd)
+          if (activeFenceChar === '') {
+            if (ch !== '`' || !rest.includes('`')) {
+              activeFenceChar = ch
+              activeFenceLen = runLen
+            }
+          } else if (activeFenceChar === ch && runLen >= activeFenceLen && /^\s*$/.test(rest)) {
+            activeFenceChar = ''
+            activeFenceLen = 0
+          }
+          out.push(markdown.slice(i, endIdx))
+          i = endIdx
+          continue
+        }
+      }
+      if (activeFenceChar !== '') {
+        const lineEnd = markdown.indexOf('\n', i)
+        const endIdx = lineEnd === -1 ? markdown.length : lineEnd + 1
+        out.push(markdown.slice(i, endIdx))
+        i = endIdx
+        continue
+      }
+    }
+
+    // Track inline backtick spans so inline `<svg>` code snippets are never promoted.
+    if (markdown[i] === '`') {
+      let k = i
+      while (k < markdown.length && markdown[k] === '`') k += 1
+      const runLen = k - i
+      if (inlineTickLen === 0) inlineTickLen = runLen
+      else if (inlineTickLen === runLen) inlineTickLen = 0
+      out.push(markdown.slice(i, k))
+      i = k
+      continue
+    }
+
+    if (inlineTickLen === 0 && markdown[i] === '<') {
+      const slice = markdown.slice(i)
+      const startMatch = /^(?:<\?xml[\s\S]*?\?>\s*)?(?:<!DOCTYPE\s+svg\b[^>]*>\s*)?<svg[\s>]/i.exec(slice)
+      if (startMatch) {
+        const svgTagOffset = startMatch[0].search(/<svg[\s>]/i)
+        const endIdx = findBalancedSvgEnd(markdown, i + svgTagOffset)
+        if (endIdx > i) {
+          const svgBlock = markdown.slice(i, endIdx).trim()
+          if (utf8Enc.encode(svgBlock).byteLength <= INLINE_ARTIFACT_MAX_BYTES) {
+            const fence = chooseSafeBacktickFence(svgBlock)
+            const prev = out.length > 0 ? out[out.length - 1] : ''
+            const lead = prev.length === 0 || prev.endsWith('\n\n') ? '' : prev.endsWith('\n') ? '\n' : '\n\n'
+            const trail = endIdx >= markdown.length ? '' : markdown[endIdx] === '\n' ? '\n' : '\n\n'
+            out.push(`${lead}${fence}svg\n${svgBlock}\n${fence}${trail}`)
+            i = endIdx
+            continue
+          }
+        }
+      }
+    }
+
+    out.push(markdown[i])
+    i += 1
+  }
+
+  return out.join('')
+}
 
 export function extractReceiptInlineArtifacts(receipts: readonly ToolReceiptSummary[], prefix: string): InlineReceiptArtifact[] {
   const byPath = new Map<string, InlineReceiptArtifact>()
@@ -120,11 +248,17 @@ export function extractReceiptInlineArtifacts(receipts: readonly ToolReceiptSumm
 
 export function extractMarkdownInlineFingerprints(markdown: string): Set<string> {
   const set = new Set<string>()
+  const normalized = promoteStandaloneSvgBlocks(markdown)
   FENCE_RE.lastIndex = 0
-  for (let m = FENCE_RE.exec(markdown); m !== null; m = FENCE_RE.exec(markdown)) {
+  for (let m = FENCE_RE.exec(normalized); m !== null; m = FENCE_RE.exec(normalized)) {
     const lang = (m[2] ?? '').trim().toLowerCase()
     const body = (m[3] ?? '').replace(/\n$/, '')
-    const kind: InlineArtifactKind | null = lang === 'html' || lang === 'htm' ? 'html' : lang === 'svg' || ((!lang || lang === 'xml') && /^\s*<svg[\s>]/i.test(body)) ? 'svg' : null
+    const kind: InlineArtifactKind | null =
+      lang === 'html' || lang === 'htm'
+        ? 'html'
+        : SVG_LANG_RE.test(lang) || ((!lang || lang === 'xml') && isSvgSourceContent(body))
+          ? 'svg'
+          : null
     if (kind && utf8Enc.encode(body).byteLength <= INLINE_ARTIFACT_MAX_BYTES) set.add(inlineContentFingerprint(kind, body))
   }
   return set

@@ -267,7 +267,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
                 updatedAny = true
                 return {
                   ...receipt,
-                  status: resolution === 'rejected' ? ('failed' as const) : ('committed' as const),
+                  status: resolution === 'rejected' ? ('failed' as const) : ('running' as const),
                   payload: { ...receipt.payload, resolution },
                 }
               }
