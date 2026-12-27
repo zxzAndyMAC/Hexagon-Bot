@@ -1,10 +1,10 @@
 // ADE-CORE-P2 Wave P2-A: Keyboard-accessible LSP Hover / Goto-Definition / Find-References Popover.
 // Displays symbol signature, source tier badge (`l0_lexer` / `l1_lsp`), warm/dormant LSP host badge,
 // and interactive definition / references jump list.
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, Code2, Crosshair, Search, X } from 'lucide-react'
-import type { LspPosition, WorkspaceScopeId } from '@hexagon/protocol-ts'
+import type { LspLanguageId, LspPosition, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { EMPTY_LSP_INSTANCES, EMPTY_LSP_LOCATIONS, lspPositionKey } from '@/stores/codeIntelPulseSlice'
@@ -20,6 +20,47 @@ export interface LspSymbolHoverPopoverProps {
   position: LspPosition
   onClose: () => void
   onNavigateLocation: (relPath: string, line: number) => void
+}
+
+function inferLspLanguageIdForPath(relPath: string | null): LspLanguageId | null {
+  if (!relPath) return null
+  const lower = relPath.toLowerCase()
+  const dot = lower.lastIndexOf('.')
+  if (dot <= 0) return null
+  const ext = lower.slice(dot + 1)
+  switch (ext) {
+    case 'rs':
+      return 'rust'
+    case 'ts':
+    case 'tsx':
+    case 'mts':
+    case 'cts':
+      return 'type_script'
+    case 'js':
+    case 'jsx':
+    case 'mjs':
+    case 'cjs':
+      return 'java_script'
+    case 'py':
+    case 'pyi':
+      return 'python'
+    case 'go':
+      return 'go'
+    case 'swift':
+      return 'swift'
+    case 'm':
+    case 'mm':
+      return 'obj_c'
+    case 'c':
+    case 'h':
+    case 'cc':
+    case 'cpp':
+    case 'cxx':
+    case 'hpp':
+      return 'cpp'
+    default:
+      return null
+  }
 }
 
 export function LspSymbolHoverPopover({
@@ -45,18 +86,23 @@ export function LspSymbolHoverPopover({
   const queryLspGotoDefinition = useAppStore((s) => s.queryLspGotoDefinition)
   const queryLspFindReferences = useAppStore((s) => s.queryLspFindReferences)
   const refreshLspHostStatus = useAppStore((s) => s.refreshLspHostStatus)
+  const [queriedDefKey, setQueriedDefKey] = useState<string | null>(null)
+  const [queriedRefsKey, setQueriedRefsKey] = useState<string | null>(null)
+
+  const posLine = position.line
+  const posChar = position.character
 
   useEffect(() => {
     if (!open || !workspaceScopeId || !relPath) return
     let cancelled = false
     void (async () => {
-      await queryLspHover(workspaceScopeId, relPath, position)
+      await queryLspHover(workspaceScopeId, relPath, { line: posLine, character: posChar })
       if (!cancelled) void refreshLspHostStatus()
     })()
     return () => {
       cancelled = true
     }
-  }, [open, workspaceScopeId, relPath, position, queryLspHover, refreshLspHostStatus])
+  }, [open, workspaceScopeId, relPath, posLine, posChar, queryLspHover, refreshLspHostStatus])
 
   useEffect(() => {
     if (!open) return
@@ -73,12 +119,20 @@ export function LspSymbolHoverPopover({
   if (!open || !workspaceScopeId || !relPath) return null
 
   const instances = lspHostStatus?.instances ?? EMPTY_LSP_INSTANCES
-  const scopeInstance = instances.find((i) => i.workspace_scope_id === workspaceScopeId)
+  const targetLangId = inferLspLanguageIdForPath(relPath)
+  const scopeInstance = targetLangId
+    ? instances.find(
+        (i) => i.workspace_scope_id === workspaceScopeId && i.language_id === targetLangId,
+      )
+    : instances.find((i) => i.workspace_scope_id === workspaceScopeId)
   const isWarm = scopeInstance?.state === 'warm'
   const sourceTier: 'l1_lsp' | 'l0_lexer' = isWarm ? 'l1_lsp' : 'l0_lexer'
+  const defEmpty = queriedDefKey === posKey && !defBusy && definitions.length === 0
+  const refsEmpty = queriedRefsKey === posKey && !refsBusy && references.length === 0
 
   const handleGotoDefinition = async () => {
-    const locs = await queryLspGotoDefinition(workspaceScopeId, relPath, position)
+    const locs = await queryLspGotoDefinition(workspaceScopeId, relPath, { line: posLine, character: posChar })
+    setQueriedDefKey(posKey)
     void refreshLspHostStatus()
     if (locs.length === 1) {
       onNavigateLocation(locs[0].rel_path, locs[0].range.start.line + 1)
@@ -86,7 +140,8 @@ export function LspSymbolHoverPopover({
   }
 
   const handleFindReferences = async () => {
-    await queryLspFindReferences(workspaceScopeId, relPath, position, true)
+    await queryLspFindReferences(workspaceScopeId, relPath, { line: posLine, character: posChar }, true)
+    setQueriedRefsKey(posKey)
     void refreshLspHostStatus()
   }
 
@@ -168,7 +223,7 @@ export function LspSymbolHoverPopover({
         </Button>
       </div>
 
-      {definitions.length > 0 && (
+      {definitions.length > 0 ? (
         <div className="flex flex-col gap-1" data-lsp-definitions-list>
           <div className="text-[11.5px] font-medium text-ink-3">
             {t('p2a.definitionsCount', { count: definitions.length })}
@@ -189,9 +244,16 @@ export function LspSymbolHoverPopover({
             </button>
           ))}
         </div>
-      )}
+      ) : defEmpty ? (
+        <div
+          data-lsp-definitions-empty
+          className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-3"
+        >
+          {t('p2a.lspNoDefinitions')}
+        </div>
+      ) : null}
 
-      {references.length > 0 && (
+      {references.length > 0 ? (
         <div className="flex flex-col gap-1" data-lsp-references-list>
           <div className="flex items-center justify-between text-[11.5px] font-medium text-ink-3">
             <span>{t('p2a.referencesCount', { count: references.length })}</span>
@@ -213,7 +275,14 @@ export function LspSymbolHoverPopover({
             </button>
           ))}
         </div>
-      )}
+      ) : refsEmpty ? (
+        <div
+          data-lsp-references-empty
+          className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-ink-3"
+        >
+          {t('p2a.lspNoReferences')}
+        </div>
+      ) : null}
     </div>
   )
 }

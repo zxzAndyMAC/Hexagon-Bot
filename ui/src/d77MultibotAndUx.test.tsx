@@ -908,33 +908,39 @@ describe('D77-4 Group 5 (v1.1): 16 KiB inline text cap, 128 KiB non-PDF text att
     expect(onSend).toHaveBeenCalledTimes(1)
     expect(useAppStore.getState().toasts.some((t) => t.tone === 'err')).toBe(false)
 
-    // 2b. 16_385 B ASCII blocked pre-submit, preserving draft & guiding file attachment
+    // 2b. 16_385 B ASCII disables Send button, shows visible 16 KiB + file attachment inline banner, preserves draft, 0 sends
     onSend.mockClear()
     await act(async () => {
       useAppStore.setState({ toasts: [], draftsBySession: { [sid]: overAscii } })
     })
+    const asciiSendBtn = composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!
+    expect(asciiSendBtn.disabled).toBe(true)
+    const asciiBanner = composerEl.querySelector<HTMLElement>('[data-slot="composer-over-budget-banner"]')!
+    expect(asciiBanner).not.toBeNull()
+    expect(asciiBanner.textContent).toContain('16 KiB')
+    expect(asciiBanner.textContent?.toLowerCase()).toContain('file attachment')
     await act(async () => {
-      composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
+      asciiSendBtn.click()
     })
     expect(onSend).not.toHaveBeenCalled()
     expect(useAppStore.getState().draftsBySession[sid]).toBe(overAscii)
-    const asciiToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
-    expect(asciiToast?.text).toContain('16 KiB')
-    expect(asciiToast?.text.toLowerCase()).toContain('file attachment')
 
-    // 2c. Multi-byte UTF-8 CJK (5_462 chars = 16_386 B > 16_384 B) blocked pre-submit with file-attachment guidance
+    // 2c. Multi-byte UTF-8 CJK (5_462 chars = 16_386 B > 16_384 B) disables Send button & shows 16 KiB file-attachment guidance
     onSend.mockClear()
     await act(async () => {
       useAppStore.setState({ toasts: [], draftsBySession: { [sid]: overUtf8Cjk } })
     })
+    const cjkSendBtn = composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!
+    expect(cjkSendBtn.disabled).toBe(true)
+    const cjkBanner = composerEl.querySelector<HTMLElement>('[data-slot="composer-over-budget-banner"]')!
+    expect(cjkBanner).not.toBeNull()
+    expect(cjkBanner.textContent).toContain('16 KiB')
+    expect(cjkBanner.textContent?.toLowerCase()).toContain('file attachment')
     await act(async () => {
-      composerEl.querySelector<HTMLButtonElement>('[data-send-btn]')!.click()
+      cjkSendBtn.click()
     })
     expect(onSend).not.toHaveBeenCalled()
     expect(useAppStore.getState().draftsBySession[sid]).toBe(overUtf8Cjk)
-    const cjkToast = useAppStore.getState().toasts.find((t) => t.tone === 'err')
-    expect(cjkToast?.text).toContain('16 KiB')
-    expect(cjkToast?.text.toLowerCase()).toContain('file attachment')
 
     // 3. Friendly hiring & validation_failed formatting
     const hiringCard = parseStructuredChatError({
@@ -1276,9 +1282,10 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
       expect(zhSection.getAttribute('data-execution-mode-readonly')).toBe('true')
       expect(zhSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
       expect(zhSection.textContent).toContain('本机登录直连（Tier 2）')
-      expect(zhSection.textContent).toContain('HOME')
-      expect(zhSection.textContent).toContain('0700')
-      expect(zhSection.textContent).toContain('cwd')
+      expect(zhSection.textContent).toContain('真实')
+      expect(zhSection.textContent).toContain('私密临时工作目录')
+      expect(zhSection.textContent).toContain('当前工作文件夹')
+      expect(zhSection.textContent).not.toMatch(/\b(0700|cwd|HOME)\b/)
       expect(zhSection.textContent).toContain('模型服务商')
       expect(zhSection.querySelector('[data-native-exec-unbound-isolation]')).not.toBeNull()
       expect(
@@ -1305,9 +1312,10 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
       expect(enSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
       expect(enSection.textContent).toContain('Local Login Direct (Tier 2)')
       expect(enSection.textContent).toContain('unmodified official binaries')
-      expect(enSection.textContent).toContain('HOME')
-      expect(enSection.textContent).toContain('0700')
-      expect(enSection.textContent).toContain('cwd')
+      expect(enSection.textContent).toContain('real local account')
+      expect(enSection.textContent).toContain('temporary workspace')
+      expect(enSection.textContent).toContain('working folder')
+      expect(enSection.textContent).not.toMatch(/\b(0700|cwd|HOME)\b/)
       expect(enSection.textContent).toContain('Model Providers')
       expect(enSection.querySelector('[data-native-exec-unbound-isolation]')).not.toBeNull()
       expect(

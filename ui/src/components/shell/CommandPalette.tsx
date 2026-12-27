@@ -26,6 +26,7 @@ export function CommandPalette() {
   const selectSession = useAppStore((s) => s.selectSession)
   const bots = useAppStore((s) => s.bots)
   const groups = useAppStore((s) => s.groups)
+  const selectGroup = useAppStore((s) => s.selectGroup)
   const debugLoggingEnabled = useAppStore((s) => Boolean(s.debugLogStatus?.enabled))
   const setDebugLogging = useAppStore((s) => s.setDebugLogging)
   const exportDebugBundle = useAppStore((s) => s.exportDebugBundle)
@@ -124,6 +125,33 @@ export function CommandPalette() {
                 <Icon name="sparkle" size={14} className="text-accent-ink" />
                 <span className="flex-1">{t('palette.cmdAiCompose')}</span>
                 <ShortcutKbd binding={bindingFor('aiCreateBotOrGroup')} />
+              </CommandItem>
+              <CommandItem
+                data-cmd-group-coordinator
+                keywords={['coordinator', 'lead', 'lead_bot', 'group', 'routing', '总控', '总控模式', '主控']}
+                onSelect={() =>
+                  run(() => {
+                    const activeTarget = activeSessionId
+                      ? (snapshots[activeSessionId]?.summary.target ??
+                        sessions.find((s) => s.session_id === activeSessionId)?.target)
+                      : undefined
+                    const targetGroupId =
+                      activeTarget?.kind === 'group_chat'
+                        ? activeTarget.group_id
+                        : groups[0]?.group_id ?? null
+                    if (targetGroupId) selectGroup(targetGroupId)
+                    setActiveView('bots')
+                    setTimeout(() => {
+                      document.getElementById('group-coordinator-section')?.scrollIntoView?.({
+                        behavior: 'smooth',
+                        block: 'start',
+                      })
+                    }, 0)
+                  })
+                }
+              >
+                <Icon name="users" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdGroupCoordinator')}</span>
               </CommandItem>
               <CommandItem
                 data-cmd-bind-workspace

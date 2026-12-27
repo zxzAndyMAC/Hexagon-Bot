@@ -42,6 +42,57 @@ export const EMPTY_SEMANTIC_KEYFRAMES: readonly SemanticKeyframe[] = Object.free
 
 export const CURSOR_SAMPLE_INTERVAL_MS = 50 as const // 20Hz
 export const MAX_CURSOR_TRACE_BYTES = 8_192 as const
+export const MAX_VISUAL_BUNDLE_WIRE_BYTES = 56 * 1024 // < 56 KiB UDS frame budget (INV-V43-09)
+
+const visualUtf8Encoder = new TextEncoder()
+
+function stripNullishOptionals<V>(value: V): V {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNullishOptionals(item)) as unknown as V
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === undefined || v === null) continue
+      out[k] = stripNullishOptionals(v)
+    }
+    return out as V
+  }
+  return value
+}
+
+function downsampleStrokePoints(points: readonly BrushPoint[], targetLen: number): BrushPoint[] {
+  if (points.length <= targetLen || targetLen < 2) return [...points]
+  const out: BrushPoint[] = [points[0]]
+  const step = (points.length - 1) / (targetLen - 1)
+  for (let i = 1; i < targetLen - 1; i += 1) {
+    out.push(points[Math.round(i * step)])
+  }
+  out.push(points[points.length - 1])
+  return out
+}
+
+function fitBrushStrokesToWireBudget(
+  buildPayload: (strokes: BrushStroke[]) => unknown,
+  strokes: BrushStroke[],
+  maxBytes = MAX_VISUAL_BUNDLE_WIRE_BYTES,
+): BrushStroke[] {
+  let current = strokes
+  for (let pass = 0; pass < 8; pass += 1) {
+    const wireLen = visualUtf8Encoder.encode(JSON.stringify(buildPayload(current))).byteLength
+    if (wireLen <= maxBytes) return current
+    let shrunk = false
+    current = current.map((stroke) => {
+      const pts = stroke.points ?? []
+      if (stroke.kind.kind !== 'freehand' || pts.length <= 4) return stroke
+      shrunk = true
+      const nextTarget = Math.max(4, Math.ceil(pts.length / 2))
+      return { ...stroke, points: downsampleStrokePoints(pts, nextTarget) }
+    })
+    if (!shrunk) break
+  }
+  return current
+}
 
 /** Strictly aligned with `crates/hex-desktop/src/bridge/validation.rs::valid_css_property`. */
 export const ALLOWED_CSS_PROPERTIES = Object.freeze([
@@ -228,6 +279,7 @@ export interface VisualOverlaySlice {
   clearBrushStrokes: () => void
   setBrushScreenshotRef: (sha256: Sha256Hex | null) => void
   recordCursorSample: (sample: CursorSample) => boolean
+  recordCursorKeyframe: (keyframe: SemanticKeyframe) => boolean
   setCursorKeyframes: (keyframes: SemanticKeyframe[]) => void
   clearCursorTrace: () => void
   submitVisualAnnotationBundle: (
@@ -251,6 +303,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
   let inFlightPick = false
   let inFlightCss = false
   let inFlightSubmit = false
+  let cursorWindowOffsetMs = 0
 
   return {
     visualDocumentEpoch: null,
@@ -269,6 +322,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
     syncVisualDocumentEpoch: (epoch) => {
       const cur = get().visualDocumentEpoch
       if (cur === epoch) return
+      cursorWindowOffsetMs = 0
       const hadPendingEdits =
         cur !== null &&
         (get().pickedElements.length > 0 ||
@@ -361,9 +415,65 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
     },
 
     removePickedElement: (indexZeroBased) => {
-      set((s) => ({
-        pickedElements: s.pickedElements.filter((_, idx) => idx !== indexZeroBased),
-      }) as Partial<T>)
+      set((s) => {
+        if (indexZeroBased < 0 || indexZeroBased >= s.pickedElements.length) {
+          return { visualError: null } as Partial<T>
+        }
+        const removedRef = indexZeroBased + 1
+        const nextElements = s.pickedElements.filter((_, idx) => idx !== indexZeroBased)
+        const nextElemCount = nextElements.length
+
+        // Prune removed element CSS diffs & re-index remaining ref_index values.
+        let nextCssDiffPatch = s.cssDiffPatch
+        if (nextCssDiffPatch) {
+          const remainingEntries = (nextCssDiffPatch.entries ?? [])
+            .filter((entry) => entry.ref_index !== removedRef)
+            .map((entry) =>
+              entry.ref_index > removedRef ? { ...entry, ref_index: entry.ref_index - 1 } : entry,
+            )
+          nextCssDiffPatch =
+            nextElemCount > 0 && remainingEntries.length > 0
+              ? { ...nextCssDiffPatch, entries: remainingEntries }
+              : null
+        }
+
+        // Re-index brush stroke element anchors (pure brush keeps empty anchors when 0 elements remain).
+        const nextStrokes = s.brushStrokes.map((stroke) => {
+          if (nextElemCount === 0) return { ...stroke, anchored_element_indices: [] }
+          const remapped = [
+            ...new Set(
+              (stroke.anchored_element_indices ?? [])
+                .filter((i) => i !== removedRef)
+                .map((i) => (i > removedRef ? i - 1 : i))
+                .filter((i) => i >= 1 && i <= nextElemCount),
+            ),
+          ]
+          return { ...stroke, anchored_element_indices: remapped.length > 0 ? remapped : [1] }
+        })
+
+        // Re-index cursor sample target_ref_idx (omitting field when no element targeted).
+        const nextSamples = s.cursorSamples.map((sample) => {
+          const ref = sample.target_ref_idx
+          if (nextElemCount === 0 || ref == null || ref === removedRef) {
+            const { target_ref_idx: _omit, ...rest } = sample
+            return rest
+          }
+          const mapped = ref > removedRef ? ref - 1 : ref
+          if (mapped < 1 || mapped > nextElemCount) {
+            const { target_ref_idx: _omit, ...rest } = sample
+            return rest
+          }
+          return { ...sample, target_ref_idx: mapped }
+        })
+
+        return {
+          pickedElements: nextElements,
+          cssDiffPatch: nextCssDiffPatch,
+          brushStrokes: nextStrokes,
+          cursorSamples: nextSamples,
+          visualError: null,
+        } as Partial<T>
+      })
     },
 
     clearPickedElements: () => {
@@ -534,16 +644,16 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         points: clampedPoints,
         anchored_element_indices: anchors,
       }
-      set((s) => ({ brushStrokes: [...s.brushStrokes, normalized] }) as Partial<T>)
+      set((s) => ({ brushStrokes: [...s.brushStrokes, normalized], visualError: null }) as Partial<T>)
       return true
     },
 
     undoBrushStroke: () => {
-      set((s) => ({ brushStrokes: s.brushStrokes.slice(0, -1) }) as Partial<T>)
+      set((s) => ({ brushStrokes: s.brushStrokes.slice(0, -1), visualError: null }) as Partial<T>)
     },
 
     clearBrushStrokes: () => {
-      const patch: Partial<VisualOverlaySlice> = { brushStrokes: [] }
+      const patch: Partial<VisualOverlaySlice> = { brushStrokes: [], visualError: null }
       set(patch as Partial<T>)
     },
 
@@ -552,39 +662,118 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
     },
 
     recordCursorSample: (sample) => {
-      const cur = get().cursorSamples
-      if (cur.length >= MAX_CURSOR_TRACE_SAMPLES) return false
-      if (sample.t_ms < 0 || sample.t_ms >= MAX_CURSOR_TRACE_DURATION_MS) return false
-      const last = cur[cur.length - 1]
-      if (last && sample.kind === 'move' && sample.t_ms - last.t_ms < CURSOR_SAMPLE_INTERVAL_MS) {
-        return false
+      if (!Number.isFinite(sample.t_ms) || sample.t_ms < 0) return false
+      const state = get()
+      let samples = state.cursorSamples
+      let keyframes = state.cursorKeyframes
+      if (samples.length === 0 && keyframes.length === 0) {
+        cursorWindowOffsetMs = 0
       }
-      const elemCount = get().pickedElements.length
+
+      const rawMs = Math.floor(sample.t_ms)
+      let relMs = Math.max(0, rawMs - cursorWindowOffsetMs)
+      const maxValidT = MAX_CURSOR_TRACE_DURATION_MS - 1
+
+      // 10-second rolling window: rebase BOTH samples and keyframes so `0 <= t_ms < 10_000` always holds.
+      if (relMs >= MAX_CURSOR_TRACE_DURATION_MS) {
+        const shift = relMs - maxValidT
+        cursorWindowOffsetMs += shift
+        relMs = maxValidT
+        samples = samples
+          .map((item) => ({ ...item, t_ms: item.t_ms - shift }))
+          .filter((item) => item.t_ms >= 0 && item.t_ms < MAX_CURSOR_TRACE_DURATION_MS)
+        keyframes = keyframes
+          .map((kf) => ({ ...kf, t_ms: kf.t_ms - shift }))
+          .filter((kf) => kf.t_ms >= 0 && kf.t_ms < MAX_CURSOR_TRACE_DURATION_MS)
+      }
+
+      const last = samples[samples.length - 1]
+      if (last) {
+        if (relMs < last.t_ms) relMs = last.t_ms
+        if (sample.kind === 'move' && relMs - last.t_ms < CURSOR_SAMPLE_INTERVAL_MS) {
+          return false
+        }
+      }
+
+      const elemCount = state.pickedElements.length
+      const validRef =
+        elemCount > 0 &&
+        sample.target_ref_idx != null &&
+        sample.target_ref_idx >= 1 &&
+        sample.target_ref_idx <= elemCount
+          ? sample.target_ref_idx
+          : undefined
       const clamped: CursorSample = {
-        t_ms: Math.floor(sample.t_ms),
+        t_ms: relMs,
         x_permille: clampPermille(sample.x_permille),
         y_permille: clampPermille(sample.y_permille),
         kind: sample.kind,
-        target_ref_idx:
-          elemCount > 0 &&
-          sample.target_ref_idx != null &&
-          sample.target_ref_idx >= 1 &&
-          sample.target_ref_idx <= elemCount
-            ? sample.target_ref_idx
-            : null,
+        ...(validRef !== undefined ? { target_ref_idx: validRef } : {}),
       }
-      const next = [...cur, clamped]
+
+      let next = [...samples, clamped]
+      while (
+        next.length > MAX_CURSOR_TRACE_SAMPLES ||
+        (next.length > 1 && estimateCursorTraceBytes(next) > MAX_CURSOR_TRACE_BYTES)
+      ) {
+        next = next.slice(1)
+      }
       if (estimateCursorTraceBytes(next) > MAX_CURSOR_TRACE_BYTES) return false
-      set({ cursorSamples: next } as Partial<T>)
+      set({ cursorSamples: next, cursorKeyframes: keyframes } as Partial<T>)
+      return true
+    },
+
+    recordCursorKeyframe: (keyframe) => {
+      if (!Number.isFinite(keyframe.t_ms) || keyframe.t_ms < 0) return false
+      const state = get()
+      let samples = state.cursorSamples
+      let keyframes = state.cursorKeyframes
+      const rawMs = Math.floor(keyframe.t_ms)
+      let relMs = Math.max(0, rawMs - cursorWindowOffsetMs)
+      const maxValidT = MAX_CURSOR_TRACE_DURATION_MS - 1
+      if (relMs >= MAX_CURSOR_TRACE_DURATION_MS) {
+        const shift = relMs - maxValidT
+        cursorWindowOffsetMs += shift
+        relMs = maxValidT
+        samples = samples
+          .map((item) => ({ ...item, t_ms: item.t_ms - shift }))
+          .filter((item) => item.t_ms >= 0 && item.t_ms < MAX_CURSOR_TRACE_DURATION_MS)
+        keyframes = keyframes
+          .map((kf) => ({ ...kf, t_ms: kf.t_ms - shift }))
+          .filter((kf) => kf.t_ms >= 0 && kf.t_ms < MAX_CURSOR_TRACE_DURATION_MS)
+      }
+
+      const lastKf = keyframes[keyframes.length - 1]
+      if (lastKf && relMs <= lastKf.t_ms) {
+        if (lastKf.t_ms < maxValidT) relMs = lastKf.t_ms + 1
+        else keyframes = keyframes.slice(0, -1)
+      }
+      const nextKf: SemanticKeyframe = { ...keyframe, t_ms: relMs }
+      const merged = [...keyframes, nextKf].slice(-MAX_SEMANTIC_KEYFRAMES)
+      set({ cursorSamples: samples, cursorKeyframes: merged } as Partial<T>)
       return true
     },
 
     setCursorKeyframes: (keyframes) => {
-      set({ cursorKeyframes: keyframes.slice(0, MAX_SEMANTIC_KEYFRAMES) } as Partial<T>)
+      const normalized: SemanticKeyframe[] = []
+      for (const kf of keyframes) {
+        const tMs = Math.max(0, Math.floor(kf.t_ms))
+        if (tMs >= MAX_CURSOR_TRACE_DURATION_MS) continue
+        const prev = normalized[normalized.length - 1]
+        if (prev && tMs <= prev.t_ms) continue
+        normalized.push({ ...kf, t_ms: tMs })
+        if (normalized.length >= MAX_SEMANTIC_KEYFRAMES) break
+      }
+      set({ cursorKeyframes: normalized } as Partial<T>)
     },
 
     clearCursorTrace: () => {
-      const patch: Partial<VisualOverlaySlice> = { cursorSamples: [], cursorKeyframes: [] }
+      cursorWindowOffsetMs = 0
+      const patch: Partial<VisualOverlaySlice> = {
+        cursorSamples: [],
+        cursorKeyframes: [],
+        visualError: null,
+      }
       set(patch as Partial<T>)
     },
 
@@ -656,28 +845,46 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
         } as Partial<T>)
         return false
       }
-      const sanitizedSamples: CursorSample[] = s.cursorSamples.map((sample) => ({
-        ...sample,
-        target_ref_idx:
-          elemCount > 0 &&
-          sample.target_ref_idx != null &&
-          sample.target_ref_idx >= 1 &&
-          sample.target_ref_idx <= elemCount
-            ? sample.target_ref_idx
-            : null,
-      }))
+      // Omit undefined/null optional fields so wire payloads have 0 explicit `null` probes (fields.rs MAX_OMITTED_PROBES = 32).
+      const sanitizedSamples: CursorSample[] = s.cursorSamples
+        .filter((sample) => sample.t_ms >= 0 && sample.t_ms < MAX_CURSOR_TRACE_DURATION_MS)
+        .map((sample) => {
+          const validRef =
+            elemCount > 0 &&
+            sample.target_ref_idx != null &&
+            sample.target_ref_idx >= 1 &&
+            sample.target_ref_idx <= elemCount
+              ? sample.target_ref_idx
+              : undefined
+          return {
+            t_ms: Math.floor(sample.t_ms),
+            x_permille: clampPermille(sample.x_permille),
+            y_permille: clampPermille(sample.y_permille),
+            kind: sample.kind,
+            ...(validRef !== undefined ? { target_ref_idx: validRef } : {}),
+          }
+        })
+      const sanitizedKeyframes: SemanticKeyframe[] = []
+      for (const kf of s.cursorKeyframes) {
+        const tMs = Math.floor(kf.t_ms)
+        if (tMs < 0 || tMs >= MAX_CURSOR_TRACE_DURATION_MS) continue
+        const prev = sanitizedKeyframes[sanitizedKeyframes.length - 1]
+        if (prev && tMs <= prev.t_ms) continue
+        sanitizedKeyframes.push({ ...kf, t_ms: tMs })
+        if (sanitizedKeyframes.length >= MAX_SEMANTIC_KEYFRAMES) break
+      }
       const validTrace =
         sanitizedSamples.length > 0 &&
-        s.cursorKeyframes.length >= MIN_SEMANTIC_KEYFRAMES &&
-        s.cursorKeyframes.length <= MAX_SEMANTIC_KEYFRAMES
+        sanitizedKeyframes.length >= MIN_SEMANTIC_KEYFRAMES &&
+        sanitizedKeyframes.length <= MAX_SEMANTIC_KEYFRAMES
           ? {
               trust: 'untrusted_web_content' as const,
               document_epoch: epoch,
               samples: sanitizedSamples,
-              keyframes: s.cursorKeyframes,
+              keyframes: sanitizedKeyframes,
               requires_human_confirmation: true,
             }
-          : null
+          : undefined
       const validCssEntries =
         elemCount > 0 && s.cssDiffPatch?.entries?.length
           ? s.cssDiffPatch.entries.filter(
@@ -687,28 +894,45 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
                 s.pickedElements[entry.ref_index - 1]?.css_selector === entry.selector,
             )
           : []
+      const cleanElements = s.pickedElements.map((el) =>
+        stripNullishOptionals({
+          ...el,
+          trust: 'untrusted_web_content' as const,
+          requires_human_confirmation: true,
+        }),
+      )
+      const cleanCssDiffs =
+        s.cssDiffPatch && validCssEntries.length > 0
+          ? stripNullishOptionals({
+              ...s.cssDiffPatch,
+              entries: validCssEntries,
+              trust: 'untrusted_web_content' as const,
+              requires_human_confirmation: true,
+            })
+          : undefined
 
-      const bundle: MultiElementAnnotationBundle = {
+      const makeWireBundle = (strokes: BrushStroke[]): MultiElementAnnotationBundle => ({
         trust: 'untrusted_web_content',
         document_epoch: epoch,
-        elements: s.pickedElements.map((el) => ({
-          ...el,
-          trust: 'untrusted_web_content',
-          requires_human_confirmation: true,
-        })),
-        css_diffs:
-          s.cssDiffPatch && validCssEntries.length > 0
-            ? {
-                ...s.cssDiffPatch,
-                entries: validCssEntries,
-                trust: 'untrusted_web_content',
-                requires_human_confirmation: true,
-              }
-            : null,
-        brush: validBrush,
-        cursor_trace: validTrace,
+        elements: cleanElements,
+        ...(cleanCssDiffs ? { css_diffs: cleanCssDiffs } : {}),
+        ...(validBrush ? { brush: { ...validBrush, strokes } } : {}),
+        ...(validTrace ? { cursor_trace: validTrace } : {}),
         requires_human_confirmation: true,
-      }
+      })
+
+      const fittedStrokes = validBrush
+        ? fitBrushStrokesToWireBudget(
+            (strokes) => ({
+              op: 'submit_visual_annotation_bundle',
+              session_id: sessionId,
+              bundle: makeWireBundle(strokes),
+              human_confirmed: true,
+            }),
+            validBrush.strokes,
+          )
+        : []
+      const bundle = makeWireBundle(fittedStrokes)
 
       const client = s.client
       inFlightSubmit = true
@@ -757,6 +981,7 @@ export function createVisualOverlaySlice<T extends VisualOverlaySliceHost>(
       inFlightPick = false
       inFlightCss = false
       inFlightSubmit = false
+      cursorWindowOffsetMs = 0
       const patch: Partial<VisualOverlaySlice> = {
         visualDocumentEpoch: null,
         pickedElements: [],

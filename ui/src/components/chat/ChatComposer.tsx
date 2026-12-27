@@ -102,6 +102,7 @@ export interface ChatComposerProps {
   sessionId: SessionId | null
   mac: boolean
   isTauriMode: boolean
+  isColdStart?: boolean
   liveTurnActive: boolean
   workspace: WorkspaceScope
   observedWorkspacePaths: string[]
@@ -132,6 +133,7 @@ export function ChatComposer(props: ChatComposerProps) {
     sessionId,
     mac,
     isTauriMode,
+    isColdStart = false,
     liveTurnActive,
     workspace,
     observedWorkspacePaths,
@@ -168,6 +170,14 @@ export function ChatComposer(props: ChatComposerProps) {
   const groupReplyTarget = useAppStore((s) => (sessionId ? s.groupReplyTargetBySession[sessionId] : undefined)) ?? { mode: 'smart' as const }
   const queuedMessages = useAppStore((s) => (sessionId ? s.queuedMessagesBySession[sessionId] : undefined)) ?? []
   const stashedDraft = useAppStore((s) => (sessionId ? s.stashedDraftBySession[sessionId] ?? null : null))
+  const hasStashedMedia = useAppStore((s) =>
+    Boolean(
+      sessionId &&
+        ((s.stashedAttachmentsBySession[sessionId]?.length ?? 0) > 0 ||
+          (s.stashedRichAttachmentsBySession[sessionId]?.length ?? 0) > 0 ||
+          (s.stashedPastedSnippetsBySession[sessionId]?.length ?? 0) > 0),
+    ),
+  )
   const draftSaveWarning = useAppStore((s) => (sessionId ? s.draftSaveWarningBySession[sessionId] ?? null : null))
   const liveTurn = useAppStore((s) => (sessionId ? s.liveTurns[sessionId] ?? null : null))
   const backendOverride = useAppStore((s) => (sessionId ? s.overrideBackendBySession[sessionId] ?? null : null))
@@ -254,12 +264,15 @@ export function ChatComposer(props: ChatComposerProps) {
     setExpandedPasteState((cur) => ({ sessionId, ids: updater(cur.sessionId === sessionId ? cur.ids : {}) }))
 
   const hasSendableRichAttachments = richAttachments.some((a) => !a.missingOnDisk)
-  const composedPasteBytes = useMemo(() => {
-    if (pastedSnippets.length === 0) return 0
-    return utf8Encoder.encode(composeOutgoingMessage(draft, pastedSnippets)).byteLength
+  const composedTextBytes = useMemo(() => {
+    const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
+    return composed.length > 0 ? utf8Encoder.encode(composed).byteLength : 0
   }, [draft, pastedSnippets])
+  const composedPasteBytes = pastedSnippets.length > 0 ? composedTextBytes : 0
+  const isOverMessageByteLimit = composedTextBytes > MAX_SEND_MESSAGE_TEXT_BYTES
   const canSend =
     Boolean(sessionId) &&
+    !isOverMessageByteLimit &&
     (draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRichAttachments)
   const hasReadyEngine = backends.length === 0 || backends.some((b) => b.ui_status.primary === 'ready')
   const effectiveSteerBackend =
@@ -674,8 +687,8 @@ export function ChatComposer(props: ChatComposerProps) {
           steerCapability={steerCapability}
           steerInFlight={steerInFlight}
           lastSteerOutcome={lastSteerOutcome}
-          hasDraft={draft.trim().length > 0}
-          hasStashedDraft={Boolean(stashedDraft)}
+          hasDraft={draft.trim().length > 0 || attachments.length > 0 || richAttachments.length > 0 || pastedSnippets.length > 0}
+          hasStashedDraft={Boolean(stashedDraft) || hasStashedMedia}
           onEdit={(id) => {
             editQueuedMessage(sessionId, id)
             textareaRef.current?.focus()
@@ -798,6 +811,29 @@ export function ChatComposer(props: ChatComposerProps) {
         )}
 
         <DraftConflictMergeBar sessionId={sessionId} />
+
+        {isOverMessageByteLimit && pastedSnippets.length === 0 && (
+          <div
+            role="status"
+            data-slot="composer-over-budget-banner"
+            className="hx-enter-subtle flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] border-l-2 border-l-[var(--orange)] bg-inset px-2.5 py-1.5 text-[11.5px] text-orange-ink ring-1 ring-line-soft"
+          >
+            <span className="min-w-0 flex-1">
+              {t('chat.messageTooLargeNotice', {
+                size: formatBytes(composedTextBytes),
+                max: '16 KiB',
+              })}
+            </span>
+            <button
+              type="button"
+              data-composer-over-budget-attach
+              onClick={() => onOpenFilePicker(false)}
+              className="hx-focus shrink-0 cursor-pointer rounded-[var(--r-xs)] bg-surface px-2 py-0.5 text-[11px] font-medium text-ink ring-1 ring-line hover:bg-hover"
+            >
+              {t('chat.pasteImportViaPlus')}
+            </button>
+          </div>
+        )}
 
         {draftSaveWarning && (
           <div
@@ -1101,6 +1137,7 @@ export function ChatComposer(props: ChatComposerProps) {
                 activeGroup={activeGroup}
                 activeGroupMembers={activeGroupMembers}
                 activeBackend={activeBackend}
+                hideCompactButton={Boolean(isColdStart && workspace.kind === 'unbound')}
                 onCompact={(hint) => compactSessionContext(sessionId, hint)}
                 onHandoff={(hint) => handoffSession(sessionId, hint)}
               />

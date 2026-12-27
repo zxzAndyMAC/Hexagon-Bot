@@ -519,7 +519,9 @@ export function ChatHeader({
           </button>
         )}
 
-        <ManagedProcessesPopover sessionId={sessionId} />
+        {!(isColdStart && workspace.kind === 'unbound') && (
+          <ManagedProcessesPopover sessionId={sessionId} />
+        )}
 
         {sessionId && !isColdStart && (
           <button
@@ -534,24 +536,26 @@ export function ChatHeader({
           </button>
         )}
 
-        <button
-          ref={splitTriggerRef}
-          type="button"
-          data-split-pane-btn
-          aria-haspopup="menu"
-          aria-expanded={splitMenuOpen}
-          aria-label={t('chat.splitLayout')}
-          title={`${t('chat.splitLayout')}${isSplitActive ? ` (${paneCount})` : ''}`}
-          onClick={() => setSplitMenuOpen((v) => !v)}
-          className={[
-            'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
-            isSplitActive || splitMenuOpen
-              ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
-              : 'text-ink-2 hover:bg-hover hover:text-ink',
-          ].join(' ')}
-        >
-          <SplitIcon className="size-3.5" />
-        </button>
+        {(!(isColdStart && workspace.kind === 'unbound' && sessions.length <= 1) || isSplitActive) && (
+          <button
+            ref={splitTriggerRef}
+            type="button"
+            data-split-pane-btn
+            aria-haspopup="menu"
+            aria-expanded={splitMenuOpen}
+            aria-label={t('chat.splitLayout')}
+            title={`${t('chat.splitLayout')}${isSplitActive ? ` (${paneCount})` : ''}`}
+            onClick={() => setSplitMenuOpen((v) => !v)}
+            className={[
+              'hx-focus inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] transition-colors',
+              isSplitActive || splitMenuOpen
+                ? 'bg-hover-2 text-ink ring-1 ring-line-strong'
+                : 'text-ink-2 hover:bg-hover hover:text-ink',
+            ].join(' ')}
+          >
+            <SplitIcon className="size-3.5" />
+          </button>
+        )}
 
         {!sidecarOpen && (
           <IconButton

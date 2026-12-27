@@ -31,6 +31,7 @@ export interface HistorySearchSlice {
   executeHistorySearch: (opts?: { append?: boolean; queryOverride?: string }) => Promise<HistorySearchHit[]>
   loadMoreHistorySearch: () => Promise<HistorySearchHit[]>
   jumpToSearchHit: (hit: HistorySearchHit) => Promise<void>
+  startHighlightPulse: (sessionId: SessionId, seq: number) => void
   clearHighlightedMessageSeq: () => void
   resetHistorySearchTransient: () => void
 }
@@ -228,6 +229,7 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
       if (hit.seq > 0) {
         const target = { sessionId: hit.session_id, seq: hit.seq }
         set({ highlightedMessageSeq: target } as Partial<T>)
+        // Fallback safety timer in case the list is unmounted; restarted via startHighlightPulse once settled.
         highlightTimer = setTimeout(() => {
           highlightTimer = null
           set((cur) =>
@@ -237,8 +239,24 @@ export function createHistorySearchSlice<T extends W3Slice & W3SliceHost>(
               ? ({ highlightedMessageSeq: null } as Partial<T>)
               : ({} as Partial<T>),
           )
-        }, HIGHLIGHT_CLEAR_MS)
+        }, HIGHLIGHT_CLEAR_MS + 1400)
       }
+    },
+
+    startHighlightPulse: (sessionId, seq) => {
+      const cur = get().highlightedMessageSeq
+      if (!cur || cur.sessionId !== sessionId || cur.seq !== seq) return
+      clearHighlightTimer()
+      highlightTimer = setTimeout(() => {
+        highlightTimer = null
+        set((state) =>
+          state.highlightedMessageSeq &&
+          state.highlightedMessageSeq.sessionId === sessionId &&
+          state.highlightedMessageSeq.seq === seq
+            ? ({ highlightedMessageSeq: null } as Partial<T>)
+            : ({} as Partial<T>),
+        )
+      }, HIGHLIGHT_CLEAR_MS)
     },
 
     clearHighlightedMessageSeq: () => {

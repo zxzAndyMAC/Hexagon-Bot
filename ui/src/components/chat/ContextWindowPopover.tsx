@@ -51,6 +51,7 @@ export function ContextRingTrigger({
   activeGroup = null,
   activeGroupMembers = [],
   activeBackend = null,
+  hideCompactButton = false,
   onCompact,
   onSetPolicy,
 }: {
@@ -60,6 +61,7 @@ export function ContextRingTrigger({
   activeGroup?: Group | null
   activeGroupMembers?: Bot[]
   activeBackend?: AgentBackendStatus | null
+  hideCompactButton?: boolean
   onCompact: (focusHint?: string | null) => Promise<boolean>
   onSetPolicy?: (thresholdPct: number) => Promise<boolean>
   onHandoff?: (focusHint?: string | null) => Promise<unknown>
@@ -360,17 +362,19 @@ export function ContextRingTrigger({
         </svg>
       </button>
 
-      <button
-        type="button"
-        data-compact-context-btn
-        aria-label={t('contextWindow.compactAction')}
-        title={isNativeCli ? t('contextSegment.nativeCliCompactTooltip') : t('contextWindow.compactTooltip')}
-        disabled={compacting}
-        onClick={() => void handleCompact()}
-        className="hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
-      >
-        <Minimize2 className="size-3.5" />
-      </button>
+      {(!hideCompactButton || hasSample) && (
+        <button
+          type="button"
+          data-compact-context-btn
+          aria-label={t('contextWindow.compactAction')}
+          title={isNativeCli ? t('contextSegment.nativeCliCompactTooltip') : t('contextWindow.compactTooltip')}
+          disabled={compacting}
+          onClick={() => void handleCompact()}
+          className="hx-focus inline-flex size-[26px] cursor-pointer items-center justify-center rounded-[7px] text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-45"
+        >
+          <Minimize2 className="size-3.5" />
+        </button>
+      )}
 
       {open && pos && typeof document !== 'undefined' && createPortal(
         <div
@@ -409,7 +413,10 @@ export function ContextRingTrigger({
           ) : (
             <div className="flex flex-col gap-2.5" data-slot="context-main-subview">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2 font-mono text-[11.5px] text-ink-2 tabular-nums">
+                <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11.5px] text-ink-2 tabular-nums">
+                  <span className="shrink-0 font-sans text-[11px] font-medium text-ink-3" data-context-window-scope-label>
+                    {t('contextWindow.totalWindowLabel')}
+                  </span>
                   <span className="font-semibold text-ink">{hasSample ? `${pct}%` : '—'}</span>
                   {hasSample && (
                     <span className="truncate text-[11px] text-ink-3">

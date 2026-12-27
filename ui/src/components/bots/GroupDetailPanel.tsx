@@ -2,8 +2,9 @@
 // D47-4 Member Routes (`RouteTargetCascader`) + "+ Create Bot & Add to Group" Dialog, Shared Memory.
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import type { Bot, BotId, Group, GroupPolicy, WorkspaceScope } from '@hexagon/protocol-ts'
+import type { Bot, Group, GroupPolicy, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import { saveBotPrimaryRoute } from '@/lib/botRoutePersistence'
 import { Icon } from '@/components/Icon'
@@ -61,15 +62,6 @@ export function GroupDetailPanel({
     await saveGroup(group.group_id, group.display_name, group.member_bot_ids, policy)
   }
 
-  const toggleGroupMember = async (botId: BotId) => {
-    const has = group.member_bot_ids.includes(botId)
-    const nextMembers = has
-      ? group.member_bot_ids.filter((id) => id !== botId)
-      : [...group.member_bot_ids, botId]
-    if (nextMembers.length === 0) return
-    await saveGroup(group.group_id, group.display_name, nextMembers, group.policy)
-  }
-
   return (
     <div className="mx-auto flex max-w-[760px] flex-col gap-5" data-slot="group-detail">
       <GroupMembersEditorCard
@@ -82,11 +74,12 @@ export function GroupDetailPanel({
         onQuickCreateBot={() => setCreateBotOpen(true)}
       />
 
-      <Card>
+      {/* V43-TRACK-C (INV-V43-16): Coordinator / Routing mode promoted to top of first screen; duplicate member grid removed. */}
+      <Card id="group-coordinator-section" data-slot="group-coordinator-section">
         <CardHeader className="flex flex-row items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <Icon name="users" size={18} className="text-ink-2" />
-            <CardTitle>{group.display_name}</CardTitle>
+            <CardTitle>{t('bots.groupPolicyTitle')}</CardTitle>
           </div>
           <Button
             size="sm"
@@ -110,66 +103,8 @@ export function GroupDetailPanel({
         </CardHeader>
         <CardContent className="flex flex-col gap-4">
           <div>
-            <div className="mb-2 text-[12.5px] font-medium text-ink">{t('bots.groupMembersTitle')}</div>
-            <div className="flex flex-wrap gap-2">
-              {bots.map((b) => {
-                const active = group.member_bot_ids.includes(b.bot_id)
-                return (
-                  <Button
-                    key={b.bot_id}
-                    size="xs"
-                    variant={active ? 'primary' : 'default'}
-                    onClick={() => void toggleGroupMember(b.bot_id)}
-                  >
-                    <Avatar agentId={b.bot_id} name={b.display_name} size={18} />
-                    <span>{b.display_name}</span>
-                    {active && <Icon name="check" size={11} />}
-                  </Button>
-                )
-              })}
-            </div>
-          </div>
-
-          {memberBots.length > 0 && (
-            <div className="flex flex-col gap-2" data-slot="group-member-routes">
-              <div className="text-[12.5px] font-medium text-ink">{t('bots.groupMemberRoutesTitle')}</div>
-              <div className="flex flex-col gap-1.5">
-                {memberBots.map((member) => {
-                  const route = resolveEffectiveBotRoute(member, fallbackChains, backends)
-                  return (
-                    <div
-                      key={member.bot_id}
-                      data-group-member-route-row={member.bot_id}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 ring-1 ring-line-soft"
-                    >
-                      <div className="flex min-w-[120px] items-center gap-2">
-                        <Avatar agentId={member.bot_id} name={member.display_name} size={20} />
-                        <span className="truncate text-[12px] font-medium text-ink" title={member.display_name}>
-                          {member.display_name}
-                        </span>
-                      </div>
-                      <div className="min-w-[230px] flex-1 max-w-[360px]">
-                        <RouteTargetCascader
-                          variant="field"
-                          backends={backends}
-                          backendId={route.backendId}
-                          modelId={route.modelId}
-                          effort={route.effort}
-                          ariaLabel={`${member.display_name} · ${t('bots.primaryRouteLabel')}`}
-                          triggerDataAttrs={{ 'data-group-member-route': member.bot_id }}
-                          onChange={(next) => void handleMemberRouteChange(member, next)}
-                        />
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          <div>
             <div className="mb-2 flex items-center justify-between">
-              <span className="text-[12.5px] font-medium text-ink">{t('bots.groupPolicyTitle')}</span>
+              <span className="text-[12.5px] font-medium text-ink">{t('bots.groupRoutingLead')}</span>
               <span className="font-mono text-[11.5px] text-ink-3">
                 {t('bots.groupMaxHops', { count: group.policy.max_bot_hops })}
               </span>
@@ -179,6 +114,11 @@ export function GroupDetailPanel({
               {(
                 [
                   {
+                    kind: 'lead_bot' as const,
+                    title: t('bots.groupRoutingLead'),
+                    desc: t('bots.groupRoutingLeadDesc'),
+                  },
+                  {
                     kind: 'smart_route' as const,
                     title: t('bots.groupRoutingSmart'),
                     desc: t('bots.groupRoutingSmartDesc'),
@@ -187,11 +127,6 @@ export function GroupDetailPanel({
                     kind: 'mention_only' as const,
                     title: t('bots.groupRoutingMention'),
                     desc: t('bots.groupRoutingMentionDesc'),
-                  },
-                  {
-                    kind: 'lead_bot' as const,
-                    title: t('bots.groupRoutingLead'),
-                    desc: t('bots.groupRoutingLeadDesc'),
                   },
                 ] as const
               ).map((opt) => {
@@ -241,6 +176,43 @@ export function GroupDetailPanel({
               </div>
             )}
           </div>
+
+          {memberBots.length > 0 && (
+            <div className="flex flex-col gap-2" data-slot="group-member-routes">
+              <div className="text-[12.5px] font-medium text-ink">{t('bots.groupMemberRoutesTitle')}</div>
+              <div className="flex flex-col gap-1.5">
+                {memberBots.map((member) => {
+                  const route = resolveEffectiveBotRoute(member, fallbackChains, backends)
+                  return (
+                    <div
+                      key={member.bot_id}
+                      data-group-member-route-row={member.bot_id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 ring-1 ring-line-soft"
+                    >
+                      <div className="flex min-w-[120px] items-center gap-2">
+                        <Avatar agentId={member.bot_id} name={member.display_name} size={20} />
+                        <span className="truncate text-[12px] font-medium text-ink" title={member.display_name}>
+                          {stripLeadingEmoji(member.display_name)}
+                        </span>
+                      </div>
+                      <div className="min-w-[230px] flex-1 max-w-[360px]">
+                        <RouteTargetCascader
+                          variant="field"
+                          backends={backends}
+                          backendId={route.backendId}
+                          modelId={route.modelId}
+                          effort={route.effort}
+                          ariaLabel={`${member.display_name} · ${t('bots.primaryRouteLabel')}`}
+                          triggerDataAttrs={{ 'data-group-member-route': member.bot_id }}
+                          onChange={(next) => void handleMemberRouteChange(member, next)}
+                        />
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
         </CardContent>
       </Card>
 

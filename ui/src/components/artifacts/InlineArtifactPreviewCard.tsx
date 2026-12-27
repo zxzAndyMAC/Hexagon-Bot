@@ -37,6 +37,8 @@ export function InlineArtifactPreviewCard({
   const selectArtifact = useAppStore((s) => s.selectArtifact)
   const openWorkbenchTab = useAppStore((s) => s.openWorkbenchTab)
   const exportArtifactFile = useAppStore((s) => s.exportArtifactFile)
+  const collapsed = useAppStore((s) => Boolean(s.inlineCollapsedByKey[id]))
+  const setInlineArtifactCollapsed = useAppStore((s) => s.setInlineArtifactCollapsed)
 
   const cardRef = useRef<HTMLDivElement | null>(null)
   const exportWrapRef = useRef<HTMLDivElement | null>(null)
@@ -45,7 +47,6 @@ export function InlineArtifactPreviewCard({
   const isIntersectingRef = useRef(false)
   const [loadedContent, setLoadedContent] = useState<string | null>(null)
   const [fileError, setFileError] = useState<string | null>(null)
-  const [collapsed, setCollapsed] = useState(false)
   const [viewMode, setViewMode] = useState<'preview' | 'source'>('preview')
   const [linked, setLinked] = useState(false)
   const [poolState, setPoolState] = useState<InlinePoolSlotState>('idle')
@@ -69,7 +70,7 @@ export function InlineArtifactPreviewCard({
   const isDarkTheme = themePref === 'dark' || (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark')
   const lightCanvasActive = isDarkTheme && (lightCanvasPref ?? (resolvedContent ? needsDarkModeLightCanvas(kind, resolvedContent) : false))
   const effectiveError = fileError ?? errorReason
-  const canObserve = !collapsed && !linked && viewMode === 'preview' && !isEmpty && !effectiveError
+  const canObserve = !linked && viewMode === 'preview' && !isEmpty && !effectiveError
   const awaitingDedupProbe = directContent === null && loadedContent === null && !effectiveError && Boolean(dedupFingerprints?.size)
 
   const loadSourceB = useCallback(async (): Promise<{ text: string | null; duplicate: boolean }> => {
@@ -92,12 +93,17 @@ export function InlineArtifactPreviewCard({
 
   useEffect(() => {
     mountedRef.current = true
-    const unreg = inlineArtifactPool.register(id, (next) => { if (mountedRef.current) { setPoolState(next); if (next !== 'active') setFrameReady(false) } })
+    const unreg = inlineArtifactPool.register(
+      id,
+      (next) => { if (mountedRef.current) { setPoolState(next); if (next !== 'active') setFrameReady(false) } },
+      sessionId,
+    )
     return () => { mountedRef.current = false; unreg() }
-  }, [id])
+  }, [id, sessionId])
 
   useEffect(() => {
     if (!canObserve) { isIntersectingRef.current = false; inlineArtifactPool.release(id, 'idle'); return }
+    if (collapsed) { isIntersectingRef.current = false; return }
     const activate = () => {
       if (refs.current.directContent !== null || refs.current.loadedContent !== null) { inlineArtifactPool.setVisible(id, true); return }
       void loadSourceBRef.current().then(({ text, duplicate }) => { if (mountedRef.current && isIntersectingRef.current && !duplicate && text !== null && text.trim()) inlineArtifactPool.setVisible(id, true) })
@@ -107,7 +113,7 @@ export function InlineArtifactPreviewCard({
     const io = new IntersectionObserver((list) => { const hit = list.some((e) => e.isIntersecting); isIntersectingRef.current = hit; if (hit) activate(); else inlineArtifactPool.setVisible(id, false) }, { rootMargin: '200px 0px' })
     io.observe(node)
     return () => { isIntersectingRef.current = false; io.disconnect(); inlineArtifactPool.setVisible(id, false) }
-  }, [id, canObserve])
+  }, [id, canObserve, collapsed])
 
   useEffect(() => {
     if (!svgMenuOpen) return
@@ -145,11 +151,11 @@ export function InlineArtifactPreviewCard({
           <div ref={exportWrapRef} className="relative flex shrink-0 items-center gap-0.5">
             <IconButton label={t('artifacts.inlineOpenWorkbench')} size="sm" data-inline-artifact-expand onClick={() => void handleExpandWorkbench()}><PanelRightOpen /></IconButton>
             <IconButton label={viewMode === 'source' ? t('artifacts.inlineBackToPreview') : t('artifacts.inlineViewSource')} size="sm" on={viewMode === 'source'} data-inline-artifact-source-toggle
-              onClick={() => { void loadSourceB(); setLinked(false); setCollapsed(false); setViewMode((m) => { const n = m === 'source' ? 'preview' : 'source'; if (n === 'source') inlineArtifactPool.release(id, 'idle'); return n }) }}>
+              onClick={() => { void loadSourceB(); setLinked(false); setInlineArtifactCollapsed(id, false); setViewMode((m) => { const n = m === 'source' ? 'preview' : 'source'; if (n === 'source') inlineArtifactPool.release(id, 'idle'); return n }) }}>
               {viewMode === 'source' ? <Eye /> : <Code2 />}
             </IconButton>
             <IconButton label={t('artifacts.exportFile')} size="sm" data-inline-artifact-export onClick={() => (kind === 'svg' ? setSvgMenuOpen((v) => !v) : void handleExport())}><Download /></IconButton>
-            <IconButton label={collapsed ? t('artifacts.inlineExpand') : t('artifacts.inlineCollapse')} size="sm" aria-expanded={!collapsed} data-inline-artifact-collapse onClick={() => setCollapsed((p) => { if (!p) inlineArtifactPool.release(id, 'idle'); return !p })}>
+            <IconButton label={collapsed ? t('artifacts.inlineExpand') : t('artifacts.inlineCollapse')} size="sm" aria-expanded={!collapsed} data-inline-artifact-collapse onClick={() => setInlineArtifactCollapsed(id, !collapsed)}>
               {collapsed ? <ChevronDown /> : <ChevronUp />}
             </IconButton>
             {svgMenuOpen && kind === 'svg' && (
@@ -160,7 +166,8 @@ export function InlineArtifactPreviewCard({
             )}
           </div>
         </div>
-        {!collapsed && (linked ? (
+        <div className={collapsed ? 'hidden' : undefined} aria-hidden={collapsed || undefined} data-inline-artifact-body-wrap>
+        {(linked ? (
           <div data-inline-artifact-linked-bar className="flex h-[40px] items-center justify-between gap-2 bg-inset/40 px-3 text-[12px] text-ink-2">
             <span className="truncate">{t('artifacts.inlineLinkedWorkbench')}</span>
             <div className="flex shrink-0 items-center gap-1.5"><Button size="xs" variant="ghost" onClick={() => { selectArtifact(id); openWorkbenchTab('artifact', resolvedTitle) }}>{t('artifacts.inlineFocusWorkbench')}</Button><Button size="xs" variant="default" data-inline-artifact-restore onClick={() => { setLinked(false); inlineArtifactPool.promote(id) }}>{t('artifacts.inlineRestoreHere')}</Button></div>
@@ -189,6 +196,7 @@ export function InlineArtifactPreviewCard({
             {isOverflowing && (<button type="button" data-inline-artifact-overflow-expand onClick={() => void handleExpandWorkbench()} className="hx-focus absolute right-2 bottom-2 inline-flex cursor-pointer items-center gap-1 rounded-full bg-surface/95 px-2.5 py-1 text-[11px] font-medium text-ink-2 shadow-[var(--shadow-sm)] ring-1 ring-line hover:bg-hover hover:text-ink"><span>{t('artifacts.inlineExpandFullView')}</span></button>)}
           </div>
         ))}
+        </div>
       </>)}
     </div>
   )

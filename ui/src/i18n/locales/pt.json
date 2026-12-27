@@ -133,12 +133,13 @@
     "gitRequiredHint": "Vincule primeiro um repositório Git para gerenciar worktrees e verificações do GitHub.",
     "cmdSearchHistory": "Pesquisar em todas as sessões",
     "cmdExportMarkdown": "Exportar sessão ativa em Markdown",
-    "cmdWorkspaceSets": "Conjuntos de espaços multirrepositório"
+    "cmdWorkspaceSets": "Conjuntos de espaços multirrepositório",
+    "cmdGroupCoordinator": "Modo coordenador de grupo (Bot líder)"
   },
   "chat": {
     "greetingTitle": "Pronto para começar. O que vamos construir?",
     "greetingSubtitle": "Converse imediatamente; vincule um diretório ou troque de motor quando precisar.",
-    "unboundIsolationNotice": "O chat sem diretório vinculado executa ferramentas CLI oficiais sem modificação no local, com o ambiente isolado integrado de cada fornecedor e sua sessão real em HOME. Seu diretório temporário 0700 isola apenas o diretório de trabalho (cwd), não HOME.",
+    "unboundIsolationNotice": "O chat sem pasta vinculada executa ferramentas CLI oficiais sem modificação no local, com o ambiente isolado integrado de cada fornecedor e sua sessão local real. Sua pasta temporária privada isola apenas a pasta de trabalho, não sua pasta pessoal de conta.",
     "starter1": "Revise minhas alterações recentes e aponte riscos e casos de borda",
     "starter2": "Desenhe um contrato de API limpo e uma lista de verificação",
     "starter3": "Resuma a arquitetura local e sugira os próximos passos",
@@ -595,8 +596,9 @@
     "guideDescUnsupportedUpstream": "Desabilitado atualmente para espaços locais: {{reason}}",
     "guideDescExperimental": "Motor local experimental: {{caveat}}",
     "guideUnsupportedUpstreamDetail": "Este motor permanece desabilitado até que o isolamento local seja verificado. Endpoints em nuvem nunca são misturados a espaços locais.",
-    "complianceNoticeGeminiCli": "Desde 2026-06-18, usuários pessoais gratuitos e Google One / AI Pro / Ultra migraram para o Antigravity (agy). O Gemini CLI exige uma Gemini API Key paga, Vertex AI ou licença Standard/Enterprise.",
-    "complianceNoticeOpenCode": "Entrar com Google AI Ultra no OpenCode segue os termos do Google Unpaid Services (prompts, código e chamadas de ferramentas podem ser registrados e revisados por humanos). Use uma API Key paga se precisar de proteção comercial de dados."
+    "complianceNoticeGeminiCli": "Desde 2026-06-18, o serviço pessoal do Gemini CLI foi descontinuado; usuários pessoais gratuitos e Google One / AI Pro / Ultra devem migrar manualmente para o Antigravity (agy). O Gemini CLI requer uma Gemini API Key paga, Vertex AI ou licença Standard/Enterprise.",
+    "complianceNoticeOpenCode": "Entrar com Google AI Ultra no OpenCode segue os termos do Google Unpaid Services: prompts, código e chamadas de ferramentas podem ser registrados e revisados por humanos, sujeitos a cotas pessoais. Use uma API Key paga se precisar de proteção comercial de dados.",
+    "devinUnsupportedReason": "O isolamento do serviço compartilhado do Devin não foi verificado; a execução local permanece desativada para proteger seu espaço de trabalho."
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -752,8 +754,8 @@
     "nativeExecModeSubtitle": "Política de conexão imposta pelo sistema para motores CLI locais.",
     "nativeExecModeLockedBadge": "Bloqueado pelo sistema · Somente leitura",
     "nativeExecModeDirectTitle": "Login local direto (Tier 2)",
-    "nativeExecModeDirectDesc": "As ferramentas CLI nativas executam binários oficiais sem modificação no local, usando o ambiente isolado integrado de cada fornecedor e sua sessão local real em HOME. Bloqueado no nível do sistema para cumprir os termos do fornecedor e proteger sua conta.",
-    "nativeExecModeUnboundIsolationNote": "Os diretórios temporários 0700 do chat sem pasta vinculada isolam apenas o diretório de trabalho (cwd), não HOME.",
+    "nativeExecModeDirectDesc": "As ferramentas CLI nativas executam binários oficiais sem modificação no local, usando o ambiente isolado integrado de cada fornecedor e sua sessão local real de conta. Bloqueado no nível do sistema para cumprir os termos do fornecedor e proteger sua conta.",
+    "nativeExecModeUnboundIsolationNote": "As pastas temporárias privadas do chat sem pasta vinculada isolam apenas a pasta de trabalho, não sua pasta pessoal de conta.",
     "nativeExecModeApiGuide": "Se precisar de roteamento puramente por API, configure e selecione um modelo de API direta em Provedores de modelos."
   },
   "debugLogs": {
@@ -1108,7 +1110,7 @@
     "policyHardRefusal": "Esta ação foi bloqueada pela política de segurança.",
     "permissionDenied": "A operação foi cancelada porque a permissão não foi concedida.",
     "userCancelled": "Operação cancelada.",
-    "staleAttempt": "Esta solicitação foi substituída por uma tentativa mais recente.",
+    "staleAttempt": "Esta solicitação expirou porque uma tentativa mais recente assumiu.",
     "unboundWorkspaceMemory": "Vincule primeiro um diretório de trabalho antes de editar a memória do espaço.",
     "secretRedactionBlocked": "Falha ao ocultar dados sensíveis; a exportação foi bloqueada para proteger seus segredos.",
     "maxBotHops": "A conversa em grupo atingiu o limite máximo de repasses entre Bots.",
@@ -1117,12 +1119,16 @@
     "cuaFocusLost": "A automação foi pausada porque o foco da janela mudou.",
     "browserUnavailable": "O runtime do navegador integrado está indisponível. Verifique o pacote local e tente novamente.",
     "protocolVersionMismatch": "As versões do aplicativo e do serviço local não coincidem. Reinicie o Hexagon.",
-    "invalidFrame": "Mensagem inválida recebida do serviço local. Tente novamente.",
+    "invalidFrame": "O serviço local retornou um formato de mensagem inesperado.",
     "unsupported": "Esta operação não é suportada no modo atual.",
     "internal": "Ocorreu um erro ao concluir esta solicitação. Tente novamente.",
     "validationFailedHint": "Verifique se o texto inline da mensagem tem até 16 KiB e os anexos de texto acumulados têm até 128 KiB e tente novamente.",
     "noReadyHiringEngineTitle": "Nenhum motor pronto disponível para contratação",
-    "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações."
+    "noReadyHiringEngineDesc": "Entre em um motor CLI local em Motores e uso ou configure um provedor de modelos HTTP nas Configurações.",
+    "staleAttemptHint": "Clique em Tentar novamente para executar no estado atual, ou troque para outro motor pronto.",
+    "actionRejectedTitle": "A ação solicitada foi cancelada.",
+    "actionRejectedHint": "Aprove a ação ou ajuste o modo de permissão da sessão se quiser continuar e tente novamente.",
+    "invalidFrameHint": "Tente novamente. Se isso se repetir nas anotações do navegador, limpe as anotações antigas e envie outra vez."
   },
   "attachments": {
     "clickPreviewIde": "Clique para visualizar no IDE",
@@ -1218,7 +1224,8 @@
     "cacheHitRate": "Taxa de acerto",
     "cacheReadWrite": "Leitura {{read}} · Escrita {{write}}",
     "cacheReadOnly": "Leitura {{read}}",
-    "cacheRegressionHint": "Falha no cache de prefixo apesar das regras inalteradas; verifique edições recentes ou o TTL do provedor."
+    "cacheRegressionHint": "Falha no cache de prefixo apesar das regras inalteradas; verifique edições recentes ou o TTL do provedor.",
+    "totalWindowLabel": "Janela total"
   },
   "ctx": {
     "openInIde": "Abrir no IDE à direita",
@@ -2513,7 +2520,10 @@
     "unarchiveSegment": "Desarquivar",
     "undoRotate": "Desfazer",
     "undoUnavailableHint": "Já existem novas mensagens neste trecho; nada é removido.",
-    "viewSummary": "Ver resumo"
+    "viewSummary": "Ver resumo",
+    "conversationContextLabel": "Contexto da conversa",
+    "conversationContextTooltip": "Contexto da conversa em relação à janela total ({{window}})",
+    "savedTokensDeltaOnly": "{{tokens}} tok liberados"
   },
   "externalMcp": {
     "title": "Servidores MCP externos",
@@ -2802,7 +2812,9 @@
       "promoted": "Rascunho sombra promovido em 0 ms após a expiração do cache.",
       "discarded": "O cache continuou ativo e o rascunho não utilizado foi descartado."
     },
-    "lspL0FallbackNotice": "O servidor de linguagem externo está inativo; exibindo busca léxica local."
+    "lspL0FallbackNotice": "O servidor de linguagem externo está inativo; exibindo busca léxica local.",
+    "lspNoDefinitions": "Nenhuma definição encontrada nesta posição.",
+    "lspNoReferences": "Nenhuma referência encontrada para este símbolo."
   },
   "p2b": {
     "overlayToolbar": "Ferramentas de sobreposição visual",

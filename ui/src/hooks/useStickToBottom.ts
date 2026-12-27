@@ -16,6 +16,7 @@ export interface StickToBottomResult {
   scrollToBottom: () => void
   pinToBottom: () => void
   cancelPin: () => void
+  detachForProgrammaticJump: () => void
 }
 
 export type ScrollSyncOutcome = 'clamped' | 'followed' | 'noop'
@@ -70,10 +71,13 @@ export function useStickToBottom(
   deps: readonly unknown[],
   thresholdPx = 48,
   resetKey?: unknown,
+  suppressAutoBottom = false,
 ): StickToBottomResult {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const isAtBottomRef = useRef(true)
   const userScrolledUpRef = useRef(false)
+  const suppressAutoBottomRef = useRef(suppressAutoBottom)
+  const programmaticJumpActiveRef = useRef(false)
   const prevScrollTopRef = useRef(0)
   const programmaticClampTopRef = useRef<number | null>(null)
   const pinnedPendingRef = useRef(false)
@@ -85,6 +89,16 @@ export function useStickToBottom(
   const lastObservedScrollHeightRef = useRef<number>(0)
   const [isAtBottom, setIsAtBottom] = useState(true)
   const [hasNewContent, setHasNewContent] = useState(false)
+
+  useLayoutEffect(() => {
+    suppressAutoBottomRef.current = suppressAutoBottom
+    if (suppressAutoBottom) {
+      programmaticJumpActiveRef.current = true
+      pinnedPendingRef.current = false
+      userScrolledUpRef.current = true
+      isAtBottomRef.current = false
+    }
+  }, [suppressAutoBottom])
 
   const checkNearBottom = useCallback(
     (el: HTMLElement): boolean => {
@@ -109,7 +123,11 @@ export function useStickToBottom(
       const target = scrollRef.current
       if (!target) return
       clearUnclampedForwardHeight(target)
-      const follow = (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current
+      const follow =
+        (isAtBottomRef.current || pinnedPendingRef.current) &&
+        !userScrolledUpRef.current &&
+        !suppressAutoBottomRef.current &&
+        !programmaticJumpActiveRef.current
       const outcome = syncScrollBottomOnLayout(target, follow)
       if (outcome === 'clamped' && userScrolledUpRef.current) {
         programmaticClampTopRef.current = target.scrollTop
@@ -133,9 +151,21 @@ export function useStickToBottom(
     }
   }, [])
 
+  const detachForProgrammaticJump = useCallback(() => {
+    cancelPin()
+    cancelClampRaf()
+    programmaticClampTopRef.current = null
+    programmaticJumpActiveRef.current = true
+    userScrolledUpRef.current = true
+    isAtBottomRef.current = false
+    setIsAtBottom(false)
+    clearUnclampedForwardHeight(scrollRef.current)
+  }, [cancelPin, cancelClampRaf])
+
   const onWheel = useCallback(
     (e: React.WheelEvent<HTMLElement>) => {
       cancelPin()
+      programmaticJumpActiveRef.current = false
       programmaticClampTopRef.current = null
       const el = scrollRef.current
       clearUnclampedForwardHeight(el)
@@ -173,6 +203,13 @@ export function useStickToBottom(
     }
     clearUnclampedForwardHeight(el)
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    if (programmaticJumpActiveRef.current || suppressAutoBottomRef.current) {
+      const near = checkNearBottom(el)
+      isAtBottomRef.current = false
+      setIsAtBottom(near)
+      prevScrollTopRef.current = el.scrollTop
+      return
+    }
     if (userScrolledUpRef.current) {
       const scrolledDownToBottom = el.scrollTop > prevScrollTopRef.current && checkNearBottom(el)
       const notScrollable = el.scrollHeight <= el.clientHeight + 1
@@ -202,6 +239,7 @@ export function useStickToBottom(
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
     programmaticClampTopRef.current = null
+    programmaticJumpActiveRef.current = false
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
     setIsAtBottom(true)
@@ -215,6 +253,7 @@ export function useStickToBottom(
 
   const pinToBottom = useCallback(() => {
     programmaticClampTopRef.current = null
+    programmaticJumpActiveRef.current = false
     pinnedPendingRef.current = true
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
@@ -274,7 +313,11 @@ export function useStickToBottom(
       const nextHeight = scroller.scrollHeight
       if (nextHeight === lastObservedScrollHeightRef.current) return
       lastObservedScrollHeightRef.current = nextHeight
-      const follow = (isAtBottomRef.current || pinnedPendingRef.current) && !userScrolledUpRef.current
+      const follow =
+        (isAtBottomRef.current || pinnedPendingRef.current) &&
+        !userScrolledUpRef.current &&
+        !suppressAutoBottomRef.current &&
+        !programmaticJumpActiveRef.current
       const outcome = syncScrollBottomOnLayout(scroller, follow)
       if (outcome === 'clamped') {
         if (userScrolledUpRef.current) programmaticClampTopRef.current = scroller.scrollTop
@@ -301,6 +344,19 @@ export function useStickToBottom(
       cancelClampRaf()
       programmaticClampTopRef.current = null
       clearUnclampedForwardHeight(el)
+      if (suppressAutoBottomRef.current) {
+        programmaticJumpActiveRef.current = true
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        setIsAtBottom(false)
+        setHasNewContent(false)
+        if (el) {
+          prevScrollTopRef.current = el.scrollTop
+          lastObservedScrollHeightRef.current = el.scrollHeight
+        }
+        return
+      }
+      programmaticJumpActiveRef.current = false
       userScrolledUpRef.current = false
       isAtBottomRef.current = true
       setIsAtBottom(true)
@@ -319,7 +375,11 @@ export function useStickToBottom(
       return
     }
     if (!el) return
-    if (isAtBottomRef.current || pinnedPendingRef.current) {
+    if (
+      (isAtBottomRef.current || pinnedPendingRef.current) &&
+      !suppressAutoBottomRef.current &&
+      !programmaticJumpActiveRef.current
+    ) {
       const follow = !userScrolledUpRef.current
       const outcome = syncScrollBottomOnLayout(el, follow)
       if (outcome === 'clamped') {
@@ -373,5 +433,6 @@ export function useStickToBottom(
     scrollToBottom,
     pinToBottom,
     cancelPin,
+    detachForProgrammaticJump,
   }
 }

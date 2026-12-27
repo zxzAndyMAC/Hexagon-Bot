@@ -73,6 +73,8 @@ import i18n from './i18n'
 import { filterOutboundInlineAttachments, revokeAttachmentObjectUrls } from './lib/attachments'
 import { formatBytes } from './lib/formatBytes'
 import { enrichTurnFailedProtocolError, formatProtocolErrorMessage } from './lib/formatProtocolError'
+import { inlineArtifactPool } from './components/artifacts/inlineArtifactPool'
+import { createStreamDeltaCoalescer, pickPreferredDefaultBot, upsertSnapshotWithLru } from './stores/streamDeltaCoalescer'
 import { resolveAuthoritativeDefaultEffort, toDaemonWireEffort } from './lib/vendorReasoning'
 import {
   isBackendDispatchReady,
@@ -919,6 +921,27 @@ export const useAppStore = create<AppState>((set, get) => {
     bindDesktopClientEventHandlers(client, () => get())
   }
 
+  const streamCoalescer = createStreamDeltaCoalescer((batches) => {
+    set((s) => {
+      let nextLive = s.liveTurns
+      for (const b of batches) {
+        const cur = nextLive[b.sessionId]
+        if (!cur || cur.turn_id !== b.turnId || b.attemptEpoch < cur.attempt_epoch) continue
+        if (nextLive === s.liveTurns) nextLive = { ...s.liveTurns }
+        nextLive[b.sessionId] = {
+          ...cur,
+          attempt_epoch: b.attemptEpoch,
+          last_seq: b.lastSeq,
+          text: (b.resetText ? '' : cur.text) + b.textDelta,
+          reasoning: cur.reasoning + b.reasoningDelta,
+          reasoning_elapsed_ms: b.reasoningElapsedMs ?? cur.reasoning_elapsed_ms,
+          live_tok_per_sec: b.liveTokPerSec ?? cur.live_tok_per_sec,
+        }
+      }
+      return nextLive === s.liveTurns ? s : { liveTurns: nextLive }
+    })
+  })
+
   const initialClient = createHexClient()
   bindClientHandlers(initialClient)
 
@@ -1448,8 +1471,9 @@ export const useAppStore = create<AppState>((set, get) => {
         if (initialSessionId) {
           await get().selectSession(initialSessionId)
         } else {
-          const defaultTarget: SessionTarget = bots[0]
-            ? { kind: 'direct_bot', bot_id: bots[0].bot_id }
+          const preferredBot = pickPreferredDefaultBot(bots, fallbackChains, backends)
+          const defaultTarget: SessionTarget = preferredBot
+            ? { kind: 'direct_bot', bot_id: preferredBot.bot_id }
             : { kind: 'direct_bot', bot_id: 'bot-architect' }
           await get().createNewSession(defaultTarget, { kind: 'unbound' })
         }
@@ -1464,6 +1488,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     disposeTransport: async () => {
       transportSessionEpoch += 1
+      streamCoalescer.clear()
       clearAllToastTimers()
       probeToastSettlementUntilMs = 0
       resetBrowserState()
@@ -2039,6 +2064,8 @@ export const useAppStore = create<AppState>((set, get) => {
     const prevSessionId = get().activeSessionId
     if (prevSessionId && prevSessionId !== sessionId) void get().flushPendingDraftSave(prevSessionId)
     if (prevSessionId !== sessionId) {
+      if (prevSessionId) inlineArtifactPool.releaseSession(prevSessionId)
+      streamCoalescer.flush(prevSessionId ?? undefined)
       get().onVoiceSessionChange(sessionId)
       get().onManagedProcSessionChanged(sessionId)
     }
@@ -2087,7 +2114,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 null)
             : s.cuaSnapshot
           return {
-            snapshots: { ...s.snapshots, [sessionId]: mergedSnap.snapshot },
+            snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, mergedSnap.snapshot, [s.activeSessionId, sessionId, ...s.splitPaneSessionIds]),
             planVersionById: mergedSnap.planVersionById,
             sessionErrors: clearSessionError(s.sessionErrors, sessionId),
             cuaSnapshot: snap.active_cua ?? fromGlobal,
@@ -2713,15 +2740,22 @@ export const useAppStore = create<AppState>((set, get) => {
       return
     }
 
-    const existing = state.liveTurns[sessionId]
-    // Race guard: reject stale attempt_epoch or duplicate/out-of-order seq for same turn & epoch.
-    if (existing && existing.turn_id === delta.turn_id) {
-      if (delta.attempt_epoch < existing.attempt_epoch) return
-      if (delta.attempt_epoch === existing.attempt_epoch && delta.seq <= existing.last_seq) return
+    if (delta.kind === 'reasoning_delta' || delta.kind === 'text_delta') {
+      const existing = state.liveTurns[sessionId]
+      if (!existing || existing.turn_id !== delta.turn_id) return
+      streamCoalescer.enqueue(delta, existing.attempt_epoch, existing.last_seq)
+      return
+    }
+    streamCoalescer.flush(sessionId)
+    const freshLive = get().liveTurns[sessionId]
+    if (freshLive && freshLive.turn_id === delta.turn_id) {
+      if (delta.attempt_epoch < freshLive.attempt_epoch) return
+      if (delta.attempt_epoch === freshLive.attempt_epoch && delta.seq <= freshLive.last_seq) return
     }
 
     switch (delta.kind) {
       case 'turn_started': {
+        streamCoalescer.clear(sessionId)
         const fresh: LiveTurnState = {
           session_id: sessionId,
           turn_id: delta.turn_id,
@@ -2744,28 +2778,6 @@ export const useAppStore = create<AppState>((set, get) => {
         }))
         get().dismissSteerOutcome(sessionId)
         get().clearCompletedWhileSteering(sessionId)
-        break
-      }
-
-      case 'reasoning_delta': {
-        set((s) => {
-          const cur = s.liveTurns[sessionId]
-          if (!cur || cur.turn_id !== delta.turn_id) return s
-          if (delta.attempt_epoch < cur.attempt_epoch) return s
-          return {
-            liveTurns: {
-              ...s.liveTurns,
-              [sessionId]: {
-                ...cur,
-                attempt_epoch: delta.attempt_epoch,
-                last_seq: delta.seq,
-                reasoning: cur.reasoning + delta.delta,
-                reasoning_elapsed_ms: delta.elapsed_ms,
-                live_tok_per_sec: delta.live_tok_per_sec ?? cur.live_tok_per_sec,
-              },
-            },
-          }
-        })
         break
       }
 
@@ -2821,27 +2833,6 @@ export const useAppStore = create<AppState>((set, get) => {
         if (transitionedToPendingApproval) {
           void get().refreshNeedsYou(null)
         }
-        break
-      }
-
-      case 'text_delta': {
-        set((s) => {
-          const cur = s.liveTurns[sessionId]
-          if (!cur || cur.turn_id !== delta.turn_id) return s
-          if (delta.attempt_epoch < cur.attempt_epoch) return s
-          const resetText = delta.attempt_epoch > cur.attempt_epoch ? '' : cur.text
-          return {
-            liveTurns: {
-              ...s.liveTurns,
-              [sessionId]: {
-                ...cur,
-                attempt_epoch: delta.attempt_epoch,
-                last_seq: delta.seq,
-                text: resetText + delta.delta,
-              },
-            },
-          }
-        })
         break
       }
 

@@ -1,5 +1,5 @@
-// ADE-CORE-P2 Wave P2-B: 20Hz Sparse Cursor Replay Bar + Semantic Keyframes (0 FFmpeg / 0 WebRTC).
-import { useEffect, useState } from 'react'
+// ADE-CORE-P2 Wave P2-B + V43-TRACK-C: 20Hz Sparse Cursor Replay Bar + Semantic Keyframes (0 FFmpeg / 0 WebRTC).
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Pause, Play, Sparkles } from 'lucide-react'
 import { useAppStore } from '@/store'
@@ -24,18 +24,46 @@ export function CursorReplayBar({
   const samples = useAppStore((s) => s.cursorSamples ?? EMPTY_CURSOR_SAMPLES)
   const keyframes = useAppStore((s) => s.cursorKeyframes ?? EMPTY_SEMANTIC_KEYFRAMES)
   const [playing, setPlaying] = useState(false)
+  const activeIndexRef = useRef(activeIndex)
+  const onActiveIndexChangeRef = useRef(onActiveIndexChange)
 
+  useEffect(() => {
+    activeIndexRef.current = activeIndex
+  }, [activeIndex])
+
+  useEffect(() => {
+    onActiveIndexChangeRef.current = onActiveIndexChange
+  }, [onActiveIndexChange])
+
+  // Keep 20Hz interval stable without tearing down/resetting on every activeIndex tick (INV-V43-09).
   useEffect(() => {
     if (!playing || samples.length <= 1) return
     const id = setInterval(() => {
-      onActiveIndexChange((activeIndex + 1) % samples.length)
+      const next = (activeIndexRef.current + 1) % samples.length
+      activeIndexRef.current = next
+      onActiveIndexChangeRef.current(next)
     }, CURSOR_SAMPLE_INTERVAL_MS)
     return () => clearInterval(id)
-  }, [playing, activeIndex, samples.length, onActiveIndexChange])
+  }, [playing, samples.length])
 
   if (samples.length === 0) return null
   const clampedIdx = Math.max(0, Math.min(samples.length - 1, activeIndex))
   const current = samples[clampedIdx]
+  const canPlay = samples.length > 1
+  const isPlaying = playing && canPlay
+
+  const findNearestSampleIndex = (targetMs: number): number => {
+    let bestIdx = 0
+    let bestDist = Number.POSITIVE_INFINITY
+    for (let i = 0; i < samples.length; i += 1) {
+      const dist = Math.abs(samples[i].t_ms - targetMs)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestIdx = i
+      }
+    }
+    return bestIdx
+  }
 
   return (
     <div
@@ -46,11 +74,15 @@ export function CursorReplayBar({
         <Button
           size="xs"
           variant="default"
+          disabled={!canPlay}
           data-cursor-replay-toggle
-          onClick={() => setPlaying((p) => !p)}
+          onClick={() => {
+            if (!canPlay) return
+            setPlaying((p) => !p)
+          }}
         >
-          {playing ? <Pause className="size-3" /> : <Play className="size-3" />}
-          {playing ? t('p2b.replayPause') : t('p2b.replayPlay')}
+          {isPlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
+          {isPlaying ? t('p2b.replayPause') : t('p2b.replayPlay')}
         </Button>
 
         <input
@@ -84,8 +116,7 @@ export function CursorReplayBar({
               data-cursor-keyframe-idx={idx}
               onClick={() => {
                 setPlaying(false)
-                const matchIdx = samples.findIndex((s) => s.t_ms >= kf.t_ms)
-                onActiveIndexChange(matchIdx >= 0 ? matchIdx : samples.length - 1)
+                onActiveIndexChange(findNearestSampleIndex(kf.t_ms))
               }}
               className="hx-focus cursor-pointer rounded-full"
             >

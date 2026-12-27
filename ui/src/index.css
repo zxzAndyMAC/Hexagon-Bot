@@ -559,10 +559,13 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
 .msg-body ul, .msg-body ol { margin: 4px 0; padding-left: 20px; }
 .msg-body li { margin: 2px 0; }
 .msg-body li > input[type='checkbox'] { margin-right: 6px; }
-.msg-body table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 6px 0; font-size: 12px; }
+.hx-table-wrap { width: 100%; max-width: 100%; overflow-x: auto; margin: 6px 0; -webkit-overflow-scrolling: touch; }
+.msg-body .hx-table-wrap table,
+.hx-md-user .hx-table-wrap table { display: table; width: max-content; min-width: 100%; border-collapse: collapse; margin: 0; font-size: 12px; }
+.msg-body table { display: table; width: max-content; min-width: 100%; border-collapse: collapse; margin: 6px 0; font-size: 12px; }
 .msg-body th, .msg-body td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
 .msg-body th { background: var(--inset); font-weight: 560; white-space: nowrap; }
-.msg-body td { vertical-align: top; }
+.msg-body td { vertical-align: top; min-width: 88px; max-width: 340px; word-break: normal; overflow-wrap: break-word; }
 .msg-body code { font-family: var(--mono); font-size: 11.5px; background: var(--canvas); padding: 1px 5px; border-radius: 4px; }
 .msg-body .shiki-wrap { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--page); overflow-x: auto; }
 .msg-body .shiki-wrap code { background: none; padding: 0; }
@@ -629,9 +632,9 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   border-radius: 0;
 }
 .hx-md-user table {
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
+  display: table;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   margin: 6px 0;
   font-size: 12px;
@@ -641,6 +644,7 @@ input[type='checkbox']:not([role='switch']):disabled, input[type='radio']:disabl
   padding: 4px 8px;
   text-align: left;
 }
+.hx-md-user td { vertical-align: top; min-width: 88px; max-width: 340px; word-break: normal; overflow-wrap: break-word; }
 .hx-md-user th { background: var(--inset); font-weight: 560; white-space: nowrap; }
 .hx-md-user a {
   color: var(--accent-ink);

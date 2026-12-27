@@ -133,12 +133,13 @@
     "gitRequiredHint": "Worktree や GitHub チェックを使うには、まず Git リポジトリをバインドしてください。",
     "cmdSearchHistory": "全セッションを横断検索",
     "cmdExportMarkdown": "現在のセッションを Markdown 出力",
-    "cmdWorkspaceSets": "マルチリポジトリ・ワークスペース集合"
+    "cmdWorkspaceSets": "マルチリポジトリ・ワークスペース集合",
+    "cmdGroupCoordinator": "グループ統括モード（リード Bot）"
   },
   "chat": {
     "greetingTitle": "準備完了です。何から始めましょうか？",
     "greetingSubtitle": "事前設定なしですぐ対話できます。ディレクトリ紐付けやエンジン切替もいつでも可能です。",
-    "unboundIsolationNotice": "未紐付けチャットは未改変の公式 CLI ツールを各ベンダー内蔵のサンドボックスと実際の HOME ログイン状態でそのまま実行します。一時 0700 ディレクトリが分離するのは作業ディレクトリ（cwd）のみで、HOME は分離しません。",
+    "unboundIsolationNotice": "未紐付けチャットは未改変の公式 CLI ツールを各ベンダー内蔵のサンドボックスと本機の実際のアカウントログイン状態でそのまま実行します。専用の一時作業フォルダが分離するのは作業フォルダのみで、個人アカウントフォルダは分離しません。",
     "starter1": "直近の変更点を確認し、潜在リスクや境界ケースを洗い出す",
     "starter2": "明確な API 契約と回帰チェックリストを設計する",
     "starter3": "現在の構成を要約し、次の一手を提案する",
@@ -595,8 +596,9 @@
     "guideDescUnsupportedUpstream": "ローカルワークスペースでは現在無効です：{{reason}}",
     "guideDescExperimental": "実験的なローカルエンジン：{{caveat}}",
     "guideUnsupportedUpstreamDetail": "ローカルワークスペースの分離が検証されるまで、このエンジンは無効のままになります。クラウド専用エンドポイントは混在しません。",
-    "complianceNoticeGeminiCli": "2026-06-18 以降、個人無料および Google One / AI Pro / Ultra ユーザーは Antigravity（agy）へ移行しました。Gemini CLI の利用には有料の Gemini API Key、Vertex AI、または Standard/Enterprise ライセンスが必要です。",
-    "complianceNoticeOpenCode": "OpenCode 内で Google AI Ultra によりサインインした場合、Google Unpaid Services 規約が適用されます（プロンプト・コード・ツール呼び出しが記録され、人手でレビューされる場合があります）。商用データ保護が必要な場合は有料 API Key を使用してください。"
+    "complianceNoticeGeminiCli": "2026-06-18 以降、Gemini CLI の個人向けサービスは終了しました。個人無料および Google One / AI Pro / Ultra ユーザーは手動で Antigravity（agy）へ移行してください。Gemini CLI の利用には有料の Gemini API Key、Vertex AI、または Standard/Enterprise ライセンスが必要です。",
+    "complianceNoticeOpenCode": "OpenCode 内で Google AI Ultra によりサインインした場合、Google Unpaid Services 規約が適用されます（プロンプト・コード・ツール呼び出しが記録され人手でレビューされる場合があり、個人枠が適用されます）。商用データ保護が必要な場合は有料 API Key を使用してください。",
+    "devinUnsupportedReason": "共有 Devin デーモンの分離性が未検証のため、ワークスペース保護のためローカル実行を無効にしています。"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -752,8 +754,8 @@
     "nativeExecModeSubtitle": "ローカル CLI エンジン向けのシステム固定セキュリティ接続ポリシー。",
     "nativeExecModeLockedBadge": "システム固定・読み取り専用",
     "nativeExecModeDirectTitle": "ローカルログイン直結（Tier 2）",
-    "nativeExecModeDirectDesc": "ネイティブ CLI ツールは未改変の公式バイナリをそのまま実行し、各ベンダー内蔵のサンドボックスと本機の実際の HOME ログイン状態を利用します。利用規約の遵守とアカウント保護のためシステム層で固定されています。",
-    "nativeExecModeUnboundIsolationNote": "ワークスペース未紐付けチャットの一時 0700 ディレクトリが分離するのは作業ディレクトリ（cwd）のみで、HOME は分離しません。",
+    "nativeExecModeDirectDesc": "ネイティブ CLI ツールは未改変の公式バイナリをそのまま実行し、各ベンダー内蔵のサンドボックスと本機の実際のアカウントログイン状態を利用します。利用規約の遵守とアカウント保護のためシステム層で固定されています。",
+    "nativeExecModeUnboundIsolationNote": "ワークスペース未紐付けチャット用の専用一時作業フォルダが分離するのは作業フォルダのみで、個人アカウントフォルダは分離しません。",
     "nativeExecModeApiGuide": "純粋な API 経路が必要な場合は、「モデルプロバイダー」で直接 API モデルを設定・選択してください。"
   },
   "debugLogs": {
@@ -1108,7 +1110,7 @@
     "policyHardRefusal": "この操作は安全ポリシーにより拒否されました。",
     "permissionDenied": "権限が許可されなかったため操作を中止しました。",
     "userCancelled": "操作はキャンセルされました。",
-    "staleAttempt": "このリクエストはより新しい試行に置き換えられました。",
+    "staleAttempt": "新しい試行またはセッション状態に置き換わったため、このリクエストは期限切れになりました。",
     "unboundWorkspaceMemory": "ワークスペースメモリを編集する前に作業ディレクトリを紐づけてください。",
     "secretRedactionBlocked": "機密情報のマスク処理に失敗したため、保護のためエクスポートを中止しました。",
     "maxBotHops": "グループ会話の Bot 連携上限に達しました。",
@@ -1117,12 +1119,16 @@
     "cuaFocusLost": "ウィンドウのフォーカスが移動したため自動操作を一時停止しました。",
     "browserUnavailable": "内蔵ブラウザのランタイムを利用できません。ローカルのブラウザパッケージを確認して再試行してください。",
     "protocolVersionMismatch": "デスクトップアプリとローカルサービスのバージョンが一致しません。Hexagon を再起動してください。",
-    "invalidFrame": "ローカルサービスから無効なメッセージを受信しました。もう一度お試しください。",
+    "invalidFrame": "ローカルサービスから予期しない形式のメッセージを受信しました。",
     "unsupported": "現在のモードではこの操作はサポートされていません。",
     "internal": "リクエストの処理中に問題が発生しました。もう一度お試しください。",
     "validationFailedHint": "メッセージ本文は 16 KiB 以内、テキスト添付の合計は 128 KiB 以内であることを確認して再試行してください。",
     "noReadyHiringEngineTitle": "採用に利用できる準備完了エンジンがありません",
-    "noReadyHiringEngineDesc": "「エンジンと使用量」でローカル CLI エンジンにサインインするか、設定で HTTP モデルプロバイダーを構成してください。"
+    "noReadyHiringEngineDesc": "「エンジンと使用量」でローカル CLI エンジンにサインインするか、設定で HTTP モデルプロバイダーを構成してください。",
+    "staleAttemptHint": "再試行をクリックして最新状態で実行するか、別の利用可能なエンジンに切り替えてください。",
+    "actionRejectedTitle": "要求された操作はキャンセルされました。",
+    "actionRejectedHint": "続行する場合は承認するか、このセッションの権限レベルを調整して再試行してください。",
+    "invalidFrameHint": "もう一度お試しください。ブラウザ注釈で繰り返す場合は、古い注釈をクリアして再送信してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1218,7 +1224,8 @@
     "cacheHitRate": "命中率",
     "cacheReadWrite": "読込 {{read}} · 書込 {{write}}",
     "cacheReadOnly": "読込 {{read}}",
-    "cacheRegressionHint": "ルール未変更にもかかわらずプレフィックスキャッシュが未命中でした。最近の編集やプロバイダのキャッシュ TTL を確認してください。"
+    "cacheRegressionHint": "ルール未変更にもかかわらずプレフィックスキャッシュが未命中でした。最近の編集やプロバイダのキャッシュ TTL を確認してください。",
+    "totalWindowLabel": "総ウィンドウ"
   },
   "ctx": {
     "openInIde": "右側の IDE で開く",
@@ -2513,7 +2520,10 @@
     "unarchiveSegment": "元に戻す",
     "undoRotate": "元に戻す",
     "undoUnavailableHint": "新しいメッセージがあるため取り消せません。履歴は保護されます。",
-    "viewSummary": "引継ぎ要約を見る"
+    "viewSummary": "引継ぎ要約を見る",
+    "conversationContextLabel": "会話コンテキスト",
+    "conversationContextTooltip": "総ウィンドウ（{{window}}）に対する会話コンテキスト",
+    "savedTokensDeltaOnly": "{{tokens}} tok 解放"
   },
   "externalMcp": {
     "title": "外部 MCP サーバー",
@@ -2802,7 +2812,9 @@
       "promoted": "キャッシュ失効後にシャドウドラフトを 0ms で昇格しました。",
       "discarded": "キャッシュがウォーム状態のままのため未使用ドラフトを破棄しました。"
     },
-    "lspL0FallbackNotice": "外部言語サーバーは休止中のため、ローカルの字句解析による検索結果を表示しています。"
+    "lspL0FallbackNotice": "外部言語サーバーは休止中のため、ローカルの字句解析による検索結果を表示しています。",
+    "lspNoDefinitions": "このシンボル位置の定義は見つかりませんでした。",
+    "lspNoReferences": "このシンボルの参照は見つかりませんでした。"
   },
   "p2b": {
     "overlayToolbar": "ビジュアルオーバーレイツール",

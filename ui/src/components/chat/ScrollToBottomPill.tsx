@@ -21,7 +21,11 @@ export function ScrollToBottomPill({
   const showNewBadge = hasNewContent || isStreaming
 
   return (
-    <div className="pointer-events-none absolute -top-[42px] right-0 left-0 z-10 flex justify-center">
+    <div
+      data-slot="scroll-to-bottom-dock"
+      className="pointer-events-none absolute -top-[42px] right-6 left-6 z-10 mx-auto flex justify-end"
+      style={{ maxWidth: 'var(--col-w)' }}
+    >
       <button
         type="button"
         data-slot="scroll-to-bottom-pill"

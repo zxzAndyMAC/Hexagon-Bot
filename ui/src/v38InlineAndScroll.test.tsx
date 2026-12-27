@@ -533,13 +533,22 @@ describe('INV-V38-D07 / D08: Inline HTML & SVG Interactive Preview', () => {
     expect(cards[2].querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
     expect(revokedTokens).toContain('tok-3')
 
-    // Collapse c4 -> releases c4 inline iframe immediately
+    // Collapse c4 -> hides body wrap while keeping iframe alive (INV-V43-13 keep-alive across collapse)
     const collapseBtn = cards[3].querySelector<HTMLButtonElement>('[data-inline-artifact-collapse]')!
     await act(async () => {
       collapseBtn.click()
     })
     await flushMicrotasks()
     expect(cards[3].getAttribute('data-inline-artifact-state')).toBe('collapsed')
+    expect(cards[3].querySelector('[data-inline-artifact-body-wrap]')?.classList.contains('hidden')).toBe(true)
+    expect(cards[3].querySelector('[data-slot="artifact-sandbox-iframe"]')).not.toBeNull()
+    expect(revokedTokens).not.toContain('tok-4')
+
+    // Explicit release (e.g. session switch) revokes c4 immediately
+    await act(async () => {
+      inlineArtifactPool.release('c4', 'idle')
+    })
+    await flushMicrotasks()
     expect(cards[3].querySelector('[data-slot="artifact-sandbox-iframe"]')).toBeNull()
     expect(revokedTokens).toContain('tok-4')
   })

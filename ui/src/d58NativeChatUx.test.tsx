@@ -1773,10 +1773,11 @@ describe('V42-C7: Unbound pure-chat honest cwd-only & real HOME isolation disclo
     )
     const welcomeNotice = unboundWelcome.querySelector<HTMLElement>('[data-slot="unbound-isolation-notice"]')!
     expect(welcomeNotice).not.toBeNull()
-    expect(welcomeNotice.textContent).toContain('HOME')
-    expect(welcomeNotice.textContent).toContain('0700')
-    expect(welcomeNotice.textContent).toContain('cwd')
+    expect(welcomeNotice.textContent).toContain('real local account')
+    expect(welcomeNotice.textContent).toContain('temporary workspace')
+    expect(welcomeNotice.textContent).toContain('working folder')
     expect(welcomeNotice.textContent).toContain('unmodified official CLI')
+    expect(welcomeNotice.textContent).not.toMatch(/\b(0700|cwd|HOME)\b/)
     expect(
       welcomeNotice.querySelectorAll('button, input, a, [role="radio"], [role="switch"]'),
     ).toHaveLength(0)
@@ -1805,9 +1806,10 @@ describe('V42-C7: Unbound pure-chat honest cwd-only & real HOME isolation disclo
     )
     const popoverNotice = document.querySelector<HTMLElement>('[data-slot="workspace-unbound-isolation-notice"]')!
     expect(popoverNotice).not.toBeNull()
-    expect(popoverNotice.textContent).toContain('HOME')
-    expect(popoverNotice.textContent).toContain('0700')
-    expect(popoverNotice.textContent).toContain('cwd')
+    expect(popoverNotice.textContent).toContain('real local account')
+    expect(popoverNotice.textContent).toContain('temporary workspace')
+    expect(popoverNotice.textContent).toContain('working folder')
+    expect(popoverNotice.textContent).not.toMatch(/\b(0700|cwd|HOME)\b/)
     expect(
       popoverNotice.querySelectorAll('button, input, a, [role="radio"], [role="switch"]'),
     ).toHaveLength(0)
@@ -1826,7 +1828,7 @@ describe('V42-C7: Unbound pure-chat honest cwd-only & real HOME isolation disclo
     )
     expect(document.querySelector('[data-slot="workspace-unbound-isolation-notice"]')).toBeNull()
 
-    // 3. zh-CN rendering also discloses cwd-only and real HOME honestly
+    // 3. zh-CN rendering also discloses working-folder-only isolation and real local account honestly without jargon
     await act(async () => {
       await i18n.changeLanguage('zh-CN')
     })
@@ -1839,10 +1841,11 @@ describe('V42-C7: Unbound pure-chat honest cwd-only & real HOME isolation disclo
     )
     const zhNotice = zhWelcome.querySelector<HTMLElement>('[data-slot="unbound-isolation-notice"]')!
     expect(zhNotice).not.toBeNull()
-    expect(zhNotice.textContent).toContain('0700')
-    expect(zhNotice.textContent).toContain('cwd')
-    expect(zhNotice.textContent).toContain('HOME')
-    expect(zhNotice.textContent).toContain('不隔离 HOME')
+    expect(zhNotice.textContent).toContain('私密临时工作目录')
+    expect(zhNotice.textContent).toContain('当前工作文件夹')
+    expect(zhNotice.textContent).toContain('个人账号主目录')
+    expect(zhNotice.textContent).toContain('不隔离个人账号主目录')
+    expect(zhNotice.textContent).not.toMatch(/\b(0700|cwd|HOME)\b/)
   })
 })
 

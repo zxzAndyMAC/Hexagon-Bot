@@ -9,7 +9,6 @@ import { ArrowRight, Eraser, MousePointerClick, Pencil, Send, Square, Type, Undo
 import {
   MAX_BRUSH_COORD_PERMILLE,
   MAX_MULTI_SELECTED_ELEMENTS,
-  MAX_SEMANTIC_KEYFRAMES,
   isValidSha256Hex,
   type BrushPoint,
   type BrushStrokeKind,
@@ -23,7 +22,6 @@ import {
   EMPTY_BRUSH_STROKES,
   EMPTY_CURSOR_SAMPLES,
   EMPTY_PICKED_ELEMENTS,
-  EMPTY_SEMANTIC_KEYFRAMES,
 } from '@/stores/visualOverlaySlice'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -59,11 +57,10 @@ export function VisualOverlaySvgLayer({
   const brushStrokes = useAppStore((s) => s.brushStrokes ?? EMPTY_BRUSH_STROKES)
   const brushScreenshotRef = useAppStore((s) => s.brushScreenshotRef)
   const cursorSamples = useAppStore((s) => s.cursorSamples ?? EMPTY_CURSOR_SAMPLES)
-  const cursorKeyframes = useAppStore((s) => s.cursorKeyframes ?? EMPTY_SEMANTIC_KEYFRAMES)
   const pickBrowserElement = useAppStore((s) => s.pickBrowserElement)
   const addBrushStroke = useAppStore((s) => s.addBrushStroke)
   const recordCursorSample = useAppStore((s) => s.recordCursorSample)
-  const setCursorKeyframes = useAppStore((s) => s.setCursorKeyframes)
+  const recordCursorKeyframe = useAppStore((s) => s.recordCursorKeyframe)
 
   const [draftPoints, setDraftPoints] = useState<BrushPoint[]>([])
   const traceOriginMsRef = useRef<number | null>(null)
@@ -81,29 +78,27 @@ export function VisualOverlaySvgLayer({
     }
   }
 
-  const recordTraceSample = (pt: BrushPoint, kind: 'move' | 'click') => {
+  const recordTraceSample = (pt: BrushPoint, kind: 'move' | 'click', opts?: { forceKeyframe?: boolean }) => {
     const now = Date.now()
     if (cursorSamples.length === 0 || traceOriginMsRef.current === null) {
       traceOriginMsRef.current = now
     }
     const tMs = Math.max(0, now - traceOriginMsRef.current)
+    const targetRef =
+      pickedElements.length > 0 ? Math.min(pickedElements.length, MAX_MULTI_SELECTED_ELEMENTS) : undefined
     recordCursorSample({
       t_ms: tMs,
       x_permille: pt.x_permille,
       y_permille: pt.y_permille,
       kind,
-      target_ref_idx: pickedElements.length > 0 ? Math.min(pickedElements.length, MAX_MULTI_SELECTED_ELEMENTS) : null,
+      ...(targetRef !== undefined ? { target_ref_idx: targetRef } : {}),
     })
     if (
-      kind === 'click' &&
+      (kind === 'click' || opts?.forceKeyframe) &&
       brushScreenshotRef &&
-      isValidSha256Hex(brushScreenshotRef) &&
-      cursorKeyframes.length < MAX_SEMANTIC_KEYFRAMES
+      isValidSha256Hex(brushScreenshotRef)
     ) {
-      setCursorKeyframes([
-        ...cursorKeyframes,
-        { t_ms: tMs, reason: 'click', asset_ref: brushScreenshotRef },
-      ])
+      recordCursorKeyframe({ t_ms: tMs, reason: 'click', asset_ref: brushScreenshotRef })
     }
   }
 
@@ -139,7 +134,23 @@ export function VisualOverlaySvgLayer({
     }
   }
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e: ReactPointerEvent<SVGSVGElement>) => {
+    if (sessionId && frameId) {
+      // V43-TRACK-C (INV-V43-09): Always capture trailing cursor sample on pointerup so fast strokes have >= 2 samples.
+      const pt = toPermille(e)
+      const now = Date.now()
+      if (traceOriginMsRef.current === null) traceOriginMsRef.current = now
+      const tMs = Math.max(0, now - traceOriginMsRef.current)
+      const targetRef =
+        pickedElements.length > 0 ? Math.min(pickedElements.length, MAX_MULTI_SELECTED_ELEMENTS) : undefined
+      recordCursorSample({
+        t_ms: tMs,
+        x_permille: pt.x_permille,
+        y_permille: pt.y_permille,
+        kind: 'click',
+        ...(targetRef !== undefined ? { target_ref_idx: targetRef } : {}),
+      })
+    }
     if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
     if ((tool === 'rectangle' || tool === 'arrow') && draftPoints.length < 2) {
       setDraftPoints([])

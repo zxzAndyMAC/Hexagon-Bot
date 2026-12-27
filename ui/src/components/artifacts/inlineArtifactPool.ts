@@ -15,7 +15,7 @@ export interface InlineReceiptArtifact {
 }
 
 interface PoolEntry {
-  id: string; visible: boolean; active: boolean; lastUsed: number
+  id: string; sessionId: SessionId | null; visible: boolean; active: boolean; lastUsed: number
   graceTimer: ReturnType<typeof setTimeout> | null; onChange: (state: InlinePoolSlotState) => void
 }
 
@@ -38,10 +38,19 @@ function activateEntry(entry: PoolEntry) {
 }
 
 export const inlineArtifactPool = {
-  register(id: string, onChange: (state: InlinePoolSlotState) => void): () => void {
+  register(
+    id: string,
+    onChange: (state: InlinePoolSlotState) => void,
+    sessionId: SessionId | null = null,
+  ): () => void {
     const prev = entries.get(id)
-    if (prev) { clearGrace(prev); prev.onChange = onChange }
-    else entries.set(id, { id, visible: false, active: false, lastUsed: 0, graceTimer: null, onChange })
+    if (prev) {
+      clearGrace(prev)
+      prev.onChange = onChange
+      prev.sessionId = sessionId
+    } else {
+      entries.set(id, { id, sessionId, visible: false, active: false, lastUsed: 0, graceTimer: null, onChange })
+    }
     return () => {
       const cur = entries.get(id)
       if (!cur) return
@@ -53,14 +62,8 @@ export const inlineArtifactPool = {
     if (!entry) return
     entry.visible = visible
     if (visible) { activateEntry(entry); return }
-    if (entry.active && entry.graceTimer === null) {
-      entry.graceTimer = setTimeout(() => {
-        const cur = entries.get(id)
-        if (!cur) return
-        cur.graceTimer = null
-        if (!cur.visible && cur.active) { cur.active = false; cur.onChange('idle') }
-      }, INLINE_OFFVIEWPORT_GRACE_MS)
-    }
+    // V43-TRACK-C (INV-V43-13): Keep active inline iframes alive across in-session scrolling;
+    // eviction happens strictly on > MAX_ACTIVE_INLINE_FRAMES (3) LRU, workbench expand, or session switch.
   },
   promote(id: string) {
     const entry = entries.get(id)
@@ -74,6 +77,18 @@ export const inlineArtifactPool = {
     const wasActive = entry.active
     entry.visible = false; entry.active = false
     if (wasActive || nextState === 'idle') entry.onChange(nextState)
+  },
+  releaseSession(sessionId: SessionId | null) {
+    if (!sessionId) return
+    for (const entry of entries.values()) {
+      if (entry.sessionId === sessionId) {
+        clearGrace(entry)
+        const wasActive = entry.active
+        entry.visible = false
+        entry.active = false
+        if (wasActive) entry.onChange('idle')
+      }
+    }
   },
   getActiveIds(): string[] { return [...entries.values()].filter((e) => e.active).map((e) => e.id) },
 }

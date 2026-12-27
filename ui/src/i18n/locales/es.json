@@ -133,12 +133,13 @@
     "gitRequiredHint": "Vincula primero un repositorio Git para gestionar worktrees y comprobaciones de GitHub.",
     "cmdSearchHistory": "Buscar en todas las sesiones",
     "cmdExportMarkdown": "Exportar sesión activa en Markdown",
-    "cmdWorkspaceSets": "Conjuntos de espacios multirrepositorio"
+    "cmdWorkspaceSets": "Conjuntos de espacios multirrepositorio",
+    "cmdGroupCoordinator": "Modo coordinador de grupo (Bot líder)"
   },
   "chat": {
     "greetingTitle": "Listo para empezar. ¿En qué trabajamos hoy?",
     "greetingSubtitle": "Conversa de inmediato; vincula un directorio o cambia de motor en cualquier momento.",
-    "unboundIsolationNotice": "El chat sin espacio vinculado ejecuta herramientas CLI oficiales sin modificar en su ubicación original, con el entorno aislado integrado de cada proveedor y tu sesión real en HOME. Su directorio temporal 0700 aísla solo el directorio de trabajo (cwd), no HOME.",
+    "unboundIsolationNotice": "El chat sin espacio vinculado ejecuta herramientas CLI oficiales sin modificar en su ubicación original, con el entorno aislado integrado de cada proveedor y tu sesión local real. Su carpeta temporal privada aísla solo la carpeta de trabajo, no tu carpeta personal de cuenta.",
     "starter1": "Revisa mis últimos cambios e identifica riesgos y casos límite",
     "starter2": "Diseña un contrato de API limpio y una lista de verificación",
     "starter3": "Resume la arquitectura local y sugiere los siguientes pasos",
@@ -595,8 +596,9 @@
     "guideDescUnsupportedUpstream": "Deshabilitado actualmente para espacios de trabajo locales: {{reason}}",
     "guideDescExperimental": "Motor local experimental: {{caveat}}",
     "guideUnsupportedUpstreamDetail": "Este motor permanece deshabilitado hasta verificar el aislamiento local. Los puntos finales en la nube nunca se mezclan con espacios locales.",
-    "complianceNoticeGeminiCli": "Desde el 2026-06-18, los usuarios personales gratuitos y de Google One / AI Pro / Ultra migraron a Antigravity (agy). Gemini CLI requiere una Gemini API Key de pago, Vertex AI o una licencia Standard/Enterprise.",
-    "complianceNoticeOpenCode": "Iniciar sesión con Google AI Ultra en OpenCode se rige por los términos de Google Unpaid Services (las indicaciones, el código y las llamadas de herramientas pueden registrarse y ser revisados por personas). Usa una API Key de pago si necesitas protección comercial de datos."
+    "complianceNoticeGeminiCli": "Desde el 2026-06-18, el servicio personal de Gemini CLI se ha discontinuado; los usuarios personales gratuitos y de Google One / AI Pro / Ultra deben migrar manualmente a Antigravity (agy). Gemini CLI requiere una Gemini API Key de pago, Vertex AI o una licencia Standard/Enterprise.",
+    "complianceNoticeOpenCode": "Iniciar sesión con Google AI Ultra en OpenCode se rige por los términos de Google Unpaid Services: las indicaciones, el código y las llamadas de herramientas pueden registrarse y ser revisados por personas, y aplican cuotas personales. Usa una API Key de pago si necesitas protección comercial de datos.",
+    "devinUnsupportedReason": "El aislamiento del servicio compartido de Devin no está verificado; la ejecución local permanece desactivada para proteger tu espacio de trabajo."
   },
   "browser": {
     "title": "Navegador integrado y CUA",
@@ -752,8 +754,8 @@
     "nativeExecModeSubtitle": "Política de conexión aplicada por el sistema para motores CLI locales.",
     "nativeExecModeLockedBadge": "Bloqueado por el sistema · Solo lectura",
     "nativeExecModeDirectTitle": "Inicio local directo (Tier 2)",
-    "nativeExecModeDirectDesc": "Las herramientas CLI nativas ejecutan binarios oficiales sin modificar en su ubicación original, usando el entorno aislado integrado de cada proveedor y tu sesión local real en HOME. Bloqueado a nivel del sistema para cumplir los términos del proveedor y proteger tu cuenta.",
-    "nativeExecModeUnboundIsolationNote": "Los directorios temporales 0700 del chat sin espacio vinculado aíslan solo el directorio de trabajo (cwd), no HOME.",
+    "nativeExecModeDirectDesc": "Las herramientas CLI nativas ejecutan binarios oficiales sin modificar en su ubicación original, usando el entorno aislado integrado de cada proveedor y tu sesión local real de cuenta. Bloqueado a nivel del sistema para cumplir los términos del proveedor y proteger tu cuenta.",
+    "nativeExecModeUnboundIsolationNote": "Las carpetas temporales privadas del chat sin espacio vinculado aíslan solo la carpeta de trabajo, no tu carpeta personal de cuenta.",
     "nativeExecModeApiGuide": "Si necesitas enrutamiento exclusivamente por API, configura y selecciona un modelo de API directa en Proveedores de modelos."
   },
   "debugLogs": {
@@ -1108,7 +1110,7 @@
     "policyHardRefusal": "Esta acción está bloqueada por la política de seguridad.",
     "permissionDenied": "La operación se canceló porque no se concedió el permiso.",
     "userCancelled": "La operación fue cancelada.",
-    "staleAttempt": "Esta solicitud fue sustituida por un intento más reciente.",
+    "staleAttempt": "Esta solicitud caducó porque fue sustituida por un intento más reciente.",
     "unboundWorkspaceMemory": "Vincula primero un directorio de trabajo antes de editar la memoria del espacio.",
     "secretRedactionBlocked": "Falló la ocultación de datos sensibles; se bloqueó la exportación para proteger tus credenciales.",
     "maxBotHops": "La conversación grupal alcanzó el límite máximo de turnos entre Bots.",
@@ -1117,12 +1119,16 @@
     "cuaFocusLost": "La automatización se pausó porque cambió el foco de la ventana.",
     "browserUnavailable": "El entorno del navegador integrado no está disponible. Comprueba el paquete local e inténtalo de nuevo.",
     "protocolVersionMismatch": "Las versiones de la aplicación y del servicio local no coinciden. Reinicia Hexagon.",
-    "invalidFrame": "Se recibió un mensaje no válido del servicio local. Inténtalo de nuevo.",
+    "invalidFrame": "El servicio local devolvió un formato de mensaje inesperado.",
     "unsupported": "Esta operación no es compatible en el modo actual.",
     "internal": "Ocurrió un problema al completar esta solicitud. Inténtalo de nuevo.",
     "validationFailedHint": "Comprueba que el texto en línea del mensaje no supere 16 KiB y que los adjuntos de texto acumulados no superen 128 KiB, y vuelve a intentarlo.",
     "noReadyHiringEngineTitle": "No hay un motor listo disponible para contratación",
-    "noReadyHiringEngineDesc": "Inicia sesión en un motor CLI local en Motores y uso o configura un proveedor de modelos HTTP en Ajustes."
+    "noReadyHiringEngineDesc": "Inicia sesión en un motor CLI local en Motores y uso o configura un proveedor de modelos HTTP en Ajustes.",
+    "staleAttemptHint": "Haz clic en Reintentar para ejecutarla con el estado actual, o cambia a otro motor listo.",
+    "actionRejectedTitle": "La acción solicitada se canceló.",
+    "actionRejectedHint": "Aprueba la acción o ajusta el nivel de permisos de la sesión si deseas continuar y vuelve a intentarlo.",
+    "invalidFrameHint": "Vuelve a intentarlo. Si ocurre en las anotaciones del navegador, borra las anotaciones anteriores y reenvía."
   },
   "attachments": {
     "clickPreviewIde": "Haz clic para previsualizar en IDE",
@@ -1218,7 +1224,8 @@
     "cacheHitRate": "Tasa de acierto",
     "cacheReadWrite": "Lectura {{read}} · Escritura {{write}}",
     "cacheReadOnly": "Lectura {{read}}",
-    "cacheRegressionHint": "La caché de prefijo falló pese a reglas sin cambios; revisa ediciones recientes o el TTL del proveedor."
+    "cacheRegressionHint": "La caché de prefijo falló pese a reglas sin cambios; revisa ediciones recientes o el TTL del proveedor.",
+    "totalWindowLabel": "Ventana total"
   },
   "ctx": {
     "openInIde": "Abrir en IDE derecho",
@@ -2513,7 +2520,10 @@
     "unarchiveSegment": "Restaurar",
     "undoRotate": "Deshacer",
     "undoUnavailableHint": "Ya hay mensajes nuevos en este tramo; no se borra nada.",
-    "viewSummary": "Ver resumen"
+    "viewSummary": "Ver resumen",
+    "conversationContextLabel": "Contexto de conversación",
+    "conversationContextTooltip": "Contexto de conversación respecto a la ventana total ({{window}})",
+    "savedTokensDeltaOnly": "{{tokens}} tok liberados"
   },
   "externalMcp": {
     "title": "Servidores MCP externos",
@@ -2802,7 +2812,9 @@
       "promoted": "El borrador sombra se promovió en 0 ms tras expirar la caché.",
       "discarded": "La caché siguió activa y se descartó el borrador sombra."
     },
-    "lspL0FallbackNotice": "El servidor de lenguaje externo está inactivo; se muestra la búsqueda léxica local."
+    "lspL0FallbackNotice": "El servidor de lenguaje externo está inactivo; se muestra la búsqueda léxica local.",
+    "lspNoDefinitions": "No se encontró ninguna definición en esta posición.",
+    "lspNoReferences": "No se encontraron referencias para este símbolo."
   },
   "p2b": {
     "overlayToolbar": "Herramientas de superposición visual",
