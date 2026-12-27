@@ -35,12 +35,15 @@ export interface OpenArtifactInput {
   sourceLanguage?: string
 }
 
+export const ARTIFACTS_LRU_CAP = 8 as const
+
 export interface ArtifactsSlice {
   artifacts: ArtifactItem[]
   activeArtifactId: string | null
   artifactViewMode: ArtifactViewMode
   artifactFallbackNotice: string | null
   isWorkbenchResizing: boolean
+  inlineCollapsedByKey: Record<string, boolean>
 
   openArtifactPreview: (input: OpenArtifactInput) => ArtifactItem
   selectArtifact: (id: string) => void
@@ -49,6 +52,7 @@ export interface ArtifactsSlice {
   triggerArtifactFallback: (reason: string) => void
   clearArtifactFallbackNotice: () => void
   setWorkbenchResizing: (resizing: boolean) => void
+  setInlineArtifactCollapsed: (key: string, collapsed: boolean) => void
   exportArtifactFile: (opts: {
     kind: ArtifactExportKind
     filenameSuggested: string
@@ -89,6 +93,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
     artifactViewMode: 'preview',
     artifactFallbackNotice: null,
     isWorkbenchResizing: false,
+    inlineCollapsedByKey: {},
 
     openArtifactPreview: (input) => {
       const now = Date.now()
@@ -114,14 +119,21 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
             sourceLanguage: input.sourceLanguage,
           }
 
-      set((s) => ({
-        artifacts: existing
-          ? s.artifacts.map((a) => (a.id === item.id ? item : a))
-          : [...s.artifacts, item],
-        activeArtifactId: item.id,
-        artifactViewMode: 'preview',
-        artifactFallbackNotice: null,
-      }) as Partial<T>)
+      set((s) => {
+        const updatedList = existing
+          ? [...s.artifacts.filter((a) => a.id !== item.id), item]
+          : [...s.artifacts, item]
+        const trimmed =
+          updatedList.length > ARTIFACTS_LRU_CAP
+            ? updatedList.slice(updatedList.length - ARTIFACTS_LRU_CAP)
+            : updatedList
+        return {
+          artifacts: trimmed,
+          activeArtifactId: item.id,
+          artifactViewMode: 'preview',
+          artifactFallbackNotice: null,
+        } as Partial<T>
+      })
       get().openWorkbenchTab('artifact', item.title)
       return item
     },
@@ -163,6 +175,16 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
     clearArtifactFallbackNotice: () => set({ artifactFallbackNotice: null } as Partial<T>),
 
     setWorkbenchResizing: (isWorkbenchResizing) => set({ isWorkbenchResizing } as Partial<T>),
+
+    setInlineArtifactCollapsed: (key, collapsed) => {
+      set((s) => {
+        if (Boolean(s.inlineCollapsedByKey[key]) === collapsed) return {} as Partial<T>
+        const next = { ...s.inlineCollapsedByKey }
+        if (collapsed) next[key] = true
+        else delete next[key]
+        return { inlineCollapsedByKey: next } as Partial<T>
+      })
+    },
 
     exportArtifactFile: async ({ kind, filenameSuggested, content, encoding = 'utf8' }) => {
       const client = get().client
@@ -228,6 +250,7 @@ export function createArtifactsSlice<T extends W3Slice & W3SliceHost>(
       set({
         isWorkbenchResizing: false,
         artifactFallbackNotice: null,
+        inlineCollapsedByKey: {},
       } as Partial<T>)
     },
   }

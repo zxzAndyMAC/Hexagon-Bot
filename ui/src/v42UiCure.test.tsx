@@ -347,9 +347,9 @@ describe('V42-CURE-UI Regression Suite', () => {
         { t_ms: 40, reason: 'click', asset_ref: shaHex },
       ])
     })
-    // Stroke anchor strictly [] & cursor target strictly null when pickedElements.length === 0
+    // Stroke anchor strictly [] & cursor target omitted (undefined) when pickedElements.length === 0
     expect(useAppStore.getState().brushStrokes[0]?.anchored_element_indices).toEqual([])
-    expect(useAppStore.getState().cursorSamples[0]?.target_ref_idx).toBeNull()
+    expect(useAppStore.getState().cursorSamples[0]?.target_ref_idx).toBeUndefined()
     // Missing screenshot_ref -> Send disabled & slice rejects
     expect(canvasEl.querySelector<HTMLButtonElement>('[data-visual-send-btn]')!.getAttribute('aria-disabled')).toBe('true')
     await act(async () => {
@@ -372,7 +372,7 @@ describe('V42-CURE-UI Regression Suite', () => {
     const submitCall = cmdSpy.mock.calls.find(([c]) => c.op === 'submit_visual_annotation_bundle')?.[0]
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.human_confirmed).toBe(true)
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.elements).toEqual([])
-    expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.css_diffs).toBeNull()
+    expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.css_diffs).toBeUndefined()
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.brush?.screenshot_ref).toBe(shaHex)
     expect(
       submitCall &&
@@ -383,7 +383,7 @@ describe('V42-CURE-UI Regression Suite', () => {
       submitCall &&
         submitCall.op === 'submit_visual_annotation_bundle' &&
         submitCall.bundle.cursor_trace?.samples?.[0]?.target_ref_idx,
-    ).toBeNull()
+    ).toBeUndefined()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
   })
 

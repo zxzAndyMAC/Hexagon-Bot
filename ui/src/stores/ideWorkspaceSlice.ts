@@ -44,6 +44,7 @@ export interface IdeWorkspaceSlice {
   ideConsumedTreeFocusNonce: number
   ideSearchFocusNonce: number
   ideQuickOpenNonce: number
+  ideConsumedQuickOpenNonce: number
   ideGitStatusByScope: Record<string, GitWorkingStatus | null>
   ideWorkingDiffByKey: Record<string, DiffFileEntry | null>
 
@@ -63,6 +64,7 @@ export interface IdeWorkspaceSlice {
   toggleIdeFileTree: () => void
   requestIdeWorkspaceSearch: () => void
   requestIdeQuickOpen: () => void
+  markIdeQuickOpenConsumed: (nonce: number) => void
   loadIdeGitStatus: (scopeId: WorkspaceScopeId) => Promise<GitWorkingStatus | null>
   loadIdeWorkingDiff: (
     scopeId: WorkspaceScopeId,
@@ -292,6 +294,7 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
     ideConsumedTreeFocusNonce: 0,
     ideSearchFocusNonce: 0,
     ideQuickOpenNonce: 0,
+    ideConsumedQuickOpenNonce: 0,
     ideGitStatusByScope: {},
     ideWorkingDiffByKey: {},
 
@@ -376,6 +379,8 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
         ideSidebarTab: 'files',
         ideTreeFocusNonce: 0,
         ideConsumedTreeFocusNonce: 0,
+        ideQuickOpenNonce: 0,
+        ideConsumedQuickOpenNonce: 0,
         ideGitStatusByScope: {},
         ideWorkingDiffByKey: {},
       } as Partial<T>),
@@ -516,6 +521,14 @@ export function createIdeWorkspaceSlice<T extends IdeWorkspaceSliceHost>(
 
     requestIdeQuickOpen: () =>
       set((s) => ({ ideQuickOpenNonce: s.ideQuickOpenNonce + 1 }) as Partial<T>),
+
+    markIdeQuickOpenConsumed: (nonce) =>
+      set((s) => {
+        const clamped = Math.min(nonce, s.ideQuickOpenNonce)
+        return clamped > s.ideConsumedQuickOpenNonce
+          ? ({ ideConsumedQuickOpenNonce: clamped } as Partial<T>)
+          : ({} as Partial<T>)
+      }),
 
     loadIdeGitStatus: async (scopeId) => {
       const client = get().client

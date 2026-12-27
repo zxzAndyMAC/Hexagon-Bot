@@ -10,6 +10,7 @@ import type {
   TimelineEntry,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
 
 export type StructuredErrorCategory =
   | 'backend_blocked'
@@ -54,6 +55,10 @@ const NO_READY_HIRING_ENGINE_RE =
 
 const OUTPUT_TRUNCATED_OVERFLOW_RE =
   /max\s+token\s+limit|output\s+reached\s+max\s+token|output\s+truncat|continuing\s+in\s+a\s+follow-up\s+turn/i
+
+const REJECTED_ACTION_RE = /requested\s+action\s+was\s+rejected\.?/i
+const UNEXPECTED_PROTOCOL_FRAME_RE = /unexpected\s+protocol\s+frame/i
+const STALE_ATTEMPT_EPOCH_RE = /\bstale[_\s-]?attempt[_\s-]?epoch\b/i
 
 const VISION_UNSUPPORTED_RE =
   /\b(?:image|images|vision|multimodal|attachment|attachments)\b|图片|图像|视觉|多模态|附件/i
@@ -137,15 +142,7 @@ export function shouldSuppressSystemNoticeEntry(params: {
   const code = entry.kind.code ?? null
   const parsed = extractBotPrefixFromNotice(entry.kind.message)
 
-  let lastUserIdx = -1
-  if (snapshotEntries && snapshotEntries.length > 0) {
-    for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
-      if (snapshotEntries[i].kind.kind === 'user_message') {
-        lastUserIdx = i
-        break
-      }
-    }
-  }
+  const lastUserIdx = findLastUserIndexInActiveEpoch(snapshotEntries)
   const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
   const isInTrailing = lastUserIdx >= 0 && trailing.some((e) => e.seq === entry.seq)
 
@@ -438,6 +435,54 @@ export function parseStructuredChatError(input: {
     }
   }
 
+  if (code === 'stale_attempt_epoch' || STALE_ATTEMPT_EPOCH_RE.test(combined)) {
+    return {
+      category: 'backend_transient',
+      title: i18n.t('errors.staleAttempt'),
+      reason: i18n.t('errors.staleAttemptHint'),
+      primaryAction: {
+        kind: 'retry_last_turn',
+        label: i18n.t('common.retry'),
+      },
+      secondaryAction: {
+        kind: 'switch_backend',
+        label: i18n.t('chat.structuredErrors.actionSwitchEngine'),
+      },
+      rawCode: code ?? 'stale_attempt_epoch',
+      rawDetails,
+    }
+  }
+
+  if (REJECTED_ACTION_RE.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.actionRejectedTitle'),
+      reason: i18n.t('errors.actionRejectedHint'),
+      primaryAction: {
+        kind: 'retry_last_turn',
+        label: i18n.t('common.retry'),
+      },
+      secondaryAction: null,
+      rawCode: code ?? 'permission_denied_by_user',
+      rawDetails,
+    }
+  }
+
+  if (code === 'invalid_frame' || UNEXPECTED_PROTOCOL_FRAME_RE.test(combined)) {
+    return {
+      category: 'generic',
+      title: i18n.t('errors.invalidFrame'),
+      reason: i18n.t('errors.invalidFrameHint'),
+      primaryAction: {
+        kind: 'retry_last_turn',
+        label: i18n.t('common.retry'),
+      },
+      secondaryAction: null,
+      rawCode: code ?? 'invalid_frame',
+      rawDetails,
+    }
+  }
+
   if (code === 'validation_failed') {
     const localizedTitle = i18n.t('errors.validationFailed')
     const hasHumanDetail = Boolean(message && !BARE_ENUM_RE.test(message) && message !== localizedTitle)
@@ -534,6 +579,18 @@ export function formatProtocolErrorMessage(error: ProtocolError): string {
     return i18n.t('chat.structuredErrors.transientTitle', {
       model: lookupModelLabel(m?.[2], m?.[1]),
     })
+  }
+
+  if (STALE_ATTEMPT_EPOCH_RE.test(raw)) {
+    return i18n.t('errors.staleAttempt')
+  }
+
+  if (REJECTED_ACTION_RE.test(raw)) {
+    return i18n.t('errors.actionRejectedTitle')
+  }
+
+  if (UNEXPECTED_PROTOCOL_FRAME_RE.test(raw)) {
+    return i18n.t('errors.invalidFrame')
   }
 
   if (NO_READY_HIRING_ENGINE_RE.test(raw)) {

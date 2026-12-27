@@ -17,6 +17,7 @@ import type {
   SessionId,
 } from '@hexagon/protocol-ts'
 import { useAppStore, type GroupReplyTarget, type PermissionMode } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { resolveEffectiveBotRoute } from '@/lib/botReasoningPrefs'
 import {
   formatEffortCapsuleLabel,
@@ -307,7 +308,8 @@ export function GroupReplyTargetControl({
   const defaultModeLabel = (() => {
     if (routingMode?.kind === 'mention_only') return t('bots.groupRoutingMention')
     if (routingMode?.kind === 'lead_bot') {
-      const leadName = members.find((m) => m.bot_id === routingMode.lead_bot_id)?.display_name
+      const rawLeadName = members.find((m) => m.bot_id === routingMode.lead_bot_id)?.display_name
+      const leadName = rawLeadName ? stripLeadingEmoji(rawLeadName) : null
       return leadName ? `${t('bots.groupRoutingLead')} · ${leadName}` : t('bots.groupRoutingLead')
     }
     return t('bots.groupRoutingSmart')
@@ -318,7 +320,7 @@ export function GroupReplyTargetControl({
       ? defaultModeLabel
       : target.mode === 'all'
         ? t('group.targetAll')
-        : `@${members.find((m) => m.bot_id === target.botId)?.display_name ?? target.botId}`
+        : `@${stripLeadingEmoji(members.find((m) => m.bot_id === target.botId)?.display_name ?? target.botId)}`
 
   return (
     <div className="relative">
@@ -332,14 +334,14 @@ export function GroupReplyTargetControl({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={[
-          'hx-focus inline-flex h-[26px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11.5px] transition-colors',
+          'hx-focus inline-flex h-[26px] max-w-[200px] cursor-pointer items-center gap-1 rounded-full px-2 text-[11.5px] transition-colors',
           open || target.mode === 'all'
             ? 'bg-hover-2 font-medium text-ink ring-1 ring-line-strong'
             : 'bg-canvas/75 text-ink-2 hover:bg-hover-2 hover:text-ink',
         ].join(' ')}
       >
         <Users className="size-3 shrink-0" />
-        <span className="max-w-[136px] truncate">{label}</span>
+        <span className="max-w-[164px] truncate">{label}</span>
         <ChevronDown className="size-3 shrink-0 text-ink-3" />
       </button>
 

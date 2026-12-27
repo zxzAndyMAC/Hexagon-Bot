@@ -1,7 +1,7 @@
 // ADE-CORE-P2 Wave P2-A: Compact <= 1K Token Dual-Segment RepoMap Drawer.
 // Visualizes static L1 (<= 600t) and dynamic L3 (<= 400t) budgets (total <= 1,024t)
 // and lets the user jump directly to ranked symbol definitions.
-import { useEffect, useMemo } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, Layers, RefreshCw, X } from 'lucide-react'
 import type { SessionId, WorkspaceScopeId } from '@hexagon/protocol-ts'
@@ -16,6 +16,7 @@ export interface RepoMapDrawerProps {
   workspaceScopeId: WorkspaceScopeId | null
   sessionId?: SessionId | null
   mentionedPaths?: string[]
+  overlayMode?: boolean
   onOpenPath: (relPath: string, line?: number) => void
 }
 
@@ -73,11 +74,13 @@ export function RepoMapDrawer({
   workspaceScopeId,
   sessionId,
   mentionedPaths,
+  overlayMode,
   onOpenPath,
 }: RepoMapDrawerProps) {
   const { t } = useTranslation()
   const open = useAppStore((s) => s.repoMapDrawerOpen)
   const setOpen = useAppStore((s) => s.setRepoMapDrawerOpen)
+  const sidecarFullWidth = useAppStore((s) => s.sidecarFullWidth)
   const snapshot = useAppStore((s) =>
     workspaceScopeId ? (s.repoMapByScope[workspaceScopeId] ?? null) : null,
   )
@@ -88,6 +91,23 @@ export function RepoMapDrawer({
     Boolean(workspaceScopeId && s.codeIntelBusyByKey[`repomap:${workspaceScopeId}`]),
   )
   const refreshRepoMap = useAppStore((s) => s.refreshRepoMap)
+  const drawerRef = useRef<HTMLElement | null>(null)
+  const [measuredNarrow, setMeasuredNarrow] = useState<boolean | null>(null)
+
+  useEffect(() => {
+    if (!open || overlayMode !== undefined) return
+    const parent = drawerRef.current?.parentElement
+    if (!parent) return
+    const check = () => {
+      const w = parent.getBoundingClientRect().width || parent.clientWidth || 0
+      if (w > 0) setMeasuredNarrow(w < 720)
+    }
+    check()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(check)
+    ro.observe(parent)
+    return () => ro.disconnect()
+  }, [open, overlayMode])
 
   useEffect(() => {
     if (!open || !workspaceScopeId) return
@@ -102,12 +122,19 @@ export function RepoMapDrawer({
   }, [snapshot])
 
   if (!open) return null
+  const isOverlay = overlayMode ?? measuredNarrow ?? !sidecarFullWidth
 
   return (
     <aside
+      ref={drawerRef}
       data-slot="repo-map-drawer"
+      data-repomap-layout={isOverlay ? 'overlay' : 'inline'}
       aria-label={t('p2a.repoMapTitle')}
-      className="flex w-[320px] shrink-0 flex-col border-l border-line-soft bg-surface"
+      className={
+        isOverlay
+          ? 'absolute inset-y-0 right-0 z-20 flex w-[min(320px,calc(100%-16px))] flex-col border-l border-line bg-surface shadow-[var(--shadow-overlay)]'
+          : 'flex w-[320px] shrink-0 flex-col border-l border-line-soft bg-surface'
+      }
     >
       <div className="flex items-center justify-between gap-2 border-b border-line-soft px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-1.5">

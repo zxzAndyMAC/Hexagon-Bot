@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { CheckSquare, Pencil, Users, X } from 'lucide-react'
 import type { Group, SessionId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
 import { Badge } from '@/components/ui/badge'
@@ -201,7 +202,9 @@ export function GroupChatHeaderControls({ group, sessionId }: { group: Group; se
                   variant="list"
                   cutoutBg="inset"
                 />
-                <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">{bot.display_name}</span>
+                <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
+                  {stripLeadingEmoji(bot.display_name)}
+                </span>
                 {leadBotId === bot.bot_id && (
                   <Badge variant="info" data-group-coordinator-badge={bot.bot_id} className="shrink-0">
                     {t('group.coordinatorBadge')}

@@ -85,6 +85,7 @@ export function WorkspaceSetPanel() {
   )
 
   const effectivePrimary = primaryScopeId || fallbackPrimary
+  const hasDuplicatePrimaryLinked = Boolean(effectivePrimary && linkedScopeIds.has(effectivePrimary))
 
   const handleAddLinkedRoot = () => {
     const alias = newAlias.trim().toLowerCase()
@@ -167,6 +168,10 @@ export function WorkspaceSetPanel() {
 
   const handleSaveSet = async () => {
     if (!displayName.trim() || !effectivePrimary) return
+    if (linkedScopeIds.has(effectivePrimary)) {
+      setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
+      return
+    }
     const saved = await upsertWorkspaceSet({
       displayName: displayName.trim(),
       primaryScopeId: effectivePrimary,
@@ -208,13 +213,28 @@ export function WorkspaceSetPanel() {
           aria-label={t('p2b.workspaceSetNamePlaceholder')}
           data-ws-set-name-input
         />
-        <Select value={effectivePrimary} onValueChange={setPrimaryScopeId}>
+        <Select
+          value={effectivePrimary}
+          onValueChange={(nextPrimary) => {
+            if (linkedScopeIds.has(nextPrimary)) {
+              setLocalError(t('p2b.workspaceSetDistinctScopeRequired'))
+              return
+            }
+            setLocalError(null)
+            setPrimaryScopeId(nextPrimary)
+            if (newLinkedScopeId === nextPrimary) setNewLinkedScopeId('')
+          }}
+        >
           <SelectTrigger aria-label={t('p2b.workspaceSetPrimaryLabel')} data-ws-set-primary-select>
             <SelectValue placeholder={t('p2b.workspaceSetPrimaryLabel')} />
           </SelectTrigger>
           <SelectContent>
             {boundWorkspaces.map((ws) => (
-              <SelectItem key={ws.scope_id} value={ws.scope_id}>
+              <SelectItem
+                key={ws.scope_id}
+                value={ws.scope_id}
+                disabled={linkedScopeIds.has(ws.scope_id)}
+              >
                 {readableWorkspaceName(ws, ws.scope_id)}
               </SelectItem>
             ))}
@@ -240,7 +260,11 @@ export function WorkspaceSetPanel() {
               {boundWorkspaces
                 .filter((ws) => ws.scope_id !== effectivePrimary)
                 .map((ws) => (
-                  <SelectItem key={ws.scope_id} value={ws.scope_id}>
+                  <SelectItem
+                    key={ws.scope_id}
+                    value={ws.scope_id}
+                    disabled={linkedScopeIds.has(ws.scope_id)}
+                  >
                     {readableWorkspaceName(ws, ws.scope_id)}
                   </SelectItem>
                 ))}
@@ -326,9 +350,11 @@ export function WorkspaceSetPanel() {
         )}
       </div>
 
-      {(localError || workbenchP2Error) && (
+      {(hasDuplicatePrimaryLinked || localError || workbenchP2Error) && (
         <p role="alert" data-ws-set-error className="text-[12px] text-red-ink">
-          {localError ?? (workbenchP2Error ? formatProtocolErrorMessage(workbenchP2Error) : '')}
+          {hasDuplicatePrimaryLinked
+            ? t('p2b.workspaceSetDistinctScopeRequired')
+            : (localError ?? (workbenchP2Error ? formatProtocolErrorMessage(workbenchP2Error) : ''))}
         </p>
       )}
 
@@ -336,7 +362,7 @@ export function WorkspaceSetPanel() {
         <Button
           size="sm"
           variant="primary"
-          disabled={!displayName.trim() || !effectivePrimary}
+          disabled={!displayName.trim() || !effectivePrimary || hasDuplicatePrimaryLinked}
           data-ws-set-save-btn
           onClick={() => void handleSaveSet()}
         >

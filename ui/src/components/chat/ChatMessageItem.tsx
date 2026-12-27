@@ -1,5 +1,6 @@
-// P0-6 ChatMessageItem & LiveTurnMessageItem (D33 two-column 32px avatar rail + group surface card + D30-5 bottom-right actions).
-import { useCallback, useMemo, useState } from 'react'
+// P0-6 + V43-TRACK-C ChatMessageItem & LiveTurnMessageItem:
+// React.memo + zero whole-map Zustand subscriptions on regular message rows + isolated SystemNoticeItem.
+import { memo, useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type {
   Bot,
@@ -9,7 +10,9 @@ import type {
   TimelineEntry,
   ToolApprovalResolution,
   ToolReceiptSummary,
+  WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { readableWorkspaceName } from '@/lib/workspaceScope'
 import {
   extractBotPrefixFromNotice,
@@ -19,6 +22,7 @@ import {
   shouldSuppressSystemNoticeEntry,
   type StructuredErrorActionKind,
 } from '@/lib/formatProtocolError'
+import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
 import { iconKeyForBackendStatus } from '@/providerIcons'
 import { useAppStore } from '@/store'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
@@ -80,6 +84,7 @@ export interface ChatMessageItemProps {
   onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
   onForkFromHere?: (seq: number) => Promise<unknown>
   workspaceRootPath?: string | null
+  workspaceScopeId?: WorkspaceScopeId | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -97,7 +102,204 @@ export interface ChatMessageItemProps {
   onForkFromPrevSegment?: () => void
 }
 
-export function ChatMessageItem({
+const EMPTY_FINGERPRINTS: ReadonlySet<string> = new Set<string>()
+
+function SystemNoticeMessageItem({
+  entry,
+  sessionId,
+  spacingClass,
+  spacingKind,
+  highlightRing,
+  liveTurnActive,
+  botName,
+  onContinueTruncatedTurn,
+  continuingTruncated,
+}: {
+  entry: TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }
+  sessionId: SessionId | null
+  spacingClass: string
+  spacingKind: 'cross' | 'same' | 'first'
+  highlightRing: string
+  liveTurnActive: boolean
+  botName: (id: BotId) => string
+  onContinueTruncatedTurn?: () => void
+  continuingTruncated: boolean
+}) {
+  const k = entry.kind
+  const backends = useAppStore((s) => s.backends)
+  const snapshotEntries = useAppStore((s) => (sessionId ? s.snapshots[sessionId]?.entries : undefined))
+  const sessionArchived = useAppStore((s) => {
+    if (!sessionId) return false
+    const snap = s.snapshots[sessionId]?.summary
+    if (snap) return Boolean(snap.archived)
+    return Boolean(s.sessions.find((item) => item.session_id === sessionId)?.archived)
+  })
+  const rawSessionError = useAppStore((s) => (sessionId ? s.sessionErrors[sessionId] : undefined))
+  const hasUnresolvedRecovery = useAppStore((s) =>
+    s.recoveryQueue === null ||
+    s.recoveryQueue.entries.some(
+      (c) =>
+        (!sessionId || c.session_id === sessionId) &&
+        c.status !== 'completed' &&
+        c.status !== 'cancelled' &&
+        c.disposition.kind !== 'terminal',
+    ),
+  )
+  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
+  const setActiveView = useAppStore((s) => s.setActiveView)
+  const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
+  const requestInspectUnknownSideEffect = useAppStore((s) => s.requestInspectUnknownSideEffect)
+  const retryLastTurn = useAppStore((s) => s.retryLastTurn)
+  const isRetrying = useAppStore((s) => Boolean(sessionId && s.sessionDeepOpPending === `retry:${sessionId}`))
+
+  if (isStructuredSystemNoticeError(k.code, k.message)) {
+    const activeSessionError =
+      rawSessionError?.error.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery
+        ? undefined
+        : rawSessionError
+    if (shouldSuppressSystemNoticeEntry({ entry, snapshotEntries, activeSessionError, botDisplayName: botName })) {
+      return null
+    }
+    const { botLabel, cleanMessage } = extractBotPrefixFromNotice(k.message)
+    const lastUserIdx = findLastUserIndexInActiveEpoch(snapshotEntries)
+    const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
+    const model = parseStructuredChatError({
+      code: k.code,
+      message: cleanMessage,
+      details: cleanMessage,
+      recovery_action:
+        k.code === 'unknown_side_effect_in_flight' && sessionId
+          ? { kind: 'inspect_unknown_side_effect', session_id: sessionId, turn_id: '' }
+          : undefined,
+      backends,
+    })
+    const isRetryableCategory =
+      model.category === 'backend_blocked' ||
+      model.category === 'cli_unauthenticated' ||
+      model.category === 'workspace_required' ||
+      model.category === 'backend_transient'
+    const isForbiddenCode = isNonRetryableErrorCode(k.code)
+    let isLatestUnansweredNotice = true
+    if (snapshotEntries && snapshotEntries.length > 0) {
+      const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
+      const trailingNotices = trailing.filter((e) => e.kind.kind === 'system_notice')
+      isLatestUnansweredNotice =
+        lastUserIdx >= 0 && !hasAnswerAfterUser && trailingNotices[trailingNotices.length - 1]?.seq === entry.seq
+    }
+    const canRetryNoticeTurn =
+      isRetryableCategory &&
+      !isForbiddenCode &&
+      Boolean(sessionId) &&
+      !liveTurnActive &&
+      !sessionArchived &&
+      !activeSessionError &&
+      isLatestUnansweredNotice
+    const handleNoticeAction = (kind: StructuredErrorActionKind, turnId?: string) => {
+      if (kind === 'open_permissions_settings') openSettingsOnTab('permissions')
+      else if (kind === 'open_providers_settings') openSettingsOnTab('providers')
+      else if (kind === 'open_engines_usage') setActiveView('usage')
+      else if (kind === 'bind_workspace') requestWorkspacePopoverOpen()
+      else if (kind === 'switch_backend') document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
+      else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
+      else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
+      else if (kind === 'continue_truncated_turn' && onContinueTruncatedTurn && !liveTurnActive && !sessionArchived)
+        onContinueTruncatedTurn()
+    }
+    const isResolvedUnknown = k.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery && !liveTurnActive
+    return (
+      <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
+        <StructuredErrorCard
+          model={model}
+          botLabel={botLabel}
+          resolved={isResolvedUnknown}
+          canRetryTurn={canRetryNoticeTurn}
+          retrying={isRetrying}
+          continuing={continuingTruncated}
+          onAction={handleNoticeAction}
+          onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
+          onContinueTruncatedTurn={
+            onContinueTruncatedTurn && !liveTurnActive && !sessionArchived ? onContinueTruncatedTurn : undefined
+          }
+        />
+      </div>
+    )
+  }
+  return (
+    <div
+      role={k.severity === 'alert' ? 'alert' : 'status'}
+      data-entry-seq={entry.seq}
+      data-turn-spacing={spacingKind}
+      className={`w-full rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
+    >
+      {k.message}
+    </div>
+  )
+}
+
+function ContextEpochDividerItem({
+  entry,
+  sessionId,
+  spacingClass,
+  spacingKind,
+  highlightRing,
+  isGroupChat,
+  bots,
+  resolveBotAvatar,
+  prevSegmentCount,
+  prevSegmentRegionId,
+  isPrevSegmentExpanded,
+  onTogglePrevSegmentExpanded,
+  onForkFromPrevSegment,
+  onOpenFile,
+}: {
+  entry: TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'context_epoch_divider' }> }
+  sessionId: SessionId | null
+  spacingClass: string
+  spacingKind: 'cross' | 'same' | 'first'
+  highlightRing: string
+  isGroupChat: boolean
+  bots: Bot[]
+  resolveBotAvatar: (botId: string, hash?: string | null) => CustomAvatarMeta | undefined
+  prevSegmentCount: number
+  prevSegmentRegionId: string
+  isPrevSegmentExpanded: boolean
+  onTogglePrevSegmentExpanded?: () => void
+  onForkFromPrevSegment?: () => void
+  onOpenFile?: (path: string, line?: number) => void
+}) {
+  const k = entry.kind
+  const windowTokens = useAppStore((s) => (sessionId ? s.snapshots[sessionId]?.context_usage?.window_tokens ?? null : null))
+  return (
+    <div className={`w-full ${spacingClass} ${highlightRing}`} data-turn-spacing={spacingKind}>
+      <ContextEpochDivider
+        sessionId={sessionId}
+        seq={entry.seq}
+        timestampMs={entry.timestamp_ms}
+        rotationId={k.rotation_id}
+        scope={k.scope}
+        inheritMode={k.inherit_mode}
+        epochNo={k.epoch_no}
+        capsuleId={k.capsule_id}
+        tokensBefore={k.tokens_before}
+        tokensAfter={k.tokens_after}
+        measurementSource={k.measurement_source}
+        undoState={k.undo_state}
+        windowTokens={windowTokens}
+        isGroupChat={isGroupChat}
+        bots={bots}
+        resolveBotAvatar={resolveBotAvatar}
+        prevSegmentCount={prevSegmentCount}
+        prevRegionId={prevSegmentRegionId}
+        isPrevExpanded={isPrevSegmentExpanded}
+        onTogglePrevExpanded={() => onTogglePrevSegmentExpanded?.()}
+        onForkFromPrev={onForkFromPrevSegment}
+        onOpenFile={onOpenFile}
+      />
+    </div>
+  )
+}
+
+export const ChatMessageItem = memo(function ChatMessageItem({
   entry,
   sessionId,
   isGroupChat,
@@ -116,7 +318,7 @@ export function ChatMessageItem({
   resolvingToolApprovalId,
   onReply,
   onRetry,
-  onEditAndRegenerate, onForkFromHere, workspaceRootPath, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
+  onEditAndRegenerate, onForkFromHere, workspaceRootPath, workspaceScopeId: propWorkspaceScopeId, onOpenFile, onOpenLocalPreviewFile, onResolveApproval,
   onContinueTruncatedTurn,
   continuingTruncated = false,
   prevSegmentCount = 0,
@@ -126,16 +328,12 @@ export function ChatMessageItem({
   onForkFromPrevSegment,
 }: ChatMessageItemProps) {
   const backends = useAppStore((s) => s.backends)
-  const sessions = useAppStore((s) => s.sessions)
-  const snapshots = useAppStore((s) => s.snapshots)
-  const sessionErrors = useAppStore((s) => s.sessionErrors)
-  const recoveryQueue = useAppStore((s) => s.recoveryQueue)
-  const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
-  const setActiveView = useAppStore((s) => s.setActiveView)
-  const requestWorkspacePopoverOpen = useAppStore((s) => s.requestWorkspacePopoverOpen)
-  const requestInspectUnknownSideEffect = useAppStore((s) => s.requestInspectUnknownSideEffect)
-  const retryLastTurn = useAppStore((s) => s.retryLastTurn)
-  const sessionDeepOpPending = useAppStore((s) => s.sessionDeepOpPending)
+  const fallbackWorkspaceScopeId = useAppStore((s) => {
+    if (propWorkspaceScopeId !== undefined || !sessionId) return null
+    const ws = s.snapshots[sessionId]?.summary.workspace ?? s.sessions.find((item) => item.session_id === sessionId)?.workspace
+    return ws && ws.kind !== 'unbound' ? ws.scope_id : null
+  })
+  const workspaceScopeId = propWorkspaceScopeId !== undefined ? propWorkspaceScopeId : fallbackWorkspaceScopeId
   const { t } = useTranslation()
   const [editing, setEditing] = useState(false)
   const [editDraft, setEditDraft] = useState('')
@@ -143,21 +341,19 @@ export function ChatMessageItem({
   const [dedupedReceipts, setDedupedReceipts] = useState<Record<string, { fp: string; relPath: string }>>({})
   const k = entry.kind
   const inlinePrefix = `msg-${sessionId ?? 's'}-${entry.seq}`
-  const activeWorkspace = sessionId
-    ? (snapshots[sessionId]?.summary.workspace ?? sessions.find((s) => s.session_id === sessionId)?.workspace)
-    : undefined
-  const workspaceScopeId = activeWorkspace && activeWorkspace.kind !== 'unbound' ? activeWorkspace.scope_id : null
   const assistantText = k.kind === 'assistant_message' ? k.text : ''
   const assistantReceipts = k.kind === 'assistant_message' ? k.tool_receipts : null
-  const sourceAFingerprints = useMemo(
-    () => (assistantText ? extractMarkdownInlineFingerprints(assistantText) : new Set<string>()),
-    [assistantText],
-  )
   const receiptArtifacts = useMemo(
-    () => (assistantReceipts ? extractReceiptInlineArtifacts(assistantReceipts, inlinePrefix) : []),
+    () => (assistantReceipts && assistantReceipts.length > 0 ? extractReceiptInlineArtifacts(assistantReceipts, inlinePrefix) : []),
     [assistantReceipts, inlinePrefix],
   )
+  // V43-TRACK-C (INV-V43-11): Only compute markdown inline fingerprints when file receipts exist.
+  const sourceAFingerprints = useMemo(
+    () => (receiptArtifacts.length > 0 && assistantText ? extractMarkdownInlineFingerprints(assistantText) : EMPTY_FINGERPRINTS),
+    [receiptArtifacts.length, assistantText],
+  )
   const inlineMergedFileByFingerprint = useMemo(() => {
+    if (Object.keys(dedupedReceipts).length === 0) return undefined
     const out: Record<string, string> = {}
     for (const item of Object.values(dedupedReceipts)) out[item.fp] = item.relPath
     return out
@@ -321,113 +517,39 @@ export function ChatMessageItem({
   }
 
   if (k.kind === 'system_notice') {
-    if (isStructuredSystemNoticeError(k.code, k.message)) {
-      const hasUnresolvedRecovery = recoveryQueue === null || recoveryQueue.entries.some((c) => (!sessionId || c.session_id === sessionId) && c.status !== 'completed' && c.status !== 'cancelled' && c.disposition.kind !== 'terminal')
-      const rawSessionError = sessionId ? sessionErrors[sessionId] : undefined
-      const activeSessionError = rawSessionError?.error.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery ? undefined : rawSessionError
-      const snapshotEntries = sessionId ? snapshots[sessionId]?.entries : undefined
-      if (shouldSuppressSystemNoticeEntry({ entry, snapshotEntries, activeSessionError, botDisplayName: botName })) {
-        return null
-      }
-      const { botLabel, cleanMessage } = extractBotPrefixFromNotice(k.message)
-      let lastUserIdx = -1
-      if (snapshotEntries && snapshotEntries.length > 0) {
-        for (let i = snapshotEntries.length - 1; i >= 0; i -= 1) {
-          if (snapshotEntries[i].kind.kind === 'user_message') { lastUserIdx = i; break }
-        }
-      }
-      const trailing = lastUserIdx >= 0 && snapshotEntries ? snapshotEntries.slice(lastUserIdx + 1) : []
-      const model = parseStructuredChatError({
-        code: k.code,
-        message: cleanMessage,
-        details: cleanMessage,
-        recovery_action: k.code === 'unknown_side_effect_in_flight' && sessionId ? { kind: 'inspect_unknown_side_effect', session_id: sessionId, turn_id: '' } : undefined,
-        backends,
-      })
-      const sessionSummary = sessionId ? (sessions.find((s) => s.session_id === sessionId) ?? snapshots[sessionId]?.summary) : undefined
-      const isRetryableCategory =
-        model.category === 'backend_blocked' || model.category === 'cli_unauthenticated' ||
-        model.category === 'workspace_required' || model.category === 'backend_transient'
-      const isForbiddenCode = isNonRetryableErrorCode(k.code)
-      let isLatestUnansweredNotice = true
-      if (snapshotEntries && snapshotEntries.length > 0) {
-        const hasAnswerAfterUser = trailing.some((e) => e.kind.kind === 'assistant_message')
-        const trailingNotices = trailing.filter((e) => e.kind.kind === 'system_notice')
-        isLatestUnansweredNotice = lastUserIdx >= 0 && !hasAnswerAfterUser && trailingNotices[trailingNotices.length - 1]?.seq === entry.seq
-      }
-      const canRetryNoticeTurn = isRetryableCategory && !isForbiddenCode && Boolean(sessionId) && !liveTurnActive && !sessionSummary?.archived && !activeSessionError && isLatestUnansweredNotice
-      const handleNoticeAction = (kind: StructuredErrorActionKind, turnId?: string) => {
-        if (kind === 'open_permissions_settings') openSettingsOnTab('permissions')
-        else if (kind === 'open_providers_settings') openSettingsOnTab('providers')
-        else if (kind === 'open_engines_usage') setActiveView('usage')
-        else if (kind === 'bind_workspace') requestWorkspacePopoverOpen()
-        else if (kind === 'switch_backend') document.querySelector<HTMLButtonElement>('[data-backend-capsule]')?.click()
-        else if (kind === 'inspect_unknown_side_effect' && sessionId) requestInspectUnknownSideEffect(sessionId, turnId)
-        else if (kind === 'retry_last_turn' && canRetryNoticeTurn && sessionId) void retryLastTurn(sessionId)
-        else if (kind === 'continue_truncated_turn' && onContinueTruncatedTurn && !liveTurnActive && !sessionSummary?.archived) onContinueTruncatedTurn()
-      }
-      const isResolvedUnknown = k.code === 'unknown_side_effect_in_flight' && !hasUnresolvedRecovery && !liveTurnActive
-      return (
-        <div data-entry-seq={entry.seq} data-turn-spacing={spacingKind} className={`w-full ${spacingClass} ${highlightRing}`}>
-          <StructuredErrorCard
-            model={model}
-            botLabel={botLabel}
-            resolved={isResolvedUnknown}
-            canRetryTurn={canRetryNoticeTurn}
-            retrying={Boolean(sessionId && sessionDeepOpPending === `retry:${sessionId}`)}
-            continuing={continuingTruncated}
-            onAction={handleNoticeAction}
-            onRetryTurn={canRetryNoticeTurn && sessionId ? () => void retryLastTurn(sessionId) : undefined}
-            onContinueTruncatedTurn={
-              onContinueTruncatedTurn && !liveTurnActive && !sessionSummary?.archived
-                ? onContinueTruncatedTurn
-                : undefined
-            }
-          />
-        </div>
-      )
-    }
     return (
-      <div
-        role={k.severity === 'alert' ? 'alert' : 'status'}
-        data-entry-seq={entry.seq}
-        data-turn-spacing={spacingKind}
-        className={`w-full rounded-[var(--r-card)] bg-inset px-3 py-2 text-[12.5px] text-ink-2 ${spacingClass} ${highlightRing}`}
-      >
-        {k.message}
-      </div>
+      <SystemNoticeMessageItem
+        entry={entry as TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'system_notice' }> }}
+        sessionId={sessionId}
+        spacingClass={spacingClass}
+        spacingKind={spacingKind}
+        highlightRing={highlightRing}
+        liveTurnActive={liveTurnActive}
+        botName={botName}
+        onContinueTruncatedTurn={onContinueTruncatedTurn}
+        continuingTruncated={continuingTruncated}
+      />
     )
   }
 
   if (k.kind === 'context_epoch_divider') {
-    const windowTokens = sessionId ? snapshots[sessionId]?.context_usage?.window_tokens ?? null : null
     return (
-      <div className={`w-full ${spacingClass} ${highlightRing}`} data-turn-spacing={spacingKind}>
-        <ContextEpochDivider
-          sessionId={sessionId}
-          seq={entry.seq}
-          timestampMs={entry.timestamp_ms}
-          rotationId={k.rotation_id}
-          scope={k.scope}
-          inheritMode={k.inherit_mode}
-          epochNo={k.epoch_no}
-          capsuleId={k.capsule_id}
-          tokensBefore={k.tokens_before}
-          tokensAfter={k.tokens_after}
-          measurementSource={k.measurement_source}
-          undoState={k.undo_state}
-          windowTokens={windowTokens}
-          isGroupChat={isGroupChat}
-          bots={bots}
-          resolveBotAvatar={resolveBotAvatar}
-          prevSegmentCount={prevSegmentCount}
-          prevRegionId={prevSegmentRegionId}
-          isPrevExpanded={isPrevSegmentExpanded}
-          onTogglePrevExpanded={() => onTogglePrevSegmentExpanded?.()}
-          onForkFromPrev={onForkFromPrevSegment}
-          onOpenFile={onOpenFile}
-        />
-      </div>
+      <ContextEpochDividerItem
+        entry={entry as TimelineEntry & { kind: Extract<TimelineEntry['kind'], { kind: 'context_epoch_divider' }> }}
+        sessionId={sessionId}
+        spacingClass={spacingClass}
+        spacingKind={spacingKind}
+        highlightRing={highlightRing}
+        isGroupChat={isGroupChat}
+        bots={bots}
+        resolveBotAvatar={resolveBotAvatar}
+        prevSegmentCount={prevSegmentCount}
+        prevSegmentRegionId={prevSegmentRegionId}
+        isPrevSegmentExpanded={isPrevSegmentExpanded}
+        onTogglePrevSegmentExpanded={onTogglePrevSegmentExpanded}
+        onForkFromPrevSegment={onForkFromPrevSegment}
+        onOpenFile={onOpenFile}
+      />
     )
   }
 
@@ -561,7 +683,7 @@ export function ChatMessageItem({
         {!isGroupedContinuation && (
           <div className="flex min-h-[22px] flex-wrap items-center gap-2 text-[12px]">
             <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-ink">
-              {botName(k.bot_id)}
+              {stripLeadingEmoji(botName(k.bot_id))}
             </span>
             {roleLabel && <span className="hx-role-pill max-w-[160px] truncate">{roleLabel}</span>}
             {k.routing_rationale && (
@@ -665,9 +787,9 @@ export function ChatMessageItem({
       </div>
     </article>
   )
-}
+})
 
-export function LiveTurnMessageItem({
+export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   liveTurn,
   sessionId,
   isGroupChat,
@@ -704,6 +826,7 @@ export function LiveTurnMessageItem({
   highlightedCallId: string | null
   resolvingToolApprovalId: string | null
   workspaceRootPath?: string | null
+  workspaceScopeId?: WorkspaceScopeId | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -768,7 +891,7 @@ export function LiveTurnMessageItem({
       </div>
       <div className="flex min-w-0 flex-col gap-1.5">
         <div className="flex min-h-[22px] items-center gap-2 text-[12px]">
-          <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-ink">{label}</span>
+          <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-ink">{stripLeadingEmoji(label)}</span>
           {switched ? (
             <span
               data-switchover-badge
@@ -838,4 +961,4 @@ export function LiveTurnMessageItem({
       </div>
     </article>
   )
-}
+})

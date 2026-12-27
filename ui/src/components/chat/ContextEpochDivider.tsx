@@ -85,10 +85,19 @@ export function ContextEpochDivider(props: ContextEpochDividerProps) {
     : scope.kind === 'whole_room' && isGroupChat ? t('contextSegment.dividerWholeGroup', { n: epochNo }) : t('contextSegment.dividerTitle', { n: epochNo })
 
   const hasTelemetry = tokensBefore != null && tokensAfter != null && tokensBefore > 0
-  const win = windowTokens && windowTokens > 0 ? windowTokens : 200_000
-  const savingsText = hasTelemetry
-    ? t('contextSegment.savedTokensBadge', { before: Math.min(100, Math.round((tokensBefore / win) * 100)), after: Math.min(100, Math.round((tokensAfter / win) * 100)), tokens: fmtApprox(Math.max(0, tokensBefore - tokensAfter)) })
-    : t('contextSegment.freshWindowHonest')
+  const hasRealWindow = windowTokens != null && windowTokens > 0
+  const savedDelta = hasTelemetry ? fmtApprox(Math.max(0, tokensBefore - tokensAfter)) : ''
+  // V43-TRACK-C (INV-V43-14): Never fabricate a 200k denominator when windowTokens is unknown;
+  // clearly distinguish conversation-context delta from total-window occupancy.
+  const savingsText = !hasTelemetry
+    ? t('contextSegment.freshWindowHonest')
+    : hasRealWindow
+      ? t('contextSegment.savedTokensBadge', {
+          before: Math.min(100, Math.round((tokensBefore / windowTokens) * 100)),
+          after: Math.min(100, Math.round((tokensAfter / windowTokens) * 100)),
+          tokens: savedDelta,
+        })
+      : t('contextSegment.savedTokensDeltaOnly', { tokens: savedDelta })
 
   const openCapsuleDrawer = async () => {
     const next = !drawerOpen; setDrawerOpen(next); setEditing(false)
@@ -139,7 +148,17 @@ export function ContextEpochDivider(props: ContextEpochDividerProps) {
             <span className="min-w-0 truncate text-[12.5px] font-medium text-ink">{titleText}</span>
             <span className="shrink-0 rounded bg-inset px-1.5 py-0.5 text-[11px] text-ink-2">{t(modeKey(inheritMode))}</span>
           </div>
-          <span data-divider-savings-badge className="shrink-0 rounded-full bg-inset px-2 py-0.5 font-mono text-[11px] text-ink-2 tabular-nums ring-1 ring-line-soft">{savingsText}</span>
+          <span
+            data-divider-savings-badge
+            title={
+              hasTelemetry && hasRealWindow
+                ? t('contextSegment.conversationContextTooltip', { window: fmtApprox(windowTokens) })
+                : t('contextSegment.conversationContextLabel')
+            }
+            className="shrink-0 rounded-full bg-inset px-2 py-0.5 font-mono text-[11px] text-ink-2 tabular-nums ring-1 ring-line-soft"
+          >
+            {savingsText}
+          </span>
         </div>
 
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">

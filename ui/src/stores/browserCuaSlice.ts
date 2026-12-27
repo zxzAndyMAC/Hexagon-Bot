@@ -356,7 +356,11 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
                 invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: true }); set({ browserLifecycle: ev.state } as Partial<T>); return
               }
               if (ev.state === 'ready') {
-                if (!ev.latest_frame) { invalidateBrowserSurface({ clearFrame: true, bumpResetSeq: false }); set({ browserLifecycle: 'ready', browserFrame: null } as Partial<T>); return }
+                if (!ev.latest_frame) {
+                  // V43-TRACK-C (INV-V43-08): Preserve double-buffered frame on transient empty frame push.
+                  set({ browserLifecycle: 'ready' } as Partial<T>)
+                  return
+                }
                 set({ browserLifecycle: 'ready', browserFrame: ev.latest_frame } as Partial<T>)
                 if (shouldFetchBrowserFrame(openGen, ev.latest_frame)) void get().fetchBrowserFrameBlob(sessionId, ev.latest_frame)
                 return
@@ -434,8 +438,9 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
       const openGen = browserOpenGen; const epoch = state.daemonInstanceEpoch
       const fetchKey = browserFrameKey(openGen, frame)
       browserFrameFetchToken += 1; const fetchToken = browserFrameFetchToken
-      activeBrowserFrameFetchKey = fetchKey; revokeBrowserBlobUrl(state.browserFrameBlobUrl); loadedBrowserFrameKey = null
-      set({ browserFrameBlobUrl: null, browserFrameLoading: true, browserFrameError: null } as Partial<T>)
+      activeBrowserFrameFetchKey = fetchKey
+      // V43-TRACK-C (INV-V43-08): Double-buffered swap — keep previous Blob URL visible until new Blob is ready.
+      set({ browserFrameLoading: true, browserFrameError: null } as Partial<T>)
       const isFenceValid = () => {
         const cur = get()
         return fetchToken === browserFrameFetchToken && openGen === browserOpenGen && cur.client === client &&
@@ -465,11 +470,11 @@ export function createBrowserCuaSlice<T extends BrowserCuaHostState>(
             const sha256Hex = await computeChunksSha256Hex(chunks, assembled)
             if (!isFenceValid()) { revokeBrowserBlobUrl(blobUrl); return null }
             const latestPrev = get().browserFrameBlobUrl
-            if (latestPrev && latestPrev !== blobUrl) revokeBrowserBlobUrl(latestPrev)
             if (activeBrowserFrameFetchKey === fetchKey) activeBrowserFrameFetchKey = null
             loadedBrowserFrameKey = fetchKey
             if (sha256Hex) get().setBrushScreenshotRef?.(sha256Hex)
             set({ browserFrameBlobUrl: blobUrl, browserFrameLoading: false, browserFrameError: null } as Partial<T>)
+            if (latestPrev && latestPrev !== blobUrl) revokeBrowserBlobUrl(latestPrev)
             return blobUrl
           }
           if (typeof res.next_offset !== 'number' || !Number.isInteger(res.next_offset) || res.next_offset <= offset || res.next_offset > expectedTotal || res.next_offset !== assembled) throw failFrame()

@@ -12,7 +12,7 @@ interface SegmentVm {
   epochNo: number; representativeId: UuidV7; allIds: UuidV7[]; title: string; isActive: boolean; archivedInUi: boolean
   inheritMode: EpochInheritMode; createdAtMs: SafeU64; memberBotIds: BotId[]; startSeq: SafeU64; endSeq: SafeU64
   firstEntrySeq: SafeU64 | null; dividerSeq: SafeU64 | null; messageCount: number; capsuleId: UuidV7 | null
-  beforePct: number | null; afterPct: number | null
+  beforePct: number | null; afterPct: number | null; tokensSaved: SafeU64 | null
 }
 interface SegmentSearchHit { seq: SafeU64; snippet: string; matchStart: number; matchLen: number }
 
@@ -36,6 +36,7 @@ function scheduleHighlightClear(sessionId: SessionId, seq: SafeU64) {
     }
   }, HIGHLIGHT_CLEAR_MS)
 }
+const fmtApprox = (n: number): string => (n >= 1_000_000 ? `~${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `~${Math.round(n / 1_000)}k` : `~${n}`)
 const fmtTime = (ms: SafeU64): string => { try { return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) } catch { return '' } }
 
 function buildSegments(contextEpochs: readonly BotContextEpochSummaryCompat[], entries: readonly TimelineEntry[], win: SafeU64): SegmentVm[] {
@@ -68,6 +69,10 @@ function buildSegments(contextEpochs: readonly BotContextEpochSummaryCompat[], e
       messageCount: msgs.length, capsuleId: first.capsule_id ?? null,
       beforePct: dk?.tokens_before != null && win > 0 ? Math.min(100, Math.round((dk.tokens_before / win) * 100)) : null,
       afterPct: dk?.tokens_after != null && win > 0 ? Math.min(100, Math.round((dk.tokens_after / win) * 100)) : null,
+      tokensSaved:
+        dk?.tokens_before != null && dk?.tokens_after != null && dk.tokens_before > 0
+          ? Math.max(0, dk.tokens_before - dk.tokens_after)
+          : null,
     }
   }).reverse()
 }
@@ -109,7 +114,7 @@ export function EpochHistoryDrawer({ sessionId, open, onClose, triggerRef, bots,
   }, [open, renamingId, onClose])
 
   const entries = useMemo(() => snapshot?.entries ?? [], [snapshot?.entries])
-  const windowTokens = snapshot?.context_usage?.window_tokens ?? 200_000
+  const windowTokens = snapshot?.context_usage?.window_tokens ?? 0
   const allSegments = useMemo(() => buildSegments(bucket.contextEpochs, entries, windowTokens), [bucket.contextEpochs, entries, windowTokens])
   const visibleSegments = useMemo(() => allSegments.filter((s) => !s.archivedInUi), [allSegments])
   const archivedSegments = useMemo(() => allSegments.filter((s) => s.archivedInUi), [allSegments])
@@ -212,7 +217,18 @@ export function EpochHistoryDrawer({ sessionId, open, onClose, triggerRef, bots,
                       <span>{t('contextSegment.segmentN', { n: seg.epochNo })}</span>
                       <span>{fmtTime(seg.createdAtMs)}</span>
                       <span className="tabular-nums">{t('contextSegment.messageCount', { count: seg.messageCount })}</span>
-                      {seg.beforePct != null && seg.afterPct != null && <span className="font-mono tabular-nums">{seg.beforePct}% → {seg.afterPct}%</span>}
+                      {seg.beforePct != null && seg.afterPct != null ? (
+                        <span
+                          className="font-mono tabular-nums"
+                          title={t('contextSegment.conversationContextTooltip', { window: fmtApprox(windowTokens) })}
+                        >
+                          {t('contextSegment.conversationContextLabel')} {seg.beforePct}% → {seg.afterPct}%
+                        </span>
+                      ) : seg.tokensSaved != null ? (
+                        <span className="font-mono tabular-nums">
+                          {t('contextSegment.savedTokensDeltaOnly', { tokens: fmtApprox(seg.tokensSaved) })}
+                        </span>
+                      ) : null}
                     </div>
 
                     {isGroupChat && seg.memberBotIds.length > 0 && (

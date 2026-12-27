@@ -9,8 +9,18 @@ import type {
   ProtocolState,
   QuotaWindow,
 } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
 import type { IconName } from '@/components/Icon'
 import { iconKeyForBackendStatus } from '@/providerIcons'
+
+export const DEVIN_UNSUPPORTED_REASON_RAW = 'Shared devin daemon isolation unverified'
+
+export function formatUnsupportedUpstreamReason(reason: string): string {
+  if (reason.trim() === DEVIN_UNSUPPORTED_REASON_RAW) {
+    return i18n.t('engines.devinUnsupportedReason')
+  }
+  return reason
+}
 
 export function fmtCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
@@ -134,7 +144,7 @@ export function executionReadinessNote(
   const er = b.execution_readiness
   if (!er) return null
   if (er.kind === 'unsupported_upstream') {
-    return { kind: 'unsupported_upstream', text: er.reason }
+    return { kind: 'unsupported_upstream', text: formatUnsupportedUpstreamReason(er.reason) }
   }
   if (er.kind === 'auth_required') {
     return { kind: 'auth_required', text: er.login_hint }
@@ -319,7 +329,9 @@ export function guideSummaryCopy(
   if (er != null) {
     switch (er.kind) {
       case 'unsupported_upstream':
-        return t('engines.guideDescUnsupportedUpstream', { reason: er.reason })
+        return t('engines.guideDescUnsupportedUpstream', {
+          reason: formatUnsupportedUpstreamReason(er.reason),
+        })
       case 'auth_required':
         return er.login_hint || t('engines.guideDescCliAuth')
       case 'install_required':

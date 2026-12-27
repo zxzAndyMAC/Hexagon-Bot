@@ -133,6 +133,7 @@ export default function IdeEditorPane() {
   const ideConsumedTreeFocusNonce = useAppStore((s) => s.ideConsumedTreeFocusNonce)
   const ideSearchFocusNonce = useAppStore((s) => s.ideSearchFocusNonce)
   const ideQuickOpenNonce = useAppStore((s) => s.ideQuickOpenNonce)
+  const ideConsumedQuickOpenNonce = useAppStore((s) => s.ideConsumedQuickOpenNonce)
   const ideGitStatusByScope = useAppStore((s) => s.ideGitStatusByScope)
   const ideWorkingDiffByKey = useAppStore((s) => s.ideWorkingDiffByKey)
   const gitSearchByScope = useAppStore((s) => s.gitSearchByScope)
@@ -210,16 +211,49 @@ export default function IdeEditorPane() {
   const setRepoMapDrawerOpen = useAppStore((s) => s.setRepoMapDrawerOpen)
   const queryLspGotoDefinition = useAppStore((s) => s.queryLspGotoDefinition)
   const refreshLspHostStatus = useAppStore((s) => s.refreshLspHostStatus)
-  const [quickOpenVisible, setQuickOpenVisible] = useState(false)
+  const [manualQuickOpen, setManualQuickOpen] = useState(false)
+  const quickOpenVisible = manualQuickOpen || ideQuickOpenNonce > ideConsumedQuickOpenNonce
+  const setQuickOpenVisible = useCallback(
+    (next: boolean) => {
+      setManualQuickOpen(next)
+      if (!next) {
+        const cur = useAppStore.getState()
+        if (cur.ideQuickOpenNonce > cur.ideConsumedQuickOpenNonce) {
+          cur.markIdeQuickOpenConsumed(cur.ideQuickOpenNonce)
+        }
+      }
+    },
+    [],
+  )
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{ path: string; nonce: number } | null>(null)
   const [viewReadyTick, setViewReadyTick] = useState(0)
-  const [seenQuickOpenNonce, setSeenQuickOpenNonce] = useState(ideQuickOpenNonce)
+  const [ideBodyWidth, setIdeBodyWidth] = useState<number>(0)
   const quickOpenSelectedRef = useRef(false)
+  const ideBodyRef = useRef<HTMLDivElement | null>(null)
 
-  if (ideQuickOpenNonce !== seenQuickOpenNonce) {
-    setSeenQuickOpenNonce(ideQuickOpenNonce)
-    setQuickOpenVisible(true)
-  }
+  useEffect(
+    () => () => {
+      const cur = useAppStore.getState()
+      if (cur.ideQuickOpenNonce > cur.ideConsumedQuickOpenNonce) {
+        cur.markIdeQuickOpenConsumed(cur.ideQuickOpenNonce)
+      }
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const node = ideBodyRef.current
+    if (!node) return
+    const measure = () => {
+      const w = Math.round(node.getBoundingClientRect().width || node.clientWidth || 0)
+      if (w > 0) setIdeBodyWidth(w)
+    }
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(measure)
+    ro.observe(node)
+    return () => ro.disconnect()
+  }, [])
 
   // Context menu, inline create/rename, trash confirm, and Finder drag-in states
   const [contextMenu, setContextMenu] = useState<{
@@ -691,7 +725,23 @@ export default function IdeEditorPane() {
     () => clampCursorToContent(effectiveActivePath ? cursorPosByPath[effectiveActivePath] : undefined, activeContent),
     [effectiveActivePath, cursorPosByPath, activeContent],
   )
+  // V43-TRACK-C (INV-V43-10): Stable memoized LspPosition eliminates infinite lsp_hover refetch loop.
+  const lspPosition = useMemo(
+    () =>
+      lspTriggerPos ?? {
+        line: Math.max(0, effectiveCursorPos.line - 1),
+        character: Math.max(0, effectiveCursorPos.col - 1),
+      },
+    [lspTriggerPos, effectiveCursorPos.line, effectiveCursorPos.col],
+  )
   const isEditableCodeSurface = Boolean(effectiveActivePath && !ideDiffMode && !isMarkdownPreview)
+
+  const lspResetKey = `${effectiveActivePath ?? ''}|${ideDiffMode ? '1' : '0'}|${isMarkdownPreview ? '1' : '0'}`
+  const [prevLspResetKey, setPrevLspResetKey] = useState(lspResetKey)
+  if (prevLspResetKey !== lspResetKey) {
+    setPrevLspResetKey(lspResetKey)
+    if (lspTriggerPos !== null) setLspTriggerPos(null)
+  }
   const repoMapMentionedPaths = useMemo(() => filterRepoMapMentionedPaths(ideOpenTabs), [ideOpenTabs])
 
   // INV-V38-DROP-01 & INV-V38-DROP-02: Native drag hover (zero-path) & Stage 1 drop subscriptions.
@@ -1595,7 +1645,7 @@ export default function IdeEditorPane() {
       )}
 
       {/* Split Resizable FileTree + Editor */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div ref={ideBodyRef} className="relative flex min-h-0 flex-1 overflow-hidden">
         {!ideTreeCollapsed && (
           <>
             <aside
@@ -2015,6 +2065,7 @@ export default function IdeEditorPane() {
           workspaceScopeId={scopeId}
           sessionId={activeSessionId}
           mentionedPaths={repoMapMentionedPaths}
+          overlayMode={ideBodyWidth > 0 ? ideBodyWidth < 720 : undefined}
           onOpenPath={(relPath, line) => {
             if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
           }}
@@ -2027,12 +2078,7 @@ export default function IdeEditorPane() {
             open={lspPopoverOpen}
             workspaceScopeId={scopeId}
             relPath={effectiveActivePath}
-            position={
-              lspTriggerPos ?? {
-                line: Math.max(0, effectiveCursorPos.line - 1),
-                character: Math.max(0, effectiveCursorPos.col - 1),
-              }
-            }
+            position={lspPosition}
             onClose={() => {
               setLspPopoverOpen(false)
               setLspTriggerPos(null)
@@ -2105,7 +2151,10 @@ export default function IdeEditorPane() {
           variant={lspPopoverOpen ? 'primary' : 'ghost'}
           disabled={!scopeId || !effectiveActivePath}
           data-ide-lsp-hover-trigger
-          onClick={() => setLspPopoverOpen((v) => !v)}
+          onClick={() => {
+            setLspTriggerPos(null)
+            setLspPopoverOpen((v) => !v)
+          }}
         >
           {t('p2a.lspPopoverTitle')}
         </Button>

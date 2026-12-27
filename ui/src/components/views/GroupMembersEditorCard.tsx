@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { Check, Pencil, Plus, Search, UserMinus, UserPlus, X } from 'lucide-react'
 import type { Bot, BotId, Group } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { GroupAvatar } from '@/components/ui/GroupAvatar'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { BotAvatarWithPresence } from '@/components/ui/BotAvatarWithPresence'
@@ -171,7 +172,7 @@ export function GroupMembersEditorCard({
               customAvatar={resolveAvatar('bot', m.bot_id, m.avatar?.hash)}
               variant="chip"
             />
-            <span>{m.display_name}</span>
+            <span>{stripLeadingEmoji(m.display_name)}</span>
             {memberBots.length > 1 && (
               <button
                 type="button"

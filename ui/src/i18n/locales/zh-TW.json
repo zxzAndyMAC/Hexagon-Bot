@@ -133,12 +133,13 @@
     "gitRequiredHint": "請先綁定 Git 倉庫，再管理工作樹與 GitHub 檢查。",
     "cmdSearchHistory": "全域跨會話搜尋",
     "cmdExportMarkdown": "匯出目前會話為 Markdown",
-    "cmdWorkspaceSets": "多倉工作區集合"
+    "cmdWorkspaceSets": "多倉工作區集合",
+    "cmdGroupCoordinator": "群組總控模式（主控調度）"
   },
   "chat": {
     "greetingTitle": "隨時開始，今天想推進什麼？",
     "greetingSubtitle": "無需建立設定即可直接開聊；需要時隨時綁定目錄或臨場切換引擎。",
-    "unboundIsolationNotice": "未綁定目錄純聊在原位執行未修改的官方命令列工具，沿用各廠商內建沙箱與真實 HOME 登入態；暫存 0700 目錄僅隔離工作目錄（cwd），不隔離 HOME。",
+    "unboundIsolationNotice": "未綁定目錄純聊在原位執行未修改的官方命令列工具，沿用各廠商內建沙箱與你本機真實的帳號登入狀態；私密暫存工作目錄僅隔離目前工作資料夾，不隔離個人帳號主目錄。",
     "starter1": "檢視我最近的變更，找出潛在風險與邊界問題",
     "starter2": "整理一份清楚的介面契約與回歸驗證清單",
     "starter3": "快速摘要目前程式碼架構並提出下一步建議",
@@ -595,8 +596,9 @@
     "guideDescUnsupportedUpstream": "目前在本機工作區中停用：{{reason}}",
     "guideDescExperimental": "實驗性本機引擎：{{caveat}}",
     "guideUnsupportedUpstreamDetail": "在本機工作區隔離能力獲得驗證前，此引擎維持停用狀態；雲端端點不會混入本機工作區。",
-    "complianceNoticeGeminiCli": "自 2026-06-18 起，個人免費與 Google One / AI Pro / Ultra 使用者已遷移至 Antigravity（agy）。Gemini CLI 需使用付費 Gemini API Key、Vertex AI 或 Standard/Enterprise 授權。",
-    "complianceNoticeOpenCode": "在 OpenCode 內透過 Google AI Ultra 登入適用 Google Unpaid Services 條款（提示詞、程式碼與工具呼叫可能被記錄並經人工審閱）。如需商業資料保護，請改用付費 API Key。"
+    "complianceNoticeGeminiCli": "自 2026-06-18 起，Gemini CLI 的個人服務已停用，個人免費與 Google One / AI Pro / Ultra 使用者需自行遷移至 Antigravity（agy）。繼續使用 Gemini CLI 需改用付費 Gemini API Key、Vertex AI 或 Standard/Enterprise 授權。",
+    "complianceNoticeOpenCode": "在 OpenCode 內透過 Google AI Ultra 登入適用 Google Unpaid Services 條款：提示詞、程式碼與工具呼叫可能被記錄並經人工審閱，且受個人帳號配額限制。如需商業資料保護，請改用付費 API Key。",
+    "devinUnsupportedReason": "Devin 本機共用背景程序的目錄隔離尚未驗證，已暫停本機調度以保護工作區安全。"
   },
   "browser": {
     "title": "內建瀏覽器與 CUA",
@@ -752,8 +754,8 @@
     "nativeExecModeSubtitle": "本機 CLI 引擎的系統級預設安全連線策略。",
     "nativeExecModeLockedBadge": "系統鎖定 · 唯讀",
     "nativeExecModeDirectTitle": "本機登入直連（Tier 2）",
-    "nativeExecModeDirectDesc": "原生命令列工具在原位執行未修改的官方二進位檔，沿用各廠商內建沙箱與你本機真實的 HOME 登入狀態。已在系統層鎖定以遵守服務條款並保障帳號安全。",
-    "nativeExecModeUnboundIsolationNote": "未綁定目錄純聊的暫存 0700 目錄僅隔離工作目錄（cwd），不隔離 HOME。",
+    "nativeExecModeDirectDesc": "原生命令列工具在原位執行未修改的官方程式，沿用各廠商內建沙箱與你本機真實的帳號登入狀態。已在系統層鎖定以遵守服務條款並保障帳號安全。",
+    "nativeExecModeUnboundIsolationNote": "未綁定目錄純聊的私密暫存工作目錄僅隔離目前工作資料夾，不隔離個人帳號主目錄。",
     "nativeExecModeApiGuide": "如需純 API 呼叫路徑，請前往「模型服務商」設定並選用直連 API 模型。"
   },
   "debugLogs": {
@@ -1108,7 +1110,7 @@
     "policyHardRefusal": "此操作已被安全原則攔截。",
     "permissionDenied": "未取得必要權限，操作已取消。",
     "userCancelled": "操作已取消。",
-    "staleAttempt": "此要求已被更新的嘗試取代。",
+    "staleAttempt": "此次要求已過期，已被更新的工作階段狀態或嘗試取代。",
     "unboundWorkspaceMemory": "請先綁定工作目錄，再編輯工作區記憶。",
     "secretRedactionBlocked": "敏感資料遮罩失敗，已封鎖匯出以保護金鑰安全。",
     "maxBotHops": "群組對話已達 Bot 接力次數上限。",
@@ -1117,12 +1119,16 @@
     "cuaFocusLost": "視窗焦點已變更，自動化操控已暫停。",
     "browserUnavailable": "內建瀏覽器執行環境暫無法使用，請檢查本機瀏覽器套件後重試。",
     "protocolVersionMismatch": "桌面應用程式與本機服務版本不符，請重新啟動 Hexagon。",
-    "invalidFrame": "收到來自本機服務的無效訊息，請再試一次。",
+    "invalidFrame": "本機服務回傳了無法識別的通訊內容。",
     "unsupported": "目前模式不支援此操作。",
     "internal": "完成此要求時發生問題，請稍後再試。",
     "validationFailedHint": "請確認單則內嵌文字不超過 16 KiB、單回合純文字附件累計不超過 128 KiB，檢查後再試。",
     "noReadyHiringEngineTitle": "目前沒有可用於招募的就緒引擎",
-    "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。"
+    "noReadyHiringEngineDesc": "請前往「引擎與用量」登入已安裝的本機 CLI 引擎，或在設定中配置 HTTP 模型服務商。",
+    "staleAttemptHint": "點擊重試即可依最新狀態重新發起，或切換至其他就緒引擎。",
+    "actionRejectedTitle": "該操作已被取消或未獲放行。",
+    "actionRejectedHint": "如需繼續執行，請在審批卡選擇允許或調整本工作階段權限後重試。",
+    "invalidFrameHint": "請直接重試；若在瀏覽器標註中反覆出現，請清除舊標註後再傳送。"
   },
   "attachments": {
     "clickPreviewIde": "點擊在右側 IDE 預覽",
@@ -1218,7 +1224,8 @@
     "cacheHitRate": "命中率",
     "cacheReadWrite": "讀 {{read}} · 寫 {{write}}",
     "cacheReadOnly": "讀取 {{read}}",
-    "cacheRegressionHint": "規則未變但前綴快取未命中，可能受服務端快取過期或上游變動影響。"
+    "cacheRegressionHint": "規則未變但前綴快取未命中，可能受服務端快取過期或上游變動影響。",
+    "totalWindowLabel": "總視窗佔用"
   },
   "ctx": {
     "openInIde": "在右側 IDE 開啟",
@@ -2513,7 +2520,10 @@
     "unarchiveSegment": "取消封存",
     "undoRotate": "復原切換",
     "undoUnavailableHint": "本段已有新對話，不會刪除新訊息；可從上一段末尾分支。",
-    "viewSummary": "檢視交接摘要"
+    "viewSummary": "檢視交接摘要",
+    "conversationContextLabel": "對話上下文",
+    "conversationContextTooltip": "對話上下文佔總視窗（{{window}}）比例",
+    "savedTokensDeltaOnly": "釋放 {{tokens}} tok"
   },
   "externalMcp": {
     "title": "外部 MCP 伺服器",
@@ -2802,7 +2812,9 @@
       "promoted": "快取到期後已 0ms 晉升影子草案。",
       "discarded": "活躍快取仍然有效，已捨棄未使用的影子草案。"
     },
-    "lspL0FallbackNotice": "外部語言服務目前休眠，正使用本機詞法索引提供定義與引用查詢。"
+    "lspL0FallbackNotice": "外部語言服務目前休眠，正使用本機詞法索引提供定義與引用查詢。",
+    "lspNoDefinitions": "目前符號位置未找到定義。",
+    "lspNoReferences": "目前符號未找到其他參考。"
   },
   "p2b": {
     "overlayToolbar": "視覺覆蓋層工具",

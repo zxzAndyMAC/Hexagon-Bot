@@ -19,6 +19,7 @@ import {
   type HexClient,
 } from '@/transport'
 import { loadFullSessionSnapshot } from './sessionSnapshotLoader'
+import { pickPreferredDefaultBot, upsertSnapshotWithLru } from './streamDeltaCoalescer'
 import type { SessionControlSlice, W3Slice, W3SliceHost } from './w3Types'
 import type { WorkbenchIdeExtensions } from './workbenchSlice'
 
@@ -134,7 +135,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
           if (get().client !== client) return null
           if (snap) {
             set((s) => ({
-              snapshots: { ...s.snapshots, [sessionId]: snap },
+              snapshots: upsertSnapshotWithLru(s.snapshots, sessionId, snap, [s.activeSessionId, ...s.splitPaneSessionIds]),
               sessions: s.sessions.map((x) => (x.session_id === sessionId ? snap.summary : x)),
               permissionModeBySession: snap.summary.permission_mode
                 ? { ...s.permissionModeBySession, [sessionId]: snap.summary.permission_mode }
@@ -157,7 +158,7 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
     },
 
     createNewSession: async (target?: SessionTarget, workspace: WorkspaceScope = { kind: 'unbound' }, title?: string, opts?: { isInstant?: boolean }) => {
-      const { client, bots, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
+      const { client, bots, fallbackChains, backends, sessions, snapshots, boundWorkspaces, boundWorkspacesLoaded } = get()
       const trusted = boundWorkspacesLoaded
         ? isTrustedDaemonWorkspace(workspace, [], {}, boundWorkspaces)
         : isTrustedDaemonWorkspace(workspace, sessions, snapshots, boundWorkspaces)
@@ -165,9 +166,10 @@ export function createSessionControlSlice<T extends W3Slice & W3SliceHost>(
         get().pushToast({ tone: 'err', text: i18n.t('chat.workspaceTauriUnsupported') })
         return null
       }
+      const preferredBot = pickPreferredDefaultBot(bots, fallbackChains, backends)
       const resolvedTarget: SessionTarget = target ?? {
         kind: 'direct_bot',
-        bot_id: bots[0]?.bot_id ?? 'bot-architect',
+        bot_id: preferredBot?.bot_id ?? 'bot-architect',
       }
       try {
         const res = await client.command({

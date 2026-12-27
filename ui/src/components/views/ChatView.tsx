@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { AgentBackendStatus, BotId, FallbackSlot, MidTurnSwitchPolicy, TimelineEntry } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { findLastUserIndexInActiveEpoch } from '@/stores/sessionEpochSlice'
+import { pickPreferredDefaultBot } from '@/stores/streamDeltaCoalescer'
 import { paneCountForLayout } from '@/stores/splitPaneSlice'
 import { toastError, toastInfo } from '@/toast'
 import { formatBytes } from '@/lib/formatBytes'
@@ -104,6 +106,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const enqueueComposerMessage = useAppStore((s) => s.enqueueComposerMessage)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const highlightedMessageSeq = useAppStore((s) => s.highlightedMessageSeq)
+  const startHighlightPulse = useAppStore((s) => s.startHighlightPulse)
+  const setSessionDraft = useAppStore((s) => s.setSessionDraft)
   const editAndRegenerate = useAppStore((s) => s.editAndRegenerate)
   const forkSession = useAppStore((s) => s.forkSession)
   const retryLastTurn = useAppStore((s) => s.retryLastTurn)
@@ -172,7 +176,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     () => (activeSessionId ? pastedSnippetsBySession[activeSessionId] ?? [] : []),
     [activeSessionId, pastedSnippetsBySession],
   )
-  const attachments = activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []
+  const attachments = useMemo(
+    () => (activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []),
+    [activeSessionId, attachmentsBySession],
+  )
   const richAttachments = useMemo(
     () => (activeSessionId ? richAttachmentsBySession[activeSessionId] ?? [] : []),
     [activeSessionId, richAttachmentsBySession],
@@ -184,18 +191,23 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const activeSessionSummary = activeSessionId ? sessions.find((s) => s.session_id === activeSessionId) : undefined
   const activeSummary = snapshot?.summary ?? activeSessionSummary
   const workspace = activeSummary?.workspace ?? UNBOUND_WORKSPACE
+  const workspaceScopeId = workspace.kind !== 'unbound' ? workspace.scope_id : null
   const workspaceRootPath =
     workspace.kind !== 'unbound' && workspace.display_name.startsWith('/') ? workspace.display_name : null
   const target = activeSummary?.target
   const sessionTitle = activeSummary?.title ?? t('sidebar.newChat')
+  const defaultPreferredBot = useMemo(
+    () => pickPreferredDefaultBot(bots, fallbackChains, backends),
+    [bots, fallbackChains, backends],
+  )
   const activeBot = useMemo(
     () =>
       target?.kind === 'direct_bot'
         ? bots.find((b) => b.bot_id === target.bot_id) ?? null
         : !target
-          ? bots[0] ?? null
+          ? defaultPreferredBot
           : null,
-    [target, bots],
+    [target, bots, defaultPreferredBot],
   )
   const activeGroup = useMemo(
     () => (target?.kind === 'group_chat' ? groups.find((g) => g.group_id === target.group_id) ?? null : null),
@@ -235,13 +247,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     if (entries.length > 0 && snapshot && snapshot.head_seq > entries[entries.length - 1].seq) {
       return false
     }
-    let lastUserIdx = -1
-    for (let i = entries.length - 1; i >= 0; i -= 1) {
-      if (entries[i].kind.kind === 'user_message') {
-        lastUserIdx = i
-        break
-      }
-    }
+    const lastUserIdx = findLastUserIndexInActiveEpoch(entries)
     if (lastUserIdx < 0) return false
     return !entries.slice(lastUserIdx + 1).some((e) => e.kind.kind === 'assistant_message')
   }, [entries, snapshot])
@@ -305,20 +311,31 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
         ? highlightedMessageSeq.seq
         : null
 
-  const { scrollRef, isAtBottom, showScrollButton, hasNewContent, onScroll, onWheel, scrollToBottom, pinToBottom, cancelPin } =
-    useStickToBottom(
-      [
-        activeSessionId,
-        sendSeq,
-        entries.length,
-        Boolean(liveTurn),
-        liveTurn?.text.length ?? 0,
-        liveTurn?.reasoning.length ?? 0,
-        liveTurn?.tool_receipts.length ?? 0,
-      ],
-      48,
+  const {
+    scrollRef,
+    isAtBottom,
+    showScrollButton,
+    hasNewContent,
+    onScroll,
+    onWheel,
+    scrollToBottom,
+    pinToBottom,
+    cancelPin,
+    detachForProgrammaticJump,
+  } = useStickToBottom(
+    [
       activeSessionId,
-    )
+      sendSeq,
+      entries.length,
+      Boolean(liveTurn),
+      liveTurn?.text.length ?? 0,
+      liveTurn?.reasoning.length ?? 0,
+      liveTurn?.tool_receipts.length ?? 0,
+    ],
+    48,
+    activeSessionId,
+    highlightedSeq != null,
+  )
 
   useEffect(() => {
     if (typeof document === 'undefined') return
@@ -334,10 +351,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   )
 
   const targetName = useMemo(() => {
-    if (!target) return bots[0]?.display_name ?? 'Bot'
+    if (!target) return defaultPreferredBot?.display_name ?? 'Bot'
     if (target.kind === 'direct_bot') return bots.find((b) => b.bot_id === target.bot_id)?.display_name ?? target.bot_id
     return groups.find((g) => g.group_id === target.group_id)?.display_name ?? target.group_id
-  }, [target, bots, groups])
+  }, [target, defaultPreferredBot, bots, groups])
 
   const rawSessionSelection = activeSessionId ? activeModelSelectionBySession[activeSessionId] ?? null : null
   const effectiveTargetBot = activeGroup ? focusedGroupBot : activeBot
@@ -391,7 +408,14 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       }
     )
   }, [liveTurn, sessionSelection, activeGroup, backendOverride, effectiveBotRoute, backends])
-  const backendDisplayName = (id: string) => backends.find((b) => b.backend_id === id)?.display_name ?? id
+  const backendDisplayName = useCallback(
+    (id: string) => backends.find((b) => b.backend_id === id)?.display_name ?? id,
+    [backends],
+  )
+  const resolveBotAvatar = useCallback(
+    (botId: string, hash?: string | null) => resolveAvatar('bot', botId, hash),
+    [resolveAvatar],
+  )
 
   const observedWorkspacePaths = useMemo(() => {
     if (workspace.kind === 'unbound') return []
@@ -408,10 +432,10 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
 
   const handleOpenFileInIde = useCallback(
     (relPath: string, line?: number) => {
-      if (!activeSessionId || workspace.kind === 'unbound') return
-      void openWorkspaceFile(activeSessionId, workspace.scope_id, relPath, line)
+      if (!activeSessionId || !workspaceScopeId) return
+      void openWorkspaceFile(activeSessionId, workspaceScopeId, relPath, line)
     },
-    [activeSessionId, workspace, openWorkspaceFile],
+    [activeSessionId, workspaceScopeId, openWorkspaceFile],
   )
 
   const ingestCandidates = useCallback(
@@ -452,23 +476,37 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
     await ingestCandidates(isFolder ? collectFromFolderFileList(fileList) : collectFromFileList(fileList))
   }
 
-  const handleSend = async (explicitText?: string, mentions: BotId[] = []) => {
-    if (!activeSessionId) return
-    const hasSendableRich = richAttachments.some((a) => !a.missingOnDisk)
-    const hasPayload = draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRich
-    if (explicitText === undefined && !hasPayload) return
-    if (explicitText === undefined && liveTurn && (draft.trim().length > 0 || pastedSnippets.length > 0) && attachments.length === 0 && !hasSendableRich) {
-      const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
-      if (enqueueComposerMessage(activeSessionId, composed, mentions)) clearPastedSnippets(activeSessionId)
-      return
-    }
-    pinToBottom()
-    setSendSeq((n) => n + 1)
-    await sendMessage(activeSessionId, explicitText, mentions)
-    pinToBottom()
-  }
+  const handleSend = useCallback(
+    async (explicitText?: string, mentions: BotId[] = []) => {
+      if (!activeSessionId) return
+      const hasSendableRich = richAttachments.some((a) => !a.missingOnDisk)
+      const hasPayload = draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRich
+      if (explicitText === undefined && !hasPayload) return
+      if (explicitText === undefined && liveTurn && (draft.trim().length > 0 || pastedSnippets.length > 0) && attachments.length === 0 && !hasSendableRich) {
+        const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
+        if (enqueueComposerMessage(activeSessionId, composed, mentions)) clearPastedSnippets(activeSessionId)
+        return
+      }
+      pinToBottom()
+      setSendSeq((n) => n + 1)
+      await sendMessage(activeSessionId, explicitText, mentions)
+      pinToBottom()
+    },
+    [
+      activeSessionId,
+      richAttachments,
+      draft,
+      pastedSnippets,
+      attachments,
+      liveTurn,
+      enqueueComposerMessage,
+      clearPastedSnippets,
+      pinToBottom,
+      sendMessage,
+    ],
+  )
 
-  const handleContinueTruncatedTurn = async () => {
+  const handleContinueTruncatedTurn = useCallback(async () => {
     if (!activeSessionId || liveTurn || isSessionArchived || continuingTruncatedRef.current) return
     continuingTruncatedRef.current = true
     setContinuingTruncated(true)
@@ -478,7 +516,48 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
       continuingTruncatedRef.current = false
       setContinuingTruncated(false)
     }
-  }
+  }, [activeSessionId, liveTurn, isSessionArchived, handleSend, t])
+
+  const handlePickStarter = useCallback(
+    (chip: string) => {
+      if (!activeSessionId) return
+      setSessionDraft(activeSessionId, chip)
+      textareaRef.current?.focus()
+    },
+    [activeSessionId, setSessionDraft],
+  )
+
+  const handleListReply = useCallback(
+    (seq: number, author: string, selectedText?: string | null, fallbackText?: string) => {
+      if (!activeSessionId) return
+      const excerptSource =
+        selectedText?.trim() || foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
+      setReplyTo(activeSessionId, {
+        target_session_id: activeSessionId,
+        target_seq: seq,
+        author_display: author,
+        excerpt: excerptSource.slice(0, 120),
+      })
+      textareaRef.current?.focus()
+    },
+    [activeSessionId, setReplyTo],
+  )
+
+  const handleListRetry = useCallback((prompt: string) => void handleSend(prompt), [handleSend])
+  const handleListEditAndRegenerate = useMemo(
+    () =>
+      activeSessionId
+        ? (seq: number, newText: string) => editAndRegenerate({ sessionId: activeSessionId, targetUserSeq: seq, newText })
+        : undefined,
+    [activeSessionId, editAndRegenerate],
+  )
+  const handleListForkFromHere = useMemo(
+    () => (activeSessionId ? (seq: number) => forkSession(activeSessionId, seq) : undefined),
+    [activeSessionId, forkSession],
+  )
+  const handleListContinueTruncated = useCallback(() => {
+    void handleContinueTruncatedTurn()
+  }, [handleContinueTruncatedTurn])
 
   const handleDropFolder = async (e: React.DragEvent) => {
     e.preventDefault()
@@ -871,7 +950,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
           <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="min-h-0 flex-1 overflow-y-auto px-6 pt-6 pb-14 [overflow-anchor:none]" style={{ scrollPaddingBottom: 180, overflowAnchor: 'none' }}>
             <div className={isColdStart ? 'mx-auto flex min-h-full w-full flex-col justify-center gap-4' : 'mx-auto flex w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
               {isColdStart ? (
-                <ChatWelcomeState workspaceBound={workspace.kind !== 'unbound'} starters={starters} onPickStarter={(chip) => void handleSend(chip)} />
+                <ChatWelcomeState workspaceBound={workspace.kind !== 'unbound'} starters={starters} onPickStarter={handlePickStarter} />
               ) : (
                 <ChatMessageList
                   entries={entries}
@@ -879,37 +958,25 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
                   sessionId={activeSessionId}
                   isGroupChat={Boolean(activeGroup)}
                   bots={bots}
-                  resolveBotAvatar={(botId, hash) => resolveAvatar('bot', botId, hash)}
+                  resolveBotAvatar={resolveBotAvatar}
                   backendDisplayName={backendDisplayName}
                   forcedExpandedCalls={forcedExpandedCalls}
                   highlightedCallId={highlightedCallId}
                   highlightedSeq={highlightedSeq}
                   resolvingToolApprovalId={resolvingToolApprovalId}
-                  onReply={(seq, author, selectedText, fallbackText) => {
-                    if (!activeSessionId) return
-                    const excerptSource =
-                      selectedText?.trim() || foldMarkdownLinksForExcerpt(fallbackText?.trim() || '')
-                    setReplyTo(activeSessionId, {
-                      target_session_id: activeSessionId,
-                      target_seq: seq,
-                      author_display: author,
-                      excerpt: excerptSource.slice(0, 120),
-                    })
-                    textareaRef.current?.focus()
-                  }}
-                  onRetry={(prompt) => void handleSend(prompt)}
-                  onEditAndRegenerate={
-                    activeSessionId
-                      ? (seq, newText) => editAndRegenerate({ sessionId: activeSessionId, targetUserSeq: seq, newText })
-                      : undefined
-                  }
-                  onForkFromHere={activeSessionId ? (seq) => forkSession(activeSessionId, seq) : undefined}
+                  onReply={handleListReply}
+                  onRetry={handleListRetry}
+                  onEditAndRegenerate={handleListEditAndRegenerate}
+                  onForkFromHere={handleListForkFromHere}
                   workspaceRootPath={workspaceRootPath}
-                  onOpenFile={workspace.kind !== 'unbound' ? handleOpenFileInIde : undefined}
+                  workspaceScopeId={workspaceScopeId}
+                  onOpenFile={workspaceScopeId ? handleOpenFileInIde : undefined}
                   onResolveApproval={resolveToolApproval}
-                  onContinueTruncatedTurn={() => void handleContinueTruncatedTurn()}
+                  onContinueTruncatedTurn={handleListContinueTruncated}
                   continuingTruncated={continuingTruncated}
                   hostIsAtBottom={isAtBottom}
+                  onProgrammaticJumpStart={detachForProgrammaticJump}
+                  onJumpSettled={startHighlightPulse}
                 />
               )}
 
@@ -1012,6 +1079,7 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
               sessionId={activeSessionId}
               mac={mac}
               isTauriMode={isTauriMode}
+              isColdStart={isColdStart}
               liveTurnActive={Boolean(liveTurn)}
               workspace={workspace}
               observedWorkspacePaths={observedWorkspacePaths}

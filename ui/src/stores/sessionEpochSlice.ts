@@ -2,7 +2,7 @@
 import type {
   BotContextEpochSummary, BotContextUsageEntry, BotId, CanonicalSessionSnapshot, CommandResponse, EpochCapsuleDigest,
   EpochCapsuleView, EpochInheritMode, EpochManageAction, EpochRotationPolicy, EpochRotationScope, EpochTriggerSource,
-  ProtocolError, SafeU64, SessionId, StreamDeltaEvent, UuidV7,
+  ProtocolError, SafeU64, SessionId, StreamDeltaEvent, TimelineEntry, UuidV7,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import {
@@ -118,8 +118,24 @@ export interface SessionEpochSlice {
   resetContextEpochState: () => void
 }
 
+/**
+ * Scans backward through timeline entries to locate the latest `user_message` in the active
+ * context epoch, stopping immediately at any non-reverted `context_epoch_divider` so stale
+ * errors or retry affordances from sealed epochs never leak into a fresh epoch (INV-V43-14).
+ */
+export function findLastUserIndexInActiveEpoch(entries: readonly TimelineEntry[] | undefined): number {
+  if (!entries || entries.length === 0) return -1
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const k = entries[i].kind
+    if (k.kind === 'context_epoch_divider' && k.undo_state !== 'reverted') return -1
+    if (k.kind === 'user_message') return i
+  }
+  return -1
+}
+
 export interface SessionEpochSliceHost extends SessionEpochSlice {
   client: HexClient; activeSessionId: SessionId | null; snapshots: Record<SessionId, CanonicalSessionSnapshot>
+  sessionErrors: Record<SessionId, unknown>
   pushToast: (t: { tone: 'info' | 'ok' | 'err'; text: string; code?: string }) => number
 }
 
@@ -137,6 +153,15 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
   const isFresh = (k: string, s: number, c: HexClient): boolean => get().client === c && reqSeq.get(k) === s
   const patchBucket = (sid: SessionId, fn: (b: SessionContextEpochBucket) => SessionContextEpochBucket) =>
     set((s) => ({ contextEpochsBySession: { ...s.contextEpochsBySession, [sid]: fn(s.contextEpochsBySession[sid] ?? createEmptyBucket()) } }) as Partial<T>)
+  const clearSessionErrorFor = (sid: SessionId) => {
+    if (!get().sessionErrors[sid]) return
+    set((s) => {
+      if (!s.sessionErrors[sid]) return {} as Partial<T>
+      const next = { ...s.sessionErrors }
+      delete next[sid]
+      return { sessionErrors: next } as Partial<T>
+    })
+  }
   const syncSnap = async (c: HexClient, sid: SessionId) => {
     const key = `snap:${sid}`; const seq = bump(key)
     const snap = await loadFullSessionSnapshot(c, sid, { isStale: () => !isFresh(key, seq, c) }).catch(() => null)
@@ -189,6 +214,7 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
       try {
         const res = await rotateContextEpoch(client, { command_id: generateUuidV7(), session_id: sessionId, scope, inherit_mode: inheritMode, focus_hint: focusHint, trigger_source: triggerSource, carry_over_prompt: carryOverPrompt })
         if (!isFresh(key, seq, client)) return null
+        clearSessionErrorFor(sessionId)
         patchBucket(sessionId, (b) => ({ ...b, busy: false, pendingTransition: null, reminderBanner: null, confirmProposal: null, snoozedUntilCompaction: null, snoozedUntilPct: null }))
         await Promise.all([syncSnap(client, sessionId), get().refreshContextEpochs(sessionId, true)])
         return res
@@ -289,6 +315,7 @@ export function createSessionEpochSlice<T extends SessionEpochSliceHost>(
     applyContextEpochStreamDelta: (delta) => {
       const client = get().client
       if (delta.kind === 'context_epoch_rotated') {
+        clearSessionErrorFor(delta.session_id)
         patchBucket(delta.session_id, (b) => ({ ...b, pendingTransition: null, reminderBanner: null, confirmProposal: null, snoozedUntilCompaction: null, snoozedUntilPct: null }))
         void get().refreshContextEpochs(delta.session_id, true); void syncSnap(client, delta.session_id)
       } else if (delta.kind === 'context_epoch_reverted') {

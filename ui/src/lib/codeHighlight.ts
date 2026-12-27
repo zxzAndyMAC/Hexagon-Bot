@@ -7,7 +7,7 @@ import {
   createHighlighterCoreSync,
   type HighlighterCore,
   type LanguageRegistration,
-  type ThemedToken,
+  type ThemeRegistrationRaw,
 } from 'shiki/core'
 import { createJavaScriptRegexEngine } from 'shiki/engine/javascript'
 import langBash from 'shiki/langs/bash.mjs'
@@ -25,7 +25,6 @@ import langToml from 'shiki/langs/toml.mjs'
 import langTsx from 'shiki/langs/tsx.mjs'
 import langTypescript from 'shiki/langs/typescript.mjs'
 import langYaml from 'shiki/langs/yaml.mjs'
-import themeGithubLight from 'shiki/themes/github-light.mjs'
 
 export const SUPPORTED_LANGS = [
   'ts',
@@ -207,15 +206,113 @@ export interface HighlightedSpan {
   className: SyntaxTokenClass | null
 }
 
+export const HIGHLIGHT_CACHE_CAP = 160 as const
+
+const COLOR_TO_CLASS: Record<string, SyntaxTokenClass> = {
+  '#000001': 'hx-tk-c',
+  '#000002': 'hx-tk-t',
+  '#000003': 'hx-tk-f',
+  '#000004': 'hx-tk-s',
+  '#000005': 'hx-tk-k',
+  '#000006': 'hx-tk-n',
+}
+
+const HEXAGON_SCOPE_RULES = [
+  {
+    scope: [
+      'entity.name',
+      'entity.other.inherited-class',
+      'support.function',
+      'support.type',
+      'support.class',
+      'variable.other.member',
+      'variable.other.property',
+      'variable.other.key',
+    ],
+    settings: { foreground: '#000003' },
+  },
+  {
+    scope: [
+      'constant',
+      'variable.language',
+      'entity.name.lifetime',
+      'markup.inline.raw',
+      'markup.heading',
+    ],
+    settings: { foreground: '#000006' },
+  },
+  {
+    scope: ['keyword', 'storage', 'markup.bold'],
+    settings: { foreground: '#000005' },
+  },
+  {
+    scope: ['string', 'punctuation.definition.string', 'markup.inserted'],
+    settings: { foreground: '#000004' },
+  },
+  {
+    scope: ['support.type.property-name'],
+    settings: { foreground: '#000003' },
+  },
+  {
+    scope: [
+      'markup.deleted',
+      'entity.name.tag',
+      'entity.other.attribute-name',
+      'meta.attribute',
+      'meta.annotation',
+      'entity.name.type.annotation',
+      'storage.modifier.attribute',
+      'storage.type.annotation',
+      'punctuation.definition.annotation',
+      'punctuation.definition.tag.begin',
+      'punctuation.definition.tag.end',
+    ],
+    settings: { foreground: '#000002' },
+  },
+  {
+    scope: ['comment'],
+    settings: { foreground: '#000001' },
+  },
+]
+
+// Fast scope-to-class theme avoids `includeExplanation: 'scopeName'` overhead while preserving
+// identical Hexagon `.hx-tk-*` OKLCH CSS token mapping (zero inline style colors).
+const HEXAGON_SCOPE_THEME: ThemeRegistrationRaw = {
+  name: 'hexagon-scope-map',
+  type: 'light',
+  fg: '#000000',
+  bg: '#ffffff',
+  settings: HEXAGON_SCOPE_RULES,
+  tokenColors: HEXAGON_SCOPE_RULES,
+}
+
 let highlighterInstance: HighlighterCore | null = null
 const tokenCache = new Map<string, HighlightedSpan[][]>()
 const loadingLangs = new Map<string, Promise<boolean>>()
-const HIGHLIGHT_CACHE_CAP = 400
+
+function hashHighlightCacheKey(lang: string, code: string): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < code.length; i += 1) {
+    const c = code.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0
+  }
+  return `${lang}:${code.length}:${h1.toString(36)}:${h2.toString(36)}`
+}
+
+export function getHighlightCacheSize(): number {
+  return tokenCache.size
+}
+
+export function clearHighlightCacheForTest(): void {
+  tokenCache.clear()
+}
 
 function getHighlighter(): HighlighterCore {
   if (!highlighterInstance) {
     highlighterInstance = createHighlighterCoreSync({
-      themes: [themeGithubLight],
+      themes: [HEXAGON_SCOPE_THEME],
       langs: [
         langTypescript,
         langTsx,
@@ -318,93 +415,23 @@ export async function ensureCodeLanguageLoaded(lang?: string): Promise<boolean> 
   return promise
 }
 
-function classifyToken(token: ThemedToken): SyntaxTokenClass | null {
-  const scopes: string[] = []
-  if (token.explanation) {
-    for (const exp of token.explanation) {
-      for (const s of exp.scopes) {
-        if (s.scopeName) scopes.push(s.scopeName)
-      }
-    }
-  }
-
-  for (let i = scopes.length - 1; i >= 0; i -= 1) {
-    const scope = scopes[i]
-    if (scope.startsWith('comment.') || scope === 'comment') {
-      return 'hx-tk-c'
-    }
-    if (
-      scope.startsWith('markup.deleted') ||
-      scope.startsWith('entity.name.tag') ||
-      scope.startsWith('entity.other.attribute-name') ||
-      scope.startsWith('meta.attribute') ||
-      scope.startsWith('storage.modifier.attribute') ||
-      scope.startsWith('storage.type.annotation') ||
-      scope.startsWith('punctuation.definition.annotation') ||
-      scope.includes('.annotation') ||
-      scope === 'punctuation.definition.tag.begin' ||
-      scope === 'punctuation.definition.tag.end'
-    ) {
-      return 'hx-tk-t'
-    }
-    if (scope.startsWith('support.type.property-name')) {
-      return 'hx-tk-f'
-    }
-    if (
-      scope.startsWith('string.') ||
-      scope === 'string' ||
-      scope.startsWith('punctuation.definition.string') ||
-      scope.startsWith('markup.inserted')
-    ) {
-      return 'hx-tk-s'
-    }
-    if (
-      scope.startsWith('keyword.') ||
-      scope === 'keyword' ||
-      scope.startsWith('storage.') ||
-      scope === 'storage' ||
-      scope.startsWith('markup.bold')
-    ) {
-      return 'hx-tk-k'
-    }
-    if (
-      scope.startsWith('constant.') ||
-      scope === 'constant' ||
-      scope.startsWith('variable.language') ||
-      scope.startsWith('entity.name.lifetime') ||
-      scope.startsWith('markup.inline.raw') ||
-      scope.startsWith('markup.heading')
-    ) {
-      return 'hx-tk-n'
-    }
-    if (
-      scope.startsWith('entity.name.') ||
-      scope.startsWith('entity.other.inherited-class') ||
-      scope.startsWith('support.function') ||
-      scope.startsWith('support.type') ||
-      scope.startsWith('support.class') ||
-      scope.startsWith('variable.other.member') ||
-      scope.startsWith('variable.other.property') ||
-      scope.startsWith('variable.other.key')
-    ) {
-      return 'hx-tk-f'
-    }
-  }
-
-  return null
-}
-
 /**
  * Synchronously tokenizes source code using the pure-JS Shiki regex engine (zero WASM).
+ * Uses hash-keyed LRU (cap 160) and scope-mapped theme (zero `includeExplanation` overhead).
  * Returns `null` only for plaintext (`'text'`) or languages not yet loaded.
  */
 export function tokenizeCode(code: string, lang?: string): HighlightedSpan[][] | null {
   const normalized = normalizeCodeLang(lang)
   if (!normalized || normalized === 'text') return null
   const cleanCode = code.replace(/\n$/, '')
-  const cacheKey = `${normalized}|${cleanCode}`
+  const cacheKey = hashHighlightCacheKey(normalized, cleanCode)
   const cached = tokenCache.get(cacheKey)
-  if (cached) return cached
+  if (cached) {
+    // True LRU promotion on hit.
+    tokenCache.delete(cacheKey)
+    tokenCache.set(cacheKey, cached)
+    return cached
+  }
 
   try {
     const hl = getHighlighter()
@@ -412,14 +439,13 @@ export function tokenizeCode(code: string, lang?: string): HighlightedSpan[][] |
     if (!loaded.includes(normalized)) return null
     const { tokens } = hl.codeToTokens(cleanCode, {
       lang: normalized,
-      theme: 'github-light',
-      includeExplanation: 'scopeName',
+      theme: 'hexagon-scope-map',
     })
     const lines: HighlightedSpan[][] = tokens.map((line) => {
       const merged: HighlightedSpan[] = []
       for (const tok of line) {
         if (!tok.content) continue
-        const cls = classifyToken(tok)
+        const cls = (tok.color ? COLOR_TO_CLASS[tok.color.toLowerCase()] : undefined) ?? null
         const prev = merged[merged.length - 1]
         if (prev && prev.className === cls) {
           prev.text += tok.content
@@ -430,9 +456,8 @@ export function tokenizeCode(code: string, lang?: string): HighlightedSpan[][] |
       return merged
     })
     if (tokenCache.size >= HIGHLIGHT_CACHE_CAP) {
-      for (const k of [...tokenCache.keys()].slice(0, HIGHLIGHT_CACHE_CAP / 2)) {
-        tokenCache.delete(k)
-      }
+      const oldestKey = tokenCache.keys().next().value
+      if (oldestKey !== undefined) tokenCache.delete(oldestKey)
     }
     tokenCache.set(cacheKey, lines)
     return lines

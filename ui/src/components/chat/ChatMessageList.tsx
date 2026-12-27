@@ -15,6 +15,7 @@ import type {
   TimelineEntry,
   ToolApprovalResolution,
   ToolReceiptSummary,
+  WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 import { clearUnclampedForwardHeight, syncScrollBottomOnLayout } from '@/hooks/useStickToBottom'
@@ -36,9 +37,10 @@ export interface LiveTurnViewModel {
   text: string
 }
 
-/** Sessions at or below this entry count render in pure normal-flow flex column for exact geometry. */
-export const CHAT_VIRTUALIZE_THRESHOLD = 150
-const VIRTUAL_INITIAL_ITEM_CAP = 50
+/** Sessions above this entry count or total char budget enable anchored Virtuoso virtualization (INV-V43-11). */
+export const CHAT_VIRTUALIZE_THRESHOLD = 24
+export const CHAT_VIRTUALIZE_CHAR_THRESHOLD = 16_000
+const VIRTUAL_INITIAL_ITEM_CAP = 24
 const AT_BOTTOM_THRESHOLD_PX = 48
 
 interface VirtuosoListContext {
@@ -149,12 +151,15 @@ export function ChatMessageList({
   onEditAndRegenerate,
   onForkFromHere,
   workspaceRootPath,
+  workspaceScopeId,
   onOpenFile,
   onOpenLocalPreviewFile,
   onResolveApproval,
   onContinueTruncatedTurn,
   continuingTruncated = false,
   hostIsAtBottom,
+  onProgrammaticJumpStart,
+  onJumpSettled,
 }: {
   entries: TimelineEntry[]
   liveTurn?: LiveTurnViewModel
@@ -172,6 +177,7 @@ export function ChatMessageList({
   onEditAndRegenerate?: (seq: number, newText: string) => Promise<unknown>
   onForkFromHere?: (seq: number) => Promise<unknown>
   workspaceRootPath?: string | null
+  workspaceScopeId?: WorkspaceScopeId | null
   onOpenFile?: (path: string, line?: number) => void
   onOpenLocalPreviewFile?: (href: string) => void | Promise<void>
   onResolveApproval?: (args: {
@@ -183,6 +189,8 @@ export function ChatMessageList({
   onContinueTruncatedTurn?: () => void
   continuingTruncated?: boolean
   hostIsAtBottom?: boolean
+  onProgrammaticJumpStart?: () => void
+  onJumpSettled?: (sessionId: SessionId, seq: number) => void
 }) {
   const { t } = useTranslation()
   const contextEpochBucket = useAppStore((s) => selectSessionContextEpochBucket(s.contextEpochsBySession, sessionId))
@@ -304,8 +312,21 @@ export function ChatMessageList({
     return out
   }, [entries, expandedRotationIds, archivedEpochNos, effectiveArchivedExpanded])
 
+  const totalEntryChars = useMemo(() => {
+    let chars = 0
+    for (let i = 0; i < entries.length; i += 1) {
+      const k = entries[i].kind
+      if (k.kind === 'user_message' || k.kind === 'assistant_message') {
+        chars += k.text.length
+        if (chars > CHAT_VIRTUALIZE_CHAR_THRESHOLD) return chars
+      }
+    }
+    return chars
+  }, [entries])
+
   const scrollParent = scrollHost.el
-  const isVirtualized = entries.length > CHAT_VIRTUALIZE_THRESHOLD
+  const isVirtualized =
+    entries.length > CHAT_VIRTUALIZE_THRESHOLD || totalEntryChars > CHAT_VIRTUALIZE_CHAR_THRESHOLD
   const hostProvidesScrollPill = Boolean(scrollParent?.matches('[data-slot="chat-scroll-region"]'))
 
   const handleListRef = useCallback((node: HTMLDivElement | null) => {
@@ -531,28 +552,96 @@ export function ChatMessageList({
     [sessionId, toggleContextEpochSegmentExpanded],
   )
 
-  // Auto-expand folded segment when highlightedSeq jumps inside a hidden range.
+  // V43-TRACK-C (INV-V43-12): Deterministic 3-phase jump for global search & epoch navigation:
+  // 1) Detach auto-bottom / suppress follow so expanding a collapsed epoch never snaps to bottom;
+  // 2) Expand target collapsed epoch & wait for `scrollHost.resolved`;
+  // 3) Center target via Virtuoso `scrollToIndex` / `scrollIntoView` with bounded 3-frame settle, then start highlight pulse.
   useEffect(() => {
     if (highlightedSeq == null || !sessionId) return
+    // Phase 1: Detach stick-to-bottom immediately before any epoch expansion mutates scrollHeight.
+    userScrolledUpRef.current = true
+    isAtBottomRef.current = false
+    onProgrammaticJumpStart?.()
+
+    // Phase 2: Expand hidden collapsed epoch if target is folded, then wait for scrollHost.resolved.
     const isHidden = !visibleRows.some((r) => r.entry.seq === highlightedSeq) && entries.some((e) => e.seq === highlightedSeq)
     if (isHidden) {
       expandContextEpochForSeq(sessionId, highlightedSeq)
       return
     }
-    if (isVirtualized) {
-      const targetIdx = visibleRows.findIndex((r) => r.entry.seq === highlightedSeq)
-      if (targetIdx >= 0) {
+    if (!scrollHost.resolved) return
+
+    const targetIdx = visibleRows.findIndex((r) => r.entry.seq === highlightedSeq)
+    if (targetIdx < 0) return
+
+    // Phase 3: Center target with bounded 2-3 frame settle correction for virtualized/async height drift.
+    let cancelled = false
+    const rafIds: number[] = []
+    const alignTarget = () => {
+      if (isVirtualized) {
         virtuosoRef.current?.scrollToIndex({
           index: targetIdx,
           align: 'center',
           behavior: 'auto',
         })
-        return
+      }
+      const targetEl = listRef.current?.querySelector<HTMLElement>(`[data-entry-seq="${highlightedSeq}"]`)
+      if (targetEl) {
+        const scroller = scrollParentRef.current
+        if (scroller && !isVirtualized) {
+          targetEl.scrollIntoView?.({ behavior: 'auto', block: 'center' })
+        } else if (targetEl && isVirtualized && scroller) {
+          const sRect = scroller.getBoundingClientRect()
+          const tRect = targetEl.getBoundingClientRect()
+          if (sRect.height > 0 && tRect.height > 0) {
+            const desiredCenter = sRect.top + sRect.height / 2
+            const actualCenter = tRect.top + tRect.height / 2
+            const drift = actualCenter - desiredCenter
+            if (Math.abs(drift) > 24) {
+              scroller.scrollTop = Math.max(0, scroller.scrollTop + drift)
+            }
+          }
+        } else if (!scroller) {
+          targetEl.scrollIntoView?.({ behavior: 'auto', block: 'center' })
+        }
       }
     }
-    const target = listRef.current?.querySelector<HTMLElement>(`[data-entry-seq="${highlightedSeq}"]`)
-    target?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
-  }, [highlightedSeq, sessionId, visibleRows, entries, isVirtualized, expandContextEpochForSeq])
+
+    alignTarget()
+    if (typeof requestAnimationFrame === 'function') {
+      let frame = 0
+      const settle = () => {
+        if (cancelled) return
+        frame += 1
+        alignTarget()
+        if (frame < 3) {
+          rafIds.push(requestAnimationFrame(settle))
+        } else {
+          onJumpSettled?.(sessionId, highlightedSeq)
+        }
+      }
+      rafIds.push(requestAnimationFrame(settle))
+    } else {
+      onJumpSettled?.(sessionId, highlightedSeq)
+    }
+
+    return () => {
+      cancelled = true
+      if (typeof cancelAnimationFrame === 'function') {
+        for (const id of rafIds) cancelAnimationFrame(id)
+      }
+    }
+  }, [
+    highlightedSeq,
+    sessionId,
+    visibleRows,
+    entries,
+    isVirtualized,
+    scrollHost.resolved,
+    expandContextEpochForSeq,
+    onProgrammaticJumpStart,
+    onJumpSettled,
+  ])
 
   const switchoverTurnIds = useMemo(() => {
     const ids = new Set<string>()
@@ -636,6 +725,7 @@ export function ChatMessageList({
             onEditAndRegenerate={onEditAndRegenerate}
             onForkFromHere={onForkFromHere}
             workspaceRootPath={workspaceRootPath}
+            workspaceScopeId={workspaceScopeId}
             onOpenFile={onOpenFile}
             onOpenLocalPreviewFile={onOpenLocalPreviewFile}
             onResolveApproval={onResolveApproval}
@@ -671,6 +761,7 @@ export function ChatMessageList({
       onEditAndRegenerate,
       onForkFromHere,
       workspaceRootPath,
+      workspaceScopeId,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -701,6 +792,7 @@ export function ChatMessageList({
       highlightedCallId,
       resolvingToolApprovalId,
       workspaceRootPath,
+      workspaceScopeId,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -720,6 +812,7 @@ export function ChatMessageList({
       highlightedCallId,
       resolvingToolApprovalId,
       workspaceRootPath,
+      workspaceScopeId,
       onOpenFile,
       onOpenLocalPreviewFile,
       onResolveApproval,
@@ -754,6 +847,10 @@ export function ChatMessageList({
   }
 
   const initialItemCount = Math.min(visibleRows.length, VIRTUAL_INITIAL_ITEM_CAP)
+  const initialTopMostItemIndex =
+    !isTestDom && highlightedSeq == null && visibleRows.length > 0
+      ? visibleRows.length - 1
+      : undefined
 
   return (
     <div
@@ -792,6 +889,7 @@ export function ChatMessageList({
             customScrollParent={scrollParent}
             useWindowScroll={false}
             initialItemCount={initialItemCount}
+            initialTopMostItemIndex={initialTopMostItemIndex}
             computeItemKey={computeItemKey}
             itemContent={renderItem}
             followOutput={false}

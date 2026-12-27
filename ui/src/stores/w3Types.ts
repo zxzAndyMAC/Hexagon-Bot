@@ -185,6 +185,7 @@ export interface W3SliceHost {
   draftsBySession: Record<SessionId, string>
   pastedSnippetsBySession: Record<SessionId, PastedSnippet[]>
   attachmentsBySession: Record<SessionId, MessageAttachment[]>
+  richAttachmentsBySession?: Record<SessionId, RichComposerAttachment[]>
   activeSessionId: SessionId | null
   activeView: 'chat' | 'bots' | 'hiring' | 'usage' | 'needs-you' | 'projects'
   sidecarOpen: boolean
@@ -479,6 +480,9 @@ export interface ComposerQueueSlice {
   promptHistoryBySession: Record<SessionId, string[]>
   promptHistoryCursorBySession: Record<SessionId, number>
   stashedDraftBySession: Record<SessionId, string | null>
+  stashedAttachmentsBySession: Record<SessionId, MessageAttachment[] | null>
+  stashedRichAttachmentsBySession: Record<SessionId, RichComposerAttachment[] | null>
+  stashedPastedSnippetsBySession: Record<SessionId, PastedSnippet[] | null>
   draftSaveWarningBySession: Record<SessionId, DraftSaveWarning | null>
   draftRevisionBySession: Record<SessionId, SafeU64>
   draftConflictBySession: Record<SessionId, DraftConflict | null>

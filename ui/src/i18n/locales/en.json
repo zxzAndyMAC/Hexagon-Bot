@@ -133,12 +133,13 @@
     "gitRequiredHint": "Bind a Git repository first to manage worktrees and GitHub checks.",
     "cmdSearchHistory": "Search Across All Sessions",
     "cmdExportMarkdown": "Export Active Session as Markdown",
-    "cmdWorkspaceSets": "Multi-Repo Workspace Sets"
+    "cmdWorkspaceSets": "Multi-Repo Workspace Sets",
+    "cmdGroupCoordinator": "Group Coordinator Mode (Lead Bot)"
   },
   "chat": {
     "greetingTitle": "Ready to work. Where shall we start?",
     "greetingSubtitle": "Start chatting immediately—bind a directory or switch engines anytime.",
-    "unboundIsolationNotice": "Unbound chat runs unmodified official CLI tools in place with each vendor’s built-in sandbox and your real HOME sign-in. Its temporary 0700 directory isolates only the working directory (cwd), not HOME.",
+    "unboundIsolationNotice": "Unbound chat runs unmodified official CLI tools in place using each vendor’s built-in sandbox and your real local account sign-in. Its private temporary workspace isolates only the working folder, not your personal account folder.",
     "starter1": "Review my latest changes and spot risks",
     "starter2": "Design a clean API contract and edge-case checklist",
     "starter3": "Summarize local architecture and suggest next steps",
@@ -595,8 +596,9 @@
     "guideDescUnsupportedUpstream": "Currently disabled for local workspaces: {{reason}}",
     "guideDescExperimental": "Experimental local engine: {{caveat}}",
     "guideUnsupportedUpstreamDetail": "This engine stays disabled until local workspace isolation is verified. Cloud-only endpoints are never mixed into local workspaces.",
-    "complianceNoticeGeminiCli": "Since 2026-06-18, personal free and Google One / AI Pro / Ultra users have migrated to Antigravity (agy). Gemini CLI requires a paid Gemini API Key, Vertex AI, or a Standard/Enterprise license.",
-    "complianceNoticeOpenCode": "Signing in with Google AI Ultra inside OpenCode is governed by Google Unpaid Services terms (prompts, code, and tool calls may be logged and reviewed by humans). Use a paid API Key if you require commercial data protection."
+    "complianceNoticeGeminiCli": "Since 2026-06-18, Google has discontinued personal free and Google One / AI Pro / Ultra service in Gemini CLI; personal users should migrate manually to Antigravity (agy). Gemini CLI requires a paid Gemini API Key, Vertex AI, or a Standard/Enterprise license.",
+    "complianceNoticeOpenCode": "Signing in with Google AI Ultra inside OpenCode is governed by Google Unpaid Services terms: prompts, code, and tool calls may be logged and reviewed by humans, and personal account quotas apply. Use a paid API Key if you require commercial data protection.",
+    "devinUnsupportedReason": "Shared devin daemon isolation unverified — local execution is disabled to protect workspace isolation."
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -752,8 +754,8 @@
     "nativeExecModeSubtitle": "System-enforced connection policy for local CLI engines.",
     "nativeExecModeLockedBadge": "System-locked · Read-only",
     "nativeExecModeDirectTitle": "Local Login Direct (Tier 2)",
-    "nativeExecModeDirectDesc": "Native CLI tools run unmodified official binaries in place using each vendor’s built-in sandbox and your real local HOME sign-in state. Locked at the system level to comply with vendor terms and protect account safety.",
-    "nativeExecModeUnboundIsolationNote": "Unbound pure-chat temporary 0700 directories isolate only the working directory (cwd), not HOME.",
+    "nativeExecModeDirectDesc": "Native CLI tools run unmodified official binaries in place using each vendor’s built-in sandbox and your real local account sign-in state. Locked at the system level to comply with vendor terms and protect account safety.",
+    "nativeExecModeUnboundIsolationNote": "Private temporary workspaces for unbound chat isolate only the working folder, not your personal account folder.",
     "nativeExecModeApiGuide": "If you need pure API routing, configure and select a direct API model in Model Providers."
   },
   "debugLogs": {
@@ -1108,7 +1110,7 @@
     "policyHardRefusal": "This action is blocked by safety policy.",
     "permissionDenied": "Action was cancelled because permission was not granted.",
     "userCancelled": "Operation was cancelled.",
-    "staleAttempt": "This request was superseded by a newer attempt.",
+    "staleAttempt": "This request expired because a newer turn or session state took over.",
     "unboundWorkspaceMemory": "Bind a working directory first before editing workspace memory.",
     "secretRedactionBlocked": "Sensitive data redaction failed; export was blocked to protect your secrets.",
     "maxBotHops": "Group conversation reached the maximum Bot handoff limit.",
@@ -1117,12 +1119,16 @@
     "cuaFocusLost": "Automation paused because window focus changed.",
     "browserUnavailable": "Built-in browser runtime is currently unavailable. Check your local browser package and retry.",
     "protocolVersionMismatch": "Desktop app and local service versions do not match. Please restart Hexagon.",
-    "invalidFrame": "Received an invalid message from the local service. Please try again.",
+    "invalidFrame": "The local service returned an unexpected message format.",
     "unsupported": "This operation is not supported in the current mode.",
     "internal": "Something went wrong while completing this request. Please try again.",
     "validationFailedHint": "Check that inline message text is within 16 KiB and cumulative text attachments are within 128 KiB, then try again.",
     "noReadyHiringEngineTitle": "No ready engine available for hiring",
-    "noReadyHiringEngineDesc": "Sign in to a local CLI engine in Engines & Usage or configure an HTTP model provider in Settings."
+    "noReadyHiringEngineDesc": "Sign in to a local CLI engine in Engines & Usage or configure an HTTP model provider in Settings.",
+    "staleAttemptHint": "Click Retry to run again on the latest session state, or switch to another ready engine.",
+    "actionRejectedTitle": "The requested tool action was cancelled.",
+    "actionRejectedHint": "Approve the action or adjust session permission mode if you want the assistant to proceed, then retry.",
+    "invalidFrameHint": "Please retry the action. If this repeats in the browser overlay, clear old annotations and try again."
   },
   "attachments": {
     "clickPreviewIde": "Click to preview in IDE",
@@ -1218,7 +1224,8 @@
     "cacheHitRate": "Hit rate",
     "cacheReadWrite": "Read {{read}} · Write {{write}}",
     "cacheReadOnly": "Read {{read}}",
-    "cacheRegressionHint": "Prefix cache missed despite unchanged rules; check recent edits or provider cache TTL."
+    "cacheRegressionHint": "Prefix cache missed despite unchanged rules; check recent edits or provider cache TTL.",
+    "totalWindowLabel": "Total window"
   },
   "ctx": {
     "openInIde": "Open in Right IDE",
@@ -2513,7 +2520,10 @@
     "unarchiveSegment": "Unarchive",
     "undoRotate": "Undo switch",
     "undoUnavailableHint": "New messages already exist in this segment; original messages are kept intact.",
-    "viewSummary": "View summary"
+    "viewSummary": "View summary",
+    "conversationContextLabel": "Conversation context",
+    "conversationContextTooltip": "Conversation context relative to {{window}} total window",
+    "savedTokensDeltaOnly": "Freed {{tokens}} tok"
   },
   "externalMcp": {
     "title": "External MCP Servers",
@@ -2802,7 +2812,9 @@
       "promoted": "Promoted the ready shadow draft in 0ms after cache expiry.",
       "discarded": "Active cache stayed warm; discarded the unused shadow draft."
     },
-    "lspL0FallbackNotice": "External language server is dormant; showing local lexical lookup."
+    "lspL0FallbackNotice": "External language server is dormant; showing local lexical lookup.",
+    "lspNoDefinitions": "No definition found at this symbol position.",
+    "lspNoReferences": "No references found for this symbol."
   },
   "p2b": {
     "overlayToolbar": "Visual overlay tools",

@@ -51,6 +51,9 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     promptHistoryBySession: readW3Storage<Record<SessionId, string[]>>(PROMPT_HISTORY_KEY, {}),
     promptHistoryCursorBySession: {},
     stashedDraftBySession: {},
+    stashedAttachmentsBySession: {},
+    stashedRichAttachmentsBySession: {},
+    stashedPastedSnippetsBySession: {},
     draftSaveWarningBySession: {},
     draftRevisionBySession: {},
     draftConflictBySession: {},
@@ -408,21 +411,74 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
     toggleStashDraft: (sessionId: SessionId) => {
       const state = get()
       const currentDraft = state.draftsBySession[sessionId] ?? ''
-      const stashed = state.stashedDraftBySession[sessionId] ?? null
+      const currentAttachments = state.attachmentsBySession[sessionId] ?? []
+      const currentRichAttachments = state.richAttachmentsBySession?.[sessionId] ?? []
+      const currentPasted = state.pastedSnippetsBySession[sessionId] ?? []
+      const hasCurrentContent =
+        currentDraft.trim().length > 0 ||
+        currentAttachments.length > 0 ||
+        currentRichAttachments.length > 0 ||
+        currentPasted.length > 0
 
-      if (currentDraft.trim().length > 0) {
+      const stashedText = state.stashedDraftBySession[sessionId] ?? null
+      const stashedAtts = state.stashedAttachmentsBySession[sessionId] ?? null
+      const stashedRich = state.stashedRichAttachmentsBySession[sessionId] ?? null
+      const stashedPasted = state.stashedPastedSnippetsBySession[sessionId] ?? null
+      const hasStashedContent =
+        Boolean(stashedText && stashedText.trim().length > 0) ||
+        Boolean(stashedAtts && stashedAtts.length > 0) ||
+        Boolean(stashedRich && stashedRich.length > 0) ||
+        Boolean(stashedPasted && stashedPasted.length > 0)
+
+      if (hasCurrentContent) {
         set((s) => ({
-          stashedDraftBySession: { ...s.stashedDraftBySession, [sessionId]: currentDraft },
-          draftsBySession: { ...s.draftsBySession, [sessionId]: stashed ?? '' },
+          stashedDraftBySession: {
+            ...s.stashedDraftBySession,
+            [sessionId]: currentDraft.trim().length > 0 ? currentDraft : null,
+          },
+          stashedAttachmentsBySession: {
+            ...s.stashedAttachmentsBySession,
+            [sessionId]: currentAttachments.length > 0 ? [...currentAttachments] : null,
+          },
+          stashedRichAttachmentsBySession: {
+            ...s.stashedRichAttachmentsBySession,
+            [sessionId]: currentRichAttachments.length > 0 ? [...currentRichAttachments] : null,
+          },
+          stashedPastedSnippetsBySession: {
+            ...s.stashedPastedSnippetsBySession,
+            [sessionId]: currentPasted.length > 0 ? [...currentPasted] : null,
+          },
+          draftsBySession: { ...s.draftsBySession, [sessionId]: stashedText ?? '' },
+          attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: stashedAtts ? [...stashedAtts] : [] },
+          richAttachmentsBySession: {
+            ...(s.richAttachmentsBySession ?? {}),
+            [sessionId]: stashedRich ? [...stashedRich] : [],
+          },
+          pastedSnippetsBySession: {
+            ...s.pastedSnippetsBySession,
+            [sessionId]: stashedPasted ? [...stashedPasted] : [],
+          },
         }) as Partial<T>)
         draftHandlers.onSessionDraftMutated(sessionId, 'stash')
         return 'stashed'
       }
 
-      if (stashed && stashed.trim().length > 0) {
+      if (hasStashedContent) {
         set((s) => ({
           stashedDraftBySession: { ...s.stashedDraftBySession, [sessionId]: null },
-          draftsBySession: { ...s.draftsBySession, [sessionId]: stashed },
+          stashedAttachmentsBySession: { ...s.stashedAttachmentsBySession, [sessionId]: null },
+          stashedRichAttachmentsBySession: { ...s.stashedRichAttachmentsBySession, [sessionId]: null },
+          stashedPastedSnippetsBySession: { ...s.stashedPastedSnippetsBySession, [sessionId]: null },
+          draftsBySession: { ...s.draftsBySession, [sessionId]: stashedText ?? '' },
+          attachmentsBySession: { ...s.attachmentsBySession, [sessionId]: stashedAtts ? [...stashedAtts] : [] },
+          richAttachmentsBySession: {
+            ...(s.richAttachmentsBySession ?? {}),
+            [sessionId]: stashedRich ? [...stashedRich] : [],
+          },
+          pastedSnippetsBySession: {
+            ...s.pastedSnippetsBySession,
+            [sessionId]: stashedPasted ? [...stashedPasted] : [],
+          },
         }) as Partial<T>)
         draftHandlers.onSessionDraftMutated(sessionId, 'stash')
         return 'restored'

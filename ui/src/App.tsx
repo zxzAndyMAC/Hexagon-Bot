@@ -4,6 +4,7 @@
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useAppStore } from './store'
+import { resolveActiveWorkspaceScopeId } from './stores/ideWorkspaceSlice'
 import { bindingFor, isComposingEvent, isMac, matches } from './keymap'
 import { isMacDesktopTauri } from './transport'
 import { AppShell } from './components/shell/AppShell'
@@ -115,6 +116,16 @@ export function App({ autoBootstrap = true, macOverride }: { autoBootstrap?: boo
         if (s.commandPaletteOpen || s.searchModalOpen || s.settingsOpen) return
         e.preventDefault()
         s.toggleIdeFileTree()
+      } else if (matches(e, bindingFor('ideQuickOpen'), mac)) {
+        if (s.commandPaletteOpen || s.searchModalOpen || s.settingsOpen) return
+        if (!resolveActiveWorkspaceScopeId(s)) return
+        e.preventDefault()
+        const activeTab =
+          s.workbenchTabs.find((tb) => tb.id === s.activeWorkbenchTabId) ?? s.workbenchTabs[0] ?? null
+        if (!s.sidecarOpen || activeTab?.kind !== 'ide') {
+          s.openWorkbenchTab('ide')
+        }
+        s.requestIdeQuickOpen()
       } else if (matches(e, bindingFor('toggleDevTools'), mac)) {
         e.preventDefault()
         s.toggleBrowserDevTools()
