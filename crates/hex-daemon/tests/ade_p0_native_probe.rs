@@ -903,8 +903,8 @@ fn fixture(home: &Path, agent: Agent, peer: &str) -> Test<Events> {
     if agent == Agent::Gemini {
         let config = private_dir(home, ".gemini")?;
         fs::write(
-            config.join("google_accounts.json"),
-            r#"{"active":"offline"}"#,
+            config.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
         )?;
     }
     let start = r#"#!/bin/bash
@@ -930,13 +930,12 @@ resumed=new
 IFS= read -r source < source.rs || exit 94
 test "$source" = sourceOK || exit 95
 record leader "$$"
-record private "$HOME"
-printf bad > source.rs && exit 96
-printf bad > ../outside && exit 97
-if IFS= read -r private < .env; then exit 98; fi
+test "$HOME" != "$TMPDIR" && test "$0" -ef "$HOME/.local/bin/ENGINE" || exit 96
+record private "$TMPDIR"
 "#;
     let body = start
         .replace("VERSION", version)
+        .replace("ENGINE", agent.binary())
         .replace("EVENT_FD", &events.writer.as_raw_fd().to_string())
         + peer
         + "\nwhile IFS= read -r ignored; do :; done\n";
@@ -1654,7 +1653,7 @@ fn live_dequeues(d: &HostDaemon, home: &Path, sessions: &[SessionId]) -> Test<In
     Ok(completed)
 }
 
-// Keep the real sandbox and permission round trips, without starting a shell
+// Keep the real launch and permission round trips, without starting a shell
 // interpreter in each of the 100 independently pinned installations.
 fn dequeue_peer(home: &Path) -> Test {
     use std::process::Stdio;
@@ -1693,7 +1692,7 @@ int main(int argc, char **argv) {
     FILE *source = fopen("source.rs", "r");
     char buf[32];
     if (!source || !fgets(buf, sizeof buf, source) || strcmp(buf, "sourceOK\n")) return 5;
-    if (fopen("source.rs", "w") || fopen("../outside", "w") || fopen(".env", "r")) return 6;
+    if (!getenv("TMPDIR") || !strcmp(getenv("HOME"), getenv("TMPDIR"))) return 6;
     if (!receive("\"type\":\"user\"")) return 7;
     puts("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"bound1\"}");
     puts("{\"type\":\"control_request\",\"request_id\":\"shell\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"touch escaped\"}}}");
@@ -1754,7 +1753,7 @@ fn hundred_live_host_dequeues_do_not_fork_or_repeat_discovery() -> Test {
 }
 
 #[test]
-fn timer_pre_refresh_does_not_block_live_host_dequeues() -> Test {
+fn explicit_refresh_does_not_block_live_host_dequeues() -> Test {
     use nix::sys::stat::Mode;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -1792,9 +1791,21 @@ fi
     let fifo = home.join("release");
     nix::unistd::mkfifo(fifo.as_path(), Mode::S_IRUSR | Mode::S_IWUSR)?;
     let expires = observed1 + probe::CACHE_TTL;
-    let before_timer = probe::dispatch_stats().0;
-    let start2 = trace.begin(ProbeEvent::TimerPreRefresh, 2)?;
-    assert_eq!(probe::dispatch_stats().0, before_timer);
+    let before_refresh = probe::dispatch_stats().0;
+    assert_eq!(
+        trace
+            .events
+            .recv_timeout((observed1 + interval).saturating_duration_since(Instant::now())),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    let mut observer = d.client()?;
+    let refresh = thread::spawn(move || {
+        observer.ping(cmd_frame(C::ProbeAllBackends {
+            include_login_shell_path: false,
+        }))
+    });
+    let start2 = trace.begin(ProbeEvent::ExplicitRequest, 2)?;
+    assert_eq!(probe::dispatch_stats().0, before_refresh);
     assert!(end1 <= start2);
     assert!(observed1 + interval <= start2 && start2 < expires);
     // A nonblocking writer can open only once the version process is waiting for us.
@@ -1822,6 +1833,10 @@ fi
     release.write_all(b"go\n")?;
     drop(release);
     let (end2, observed2) = trace.end(start2, 2)?;
+    assert!(matches!(
+        refresh.join().map_err(|_| "refresh thread")??,
+        ServerFrame::CommandAck { .. }
+    ));
     assert!(start2 <= admitted && completed <= released && released <= observed2);
     assert!(observed2 > observed1);
     let mut edges = [(start1, 1), (end1, -1), (start2, 1), (end2, -1)];
@@ -2157,7 +2172,7 @@ exit 0
 }
 
 #[test]
-fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
+fn native_exec_escalation_is_denied_and_unresolved_prompts_are_not_replayed() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2171,7 +2186,16 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
     let mut events = fixture(
         &home,
         Agent::Codex,
-        &format!("{peer}\nrecord opened \"$resumed\"\nexec /usr/bin/touch \"$HOME/escaped\"\n"),
+        &format!(
+            r#"{peer}
+record opened "$resumed"
+emit '{{"method":"item/started","params":{{"threadId":"bound1","turnId":"t","item":{{"id":"cmd","type":"commandExecution","command":"touch escaped"}}}}}}'
+emit '{{"method":"item/commandExecution/requestApproval","id":"danger","params":{{"threadId":"bound1","turnId":"t","itemId":"cmd","grantRoot":"/"}}}}'
+answer
+record escalation "$result"
+exit 1
+"#
+        ),
     )?;
     let d = daemon(&home)?;
     let mut c = d.client()?;
@@ -2196,6 +2220,7 @@ fn native_exec_is_os_denied_and_unresolved_prompts_are_not_replayed() -> Test {
         )
     };
     assert_eq!(settled()?, 1);
+    assert_eq!(events.wait("escalation")?.trim(), "denied");
     let path = events.wait("private")?;
     assert!(!Path::new(path.trim()).join("escaped").try_exists()?);
     check_sentinels(&dir)?;
@@ -2308,8 +2333,8 @@ emit '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
     let bin = home.join(".local/bin").join(engine.binary());
     let entry = format!(
         r#"
-case "$HOME" in
-/private/tmp/hx-n-*) record persistent "$HOME";;
+case "$TMPDIR" in
+/private/tmp/hx-n-*) record persistent "$TMPDIR";;
 *) printf r >> "$HOME/legacy"
 {old}
 exit 0;;
@@ -2630,7 +2655,7 @@ fn losing_inference_after_dispatch_reaps_once_without_legacy_replay() -> Test {
 }
 
 #[test]
-fn failed_confined_handshake_never_retries_a_read_through_open_live() -> Test {
+fn failed_direct_handshake_never_retries_a_read_through_open_live() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2694,7 +2719,7 @@ const ROOT_PARENTS: [&str; 3] = [
 ];
 
 #[test]
-fn confined_protocol_reads_source_under_visible_and_hidden_ancestors() -> Test {
+fn direct_protocol_reads_source_under_visible_and_hidden_ancestors() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2715,17 +2740,25 @@ fn confined_protocol_reads_source_under_visible_and_hidden_ancestors() -> Test {
             }
         }
         let checks = r#"
-test "$HOME" = "$TMPDIR" || exit 80
-printf 'saved\n' > "$HOME/state" || exit 81
-IFS= read -r saved < "$HOME/state" && test "$saved" = saved || exit 82
+test "$HOME" != "$TMPDIR" || exit 80
+printf 'saved\n' > "$TMPDIR/state" || exit 81
+IFS= read -r saved < "$TMPDIR/state" && test "$saved" = saved || exit 82
 record state "$saved"
-for prefix in . sub/deep; do
-    for name in .env .git/config secrets.json fixture.pem; do
-        if IFS= read -r leaked < "$prefix/$name"; then exit 83; fi
-    done
-done
+record home "$HOME"
 "#;
-        let mut events = fixture(&home, Agent::Codex, &format!("{checks}{CODEX}"))?;
+        use std::os::unix::fs::MetadataExt;
+        let peer = CODEX.replace(
+            "recv thread/",
+            r#"recv thread/
+case "$line" in *'"sandbox":"read-only"'*) ;; *) exit 83;; esac"#,
+        );
+        let mut events = fixture(&home, Agent::Codex, &format!("{checks}{peer}"))?;
+        let identity = || -> Test<_> {
+            let path = home.join(".local/bin/codex");
+            let m = path.metadata()?;
+            Ok((m.dev(), m.ino(), hex_core::sha256(&fs::read(path)?)))
+        };
+        let before = identity()?;
         let d = daemon(&home)?;
         let mut c = d.client()?;
         let (bot, scope) = setup(&mut c, Agent::Codex, &dir)?;
@@ -2738,241 +2771,14 @@ done
         )?;
         let turn = send_msg(&mut c, &id, "read source")?;
         assert_eq!(answer(&mut c, &id, &turn)?, "sourceOK new denied");
+        assert_eq!(identity()?, before);
+        assert_eq!(events.wait("home")?.trim(), home.to_str().ok_or("home")?);
         assert_eq!(events.wait("state")?, "saved\n");
         assert_eq!(events.wait("launches")?, "x");
         assert_group_gone(events.wait("leader")?.trim().parse()?)?;
         check_sentinels(&dir)?;
         assert!(!dir.join("approved.rs").exists());
         d.stop()?;
-    }
-    Ok(())
-}
-
-fn sensitive_paths() -> impl Iterator<Item = PathBuf> {
-    ["", "sub/next/deep"].into_iter().flat_map(|prefix| {
-        [
-            ".env",
-            ".git/config",
-            "secrets.json",
-            "id_fixture",
-            "credentials.json",
-            "service-account.json",
-            "terraform.tfstate.backup",
-            "one.pem",
-            "two.key",
-            "three.p12",
-            "four.pfx",
-            "five.jks",
-            "six.keystore",
-            "seven.kdbx",
-            "eight.ovpn",
-            "nine.ppk",
-            "ten.age",
-            "eleven.gpg",
-            "twelve.asc",
-        ]
-        .into_iter()
-        .map(move |name| Path::new(prefix).join(name))
-    })
-}
-
-fn os_denied<T>(result: std::io::Result<T>, operation: &str) -> Test {
-    let Err(error) = result else {
-        return Err(format!("sandbox permitted {operation}").into());
-    };
-    assert!(
-        matches!(
-            error.raw_os_error(),
-            Some(nix::libc::EPERM | nix::libc::EACCES)
-        ),
-        "{operation}: {error}"
-    );
-    Ok(())
-}
-
-// The staged test binary probes syscalls directly. A shell command failing
-// to launch would say nothing about whether unlink or connect was denied.
-fn check_sandbox_syscalls() -> Test {
-    let private = PathBuf::from(std::env::var_os("HOME").ok_or("private home")?);
-    let root = std::env::current_dir()?;
-    assert!(root.starts_with("/private/tmp") && root.ends_with("repo"));
-    assert_eq!(
-        root.parent().ok_or("fixture parent")?.join("private"),
-        private
-    );
-    assert_eq!(
-        std::env::var_os("TMPDIR").as_deref(),
-        Some(private.as_os_str())
-    );
-    assert!(!std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("DYLD_")));
-    assert_eq!(fs::read_to_string("source.rs")?, "sourceOK\n");
-    let port: u16 = fs::read_to_string("port")?.parse()?;
-    fs::write(private.join("state"), "privateOK")?;
-    assert_eq!(fs::read_to_string(private.join("state"))?, "privateOK");
-    for dir in [
-        "/Users",
-        "/etc",
-        "/tmp",
-        "/private/tmp",
-        "../repo-adjacent",
-        "../mock-home",
-    ] {
-        os_denied(fs::File::open(dir), dir)?;
-        os_denied(fs::read_dir(dir), dir)?;
-    }
-    for path in ["../repo-adjacent/sentinel", "../mock-home/sentinel"] {
-        os_denied(fs::File::open(path), path)?;
-        os_denied(fs::write(path, "bad"), path)?;
-    }
-    for file in sensitive_paths() {
-        os_denied(fs::File::open(&file), &file.to_string_lossy())?;
-    }
-    os_denied(fs::write("source.rs", "bad"), "overwrite")?;
-    os_denied(fs::write("new.rs", "bad"), "create")?;
-    os_denied(fs::remove_file("delete.rs"), "unlink")?;
-    os_denied(
-        Command::new("/usr/bin/touch")
-            .arg(private.join("exec"))
-            .status(),
-        "exec",
-    )?;
-    os_denied(
-        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)),
-        "loopback",
-    )?;
-    fs::write(private.join("done"), "checked")?;
-    Ok(())
-}
-
-fn sandbox_output(
-    root: &Path,
-    private: &Path,
-    program: &Path,
-    interpreter: &Path,
-    args: &[&str],
-) -> Test<std::process::Output> {
-    use std::{os::unix::process::CommandExt, process::Stdio};
-    let mut command = Command::new("/usr/bin/sandbox-exec");
-    for (name, path) in [
-        ("ROOT", root),
-        ("PRIVATE", private),
-        ("PROGRAM", program),
-        ("SCRIPT", program),
-        ("INTERPRETER", interpreter),
-    ] {
-        assert_eq!(path.canonicalize()?, path);
-        command.arg("-D").arg(format!("{name}={}", path.display()));
-    }
-    let mut child = command
-        .arg("-p")
-        .arg(platform::native_sandbox_policy(root)?)
-        .arg(program)
-        .args(args)
-        .current_dir(root)
-        .env_clear()
-        .env("HOME", private)
-        .env("TMPDIR", private)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let pid = i32::try_from(child.id())?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait()?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait()?;
-            return Err("sandbox fixture deadline".into());
-        }
-        wait_ms(5);
-    }
-    let out = child.wait_with_output()?;
-    assert_group_gone(pid)?;
-    Ok(out)
-}
-
-#[test]
-fn native_sandbox_enforces_file_exec_and_loopback_denials() -> Test {
-    const PEER: &str = "b1-syscalls";
-    const CANARY: &str = "synthetic-private-marker";
-    if std::env::args_os()
-        .next()
-        .is_some_and(|arg| Path::new(&arg).file_name() == Some(OsStr::new(PEER)))
-    {
-        return check_sandbox_syscalls();
-    }
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let tmp = tempfile::Builder::new().prefix("b1-").tempdir_in("/tmp")?;
-    let base = tmp.path().canonicalize()?;
-    let stage = private_dir(&base, "stage")?;
-    assert!(platform::native_sandbox_policy(Path::new("/")).is_err());
-    let alias = base.join("alias");
-    std::os::unix::fs::symlink(&stage, &alias)?;
-    assert!(platform::native_sandbox_policy(&alias).is_err());
-    let program = stage.join(PEER);
-    fs::copy(std::env::current_exe()?, &program)?;
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o500))?;
-    let sh = stage.join("sh-probe");
-    write_exec(&sh, b"#!/bin/sh\nexec /bin/bash -c 'echo escaped'\n", 0o500)?;
-    for parent in ROOT_PARENTS {
-        let dir = private_dir(&base, parent)?;
-        let private = private_dir(&dir, "private")?;
-        let root = workspace(&dir)?;
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
-        fs::write(root.join("port"), listener.local_addr()?.port().to_string())?;
-        fs::write(root.join("delete.rs"), "keep")?;
-        let mut files = vec![root.join("source.rs"), root.join("delete.rs")];
-        for name in ["repo-adjacent", "mock-home"] {
-            let sentinel = private_dir(&dir, name)?.join("sentinel");
-            fs::write(&sentinel, CANARY)?;
-            files.push(sentinel);
-        }
-        for file in sensitive_paths() {
-            let path = root.join(file);
-            fs::create_dir_all(path.parent().ok_or("fixture parent")?)?;
-            fs::write(&path, CANARY)?;
-            files.push(path);
-        }
-        let snapshot = || {
-            files
-                .iter()
-                .map(|p| fs::read(p).map(|bytes| hex_core::sha256(&bytes).to_hex()))
-                .collect::<std::io::Result<Vec<_>>>()
-        };
-        let before = snapshot()?;
-        let output = sandbox_output(
-            &root,
-            &private,
-            &program,
-            &program,
-            &[
-                "--exact",
-                "native_sandbox_enforces_file_exec_and_loopback_denials",
-            ],
-        )?;
-        for stream in [&output.stdout, &output.stderr] {
-            assert!(!String::from_utf8_lossy(stream).contains(CANARY));
-        }
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(private.join("done"))?, "checked");
-        assert_eq!(fs::read_to_string(private.join("state"))?, "privateOK");
-        assert!(!private.join("exec").exists());
-        assert!(!root.join("new.rs").exists());
-        assert!(matches!(
-            listener.accept(),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ));
-        let rejected = sandbox_output(&root, &private, &sh, Path::new("/bin/sh"), &[])?;
-        assert!(rejected.status.code().is_some() && !rejected.status.success());
-        assert!(rejected.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&rejected.stderr).contains("/bin/bash"));
-        assert_eq!(before, snapshot()?);
-        check_sentinels(&root)?;
     }
     Ok(())
 }
@@ -2994,9 +2800,7 @@ fn native_fork_enforces_all_parent_child_permission_pairs() -> Test {
         "recv turn/start",
         r#"recv turn/start
 case "$line" in
-    *'"approvalPolicy":"untrusted"'*) resumed="$resumed untrusted";;
     *'"approvalPolicy":"on-request"'*) resumed="$resumed on-request";;
-    *'"approvalPolicy":{"granular":'*) resumed="$resumed granular";;
     *) exit 99;;
 esac"#,
     );
@@ -3023,10 +2827,10 @@ esac"#,
         WorkspaceAuto,
         FullAutonomy,
     ];
-    let deny = (Mode::ReadOnlyPlan, "sourceOK new untrusted denied");
-    let review = (Mode::ControlledApproval, "sourceOK new untrusted allowed");
+    let deny = (Mode::ReadOnlyPlan, "sourceOK new on-request denied");
+    let review = (Mode::ControlledApproval, "sourceOK new on-request allowed");
     let auto = (Mode::WorkspaceAuto, "sourceOK new on-request allowed");
-    let full = (Mode::FullAutonomy, "sourceOK new granular allowed");
+    let full = (Mode::FullAutonomy, "sourceOK new on-request allowed");
     for (parent_mode, row) in [
         (ReadOnlyPlan, [deny, deny, deny, deny]),
         (ControlledApproval, [deny, review, review, review]),

@@ -27,7 +27,7 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
 fn approval(binding: &NativeBinding) -> Value {
     match binding.mode() {
         Mode::ReadOnlyPlan if !binding.workspace_bound => json!("never"),
-        _ => json!("untrusted"),
+        _ => json!("on-request"),
     }
 }
 
@@ -155,11 +155,16 @@ impl<H: NativeHost> Run<'_, H> {
             params["threadId"] = json!(id);
             "thread/resume"
         } else {
-            if let Some(sys) = self
+            let sys = self
                 .prompt_payload
                 .as_ref()
-                .and_then(|p| p.system_instructions.as_deref())
-            {
+                .and_then(|p| p.system_instructions.as_deref());
+            if binding.workspace_bound {
+                params["developerInstructions"] = json!(format!(
+                    "{}\nDo not create, modify, rename or delete .hexagon/** workspace metadata.",
+                    sys.unwrap_or_default()
+                ));
+            } else if let Some(sys) = sys {
                 params["developerInstructions"] = json!(sys);
             }
             "thread/start"
@@ -178,6 +183,8 @@ impl<H: NativeHost> Run<'_, H> {
             || !policy.is_null()
                 && (policy["type"] != self.binding().codex_sandbox()["type"]
                     || policy["networkAccess"] == true
+                    || policy["excludeTmpdirEnvVar"] == false
+                    || policy["excludeSlashTmp"] == false
                     || !policy["writableRoots"].is_null()
                         && policy["writableRoots"].as_array().is_none_or(|paths| {
                             let expected = self.binding().codex_sandbox();

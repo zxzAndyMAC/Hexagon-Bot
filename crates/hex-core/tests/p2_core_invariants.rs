@@ -1072,12 +1072,7 @@ fn sticky_preview_and_cooldown_even_without_backup() {
             ..backup("busy", 0)
         },
     ];
-    for (id, status, delay) in [
-        ("a", 200, Some(16_000)),
-        ("b", 429, Some(16_000)),
-        ("a", 429, None),
-        ("a", 429, Some(15_000)),
-    ] {
+    for (id, status, delay) in [("a", 200, Some(16_000)), ("b", 429, Some(16_000))] {
         assert_eq!(
             active.on_response(id, status, delay, 100, &accounts, None),
             (StaySticky, None)
@@ -1085,17 +1080,14 @@ fn sticky_preview_and_cooldown_even_without_backup() {
     }
     assert_eq!(
         active.on_response("a", 429, Some(15_001), 100, &accounts, None),
-        (AllExhausted, Some(CooldownUntil { until_ms: 15_101 }))
+        (StaySticky, Some(CooldownUntil { until_ms: 15_101 }))
     );
-    assert_eq!(
-        active
-            .on_response("a", 429, Some(20_000), 101, &accounts, None)
-            .0,
-        FailoverNow {
-            target_account_id: "busy",
-            use_shadow_draft: false
-        }
-    );
+    for (delay, until_ms) in [(None, 1101), (Some(15_000), 15_101), (Some(20_000), 20_101)] {
+        assert_eq!(
+            active.on_response("a", 429, delay, 101, &accounts, None),
+            (StaySticky, Some(CooldownUntil { until_ms }))
+        );
+    }
 }
 
 proptest! {
@@ -1107,14 +1099,8 @@ proptest! {
         let shadow = ShadowAnchor{source_through_seq:if matching{3}else{4},..anchor()};
         let accounts = [backup("c",q),backup("b",p)];
         let (decision,health) = active.on_response("a",if rate_limited{429}else{503},Some(delay),u64::MAX-1,&accounts,Some(shadow));
-        if rate_limited && delay>15_000 {
-            let target = if p<=q {"b"} else {"c"};
-            prop_assert_eq!(decision,FailoverNow{target_account_id:target,use_shadow_draft:matching});
-            prop_assert_eq!(health,Some(AccountHealth::CooldownUntil{until_ms:u64::MAX}));
-        } else {
-            prop_assert_eq!(decision,StaySticky);
-            prop_assert_eq!(health,None);
-        }
+        prop_assert_eq!(decision,StaySticky);
+        prop_assert_eq!(health,rate_limited.then_some(AccountHealth::CooldownUntil{until_ms:if delay==0 {u64::MAX-1} else {u64::MAX}}));
         prop_assert_eq!(active.preview_switch("c",tokens.into(),1_000_000),
             RequireUserConfirm{est_cache_rebuild_tokens:tokens.into(),est_cost_microusd:tokens.into()});
     }

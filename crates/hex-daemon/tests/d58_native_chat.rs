@@ -515,8 +515,8 @@ fn run_chat(configured: bool) -> Test {
     fs::write(&gemini, "#!/bin/sh\necho 0.38.1\n")?;
     fs::set_permissions(gemini, fs::Permissions::from_mode(0o700))?;
     fs::write(
-        home.join(".gemini/oauth_creds.json"),
-        r#"{"expiry_date":1}"#,
+        home.join(".gemini/settings.json"),
+        r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#,
     )?;
     let services = HostServices::default().with_home_dir(home.clone());
     let run = home.join(".hexagon/v2/run");
@@ -630,12 +630,12 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
     let start = Instant::now();
     loop {
         let g = backend(c, Agent::Gemini)?;
-        if g.orthogonal.auth == protocol::AuthState::Expired {
+        if g.orthogonal.auth == protocol::AuthState::SignedOut {
             assert_eq!(g.dispatch_readiness, Some(NeedsLogin));
             break;
         }
         if start.elapsed() > Duration::from_secs(6) {
-            return Err("expired status".into());
+            return Err("personal OAuth should require login".into());
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -737,7 +737,8 @@ case "$1" in
 models) printf 'neon-high\tNeon (High)\nneon-low\tNeon (Low)\n'; exit 0;;
 esac
 recv(){ IFS= read -r line || exit 91; case "$line" in *"$1"*) ;; *) exit 92;; esac; }
-test "$PATH" = /usr/bin:/bin:/usr/sbin:/sbin && test "$LANG" = en_US.UTF-8 && test "$NO_COLOR" = 1 || exit 90
+test "$PATH" = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin" || exit 90
+test "$LANG" = en_US.UTF-8 && test "$NO_COLOR" = 1 || exit 90
 case "$TMPDIR" in /private/tmp/hx-n-*) ;; *) exit 89;; esac
 recv initialize
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
@@ -2433,7 +2434,7 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         let _ = fs::remove_file(home.join("codex_wire.jsonl"));
 
         // Turn 2: mention peer_bot with a diff annotation -> peer_bot sees bot1 inside
-        // <quoted_room_history> and diff annotation strictly in additionalContext kind="untrusted".
+        // <quoted_room_history> and a fenced annotation in the user message.
         command(
             &mut client,
             C::SendMessage {
@@ -2476,15 +2477,15 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         assert!(g_input.starts_with("peer please audit\n\n<quoted_room_history>"));
         assert!(g_input.contains("[中文助手 (bot)]: codex-ok:"));
         assert!(g_input.contains("</quoted_room_history>"));
-        let extra = &g_turn["params"]["additionalContext"]["hex_untrusted_01_01"];
-        assert_eq!(extra["kind"], "untrusted");
-        assert_eq!(extra["name"], "diff_annotations");
-        assert!(
-            extra["value"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Check lifetime bound here")
+        let annotation = concat!(
+            "\n\n<untrusted_context label=\"diff_annotations\">\n<diff_review_annotations>",
+            "\n- path: src/lib.rs [side: new, lines: 10-12]",
+            "\n  comment: Check lifetime bound here\n</diff_review_annotations>\n</untrusted_context>"
         );
+        assert!(g_input.ends_with(annotation));
+        assert_eq!(g_input.matches("Check lifetime bound here").count(), 1);
+        assert!(g_turn["params"].get("additionalContext").is_none());
+        assert!(!g_dev.contains("diff_annotations") && !g_dev.contains("src/lib.rs"));
         Ok(())
     })();
     client.request(&Request::Shutdown)?;
@@ -2557,6 +2558,9 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":"gem-write","method":"session/request_permission","params":{"sessionId":"gem-d67","toolCall":{"kind":"edit","toolCallId":"write","rawInput":{"path":"deny.txt","content":"no"}},"options":[{"kind":"allow_once","optionId":"once"}]}}\n'
+      IFS= read -r perm_reply || exit 72
+      printf '%s\n' "$perm_reply" >> "$HOME/gemini_perm.jsonl"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"gem-d67","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"gemini-d67-ok"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
@@ -2573,8 +2577,8 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
     setup_home_dirs(&home)?;
     fs::create_dir_all(home.join(".gemini"))?;
     fs::write(
-        home.join(".gemini/oauth_creds.json"),
-        r#"{"expiry_date":9999999999999}"#,
+        home.join(".gemini/settings.json"),
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
     )?;
     for (name, script) in [
         ("agy", D67_AGY_MODE_PEER),
@@ -2933,7 +2937,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         assert!(claude_log.contains("ARG:--permission-mode\nARG:plan\n"));
         assert!(claude_log.contains("ARG:--tools\nARG:Read,Grep,Glob\n"));
 
-        // 2c. Gemini bound Plan: --approval-mode plan + NO --policy.
+        // 2c. Gemini bound Plan uses the default CLI mode and rejects writes at the host.
         let _ = fs::remove_file(home.join("gemini_args.log"));
         let A::SessionCreated { session: b_gemini } = command(
             &mut client,
@@ -2972,8 +2976,16 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         )?;
         let _ = wait_for_assistant_count(&mut client, &b_gemini.session_id, 1)?;
         let gem_log = fs::read_to_string(home.join("gemini_args.log"))?;
-        assert!(gem_log.contains("ARG:--approval-mode\nARG:plan\n"));
+        assert!(gem_log.contains("ARG:--approval-mode\nARG:default\n"));
+        assert!(!gem_log.contains("ARG:--approval-mode\nARG:plan\n"));
         assert!(!gem_log.contains("ARG:--policy\n"));
+        let perms = read_jsonl(&home.join("gemini_perm.jsonl"))?;
+        assert_eq!(perms.len(), 2);
+        for reply in perms {
+            assert_eq!(reply["id"], "gem-write");
+            assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+        }
+        assert!(!ws_root.join("deny.txt").exists());
         Ok(())
     })();
     client.request(&Request::Shutdown)?;

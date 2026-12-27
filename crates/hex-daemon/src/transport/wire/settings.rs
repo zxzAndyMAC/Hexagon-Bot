@@ -6,10 +6,7 @@ pub(super) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS app_settings(
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), body TEXT NOT NULL)",
     )?;
-    let default = AppSettings {
-        native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
-        ..AppSettings::default()
-    };
+    let default = AppSettings::default();
     db.execute(
         "INSERT OR IGNORE INTO app_settings VALUES(1,?)",
         [json(&default)?],

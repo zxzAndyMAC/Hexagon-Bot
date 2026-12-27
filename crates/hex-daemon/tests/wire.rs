@@ -2905,18 +2905,52 @@ fn pinned_host_candidate(dual: bool) -> Test {
     };
     let h = home()?;
     common::compile_agent(h.path(), "codex")?;
-    let host = h.path().join("host-search");
+    let host = h.path().join(".local/bin/host-search");
     std::fs::create_dir(&host)?;
-    let local = h.path().join(".local/bin/devin");
-    let bin = host.join("devin");
+    let local = h.path().join(".local/bin/agy");
+    std::fs::copy(
+        h.path().join(".local/bin/codex"),
+        h.path().join(".local/bin/devin"),
+    )?;
+    let bin = host.join("agy");
     std::fs::copy(h.path().join(".local/bin/codex"), &bin)?;
     if dual {
         std::fs::copy("/usr/bin/true", &local)?;
     }
-    let d = Daemon::configured(h.path(), false, false, Some(&host))?;
+    let dir = project(&h)?;
+    let d = Daemon::in_directory(h.path(), &dir, false, false, Some(&host))?;
     let mut c = d.client()?;
+    c.bind(&dir)?;
+    let devin = c.backend("devin")?;
+    let blocked = uuid::Uuid::parse_str(devin.as_str())?.try_into()?;
+    c.send(&Request::Inspect(Agent::Devin, blocked, false))?;
+    let Reply::Candidates(_, pins) = c.read()? else {
+        return Err("inspect Devin".into());
+    };
+    c.send(&Request::Bind(blocked, pins[0]))?;
+    assert!(matches!(c.read()?, Reply::Ok));
+    c.send(&Request::Login(blocked))?;
+    assert!(matches!(c.read()?, Reply::Rejected));
+    assert!(
+        c.call(C::GuideBackend {
+            backend_id: devin,
+            action: GuideAction::StartPtyLogin
+        })?
+        .is_err()
+    );
+    c.send(&Request::Workspace {
+        backends: vec![blocked],
+    })?;
+    let Reply::Started(fence) = c.read()? else {
+        return Err("Devin fence".into());
+    };
+    c.send(&Request::Start(
+        fence,
+        hex_daemon::platform::Mode::LocalUser,
+    ))?;
+    assert!(matches!(c.read()?, Reply::Rejected));
     let pin = C::GuideBackend {
-        backend_id: c.backend("devin")?,
+        backend_id: c.backend("agy")?,
         action: GuideAction::PinBinaryPath {
             binary_path: bin.canonicalize()?.display().to_string(),
         },
@@ -2928,10 +2962,10 @@ fn pinned_host_candidate(dual: bool) -> Test {
     else {
         return Err("probe".into());
     };
-    let devin = backends
+    let agy = backends
         .iter()
-        .find(|b| b.display_name == "devin")
-        .ok_or("devin")?;
+        .find(|b| b.display_name == "agy")
+        .ok_or("agy")?;
     // A newly signed replacement between the probe and pin must not
     // inherit the identity of the original observation.
     std::fs::rename(&bin, host.join("original"))?;
@@ -2941,15 +2975,15 @@ fn pinned_host_candidate(dual: bool) -> Test {
     let path = bin.canonicalize()?.display().to_string();
     if dual {
         assert!(
-            matches!(&devin.orthogonal.installation,InstallationState::Ambiguous{candidate_paths,..} if candidate_paths.contains(&path) && candidate_paths.len()==2)
+            matches!(&agy.orthogonal.installation,InstallationState::Ambiguous{candidate_paths,..} if candidate_paths.contains(&path) && candidate_paths.len()==2)
         );
     } else {
         assert!(
-            matches!(&devin.orthogonal.installation,InstallationState::Available{resolved_path:Some(s),..} if s==&path)
+            matches!(&agy.orthogonal.installation,InstallationState::Available{resolved_path:Some(s),..} if s==&path)
         );
     }
     let guide = |action| C::GuideBackend {
-        backend_id: devin.backend_id.clone(),
+        backend_id: agy.backend_id.clone(),
         action,
     };
     assert!(
@@ -2963,7 +2997,7 @@ fn pinned_host_candidate(dual: bool) -> Test {
         };
         Ok(backends
             .into_iter()
-            .find(|b| b.backend_id == devin.backend_id)
+            .find(|b| b.backend_id == agy.backend_id)
             .ok_or("missing")?
             .orthogonal
             .installation)
@@ -2980,16 +3014,16 @@ fn pinned_host_candidate(dual: bool) -> Test {
         let StreamPayload::BackendUpdated { backend } = p.event("pins", seq as u64)? else {
             return Err("backend".into());
         };
-        if backend.backend_id == devin.backend_id {
+        if backend.backend_id == agy.backend_id {
             assert_eq!(backend.orthogonal.installation, fixed);
             found = true;
         }
     }
     assert!(found);
-    let id = uuid::Uuid::parse_str(devin.backend_id.as_str())?.try_into()?;
+    let id = uuid::Uuid::parse_str(agy.backend_id.as_str())?.try_into()?;
     let login = guide(GuideAction::StartPtyLogin);
     assert!(c.call(login.clone())?.is_err());
-    c.send(&Request::Inspect(Agent::Devin, id, true))?;
+    c.send(&Request::Inspect(Agent::Agy, id, true))?;
     let Reply::Candidates(_, pins) = c.read()? else {
         return Err("inspect".into());
     };
@@ -3015,7 +3049,7 @@ fn pinned_host_candidate(dual: bool) -> Test {
     assert!(
         backends
             .iter()
-            .any(|b| b.backend_id == devin.backend_id && b.orthogonal.installation == fixed)
+            .any(|b| b.backend_id == agy.backend_id && b.orthogonal.installation == fixed)
     );
     let mut events = d.client()?;
     events.sub("check", StreamTopic::BackendStatus, None)?;
@@ -3024,7 +3058,7 @@ fn pinned_host_candidate(dual: bool) -> Test {
     }
     events.epoch()?;
     let mut c = d.client()?;
-    c.send(&Request::Inspect(Agent::Devin, id, true))?;
+    c.send(&Request::Inspect(Agent::Agy, id, true))?;
     let Reply::Candidates(_, pins) = c.read()? else {
         return Err("inspect".into());
     };
@@ -3035,7 +3069,7 @@ fn pinned_host_candidate(dual: bool) -> Test {
     let invalid = read(&d)?;
     assert!(!matches!(invalid, InstallationState::Available { .. }));
     assert!(
-        matches!(events.event("check",backends.len() as u64+1)?,StreamPayload::BackendUpdated{backend} if backend.backend_id==devin.backend_id && backend.orthogonal.installation==invalid)
+        matches!(events.event("check",backends.len() as u64+1)?,StreamPayload::BackendUpdated{backend} if backend.backend_id==agy.backend_id && backend.orthogonal.installation==invalid)
     );
     events.epoch()?;
     assert!(c.call(login)?.is_err());

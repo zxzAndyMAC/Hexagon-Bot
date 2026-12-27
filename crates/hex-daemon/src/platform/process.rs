@@ -332,6 +332,9 @@ impl Host<'_> {
         if mode != Mode::LocalUser {
             return Err(Error::Denied);
         }
+        if agent.agent() == Agent::Devin {
+            return Err(Error::Denied);
+        }
         self.gate
             .check(self.session, agent.id(), Op::Run, &permit)?;
         vault.use_once(self, agent.id(), credential, |secret| {
@@ -362,7 +365,8 @@ impl Host<'_> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         match agent.agent() {
-            Agent::Devin | Agent::OpenCode | Agent::Agy => {
+            Agent::Devin => return Err(Error::Denied),
+            Agent::OpenCode | Agent::Agy => {
                 cmd.arg("acp");
             }
             Agent::Gemini => {

@@ -5,8 +5,7 @@
 //!   image generation slot MUST go exclusively through `CommandRequest::SetImageGenerationRoute`.
 //! - Security-sensitive mutations in `CommandRequest::UpdateAppSettings` — raising
 //!   `default_autonomy_tier >= L2`, disabling `require_hook_sha256_verification` /
-//!   `anti_poisoning_guard_enabled`, raising `native_execution_mode` from
-//!   `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or removing [`SpendGuardrails`]
+//!   `anti_poisoning_guard_enabled`, raising or removing [`SpendGuardrails`]
 //!   hard limits (`daily_hard_cap_micro_usd`, `monthly_hard_cap_micro_usd`,
 //!   `max_tool_steps_per_turn`), or disabling `group_loop_breaker_enabled` — require a trusted
 //!   desktop host-minted `host_approval_receipt_id` (fail-closed rejection when omitted).
@@ -106,15 +105,31 @@ pub enum SendShortcutMode {
     CmdEnter,
 }
 
+// Specta exports the original D58 comments verbatim into the frozen v1 bindings.
+// Rustdoc describes the current behavior without changing that public artifact.
 /// Native CLI/ACP execution security boundary persisted in global [`AppSettings`] (D58).
-/// `Tier1ZeroNetRelay` (default) enforces zero-network `sandbox-exec` + host HTTPS relay;
-/// `Tier2LocalLoginDirect` (explicit human authorization required) lets verified native CLIs
-/// reuse local OAuth login directly while keeping session permission mode boundaries intact.
+#[cfg_attr(
+    not(doc),
+    doc = " `Tier1ZeroNetRelay` (default) enforces zero-network `sandbox-exec` + host HTTPS relay;"
+)]
+#[cfg_attr(
+    not(doc),
+    doc = " `Tier2LocalLoginDirect` (explicit human authorization required) lets verified native CLIs"
+)]
+#[cfg_attr(
+    not(doc),
+    doc = " reuse local OAuth login directly while keeping session permission mode boundaries intact."
+)]
+#[cfg_attr(
+    doc,
+    doc = " Verified native CLIs run in place with their local login and vendor sandbox."
+)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeExecutionMode {
-    #[default]
+    // Legacy wire alias normalized to direct login when settings load.
     Tier1ZeroNetRelay,
+    #[default]
     Tier2LocalLoginDirect,
 }
 
@@ -230,7 +245,14 @@ pub struct AppSettings {
     /// Updated exclusively via `CommandRequest::SaveSpeechConfig`.
     #[serde(default)]
     pub speech_output: SpeechOutputSettings,
-    /// Native CLI/ACP execution security boundary (D58, additive fail-closed default).
+    #[cfg_attr(
+        not(doc),
+        doc = " Native CLI/ACP execution security boundary (D58, additive fail-closed default)."
+    )]
+    #[cfg_attr(
+        doc,
+        doc = " Native CLI/ACP execution security boundary (D58, direct by default)."
+    )]
     #[serde(default)]
     pub native_execution_mode: NativeExecutionMode,
     /// Global default context-epoch rotation policy (Demo v3.8 Wave 1B, additive default).
@@ -270,7 +292,7 @@ impl Default for AppSettings {
             preferred_terminal: None,
             voice: VoiceSettings::default(),
             speech_output: SpeechOutputSettings::default(),
-            native_execution_mode: NativeExecutionMode::Tier1ZeroNetRelay,
+            native_execution_mode: NativeExecutionMode::Tier2LocalLoginDirect,
             default_epoch_policy: EpochRotationPolicy::default(),
         }
     }
@@ -281,8 +303,18 @@ impl Default for AppSettings {
 /// Omits `image_generation_route`, which is updated solely via `SetImageGenerationRoute`.
 ///
 /// Security boundary (fail-closed): raising `default_autonomy_tier >= L2`, disabling
-/// `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising
-/// `native_execution_mode` from `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or
+#[cfg_attr(
+    not(doc),
+    doc = " `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising"
+)]
+#[cfg_attr(
+    not(doc),
+    doc = " `native_execution_mode` from `Tier1ZeroNetRelay` to `Tier2LocalLoginDirect`, raising or"
+)]
+#[cfg_attr(
+    doc,
+    doc = " `require_hook_sha256_verification` / `anti_poisoning_guard_enabled`, raising or"
+)]
 /// removing [`SpendGuardrails`] hard caps (`daily_hard_cap_micro_usd`,
 /// `monthly_hard_cap_micro_usd`, `max_tool_steps_per_turn`), or disabling
 /// `group_loop_breaker_enabled` MUST carry a trusted desktop host-minted

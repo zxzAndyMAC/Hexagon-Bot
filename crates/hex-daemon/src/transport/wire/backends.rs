@@ -26,7 +26,7 @@ thread_local! {
 }
 
 impl HostServices {
-    /// Supply verified, revocable evidence for the confined inference transport.
+    /// Supply verified, revocable evidence for a host-authorized foreground session.
     /// The callback reads host state only. It must never launch a probe or perform I/O.
     pub fn serve_with_native_inference(
         self,
@@ -135,6 +135,12 @@ impl Drop for ProbeGuard {
             let _ = worker.join();
         }
     }
+}
+
+struct InspectedAgent {
+    status: AgentBackendStatus,
+    selected: Option<platform::AgentRef>,
+    candidates: Vec<(PathBuf, Pin, bool)>,
 }
 
 #[derive(Default)]
@@ -373,7 +379,11 @@ fn apply_driver_support_projection(b: &mut AgentBackendStatus) {
                 b.orthogonal.auth,
                 AuthState::SignedOut | AuthState::Expired | AuthState::Unknown
             ) {
-                let hint = agent.map_or("Authenticate backend", platform::login_hint);
+                let hint = if agent == Some(Agent::Gemini) {
+                    "Use Antigravity (agy), a paid Gemini API key, or Vertex AI"
+                } else {
+                    agent.map_or("Authenticate backend", platform::login_hint)
+                };
                 BackendExecutionReadiness::AuthRequired {
                     login_hint: hint.into(),
                 }
@@ -698,7 +708,6 @@ impl Kernel {
                             kernel.changes.notify();
                         }
                         let epoch = probe::cache_epoch();
-                        let started = Instant::now();
                         // Reuse this worker for the first shard. A cold scan needs just one helper.
                         let selected: Vec<_> = jobs
                             .iter()
@@ -715,11 +724,26 @@ impl Kernel {
                                 1
                             };
                             let run = move |batch: &[&(Agent, BackendId)]| {
+                                // Publish every path decision in this shard before a slow CLI
+                                // can delay another engine's installation or recovery status.
+                                let inspected = batch
+                                    .iter()
+                                    .map(|(agent, id)| {
+                                        (
+                                            *agent,
+                                            kernel.inspect_for_refresh(
+                                                *agent, id, explicit, round, stop,
+                                            ),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
                                 let mut result = Ok(());
-                                for (agent, id) in batch {
-                                    result = result.and(kernel.refresh_agent(
-                                        *agent, id, explicit, round, stop, inference,
-                                    ));
+                                for (agent, inspection) in inspected {
+                                    result = result.and(inspection.and_then(|item| {
+                                        kernel.refresh_agent(
+                                            agent, item, explicit, round, stop, inference,
+                                        )
+                                    }));
                                 }
                                 result
                             };
@@ -743,92 +767,37 @@ impl Kernel {
                                 .db
                                 .call(|db| Ok(db.execute_batch("PRAGMA shrink_memory;")?));
                         }
-                        if inference.is_none() {
-                            // The notification is coalesced. The request queue, epoch and per-engine
-                            // flags are authoritative even when an event races a running batch.
-                            targets.clear();
-                            while !stop.load(Ordering::Acquire) {
-                                if events.recv().is_err() {
-                                    return;
-                                }
-                                if stop.load(Ordering::Acquire) {
-                                    return;
-                                }
-                                if let Ok(next) = rx.try_recv() {
-                                    request = Some(next);
-                                    break;
-                                }
-                                let Ok(cache) = kernel.backends.lock() else {
-                                    return;
-                                };
-                                if cache.refresh.is_none() || epoch != probe::cache_epoch() {
-                                    wake = ProbeEvent::CacheInvalidated;
-                                    break;
-                                }
-                                for (id, v) in &cache.live {
-                                    if v.refresh_requested.swap(false, Ordering::AcqRel)
-                                        || !v.installation.current_identity()
-                                    {
-                                        targets.push(id.clone());
-                                    }
-                                }
-                                if !targets.is_empty() {
-                                    wake = ProbeEvent::IdentityDrift;
-                                    break;
-                                }
+                        // The notification is coalesced. The request queue, epoch and per-engine
+                        // flags are authoritative even when an event races a running batch.
+                        targets.clear();
+                        while !stop.load(Ordering::Acquire) {
+                            if events.recv().is_err() {
+                                return;
                             }
-                            continue;
-                        }
-                        let installed = match kernel.backends.lock() {
-                            Ok(cache) => cache.live.values().cloned().collect::<Vec<_>>(),
-                            Err(_) => return,
-                        };
-                        let until = installed
-                            .iter()
-                            .filter_map(|v| {
-                                v.observed()
-                                    .ok()
-                                    .map(|at| at + probe::refresh_interval(v.installation.agent()))
-                            })
-                            .min()
-                            .unwrap_or(started + probe::CACHE_TTL)
-                            .max(Instant::now() + Duration::from_millis(250));
-                        wake = ProbeEvent::Interrupted;
-                        while !stop.load(Ordering::Acquire) && !interrupt.load(Ordering::Acquire) {
-                            if Instant::now() >= until {
-                                #[cfg(debug_assertions)]
-                                probe::TIMER_WAKES.fetch_add(1, Ordering::Relaxed);
-                                wake = ProbeEvent::TimerPreRefresh;
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Ok(next) = rx.try_recv() {
+                                request = Some(next);
                                 break;
                             }
-                            if epoch != probe::cache_epoch() {
+                            let Ok(cache) = kernel.backends.lock() else {
+                                return;
+                            };
+                            if cache.refresh.is_none() || epoch != probe::cache_epoch() {
                                 wake = ProbeEvent::CacheInvalidated;
                                 break;
                             }
-                            match rx.recv_timeout(Duration::from_millis(100)) {
-                                Ok(next) => {
-                                    request = Some(next);
-                                    break;
+                            for (id, v) in cache.live.iter().chain(&cache.snapshots) {
+                                if v.refresh_requested.swap(false, Ordering::AcqRel)
+                                    || !v.installation.current_identity()
+                                {
+                                    targets.push(id.clone());
                                 }
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    let mut refresh = false;
-                                    let mut expired = false;
-                                    for live in &installed {
-                                        expired |= live.expire_channel();
-                                        if !live.installation.current_identity() {
-                                            live.revoke_direct();
-                                            refresh = true;
-                                        }
-                                    }
-                                    if expired || refresh {
-                                        kernel.changes.notify();
-                                    }
-                                    if refresh {
-                                        wake = ProbeEvent::IdentityDrift;
-                                        break;
-                                    }
-                                }
+                            }
+                            if !targets.is_empty() {
+                                wake = ProbeEvent::IdentityDrift;
+                                break;
                             }
                         }
                     }
@@ -869,11 +838,7 @@ impl Kernel {
                     {
                         v.revoke_direct();
                         cache.candidates.remove(&id);
-                        if v.direct() {
-                            v.request_refresh();
-                        } else {
-                            cache.interrupt.store(true, Ordering::Release);
-                        }
+                        v.request_refresh();
                     }
                 }
             }
@@ -897,7 +862,7 @@ impl Kernel {
             if let Some(observed) = live.get(&b.backend_id) {
                 let identity_ok = observed.installation.current_identity();
                 let alive = observed.current() || observed.direct_live();
-                if !identity_ok {
+                if !identity_ok || !alive {
                     observed.request_refresh();
                 }
                 if !identity_ok || !alive {
@@ -1088,15 +1053,14 @@ impl Kernel {
         self.backends(false)
     }
 
-    fn refresh_agent(
+    fn inspect_for_refresh(
         &self,
         a: Agent,
         id: &BackendId,
         explicit: Option<&Refresh>,
-        (epoch, wake, observer): ProbeRound<'_>,
+        (epoch, wake, _): ProbeRound<'_>,
         stop: &AtomicBool,
-        inference: Option<&InferenceSource>,
-    ) -> Result<()> {
+    ) -> Result<InspectedAgent> {
         let driver = id.clone();
         let selection = self.store.db.call(move |db| Selection::find(db, &driver))?;
         let search =
@@ -1133,7 +1097,7 @@ impl Kernel {
                 state
             }
         };
-        let mut b = status(id.clone(), a.binary(), installation, ts, false);
+        let b = status(id.clone(), a.binary(), installation, ts, false);
         {
             let mut cache = self.backends.lock().map_err(|_| Error::Stopped)?;
             require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
@@ -1167,6 +1131,7 @@ impl Kernel {
                 }
                 cache.candidates.insert(id.clone(), rows.clone());
                 cache.inspected.notify_all();
+                self.changes.notify();
             }
             if let Some(r) = explicit
                 && r.inspected.fetch_add(1, Ordering::AcqRel) + 1 == AGENTS.len()
@@ -1174,6 +1139,30 @@ impl Kernel {
                 let _ = r.done.send(Ok(false));
             }
         }
+        Ok(InspectedAgent {
+            status: b,
+            selected,
+            candidates: rows,
+        })
+    }
+
+    fn refresh_agent(
+        &self,
+        a: Agent,
+        inspected: InspectedAgent,
+        explicit: Option<&Refresh>,
+        (epoch, wake, observer): ProbeRound<'_>,
+        stop: &AtomicBool,
+        inference: Option<&InferenceSource>,
+    ) -> Result<()> {
+        require(epoch == probe::cache_epoch() && !stop.load(Ordering::Acquire))?;
+        let InspectedAgent {
+            status: mut b,
+            selected,
+            candidates: rows,
+        } = inspected;
+        let id = &b.backend_id.clone();
+        let ts = b.orthogonal.inspected_at_ms;
         let mut live = None;
         let mut route = None;
         if let Some(agent) = selected {
@@ -1203,7 +1192,12 @@ impl Kernel {
                     probe_cache::reserve(db, a)?,
                 ))
             })?;
-            if let Some(snapshot) = snapshot.filter(|_| explicit.is_none()) {
+            if let Some(mut snapshot) = snapshot.filter(|_| explicit.is_none()) {
+                // Cached models are useful during startup, but cannot authorize a turn
+                // until the matching live route is installed.
+                if snapshot.auth == platform::Auth::Authenticated {
+                    snapshot.auth = platform::Auth::Unknown;
+                }
                 let mut projected = b.clone();
                 project(&mut projected, &snapshot);
                 if epoch == probe::cache_epoch() {
@@ -2020,8 +2014,8 @@ esac
         ));
 
         // Revocation check: non-same-pin removal / Tier 2 -> Tier 1 calls `revoke_direct()`,
-        // immediately cancelling both active direct leases and ephemeral one-shot leases.
-        let eph = live_ok.direct_ephemeral_lease(
+        // immediately cancelling both active direct leases.
+        let eph = live_ok.direct_lease(
             &platform::probe_cache::InferenceTarget {
                 agent: Agent::Codex,
                 backend: backend_id.to_string(),
@@ -2035,14 +2029,11 @@ esac
                 installation: inst.identity_stamp(),
                 root: (1, 1),
             },
-            Duration::from_secs(30),
+            1,
         )?;
         assert!(eph.current());
         live_ok.revoke_direct();
-        assert!(
-            !eph.current(),
-            "revoke_direct must cancel active ephemeral lease"
-        );
+        assert!(!eph.current(), "revoke_direct must cancel active lease");
         assert!(
             eph.direct_revocation()
                 .is_some_and(hex_agent::live::TurnCancel::is_cancelled)
@@ -2120,8 +2111,8 @@ esac
             .ok_or(Error::Invalid)?;
         assert!(!route_t1.is_tier2_direct_native_ready());
 
-        // Tier 2 renew() past 25s succeeds without revoking active ephemeral lease.
-        let eph = tier2_aged.direct_ephemeral_lease(
+        // Tier 2 renew() past 25s succeeds without revoking active lease.
+        let eph = tier2_aged.direct_lease(
             &platform::probe_cache::InferenceTarget {
                 agent: Agent::Codex,
                 backend: backend_id.to_string(),
@@ -2135,7 +2126,7 @@ esac
                 installation: inst.identity_stamp(),
                 root: (1, 1),
             },
-            Duration::from_secs(60),
+            1,
         )?;
         assert!(eph.current());
         assert!(tier2_aged.renew(&fresh_next)?);

@@ -102,7 +102,7 @@ fn codex_rechecks_vision_and_reaps_private_images_on_cancel() -> Test {
         }
         let image = PathBuf::from(fs::read_to_string(marker)?);
         let dir = image.parent().ok_or("staging")?;
-        assert_eq!(fs::metadata(dir)?.permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(dir)?.permissions().mode() & 0o777, 0o500);
         assert_eq!(fs::metadata(&image)?.permissions().mode() & 0o777, 0o400);
         assert_eq!(
             image.file_stem().and_then(|s| s.to_str()).ok_or("name")?,

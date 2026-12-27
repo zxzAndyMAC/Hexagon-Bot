@@ -5,7 +5,7 @@ use Protocol::{Acp, Cli};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, getpgid};
 use serde_json::Value;
-use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,15 +18,10 @@ pub const AGY_TIMEOUT: Duration = Duration::from_millis(8_000);
 pub const CACHE_TTL: Duration = Duration::from_secs(25);
 #[cfg(debug_assertions)]
 pub(crate) static HASH_READS: AtomicU64 = AtomicU64::new(0);
-#[cfg(debug_assertions)]
-pub(crate) static TIMER_WAKES: AtomicU64 = AtomicU64::new(0);
 /// Process-wide diagnostic counters for isolated idle measurements.
 #[cfg(debug_assertions)]
 pub fn probe_activity() -> (u64, u64) {
-    (
-        TIMER_WAKES.load(Ordering::Relaxed),
-        HASH_READS.load(Ordering::Relaxed),
-    )
+    (0, HASH_READS.load(Ordering::Relaxed))
 }
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -41,7 +36,6 @@ thread_local! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProbeEvent {
     Startup,
-    TimerPreRefresh,
     ExplicitRequest,
     IdentityDrift,
     CacheInvalidated,
@@ -301,36 +295,38 @@ pub fn parse_agy_models(success: bool, stdout: &str) -> (Auth, Vec<String>) {
         .collect();
     (auth_if(!out.is_empty()), out)
 }
-fn read_gemini(home: &Path, name: &str) -> Option<Value> {
-    let fl = nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK;
-    let mut o = std::fs::OpenOptions::new();
-    o.read(true).custom_flags(fl);
-    let f = o.open(home.join(".gemini").join(name)).ok()?;
-    let len = f.metadata().ok().filter(|m| m.is_file())?.len();
-    let mut b = zeroize::Zeroizing::new(Vec::new());
-    let ok = (1..=65536).contains(&len) && f.take(65537).read_to_end(&mut b).is_ok();
-    (ok && b.len() <= 65536).then(|| serde_json::from_slice(&b).ok())?
-}
-pub fn inspect_gemini_auth(home: &Path, now_ms: u64) -> Auth {
-    if let Some(v) = read_gemini(home, "oauth_creds.json")
-        && v.as_object().is_some_and(|m| !m.is_empty())
-    {
-        let e = &v["expiry_date"];
-        let f64_u64 = |x: f64| (x >= 0.0).then_some(x as u64);
-        if let Some(ms) = e.as_u64().or_else(|| e.as_f64().and_then(f64_u64)) {
-            return if ms > now_ms {
-                Auth::Authenticated
-            } else {
-                Auth::Expired
-            };
-        }
-        let tok = |k: &str| v[k].as_str().is_some_and(|s| !s.is_empty());
-        if tok("access_token") || tok("refresh_token") || tok("id_token") {
-            return Auth::Authenticated;
-        }
+fn gemini_settings(home: &Path) -> Option<Value> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+    let base = std::fs::File::open(home).ok()?;
+    let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+    let dir = openat(&base, ".gemini", flags | OFlag::O_DIRECTORY, Mode::empty()).ok()?;
+    let file = std::fs::File::from(openat(&dir, "settings.json", flags, Mode::empty()).ok()?);
+    let m = file.metadata().ok()?;
+    if !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) != 1 || m.len() > 65536 {
+        return None;
     }
-    let ga = read_gemini(home, "google_accounts.json");
-    auth_if(ga.is_some_and(|v| v["active"].as_str().is_some_and(|s| !s.trim().is_empty())))
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(65537).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 65536).then(|| serde_json::from_slice(&bytes).ok())?
+}
+pub fn inspect_gemini_auth(home: &Path, _now_ms: u64) -> Auth {
+    let set = |k| {
+        std::env::var(k).is_ok_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+    };
+    auth_if(
+        set("GEMINI_API_KEY")
+            || set("GOOGLE_API_KEY")
+            || (std::env::var("GOOGLE_GENAI_USE_VERTEXAI")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                && set("GOOGLE_CLOUD_PROJECT"))
+            || gemini_settings(home).is_some_and(|s| {
+                matches!(
+                    s["security"]["auth"]["selectedType"].as_str(),
+                    Some("vertex-ai" | "gemini-api-key" | "compute-default-credentials")
+                )
+            }),
+    )
 }
 pub fn parse_opencode_auth(success: bool, stdout: &str) -> Auth {
     let row = |line: &str| {

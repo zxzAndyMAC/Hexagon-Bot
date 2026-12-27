@@ -11,6 +11,15 @@ use std::{
     process::Command,
 };
 
+pub(crate) fn retry_until(headers: &[(String, String)], now: u64) -> u64 {
+    hex_telemetry::parse_rate_limit_headers("http", headers, now)
+        .into_iter()
+        .flat_map(|s| s.windows)
+        .find(|w| w.window_id == "retry_after")
+        .and_then(|w| w.reset_at)
+        .map_or_else(|| now.saturating_add(1_000), |t| t.as_u64())
+}
+
 pub fn register(
     db: &Connection,
     id: &str,
@@ -331,20 +340,6 @@ impl AccountRouter {
             .and_then(|t| t.as_u64().checked_sub(now));
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.check(&tx)?;
-        let accounts = profiles(&tx)?;
-        let candidates: Vec<_> = accounts.iter().map(Profile::candidate).collect();
-        let matched = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM shadow_compaction_drafts WHERE session_id=? AND bot_id=?
-             AND source_through_seq=? AND workspace_generation=? AND plan_fingerprint=?)",
-            params![
-                self.session.session_id,
-                self.session.bot_id,
-                super::sql_int(anchor.source_through_seq)?,
-                super::sql_int(anchor.workspace_generation)?,
-                anchor.approved_plan_fp.to_hex()
-            ],
-            |r| r.get::<_, bool>(0),
-        )?;
         let e = EpochAccount {
             session_id: self
                 .session
@@ -357,17 +352,10 @@ impl AccountRouter {
             provider: &self.provider,
             anchor,
         };
-        let (choice, health) = e.on_response(
-            responding,
-            status,
-            delay,
-            now,
-            &candidates,
-            matched.then_some(anchor),
-        );
+        let (_, health) = e.on_response(responding, status, delay, now, &[], None);
         if let Some(AccountHealth::CooldownUntil { until_ms }) = health {
             tx.execute(
-                "UPDATE account_profiles SET health_state='cooldown',cooldown_until_ms=?,updated_at_ms=? WHERE account_id=?",
+                "UPDATE account_profiles SET health_state='cooldown',cooldown_until_ms=MAX(COALESCE(cooldown_until_ms,0),?),updated_at_ms=? WHERE account_id=?",
                 params![super::sql_int(until_ms)?,super::sql_int(now)?,responding])?;
         } else if let Some(used) = windows
             .iter()
@@ -381,30 +369,10 @@ impl AccountRouter {
                 _ => "healthy",
             };
             tx.execute(
-                "UPDATE account_profiles SET health_state=?,cooldown_until_ms=NULL,updated_at_ms=? WHERE account_id=?",
+                "UPDATE account_profiles SET health_state=?,cooldown_until_ms=NULL,updated_at_ms=? WHERE account_id=? AND COALESCE(cooldown_until_ms,0)<=?2",
                 params![state,super::sql_int(now)?,responding])?;
         }
-        let result = match choice {
-            Decision::FailoverNow {
-                target_account_id,
-                use_shadow_draft,
-            } => {
-                tx.execute(
-                    "UPDATE wire_records SET body=json_quote(?) WHERE kind='EpochAccount' AND id=?",
-                    params![target_account_id, self.key()],
-                )?;
-                Route::Retry {
-                    account: target_account_id.into(),
-                    use_shadow_draft,
-                }
-            }
-            Decision::AllExhausted => Route::Exhausted,
-            _ => Route::Sticky,
-        };
         tx.commit()?;
-        if let Route::Retry { account, .. } = &result {
-            self.account.clone_from(account)
-        }
-        Ok(result)
+        Ok(Route::Sticky)
     }
 }

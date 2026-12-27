@@ -91,9 +91,14 @@ pub struct LoopbackControls {
     pub hook: Arc<dyn Fn(LoopbackStage) -> Result<()> + Send + Sync>,
 }
 use services::Evidence;
+#[derive(Default)]
+struct Registry {
+    admission: admission::Registry,
+    cooldowns: std::sync::Mutex<std::collections::HashMap<BackendId, u64>>,
+}
 struct Policy {
     evidence: Arc<Evidence>,
-    registry: admission::Registry,
+    registry: Registry,
     controls: Option<LoopbackControls>,
     gate: AuthGate,
     session: Session,
@@ -103,11 +108,15 @@ struct Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InternalRoutePolicy {
     HttpOnly,
-    PreferHttpAllowTier2Native,
 }
 
 #[derive(Clone, Default)]
-pub(in crate::transport) struct Providers(Option<Arc<Policy>>, Option<(Store, SessionId, BotId)>);
+pub(in crate::transport) struct Providers(Option<Arc<Policy>>, Option<Dispatch>);
+#[derive(Clone)]
+enum Dispatch {
+    Account(Store, SessionId, BotId),
+    Internal(hex_agent::live::TurnCancel),
+}
 impl Providers {
     pub(in crate::transport) fn load(key: [u8; 32], synthetic: Option<&[u8]>) -> Result<Self> {
         let gate = AuthGate::new(key);
@@ -208,38 +217,23 @@ impl Providers {
             .find(|r| r.id == *id)
             .cloned()
     }
-    /// Unified deterministic ordered candidate list for internal AI routes.
-    /// - When `preferred == Some(pref)`: strictly evaluates `pref` alone and never
-    ///   silently switches to a different backend.
-    /// - When `preferred == None`: collects ready HTTP routes first (`r.composer == true`
-    ///   first, and ONLY `r.composer == true` when `require_composer_http == true` to preserve
-    ///   `INV-D81-02`), then appends ready Tier 2 Direct Native routes ordered by
-    ///   `Codex (0) < Claude (1) < Gemini (2) < Agy (3)`, tie-breaking by `id.as_str()`.
+    /// Composer services come first. Explicit selections never fall through.
     pub(crate) fn internal_route_candidates(
         &self,
         preferred: Option<&BackendId>,
-        policy: InternalRoutePolicy,
+        _policy: InternalRoutePolicy,
         require_composer_http: bool,
     ) -> Vec<Arc<Route>> {
         let http_ready = |r: &Arc<Route>| {
             (!require_composer_http || r.composer)
                 && r.native().is_none()
                 && self.valid_now(&r.id).is_ok()
+                && self.check_cooldown(&r.id).is_ok()
                 && (r.local_service()
                     || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
         };
-        let tier2_native_ready = |r: &Arc<Route>| r.is_tier2_direct_native_ready();
         if let Some(pref) = preferred {
-            return self
-                .route(pref)
-                .filter(|r| match policy {
-                    InternalRoutePolicy::HttpOnly => http_ready(r),
-                    InternalRoutePolicy::PreferHttpAllowTier2Native => {
-                        http_ready(r) || tier2_native_ready(r)
-                    }
-                })
-                .into_iter()
-                .collect();
+            return self.route(pref).filter(http_ready).into_iter().collect();
         }
         let all = self.all();
         let mut out = Vec::new();
@@ -256,34 +250,11 @@ impl Providers {
                 }
             }
         }
-        if policy == InternalRoutePolicy::PreferHttpAllowTier2Native {
-            let priority = |agent: Option<Agent>| match agent {
-                Some(Agent::Codex) => 0u8,
-                Some(Agent::Claude) => 1,
-                Some(Agent::Gemini) => 2,
-                Some(Agent::Agy) => 3,
-                Some(Agent::OpenCode) => 4,
-                _ => 255,
-            };
-            let mut natives: Vec<Arc<Route>> = all.into_iter().filter(tier2_native_ready).collect();
-            natives.sort_by(|a, b| {
-                priority(a.native())
-                    .cmp(&priority(b.native()))
-                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
-            });
-            for r in natives {
-                if seen.insert(r.id.clone()) {
-                    out.push(r);
-                }
-            }
-        }
         out
     }
 
     /// Unified internal AI route selector.
     /// - `HttpOnly`: strictly selects a ready DirectLlm HTTP route (never native, never offline demo).
-    /// - `PreferHttpAllowTier2Native`: prefers a ready HTTP route; when none exists, deterministically
-    ///   falls back to an authenticated Tier 2 Direct Native route (`Codex`/`Claude`/`Gemini`/`Agy`).
     pub(crate) fn pick_internal_route(
         &self,
         preferred: Option<&BackendId>,
@@ -317,7 +288,13 @@ impl Providers {
         })
     }
     pub(super) fn for_account(&mut self, store: &Store, sid: &SessionId, bid: &BotId) {
-        self.1 = Some((store.clone(), sid.clone(), bid.clone()));
+        self.1 = Some(Dispatch::Account(store.clone(), sid.clone(), bid.clone()));
+    }
+    pub(in crate::transport::wire) fn guard_failover(
+        &mut self,
+        cancel: &hex_agent::live::TurnCancel,
+    ) {
+        self.1 = Some(Dispatch::Internal(cancel.clone()));
     }
     pub(super) fn policy_id(&self) -> Result<Uuid> {
         Ok(self.0.as_ref().ok_or(Error::Denied)?.session.subject())
@@ -354,8 +331,12 @@ impl Providers {
         let permit = |op| gate.issue(session, scope, op, Duration::from_secs(15));
         let run = permit(Op::Run)?;
         let r = self.route(id).ok_or(Error::Denied)?;
+        self.check_cooldown(id)?;
         r.service_access_for_turn(background)?;
-        let account = self.1.as_ref().filter(|_| !background);
+        let account = match &self.1 {
+            Some(Dispatch::Account(store, sid, bid)) if !background => Some((store, sid, bid)),
+            _ => None,
+        };
         let endpoint = match &r.binding {
             Binding::Service(v, _, Some(_), _) => Some(v.endpoint_display.as_str()),
             Binding::Https(url, _, until) => {
@@ -449,35 +430,58 @@ impl Providers {
         } else {
             None
         };
-        let mut binding = binding.with_effort(requested, confirmed);
-        if let Some((mut router, _, anchor)) = selected
-            && let Some((store, _, _)) = account
-        {
-            let store = store.clone();
-            let fixture = matches!(r.binding, Binding::Loopback(..));
-            let mut retried = false;
-            binding = binding.with_account_router(move |status, headers| {
-                if headers.is_empty() || (retried && status == 429) {
+        let mut profile = selected.zip(account.map(|(s, _, _)| s.clone()));
+        let fixture = matches!(r.binding, Binding::Loopback(..));
+        let credential_bound = profile.is_some() || r.cache_key_endpoint().is_some();
+        let stop = match &self.1 {
+            Some(Dispatch::Internal(c)) => Some(c.clone()),
+            _ => None,
+        };
+        let policy = policy.clone();
+        let id = id.clone();
+        let binding = binding
+            .with_effort(requested, confirmed)
+            .with_account_router(move |status, headers| {
+                use hex_agent::AgentError::Denied;
+                if (status == 429 || !headers.is_empty())
+                    && let Some(((router, _, anchor), store)) = &mut profile
+                {
+                    p2::accounts_drafts::response(store, router, *anchor, status, headers, fixture)
+                        .map_err(|_| Denied)?;
+                }
+                if status != 429 {
                     return Ok(None);
                 }
-                let result = p2::accounts_drafts::response(
-                    &store,
-                    &mut router,
-                    anchor,
-                    status,
-                    headers,
-                    fixture,
-                );
-                match result {
-                    Ok(Some(key)) if !retried => {
-                        retried = true;
-                        Ok(Some(key))
-                    }
-                    Err(_) if status == 429 => Err(hex_agent::AgentError::Denied),
-                    _ => Ok(None),
+                if profile.is_none() {
+                    let at = now().map_err(|_| Denied)?.get();
+                    let until = crate::p2::account_router::retry_until(headers, at);
+                    let mut limits = policy.registry.cooldowns.lock().map_err(|_| Denied)?;
+                    limits.retain(|_, t| *t > at);
+                    let prior = limits.entry(id.clone()).or_default();
+                    *prior = (*prior).max(until);
                 }
+                // A service key need not have an account profile. Only an independent
+                // unkeyed HTTP pool (or one fixed loopback fixture) may keep routing.
+                let guarded = credential_bound
+                    || policy
+                        .routes
+                        .read()
+                        .map_err(|_| Denied)?
+                        .iter()
+                        .any(|route| {
+                            route.cache_key_endpoint().is_some()
+                                || (!background && route.native().is_some())
+                                || (route.native().is_none()
+                                    && matches!(route.binding, Binding::Loopback(..)) != fixture)
+                        });
+                if guarded {
+                    if let Some(cancel) = &stop {
+                        cancel.cancel();
+                    }
+                    return Err(Denied);
+                }
+                Ok(None)
             });
-        }
         Ok(Transport::Http(binding))
     }
 }
@@ -716,7 +720,7 @@ impl Providers {
         self.0.as_ref().map(|p| p.evidence.as_ref())
     }
     pub(super) fn registry(&self) -> Option<&admission::Registry> {
-        self.0.as_ref().map(|p| &p.registry)
+        self.0.as_ref().map(|p| &p.registry.admission)
     }
     pub(super) fn binding_stamp(&self, id: &BackendId) -> Result<String> {
         let r = self.route(id).ok_or(Error::Denied)?;
@@ -744,7 +748,22 @@ impl Providers {
         let data = json(&(descriptor, &r.model, &r.pool, r.composer, r.api as u8))?;
         Ok(core::sha256(data.as_bytes()).to_hex())
     }
+    fn check_cooldown(&self, id: &BackendId) -> Result<()> {
+        let policy = self.0.as_ref().ok_or(Error::Denied)?;
+        if let Some(until) = policy
+            .registry
+            .cooldowns
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .get(id)
+            && now()?.get() < *until
+        {
+            return Err(Error::Rpc(ErrorCode::RateLimited));
+        }
+        Ok(())
+    }
     pub(in crate::transport::wire) fn valid_now(&self, id: &BackendId) -> Result<()> {
+        // Reading committed quota windows does not dispatch a request.
         self.valid_now_for_turn(id, true)
     }
     pub(in crate::transport::wire) fn valid_now_for_turn(
@@ -753,6 +772,8 @@ impl Providers {
         background: bool,
     ) -> Result<()> {
         let r = self.route(id).ok_or(Error::Denied)?;
+        // Cooldown gates new bindings. The request that reported it must
+        // still be able to publish its terminal headers and settle its grant.
         match &r.binding {
             Binding::Service(..) => r.service_access_for_turn(background),
             Binding::Https(_, _, until) => require(now()?.get() < *until),
@@ -973,6 +994,46 @@ impl Route {
 mod tests {
     use super::*;
     #[test]
+    fn cooldown_keeps_quota_readable_and_blocks_every_new_binding() -> Result<()> {
+        let fixture = serde_json::json!([{
+            "id":fresh(), "model":"sample", "api":"chat",
+            "address":"127.0.0.1:9", "composer":true
+        }]);
+        let providers = Providers::load([42; 32], Some(fixture.to_string().as_bytes()))?;
+        let route = providers
+            .pick_internal_route(None, InternalRoutePolicy::HttpOnly)
+            .ok_or(Error::Invalid)?;
+        let id = &route.id;
+        let mut secret = zeroize::Zeroizing::new(Vec::new());
+        providers
+            .0
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .registry
+            .cooldowns
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .insert(id.clone(), now()?.get() + 60_000);
+        // Quota projections still validate the route without using its credentials.
+        providers.valid_now(id)?;
+        for preferred in [None, Some(id)] {
+            assert!(
+                providers
+                    .internal_route_candidates(preferred, InternalRoutePolicy::HttpOnly, true)
+                    .is_empty()
+            );
+        }
+        for background in [false, true] {
+            assert!(matches!(
+                providers.bind_model_for_turn(id, Some("sample"), &mut secret, None, background),
+                Err(Error::Rpc(ErrorCode::RateLimited))
+            ));
+            assert!(secret.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn untested_service_key_is_only_configured() -> Result<()> {
         let mut v = ServiceView {
             id: fresh().into(),
@@ -1102,7 +1163,7 @@ mod tests {
             Ok(Arc::new(Route::native_dynamic(profile, dyn_spec)?))
         };
 
-        // Tier 1 (!live.direct()): NEVER selected by either policy (INV-TIER1)!
+        // Tier 1 (!live.direct()): NEVER selected (INV-TIER1)!
         let providers = Providers::load([7u8; 32], Some(b"[]"))?;
         let tier1_route = make_native(false)?;
         {
@@ -1123,20 +1184,10 @@ mod tests {
         );
         assert!(
             providers
-                .pick_internal_route(None, InternalRoutePolicy::PreferHttpAllowTier2Native)
-                .is_none(),
-            "INV-TIER1: Tier 1 native route MUST NOT be selected for internal AI"
-        );
-        assert!(
-            providers
-                .pick_internal_route(
-                    Some(&tier1_route.id),
-                    InternalRoutePolicy::PreferHttpAllowTier2Native
-                )
+                .pick_internal_route(Some(&tier1_route.id), InternalRoutePolicy::HttpOnly)
                 .is_none()
         );
 
-        // Tier 2 (live.direct() && Auth::Authenticated): HttpOnly still rejects, PreferHttpAllowTier2Native selects!
         let tier2_route = make_native(true)?;
         {
             let mut routes = providers
@@ -1155,10 +1206,11 @@ mod tests {
                 .is_none(),
             "HttpOnly (Guardian/SmartRoute) MUST reject Tier 2 native"
         );
-        let picked = providers
-            .pick_internal_route(None, InternalRoutePolicy::PreferHttpAllowTier2Native)
-            .ok_or(Error::Denied)?;
-        assert_eq!(picked.id, tier2_route.id);
+        assert!(
+            providers
+                .pick_internal_route(Some(&tier2_route.id), InternalRoutePolicy::HttpOnly)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -1204,31 +1256,21 @@ mod tests {
         // Candidate ordering: require_composer_http filters out non-composer; preferred never switches.
         let providers =
             Providers::with_test_routes([82u8; 32], vec![r2.clone(), r1.clone(), r3.clone()])?;
-        let compose_pool = providers.internal_route_candidates(
-            None,
-            InternalRoutePolicy::PreferHttpAllowTier2Native,
-            true,
-        );
+        let compose_pool =
+            providers.internal_route_candidates(None, InternalRoutePolicy::HttpOnly, true);
         assert_eq!(
             compose_pool.iter().map(|r| &r.id).collect::<Vec<_>>(),
             vec![&r1.id, &r3.id]
         );
-        let hiring_pool = providers.internal_route_candidates(
-            None,
-            InternalRoutePolicy::PreferHttpAllowTier2Native,
-            false,
-        );
+        let hiring_pool =
+            providers.internal_route_candidates(None, InternalRoutePolicy::HttpOnly, false);
         assert_eq!(
             hiring_pool.iter().map(|r| &r.id).collect::<Vec<_>>(),
             vec![&r1.id, &r3.id, &r2.id]
         );
         assert!(
             providers
-                .internal_route_candidates(
-                    Some(&r2.id),
-                    InternalRoutePolicy::PreferHttpAllowTier2Native,
-                    true,
-                )
+                .internal_route_candidates(Some(&r2.id), InternalRoutePolicy::HttpOnly, true,)
                 .is_empty(),
             "explicit non-composer preferred route must NOT silently switch on require_composer_http"
         );

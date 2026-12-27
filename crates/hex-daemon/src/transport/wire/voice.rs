@@ -416,10 +416,9 @@ fn run_optional_polish_with_providers(
     if !enabled || raw_text.trim().is_empty() {
         return PolishAttempt::Skipped;
     }
-    let Some(route) = providers.pick_internal_route(
-        None,
-        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-    ) else {
+    let Some(route) =
+        providers.pick_internal_route(None, turns::providers::InternalRoutePolicy::HttpOnly)
+    else {
         return PolishAttempt::RouteUnavailable;
     };
     let started = Instant::now();
@@ -427,12 +426,7 @@ fn run_optional_polish_with_providers(
         "Lightly punctuate and clarify this voice transcript without altering facts or adding \
          information. Return ONLY the polished text:\n\n{raw_text}"
     );
-    let is_native = route.native().is_some();
-    let timeout = if is_native {
-        Duration::from_secs(20).max(Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS))
-    } else {
-        Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS)
-    };
+    let timeout = Duration::from_millis(hex_core::VOICE_POLISH_TIMEOUT_MS);
     match turns::live::utility::infer_bounded(
         providers.clone(),
         route.id.clone(),
@@ -442,14 +436,7 @@ fn run_optional_polish_with_providers(
     ) {
         Ok(Some(text)) => {
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            PolishAttempt::Succeeded {
-                text,
-                elapsed_ms: if is_native {
-                    elapsed_ms.min(hex_core::VOICE_POLISH_TIMEOUT_MS)
-                } else {
-                    elapsed_ms
-                },
-            }
+            PolishAttempt::Succeeded { text, elapsed_ms }
         }
         Ok(None) => PolishAttempt::TimedOut,
         Err(_) => PolishAttempt::Failed,
@@ -468,7 +455,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn tier2_native_voice_polish_succeeds_via_one_shot_host() -> Result<()> {
+    fn voice_keeps_raw_transcript_without_http() -> Result<()> {
         let tmp = tempfile::Builder::new()
             .prefix("hx-d77-voice-")
             .tempdir_in("/private/tmp")?;
@@ -495,7 +482,14 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&codex_bin, script)?;
+        std::fs::write(
+            &codex_bin,
+            script.replacen(
+                "while IFS",
+                &format!("touch '{}'/started\nwhile IFS", base.display()),
+                1,
+            ),
+        )?;
         std::fs::set_permissions(&codex_bin, std::fs::Permissions::from_mode(0o700))?;
         let id = uuid::Uuid::now_v7();
         let inst = crate::platform::inspect(
@@ -548,12 +542,37 @@ done
             home: Some(home),
         };
         let route = Arc::new(turns::providers::Route::native_dynamic(profile, dyn_spec)?);
-        let providers = turns::providers::Providers::with_test_routes([9u8; 32], vec![route])?;
+        let providers =
+            turns::providers::Providers::with_test_routes([9u8; 32], vec![route.clone()])?;
+        assert!(matches!(
+            turns::live::utility::infer_bounded(
+                providers.clone(),
+                route.id.clone(),
+                "test".into(),
+                Duration::from_secs(1),
+                None
+            ),
+            Err(Error::Rpc(ErrorCode::BackendUnavailable))
+        ));
+        assert!(matches!(
+            turns::live::utility::generate_native_draft(
+                &providers,
+                &route,
+                &DraftId::new(fresh()),
+                hex_agent::live::DraftKind::Bot,
+                "test",
+                Duration::from_secs(1),
+                &hex_agent::live::TurnCancel::default()
+            ),
+            Err(Error::Rpc(ErrorCode::BackendUnavailable))
+        ));
         let attempt = run_optional_polish_with_providers(&providers, true, "hello world");
-        let (_, polished, used, reason) =
+        let (raw, polished, used, reason) =
             stt_service::apply_reversible_polish("hello world", true, attempt);
-        assert!(used, "Tier 2 voice polish must succeed, reason={reason:?}");
-        assert_eq!(polished.as_deref(), Some("Hello, world!"));
+        assert!(!used && reason.is_some());
+        assert_eq!(raw, "hello world");
+        assert_eq!(polished, None);
+        assert!(!base.join("started").exists());
         Ok(())
     }
 }

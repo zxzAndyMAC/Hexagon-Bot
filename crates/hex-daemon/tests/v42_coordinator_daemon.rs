@@ -1204,12 +1204,21 @@ fn inv13_idle_after_load_releases_git_and_stays_under_22_mib() -> Test {
     }
     for (elapsed, (rss, _, children)) in &readings {
         assert_eq!(*children, 0, "{elapsed:?}");
+        #[cfg(not(debug_assertions))]
         assert!(*rss < 22 * 1024, "{readings:?}");
+        #[cfg(debug_assertions)]
+        assert!(*rss <= loaded.0 + 4 * 1024, "{readings:?}");
     }
     // The main transport loop also consumes CPU. Check the scheduler separately.
     assert!(team.daemon.child.try_wait()?.is_none());
     assert_eq!(readings.len(), 3);
+    #[cfg(debug_assertions)]
+    assert!(
+        readings[2].1.0 <= readings[0].1.0 + 4 * 1024,
+        "{readings:?}"
+    );
     let mut previous = (0, 0, 0);
+    let mut centis = Vec::new();
     for (_, (_, cpu, _)) in &readings {
         let (minutes, remainder) = cpu.split_once(':').ok_or("missing CPU minutes")?;
         let (seconds, fraction) = remainder.split_once('.').ok_or("missing CPU fraction")?;
@@ -1224,7 +1233,9 @@ fn inv13_idle_after_load_releases_git_and_stays_under_22_mib() -> Test {
             "{readings:?}"
         );
         previous = sample;
+        centis.push(sample.0 * 6000 + u64::from(sample.1) * 100 + u64::from(sample.2));
     }
+    assert!(centis[2] - centis[0] < 38, "{readings:?}");
     team.daemon.shutdown()
 }
 

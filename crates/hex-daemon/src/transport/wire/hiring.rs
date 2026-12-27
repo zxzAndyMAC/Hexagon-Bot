@@ -132,15 +132,25 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 user_text: txt,
                 cancel,
             };
-            let interview_timeout = if routes.iter().any(|r| r.native().is_some()) {
-                Duration::from_secs(60)
-            } else {
-                Duration::from_secs(40)
-            };
+            let interview_timeout = Duration::from_secs(40);
+            let runtime = k.hiring.clone();
+            let hid = hiring_id.clone();
             interview::spawn_interview_worker(
                 k.store.clone(),
                 run,
-                move |prompt| infer_failover_opt(&p, &routes, prompt, interview_timeout, &c_i),
+                move |prompt| {
+                    infer_hiring(
+                        &p,
+                        &runtime,
+                        &hid,
+                        &routes,
+                        prompt,
+                        (interview_timeout, 20),
+                        &c_i,
+                    )
+                    .ok()
+                    .map(|(_, text)| text)
+                },
                 emit_interview_pair,
                 move |res| match res {
                     None => emit_bg(&st, &ch, &h_cb, |h, s| Ev::SessionError {
@@ -246,10 +256,16 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 )
             })?;
             let (ch, p) = (k.changes.clone(), k.providers.clone());
+            let runtime = k.hiring.clone();
+            let hid = hiring_id.clone();
             peer_review::spawn_reviewers_bounded(
                 run,
                 k.store.clone(),
-                move |prompt, rem| infer_failover_opt(&p, &routes, prompt, rem, &cancel),
+                move |prompt, rem| {
+                    infer_hiring(&p, &runtime, &hid, &routes, prompt, (rem, 20), &cancel)
+                        .ok()
+                        .map(|(_, text)| text)
+                },
                 |db, hid, review| {
                     emit_tx(db, hid, |h, seq| Ev::PeerReviewVerdict {
                         hiring_id: h,
@@ -280,10 +296,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             cancel_active(k, &h_c);
             let fallback_route = k
                 .providers
-                .pick_internal_route(
-                    None,
-                    turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-                )
+                .pick_internal_route(None, turns::providers::InternalRoutePolicy::HttpOnly)
                 .map(|r| (r.id.clone(), resolve_offer_model(k, &r)));
             let input = offer::ExtendOfferInput {
                 command_id,
@@ -348,49 +361,61 @@ fn updated_session(k: &Kernel, view: HiringSessionView) -> A {
     }
 }
 
-fn infer_failover_opt(
+fn infer_hiring(
     providers: &Providers,
+    runtime: &hiring::HiringRuntime,
+    hid: &HiringId,
     routes: &[Arc<turns::providers::Route>],
     prompt: String,
-    total_budget: Duration,
+    (total, cap_seconds): (Duration, u64),
     cancel: &TurnCancel,
-) -> Option<String> {
+) -> Result<(Arc<turns::providers::Route>, String)> {
+    let mut providers = providers.clone();
+    providers.guard_failover(cancel);
     turns::live::internal_failover::infer_with_failover(
         routes,
         cancel,
-        total_budget,
+        total,
         false,
         |route, budget| {
-            let per_cap = if route.native().is_some() {
-                Duration::from_secs(30)
-            } else {
-                Duration::from_secs(20)
-            };
-            turns::live::utility::infer_bounded(
+            let token = TurnCancel::default();
+            runtime.register_cancel(hid, token.clone());
+            if cancel.is_cancelled() {
+                return Err(Error::Stopped);
+            }
+            let result = turns::live::utility::infer_bounded(
                 providers.clone(),
                 route.id.clone(),
                 prompt.clone(),
-                budget.min(per_cap),
-                Some(cancel.clone()),
-            )
+                budget.min(Duration::from_secs(cap_seconds)),
+                Some(token.clone()),
+            );
+            token.cancel();
+            result
         },
     )
-    .ok()
-    .map(|(_, text)| text)
 }
 
 fn now_or_zero() -> SafeU64 {
     now().unwrap_or(SafeU64::ZERO)
 }
 
+fn http_required() -> Error {
+    let mut error = hiring::backend_unavailable_error();
+    if let Error::Protocol(details) = &mut error {
+        details.message = "Configure a commercial API key or a local HTTP model in Engine Center to continue hiring.".into();
+    }
+    error
+}
+
 fn pick_routes(k: &Kernel, pref: Option<&BackendId>) -> Result<Vec<Arc<turns::providers::Route>>> {
     let routes = k.providers.internal_route_candidates(
         pref,
-        turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+        turns::providers::InternalRoutePolicy::HttpOnly,
         false,
     );
     if routes.is_empty() {
-        return Err(hiring::backend_unavailable_error());
+        return Err(http_required());
     }
     Ok(routes)
 }
@@ -426,34 +451,19 @@ fn gen_candidate(
 ) -> Result<HiringCandidateProfile> {
     let cancel = TurnCancel::default();
     k.hiring.register_cancel(hid, cancel.clone());
-    let total_budget = if routes.iter().any(|r| r.native().is_some()) {
-        Duration::from_secs(60)
-    } else {
-        Duration::from_secs(24)
-    };
-    let (winning, raw) = match turns::live::internal_failover::infer_with_failover(
+    let total_budget = Duration::from_secs(24);
+    let (winning, raw) = match infer_hiring(
+        &k.providers,
+        &k.hiring,
+        hid,
         routes,
+        prompt,
+        (total_budget, 12),
         &cancel,
-        total_budget,
-        false,
-        |route, budget| {
-            let per_cap = if route.native().is_some() {
-                Duration::from_secs(30)
-            } else {
-                Duration::from_secs(12)
-            };
-            turns::live::utility::infer_bounded(
-                k.providers.clone(),
-                route.id.clone(),
-                prompt.clone(),
-                budget.min(per_cap),
-                Some(cancel.clone()),
-            )
-        },
     ) {
         Ok(res) => res,
         Err(err) if turns::live::internal_failover::is_failover_eligible(&err, &cancel, false) => {
-            return Err(hiring::backend_unavailable_error());
+            return Err(http_required());
         }
         Err(err) => return Err(err),
     };

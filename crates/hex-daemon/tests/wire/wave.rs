@@ -383,10 +383,34 @@ fn wave_browser_lifecycle_and_csp() -> Test {
             ..
         }
     ));
-    assert_eq!(
-        d.client()?.call(open.clone())?,
-        Err(ErrorCode::BrowserUnavailable)
-    );
+    if hex_browser::BrowserDriver::discover(&h.path().join(".hexagon/v2"), &root).is_some() {
+        assert_eq!(
+            d.client()?.cmd(open.clone())?,
+            A::BrowserSessionOpened {
+                session_id: session_id.clone(),
+                state: BrowserSessionLifecycleState::Ready,
+                viewport: BrowserViewport::default(),
+            }
+        );
+        let pids = children(d.0.id())?;
+        assert!(!pids.is_empty());
+        assert_eq!(
+            d.client()?.cmd(C::CloseBrowserSession {
+                session_id: session_id.clone()
+            })?,
+            A::BrowserSessionClosed {
+                session_id: session_id.clone(),
+                state: BrowserSessionLifecycleState::Closed,
+                cleanup: ProcessCleanupStatus::Confirmed
+            }
+        );
+        gone(&pids, &root)?;
+    } else {
+        assert_eq!(
+            d.client()?.call(open.clone())?,
+            Err(ErrorCode::BrowserUnavailable)
+        );
+    }
     let Some(app) = std::env::var_os("HEX_WAVE_BROWSER") else {
         return d.stop();
     };

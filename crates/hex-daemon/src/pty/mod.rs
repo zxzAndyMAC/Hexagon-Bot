@@ -57,6 +57,7 @@ pub fn build_cli_pty_env(
     env_allowlist: &[String],
 ) -> Result<BTreeMap<String, String>> {
     let mut cfg = ShellEnvConfig::for_pty();
+    cfg.raw_host_env = Some(Vec::new());
     for key in env_allowlist {
         if matches!(key.as_str(), "LANG" | "LC_ALL")
             && let Ok(val) = std::env::var(key)
@@ -64,7 +65,12 @@ pub fn build_cli_pty_env(
             cfg.approved_env_overrides.push((key.clone(), val));
         }
     }
-    build_sanitized_shell_env(&cfg, isolated_home, &SecretRedactor::new())
+    let mut env = build_sanitized_shell_env(&cfg, isolated_home, &SecretRedactor::new())?;
+    env.retain(|k, _| {
+        matches!(k.as_str(), "PATH" | "HOME" | "TMPDIR" | "ZDOTDIR" | "TERM")
+            || (matches!(k.as_str(), "LANG" | "LC_ALL") && env_allowlist.contains(k))
+    });
+    Ok(env)
 }
 
 fn hardened_git_output(root: &Path, args: &[&str]) -> Option<String> {
@@ -1088,8 +1094,179 @@ impl Writer {
         Ok(Self { tx, join })
     }
 }
+// script(1) creates a second session. Its outer child PID stays reserved until RunRef waits.
+#[derive(Default)]
+struct PtyChildren {
+    members: BTreeMap<i32, (i32, i32, String)>, // PGID, SID, start time
+    groups: std::collections::BTreeSet<i32>,
+}
+
+impl PtyChildren {
+    fn snapshot() -> Result<BTreeMap<i32, (i32, i32, String)>> {
+        let out = Command::new("/bin/ps")
+            .env_clear()
+            .env("LC_ALL", "C")
+            .args(["-axo", "pid=,ppid=,pgid=,lstart="])
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::OutcomeUnknown);
+        }
+        std::str::from_utf8(&out.stdout)
+            .map_err(|_| Error::Invalid)?
+            .lines()
+            .map(|line| {
+                let mut parts = line.split_ascii_whitespace();
+                let mut number = || {
+                    parts
+                        .next()
+                        .and_then(|p| p.parse().ok())
+                        .ok_or(Error::Invalid)
+                };
+                let (pid, parent, group) = (number()?, number()?, number()?);
+                let start = parts.collect::<Vec<_>>().join(" ");
+                if start.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                Ok((pid, (parent, group, start)))
+            })
+            .collect()
+    }
+
+    fn capture(script: i32) -> Result<Self> {
+        use nix::unistd::{Pid, getpgrp, getpid, getsid};
+        let me = getpid().as_raw();
+        let daemon_pgid = getpgrp().as_raw();
+        let mut owned = Self::default();
+        let rows = Self::snapshot()?;
+        if script <= 1
+            || script == me
+            || script == daemon_pgid
+            || !rows
+                .get(&script)
+                .is_some_and(|(parent, pg, _)| *parent == me && *pg == script)
+        {
+            return Ok(owned);
+        }
+        let mut stack = vec![script];
+        while let Some(parent) = stack.pop() {
+            for (&pid, (ppid, pgid, start)) in &rows {
+                if *ppid != parent
+                    || pid <= 1
+                    || pid == me
+                    || pid == script
+                    || owned.members.contains_key(&pid)
+                {
+                    continue;
+                }
+                if *pgid <= 1 || *pgid == daemon_pgid || *pgid == script {
+                    continue;
+                }
+                let Ok(sid) = getsid(Some(Pid::from_raw(pid))) else {
+                    continue;
+                };
+                owned
+                    .members
+                    .insert(pid, (*pgid, sid.as_raw(), start.clone()));
+                stack.push(pid);
+            }
+        }
+        for &(pgid, sid, _) in owned.members.values() {
+            if pgid > 1
+                && pgid != daemon_pgid
+                && pgid != script
+                && owned.members.contains_key(&sid)
+                && owned.members.contains_key(&pgid)
+                && rows
+                    .iter()
+                    .all(|(pid, (_, g, _))| *g != pgid || owned.members.contains_key(pid))
+            {
+                owned.groups.insert(pgid);
+            }
+        }
+        Ok(owned)
+    }
+
+    fn stop(&self) -> Result<()> {
+        use nix::{
+            errno::Errno,
+            sys::signal::{Signal, kill, killpg},
+            unistd::{Pid, getpgid, getpgrp, getsid},
+        };
+        let gone = || {
+            self.members
+                .keys()
+                .all(|&pid| kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH))
+                && self
+                    .groups
+                    .iter()
+                    .all(|&g| killpg(Pid::from_raw(g), None) == Err(Errno::ESRCH))
+        };
+        for (signal, wait) in [(Signal::SIGTERM, 100), (Signal::SIGKILL, 600)] {
+            if gone() {
+                return Ok(());
+            }
+            // Revalidate both the process incarnation and group membership after hangup/reparenting.
+            let current = Self::snapshot()?;
+            let valid = |pid: &i32| {
+                self.members.get(pid).is_some_and(|(group, sid, start)| {
+                    let target = Pid::from_raw(*pid);
+                    *group > 1
+                        && *group != getpgrp().as_raw()
+                        && *pid > 1
+                        && target != nix::unistd::getpid()
+                        && current
+                            .get(pid)
+                            .is_some_and(|(_, g, t)| g == group && t == start)
+                        && getpgid(Some(target)) == Ok(Pid::from_raw(*group))
+                        && getsid(Some(target)) == Ok(Pid::from_raw(*sid))
+                })
+            };
+            let mut signalled = std::collections::BTreeSet::new();
+            for &pgid in &self.groups {
+                if pgid > 1
+                    && pgid != getpgrp().as_raw()
+                    && valid(&pgid)
+                    && current
+                        .iter()
+                        .all(|(pid, (_, g, _))| *g != pgid || valid(pid))
+                {
+                    match killpg(Pid::from_raw(pgid), signal) {
+                        Ok(()) => {
+                            signalled.insert(pgid);
+                        }
+                        Err(Errno::ESRCH) => {}
+                        Err(_) => return Err(Error::OutcomeUnknown),
+                    }
+                }
+            }
+            for (&pid, (group, _, _)) in &self.members {
+                if !signalled.contains(group)
+                    && valid(&pid)
+                    && let Err(e) = kill(Pid::from_raw(pid), signal)
+                    && e != Errno::ESRCH
+                {
+                    return Err(Error::OutcomeUnknown);
+                }
+            }
+            let until = Instant::now() + Duration::from_millis(wait);
+            while Instant::now() < until {
+                if gone() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if gone() {
+            Ok(())
+        } else {
+            Err(Error::OutcomeUnknown)
+        }
+    }
+}
+
 pub struct Terminal {
     run: RunRef,
+    scripted: bool,
     master: Master,
     decoder: Decoder,
     born: Instant,
@@ -1191,7 +1368,16 @@ impl Terminal {
             .prefix("hex-cli-pty-home-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let mut env_map = build_cli_pty_env(isolated_home.path(), env_allowlist)?;
+        // Only built-in CLI leases carry a host home.
+        let mut env_map = if home_override.is_some() {
+            build_sanitized_shell_env(
+                &ShellEnvConfig::for_pty(),
+                isolated_home.path(),
+                &SecretRedactor::new(),
+            )?
+        } else {
+            build_cli_pty_env(isolated_home.path(), env_allowlist)?
+        };
         if let Some(h) = home_override
             && let Some(hs) = h.to_str()
         {
@@ -1229,6 +1415,7 @@ impl Terminal {
         let run = RunRef::launch(&mut cmd, true)?;
         Ok(Self {
             run,
+            scripted: cfg!(target_os = "macos"),
             master: Arc::new(Mutex::new(Some(p.master.into()))),
             decoder: Default::default(),
             born: Instant::now(),
@@ -1323,6 +1510,7 @@ impl Terminal {
         let run = RunRef::launch(&mut cmd, true)?;
         Ok(Self {
             run,
+            scripted: false,
             master: Arc::new(Mutex::new(Some(p.master.into()))),
             decoder: Default::default(),
             born: Instant::now(),
@@ -1452,14 +1640,30 @@ impl Terminal {
     }
     pub fn stop(&mut self) -> Result<StopReport> {
         self.statuses.clear();
-        let report = self.run.stop();
+        let script = self.run.owned_group();
+        let owned = if self.scripted && !self.run.stopped() {
+            PtyChildren::capture(script)
+        } else {
+            Ok(PtyChildren::default())
+        };
         self.master.lock().map_err(|_| Error::Stopped)?.take();
+        let (report, cleanup) = match owned {
+            Ok(children) if !children.members.is_empty() => thread::scope(|scope| {
+                let reaper = scope.spawn(|| children.stop());
+                (
+                    self.run.stop(),
+                    reaper.join().unwrap_or(Err(Error::OutcomeUnknown)),
+                )
+            }),
+            rest => (self.run.stop(), rest.map(drop)),
+        };
         if let Some(w) = self.writer.take() {
             self.scroll.push(b"\n");
             let _ = w.tx.send(self.scroll.snapshot());
             drop(w.tx);
             w.join.join().map_err(|_| Error::Stopped)??;
         }
+        cleanup?;
         Ok(report)
     }
 }

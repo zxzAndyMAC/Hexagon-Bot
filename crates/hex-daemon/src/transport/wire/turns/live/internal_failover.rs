@@ -59,6 +59,9 @@ where
     let slice = &candidates[..candidates.len().min(MAX_FAILOVER_CANDIDATES)];
     let mut last_err: Option<Error> = None;
     for route in slice {
+        if route.native().is_some() {
+            return Err(Error::Rpc(ErrorCode::BackendUnavailable));
+        }
         if cancel.is_cancelled() {
             return Err(Error::Stopped);
         }

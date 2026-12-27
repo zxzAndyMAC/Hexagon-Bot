@@ -530,7 +530,11 @@ fn pool_checks_real_porcelain_approvals_holders_and_unknowns() -> Test {
     let started = Instant::now();
     let first = pool.lease(&db, "fresh", &oid)?;
     use std::io::Write;
-    writeln!(std::io::stderr(),"WorktreePool::lease {:?}", started.elapsed())?;
+    writeln!(
+        std::io::stderr(),
+        "WorktreePool::lease {:?}",
+        started.elapsed()
+    )?;
     assert_eq!(pool.path(&first)?, paths[0]);
     let clean = |_: &Path| Some((core::ReclaimPrecheck::default(), 0));
     let refuse = |_: &Path, _| Err(hex_daemon::Error::Denied);
@@ -912,15 +916,12 @@ fn sticky_retry_after_boundary_cooldown_and_cli_homes() -> Test {
     }
     assert_eq!(
         router.response(&mut db, "a", 429, &[("retry-after", "16")], 1000, e.anchor)?,
-        Route::Retry {
-            account: "c".into(),
-            use_shadow_draft: true
-        }
+        Route::Sticky
     );
-    assert_eq!(router.account(), "c");
-    assert_eq!(AccountRouter::bind(&mut db, e)?.account(), "c");
+    assert_eq!(router.account(), "a");
+    assert_eq!(AccountRouter::bind(&mut db, e)?.account(), "a");
     assert_eq!(
-        router.response(&mut db, "a", 429, &[("retry-after", "17")], 1000, e.anchor)?,
+        router.response(&mut db, "c", 429, &[("retry-after", "17")], 1000, e.anchor)?,
         Route::Sticky
     );
     assert_eq!(

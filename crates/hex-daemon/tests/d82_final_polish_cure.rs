@@ -8,12 +8,7 @@
 //! - P0-2 (`INV-D82-03`): Structured display-name & service-name guard accepting all 11 positive
 //!   product/CJK/hyphenated names while rejecting all 15 credential/high-entropy/UUID/bidi/path
 //!   negatives with `ErrorCode::SecretRedactionBlocked`.
-//! - P1 (`INV-D82-04` + `INV-D81-02`): Deterministic failover from failing Tier 2 `codex`
-//!   (quota exhausted via `turn/completed(status="failed")` = `AgentError::Stale` or JSON-RPC
-//!   `"error"` = `AgentError::Incompatible`) to ready Tier 2 `agy` across Compose and Hiring
-//!   (`StartHiringSession`, `SendInterviewTurn`, `SwapHiringCandidate`, `RequestHiringPeerReview`),
-//!   recording winning route `agy`, preserving explicit `preferred_backend_id` strictness, and
-//!   preserving `INV-D81-02` non-composer HTTP isolation.
+//! - P1 verifies independent HTTP failover, explicit preference and native exclusion.
 
 use hex_daemon::{
     auth::AppKey,
@@ -979,88 +974,35 @@ fn p0_2_display_name_structured_guard_positive_and_negative_matrix() -> Test {
     daemon.stop()
 }
 
-fn install_failing_codex(home: &Path, hits_file: &Path, mode_file: &Path) -> Test {
-    let script = format!(
-        r##"#!/bin/sh
-if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
-if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT"; exit 0; fi
-emit() {{ printf '%s\n' "$1"; }}
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"id":'"$rid"',"result":{{"serverInfo":{{"name":"codex","version":"0.177.4"}}}}}}'
-      ;;
-    *'"method":"thread/start"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"id":'"$rid"',"result":{{"thread":{{"id":"th-d82"}}}}}}'
-      ;;
-    *'"method":"turn/start"'*)
-      echo hit >> "{hits}"
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      mode=$(cat "{mode}" 2>/dev/null || echo stale)
-      if [ "$mode" = "incompatible" ]; then
-        emit '{{"id":'"$rid"',"error":{{"code":-32000,"message":"quota exhausted"}}}}'
-      else
-        emit '{{"id":'"$rid"',"result":{{"turn":{{"id":"tu-d82"}}}}}}'
-        emit '{{"method":"turn/completed","params":{{"threadId":"th-d82","turn":{{"id":"tu-d82","status":"failed"}}}}}}'
-      fi
-      ;;
-  esac
-done
-"##,
-        hits = hits_file.display(),
-        mode = mode_file.display()
-    );
-    write_exec(&home.join(".local/bin/codex"), &script)
-}
-
-fn install_succeeding_agy(home: &Path, hits_file: &Path, log_file: &Path) -> Test {
-    let script = format!(
-        r##"#!/bin/sh
-echo "ARGS: $@" >> "{log}"
-if [ "$1" = "--version" ]; then echo "agy 1.4.2"; exit 0; fi
-if [ "$1" = "models" ]; then printf 'neon\tNeon\n'; exit 0; fi
-emit() {{ printf '%s\n' "$1"; }}
-while IFS= read -r line; do
-  echo "IN: $line" >> "{log}"
-  case "$line" in
-    *'"method":"initialize"'*)
-      emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
-      ;;
-    *'"method":"session/new"'*)
-      emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"agy-d82","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
-      ;;
-    *'"method":"session/set_'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"jsonrpc":"2.0","id":'"$rid"',"result":{{}}}}'
-      ;;
-    *'"method":"session/prompt"'*)
-      echo hit >> "{hits}"
-      pid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      case "$line" in
-        *Design\ ONE\ virtual\ employee\ candidate*)
-          emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-d82","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"display_name\":\"Agy Failover Specialist\",\"work_soul_summary\":\"Reliable failover hire\",\"work_soul_markdown\":\"# Mission\\nDeliver verified solutions.\",\"persona_style_markdown\":\"Concise and structured.\",\"recommended_skills\":[],\"recommended_mcp_servers\":[]}}"}}}}}}}}'
-          ;;
-        *Evaluate\ this\ candidate\ strictly*)
-          emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-d82","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"verdict\":\"recommend_hire\",\"summary\":\"Strong technical depth from Agy reviewer.\",\"risk_points\":[],\"follow_up_questions\":[]}}"}}}}}}}}'
-          ;;
-        *Interviewer\ Question*)
-          emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-d82","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Agy interview answer: deterministic failover works."}}}}}}}}'
-          ;;
-        *)
-          emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-d82","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"{{\"rationale\":\"Drafted by Agy after Codex quota exhaustion\",\"members\":[{{\"name\":\"Agy-Composed-Bot\",\"soul\":\"Built reliably by Agy\"}}]}}"}}}}}}}}'
-          ;;
-      esac
-      emit '{{"jsonrpc":"2.0","id":'"$pid"',"result":{{"stopReason":"end_turn"}}}}'
-      ;;
-  esac
-done
-"##,
-        hits = hits_file.display(),
-        log = log_file.display()
-    );
-    write_exec(&home.join(".local/bin/agy"), &script)
+fn install_probe_only(home: &Path, name: &str) -> Test {
+    let file = home.join(".local/bin").join(name);
+    let script = r#"#!/bin/sh
+case "$1" in
+--version) echo "@VERSION@"; exit 0;;
+--help) echo "app-server"; exit 0;;
+login) echo "Logged in using ChatGPT"; exit 0;;
+models) printf 'neon\tNeon\n'; exit 0;;
+esac
+echo hit >> "$HOME/@NAME@.hits"
+exit 1
+"#
+    .replace(
+        "@VERSION@",
+        if name == "agy" {
+            "agy 1.4.2"
+        } else {
+            "codex-cli 0.177.4"
+        },
+    )
+    .replace("@NAME@", name);
+    write_exec(&file, &script)?;
+    let out = std::process::Command::new(&file)
+        .env_clear()
+        .env("HOME", home)
+        .arg("--version")
+        .output()?;
+    assert!(out.status.success());
+    Ok(())
 }
 
 fn count_lines(path: &Path) -> usize {
@@ -1106,16 +1048,13 @@ fn wait_hiring_peer_reviews(c: &mut Client, min_reviews: usize) -> Test {
 }
 
 #[test]
-fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
+fn p1_compose_and_hiring_http_failover_and_strict_preferred() -> Test {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home) = temp_root("hx-d82-p1-")?;
     let codex_hits = home.join("codex.hits");
-    let codex_mode = home.join("codex.mode");
     let agy_hits = home.join("agy.hits");
-    let agy_log = home.join("agy.log");
-    fs::write(&codex_mode, "stale")?;
-    install_failing_codex(&home, &codex_hits, &codex_mode)?;
-    install_succeeding_agy(&home, &agy_hits, &agy_log)?;
+    install_probe_only(&home, "codex")?;
+    install_probe_only(&home, "agy")?;
 
     // Also run a Verified NON-composer HTTP service (`is_background_utility == false`) to verify
     // `INV-D81-02`: Compose MUST NOT pick it when `background_utility` is unset.
@@ -1189,8 +1128,105 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
 
     let db_path = home.join(".hexagon/v2/db/main.sqlite");
 
-    // 1. T4 Compose auto pool (preferred = None): codex fails (Stale) -> failover to agy;
-    //    non-composer HTTP gets 0 calls (INV-D81-02); winning slot & origin record agy!
+    // A verified but unselected service cannot compose, even with ready CLIs.
+    let A::ComposeDraftStarted { draft_id } = command(
+        &mut c,
+        C::StartComposeDraft {
+            request: ComposeDraftRequest {
+                preferred_kind: Some(ComposeDraftKind::Bot),
+                prompt: "Native exclusion".into(),
+                preferred_backend_id: None,
+                workspace_scope_id: None,
+            },
+        },
+    )?
+    else {
+        return Err("draft".into());
+    };
+    let (status, _) = wait_draft_status(&db_path, &draft_id, Duration::from_secs(15))?;
+    assert_eq!(status, "Ready");
+    assert_eq!(http_non_test_hits.load(Ordering::Acquire), 0);
+    for native in [codex_b, agy_b] {
+        assert_eq!(
+            command_err(
+                &mut c,
+                C::StartHiringSession {
+                    role_intent: "Native exclusion".into(),
+                    workspace_scope_id: None,
+                    target_group_id: None,
+                    preferred_backend_id: Some(native.backend_id),
+                }
+            )?
+            .0,
+            ErrorCode::BackendUnavailable
+        );
+    }
+    assert_eq!((count_lines(&codex_hits), count_lines(&agy_hits)), (0, 0));
+    stop.store(true, Ordering::Release);
+    srv.join().map_err(|_| "http fixture")?;
+    daemon.stop()?;
+
+    // The catalog has one background selection. The synthetic host can supply two.
+    let (_http_tmp, home) = temp_root("hx-d82-http-")?;
+    let db_path = home.join(".hexagon/v2/db/main.sqlite");
+    let run = home.join(".hexagon/v2/run");
+    let listeners = [
+        TcpListener::bind("127.0.0.1:0")?,
+        TcpListener::bind("127.0.0.1:0")?,
+    ];
+    let ids = [BackendId::new(fresh_id()), BackendId::new(fresh_id())];
+    let routes = serde_json::to_vec(&[0, 1].map(|i| {
+        serde_json::json!({
+            "id":ids[i], "model":"chat-test","api":"chat","address":listeners[i].local_addr().ok(),
+            "composer":true,"output_micro_usd_per_1m":1
+        })
+    }))?;
+    let hits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let counts = hits.clone();
+    let (end, done) = std::sync::mpsc::channel::<()>();
+    for l in &listeners {
+        l.set_nonblocking(true)?;
+    }
+    let srv = thread::spawn(move || -> Result<(), String> {
+        while matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            for (i, l) in listeners.iter().enumerate() {
+                let Ok((mut io, _)) = l.accept() else {
+                    continue;
+                };
+                let (_, body) = read_http_request(&mut io).map_err(|e| e.to_string())?;
+                counts[i].fetch_add(1, Ordering::AcqRel);
+                if i == 0 {
+                    io.write_all(b"HTTP/1.1 503 Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").map_err(|e|e.to_string())?;
+                    continue;
+                }
+                let text = if body.contains("Design ONE virtual employee candidate") {
+                    r##"{"display_name":"HTTP Specialist","work_soul_summary":"Reliable failover hire","work_soul_markdown":"# Mission\nDeliver verified solutions.","persona_style_markdown":"Concise and structured.","recommended_skills":[],"recommended_mcp_servers":[]}"##
+                } else if body.contains("Evaluate this candidate strictly") {
+                    r#"{"verdict":"recommend_hire","summary":"Strong technical depth.","risk_points":[],"follow_up_questions":[]}"#
+                } else if body.contains("Interviewer Question") {
+                    "Deterministic failover works."
+                } else {
+                    r#"{"rationale":"Drafted after service failure","members":[{"name":"HTTP bot","soul":"Built reliably"}]}"#
+                };
+                write_sse_headers(&mut io)
+                    .and_then(|_| {
+                        write_sse_chunk(&mut io, serde_json::json!({"content":text}), None)
+                    })
+                    .and_then(|_| write_sse_chunk(&mut io, serde_json::json!({}), Some("stop")))
+                    .and_then(|_| write_sse_done(&mut io))
+                    .map_err(|e| e.to_string())?;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+    let daemon = Daemon {
+        sock: run.join("daemon.sock"),
+        handle: Some(thread::spawn(move || {
+            hex_daemon::transport::serve_live(&run, KEY, Some(&routes))
+        })),
+    };
+    let mut c = daemon.client()?;
     let A::ComposeDraftStarted { draft_id } = command(
         &mut c,
         C::StartComposeDraft {
@@ -1206,18 +1242,12 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
         return Err("ComposeDraftStarted expected".into());
     };
     let (status, draft_row) = wait_draft_status(&db_path, &draft_id, Duration::from_secs(15))?;
+    let phases:String = Connection::open(&db_path)?.query_row(
+        "SELECT COALESCE(group_concat(phase || '-' || (turn=attempt)),'none') FROM live_grants",[],|r|r.get(0))?;
+    assert_eq!(status, "Ready", "{draft_row} HTTP requests {hits:?} phases {phases}");
     assert_eq!(
-        status,
-        "Ready",
-        "compose draft should failover to agy (codex_hits={}, agy_hits={}, agy_log={:?}): {draft_row}",
-        count_lines(&codex_hits),
-        count_lines(&agy_hits),
-        fs::read_to_string(&agy_log).unwrap_or_default(),
-    );
-    assert_eq!(
-        draft_row["origin"]["ModelGenerated"]["backend_id"].as_str(),
-        Some(agy_b.backend_id.as_str()),
-        "winning Compose origin must record agy"
+        draft_row["origin"]["Fixture"]["backend_id"].as_str(),
+        Some(ids[1].as_str())
     );
     let final_event: serde_json::Value = {
         let db = Connection::open(&db_path)?;
@@ -1232,19 +1262,18 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
         final_event["event"]["draft"]["bots"][0]["recommended_slots"][0]["backend_id"].as_str();
     assert_eq!(
         rec_slot,
-        Some(agy_b.backend_id.as_str()),
-        "BotDraft.recommended_slots must record winning agy route: {final_event}"
+        Some(ids[1].as_str()),
+        "BotDraft.recommended_slots must record winning secondary HTTP route: {final_event}"
     );
-    assert_eq!(
-        http_non_test_hits.load(Ordering::Acquire),
-        0,
-        "INV-D81-02: non-composer HTTP route must NOT be hit by Compose"
-    );
-    assert!(count_lines(&codex_hits) >= 1, "codex must be tried first");
-    let agy_after_compose = count_lines(&agy_hits);
-    assert!(agy_after_compose >= 1, "agy must handle failover");
-
-    // 2. T4 Compose explicit preferred_backend_id = Some(codex): must fail WITHOUT calling agy!
+    let grants: (i64, i64) = Connection::open(&db_path)?.query_row(
+        "SELECT SUM(phase='fenced' AND turn=attempt), SUM(phase='completed' AND turn=?1)
+        FROM live_grants WHERE draft=1 AND json_extract(origin,'$.session')=?1",
+        [draft_id.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(grants, (1, 1));
+    assert_eq!(hits[0].load(Ordering::Acquire), 1);
+    assert_eq!(hits[1].load(Ordering::Acquire), 1);
     let A::ComposeDraftStarted {
         draft_id: pinned_draft,
     } = command(
@@ -1252,8 +1281,8 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
         C::StartComposeDraft {
             request: ComposeDraftRequest {
                 preferred_kind: Some(ComposeDraftKind::Bot),
-                prompt: "Explicitly pinned to failing codex".into(),
-                preferred_backend_id: Some(codex_b.backend_id.clone()),
+                prompt: "Explicitly pinned to failing primary HTTP".into(),
+                preferred_backend_id: Some(ids[0].clone()),
                 workspace_scope_id: None,
             },
         },
@@ -1264,35 +1293,21 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
     let (pinned_status, _) = wait_draft_status(&db_path, &pinned_draft, Duration::from_secs(15))?;
     assert_eq!(
         pinned_status, "Failed",
-        "explicit preferred_backend_id must NOT silently switch to agy"
+        "explicit preferred_backend_id must NOT silently switch to secondary HTTP"
     );
-    assert_eq!(
-        count_lines(&agy_hits),
-        agy_after_compose,
-        "agy must receive 0 calls when preferred_backend_id is pinned to codex"
-    );
-
-    // 3. T5 Hiring explicit preferred_backend_id = Some(codex) fails fast without calling agy.
-    //    Switch codex failure mode to JSON-RPC `"error"` (`AgentError::Incompatible`).
-    fs::write(&codex_mode, "incompatible")?;
+    assert_eq!(hits[1].load(Ordering::Acquire), 1);
     let (hire_pin_code, _) = command_err(
         &mut c,
         C::StartHiringSession {
             role_intent: "Pinned engine test".into(),
             workspace_scope_id: None,
             target_group_id: None,
-            preferred_backend_id: Some(codex_b.backend_id.clone()),
+            preferred_backend_id: Some(ids[0].clone()),
         },
     )?;
     assert_eq!(hire_pin_code, ErrorCode::BackendUnavailable);
-    assert_eq!(
-        count_lines(&agy_hits),
-        agy_after_compose,
-        "Hiring with explicit preferred_backend_id must NOT silently call agy"
-    );
-
-    // 4. T5 Hiring auto pool (preferred = None):
-    //    Non-composer HTTP returns 500 -> codex returns Incompatible -> failover to agy!
+    assert_eq!(hits[1].load(Ordering::Acquire), 1);
+    let before_hire = hits[0].load(Ordering::Acquire);
     let A::HiringSessionUpdated { session: h_sess } = command(
         &mut c,
         C::StartHiringSession {
@@ -1312,11 +1327,11 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
         .ok_or("candidate 1 missing")?;
     assert_eq!(
         cand1.recommended_backend_id.as_ref(),
-        Some(&agy_b.backend_id),
-        "StartHiringSession must record winning agy route"
+        Some(&ids[1]),
+        "StartHiringSession must record winning secondary HTTP route"
     );
 
-    // 5. SendInterviewTurn: succeeds via agy (preferred winning route).
+    // 5. SendInterviewTurn: succeeds via secondary HTTP (preferred winning route).
     let _ = command(
         &mut c,
         C::SendInterviewTurn {
@@ -1328,8 +1343,6 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
     )?;
     wait_hiring_interview_turns(&mut c, 2)?;
 
-    // 6. SwapHiringCandidate (codex mode back to `stale`): fails over to agy & records agy.
-    fs::write(&codex_mode, "stale")?;
     let A::HiringSessionUpdated { session: swapped } = command(
         &mut c,
         C::SwapHiringCandidate {
@@ -1346,11 +1359,11 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
             .current_candidate
             .as_ref()
             .and_then(|x| x.recommended_backend_id.as_ref()),
-        Some(&agy_b.backend_id),
-        "SwapHiringCandidate must record winning agy route"
+        Some(&ids[1]),
+        "SwapHiringCandidate must record winning secondary HTTP route"
     );
 
-    // 7. RequestHiringPeerReview: incumbent bot reviews candidate -> fails over to agy!
+    // 7. RequestHiringPeerReview: incumbent bot reviews candidate -> fails over to secondary HTTP!
     let R::BotList { bots } = query(&mut c, Q::ListBots)? else {
         return Err("ListBots failed".into());
     };
@@ -1358,7 +1371,7 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
     let A::HiringPeerReviewStarted { reviewer_count, .. } = command(
         &mut c,
         C::RequestHiringPeerReview {
-            hiring_id: hid,
+            hiring_id: hid.clone(),
             reviewer_bot_ids: vec![reviewer_id],
             focus_question: Some("Assess failover design".into()),
         },
@@ -1369,7 +1382,36 @@ fn p1_compose_and_hiring_failover_codex_to_agy_and_strict_preferred() -> Test {
     assert_eq!(reviewer_count, 1);
     wait_hiring_peer_reviews(&mut c, 1)?;
 
-    stop.store(true, Ordering::Release);
-    let _ = srv.join();
+    let A::HiringOfferAccepted { bot: hired_bot, .. } = command(
+        &mut c,
+        C::ExtendHiringOffer {
+            command_id: fresh_id().into(),
+            hiring_id: hid,
+            display_name: None,
+            work_soul_override: None,
+            persona: None,
+            target_group_id: None,
+            fallback_chain_id: None,
+            capability_overrides: vec![],
+            import_interview_summary: false,
+        },
+    )?
+    else {
+        return Err("ExtendHiringOffer failed".into());
+    };
+    let R::FallbackChainList { chains } = query(&mut c, Q::ListFallbackChains)? else {
+        return Err("ListFallbackChains failed".into());
+    };
+    let hired_chain = chains
+        .iter()
+        .find(|ch| ch.chain_id == hired_bot.fallback_chain_id)
+        .ok_or("hired chain not found")?;
+    assert_eq!(hired_chain.slots[0].backend_id, ids[1]);
+    assert_eq!(hired_chain.slots[0].model_id, "chat-test");
+
+    assert!(hits[0].load(Ordering::Acquire) > before_hire);
+    assert!(hits[1].load(Ordering::Acquire) >= 5);
+    drop(end);
+    srv.join().map_err(|_| "http fixture")??;
     daemon.stop()
 }

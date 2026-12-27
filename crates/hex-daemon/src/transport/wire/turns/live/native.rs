@@ -3,6 +3,7 @@ mod approval;
 mod approval_parse;
 mod chat_dir;
 mod host;
+mod metadata_guard;
 mod private_dir;
 
 use super::*;
@@ -89,7 +90,6 @@ struct NativeRun {
     guard: AgentTreeTeardownGuard,
     root: Option<w3_work::files::Root>,
     installation: AgentRef,
-    staging: tempfile::TempDir,
     private: private_dir::Private,
     anchor: private_dir::Anchor,
     route: Arc<providers::Route>,
@@ -121,6 +121,44 @@ struct EffectCalls {
     calls: std::collections::BTreeMap<String, Option<crate::hooks::HookEvalRequest>>,
 }
 
+fn preserve_failed_approvals(
+    db: &Connection,
+    session_id: &SessionId,
+    turn: &TurnId,
+    text: String,
+    revoked_without_effect: bool,
+) -> Result<()> {
+    let settled = tools::approval_broker::settled_receipts_for_turn(db, session_id, turn)?;
+    if !settled.is_empty()
+        && let Ok(active) = Active::get(db, turn)
+    {
+        let emitted = emitted_tool_receipts_for_turn(db, session_id, turn)?;
+        // The broker has already persisted the rejection and emitted its ToolEvent.
+        // A revoked, unanswered approval alone is not an assistant reply.
+        if revoked_without_effect
+            && text.is_empty()
+            && emitted.iter().chain(&settled).all(|r| {
+                r.status == ToolExecutionStatus::Failed
+                    && matches!(
+                        &r.payload,
+                        Some(ToolReceiptPayload::Approval {
+                            resolution: Some(ToolApprovalResolution::Rejected),
+                            ..
+                        })
+                    )
+            })
+        {
+            return Ok(());
+        }
+        active.publish_tools_batch(
+            db,
+            merge_emitted_and_settled(emitted, settled, None),
+            Some(text),
+        )?;
+    }
+    Ok(())
+}
+
 impl Host {
     pub(super) fn request_native(
         &mut self,
@@ -136,19 +174,18 @@ impl Host {
             .clone()
             .filter(InferenceLease::current)
             .ok_or(Error::Denied)?;
+        let home = channel.direct_home().ok_or(Error::Denied)?;
         let route = &plan.route;
         let rights = plan.rights.clone();
         require(self.lane.utility.is_none() && self.lane.draft.is_none())?;
         let installation = route.native_installation()?;
         let protocol = plan.protocol;
         if self.lane.resources.image_count() > 0
-            && !channel.direct_home().is_some_and(|home| {
-                route.accepts_images(
-                    &self.rt.store,
-                    home,
-                    Some(&self.lane.active.summary.model_id),
-                )
-            })
+            && !route.accepts_images(
+                &self.rt.store,
+                home,
+                Some(&self.lane.active.summary.model_id),
+            )
         {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
@@ -162,16 +199,12 @@ impl Host {
         let path = Path::new(self.cwd.as_ref().ok_or(Error::Denied)?.path()?);
         if let Some(root) = &root {
             require(path == root.path())?;
-        } else {
-            require(channel.direct_home().is_some())?;
         }
 
         let meta = path.symlink_metadata()?;
         let fence = spec.fence.clone();
         let mut stamp = self.rt.providers.binding_stamp(&route.id)?;
-        if channel.direct_home().is_some() {
-            stamp.push_str(":direct");
-        }
+        stamp.push_str(":direct");
         let scope = core::sha256(
             json(&(
                 &self.lane.active.session_id,
@@ -270,9 +303,6 @@ impl Host {
         } else {
             None
         };
-        let staging = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&self.rt.store.root)?;
         let has_http_utility = self
             .rt
             .providers
@@ -288,10 +318,10 @@ impl Host {
             &self.lane.active.session_id,
             &self.lane.active.summary.bot_id,
         )?;
-        if coord.is_some() && (channel.direct_home().is_none() || protocol == LegacyCodex) {
+        if coord.is_some() && protocol == LegacyCodex {
             return Err(Error::Rpc(ErrorCode::Unsupported));
         }
-        let launcher = channel.direct_home().and_then(|home| {
+        let launcher = route.live_probe().filter(|p| p.direct()).and_then(|_| {
             let bot = self.lane.active.summary.bot_id.clone();
             if let Some(root) = root.as_ref()
                 && rights.effective() != core::SessionPermissionMode::ReadOnlyPlan
@@ -360,11 +390,7 @@ impl Host {
                 rights.capability
             },
             workspace_bound: root.is_some(),
-            expires: if channel.direct_home().is_some() {
-                channel.expires()
-            } else {
-                Instant::now() + Duration::from_secs(60)
-            },
+            expires: channel.expires(),
             ade,
         };
         agent::validate_capsule(&spec.prompt, &self.redactor).map_err(|_| Error::Denied)?;
@@ -431,7 +457,6 @@ impl Host {
             guard: AgentTreeTeardownGuard::new(TeardownScope::Turn, None),
             root,
             installation,
-            staging,
             private,
             anchor,
             route: route.clone(),
@@ -467,6 +492,11 @@ impl Host {
             .as_ref()
             .map(|s| s.dir.path().canonicalize())
             .transpose()?;
+        let metadata = bridge
+            .root
+            .as_ref()
+            .filter(|_| bridge.binding.mode() != core::SessionPermissionMode::ReadOnlyPlan)
+            .map(|root| (root, metadata_guard::Snapshot::capture(root)));
         let result = bridge.serve(install, prompt_text, images.as_deref(), || {
             while let Ok(chunk) = delta_rx.try_recv() {
                 require(bridge.channel.current() && !bridge.parent.is_cancelled())?;
@@ -484,6 +514,10 @@ impl Host {
             Ok(())
         });
         drop(launcher);
+        // serve joins the driver after quiesce/finish, including errors and cancellation.
+        if let Some((root, before)) = metadata {
+            before.reconcile(&bridge, root)?;
+        }
         let bridge = Arc::try_unwrap(bridge).map_err(|_| Error::Stopped)?;
         if bridge.registered.load(Ordering::Acquire) {
             self.native_spawn_attempted = true;
@@ -530,6 +564,8 @@ impl Host {
                 return Ok(agent::Stop::Completed);
             }
         }
+        let revoked_without_effect =
+            !bridge.channel.current() && !bridge.effect_dispatched.load(Ordering::Acquire);
         if result.is_err() {
             self.coalescer.close();
             if let Some(proof) = route.live_probe() {
@@ -557,19 +593,13 @@ impl Host {
                 let preserved_output = self.output.clone();
                 let _ = self.rt.store.db.write(move |db| {
                     let _ = checkpoint.settle(db, None);
-                    let settled =
-                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
-                    if !settled.is_empty()
-                        && let Ok(active) = Active::get(db, &turn)
-                    {
-                        let emitted = emitted_tool_receipts_for_turn(db, &session_id, &turn)?;
-                        active.publish_tools_batch(
-                            db,
-                            merge_emitted_and_settled(emitted, settled, None),
-                            Some(preserved_output),
-                        )?;
-                    }
-                    Ok(())
+                    preserve_failed_approvals(
+                        db,
+                        &session_id,
+                        &turn,
+                        preserved_output,
+                        revoked_without_effect,
+                    )
                 });
                 let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
                     "native_effects_settled_quiesced"
@@ -612,19 +642,13 @@ impl Host {
                     if registered {
                         checkpoint.settle(db, None)?;
                     }
-                    let settled =
-                        tools::approval_broker::settled_receipts_for_turn(db, &session_id, &turn)?;
-                    if !settled.is_empty()
-                        && let Ok(active) = Active::get(db, &turn)
-                    {
-                        let emitted = emitted_tool_receipts_for_turn(db, &session_id, &turn)?;
-                        active.publish_tools_batch(
-                            db,
-                            merge_emitted_and_settled(emitted, settled, None),
-                            Some(preserved_output),
-                        )?;
-                    }
-                    Ok(())
+                    preserve_failed_approvals(
+                        db,
+                        &session_id,
+                        &turn,
+                        preserved_output,
+                        revoked_without_effect,
+                    )
                 })?;
                 let shadow_reason = if bridge.effect_dispatched.load(Ordering::Acquire) {
                     "native_effects_settled_quiesced"

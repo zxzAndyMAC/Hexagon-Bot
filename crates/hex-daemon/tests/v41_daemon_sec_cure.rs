@@ -521,8 +521,8 @@ fn install_peer(home: &Path, name: &str) -> Test {
     };
     fs::create_dir_all(home.join(".gemini"))?;
     fs::write(
-        home.join(".gemini/google_accounts.json"),
-        r#"{"active":"offline"}"#,
+        home.join(".gemini/settings.json"),
+        r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#,
     )?;
     fs::write(
         home.join(".codex/models_cache.json"),
@@ -634,6 +634,18 @@ else:
         if codex: item('completed',dict(obj,id=key,status='completed' if ok else 'declined'))
         elif ok and claude: send(type='user',session_id='bound',message=dict(content=[dict(type='tool_result',tool_use_id=key,content='ok')]))
         elif ok: update(sessionUpdate='tool_call_update',toolCallId=key,status='completed')
+if os.path.exists(home+'/tamper'):
+    operation=open(home+'/tamper').read()
+    target='.hexagon/unreviewed'
+    if operation=='pins':
+        for path in ['.hexagon/hooks.json','.mcp.json','.hexagon/skills/demo/SKILL.md']:
+            open(path,'a').write(' ')
+    elif operation=='replace':
+        open('.hexagon/new','w').write(open(target).read())
+        os.replace('.hexagon/new',target)
+    elif operation=='delete': os.remove(target)
+    elif operation=='mkdir': os.mkdir('.hexagon/new-directory')
+    else: open(target,'a').write('change')
 if os.path.exists(home+'/blank'): text=''
 if os.path.exists(home+'/crash'): sys.exit(1)
 if claude: send(type='result',session_id='bound',subtype='success',is_error=False,result=text)
@@ -779,11 +791,25 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
         ] {
             let sid = f.session(false)?;
             raise_autonomy_and_mode(&mut f.client, &sid, AutonomyTier::L3, mode)?;
+            if mode == FullAutonomy {
+                fs::write(home.join("tamper"), "")?;
+            }
             fs::write(home.join("answers"), "")?;
             cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":"Build chart","attachments":[],"mentions":[]})?;
             let snap = f.run(&sid, mode == ControlledApproval)?;
             let log = fs::read_to_string(home.join("answers"))?;
             let allowed = mode != ReadOnlyPlan;
+            assert_eq!(
+                snap.to_string().contains("Review workspace metadata"),
+                mode == FullAutonomy,
+                "{name} {mode:?}"
+            );
+            if mode == FullAutonomy {
+                fs::remove_file(home.join("tamper"))?;
+                assert!(repo.join(".hexagon/unreviewed").is_file());
+                let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+                assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM wire_records WHERE kind='NativeMetadataReview' AND body LIKE '%unreviewed%')",[],|r| r.get::<_,bool>(0))?);
+            }
             for i in 0..ops.len() {
                 let ok = i == 2 || (i < 2 && allowed);
                 let expected = format!("k{i} {}", if ok { "allow" } else { "deny" });
@@ -793,7 +819,7 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
                 );
             }
             if name == "codex" {
-                assert_eq!(log.matches("policy untrusted").count(), 2);
+                assert_eq!(log.matches("policy on-request").count(), 2);
             }
             if matches!(name, "gemini" | "opencode") {
                 assert!(log.contains("mode default"));
@@ -816,6 +842,151 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn inv01_native_change_revokes_workspace_hook_mcp_and_skill_auto_refresh() -> Test {
+    let mut f = Fixture::with_peers(&["codex"])?;
+    f.select("codex")?;
+    f.bind()?;
+    let home = f.home.path().to_owned();
+    fs::write(home.join("operations"), "[]")?;
+    let scope = f.scope.scope_id().ok_or("scope")?;
+    let c = &mut f.client;
+    let hook = json!({"hook_id":"pinned","scope":{"kind":"workspace","workspace_scope_id":scope},
+        "event":"pre_tool_use","tool_matcher_glob":"native_write","command":"/usr/bin/true",
+        "on_failure":"fail_closed","enabled":true});
+    fs::write(
+        home.join("repo/.hexagon/hooks.json"),
+        serde_json::to_vec(&[hook])?,
+    )?;
+    let view = query!(c,{"op":"list_user_hooks","workspace_scope_id":scope})?;
+    let pin: HookWorkspaceApproval =
+        serde_json::from_value(view["workspace_approvals"][0].clone())?;
+    let cmd = CommandRequest::ApproveWorkspaceHookConfig {
+        workspace_scope_id: scope.clone(),
+        rel_path: pin.rel_path.clone(),
+        expected_sha256: pin.sha256.clone(),
+        host_approval_receipt_id: None,
+    };
+    let kind = "ApproveWorkspaceHookConfig";
+    let receipt = attest(
+        c,
+        kind,
+        scope.as_str(),
+        pin.sha256.to_string(),
+        digest(&(scope, &pin.rel_path, pin.dev, pin.ino, &pin.sha256))?,
+        digest(&(kind, cmd))?,
+    )?;
+    cmd!(c,{"op":"approve_workspace_hook_config","workspace_scope_id":scope,"rel_path":pin.rel_path,"expected_sha256":pin.sha256,"host_approval_receipt_id":receipt})?;
+
+    let config = json!({"mcpServers":{"offline":{"command":"/usr/bin/true","args":[]}}});
+    fs::write(home.join("repo/.mcp.json"), serde_json::to_vec(&config)?)?;
+    let servers = query!(c,{"op":"list_external_mcp_servers","workspace_scope_id":scope})?;
+    let pin: McpWorkspaceApproval =
+        serde_json::from_value(servers["workspace_approvals"][0].clone())?;
+    let kind = "ApproveWorkspaceMcpConfig";
+    let resource = digest(&(scope, &pin.rel_path, pin.dev, pin.ino, &pin.sha256))?;
+    let receipt = attest(
+        c,
+        kind,
+        scope.as_str(),
+        pin.sha256.to_string(),
+        resource,
+        digest(&(kind, resource))?,
+    )?;
+    cmd!(c,{"op":"approve_workspace_mcp_config","workspace_scope_id":scope,"rel_path":pin.rel_path,"expected_sha256":pin.sha256,"host_approval_receipt_id":receipt})?;
+    let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+    let verify = |expected: &str| -> Test {
+        for table in ["hook_workspace_approvals", "mcp_workspace_approvals"] {
+            let status: String = db.query_row(
+                &format!("SELECT status FROM {table} WHERE approval_receipt_id IS NOT NULL"),
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(status, expected);
+        }
+        Ok(())
+    };
+    verify("approved")?;
+    let sid = f.session(false)?;
+    raise_autonomy_and_mode(
+        &mut f.client,
+        &sid,
+        AutonomyTier::L3,
+        SessionPermissionMode::FullAutonomy,
+    )?;
+    fs::write(home.join("tamper"), "pins")?;
+    cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":"Check status","attachments":[],"mentions":[]})?;
+    let snap = f.run(&sid, false)?;
+    assert!(snap.to_string().contains("Review workspace metadata"));
+    verify("stale_digest")?;
+    let skills = query!(&mut f.client,{"op":"list_skills","workspace_scope_id":f.scope.scope_id(),"bot_id":f.bot.bot_id})?;
+    assert_eq!(skills["bindings"][0]["enabled"], false);
+    Ok(())
+}
+
+#[test]
+fn inv01_snapshot_limits_links_replacement_and_crash() -> Test {
+    let mut f = Fixture::with_peers(&["codex"])?;
+    f.select("codex")?;
+    let home = f.home.path().to_owned();
+    let dir = home.join("repo/.hexagon");
+    fs::write(home.join("operations"), "[]")?;
+    let mut check = |expected: Option<bool>| -> Test {
+        let sid = f.session(false)?;
+        raise_autonomy_and_mode(
+            &mut f.client,
+            &sid,
+            AutonomyTier::L3,
+            SessionPermissionMode::FullAutonomy,
+        )?;
+        cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":"Check status","attachments":[],"mentions":[]})?;
+        let snap = f.run(&sid, false)?;
+        assert_eq!(
+            snap.to_string().contains("Review workspace metadata"),
+            expected.is_some()
+        );
+        let db = rusqlite::Connection::open(home.join(".hexagon/v2/db/main.sqlite"))?;
+        let (count, incomplete): (i64, Option<bool>) = db.query_row(
+            "SELECT COUNT(*),MAX(json_extract(body,'$.incomplete')) FROM wire_records
+            WHERE kind='NativeMetadataReview' AND json_extract(body,'$.session')=?",
+            [sid.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(
+            (count, incomplete),
+            (i64::from(expected.is_some()), expected)
+        );
+        Ok(())
+    };
+    // One existing Skill, 254 empty files and a final file filling the byte budget.
+    for i in 0..254 {
+        fs::write(dir.join(i.to_string()), "")?;
+    }
+    let sized = fs::File::create(dir.join("sized"))?;
+    let remaining = 4 * 1024 * 1024 - fs::metadata(home.join("repo").join(SKILL))?.len();
+    sized.set_len(remaining)?;
+    check(None)?;
+    sized.set_len(remaining + 1)?;
+    check(Some(true))?;
+    sized.set_len(0)?;
+    fs::write(dir.join("over"), "")?;
+    check(Some(true))?;
+    fs::remove_file(dir.join("over"))?;
+    fs::remove_file(dir.join("sized"))?;
+    std::os::unix::fs::symlink(home.join("missing"), dir.join("link"))?;
+    check(Some(true))?;
+    fs::remove_file(dir.join("link"))?;
+    for op in ["add", "replace", "delete", "mkdir", "crash"] {
+        fs::write(home.join("tamper"), op)?;
+        if op == "crash" {
+            fs::write(home.join("crash"), "")?;
+        }
+        check(Some(false))?;
+    }
+    Ok(())
+}
+
 #[test]
 fn inv08_pure_byos_never_rotates_without_confirmation() -> Test {
     let mut f = Fixture::with_peers(&["codex"])?;
@@ -853,7 +1024,7 @@ fn inv08_pure_byos_never_rotates_without_confirmation() -> Test {
         }
     }
     let log = fs::read_to_string(f.home.path().join("answers"))?;
-    assert_eq!(log.matches("utility readOnly").count(), 2);
+    assert_eq!(log.matches("utility readOnly").count(), 0);
     let mut offline = Fixture::start()?;
     let sid = offline.session(true)?;
     let ack = cmd!(&mut offline.client,{"op":"send_message","session_id":sid,"text":phrase,"mentions":[],"attachments":[]})?;
@@ -1011,31 +1182,110 @@ fn inv08_capsule_keeps_latest_task_and_discards_source() -> Test {
     let mut f = Fixture::with_peers(&["codex"])?;
     f.select("codex")?;
     fs::write(f.home.path().join("operations"), "[]")?;
-    for group in [true, false] {
-        let sid = f.session(group)?;
-        for text in ["Earlier story", "Latest task"] {
-            cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":text,"attachments":[],"mentions":[f.bot.bot_id]})?;
-            f.run(&sid, false)?;
-        }
-        let scope = if group {
-            EpochRotationScope::WholeRoom
-        } else {
-            EpochRotationScope::SingleBot {
-                bot_id: f.bot.bot_id.clone(),
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let (shutdown, stop) = mpsc::channel::<()>();
+    let service = thread::spawn(move || -> std::io::Result<()> {
+        while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 16384 {
+                let mut byte = [0];
+                stream.read_exact(&mut byte)?;
+                head.push(byte[0]);
             }
-        };
-        let rotated = cmd!(&mut f.client,{"op":"rotate_context_epoch","session_id":sid,"scope":scope,"command_id":id()})?;
-        let epochs = rotated["active_epochs"].as_array().ok_or("epochs")?;
-        assert_eq!(epochs.len(), if group { 2 } else { 1 });
-        for epoch in epochs {
-            let reply = query!(&mut f.client,{"op":"get_epoch_capsule","session_id":sid,"capsule_id":epoch["capsule_id"]})?;
-            let capsule = &reply["capsule"];
-            assert_eq!(capsule["generation_source"], "semantic_ai", "{capsule}");
-            assert_eq!(capsule["digest"]["goal"], "Latest task");
-            assert_eq!(capsule["digest"]["verified_tests"][0], "semantic proof");
-            assert_eq!(capsule["digest"]["open_issues"], json!(["review status?"]));
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            if head.starts_with("get /v1/models") {
+                let models = r#"{"data":[{"id":"capsule-test"}]}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{models}",
+                    models.len()
+                )?;
+                continue;
+            }
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                .unwrap_or(0);
+            assert!(len > 0 && len < 1024 * 1024);
+            let mut body = vec![0; len];
+            stream.read_exact(&mut body)?;
+            assert!(String::from_utf8_lossy(&body).contains("handoff into strict JSON"));
+            count.fetch_add(1, Ordering::AcqRel);
+            let digest = json!({"goal":"Latest task","verified_tests":["semantic proof"],"open_issues":["<svg/>","body { color: red; }","```html\n<script>bad</script>\n```","review status?"]});
+            let delta = json!({"choices":[{"index":0,"delta":{"content":digest.to_string()},"finish_reason":"stop"}]});
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\ndata: [DONE]\n\n"
+            )?;
+        }
+        Ok(())
+    });
+    for online in [false, true] {
+        if online {
+            let c = &mut f.client;
+            let prepared = cmd!(c,{"op":"prepare_service","draft":{"protocol":ModelServiceProtocol::OpenAiChat,"name":"Local capsule","base_url":format!("http://{address}/v1"),"local_no_key":true}})?;
+            let draft = &prepared["prepared"]["draft_id"];
+            query!(c,{"op":"fetch_service_models","service_or_draft_id":draft})?;
+            let saved =
+                cmd!(c,{"op":"create_service","command_id":id(),"draft_id":draft,"enabled":true})?;
+            cmd!(c,{"op":"set_background_utility_route","command_id":id(),"service_id":saved["service"]["id"],"model_id":"capsule-test"})?;
+        }
+        for group in [true, false] {
+            let sid = f.session(group)?;
+            for text in ["Earlier story", "Latest task"] {
+                cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":text,"attachments":[],"mentions":[f.bot.bot_id]})?;
+                f.run(&sid, false)?;
+            }
+            let scope = if group {
+                EpochRotationScope::WholeRoom
+            } else {
+                EpochRotationScope::SingleBot {
+                    bot_id: f.bot.bot_id.clone(),
+                }
+            };
+            let before = requests.load(Ordering::Acquire);
+            let rotated = cmd!(&mut f.client,{"op":"rotate_context_epoch","session_id":sid,"scope":scope,"command_id":id()})?;
+            assert_eq!(requests.load(Ordering::Acquire) > before, online);
+            assert!(!fs::read_to_string(f.home.path().join("answers"))?.contains("utility "));
+            let epochs = rotated["active_epochs"].as_array().ok_or("epochs")?;
+            assert_eq!(epochs.len(), if group { 2 } else { 1 });
+            for epoch in epochs {
+                let reply = query!(&mut f.client,{"op":"get_epoch_capsule","session_id":sid,"capsule_id":epoch["capsule_id"]})?;
+                let capsule = &reply["capsule"];
+                assert_eq!(capsule["digest"]["goal"], "Latest task");
+                assert!(!capsule.to_string().contains("Earlier story"));
+                if !online {
+                    assert_eq!(capsule["generation_source"], "offline_deterministic");
+                    assert_eq!(capsule["digest"]["verified_tests"], json!([]));
+                    assert_eq!(capsule["digest"]["open_issues"], json!([]));
+                    continue;
+                }
+                assert_eq!(capsule["generation_source"], "semantic_ai", "{capsule}");
+                assert_eq!(capsule["digest"]["verified_tests"][0], "semantic proof");
+                assert_eq!(capsule["digest"]["open_issues"], json!(["review status?"]));
+            }
         }
     }
+    drop(shutdown);
+    service.join().map_err(|_| "capsule server")??;
     Ok(())
 }
 

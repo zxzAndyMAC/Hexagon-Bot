@@ -164,13 +164,7 @@ fn selection_requires_the_installed_codex_and_independent_evidence() -> Check {
         agy.command(&home, &home, None, SessionPermissionMode::ReadOnlyPlan)?
             .0
             .get_args()
-            .eq([
-                "acp",
-                "--sandbox",
-                "--disable-telemetry",
-                "--log-file",
-                "/dev/null"
-            ])
+            .eq(["acp", "--sandbox", "--log-file", "/dev/null"])
     );
     assert!(agy.with_selection(target(), None, Some(&proof)).is_err());
     let gemini = Target {
@@ -1306,14 +1300,24 @@ fn linked_root_permissions_and_account_homes() -> Check {
             read_only,
         });
     }
-    let mut cmd = Command::new("fixture");
-    b.add_dirs(&mut cmd);
-    let args = cmd.get_args().collect::<Vec<_>>();
-    assert_eq!(args.len(), 4);
-    for (pair, r) in args.as_chunks::<2>().0.iter().zip(&b.linked_roots) {
-        assert_eq!(pair[0], "--add-dir");
-        assert_eq!(pair[1], r.root);
+    let original = b.protocol;
+    for (protocol, flag) in [
+        (session::NativeProtocol::ClaudeStream, "--add-dir"),
+        (session::NativeProtocol::AgyAcp, "--add-dir"),
+        (session::NativeProtocol::GeminiAcp, "--include-directories"),
+    ] {
+        b.protocol = protocol;
+        let mut cmd = Command::new("fixture");
+        b.add_dirs(&mut cmd);
+        let args = cmd.get_args().collect::<Vec<_>>();
+        assert_eq!(args.len(), 4);
+        for (pair, r) in args.as_chunks::<2>().0.iter().zip(&b.linked_roots) {
+            assert_eq!(pair[0], flag);
+            assert_eq!(pair[1], r.root);
+        }
     }
+    b.protocol = original;
+    let mut cmd = Command::new("fixture");
     for (r, expected) in b.linked_roots.iter().zip([false, true]) {
         assert_eq!(
             b.may_mutate(ToolRiskClass::WorkspaceWrite, r.root.join("new").to_str()),

@@ -227,7 +227,8 @@ impl NativeRun {
                         receipt.status = ToolExecutionStatus::Failed;
                         receipt.summary = "Native tool failed".into();
                     }
-                    receipt.digest = Some("settled".into());
+                    receipt.digest = (receipt.status == ToolExecutionStatus::Committed)
+                        .then(|| "settled".into());
                     receipts.push(receipt);
                 }
             }
@@ -316,7 +317,7 @@ impl NativeRun {
         require(
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
-        let direct = self.channel.direct_home().is_some();
+        let direct = self.route.live_probe().is_some_and(|p| p.direct());
         let op = Operation::parse(
             request,
             root,
@@ -682,7 +683,9 @@ impl NativeRun {
                 self.run_post_hook(app.hook.as_ref(), result.is_err())?;
             }
             if managed && let Some((_, mut receipt)) = app.settled_receipt.take() {
-                receipt.digest = Some("settled".into());
+                receipt.digest = (result.is_ok()
+                    && receipt.status == ToolExecutionStatus::Committed)
+                    .then(|| "settled".into());
                 if result.is_err() {
                     receipt.status = ToolExecutionStatus::Failed;
                     receipt.summary = "Native tool failed".into();

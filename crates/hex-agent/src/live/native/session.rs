@@ -378,7 +378,7 @@ impl Installation {
             trust::verify_path(home, path, *digest, None)?;
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
-        cmd.env("HOME", private).env("TMPDIR", private);
+        cmd.env("HOME", home).env("TMPDIR", private);
         binding.account_env(&mut cmd)?;
         binding.current(host, &cancel)?;
         host.register(&binding, &cancel)?;

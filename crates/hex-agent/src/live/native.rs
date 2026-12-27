@@ -475,13 +475,7 @@ impl Installation {
                 policy = Some(gemini::Policy::attach(&mut cmd, mode)?);
             }
             (Engine::Agy, None, SessionPermissionMode::ReadOnlyPlan) => {
-                cmd.args([
-                    "acp",
-                    "--sandbox",
-                    "--disable-telemetry",
-                    "--log-file",
-                    "/dev/null",
-                ]);
+                cmd.args(["acp", "--sandbox", "--log-file", "/dev/null"]);
             }
             (Engine::OpenCode, None, SessionPermissionMode::ReadOnlyPlan) => {
                 cmd.args(["acp", "--cwd"]).arg(cwd).arg("--print-logs");

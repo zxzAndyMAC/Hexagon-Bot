@@ -368,13 +368,15 @@ fn qa_equivalent_skills() -> Test {
         workspace_scope_id: Some(scope.clone()),
         bot_id: Some(bot.clone()),
     };
-    let enabled = || -> Test<bool> {
+    let enabled_digest = || -> Test<Sha256Hex> {
         let R::SkillCatalog { bindings, .. } = d.client()?.query(catalog.clone())? else {
             return Err("catalog".into());
         };
-        Ok(bindings.len() == 1 && bindings[0].enabled)
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].enabled);
+        Ok(bindings[0].content_digest.clone())
     };
-    assert!(enabled()?);
+    assert_eq!(enabled_digest()?, single[0].content_digest);
     let changed = [data.as_slice(), b"\nChanged"].concat();
     fs::write(&copy, &changed)?;
     refused(&d, catalog.clone(), ErrorCode::Unauthorized)?;
@@ -388,10 +390,14 @@ fn qa_equivalent_skills() -> Test {
         );
     }
     fs::write(&original, &changed)?;
-    assert!(!enabled()?);
+    // A hook-free workspace binding follows matching Markdown across both roots.
+    assert_eq!(
+        enabled_digest()?.as_str(),
+        hex_core::sha256(&changed).to_hex()
+    );
     fs::write(&original, &data)?;
     fs::write(&copy, &data)?;
-    assert!(enabled()?);
+    assert_eq!(enabled_digest()?, single[0].content_digest);
     let other = project(&h)?;
     skill(&other.join(".hexagon"), "qa-tracked")?;
     let separate = pick(&d, &other)?;
@@ -403,7 +409,10 @@ fn qa_equivalent_skills() -> Test {
     refused(&d, catalog.clone(), ErrorCode::Unauthorized)?;
     assert_eq!(skills(&d, None, None)?.len(), 1);
     assert_eq!(pick(&d, &main)?, w);
-    assert!(!enabled()?);
+    let R::SkillCatalog { bindings, .. } = d.client()?.query(catalog)? else {
+        return Err("catalog".into());
+    };
+    assert!(bindings.is_empty());
     d.stop()
 }
 fn assert_surviving_roots(d: &Daemon, live: &WorkspaceScope) -> Test {

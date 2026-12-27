@@ -76,7 +76,7 @@ pub(super) fn status_probe(cmd: &str) -> bool {
 pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Result<Option<Policy>> {
     if binding.protocol == NativeProtocol::GeminiAcp {
         command.args([
-            "--experimental-acp",
+            "--acp",
             "--approval-mode",
             "default",
             "--extensions",
@@ -90,13 +90,7 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Resul
             )?));
         }
     } else {
-        command.args([
-            "acp",
-            "--sandbox",
-            "--disable-telemetry",
-            "--log-file",
-            "/dev/null",
-        ]);
+        command.args(["acp", "--sandbox", "--log-file", "/dev/null"]);
     }
     binding.add_dirs(command);
     Ok(None)

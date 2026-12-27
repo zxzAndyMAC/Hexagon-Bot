@@ -230,12 +230,20 @@ mod tests {
         ];
         let mut lane_r = mk_receipt("c1", "lane-rich-1", "echo lane");
         lane_r.digest = Some("a".repeat(64).into());
-        let merged = merge_tool_receipts(settled, Some(lane_r.clone()));
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].call_id, "c1");
-        assert_eq!(merged[0].summary, "lane-rich-1");
-        assert_eq!(merged[0].digest, lane_r.digest);
-        assert_eq!(merged[1].call_id, "c2");
+        let merged = merge_tool_receipts(settled.clone(), Some(lane_r.clone()));
+        assert_eq!(merged, settled);
+
+        let mut prior = settled[0].clone();
+        prior.status = ToolExecutionStatus::Failed;
+        assert_eq!(
+            merge_tool_receipts(vec![prior.clone()], Some(lane_r.clone())),
+            [prior.clone()]
+        );
+        prior.status = ToolExecutionStatus::Running;
+        assert_eq!(
+            merge_tool_receipts(vec![prior], Some(lane_r.clone())),
+            [lane_r]
+        );
 
         let distinct = merge_tool_receipts(
             vec![mk_receipt("c1", "s1", "echo 1")],

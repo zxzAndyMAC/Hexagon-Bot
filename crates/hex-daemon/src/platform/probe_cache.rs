@@ -178,15 +178,9 @@ pub struct InferenceTarget {
     pub root: (u64, u64),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeLaunchMode {
-    Tier1Confined,
-    Tier2LocalLoginDirect,
-}
 #[derive(Clone)]
 pub struct InferenceLease {
     pub(super) budget: Option<std::sync::Arc<std::sync::Mutex<super::direct_launch::ActiveBudget>>>,
-    pub(super) launch_mode: NativeLaunchMode,
     pub(super) host_home: Option<super::direct_launch::DirectHome>,
     pub(super) target: std::sync::Arc<InferenceTarget>,
     pub(super) expires: Instant,
@@ -237,7 +231,7 @@ impl Live {
     }
 
     pub(crate) fn request_refresh(&self) {
-        if self.direct() && !self.refresh_requested.swap(true, Ordering::AcqRel) {
+        if !self.refresh_requested.swap(true, Ordering::AcqRel) {
             probe::notify_workers();
         }
     }
@@ -293,22 +287,20 @@ impl Live {
     ) -> Result<Option<InferenceLease>> {
         self.record(generation, Handshake::default())?;
         let lease = self.inference.as_ref().and_then(|issue| issue(target));
-        Ok(lease.filter(|v| v.target.as_ref() == target && v.current()))
-    }
-    pub(crate) fn expire_channel(&self) -> bool {
-        let Ok(mut state) = self.negotiated.lock() else {
-            return false;
+        let Some(mut lease) = lease.filter(|v| v.target.as_ref() == target && v.current()) else {
+            return Ok(None);
         };
-        if state
-            .1
-            .channel
-            .as_ref()
-            .is_some_and(|lease| !lease.current())
+        let execution = self.execution.as_ref().ok_or(Error::Denied)?;
+        if !self.current()
+            || self.report.auth != super::Auth::Authenticated
+            || self.installation.binary_sha256() != target.binary
+            || self.installation.agent() != target.agent
+            || self.installation.identity_stamp() != target.installation
         {
-            state.1 = Handshake::default();
-            return true;
+            return Err(Error::Denied);
         }
-        false
+        lease.host_home = Some(super::direct_launch::DirectHome(execution.home.clone()));
+        Ok(Some(lease))
     }
     pub(crate) fn handshake(&self) -> Result<Handshake> {
         if !self.current() && !self.direct_live() {

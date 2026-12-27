@@ -2,6 +2,16 @@
 use super::*;
 use serde_json::json;
 
+impl NativeProtocol {
+    pub fn directory_flag(self) -> &'static str {
+        if self == Self::GeminiAcp {
+            "--include-directories"
+        } else {
+            "--add-dir"
+        }
+    }
+}
+
 impl NativeBinding {
     pub fn account_env(&self, cmd: &mut Command) -> Result<()> {
         if let Some(path) = &self.account_home_override {
@@ -31,6 +41,9 @@ impl NativeBinding {
                 NativeProtocol::ClaudeStream => {
                     cmd.env("CLAUDE_CONFIG_DIR", path);
                 }
+                NativeProtocol::GeminiAcp => {
+                    cmd.env("GEMINI_CLI_HOME", path);
+                }
                 _ => return Err(Denied),
             }
         }
@@ -39,7 +52,7 @@ impl NativeBinding {
 
     pub(in crate::live::native) fn add_dirs(&self, cmd: &mut Command) {
         for r in &self.linked_roots {
-            cmd.arg("--add-dir").arg(&r.root);
+            cmd.arg(self.protocol.directory_flag()).arg(&r.root);
         }
     }
 
@@ -97,8 +110,7 @@ impl NativeBinding {
         {
             return Err(Stale);
         }
-        if self.linked_roots.len() > 8 || (!self.workspace_bound && !self.linked_roots.is_empty())
-        {
+        if self.linked_roots.len() > 8 || (!self.workspace_bound && !self.linked_roots.is_empty()) {
             return Err(Denied);
         }
         for (index, r) in self.linked_roots.iter().enumerate() {

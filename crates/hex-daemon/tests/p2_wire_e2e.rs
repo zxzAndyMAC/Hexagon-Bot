@@ -84,7 +84,8 @@ fn http_request(listener: &TcpListener, limited: bool) -> Test<String> {
     let mut data = vec![0; len];
     stream.read_exact(&mut data)?;
     if limited {
-        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 16\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        assert!(headers.contains("authorization: bearer fixture-only-canary"));
+        stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 16\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"insufficient_quota\"}}")?;
         return Ok(String::from_utf8(data)?);
     }
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")?;
@@ -92,7 +93,7 @@ fn http_request(listener: &TcpListener, limited: bool) -> Test<String> {
 }
 
 impl Fixture {
-    fn launch(listener: &TcpListener) -> Test<Self> {
+    fn launch(listener: &TcpListener, alternate: &TcpListener) -> Test<Self> {
         let home = tempfile::tempdir_in("/private/tmp")?;
         let run = home.path().join(".hexagon/v2/run");
         let repo = home.path().join("repo");
@@ -114,8 +115,10 @@ impl Fixture {
         git(&repo, &["commit", "-qm", "init"])?;
         let path = run.join("daemon.sock");
         let backend = id();
+        let backup = id();
         let cfg = serde_json::to_vec(&[
             json!({"id":backend,"model":"chat-test","api":"chat","address":listener.local_addr()?,"composer":true,"output_micro_usd_per_1m":1}),
+            json!({"id":backup,"model":"chat-test","api":"chat","address":alternate.local_addr()?,"composer":false,"output_micro_usd_per_1m":1}),
         ])?;
         let thread = thread::spawn(move || serve_live(&run, KEY, Some(&cfg)));
         let start = Instant::now();
@@ -130,7 +133,7 @@ impl Fixture {
         };
         let bot: Bot =
             serde_json::from_value(query!(&mut client,{"op":"list_bots"})?["bots"][0].take())?;
-        cmd!(&mut client,{"op":"upsert_fallback_chain","chain_id":bot.fallback_chain_id,"name":"Fixture","shared":true,"slots":[{"backend_id":backend,"model_id":"chat-test","health":FallbackSlotHealth::Ready}]})?;
+        cmd!(&mut client,{"op":"upsert_fallback_chain","chain_id":bot.fallback_chain_id,"name":"Fixture","shared":true,"slots":[{"backend_id":backend,"model_id":"chat-test","health":FallbackSlotHealth::Ready},{"backend_id":backup,"model_id":"chat-test","health":FallbackSlotHealth::Ready}]})?;
         let scope = serde_json::from_value(
             cmd!(&mut client,{"op":"bind_workspace_path","raw_path":repo})?["scope"].take(),
         )?;
@@ -155,14 +158,17 @@ impl Fixture {
     }
     fn send(&mut self, sid: &SessionId, listener: &TcpListener, limited: bool) -> Test<String> {
         cmd!(&mut self.client,{"op":"send_message","session_id":sid,"text":"Review source.rs","mentions":[],"attachments":[]})?;
-        if limited {
-            http_request(listener, true)?;
-        }
-        let body = http_request(listener, false)?;
+        let body = http_request(listener, limited)?;
         let db = self.db()?;
         let t = Instant::now();
         while db.query_row("SELECT json_extract(body,'$.is_running') FROM wire_records WHERE kind='SessionSummary' AND id=?",[sid.as_str()],|r|r.get::<_,bool>(0))?{
             assert!(t.elapsed()<Duration::from_secs(15));thread::sleep(Duration::from_millis(10));
+        }
+        if limited {
+            assert_eq!(
+                listener.accept().err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::WouldBlock)
+            );
         }
         Ok(body)
     }
@@ -286,14 +292,14 @@ fn workspace(f: &mut Fixture, sid: &SessionId) -> Test {
 
 fn accounts(f: &mut Fixture, sid: &SessionId) -> Test {
     let c = &mut f.client;
-    for (index, account) in ["primary", "backup"].iter().enumerate() {
+    for (index, account) in ["primary", "secondary"].iter().enumerate() {
         cmd!(c,{"op":"upsert_account_profile","profile":{"account_id":account,"display_label":account,"provider":"fixture","secret_ref":{"provider":"env_allowlist","uri":"env://OPENAI_API_KEY","redacted_label":"api"},"priority":index,"enabled":true}})?;
     }
     let bid = &f.bot.bot_id;
-    let preview = query!(c,{"op":"preview_account_switch","session_id":sid,"bot_id":bid,"target_account_id":"backup"})?;
+    let preview = query!(c,{"op":"preview_account_switch","session_id":sid,"bot_id":bid,"target_account_id":"secondary"})?;
     let preview: AccountSwitchPreview = serde_json::from_value(preview["preview"].clone())?;
     assert!(preview.requires_user_confirm);
-    assert!(cmd!(c,{"op":"switch_session_account","session_id":sid,"bot_id":bid,"target_account_id":"backup"}).is_err());
+    assert!(cmd!(c,{"op":"switch_session_account","session_id":sid,"bot_id":bid,"target_account_id":"secondary"}).is_err());
     let resource = hex_core::sha256(&serde_json::to_vec(&preview)?);
     let decision = hex_core::sha256(&serde_json::to_vec(&(
         "SwitchSessionAccount",
@@ -310,7 +316,7 @@ fn accounts(f: &mut Fixture, sid: &SessionId) -> Test {
     else {
         return Err("attestation".into());
     };
-    let result = cmd!(c,{"op":"switch_session_account","session_id":sid,"bot_id":bid,"target_account_id":"backup","host_approval_receipt_id":receipt.to_string()})?;
+    let result = cmd!(c,{"op":"switch_session_account","session_id":sid,"bot_id":bid,"target_account_id":"secondary","host_approval_receipt_id":receipt.to_string()})?;
     assert_eq!(result["new_epoch_no"], 2);
     let status = query!(c,{"op":"get_secret_provider_status"})?;
     assert_eq!(status["providers"][2]["active_lease_count"], 1);
@@ -350,7 +356,9 @@ fn inv02_to_14_authenticated_turns() -> Test {
         return Ok(());
     }
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    let mut f = Fixture::launch(&listener)?;
+    let alternate = TcpListener::bind("127.0.0.1:0")?;
+    alternate.set_nonblocking(true)?;
+    let mut f = Fixture::launch(&listener, &alternate)?;
     let sid = f.session()?;
     let sc = f.scope.scope_id().ok_or("scope")?.clone();
     draft(&mut f, &sid)?;
@@ -452,7 +460,26 @@ fn inv02_to_14_authenticated_turns() -> Test {
             [format!("{sid}/{}/2", f.bot.bot_id)],
             |r| r.get::<_, String>(0)
         )?,
-        "primary"
+        "secondary"
+    );
+    // Independent shadow turns start only after the server's cooldown has elapsed.
+    let (updated, until): (i64, i64) = f.db()?.query_row(
+        "SELECT updated_at_ms,cooldown_until_ms FROM account_profiles WHERE account_id='secondary'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(until - updated, 16_000);
+    let remaining = std::time::UNIX_EPOCH + Duration::from_millis(until.try_into()?);
+    if let Ok(wait) = remaining.duration_since(std::time::SystemTime::now()) {
+        thread::sleep(wait);
+    }
+    assert_eq!(
+        listener.accept().err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(
+        alternate.accept().err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::WouldBlock)
     );
     shadow(&mut f, &sid, &listener)?;
     threads(&mut f, &sid)?;

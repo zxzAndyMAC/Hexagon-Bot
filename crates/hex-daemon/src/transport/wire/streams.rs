@@ -517,12 +517,28 @@ impl Sub {
                     })
                     .collect(),
             ),
-            StreamTopic::UsageMicroCard => (
-                None,
-                vec![StreamPayload::UsageMicroCard {
-                    tick: k.live_meter()?.0,
-                }],
-            ),
+            StreamTopic::UsageMicroCard => {
+                let (tick, quota) = k.live_meter()?;
+                // Another process can commit quota without notifying this kernel.
+                // The deadline belongs to this subscription and disappears on unsubscribe.
+                let route = match &tick.primary_backend_id {
+                    Some(id) => k.providers.route(id),
+                    None => k.providers.all().into_iter().next(),
+                };
+                self.refresh = if route.is_some_and(|r| k.providers.valid_now(&r.id).is_ok()) {
+                    let at = now()?.get();
+                    let delay = quota
+                        .and_then(|q| q.reset_at_ms)
+                        .filter(|t| t.get() > at)
+                        .map_or(METER_REFRESH, |t| {
+                            METER_REFRESH.min(Duration::from_millis(t.get() - at))
+                        });
+                    Instant::now().checked_add(delay)
+                } else {
+                    None
+                };
+                (None, vec![StreamPayload::UsageMicroCard { tick }])
+            }
             StreamTopic::CuaGlobalStatus => {
                 let (n, snapshot) = k.cua.global(k.epoch)?;
                 (Some(n), vec![StreamPayload::CuaGlobalStatus { snapshot }])
@@ -551,10 +567,7 @@ impl Sub {
         if rev.is_some_and(|n| n > self.cursor) {
             self.last.clear();
         }
-        if matches!(
-            self.topic,
-            StreamTopic::UsageMicroCard | StreamTopic::QuotaWindows { .. }
-        ) {
+        if matches!(self.topic, StreamTopic::QuotaWindows { .. }) {
             let at = now()?.get();
             let reset = items
                 .iter()
@@ -657,5 +670,11 @@ fn inv_df1_09_metered_idle_is_bounded_and_notify_is_immediate() -> Result<()> {
     let start = Instant::now();
     listener.wait(&socket, &mut subs, None)?;
     assert!(subs.pending() && start.elapsed() < Duration::from_millis(500));
+    let id = subs.0[0].id.clone();
+    subs.0[0].refresh = Some(Instant::now());
+    subs.remove(&id);
+    assert!(subs.0.is_empty());
+    listener.wait(&socket, &mut subs, Some(Duration::from_millis(20)))?;
+    assert!(!subs.pending());
     Ok(())
 }

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 use turns::live::{Runtime, generate, internal_failover};
-type Tokens = Arc<Mutex<HashMap<DraftId, TurnCancel>>>;
+type Tokens = Arc<Mutex<HashMap<DraftId, Vec<TurnCancel>>>>;
 struct Work {
     draft: Draft,
     prompt: String,
@@ -27,6 +27,7 @@ impl Drop for Online {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
+            .flatten()
         {
             token.cancel()
         }
@@ -46,7 +47,7 @@ impl Online {
             && !providers
                 .all()
                 .iter()
-                .any(|p| p.composer || p.is_tier2_direct_native_ready())
+                .any(|p| p.composer && p.native().is_none())
         {
             return Ok(None);
         }
@@ -65,7 +66,7 @@ impl Online {
             .spawn(move || {
                 for work in rx {
                     let id = work.draft.draft_id.clone();
-                    if !work.stop.is_cancelled() && work.run(&runtime).is_err() {
+                    if !work.stop.is_cancelled() && work.run(&runtime, &pending).is_err() {
                         failed(&runtime.store, &id)
                     }
                     pending
@@ -88,7 +89,9 @@ impl Online {
             .unwrap_or_else(|e| e.into_inner())
             .remove(id)
         {
-            stop.cancel()
+            for token in stop {
+                token.cancel();
+            }
         }
     }
     pub(in crate::transport::wire) fn start(
@@ -98,7 +101,7 @@ impl Online {
     ) -> Result<A> {
         let candidates = k.providers.internal_route_candidates(
             request.preferred_backend_id.as_ref(),
-            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+            turns::providers::InternalRoutePolicy::HttpOnly,
             true,
         );
         if candidates.is_empty() {
@@ -120,7 +123,7 @@ impl Online {
             })
         })?;
         let draft_id = work.draft.draft_id.clone();
-        tokens.insert(draft_id.clone(), work.stop.clone());
+        tokens.insert(draft_id.clone(), vec![work.stop.clone()]);
         if self
             .input
             .as_ref()
@@ -143,15 +146,13 @@ fn failed(store: &Store, id: &DraftId) {
     });
 }
 impl Work {
-    fn run(self, rt: &Runtime) -> Result<()> {
+    fn run(self, rt: &Runtime, pending: &Tokens) -> Result<()> {
         let id = self.draft.draft_id;
         let kind = self.draft.kind;
-        let has_native = self.candidates.iter().any(|r| r.native().is_some());
-        let total_budget = if has_native {
-            Duration::from_secs(90)
-        } else {
-            Duration::from_secs(45)
-        };
+        let total_budget = Duration::from_secs(45);
+        let mut rt = rt.clone();
+        rt.providers.guard_failover(&self.stop);
+        let mut previous = None;
         let (_winning_route, (winning_slot, attempt, fixture, full)) =
             internal_failover::infer_with_failover(
                 &self.candidates,
@@ -167,19 +168,44 @@ impl Work {
                         health: FallbackSlotHealth::Ready,
                     };
                     let attempt = uuid::Uuid::now_v7();
+                    if let Some(prior) = previous.replace(attempt.to_string()) {
+                        // one_draft_request reserves the draft ID for its active grant.
+                        // Archive the finished attempt under its own ID, keeping origin and metering.
+                        let draft = id.clone();
+                        let retired = prior.clone();
+                        rt.store.db.write(move |db| {
+                            check(db, &draft)?;
+                            db.execute(
+                                "UPDATE live_grants SET turn=attempt,
+                                  phase=CASE WHEN phase='dispatched' THEN 'fenced' ELSE 'closed' END
+                                 WHERE draft=1 AND turn=? AND attempt=?
+                                   AND phase IN ('reserved','claimed','dispatched')",
+                                [draft.as_str(), &retired],
+                            )?;
+                            Ok(())
+                        })?;
+                        usage::retire(&rt.store, &rt.ledger, Some(prior))?;
+                    }
+                    // TurnCancel is single-use. Register each attempt before it can send.
+                    let token = TurnCancel::default();
+                    {
+                        let mut jobs = pending.lock().map_err(|_| Error::Stopped)?;
+                        if self.stop.is_cancelled() {
+                            return Err(Error::Stopped);
+                        }
+                        jobs.get_mut(&id).ok_or(Error::Stopped)?.push(token.clone());
+                    }
                     let generated = match generate(
                         rt.clone(),
                         id.clone(),
                         slot.clone(),
                         attempt,
-                        self.stop.clone(),
+                        token,
                         self.prompt.clone(),
                         kind,
                     ) {
                         Ok(g) => g,
-                        Err(Error::Stopped)
-                            if !self.stop.is_cancelled() && route.native().is_none() =>
-                        {
+                        Err(Error::Stopped) if !self.stop.is_cancelled() => {
                             return Err(Error::Rpc(ErrorCode::BackendUnavailable));
                         }
                         Err(err) => return Err(err),

@@ -59,17 +59,14 @@ pub(in crate::transport::wire) fn resolve_online_backend(
         && providers
             .pick_internal_route(
                 Some(&slot.backend_id),
-                turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
+                turns::providers::InternalRoutePolicy::HttpOnly,
             )
             .is_some()
     {
         return Ok(Some(slot.backend_id));
     }
     Ok(providers
-        .pick_internal_route(
-            None,
-            turns::providers::InternalRoutePolicy::PreferHttpAllowTier2Native,
-        )
+        .pick_internal_route(None, turns::providers::InternalRoutePolicy::HttpOnly)
         .map(|route| route.id.clone()))
 }
 

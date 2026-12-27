@@ -2289,7 +2289,7 @@ mod ade_p0_tools_tests {
         let store = crate::store::Store::open(dir.path())?;
 
         let sid = SessionId::new(uuid::Uuid::now_v7().to_string());
-        let ws = WorkspaceScopeId::new("dir-plan-l1");
+        let ws = WorkspaceScopeId::new(format!("dir-{}", "b".repeat(64)));
         let bot_id = BotId::new("bot-plan-l1");
         let backend_id = BackendId::new("bk-plan-l1");
         let plan_id = ProposedPlanId::new(uuid::Uuid::now_v7().to_string());
