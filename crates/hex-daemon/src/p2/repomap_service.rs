@@ -92,8 +92,8 @@ impl SymbolRow {
 pub(crate) fn language(rel: &str) -> Option<(Lang, L)> {
     Some(match Path::new(rel).extension()?.to_str()? {
         "rs" => (Lang::Rust, L::Rust),
-        "ts" | "tsx" => (Lang::TypeScript, L::TypeScript),
-        "js" | "jsx" | "mjs" => (Lang::JavaScript, L::TypeScript),
+        "ts" | "tsx" | "mts" | "cts" => (Lang::TypeScript, L::TypeScript),
+        "js" | "jsx" | "mjs" | "cjs" => (Lang::JavaScript, L::TypeScript),
         "go" => (Lang::Go, L::Go),
         "py" => (Lang::Python, L::Python),
         "swift" => (Lang::Swift, L::Swift),
@@ -102,8 +102,79 @@ pub(crate) fn language(rel: &str) -> Option<(Lang, L)> {
     })
 }
 
+/// One policy snapshot per walk. Refuse malformed or linked ignore files.
+pub(crate) struct IndexPolicy {
+    pub shield: hex_core::PrivacyShield,
+    rules: BTreeMap<PathBuf, Vec<hex_core::gitignore_matcher::GitignoreMatcher>>,
+}
+
+impl IndexPolicy {
+    pub fn new(fd: &std::fs::File) -> Result<Self> {
+        Ok(Self {
+            shield: shield(fd)?,
+            rules: BTreeMap::new(),
+        })
+    }
+
+    pub fn allows(&mut self, root: &Path, rel: &str) -> bool {
+        use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
+        if !fs_walk::check_path_allowed(&self.shield, rel, false) {
+            return false;
+        }
+        let path = Path::new(rel);
+        let dirs: Vec<_> = path.ancestors().skip(1).collect();
+        for dir in dirs.into_iter().rev() {
+            if dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(hex_core::is_index_noise_dir)
+            {
+                return false;
+            }
+            if !self.rules.contains_key(dir) {
+                let mut rules = Vec::new();
+                let full = root.join(dir);
+                if let Ok(fd) = scm::open_dir_nofollow(&full) {
+                    for name in [".gitignore", ".ignore"] {
+                        if matches!(
+                            fstatat(&fd, name, AtFlags::AT_SYMLINK_NOFOLLOW),
+                            Err(Errno::ENOENT)
+                        ) {
+                            continue;
+                        }
+                        let Some(rule) = fs_walk::read_regular_utf8_nofollow(
+                            &fd,
+                            name,
+                            hex_core::MAX_HEXIGNORE_BYTES as u64,
+                        )
+                        .and_then(|t| {
+                            hex_core::gitignore_matcher::GitignoreMatcher::parse(&t).ok()
+                        }) else {
+                            return false;
+                        };
+                        rules.push(rule);
+                    }
+                } else if !matches!(full.try_exists(), Ok(false)) {
+                    return false;
+                }
+                self.rules.insert(dir.to_owned(), rules);
+            }
+            let Some(local) = path.strip_prefix(dir).ok().and_then(Path::to_str) else {
+                return false;
+            };
+            if self.rules[dir]
+                .iter()
+                .any(|g| !g.allows(&self.shield, local, false))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 struct Entry {
-    stamp: (u64, i64, u64),
+    stamp: (u64, i64, u64, u64, i64, i64),
     live: RepoFile,
 }
 pub struct RepoMapService {
@@ -118,6 +189,8 @@ pub struct Snapshot {
     pub map: RepoMap,
     pub rescanned: usize,
     pub l3_tail: String,
+    pub ui_static: String,
+    pub ui_dynamic: String,
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
@@ -145,11 +218,37 @@ impl RepoMapService {
         mentioned: &[&str],
     ) -> Result<Snapshot> {
         let fd = directory(&self.root)?;
-        let shield = shield(&fd)?;
-        let head = git(&self.root, &["rev-parse", "--verify", "HEAD"])?;
-        let head = head.trim();
-        hex_core::scm_worktree::validate_cat_file_spec(head).map_err(|_| Error::Invalid)?;
-        let tree = git(&self.root, &["ls-tree", "-rlz", head])?;
+        let mut policy = IndexPolicy::new(&fd)?;
+        let mut head = String::new();
+        let mut tree = String::new();
+        let git_marker = match self.root.join(".git").symlink_metadata() {
+            Ok(m) if m.is_dir() || m.is_file() => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            _ => return Err(Error::Denied),
+        };
+        if git_marker {
+            let out = scm::run_git_bounded(
+                &self.root,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                None,
+                Duration::from_secs(5),
+            )?;
+            if out.success && !out.stdout_truncated {
+                head = String::from_utf8(out.stdout)
+                    .map_err(|_| Error::Invalid)?
+                    .trim()
+                    .into();
+                hex_core::scm_worktree::validate_cat_file_spec(&head)
+                    .map_err(|_| Error::Invalid)?;
+                tree = git(&self.root, &["ls-tree", "-rlz", &head])?;
+            } else if !out.stderr.is_empty()
+                || out.stdout_truncated
+                || !out.stdout.is_empty()
+                || !git(&self.root, &["symbolic-ref", "-q", "HEAD"])?.starts_with("refs/heads/")
+            {
+                return Err(Error::Denied);
+            }
+        }
         let tracked: BTreeMap<_, _> = tree
             .split_terminator('\0')
             .filter_map(|row| {
@@ -162,12 +261,18 @@ impl RepoMapService {
                 (cols.next()?.parse::<u64>().ok()? <= MAX_FILE).then_some((path, oid))
             })
             .collect();
-        let git_dir = scm::resolve_git_dir(&self.root)?;
+        let git_dir = (!head.is_empty())
+            .then(|| scm::resolve_git_dir(&self.root))
+            .transpose()?;
         let blobs = CatFileBatchPool::default();
         let mut next = BTreeMap::new();
         let mut scanned = 0;
         let mut failure = None;
+        let shield = shield(&fd)?;
         fs_walk::walk_nofollow_files(&fd, &shield, 64, |dir, name, rel| {
+            if !policy.allows(&self.root, rel) {
+                return true;
+            }
             let Some((lang, _)) = language(rel) else {
                 return true;
             };
@@ -189,7 +294,14 @@ impl RepoMapService {
                 if !m.is_file() || m.nlink() != 1 || m.len() > MAX_FILE {
                     return Ok(());
                 }
-                let stamp = (m.ino(), modified(&m), m.len());
+                let stamp = (
+                    m.ino(),
+                    modified(&m),
+                    m.len(),
+                    m.dev(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                );
                 let old = self.cache.remove(rel);
                 let live = if let Some(ref hit) = old
                     && hit.stamp == stamp
@@ -228,32 +340,13 @@ impl RepoMapService {
             return Err(err);
         }
         self.cache = next;
-        let ignore = fs_walk::read_regular_utf8_nofollow(
-            &fd,
-            ".gitignore",
-            hex_core::MAX_HEXIGNORE_BYTES as u64,
-        )
-        .and_then(|text| hex_core::gitignore_matcher::GitignoreMatcher::parse(&text).ok());
         // HEAD includes paths that are currently deleted, oversized or being replaced.
         let mut base = BTreeMap::new();
         for (rel, oid) in tracked {
             let Some((lang, _)) = language(rel) else {
                 continue;
             };
-            if !fs_walk::check_path_allowed(&shield, rel, false)
-                || ignore
-                    .as_ref()
-                    .is_some_and(|gi| !gi.allows(&shield, rel, false))
-                || Path::new(rel).ancestors().skip(1).any(|p| {
-                    p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(hex_core::is_index_noise_dir)
-                        || ignore.as_ref().is_some_and(|g| {
-                            !p.as_os_str().is_empty()
-                                && !g.allows(&shield, p.to_str().unwrap_or_default(), true)
-                        })
-                })
-            {
+            if !policy.allows(&self.root, rel) {
                 continue;
             }
             if let Some(hit) = self.base.remove(rel).filter(|(id, _)| id == oid) {
@@ -261,7 +354,7 @@ impl RepoMapService {
                 continue;
             }
             let blob = blobs
-                .read_blob(&git_dir, oid, &shield, None)?
+                .read_blob(git_dir.as_ref().ok_or(Error::Denied)?, oid, &shield, None)?
                 .ok_or(Error::Stale)?;
             if let Some(file) = std::str::from_utf8(&blob.bytes)
                 .ok()
@@ -271,14 +364,40 @@ impl RepoMapService {
             }
         }
         self.base = base;
-        let base: Vec<_> = self.base.values().map(|(_, b)| b.clone()).collect();
+        let base: Vec<_> = if head.is_empty() {
+            self.cache.values().map(|e| e.live.clone()).collect()
+        } else {
+            self.base.values().map(|(_, b)| b.clone()).collect()
+        };
+        let ui_static = RepoMap::ui(
+            &base.iter().collect::<Vec<_>>(),
+            hex_protocol::MAX_REPO_MAP_STATIC_TOKENS,
+        )
+        .ok_or(Error::Invalid)?;
+        let live: Vec<_> = self
+            .cache
+            .iter()
+            .filter(|(rel, _)| {
+                !head.is_empty()
+                    && (!self.base.contains_key(*rel) || mentioned.contains(&rel.as_str()))
+            })
+            .map(|(_, e)| &e.live)
+            .collect();
+        let ui_dynamic =
+            RepoMap::ui(&live, hex_protocol::MAX_REPO_MAP_DYNAMIC_TOKENS).ok_or(Error::Invalid)?;
         let edits: Vec<_> = self
             .cache
             .iter()
             .filter(|(k, _)| mentioned.contains(&k.as_str()))
             .map(|(_, v)| v.live.clone())
             .collect();
-        let mut map = RepoMap::build(head, &base, &edits, mentioned).ok_or(Error::Invalid)?;
+        let mut map = RepoMap::build(
+            if head.is_empty() { "worktree" } else { &head },
+            &base,
+            &edits,
+            mentioned,
+        )
+        .ok_or(Error::Invalid)?;
         let mut used_warm_lsp = false;
         let mut tail = map.l3().to_owned();
         for &rel in mentioned.iter().take(8) {
@@ -314,7 +433,9 @@ impl RepoMapService {
         }
         map.set_dynamic_tail(&tail);
         Ok(Snapshot {
-            head: head.into(),
+            head,
+            ui_static,
+            ui_dynamic,
             used_warm_lsp,
             map,
             rescanned: scanned,

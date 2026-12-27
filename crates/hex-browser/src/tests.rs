@@ -122,13 +122,17 @@ impl CdpTransport for Fake {
             .push(method.clone());
         let params = &packet["params"];
         let mode = self.mode;
-        if method.starts_with("Target.") {
+        if method.starts_with("Target.") || method == "Browser.setDownloadBehavior" {
             assert!(packet.get("sessionId").is_none());
         } else {
             assert_eq!(packet["sessionId"], "own");
         }
         // Closed allowlist. A new operation requires an explicit review here.
         let result = match method.as_str() {
+            "Browser.setDownloadBehavior" => {
+                assert_eq!(params["behavior"], "deny");
+                json!({})
+            }
             "Target.getTargets" => {
                 if mode == Mode::Cancel {
                     self.token.cancel();
@@ -145,6 +149,10 @@ impl CdpTransport for Fake {
             "Target.attachToTarget" => {
                 assert_eq!(params["targetId"], "mine");
                 json!({"sessionId":"own"})
+            }
+            "Network.setBypassServiceWorker" => {
+                assert_eq!(params["bypass"], true);
+                json!({})
             }
             "Page.enable"
             | "DOM.enable"
@@ -1294,7 +1302,7 @@ fn dev_open_args_seatbelt_and_public_loopback_isolation() -> Result<()> {
         "--proxy-bypass-list=<-loopback>",
         "--disable-quic",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-        "--disable-features=ServiceWorkerBypassFetchHandler,AsyncDns",
+        "--disable-features=AsyncDns,DnsOverHttps,MediaRouter,DialMediaRouteProvider,OptimizationHints,Translate,BackForwardCache,GlobalMediaControls,AutofillServerCommunication,ServiceWorkerBypassFetchHandler,SpareRendererForSitePerProcess",
     ] {
         assert!(
             args.iter().any(|a| a == expected),
@@ -1852,6 +1860,10 @@ fn dev_dom_snapshot_redaction_12kib_utf8_stale_epoch_and_degenerate_box() -> Res
                 .push(method.clone());
             let params = &packet["params"];
             let result = match method.as_str() {
+                "Browser.setDownloadBehavior" => {
+                    assert_eq!(params["behavior"], "deny");
+                    json!({})
+                }
                 "Target.getTargets" => {
                     json!({"targetInfos":[{"type":"page","targetId":"t1","attached":false,"url":"about:blank"}]})
                 }
@@ -2058,4 +2070,55 @@ fn visual_edits_are_dev_only_even_with_a_current_frame() -> Result<()> {
             .any(|m| m.starts_with("CSS."))
     );
     public.close()
+}
+
+#[test]
+fn public_proxy_rejects_non_public_mixed_and_control_targets()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use crate::dev_proxy::checked_peer;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+    let public = "8.8.8.8:443".parse()?;
+    assert_eq!(checked_peer(&[public]), Ok(public));
+    assert_eq!(checked_peer(&[]), Err(Error::Denied));
+    for ip in [
+        "127.0.0.1:80",
+        "169.254.169.254:80",
+        "10.0.0.3:80",
+        "172.31.2.1:80",
+        "192.168.0.1:80",
+        "100.64.1.1:80",
+        "[::1]:80",
+        "[::ffff:127.0.0.1]:80",
+        "[fc00::1]:80",
+        "[2001:db8::1]:80",
+    ] {
+        let addr = ip.parse()?;
+        assert_eq!(checked_peer(&[public, addr]), Err(Error::Denied));
+        assert_eq!(checked_peer(&[addr, public]), Err(Error::Denied));
+    }
+    let sentinel = TcpListener::bind("127.0.0.1:0")?;
+    sentinel.set_nonblocking(true)?;
+    let addr = sentinel.local_addr()?;
+    let proxy = DevProxy::public(&[12345])?;
+    assert!(proxy.register_origin(&format!("http://{addr}")).is_err());
+    for target in [
+        format!("GET http://{addr}/"),
+        format!("CONNECT {addr}"),
+        "CONNECT 8.8.8.8:12345".into(),
+        "GET http://169.254.169.254/".into(),
+    ] {
+        let mut socket = TcpStream::connect(("127.0.0.1", proxy.port()))?;
+        socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        write!(socket, "{target} HTTP/1.1\r\nHost: {addr}\r\n\r\n")?;
+        let mut buf = String::new();
+        socket.read_to_string(&mut buf)?;
+        assert!(buf.starts_with("HTTP/1.1 403"));
+    }
+    assert!(matches!(sentinel.accept(),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    proxy.revoke();
+    assert!(TcpStream::connect(("127.0.0.1", proxy.port())).is_err());
+    Ok(())
 }

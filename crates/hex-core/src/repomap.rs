@@ -21,6 +21,7 @@ pub struct RepoFile {
     lang: RepoLanguage,
     definitions: BTreeMap<String, String>,
     references: BTreeMap<String, u16>,
+    lines: BTreeMap<String, u32>,
 }
 
 fn quoted(s: &str, lang: RepoLanguage, prev: &str) -> Option<usize> {
@@ -109,7 +110,9 @@ fn declares(lang: RepoLanguage, token: &str, visible: bool, prev: &str) -> bool 
     let words = match lang {
         Rust if visible => "fn struct enum trait type const mod",
         Rust if matches!(prev, "" | ";" | "}" | "]" | "unsafe") => "impl",
-        JavaScript | TypeScript if visible => "function class interface type const let var enum",
+        JavaScript | TypeScript if !matches!(prev, "." | "=" | "return" | "new" | "import") => {
+            "function class interface type const let var enum"
+        }
         Python => "class def",
         Swift if visible => "func class struct protocol enum actor",
         Go => "func type",
@@ -122,11 +125,17 @@ fn declares(lang: RepoLanguage, token: &str, visible: bool, prev: &str) -> bool 
 
 impl RepoFile {
     /// The host supplies a readable, no-follow, gitignore-filtered UTF-8 file.
-    pub fn scan(
+    pub fn scan(path: &str, lang: RepoLanguage, s: &str, shield: &PrivacyShield) -> Option<Self> {
+        Self::scan_identifiers(path, lang, s, shield, |_, _, _, _| {})
+    }
+
+    /// Visit lexical identifiers with zero-based line, UTF-16 column and definition flag.
+    pub fn scan_identifiers(
         path: &str,
         lang: RepoLanguage,
         mut s: &str,
         shield: &PrivacyShield,
+        mut visit: impl FnMut(&str, u32, u32, bool),
     ) -> Option<Self> {
         use RepoLanguage::*;
         if s.len() > 256 * 1024 || s.contains('\0') || !shield.evaluate(path, false).is_allowed() {
@@ -138,10 +147,12 @@ impl RepoFile {
             digest: sha256(s.as_bytes()),
             definitions: BTreeMap::new(),
             references: BTreeMap::new(),
+            lines: BTreeMap::new(),
         };
         let (mut depth, mut prev, mut visible, mut top_line) =
             (0u32, "", false, !s.starts_with([' ', '\t']));
         let mut declaration = None;
+        let (mut line, mut col, mut previous) = (0, 0, s);
         while !s.is_empty() {
             if let Some(n) = quoted(s, lang, prev) {
                 s = &s[n..];
@@ -165,6 +176,15 @@ impl RepoFile {
             } else {
                 c.len_utf8()
             };
+            for ch in previous[..previous.len() - s.len()].chars() {
+                if ch == '\n' {
+                    line += 1;
+                    col = 0;
+                } else {
+                    col += ch.len_utf16() as u32;
+                }
+            }
+            previous = s;
             let (token, rest) = s.split_at(n);
             s = rest;
             let top = depth == 0 && (lang != Python || top_line);
@@ -186,8 +206,11 @@ impl RepoFile {
                 }
             } else if top && lang == Cpp && token == "class" && declaration == Some("enum") {
                 declaration = Some("enum class");
-            } else if top && token == "fn" && declaration == Some("const") {
-                declaration = Some("fn");
+            } else if top
+                && declaration == Some("const")
+                && matches!((lang, token), (Rust, "fn") | (TypeScript, "enum"))
+            {
+                declaration = Some(token);
             } else if top && let Some(kind) = declaration.take() {
                 let mut signature = format!("{kind} {token}");
                 // Keep short parameter lists only when free of literals and comments.
@@ -200,6 +223,8 @@ impl RepoFile {
                 {
                     signature.push_str(&tail[..=end]);
                 }
+                visit(token, line, col, true);
+                file.lines.insert(token.into(), line + 1);
                 file.definitions.insert(token.into(), signature);
                 visible = false;
             } else if top
@@ -214,6 +239,7 @@ impl RepoFile {
             } else if top && declares(lang, token, visible, prev) {
                 declaration = Some(token);
             } else if word {
+                visit(token, line, col, false);
                 let count = file.references.entry(token.into()).or_default();
                 *count = count.saturating_add(1);
             }
@@ -299,7 +325,7 @@ impl Csr {
         rank
     }
 
-    fn render(&self, files: &[&RepoFile], task: Option<&BTreeSet<&str>>) -> String {
+    fn order(&self, files: &[&RepoFile], task: Option<&BTreeSet<&str>>) -> Vec<usize> {
         let seeds: Vec<_> = files
             .iter()
             .map(|f| task.is_none_or(|t| t.contains(f.path.as_str())))
@@ -319,7 +345,11 @@ impl Csr {
                 .total_cmp(&scores[a])
                 .then_with(|| files[a].path.cmp(&files[b].path))
         });
-        let lines = order.into_iter().flat_map(|i| {
+        order
+    }
+
+    fn render(&self, files: &[&RepoFile], task: Option<&BTreeSet<&str>>) -> String {
+        let lines = self.order(files, task).into_iter().flat_map(|i| {
             let path = files[i].path.replace('<', "‹").replace('>', "›");
             files[i]
                 .definitions
@@ -339,6 +369,31 @@ pub struct RepoMap {
 }
 
 impl RepoMap {
+    /// Preserve ranked model memory separately from clickable editor locations.
+    pub fn ui(files: &[&RepoFile], budget: u32) -> Option<String> {
+        let order = Csr::build(files)?.order(files, None);
+        let mut text = String::new();
+        for i in order {
+            let file = files[i];
+            for (name, sig) in &file.definitions {
+                let row = format!("{}:{}: {sig}", file.path, file.lines.get(name)?);
+                if crate::prompt_engine::estimate_tokens(&row) > budget {
+                    continue;
+                }
+                let old = text.len();
+                if old > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&row);
+                if crate::prompt_engine::estimate_tokens(&text) > budget {
+                    text.truncate(old);
+                    return Some(text);
+                }
+            }
+        }
+        Some(text)
+    }
+
     /// The tracked tree digest is computed over canonical path order, never
     /// over an editor buffer, personalized seeds, or opportunistic LSP results.
     pub fn build(

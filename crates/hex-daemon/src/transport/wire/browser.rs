@@ -95,13 +95,7 @@ pub(in crate::transport) struct Browser {
     view: Mutex<std::collections::HashMap<SessionId, (SafeU64, Owner, BrowserStatusEvent)>>,
 }
 
-pub(super) type DevSessions = Arc<Mutex<std::collections::HashMap<SessionId, DevActive>>>;
-pub(super) struct DevActive {
-    scope: WorkspaceScopeId,
-    generation: String,
-    pub(super) session: br::BrowserSession,
-    visual: p2::visual_workspace::Visual,
-}
+pub(super) type DevSessions = Arc<Mutex<std::collections::HashMap<SessionId, Active>>>;
 
 struct VerifiedDevSocket(std::net::SocketAddr);
 impl br::DevSocket for VerifiedDevSocket {
@@ -162,7 +156,17 @@ fn parse_dev_origin_port(origin: &str) -> Option<u16> {
 fn parse_dev_origins(raw: &str) -> Option<(String, Option<String>)> {
     let (scheme, rest) = raw.split_once("://")?;
     let host_port = rest.split(['/', '?', '#']).next()?;
-    let _ = parse_dev_origin_port(raw)?;
+    let port = parse_dev_origin_port(raw)?;
+    let host = host_port.rsplit_once(':')?.0;
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        || !matches!(scheme, "http" | "https")
+        || host_port != format!("{host}:{port}")
+        || raw.len() > 4096
+        || raw.contains(['@', '\\', '#'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
     let origin = format!("{scheme}://{host_port}");
     let ws = match scheme {
         "http" => Some(format!("ws://{host_port}")),
@@ -317,6 +321,7 @@ impl Drop for Verifying {
 
 #[derive(Default)]
 struct Slot {
+    root: Option<std::path::PathBuf>,
     verification: Option<std::thread::JoinHandle<Option<br::BrowserDriver>>>,
     driver: Option<br::BrowserDriver>,
     active: Option<Active>,
@@ -343,6 +348,23 @@ impl Slot {
             Cleanup::Confirmed
         }
     }
+    fn driver(&mut self, controls: &[u16]) -> Result<br::BrowserDriver> {
+        self.finish_verification();
+        if let Some(driver) = self.driver.as_mut() {
+            match driver.refresh() {
+                Ok(()) => return Ok(driver.clone().with_control_ports(controls)),
+                Err(B::Unverified) => self.driver = None,
+                Err(e) => return Err(map(e)),
+            }
+        }
+        if let Some(root) = &self.root {
+            self.driver = br::BrowserDriver::discover(crate::upgrade::data_root(root), root);
+        }
+        self.driver
+            .clone()
+            .map(|d| d.with_control_ports(controls))
+            .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))
+    }
     fn finish_verification(&mut self) {
         if let Some(worker) = self.verification.take() {
             // Failed verification or a failed worker disables only browsing.
@@ -355,16 +377,18 @@ impl Drop for Slot {
         self.finish_verification();
     }
 }
-struct Active {
+pub(super) struct Active {
     owner: Owner,
     id: SessionId,
     engine: br::BrowserSession,
     viewport: BrowserViewport,
-    latest: Option<(br::Snapshot, BrowserFrameSummary)>,
+    visual: p2::visual_workspace::Visual,
+    human_origin: Option<String>,
 }
 impl Active {
     fn frame(&self, id: &FrameId) -> Result<br::FrameId> {
-        self.latest
+        self.visual
+            .latest
             .as_ref()
             .filter(|(_, v)| v.frame_id == *id)
             .map(|(shot, _)| shot.id)
@@ -374,12 +398,12 @@ impl Active {
     // delayed wire ID fails frame() first, and Busy is transient.
     fn observed(&mut self, error: B) -> Error {
         if matches!(error, B::StaleFrame) {
-            self.latest = None;
+            self.visual.latest = None;
         }
         map(error)
     }
     fn summary(&self) -> Option<BrowserFrameSummary> {
-        self.latest.as_ref().map(|(_, f)| f.clone())
+        self.visual.latest.as_ref().map(|(_, f)| f.clone())
     }
 }
 impl Browser {
@@ -387,30 +411,22 @@ impl Browser {
     // browser. Only the operation holds the exclusive slot. Launcher death,
     // explicit close, revocation and shutdown release the process.
     pub(in crate::transport) fn prepare(&self, root: &std::path::Path) -> Result<()> {
-        let app = crate::upgrade::data_root(root).join("Google Chrome for Testing.app");
-        // Installation is optional. Keep the launch gate (or its absence)
-        // for this entire daemon epoch, including after a failed cleanup.
-        // Resolve the installation once, before publishing the endpoint.
-        // A large pinned bundle can exceed the desktop bootstrap budget.
-        // Start verification now, independently of any future RPC, without
-        // holding up authentication, SQLite, or other service channels.
-        if let Ok(app) = app.canonicalize() {
-            let root = root.to_owned();
-            self.launch
-                .state
-                .lock()
-                .map_err(|_| Error::Stopped)?
-                .verifying = true;
-            let guard = Verifying(self.launch.clone());
-            self.slot.lock().map_err(|_| Error::Stopped)?.verification =
-                std::thread::Builder::new()
-                    .name("browser-verify".into())
-                    .spawn(move || {
-                        let _guard = guard;
-                        br::BrowserDriver::verify(&app, &root).ok()
-                    })
-                    .ok();
-        }
+        let root = root.canonicalize()?;
+        self.launch
+            .state
+            .lock()
+            .map_err(|_| Error::Stopped)?
+            .verifying = true;
+        let guard = Verifying(self.launch.clone());
+        let mut slot = self.slot.lock().map_err(|_| Error::Stopped)?;
+        slot.root = Some(root.clone());
+        slot.verification = std::thread::Builder::new()
+            .name("browser-verify".into())
+            .spawn(move || {
+                let _guard = guard;
+                br::BrowserDriver::discover(crate::upgrade::data_root(&root), &root)
+            })
+            .ok();
         Ok(())
     }
     fn publish(
@@ -517,37 +533,50 @@ impl Browser {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(session_id));
-        if let Some(mut entry) = removed {
-            let _ = entry.session.close();
+        if let Some(entry) = removed {
+            self.retire_dev(entry);
         }
     }
+    fn retire_dev(&self, mut entry: Active) -> Cleanup {
+        let _ = self.publish(&entry.owner, State::Closing, None, None, None);
+        let cleanup = if entry.engine.close().is_ok() {
+            Cleanup::Confirmed
+        } else {
+            Cleanup::Unknown
+        };
+        let _ = self.publish_cleanup(&entry.owner, cleanup);
+        cleanup
+    }
     pub(super) fn revoke_dev_workspace(&self, id: &WorkspaceScopeId, generation: &str) {
-        let to_close: Vec<DevActive> = self
+        let to_close: Vec<Active> = self
             .dev_sessions
             .lock()
             .ok()
             .map(|mut map| {
                 let keys: Vec<SessionId> = map
                     .iter()
-                    .filter(|(_, v)| &v.scope == id && v.generation == generation)
+                    .filter(|(_, v)| {
+                        v.owner.scope.as_ref() == Some(id)
+                            && v.owner.generation.as_deref() == Some(generation)
+                    })
                     .map(|(k, _)| k.clone())
                     .collect();
                 keys.into_iter().filter_map(|k| map.remove(&k)).collect()
             })
             .unwrap_or_default();
-        for mut entry in to_close {
-            let _ = entry.session.close();
+        for entry in to_close {
+            self.retire_dev(entry);
         }
     }
     pub(super) fn revoke_all_dev_sessions(&self) {
-        let to_close: Vec<DevActive> = self
+        let to_close: Vec<Active> = self
             .dev_sessions
             .lock()
             .ok()
             .map(|mut map| map.drain().map(|(_, v)| v).collect())
             .unwrap_or_default();
-        for mut entry in to_close {
-            let _ = entry.session.close();
+        for entry in to_close {
+            self.retire_dev(entry);
         }
     }
     pub(super) fn revoke(&self, id: &WorkspaceScopeId, generation: &str) -> Result<()> {
@@ -592,6 +621,7 @@ impl Kernel {
         let app = self.gate.application(s)?;
         self.store.db.call(move |db| {
             let session = SessionSummary::get(db, &id)?;
+            require(!session.archived)?;
             workspace::check(db, &session)?;
             let scope = session.workspace.scope_id().cloned();
             let generation = scope
@@ -722,7 +752,15 @@ impl Kernel {
         let mut state = launch.state.lock().map_err(|_| Error::Stopped)?;
         require(!state.stopping && state.opening.is_none())?;
         let mut shared = browser.command_slot()?;
-        require(shared.active.is_none() && !shared.quarantined)?;
+        require(
+            shared.active.is_none()
+                && !shared.quarantined
+                && browser
+                    .dev_sessions
+                    .lock()
+                    .map_err(|_| Error::Stopped)?
+                    .is_empty(),
+        )?;
         check_viewport(requested)?;
         let (mut resize, delivery) =
             self.store
@@ -752,12 +790,8 @@ impl Kernel {
         drop(state);
         let opened = (|| {
             ready?;
-            slot.finish_verification();
+            let driver = slot.driver(&self.host.dev_browser_control_ports)?;
             require(self.browser_owner(s, &id)? == owner)?;
-            let driver = slot
-                .driver
-                .as_ref()
-                .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
             // Verification and authorization can race a Close. Claim the
             // launch only after both, even if token delivery is blocked.
             launch
@@ -775,7 +809,8 @@ impl Kernel {
                 id: id.clone(),
                 engine,
                 viewport: requested,
-                latest: None,
+                visual: Default::default(),
+                human_origin: None,
             });
             launch
                 .state
@@ -837,31 +872,6 @@ impl Kernel {
         let id = target(&c).ok_or(Error::Invalid)?.clone();
         let browser = &self.resources.browser;
         let owner = self.browser_owner(s, &id)?;
-        if matches!(
-            c,
-            C::CaptureBrowserFrame { .. }
-                | C::PickBrowserElement { .. }
-                | C::PreviewBrowserCssEdits { .. }
-                | C::RevertBrowserCssEdits { .. }
-                | C::SubmitVisualAnnotationBundle { .. }
-        ) {
-            let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
-            if let Some(dev) = sessions.get_mut(&id) {
-                require(
-                    owner.scope.as_ref() == Some(&dev.scope)
-                        && owner.generation.as_ref() == Some(&dev.generation),
-                )?;
-                dev.session.check_ready(&core(&id)?).map_err(map)?;
-                let key =
-                    self.store
-                        .claim_browser_request(self.epoch, &id, request, "dispatching")?;
-                let result = dev.visual.command(&mut dev.session, &self.store, c);
-                self.store.record_browser_write(key, &result)?;
-                drop(sessions);
-                require(self.browser_owner(s, &id)? == owner)?;
-                return result;
-            }
-        }
         if let C::OpenBrowserSession { viewport, .. } = c {
             return self.open_browser(s, id, owner, request, viewport.unwrap_or_default());
         }
@@ -880,16 +890,21 @@ impl Kernel {
             } else {
                 let mut slot = browser.command_slot()?;
                 drop(state);
-                let a = slot
-                    .active
-                    .as_ref()
+                let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+                let a = sessions
+                    .get(&id)
+                    .or(slot.active.as_ref())
                     .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
                 if a.owner != owner {
                     return Err(Error::Denied);
                 }
                 self.store
                     .claim_browser_request(self.epoch, &id, request, "close_requested")?;
-                browser.close(&mut slot)?
+                if let Some(dev) = sessions.remove(&id) {
+                    browser.retire_dev(dev)
+                } else {
+                    browser.close(&mut slot)?
+                }
             };
             self.changes.notify();
             if cleanup != Cleanup::Confirmed {
@@ -902,10 +917,14 @@ impl Kernel {
             });
         }
         let mut slot = browser.command_slot()?;
-        let a = slot.active.as_mut().ok_or(Error::Public(
-            ErrorCode::BrowserUnavailable,
-            "Open a browser session first.",
-        ))?;
+        let mut sessions = browser.dev_sessions.lock().map_err(|_| Error::Stopped)?;
+        let a = sessions
+            .get(&id)
+            .or(slot.active.as_ref())
+            .ok_or(Error::Public(
+                ErrorCode::BrowserUnavailable,
+                "Open a browser session first.",
+            ))?;
         if a.owner != owner {
             return Err(Error::Denied);
         }
@@ -917,12 +936,48 @@ impl Kernel {
             check_viewport(*viewport)?;
         }
         a.engine.check_ready(&core(&id)?).map_err(map)?;
-        // Log only opaque request hashes. Never persist URLs, pixels, input,
-        // notes or page text. A lost reply is not a license to redispatch.
-        let key = if matches!(
-            c,
-            C::NavigateBrowser { .. } | C::DispatchBrowserInput { .. }
-        ) {
+        if let C::NavigateBrowser {
+            action: BrowserNavigationAction::Navigate { url },
+            ..
+        } = &c
+            && parse_dev_origin_port(url)
+                .is_some_and(|port| self.host.dev_browser_control_ports.contains(&port))
+        {
+            return Err(Error::Denied);
+        }
+        let mut transition = None;
+        if let C::NavigateBrowser {
+            action: BrowserNavigationAction::Navigate { url },
+            ..
+        } = &c
+            && let Some((origin, ws)) = parse_dev_origins(url)
+            && a.human_origin.as_ref() != Some(&origin)
+        {
+            let grant = self
+                .gate
+                .local_generation(s)?
+                .checked_add(1)
+                .ok_or(Error::Denied)?;
+            let port = parse_dev_origin_port(&origin).ok_or(Error::Denied)?;
+            let mut connector = self.dev_connector();
+            connector.human_grants.clear();
+            connector.human_grants.insert((id.clone(), port), grant);
+            let proxy = br::DevProxy::start(core(&id)?, connector).map_err(map)?;
+            if proxy.port() == port {
+                return Err(Error::Denied);
+            }
+            proxy.register_origin(&origin).map_err(map)?;
+            if let Some(ws) = ws {
+                proxy.register_origin(&ws).map_err(map)?;
+            }
+            transition = Some((origin, proxy, a.viewport));
+        }
+        let dev = sessions.contains_key(&id);
+        let key = if dev
+            || matches!(
+                c,
+                C::NavigateBrowser { .. } | C::DispatchBrowserInput { .. }
+            ) {
             Some(
                 self.store
                     .claim_browser_request(self.epoch, &id, request, "dispatching")?,
@@ -930,7 +985,58 @@ impl Kernel {
         } else {
             None
         };
-        let had_frame = a.latest.is_some();
+        if let Some((origin, proxy, v)) = transition {
+            // Keep the exclusive slot and replay fence across renderer replacement.
+            let switched = (|| {
+                let mut active = if dev {
+                    sessions.remove(&id)
+                } else {
+                    slot.active.take()
+                }
+                .ok_or(Error::Stale)?;
+                active.engine.close().map_err(|_| Error::OutcomeUnknown)?;
+                let driver = slot.driver(&self.host.dev_browser_control_ports)?;
+                driver
+                    .wait_for_cleanup()
+                    .map_err(|_| Error::OutcomeUnknown)?;
+                require(self.browser_owner(s, &id)? == owner)?;
+                active.engine = driver
+                    .open_dev(
+                        core(&id)?,
+                        proxy,
+                        hex_core::SecretRedactor::new(),
+                        &br::OpenCancel::default(),
+                    )
+                    .map_err(map)?;
+                if v != BrowserViewport::default() {
+                    active.engine.set_viewport(viewport(v)).map_err(map)?;
+                }
+                require(self.browser_owner(s, &id)? == owner)?;
+                active.visual = Default::default();
+                active.human_origin = Some(origin);
+                sessions.insert(id.clone(), active);
+                Ok(())
+            })();
+            if let Err(e) = switched {
+                let cleanup = slot.drain();
+                browser.publish_cleanup(&owner, cleanup)?;
+                self.changes.notify();
+                let result = Err(if cleanup == Cleanup::Confirmed {
+                    e
+                } else {
+                    Error::OutcomeUnknown
+                });
+                if let Some(key) = key {
+                    self.store.record_browser_write(key, &result)?;
+                }
+                return result;
+            }
+        }
+        let a = sessions
+            .get_mut(&id)
+            .or(slot.active.as_mut())
+            .ok_or(Error::Stale)?;
+        let had_frame = a.visual.latest.is_some();
         let result = a.apply(c, &self.store);
         // Commit the write before its optional observation. A lost write
         // receipt is unknown and drains the target. A failed screenshot
@@ -938,7 +1044,11 @@ impl Kernel {
         if let Some(key) = key
             && let Err(e) = self.store.record_browser_write(key, &result)
         {
-            browser.close(&mut slot)?;
+            if let Some(dev) = sessions.remove(&id) {
+                browser.retire_dev(dev);
+            } else {
+                browser.close(&mut slot)?;
+            }
             self.changes.notify();
             return Err(e);
         }
@@ -955,9 +1065,12 @@ impl Kernel {
         // A stream subscriber may read before the command socket sees
         // its ack. Publish only after the receipt, release before notifying.
         if matches!(result, Err(Error::OutcomeUnknown)) || !current {
-            browser.close(&mut slot)?;
-        } else if result.is_ok() || (had_frame && a.latest.is_none()) {
-            let _reads = browser.readers.lock().map_err(|_| Error::Stopped)?;
+            if let Some(dev) = sessions.remove(&id) {
+                browser.retire_dev(dev);
+            } else {
+                browser.close(&mut slot)?;
+            }
+        } else if result.is_ok() || (had_frame && a.visual.latest.is_none()) {
             browser.publish(&owner, State::Ready, a.summary(), None, reason)?;
             drop(slot);
         }
@@ -975,7 +1088,7 @@ impl Kernel {
         match active.engine.validate_frame(key) {
             Ok(()) => Ok(()),
             Err(B::StaleFrame) => {
-                active.latest = None;
+                active.visual.latest = None;
                 self.resources
                     .browser
                     .publish(&active.owner, State::Ready, None, None, None)?;
@@ -995,14 +1108,9 @@ impl Kernel {
             .map_err(|_| Error::Stopped)?
             .get_mut(&id)
         {
-            require(
-                owner.scope.as_ref() == Some(&dev.scope)
-                    && owner.generation.as_ref() == Some(&dev.generation),
-            )?;
-            let frame = dev
-                .visual
-                .current(&mut dev.session)?
-                .map(|(_, v)| v.clone());
+            require(owner == dev.owner)?;
+            let frame = dev.visual.current(&mut dev.engine)?.map(|(_, v)| v.clone());
+            require(self.browser_owner(s, &id)? == owner)?;
             return Ok(R::BrowserFrameSummary {
                 session_id: id,
                 state: State::Ready,
@@ -1060,15 +1168,13 @@ impl Kernel {
             .map_err(|_| Error::Stopped)?
             .get_mut(&id)
         {
-            require(
-                owner.scope.as_ref() == Some(&dev.scope)
-                    && owner.generation.as_ref() == Some(&dev.generation),
-            )?;
+            require(owner == dev.owner)?;
             let (shot, frame) = dev
                 .visual
-                .current(&mut dev.session)?
+                .current(&mut dev.engine)?
                 .filter(|(_, f)| f.frame_id.sequence == sequence)
                 .ok_or(Error::Stale)?;
+            require(self.browser_owner(s, &id)? == owner)?;
             return Self::chunk(shot, frame, offset, max);
         }
         let _reads = self
@@ -1100,6 +1206,7 @@ impl Kernel {
             .filter(|a| a.owner == owner)
             .ok_or_else(missing)?;
         let (shot, summary) = active
+            .visual
             .latest
             .as_ref()
             .filter(|(_, f)| f.frame_id.sequence == sequence)
@@ -1107,7 +1214,7 @@ impl Kernel {
         valid(offset.get() <= summary.png_byte_len.get())?;
         let key = shot.id;
         self.validate_snapshot(active, key)?;
-        let (shot, frame) = active.latest.as_ref().ok_or_else(missing)?;
+        let (shot, frame) = active.visual.latest.as_ref().ok_or_else(missing)?;
         require(self.browser_owner(s, &id)? == owner)?;
         Self::chunk(shot, frame, offset, max)
     }
@@ -1155,13 +1262,20 @@ impl Kernel {
             .slot
             .try_lock()
             .map_err(|_| Error::Stale)?;
-        let a = slot
-            .active
-            .as_ref()
+        let sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        let a = sessions
+            .get(&id)
+            .or(slot.active.as_ref())
             .filter(|a| a.owner == owner)
             .ok_or(Error::Denied)?;
         a.engine.check_ready(&core(&id)?).map_err(map)?;
         let d = a.engine.diagnostics().map_err(map)?;
+        require(self.browser_owner(s, &id)? == owner)?;
         let n = limit.unwrap_or(128).min(128) as usize;
         let trust = ContentTrust::UntrustedWebContent;
         let mut console = vec![];
@@ -1222,36 +1336,8 @@ impl Kernel {
         })
     }
 
-    pub(super) fn dev_browser_open(&self, session_id: &SessionId, url: &str) -> Result<()> {
-        let (scope, generation) = self.dev_session_binding(session_id)?;
-        let (origin, ws_origin) = parse_dev_origins(url).ok_or(Error::Denied)?;
-        let stale = {
-            let mut sessions = self
-                .resources
-                .browser
-                .dev_sessions
-                .lock()
-                .map_err(|_| Error::Stopped)?;
-            let mismatch = sessions
-                .get(session_id)
-                .is_some_and(|e| e.scope != scope || e.generation != generation);
-            if mismatch {
-                sessions.remove(session_id)
-            } else {
-                if let Some(entry) = sessions.get_mut(session_id) {
-                    entry.session.register_dev_origin(&origin).map_err(map)?;
-                    if let Some(ref ws) = ws_origin {
-                        let _ = entry.session.register_dev_origin(ws);
-                    }
-                    return entry.session.navigate_dev(url).map_err(map);
-                }
-                None
-            }
-        };
-        if let Some(mut old) = stale {
-            let _ = old.session.close();
-        }
-        let connector = DaemonDevConnector {
+    fn dev_connector(&self) -> DaemonDevConnector {
+        DaemonDevConnector {
             proc_host: Arc::clone(crate::pty::proc_host::ManagedProcHost::global()),
             control_ports: self
                 .host
@@ -1265,7 +1351,45 @@ impl Kernel {
                 .iter()
                 .map(|(s, p, g)| ((s.clone(), *p), *g))
                 .collect(),
+        }
+    }
+
+    pub(super) fn dev_browser_open(&self, session_id: &SessionId, url: &str) -> Result<()> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let (origin, ws_origin) = parse_dev_origins(url).ok_or(Error::Denied)?;
+        let stale = {
+            let mut sessions = self
+                .resources
+                .browser
+                .dev_sessions
+                .lock()
+                .map_err(|_| Error::Stopped)?;
+            require(
+                sessions
+                    .get(session_id)
+                    .is_none_or(|a| a.human_origin.is_none()),
+            )?;
+            let mismatch = sessions.get(session_id).is_some_and(|e| {
+                e.owner.scope.as_ref() != Some(&scope)
+                    || e.owner.generation.as_ref() != Some(&generation)
+            });
+            if mismatch {
+                sessions.remove(session_id)
+            } else {
+                if let Some(entry) = sessions.get_mut(session_id) {
+                    entry.engine.register_dev_origin(&origin).map_err(map)?;
+                    if let Some(ref ws) = ws_origin {
+                        let _ = entry.engine.register_dev_origin(ws);
+                    }
+                    return entry.engine.navigate_dev(url).map_err(map);
+                }
+                None
+            }
         };
+        if let Some(mut old) = stale {
+            let _ = old.engine.close();
+        }
+        let connector = self.dev_connector();
         let core_sid = core(session_id)?;
         let proxy = br::DevProxy::start(core_sid, connector).map_err(map)?;
         proxy.register_origin(&origin).map_err(map)?;
@@ -1290,10 +1414,8 @@ impl Kernel {
                     .slot
                     .lock()
                     .map_err(|_| Error::Stopped)?;
-                slot.finish_verification();
-                slot.driver
-                    .clone()
-                    .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?
+                require(!slot.quarantined && slot.active.is_none())?;
+                slot.driver(&self.host.dev_browser_control_ports)?
             };
             driver
                 .open_dev(
@@ -1311,18 +1433,58 @@ impl Kernel {
             .dev_sessions
             .lock()
             .map_err(|_| Error::Stopped)?;
-        if let Some(mut replaced) = sessions.insert(
+        require(
+            !sessions.contains_key(session_id)
+                && self.dev_session_binding(session_id)? == (scope.clone(), generation.clone()),
+        )?;
+        sessions.insert(
             session_id.clone(),
-            DevActive {
+            Active {
                 visual: Default::default(),
-                scope,
-                generation,
-                session,
+                owner: Owner {
+                    app: self
+                        .gate
+                        .application(self.resources.principal.get().ok_or(Error::Denied)?)?,
+                    session: Some(session_id.clone()),
+                    scope: Some(scope),
+                    generation: Some(generation),
+                },
+                id: session_id.clone(),
+                viewport: BrowserViewport::default(),
+                engine: session,
+                human_origin: None,
             },
-        ) {
-            let _ = replaced.session.close();
-        }
+        );
         Ok(())
+    }
+
+    // A local gesture must never authorize an ADE tool to drive the same tab.
+    fn tool_sessions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<std::sync::MutexGuard<'_, std::collections::HashMap<SessionId, Active>>> {
+        let (scope, generation) = self.dev_session_binding(session_id)?;
+        let mut sessions = self
+            .resources
+            .browser
+            .dev_sessions
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        require(
+            sessions
+                .get(session_id)
+                .is_none_or(|a| a.human_origin.is_none()),
+        )?;
+        if sessions.get(session_id).is_some_and(|e| {
+            e.owner.scope.as_ref() != Some(&scope)
+                || e.owner.generation.as_ref() != Some(&generation)
+        }) {
+            if let Some(mut old) = sessions.remove(session_id) {
+                let _ = old.engine.close();
+            }
+            return Err(Error::Denied);
+        }
+        Ok(sessions)
     }
 
     pub(super) fn dev_browser_navigate(
@@ -1331,22 +1493,7 @@ impl Kernel {
         action: &str,
         url: Option<&str>,
     ) -> Result<()> {
-        let (scope, generation) = self.dev_session_binding(session_id)?;
-        let mut sessions = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?;
-        if sessions
-            .get(session_id)
-            .is_some_and(|e| e.scope != scope || e.generation != generation)
-        {
-            if let Some(mut old) = sessions.remove(session_id) {
-                let _ = old.session.close();
-            }
-            return Err(Error::Denied);
-        }
+        let mut sessions = self.tool_sessions(session_id)?;
         let entry = sessions
             .get_mut(session_id)
             .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
@@ -1354,15 +1501,15 @@ impl Kernel {
             "goto" => {
                 let target = url.ok_or(Error::Invalid)?;
                 let (origin, ws_origin) = parse_dev_origins(target).ok_or(Error::Denied)?;
-                entry.session.register_dev_origin(&origin).map_err(map)?;
+                entry.engine.register_dev_origin(&origin).map_err(map)?;
                 if let Some(ref ws) = ws_origin {
-                    let _ = entry.session.register_dev_origin(ws);
+                    let _ = entry.engine.register_dev_origin(ws);
                 }
-                entry.session.navigate_dev(target).map_err(map)
+                entry.engine.navigate_dev(target).map_err(map)
             }
-            "back" => entry.session.go_back().map_err(map),
-            "forward" => entry.session.go_forward().map_err(map),
-            "reload" => entry.session.reload().map_err(map),
+            "back" => entry.engine.go_back().map_err(map),
+            "forward" => entry.engine.go_forward().map_err(map),
+            "reload" => entry.engine.reload().map_err(map),
             _ => Err(Error::Invalid),
         }
     }
@@ -1371,26 +1518,11 @@ impl Kernel {
         &self,
         session_id: &SessionId,
     ) -> Result<turns::live::tools::browser_tools::BrowserSnapshotSummary> {
-        let (scope, generation) = self.dev_session_binding(session_id)?;
-        let mut sessions = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?;
-        if sessions
-            .get(session_id)
-            .is_some_and(|e| e.scope != scope || e.generation != generation)
-        {
-            if let Some(mut old) = sessions.remove(session_id) {
-                let _ = old.session.close();
-            }
-            return Err(Error::Denied);
-        }
+        let mut sessions = self.tool_sessions(session_id)?;
         let entry = sessions
             .get_mut(session_id)
             .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
-        let snap = entry.session.dom_snapshot().map_err(map)?;
+        let snap = entry.engine.dom_snapshot().map_err(map)?;
         let dom_summary = snap.to_json_string().map_err(map)?;
         let element_refs = snap.nodes.iter().map(|n| n.ref_id.clone()).collect();
         Ok(turns::live::tools::browser_tools::BrowserSnapshotSummary {
@@ -1408,45 +1540,30 @@ impl Kernel {
         element_ref: Option<&str>,
         text: Option<&str>,
     ) -> Result<turns::live::tools::browser_tools::BrowserInteractResult> {
-        let (scope, generation) = self.dev_session_binding(session_id)?;
-        let mut sessions = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?;
-        if sessions
-            .get(session_id)
-            .is_some_and(|e| e.scope != scope || e.generation != generation)
-        {
-            if let Some(mut old) = sessions.remove(session_id) {
-                let _ = old.session.close();
-            }
-            return Err(Error::Denied);
-        }
+        let mut sessions = self.tool_sessions(session_id)?;
         let entry = sessions
             .get_mut(session_id)
             .ok_or(Error::Rpc(ErrorCode::BrowserUnavailable))?;
         let draft_annotation = match action {
             "click" => {
                 let r = element_ref.ok_or(Error::Invalid)?;
-                entry.session.click_ref(r).map_err(map)?;
+                entry.engine.click_ref(r).map_err(map)?;
                 None
             }
             "type" => {
                 let r = element_ref.ok_or(Error::Invalid)?;
                 let t = text.ok_or(Error::Invalid)?;
-                entry.session.type_ref(r, t).map_err(map)?;
+                entry.engine.type_ref(r, t).map_err(map)?;
                 None
             }
             "scroll" => {
                 let (dx, dy) = parse_scroll_delta(text)?;
-                entry.session.scroll_by(dx, dy).map_err(map)?;
+                entry.engine.scroll_by(dx, dy).map_err(map)?;
                 None
             }
             "annotate_draft" => {
                 if let Some(r) = element_ref {
-                    entry.session.validate_ref(r).map_err(map)?;
+                    entry.engine.validate_ref(r).map_err(map)?;
                 }
                 Some(text.unwrap_or_default().to_owned())
             }
@@ -1463,27 +1580,12 @@ impl Kernel {
         &self,
         session_id: &SessionId,
     ) -> Result<Option<serde_json::Value>> {
-        let (scope, generation) = self.dev_session_binding(session_id)?;
-        let mut sessions = self
-            .resources
-            .browser
-            .dev_sessions
-            .lock()
-            .map_err(|_| Error::Stopped)?;
-        if sessions
-            .get(session_id)
-            .is_some_and(|e| e.scope != scope || e.generation != generation)
-        {
-            if let Some(mut old) = sessions.remove(session_id) {
-                let _ = old.session.close();
-            }
-            return Err(Error::Denied);
-        }
+        let sessions = self.tool_sessions(session_id)?;
         let Some(entry) = sessions.get(session_id) else {
             return Ok(None);
         };
-        entry.session.check_ready(&core(session_id)?).map_err(map)?;
-        let d = entry.session.diagnostics().map_err(map)?;
+        entry.engine.check_ready(&core(session_id)?).map_err(map)?;
+        let d = entry.engine.diagnostics().map_err(map)?;
         let trust = ContentTrust::UntrustedWebContent;
         let console = d
             .console
@@ -1579,10 +1681,14 @@ pub(super) fn summary(
 impl Active {
     fn capture(&mut self, store: &Store) -> Result<BrowserFrameSummary> {
         let session_id = self.id.clone();
-        self.latest = None;
-        let shot = self.engine.capture().map_err(map)?;
-        let frame = summary(store, session_id, &shot)?;
-        self.latest = Some((shot, frame.clone()));
+        let A::BrowserFrameCaptured { frame } = self.visual.command(
+            &mut self.engine,
+            store,
+            C::CaptureBrowserFrame { session_id },
+        )?
+        else {
+            return Err(Error::Invalid);
+        };
         Ok(frame)
     }
 
@@ -1603,16 +1709,20 @@ impl Active {
                     }
                 }
                 .map_err(|error| self.observed(error))?;
-                self.latest = None;
+                self.visual = Default::default();
                 Ok(A::BrowserNavigated {
                     session_id,
                     viewport: self.viewport,
                     outcome_unknown: false,
                 })
             }
-            C::CaptureBrowserFrame { .. } => Ok(A::BrowserFrameCaptured {
-                frame: self.capture(store)?,
-            }),
+            C::CaptureBrowserFrame { .. }
+            | C::PickBrowserElement { .. }
+            | C::PreviewBrowserCssEdits { .. }
+            | C::RevertBrowserCssEdits { .. }
+            | C::SubmitVisualAnnotationBundle { .. } => {
+                self.visual.command(&mut self.engine, store, c)
+            }
             C::AnnotateBrowserElement {
                 frame_id,
                 point: p,
@@ -1686,7 +1796,7 @@ impl Active {
                     }
                 }
                 .map_err(|error| self.observed(error))?;
-                self.latest = None;
+                self.visual.latest = None;
                 Ok(A::BrowserInputDispatched {
                     session_id,
                     frame_id: id,
@@ -1709,10 +1819,13 @@ pub(super) fn incremental(
         return Ok(None);
     };
     let sessions = dev.lock().map_err(|_| Error::Stopped)?;
-    let Some(entry) = sessions.get(sid).filter(|v| v.scope == *scope) else {
+    let Some(entry) = sessions
+        .get(sid)
+        .filter(|v| v.owner.scope.as_ref() == Some(scope))
+    else {
         return Ok(None);
     };
-    entry.session.export_since(seq).map(Some).map_err(map)
+    entry.engine.export_since(seq).map(Some).map_err(map)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! Per-session `127.0.0.1:0` HTTP/1.1 + WS forward proxy (`INV-ADE-16, 17`).
-//! Routes every hop via `DevEgress::dispatch`; no `3xx` auto-follow; instant revoke teardown.
+//! Dev and public traffic use separate hop gates. Redirects require a new checked hop.
 
 use crate::egress::{DevConnector, DevEgress, DevGrant, DevHop, DevSocket};
 use crate::{BrowserError as Error, Result};
@@ -7,7 +7,7 @@ use hex_core::SessionId;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown::Both, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown::Both, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -61,6 +61,9 @@ impl<C: DevConnector + Send + 'static> DevConnector for Conn<C> {
 }
 
 trait HopGate: Send + Sync {
+    fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream> {
+        self.open_hop(DevHop::Navigation, &format!("https://{host}:{port}"))
+    }
     fn register(&self, o: &str) -> Result<()>;
     fn allows(&self, o: &str) -> bool;
     fn open_hop(&self, hop: DevHop, raw: &str) -> Result<TcpStream>;
@@ -70,6 +73,10 @@ impl<C: DevConnector + Send + 'static> HopGate for Mutex<GateState<C>>
 where
     C::Socket: Send + 'static,
 {
+    fn tunnel(&self, host: &str, port: u16) -> Result<TcpStream> {
+        let open = |sch| self.open_hop(DevHop::Navigation, &format!("{sch}://{host}:{port}"));
+        open("http").or_else(|_| open("https"))
+    }
     fn register(&self, o: &str) -> Result<()> {
         let mut g = self.lock().map_err(|_| Error::Denied)?;
         if !g.3.contains(o) {
@@ -102,6 +109,103 @@ where
     }
 }
 
+pub(super) fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !v.is_private()
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_documentation()
+                && !matches!(
+                    (a, b, c),
+                    (0 | 224..=255, _, _)
+                        | (100, 64..=127, _)
+                        | (192, 0, 0)
+                        | (192, 88, 99)
+                        | (198, 18..=19, _)
+                        | (168, 63, 129)
+                )
+        }
+        IpAddr::V6(v) => {
+            let [a, b, ..] = v.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && !matches!(
+                    (a, b),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
+pub(super) fn public_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.');
+            name.contains('.')
+                && ![".localhost", ".local", ".internal", ".home.arpa"]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        Some(url::Host::Ipv4(ip)) => public_ip(ip.into()),
+        Some(url::Host::Ipv6(ip)) => public_ip(ip.into()),
+        None => false,
+    }
+}
+
+pub(super) fn checked_peer(answers: &[SocketAddr]) -> Result<SocketAddr> {
+    answers
+        .first()
+        .copied()
+        .filter(|_| answers.iter().all(|a| public_ip(a.ip())))
+        .ok_or(Error::Denied)
+}
+
+struct PublicGate {
+    controls: HashSet<u16>,
+    revoked: AtomicBool,
+}
+impl HopGate for PublicGate {
+    fn register(&self, _: &str) -> Result<()> {
+        Err(Error::Denied)
+    }
+    fn allows(&self, _: &str) -> bool {
+        false
+    }
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+    fn open_hop(&self, _: DevHop, raw: &str) -> Result<TcpStream> {
+        let u = Url::parse(raw).map_err(|_| Error::Denied)?;
+        let port = u.port_or_known_default().ok_or(Error::Denied)?;
+        if !matches!(u.scheme(), "http" | "https" | "ws" | "wss")
+            || !public_host(&u)
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || port == 0
+            || self.controls.contains(&port)
+            || self.revoked.load(Ordering::Acquire)
+        {
+            return Err(Error::Denied);
+        }
+        let host = u.host_str().ok_or(Error::Denied)?.trim_matches(['[', ']']);
+        let peers: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| Error::Denied)?
+            .collect();
+        let address = checked_peer(&peers)?;
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
+            .map_err(|_| Error::Disconnected)?;
+        if stream.peer_addr().ok() != Some(address) || self.revoked.load(Ordering::Acquire) {
+            return Err(Error::Denied);
+        }
+        Ok(stream)
+    }
+}
+
 struct Shared(AtomicBool, Box<dyn HopGate>, Mutex<Vec<TcpStream>>);
 fn track(st: &Shared, s: &TcpStream) -> bool {
     if let Ok(mut v) = st.2.lock()
@@ -125,12 +229,21 @@ impl DevProxy {
     where
         C::Socket: Send + 'static,
     {
-        let ln = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Disconnected)?;
-        let port = ln.local_addr().map_err(|_| Error::Disconnected)?.port();
-        ln.set_nonblocking(true).map_err(|_| Error::Disconnected)?;
         let slot: Slot = Arc::new(Mutex::new(None));
         let eg = DevEgress::new(sid, Conn(connector, Arc::clone(&slot)));
         let gate = Box::new(Mutex::new((sid, eg, slot, HashSet::new())));
+        Self::listen(gate)
+    }
+    pub(super) fn public(controls: &[u16]) -> Result<Self> {
+        Self::listen(Box::new(PublicGate {
+            controls: controls.iter().copied().collect(),
+            revoked: AtomicBool::new(false),
+        }))
+    }
+    fn listen(gate: Box<dyn HopGate>) -> Result<Self> {
+        let ln = TcpListener::bind("127.0.0.1:0").map_err(|_| Error::Disconnected)?;
+        let port = ln.local_addr().map_err(|_| Error::Disconnected)?.port();
+        ln.set_nonblocking(true).map_err(|_| Error::Disconnected)?;
         let shared = Arc::new(Shared(AtomicBool::new(false), gate, Mutex::new(Vec::new())));
         let st = Arc::clone(&shared);
         let accept = Mutex::new(Some(thread::spawn(move || accept_loop(ln, st))));
@@ -265,10 +378,7 @@ fn serve(cli: &mut TcpStream, st: &Shared) -> std::result::Result<(), &'static [
         if h.is_empty() || tgt.contains(['/', '?', '#', '@', '\\']) {
             return Err(H400);
         }
-        let open = |sch| {
-            st.1.open_hop(DevHop::Navigation, &format!("{sch}://{h}:{port}"))
-        };
-        let up = open("http").or_else(|_| open("https")).map_err(|_| H403)?;
+        let up = st.1.tunnel(h, port).map_err(|_| H403)?;
         if track(st, &up) && cli.write_all(H200).is_ok() {
             relay(cli, up);
         }

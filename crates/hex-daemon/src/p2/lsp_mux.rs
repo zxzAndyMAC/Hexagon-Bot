@@ -1,9 +1,10 @@
 pub use super::rpc_codec::read_frame;
-use super::{directory, repomap_service::SymbolRow, rpc_codec::Rpc, shield};
-use crate::{
-    Error, Result,
-    search::{check_path_allowed, fs_walk},
+use super::{
+    directory,
+    repomap_service::{IndexPolicy, SymbolRow},
+    rpc_codec::Rpc,
 };
+use crate::{Error, Result, search::fs_walk};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +46,7 @@ impl LspLanguageId {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Query {
     Hover,
     Definition,
@@ -53,7 +55,19 @@ pub enum Query {
     DocumentSymbols,
 }
 
-fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
+fn document_language(language: LspLanguageId, rel: &str) -> &'static str {
+    if language == LspLanguageId::TypeScript {
+        match rel.rsplit('.').next() {
+            Some("js" | "mjs" | "cjs") => return "javascript",
+            Some("jsx") => return "javascriptreact",
+            Some("tsx") => return "typescriptreact",
+            _ => {}
+        }
+    }
+    language.names().0
+}
+
+fn command(root: &Path, language: LspLanguageId) -> Result<Option<(Command, std::fs::Metadata)>> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or(Error::Denied)?;
@@ -61,6 +75,9 @@ fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
         home.join(".cargo/bin"),
         home.join("go/bin"),
         home.join(".volta/bin"),
+        home.join(".local/bin"),
+        home.join(".bun/bin"),
+        home.join("Library/pnpm"),
         "/opt/homebrew/bin".into(),
         "/usr/local/bin".into(),
         "/usr/bin".into(),
@@ -76,7 +93,21 @@ fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
         .filter(|p| {
             p.is_absolute()
                 && p.canonicalize().is_ok_and(|d| {
-                    !d.starts_with(root) && !d.components().any(|c| c.as_os_str() == "node_modules")
+                    d == *p
+                        && !d.starts_with(root)
+                        && d.ancestors()
+                            .take_while(|a| *a != home.parent().unwrap_or(&home))
+                            .all(|a| {
+                                a.symlink_metadata().is_ok_and(|m| {
+                                    let forbidden =
+                                        if a.starts_with(&home) { 0o022 } else { 0o002 };
+                                    m.is_dir()
+                                        && m.mode() & forbidden == 0
+                                        && (m.uid() == 0
+                                            || m.uid() == nix::unistd::geteuid().as_raw())
+                                })
+                            })
+                        && !d.components().any(|c| c.as_os_str() == "node_modules")
                 })
         })
         .collect();
@@ -85,7 +116,10 @@ fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
             let Some(bin) = fs_walk::verify_trusted_rg_binary(&dir.join(name), Some(root)) else {
                 continue;
             };
-            if bin.metadata()?.mode() & 0o022 != 0
+            let m = bin.symlink_metadata()?;
+            if m.mode() & 0o022 != 0
+                || !m.is_file()
+                || bin.components().any(|v| v.as_os_str() == ".bin")
                 || !bin.starts_with(dir.canonicalize()?) && !bin.starts_with("/opt/homebrew/Cellar")
             {
                 continue;
@@ -98,8 +132,7 @@ fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
             } else {
                 bin
             };
-            let mut cmd = Command::new("/usr/bin/nice");
-            cmd.args(["-n", "15"]).arg(bin);
+            let mut cmd = Command::new(&bin);
             if matches!(language, LspLanguageId::TypeScript | LspLanguageId::Python) {
                 cmd.arg("--stdio");
             }
@@ -113,13 +146,13 @@ fn command(root: &Path, language: LspLanguageId) -> Result<Command> {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
-            return Ok(cmd);
+            return Ok(Some((cmd, m)));
         }
     }
-    Err(Error::Denied)
+    Ok(None)
 }
 
-fn uri(path: &Path) -> Result<String> {
+pub(crate) fn uri(path: &Path) -> Result<String> {
     use std::fmt::Write;
     let mut out = "file://".to_owned();
     for b in path.to_str().ok_or(Error::Invalid)?.bytes() {
@@ -141,8 +174,17 @@ struct Server {
     pending: Option<SymbolRow>,
 }
 impl Server {
-    fn start(root: &Path, identity: (u64, u64), language: LspLanguageId) -> Result<Self> {
-        let mut rpc = Rpc::launch(&mut command(root, language)?)?;
+    fn start(
+        root: &Path,
+        identity: (u64, u64),
+        language: LspLanguageId,
+        (mut cmd, verified): (Command, std::fs::Metadata),
+    ) -> Result<Self> {
+        let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
+        if stamp(&verified) != stamp(&std::fs::metadata(cmd.get_program())?) {
+            return Err(Error::Stale);
+        }
+        let mut rpc = Rpc::launch(&mut cmd)?;
         let end = Instant::now() + Duration::from_secs(15);
         let reply = rpc.request("initialize", json!({"processId":std::process::id(),"rootUri":uri(root)?,
             "capabilities":{"textDocument":{"diagnostic":{"dynamicRegistration":false,"relatedDocumentSupport":false}}},
@@ -309,8 +351,7 @@ impl LspMuxHost {
     ) -> Result<Option<Value>> {
         let root = root.canonicalize()?;
         let fd = directory(&root)?;
-        if !check_path_allowed(&shield(&fd)?, rel, false)
-            || !fs_walk::verify_regular_nofollow(&fd, rel)
+        if !IndexPolicy::new(&fd)?.allows(&root, rel) || !fs_walk::verify_regular_nofollow(&fd, rel)
         {
             return Err(Error::Denied);
         }
@@ -345,15 +386,22 @@ impl LspMuxHost {
         let mut s = if let Some(i) = index {
             pool.live.remove(i)
         } else {
+            let Some(cmd) = command(&root, language)? else {
+                return if language == LspLanguageId::TypeScript {
+                    Ok(None)
+                } else {
+                    Err(Error::Denied)
+                };
+            };
             if pool.live.len() >= MAX_LIVE_LSPS {
                 pool.evict(0)?;
             }
-            Server::start(&root, identity, language)?
+            Server::start(&root, identity, language, cmd)?
         };
         self.timer(&mut pool)?;
         s.flush(&pool.db)?;
         let end = Instant::now() + Duration::from_secs(if warm_only { 2 } else { 15 });
-        s.rpc.notify("textDocument/didOpen",json!({"textDocument":{"uri":url,"languageId":language.names().0,"version":1,"text":text}}),end)?;
+        s.rpc.notify("textDocument/didOpen",json!({"textDocument":{"uri":url,"languageId":document_language(language,rel),"version":1,"text":text}}),end)?;
         let doc = json!({"uri":url});
         let mut params = json!({"textDocument":doc});
         if !warm_only {

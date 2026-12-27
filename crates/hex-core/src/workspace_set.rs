@@ -38,7 +38,7 @@ pub struct ResolvedWorkspacePath<'a, 'p> {
 
 impl<'a> WorkspaceSetSpec<'a> {
     pub fn new(primary: CheckedRoot<'a>, linked: Vec<CheckedRoot<'a>>) -> Option<Self> {
-        if linked.len() >= 8 {
+        if linked.len() > 8 {
             return None;
         }
         let mut roots: Vec<CheckedRoot<'a>> = Vec::with_capacity(1 + linked.len());

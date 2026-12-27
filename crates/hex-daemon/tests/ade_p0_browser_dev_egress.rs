@@ -557,6 +557,7 @@ impl DevCdpTransport for ProxyBackedOfflineCdp {
         }
         let params = packet["params"].clone();
         let result = match method.as_str() {
+            "Browser.setDownloadBehavior" if params == json!({"behavior":"deny"}) => json!({}),
             "Target.getTargets" => json!({
                 "targetInfos": [{"type":"page","targetId":"p1","attached":false,"url":"about:blank"}]
             }),

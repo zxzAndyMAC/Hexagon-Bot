@@ -241,11 +241,12 @@ impl DevCdpTransport for MockWebSocket {
         let p = &msg["params"];
         self.sequence += 1;
         assert_eq!(msg["id"], self.sequence);
+        assert_eq!(self.sequence == 1, method == "Browser.setDownloadBehavior");
         assert_eq!(
             msg.get("sessionId").is_some(),
-            !method.starts_with("Target.")
+            !method.starts_with("Target.") && method != "Browser.setDownloadBehavior"
         );
-        if self.sequence > 2 {
+        if self.sequence > 3 {
             assert_eq!(msg["sessionId"], "s");
         }
         let state = Arc::clone(&self.state);
@@ -254,6 +255,7 @@ impl DevCdpTransport for MockWebSocket {
         assert!(!BLOCKED.iter().any(|bad| method.starts_with(bad)));
         let mut fail = false;
         let result = match method {
+            "Browser.setDownloadBehavior" if p == &json!({"behavior":"deny"}) => json!({}),
             "Target.getTargets" => {
                 json!({"targetInfos":[{"targetId":"t","url":"about:blank","attached":false,"type":"page"}]})
             }
@@ -364,7 +366,7 @@ impl DevCdpTransport for MockWebSocket {
         } else {
             json!({"id":msg["id"],"result":result})
         };
-        if self.sequence > 2 {
+        if self.sequence > 3 {
             reply["sessionId"] = json!("s");
         }
         self.queue.push_back(frame(&reply, false)?);

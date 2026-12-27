@@ -89,18 +89,21 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                 kind,
                 content: content.into(),
                 estimated_tokens: estimate_tokens(content),
-                file_count: content.lines().filter(|l| l.contains(": ")).count() as u32,
+                file_count: content
+                    .lines()
+                    .filter_map(|l| l.split_once(':').map(|(p, _)| p))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len() as u32,
             };
-            let static_segment = segment(RepoMapSegmentKind::StaticL1, snap.map.l1());
-            let dynamic_segment = (!snap.l3_tail.is_empty())
-                .then(|| segment(RepoMapSegmentKind::DynamicL3, &snap.l3_tail));
+            let static_segment = segment(RepoMapSegmentKind::StaticL1, &snap.ui_static);
+            let dynamic_segment = (!snap.ui_dynamic.is_empty())
+                .then(|| segment(RepoMapSegmentKind::DynamicL3, &snap.ui_dynamic));
             return Ok(R::RepoMapSnapshot {
                 snapshot: RepoMapSnapshot {
                     workspace_scope_id,
+                    tracked_tree_digest: (!snap.head.is_empty())
+                        .then(|| Sha256Hex::new(snap.map.tracked_tree_digest.to_hex())),
                     head_oid: snap.head,
-                    tracked_tree_digest: Some(Sha256Hex::new(
-                        snap.map.tracked_tree_digest.to_hex(),
-                    )),
                     total_estimated_tokens: static_segment.estimated_tokens
                         + dynamic_segment.as_ref().map_or(0, |v| v.estimated_tokens),
                     static_segment,
@@ -157,19 +160,27 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         _ => return Err(Error::Invalid),
     };
     let root = k.directory(&scope)?;
-    let (_, lang) = repo::language(&rel).ok_or(Error::Invalid)?;
+    let (syntax, lang) = repo::language(&rel).ok_or(Error::Invalid)?;
     let hover = matches!(kind, lsp::Query::Hover);
-    let v = mux(&k.store)?
-        .query(
-            &root,
-            scope.as_str(),
-            lang,
-            &rel,
-            (position.line, position.character),
-            kind,
-        )?
-        .unwrap_or_default();
+    let answer = mux(&k.store)?.query(
+        &root,
+        scope.as_str(),
+        lang,
+        &rel,
+        (position.line, position.character),
+        kind,
+    )?;
+    let v = match answer {
+        Some(v) => v,
+        None if lang == lsp::LspLanguageId::TypeScript => lexical(&root, &rel, position, kind)?,
+        None => return Err(Error::Denied),
+    };
     require(k.directory(&scope)? == root)?;
+    let fd = crate::scm::open_dir_nofollow(&root)?;
+    let mut policy = repo::IndexPolicy::new(&fd)?;
+    require(
+        policy.allows(&root, &rel) && crate::search::fs_walk::verify_regular_nofollow(&fd, &rel),
+    )?;
     let red = k.store.p2.redactor()?;
     if hover {
         let items = &v["contents"];
@@ -189,12 +200,14 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
                 position,
                 contents_markdown: (!text.is_empty()).then_some(text),
                 range: serde_json::from_value(v["range"].clone()).ok(),
-                language_id: Some(language(lang)),
+                language_id: Some(if syntax == hex_core::RepoLanguage::JavaScript {
+                    LspLanguageId::JavaScript
+                } else {
+                    language(lang)
+                }),
             },
         });
     }
-    let fd = crate::scm::open_dir_nofollow(&root)?;
-    let shield = engines::shield(&fd)?;
     let mut locations = vec![];
     let mut bytes = 0;
     let mut truncated = false;
@@ -205,7 +218,7 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         let Some(path) = lsp::local_path(uri, &root) else {
             continue;
         };
-        if !crate::search::check_path_allowed(&shield, &path, false)
+        if !policy.allows(&root, &path)
             || !crate::search::fs_walk::verify_regular_nofollow(&fd, &path)
             || red.inspect(&path).is_err()
         {
@@ -232,6 +245,109 @@ pub(super) fn query(k: &Kernel, s: &Session, q: Q) -> Result<R> {
         locations,
         truncated,
     })
+}
+
+// L0 uses the same lexer as RepoMap. A missing server is distinct from a
+// denied query, a broken server, and a real server returning no matches.
+fn lexical(
+    root: &Path,
+    rel: &str,
+    pos: LspPosition,
+    kind: lsp::Query,
+) -> Result<serde_json::Value> {
+    use crate::search::fs_walk;
+    use hex_core::RepoFile;
+    use serde_json::json;
+    let fd = crate::scm::open_dir_nofollow(root)?;
+    let mut policy = repo::IndexPolicy::new(&fd)?;
+    require(policy.allows(root, rel) && fs_walk::verify_regular_nofollow(&fd, rel))?;
+    let path = root.join(rel);
+    let parent = crate::scm::open_dir_nofollow(path.parent().ok_or(Error::Denied)?)?;
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .ok_or(Error::Denied)?;
+    let text =
+        fs_walk::read_regular_utf8_nofollow(&parent, name, 256 * 1024).ok_or(Error::Denied)?;
+    let range = |word: &str, line, character| LspRange {
+        start: LspPosition { line, character },
+        end: LspPosition {
+            line,
+            character: character + word.encode_utf16().count() as u32,
+        },
+    };
+    let mut target = None;
+    RepoFile::scan_identifiers(
+        rel,
+        repo::language(rel).ok_or(Error::Invalid)?.0,
+        &text,
+        &policy.shield,
+        |w, l, c, _| {
+            let r = range(w, l, c);
+            if l == pos.line && (c..r.end.character).contains(&pos.character) {
+                target = Some((w.to_owned(), r));
+            }
+        },
+    )
+    .ok_or(Error::Denied)?;
+    let Some((symbol, selection)) = target else {
+        return Ok(serde_json::Value::Null);
+    };
+    let shield = engines::shield(&fd)?;
+    let mut hits = vec![];
+    let mut definitions = vec![];
+    let mut remaining = 16usize * 1024 * 1024;
+    let stopped = fs_walk::walk_nofollow_files(&fd, &shield, 64, |dir, name, other| {
+        let Some((lang, lsp::LspLanguageId::TypeScript)) = repo::language(other) else {
+            return true;
+        };
+        if !policy.allows(root, other) {
+            return true;
+        }
+        let Some(source) = fs_walk::read_regular_utf8_nofollow(dir, name, 256 * 1024) else {
+            return true;
+        };
+        let Some(left) = remaining.checked_sub(source.len()) else {
+            return false;
+        };
+        remaining = left;
+        if !source.contains(&symbol) {
+            return true;
+        }
+        let Ok(uri) = lsp::uri(&root.join(other)) else {
+            return true;
+        };
+        let file = RepoFile::scan_identifiers(other, lang, &source, &shield, |w, l, c, def| {
+            if w != symbol || hits.len() > MAX_LSP_LOCATIONS {
+                return;
+            }
+            if match kind {
+                lsp::Query::Definition => def,
+                lsp::Query::References => true,
+                lsp::Query::ReferencesOnly => !def,
+                _ => false,
+            } {
+                hits.push(json!({"uri":uri,"range":range(w,l,c)}));
+            }
+        });
+        if matches!(kind, lsp::Query::Hover)
+            && let Some(sig) = file.as_ref().and_then(|f| f.definitions().get(&symbol))
+        {
+            definitions.push((other.to_owned(), sig.clone()));
+        }
+        true
+    });
+    require(!stopped)?;
+    if matches!(kind, lsp::Query::Hover) {
+        let mut current = repo::IndexPolicy::new(&fd)?;
+        let mut contents = Vec::new();
+        for (file, sig) in definitions {
+            require(current.allows(root, &file) && fs_walk::verify_regular_nofollow(&fd, &file))?;
+            contents.push(sig);
+        }
+        return Ok(json!({"contents":contents,"range":selection}));
+    }
+    Ok(serde_json::Value::Array(hits))
 }
 
 #[derive(Default)]

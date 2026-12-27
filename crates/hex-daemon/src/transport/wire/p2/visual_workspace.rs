@@ -55,7 +55,7 @@ pub(super) fn update_set(k: &Kernel, c: C) -> Result<A> {
             linked_roots,
         } => {
             clean_display_label(&display_name, 128)?;
-            valid(linked_roots.len() < 8)?;
+            valid(linked_roots.len() <= MAX_LINKED_WORKSPACE_ROOTS)?;
             let primary = k.directory(&primary_scope_id)?;
             let roots = linked_roots
                 .into_iter()
@@ -97,7 +97,7 @@ pub(super) fn update_set(k: &Kernel, c: C) -> Result<A> {
 
 #[derive(Default)]
 pub(in crate::transport::wire) struct Visual {
-    latest: Option<(br::Snapshot, BrowserFrameSummary)>,
+    pub(in crate::transport::wire) latest: Option<(br::Snapshot, BrowserFrameSummary)>,
     frames: Vec<(h::ContentDigest, br::FrameId)>,
     picks: Vec<(PickedElement, Option<br::StyleTarget>)>,
     draft: Option<br::VisualDraft>,
