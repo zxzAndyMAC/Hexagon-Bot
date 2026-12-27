@@ -103,6 +103,17 @@ pub(super) fn load_idle_root(
     Ok((root, sh))
 }
 pub(super) fn open_dir_nofollow(r: &files::Root, sh: &PrivacyShield, rel: &str) -> Result<File> {
+    walk_dir_nofollow(r, sh, rel, files::check_shield)
+}
+fn open_ide_dir_nofollow(r: &files::Root, sh: &PrivacyShield, rel: &str) -> Result<File> {
+    walk_dir_nofollow(r, sh, rel, files::check_ide_path)
+}
+fn walk_dir_nofollow(
+    r: &files::Root,
+    sh: &PrivacyShield,
+    rel: &str,
+    check: fn(&PrivacyShield, &str, bool) -> Result<()>,
+) -> Result<File> {
     allow(!matches!(sh.state(), HexignoreState::Error { .. }))?;
     let mut dir = r.dir(None)?;
     if rel.is_empty() {
@@ -114,14 +125,14 @@ pub(super) fn open_dir_nofollow(r: &files::Root, sh: &PrivacyShield, rel: &str) 
             acc.push('/');
         }
         acc.push_str(seg);
-        files::check_shield(sh, &acc, true)?;
+        check(sh, &acc, true)?;
         dir = File::from(openat(&dir, seg, o_dir_nf(), Mode::empty()).map_err(map_stat_err)?);
     }
     Ok(dir)
 }
 fn open_parent<'a>(r: &files::Root, sh: &PrivacyShield, rel: &'a str) -> Result<(File, &'a str)> {
     let (p, leaf) = split_parent(rel);
-    Ok((open_dir_nofollow(r, sh, p)?, leaf))
+    Ok((open_ide_dir_nofollow(r, sh, p)?, leaf))
 }
 fn stat_checked<'a>(
     r: &files::Root,
@@ -135,7 +146,29 @@ fn stat_checked<'a>(
     let (sym, dir) = (k == SFlag::S_IFLNK, k == SFlag::S_IFDIR);
     let reg = k == SFlag::S_IFREG;
     allow(sym || dir || (reg && (!one_link || st.st_nlink == 1)))?;
-    files::check_shield(sh, rel, dir)?;
+    files::check_ide_path(sh, rel, dir)?;
+    if hex_core::privacy_shield::is_safe_workspace_skill_path(rel, dir) {
+        // Never move or trash the metadata containers, links, or unvetted siblings.
+        if dir {
+            allow(rel.starts_with(".hexagon/skills/"))?;
+            let child = open_subdir(&parent, leaf)?;
+            let opened = fstat(&child).map_err(map_stat_err)?;
+            allow((opened.st_dev, opened.st_ino) == (st.st_dev, st.st_ino))?;
+            for item in open_dir_rd(&child)?.iter() {
+                let name = item.map_err(|_| Error::Denied)?.file_name().to_owned();
+                if matches!(name.as_bytes(), b"." | b"..") {
+                    continue;
+                }
+                allow(name.as_bytes() == b"SKILL.md")?;
+                files::check_ide_path(sh, &format!("{rel}/SKILL.md"), false)?;
+                let file = fstatat(&child, "SKILL.md", AtFlags::AT_SYMLINK_NOFOLLOW)
+                    .map_err(map_stat_err)?;
+                allow(file_kind(&file) == SFlag::S_IFREG && file.st_nlink == 1)?;
+            }
+        } else {
+            allow(reg && st.st_nlink == 1)?;
+        }
+    }
     Ok((parent, leaf, st, dir, sym))
 }
 pub(super) fn call_locked<T: Send + 'static>(
@@ -224,7 +257,7 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             reject_protected_tree_path(&rel)?;
             let (is_dir, p) = (kind == WorkspaceEntryKind::Directory, rel.clone());
             with_locked(k, s, session_id, scope_id.clone(), move |root, sh| {
-                files::check_shield(sh, &p, is_dir)?;
+                files::check_ide_path(sh, &p, is_dir)?;
                 let (parent, leaf) = open_parent(root, sh, &p)?;
                 let me = |e| match e {
                     Errno::EEXIST => Error::Stale,
@@ -270,7 +303,15 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
 }
 fn rename_locked(r: &files::Root, sh: &PrivacyShield, from: &str, to: &str) -> Result<()> {
     let (fp, fl, st, dir, sym) = stat_checked(r, sh, from, false)?;
-    files::check_shield(sh, to, dir)?;
+    files::check_ide_path(sh, to, dir)?;
+    if hex_core::privacy_shield::is_safe_workspace_skill_path(to, dir) {
+        if dir {
+            allow(from.starts_with(".hexagon/skills/") && to.starts_with(".hexagon/skills/"))?;
+            files::check_ide_path(sh, &format!("{to}/SKILL.md"), false)?;
+        } else {
+            allow(!sym && st.st_nlink == 1)?;
+        }
+    }
     let (tp, tl) = open_parent(r, sh, to)?;
     let (fm, tm) = (fp.metadata()?, tp.metadata()?);
     let same = (fm.dev(), fm.ino()) == (tm.dev(), tm.ino());

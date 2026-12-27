@@ -11,6 +11,7 @@ mod d83_desktop_cure;
 mod df1_desktop_cure;
 mod offline_sample;
 mod scope;
+mod v42_browser_repomap;
 mod w34a;
 mod w34b;
 mod w35;
@@ -1443,6 +1444,8 @@ async fn exchange(
         Test::Ok(())
     });
     server?;
+    // Drain Lease::park's first watch read on the current-thread queue before a test queues a writer.
+    tokio::spawn(async {}).await?;
     Ok(reply)
 }
 

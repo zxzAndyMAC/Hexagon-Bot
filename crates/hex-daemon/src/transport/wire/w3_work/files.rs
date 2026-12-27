@@ -28,8 +28,22 @@ pub fn sha_bytes(bytes: &[u8]) -> String {
 pub fn check_shield(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
     decision(shield.evaluate(path, is_dir))
 }
-fn check_ide_path(shield: &hex_core::PrivacyShield, path: &str, is_dir: bool) -> Result<()> {
-    decision(shield.evaluate_skill_readable(path, is_dir))
+pub(super) fn check_ide_path(
+    shield: &hex_core::PrivacyShield,
+    path: &str,
+    is_dir: bool,
+) -> Result<()> {
+    decision(shield.evaluate_skill_readable(path, is_dir))?;
+    // The desktop also excludes generated directories and credential-like names.
+    if let Some(rest) = path.strip_prefix(".hexagon/skills/") {
+        let name = rest.strip_suffix("/SKILL.md").unwrap_or(rest);
+        valid(!matches!(
+            name.to_ascii_lowercase().as_str(),
+            "node_modules" | "target" | "__pycache__"
+        ))?;
+        clean_service_name(name, 64)?;
+    }
+    Ok(())
 }
 fn decision(verdict: hex_core::PrivacyDecision) -> Result<()> {
     match verdict {

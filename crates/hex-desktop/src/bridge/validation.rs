@@ -145,8 +145,39 @@ fn valid_safe_rel_path(path: &str) -> bool {
         && path.split('/').all(crate::files::safe)
 }
 
+// Mirror hex_core::privacy_shield only for human workspace operations.
+fn is_safe_workspace_skill_path(path: &str, is_dir: bool) -> bool {
+    if is_dir && matches!(path, ".hexagon" | ".hexagon/skills") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(".hexagon/skills/") else {
+        return false;
+    };
+    let name = if is_dir {
+        rest
+    } else if let Some(name) = rest.strip_suffix("/SKILL.md") {
+        name
+    } else {
+        return false;
+    };
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+        && crate::files::safe(name)
+}
+
+fn valid_safe_ide_rel_path(path: &str, is_dir: bool) -> bool {
+    valid_safe_rel_path(path) || is_safe_workspace_skill_path(path, is_dir)
+}
+
+// Metadata containers are traversable and creatable, never movable as a whole.
+fn movable_ide_entry(path: &str, is_dir: bool) -> bool {
+    !matches!(path, ".hexagon" | ".hexagon/skills") && valid_safe_ide_rel_path(path, is_dir)
+}
+
 fn valid_diff_annotation(annotation: &hex_protocol::DiffAnnotationRef) -> bool {
-    valid_safe_rel_path(&annotation.rel_path)
+    valid_safe_ide_rel_path(&annotation.rel_path, false)
         && annotation
             .hunk_id
             .as_deref()
@@ -913,7 +944,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             expected_sha256,
         } => (crate::approval::v7(session_id.as_str())
             && valid_bounded_id(workspace_scope_id.as_str())
-            && valid_safe_rel_path(rel_path)
+            && valid_safe_ide_rel_path(rel_path, false)
             && total_bytes.get() <= hex_protocol::MAX_CHUNKED_FILE_BYTES
             && expected_sha256
                 .as_ref()
@@ -1104,7 +1135,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         } => (valid_bounded_id(workspace_scope_id.as_str())
             && !rel_paths.is_empty()
             && rel_paths.len() <= hex_protocol::MAX_GIT_BATCH_PATHS
-            && rel_paths.iter().all(|p| valid_safe_rel_path(p)))
+            && rel_paths.iter().all(|p| valid_safe_ide_rel_path(p, false)))
         .then_some(())
         .ok_or_else(invalid),
         C::ApplyGitHunkIndex {
@@ -1114,7 +1145,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             expected_file_sha256,
             ..
         } => (valid_bounded_id(workspace_scope_id.as_str())
-            && valid_safe_rel_path(rel_path)
+            && valid_safe_ide_rel_path(rel_path, false)
             && !hunk_patch.trim().is_empty()
             && hunk_patch.len() <= hex_protocol::MAX_V38_RESPONSE_PAYLOAD_BYTES
             && crate::pair::sha256_hex(expected_file_sha256.as_str()))
@@ -1128,7 +1159,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
         } => (valid_bounded_id(workspace_scope_id.as_str())
             && !rel_paths.is_empty()
             && rel_paths.len() <= hex_protocol::MAX_GIT_BATCH_PATHS
-            && rel_paths.iter().all(|p| valid_safe_rel_path(p))
+            && rel_paths.iter().all(|p| valid_safe_ide_rel_path(p, false))
             && host_approval_receipt_id
                 .as_ref()
                 .is_none_or(|r| valid_bounded_id(r.as_str())))
@@ -1219,10 +1250,13 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             session_id,
             scope_id,
             rel_path,
-            ..
+            kind,
         } => (crate::approval::v7(session_id.as_str())
             && valid_bounded_id(scope_id.as_str())
-            && valid_safe_rel_path(rel_path))
+            && valid_safe_ide_rel_path(
+                rel_path,
+                *kind == hex_protocol::WorkspaceEntryKind::Directory,
+            ))
         .then_some(())
         .ok_or_else(invalid),
         C::RenameWorkspaceEntry {
@@ -1232,8 +1266,13 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             to_rel_path,
         } => (crate::approval::v7(session_id.as_str())
             && valid_bounded_id(scope_id.as_str())
-            && valid_safe_rel_path(from_rel_path)
-            && valid_safe_rel_path(to_rel_path)
+            && [false, true].into_iter().any(|dir| {
+                movable_ide_entry(from_rel_path, dir)
+                    && movable_ide_entry(to_rel_path, dir)
+                    && (!dir
+                        || !to_rel_path.starts_with(".hexagon/skills/")
+                        || from_rel_path.starts_with(".hexagon/skills/"))
+            })
             && from_rel_path != to_rel_path)
             .then_some(())
             .ok_or_else(invalid),
@@ -1612,10 +1651,13 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             bundle,
             human_confirmed,
         } => {
-            let max_ref = hex_protocol::MAX_MULTI_SELECTED_ELEMENTS;
-            let elem_ok = (1..=usize::from(max_ref)).contains(&bundle.elements.len())
+            let count = bundle.elements.len();
+            let valid_ref = |i: u8| (1..=count).contains(&usize::from(i));
+            let elem_ok = count <= usize::from(hex_protocol::MAX_MULTI_SELECTED_ELEMENTS)
+                && (count > 0 || bundle.brush.is_some())
                 && bundle.elements.iter().all(|e| {
                     e.document_epoch == bundle.document_epoch
+                        && e.frame_id.document_epoch == bundle.document_epoch
                         && &e.frame_id.session_id == session_id
                         && e.trust == hex_protocol::ContentTrust::UntrustedWebContent
                         && e.requires_human_confirmation
@@ -1627,9 +1669,12 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                     && p.requires_human_confirmation
                     && p.entries.len() <= hex_protocol::MAX_CSS_MUTATIONS_PER_REQUEST
                     && p.entries.iter().all(|e| {
-                        (1..=max_ref).contains(&e.ref_index)
+                        valid_ref(e.ref_index)
+                            && bundle.elements[usize::from(e.ref_index) - 1].css_selector
+                                == e.selector
                             && valid_css_property(&e.property)
-                            && valid_css_value(&e.before)
+                            // An absent declaration has no previous value in CDP.
+                            && (e.before.is_empty() || valid_css_value(&e.before))
                             && valid_css_value(&e.after)
                     })
             });
@@ -1639,17 +1684,32 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                     && crate::pair::sha256_hex(b.screenshot_ref.as_str())
                     && !b.strokes.is_empty()
                     && b.strokes.len() <= hex_protocol::MAX_BRUSH_STROKES
+                    && b.strokes.iter().map(|s| s.points.len()).sum::<usize>() <= 8192
                     && b.strokes.iter().all(|s| {
-                        !s.points.is_empty()
+                        let shape = match &s.kind {
+                            hex_protocol::BrushStrokeKind::Freehand => !s.points.is_empty(),
+                            hex_protocol::BrushStrokeKind::Arrow
+                            | hex_protocol::BrushStrokeKind::Rectangle => s.points.len() == 2,
+                            hex_protocol::BrushStrokeKind::Text { label } => {
+                                s.points.len() == 1
+                                    && !label.trim().is_empty()
+                                    && crate::workspace::source_safe_text(label, 1024)
+                            }
+                        };
+                        shape
                             && s.points.len() <= hex_protocol::MAX_BRUSH_POINTS_PER_STROKE
                             && s.points.iter().all(|pt| {
                                 pt.x_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
                                     && pt.y_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
                             })
-                            && !s.anchored_element_indices.is_empty()
+                            && s.anchored_element_indices.is_empty() == (count == 0)
+                            && s.anchored_element_indices.len() <= count
                             && s.anchored_element_indices
                                 .iter()
-                                .all(|&i| (1..=max_ref).contains(&i))
+                                .enumerate()
+                                .all(|(n, &i)| {
+                                    valid_ref(i) && !s.anchored_element_indices[..n].contains(&i)
+                                })
                     })
             });
             let trace_ok = bundle.cursor_trace.as_ref().is_none_or(|t| {
@@ -1661,7 +1721,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                         s.t_ms < hex_protocol::MAX_CURSOR_TRACE_DURATION_MS
                             && s.x_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
                             && s.y_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
-                            && s.target_ref_idx.is_none_or(|i| (1..=max_ref).contains(&i))
+                            && s.target_ref_idx.is_none_or(valid_ref)
                     })
                     && (hex_protocol::MIN_SEMANTIC_KEYFRAMES
                         ..=hex_protocol::MAX_SEMANTIC_KEYFRAMES)
@@ -2028,7 +2088,7 @@ impl Lane {
                 } => {
                     if !crate::approval::v7(session_id.as_str())
                         || !valid_bounded_id(workspace_scope_id.as_str())
-                        || !valid_safe_rel_path(rel_path)
+                        || !valid_safe_ide_rel_path(rel_path, false)
                         || offset_bytes.get() > hex_protocol::MAX_CHUNKED_FILE_BYTES
                         || !(1..=hex_protocol::MAX_FILE_CHUNK_BYTES).contains(max_bytes)
                     {
@@ -2073,7 +2133,7 @@ impl Lane {
                     ..
                 } => {
                     if !valid_bounded_id(workspace_scope_id.as_str())
-                        || !valid_safe_rel_path(rel_path)
+                        || !valid_safe_ide_rel_path(rel_path, false)
                     {
                         return Err(invalid());
                     }
@@ -2163,7 +2223,8 @@ impl Lane {
                 } => {
                     if !crate::approval::v7(session_id.as_str())
                         || !valid_bounded_id(scope_id.as_str())
-                        || !valid_safe_rel_path(rel_path)
+                        || !(movable_ide_entry(rel_path, false)
+                            || movable_ide_entry(rel_path, true))
                     {
                         return Err(invalid());
                     }
@@ -2262,7 +2323,9 @@ impl Lane {
                             .as_ref()
                             .is_none_or(|s| crate::approval::v7(s.as_str()))
                         || mentioned_paths.len() > hex_protocol::MAX_REPO_MAP_MENTIONED_PATHS
-                        || !mentioned_paths.iter().all(|p| valid_safe_rel_path(p))
+                        || !mentioned_paths
+                            .iter()
+                            .all(|p| valid_safe_ide_rel_path(p, false))
                     {
                         return Err(invalid());
                     }
