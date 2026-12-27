@@ -983,6 +983,7 @@ fn inv10_manual_return_handles_probe_invalid_utf8_and_is_idempotent() -> Test {
         };
         assert_eq!(released.state, CliInteropLeaseState::StructuredActive);
         assert_eq!(summary.lease_id, lease.lease_id);
+        assert!(!summary.auth_changed && !summary.auth_or_config_only);
         assert!(summary.timeline_entry_seq.is_some() && summary.synced_through_seq.is_some());
         if let Some(old) = previous.replace(summary.clone()) {
             assert_eq!(old, summary)
@@ -1103,6 +1104,24 @@ esac
             else {
                 return Err("report".into());
             };
+            let R::SecretProviderStatus { providers } = query(c, Q::GetSecretProviderStatus)?
+            else {
+                return Err("providers".into());
+            };
+            let keychain = providers
+                .iter()
+                .find(|p| p.provider == SecretProviderKind::Keychain)
+                .ok_or("keychain")?;
+            assert_eq!(
+                report
+                    .checks
+                    .iter()
+                    .find(|i| i.domain == DoctorDomain::KeychainAndSecrets)
+                    .ok_or("check")?
+                    .severity
+                    == DoctorSeverity::Ok,
+                keychain.available
+            );
             assert_eq!(
                 report
                     .checks
@@ -1504,7 +1523,6 @@ fn inv01_direct_and_mention_only_never_get_coordination_tools() -> Test {
 }
 
 fn stage_asset(c: &mut Client, session_id: &SessionId, image_kind: bool) -> Test<AttachmentToken> {
-    use hex_daemon::transport::Reply;
     let image = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEUlEQVR4nGP4z8AAQTD6PwMAPtUF+6guL00AAAAASUVORK5CYII=";
     let bytes = [
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 3, 0, 0, 0, 2, 8, 2,
@@ -1514,6 +1532,22 @@ fn stage_asset(c: &mut Client, session_id: &SessionId, image_kind: bool) -> Test
     ];
     let doc = [b'd'; 204];
     let bytes = if image_kind { &bytes[..] } else { &doc[..] };
+    let encoded = if image_kind {
+        image.to_owned()
+    } else {
+        "ZGRk".repeat(68)
+    };
+    upload(c, session_id, image_kind, bytes, &encoded)
+}
+
+fn upload(
+    c: &mut Client,
+    session_id: &SessionId,
+    image_kind: bool,
+    bytes: &[u8],
+    encoded: &str,
+) -> Test<AttachmentToken> {
+    use hex_daemon::transport::Reply;
     let Reply::MediaStarted { upload_id } = c.request(&Request::BeginMedia {
         purpose: AttachmentPurpose::ComposerAttachment,
         session_id: Some(session_id.clone()),
@@ -1535,19 +1569,16 @@ fn stage_asset(c: &mut Client, session_id: &SessionId, image_kind: bool) -> Test
     else {
         return Err("BeginMedia failed".into());
     };
-    let encoded = if image_kind {
-        image.to_owned()
-    } else {
-        "ZGRk".repeat(68)
-    };
-    let Reply::MediaProgress { .. } = c.request(&Request::AppendMedia {
-        upload_id,
-        offset: SafeU64::ZERO,
-        data_base64: encoded,
-    })?
-    else {
-        return Err("AppendMedia failed".into());
-    };
+    for (i, chunk) in encoded.as_bytes().chunks(16 * 1024).enumerate() {
+        let Reply::MediaProgress { .. } = c.request(&Request::AppendMedia {
+            upload_id,
+            offset: SafeU64::new((i * 12 * 1024) as u64)?,
+            data_base64: std::str::from_utf8(chunk)?.into(),
+        })?
+        else {
+            return Err("AppendMedia failed".into());
+        };
+    }
     let Reply::MediaStaged {
         attachment_token, ..
     } = c.request(&Request::FinishMedia { upload_id })?
@@ -1595,13 +1626,25 @@ for line in sys.stdin:
     v=json.loads(line)
     method=v.get("method")
     if method=="initialize":send(id=v["id"],result=dict(userAgent="fixture"))
-    elif method=="thread/start":send(id=v["id"],result=dict(thread=dict(id="bound")))
+    elif method=="thread/start":
+        p=v["params"]
+        writable=p["sandbox"]=="workspace-write"
+        config=p.get("config",{})
+        policy=dict(type="readOnly",networkAccess=False)
+        if writable:
+            sw=config["sandbox_workspace_write"]
+            assert sw["network_access"] is False
+            policy.update(type="workspaceWrite",excludeTmpdirEnvVar=sw["exclude_tmpdir_env_var"],excludeSlashTmp=sw["exclude_slash_tmp"],writableRoots=[os.getcwd().replace("/private/tmp/","/tmp/")])
+        send(id=v["id"],result=dict(thread=dict(id="bound"),sandbox=policy,approvalPolicy=p["approvalPolicy"],cwd=os.getcwd()))
     elif method=="turn/start":
         p=v["params"]
         assert "additionalContext" not in p
         text=p["input"][0]["text"]
         assert '<untrusted_context label="attached_file:SKILL.md">' in text and 'd'*204 in text
-        img,=[pathlib.Path(i["path"]) for i in p["input"] if i["type"]=="localImage"]
+        assert 'q'*174 in text
+        imgs=[pathlib.Path(i["path"]) for i in p["input"] if i["type"]=="localImage"]
+        assert len(imgs)==4
+        img=imgs[0]
         assert stat.S_IMODE(img.parent.stat().st_mode)==0o500 and stat.S_IMODE(img.lstat().st_mode)==0o400
         assert img.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
         (pathlib.Path.home()/"received").write_text(str(img.parent))
@@ -1672,7 +1715,28 @@ for line in sys.stdin:
             return Err("session".into());
         };
         let sid = session.session_id;
-        let tokens = vec![stage_asset(c, &sid, true)?, stage_asset(c, &sid, false)?];
+        let mut tokens = vec![stage_asset(c, &sid, true)?, stage_asset(c, &sid, false)?];
+        let stage = |c: &mut Client, bytes: &[u8], image| {
+            upload(
+                c,
+                &sid,
+                image,
+                bytes,
+                &hex_agent::live::speech_http::base64_encode(bytes),
+            )
+        };
+        tokens.push(stage(c, &[b'q'; 174], false)?);
+        for side in [101, 245, 674] {
+            let out=Command::new("/usr/bin/python3").args(["-IBc",r#"import random,struct,sys,zlib
+s=int(sys.argv[1])
+def u(i): return struct.pack('>I',i)
+def chunk(t,b): return u(len(b))+t+b+u(zlib.crc32(t+b))
+r=random.Random(43)
+raw=b''.join(b'\x00'+r.getrandbits(24*s).to_bytes(3*s,'big') for _ in range(s))
+sys.stdout.buffer.write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',u(s)*2+bytes([8,2,0,0,0]))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b''))"#,&side.to_string()]).output()?;
+            assert!(out.status.success());
+            tokens.push(stage(c, &out.stdout, true)?);
+        }
         command(
             c,
             C::SendMessage {
@@ -1709,4 +1773,90 @@ for line in sys.stdin:
         assert!(!path.exists());
         Ok(())
     })
+}
+
+#[test]
+fn v43_heavy_chat_idle_ten_seconds_with_read_heartbeats() -> Test {
+    let mut team = Team::configured(true)?;
+    let repo = team.tmp.path().join("repo");
+    fs::write(repo.join("tracked.txt"), "new\n".repeat(1024))?;
+    let pid = team.daemon.child.id().to_string();
+    let observe = || -> Test<(usize, String, usize)> {
+        let raw = Command::new("/bin/ps")
+            .args(["-o", "rss=,time=,ni=", "-p", &pid])
+            .output()?;
+        let data = String::from_utf8(raw.stdout)?;
+        let mut fields = data.split_whitespace();
+        let rss = fields.next().ok_or("rss")?.parse()?;
+        let children = Command::new("/usr/bin/pgrep").args(["-P", &pid]).output()?;
+        assert!(matches!(children.status.code(), Some(0 | 1)));
+        Ok((
+            rss,
+            data.trim().to_owned(),
+            String::from_utf8(children.stdout)?.lines().count(),
+        ))
+    };
+    for i in 0..16 {
+        let mut io = team.start()?;
+        send_sse_text(
+            &mut io,
+            &format!(
+                "Review {i}\n{}",
+                "## Evidence\n\nVerified changes and assumptions.\n".repeat(40)
+            ),
+            1200,
+        )?;
+        wait_idle(&mut team.c, &team.sid)?;
+    }
+    let load = || Q::LoadSession {
+        session_id: team.sid.clone(),
+        since_seq: None,
+        limit: Some(50),
+    };
+    let R::SessionLoaded { snapshot } = query(&mut team.c, load())? else {
+        return Err("history".into());
+    };
+    assert!(snapshot.entries.len() >= 32);
+    query(
+        &mut team.c,
+        Q::GetGitWorkingDiff {
+            workspace_scope_id: snapshot
+                .summary
+                .workspace
+                .scope_id()
+                .ok_or("scope")?
+                .clone(),
+            rel_path: "tracked.txt".into(),
+            staged: false,
+        },
+    )?;
+    let start = Instant::now();
+    let mut readings = vec![(start.elapsed(), observe()?)];
+    for second in [2, 4, 6, 7, 9, 10, 12] {
+        thread_sleep_until(start, second);
+        readings.push((start.elapsed(), observe()?));
+        if second < 9 {
+            query(&mut team.c, Q::ListBots)?;
+        }
+    }
+    if let Some(dir) = std::env::var_os("V42_PERF_DIR") {
+        let mut out = fs::File::create_new(PathBuf::from(dir).join(format!("heavy-{pid}.log")))?;
+        writeln!(
+            out,
+            "pid={pid} rounds=16 entries={} elapsed KiB raw_ps(rss,time,ni) children {readings:?}",
+            snapshot.entries.len()
+        )?;
+    }
+    assert!(readings[0].1.2 > 0);
+    for (_, (_rss, _, children)) in &readings[6..] {
+        assert_eq!(*children, 0, "{readings:?}");
+        #[cfg(not(debug_assertions))]
+        assert!(*_rss < 25600, "{readings:?}");
+    }
+    team.daemon.shutdown()
+}
+
+fn thread_sleep_until(start: Instant, second: u64) {
+    let (_tx, rx) = mpsc::channel::<()>();
+    let _ = rx.recv_timeout(Duration::from_secs(second).saturating_sub(start.elapsed()));
 }

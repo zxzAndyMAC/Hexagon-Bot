@@ -140,11 +140,6 @@ impl Actor {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        if let Some(notify) = self.0.activity.get()
-            && matches!(thread::current().name(), None | Some("live-turn"))
-        {
-            notify();
-        }
         let (tx, rx) = mpsc::sync_channel(1);
         self.0.pending_jobs.fetch_add(1, Ordering::AcqRel);
         let counter = Arc::clone(&self.0.pending_jobs);
@@ -183,10 +178,17 @@ impl Actor {
         &self,
         f: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let activity = self.0.activity.get().cloned();
         self.call(move |db| {
+            let before = db.total_changes();
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let value = f(&tx)?;
             tx.commit()?;
+            if db.total_changes() != before
+                && let Some(notify) = activity
+            {
+                notify();
+            }
             Ok(value)
         })
     }

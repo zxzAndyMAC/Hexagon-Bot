@@ -8,10 +8,10 @@ use w3_work::files::Root;
 
 const MAX_PAYLOAD: usize = 512 * 1024;
 const MAX_CMD: usize = 4096;
-const ACP_PATHS: &str = "file_path path file Path FilePath directory Directory";
-const ACP_WRITE_TEXT: &str = "content Content new_string old_string diff Target Replacement";
-const ACP_READ_KEYS: &str =
-    "filePath DirectoryPath AbsolutePath TargetFile SearchPath SearchDirectory";
+const ACP_PATHS: &str =
+    "file_path path file Path FilePath filePath directory Directory TargetFile AbsolutePath";
+const ACP_WRITE_TEXT: &str = "content Content new_string old_string diff Target Replacement CodeContent TargetContent ReplacementContent Instruction Description";
+const ACP_READ_KEYS: &str = "DirectoryPath SearchPath SearchDirectory";
 
 pub(super) fn is_exact_session_control_mcp_tool(name: &str) -> bool {
     name.strip_prefix("mcp__ade__")
@@ -73,8 +73,8 @@ impl Operation {
     pub(super) fn parse(r: &Value, root: &Root, red: &Red, dir: bool, shell: bool) -> Result<Self> {
         let ctx = ParseCtx { root, red, shell };
         if let Some(tc) = r.get("toolCall") {
-            require(obj_all(r, |k, _| {
-                matches!(k, "sessionId" | "options" | "toolCall")
+            require(obj_all(r, |k, v| {
+                matches!(k, "sessionId" | "options" | "toolCall") || (k == "_meta" && acp_meta(v))
             }))?;
             return ctx.parse_acp(tc, dir);
         }
@@ -124,6 +124,16 @@ pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
 pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
         .try_for_each(|p| validate_path(p, root, false).map(|_| ()))
+}
+fn acp_meta(v: &Value) -> bool {
+    obj_all(v, |key, value| {
+        matches!(key, "toolName" | "tool_name")
+            && value.as_str().is_some_and(|s| {
+                s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            })
+    })
 }
 fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
     v.is_null()
@@ -176,6 +186,64 @@ fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
 pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<()> {
     recheck_direct_command_inner(cmd, cwd, root).map(|_| ())
 }
+// Only literal argument positions in these grammars are data. File operands, option
+// arguments and redirects still go through the normal path checks, even for identical bytes.
+fn literal_arguments(scan: &str) -> Vec<String> {
+    use shell_lex::ShellTokenKind::{Arg, Command};
+    let mut literals = Vec::new();
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    };
+    for (_, args) in shell_lex::split_shell_commands(scan).unwrap_or_default() {
+        match args.as_slice() {
+            [(Command, cmd), (Arg, fmt), ..] if cmd == "printf" => {
+                let (label, format) = fmt
+                    .split_once('=')
+                    .map_or((None, fmt.as_str()), |(l, f)| (Some(l), f));
+                if format == r"%s\n" && label.is_none_or(word) {
+                    literals.push(fmt.clone());
+                    // expand_command_candidates also checks the suffix after '='.
+                    if label.is_some() {
+                        literals.push(format.to_owned());
+                    }
+                }
+            }
+            [
+                (Command, cmd),
+                (Arg, flag),
+                (Arg, backup),
+                (Arg, expr),
+                (Arg, file),
+            ] if cmd == "sed"
+                && flag == "-i"
+                && backup.is_empty()
+                && !file.starts_with('-')
+                && expr
+                    .strip_prefix("s/")
+                    .and_then(|e| e.strip_suffix("//g"))
+                    .is_some_and(word) =>
+            {
+                literals.push(expr.clone());
+            }
+            [(Command, cmd), (Arg, flag), (Arg, pattern), (Arg, file)]
+                if matches!(cmd.as_str(), "rg" | "grep")
+                    && flag == "-q"
+                    && !file.starts_with('-')
+                    && pattern
+                        .strip_prefix("http://")
+                        .or_else(|| pattern.strip_prefix("https://"))
+                        .is_some_and(|url| url.split(['/', '.']).all(word)) =>
+            {
+                literals.push(pattern.clone());
+            }
+            _ => {}
+        }
+    }
+    literals
+}
+
 fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<bool> {
     let base = if let Some(c) = cwd {
         check_cwd_path(c, root)?;
@@ -200,10 +268,25 @@ fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Re
     let cands = shell_risk::expand_command_candidates(scan).ok_or(Error::Denied)?;
     let (canon, sh) = root_healthy(root)?;
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
+    let mut literals = None;
     for (kind, candidate) in cands {
-        require(tools::check_shell_candidate(
-            kind, &candidate, &base, &canon, &sh,
-        ))?;
+        if tools::check_shell_candidate(kind, &candidate, &base, &canon, &sh) {
+            continue;
+        }
+        require(
+            kind == shell_lex::ShellTokenKind::Arg
+                && !tools::is_protected_workspace_metadata_path(&candidate)
+                && matches!(
+                    sh.evaluate(&candidate, false),
+                    hex_core::PrivacyDecision::Blocked(hex_core::PrivacyBlockReason::InvalidPath)
+                ),
+        )?;
+        let args = literals.get_or_insert_with(|| literal_arguments(scan));
+        let index = args
+            .iter()
+            .position(|v| v == &candidate)
+            .ok_or(Error::Denied)?;
+        args.swap_remove(index);
     }
     Ok(py)
 }
@@ -310,22 +393,18 @@ impl ParseCtx<'_> {
             _ => Err(Error::Denied),
         }
     }
-    fn scan_keys(&self, tot: &mut usize, v: &Value, keys: &str) -> Result<()> {
-        keys.split(' ')
-            .filter_map(|k| v[k].as_str())
-            .try_for_each(|s| self.body(tot, s))
-    }
-    // Every spelling and location must name the same validated endpoint.
-    // Never silently choose the first path for the approval or for the recheck.
+    // Aliases describe one endpoint. Additional files must be explicit locations,
+    // never paths discovered solely inside free-form content.
     fn acp_write_targets(
         &self,
         tc: &Value,
         locations: &[Value],
         restricted: bool,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<Vec<String>> {
         let inp = &tc["rawInput"];
         let moving = tc["kind"] == "move";
-        require(locations.len() <= if moving { 2 } else { 1 })?;
+        let batch = tc["kind"] == "edit" && !restricted && locations.len() > 1;
+        require(batch || locations.len() <= if moving { 2 } else { 1 })?;
         const FROM: &str = "path file_path file source from Path FilePath Source From";
         const TO: &str = "destination new_path to Destination NewPath To";
         let from = if moving { FROM } else { ACP_PATHS };
@@ -339,8 +418,10 @@ impl ParseCtx<'_> {
             allowed(key)
                 || (tc["kind"] == "edit"
                     && match key {
-                        "Edits" => value.is_array(),
-                        "Overwrite" | "overwrite" | "replace_all" => value.is_boolean(),
+                        "Edits" | "ReplacementChunks" => value.is_array(),
+                        "Overwrite" | "overwrite" | "replace_all" | "Append" | "EmptyFile"
+                        | "AllowMultiple" => value.is_boolean(),
+                        "StartLine" | "EndLine" | "Complexity" => value.is_u64(),
                         _ => {
                             value.is_string() && ACP_WRITE_TEXT.split_whitespace().any(|k| k == key)
                         }
@@ -367,29 +448,66 @@ impl ParseCtx<'_> {
         let src = endpoint(from, 0)?;
         let dest = moving.then(|| endpoint(TO, 1)).transpose()?;
         require(dest.as_ref() != Some(&src))?;
-        for list in [inp.get("Edits"), tc.get("content")].into_iter().flatten() {
-            for part in list.as_array().ok_or(Error::Denied)? {
-                for (key, value) in part.as_object().ok_or(Error::Denied)? {
-                    if ACP_PATHS.split_whitespace().any(|k| k == key) {
-                        let rel = self.wpath(value.as_str())?;
-                        require(rel == src || dest.as_ref() == Some(&rel))?;
-                    } else {
-                        require(value.is_null() || value.is_string())?;
-                        require(matches!(
-                            key.as_str(),
-                            "type"
-                                | "newText"
-                                | "oldText"
-                                | "Target"
-                                | "Replacement"
-                                | "old_string"
-                                | "new_string"
-                        ))?;
-                    }
+        let mut paths = vec![src];
+        if let Some(d) = dest {
+            paths.push(d);
+        }
+        if batch {
+            for loc in &locations[1..] {
+                let path = self.wpath(loc["path"].as_str())?;
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
         }
-        Ok((src, dest))
+        let mut diffs = std::collections::HashSet::new();
+        for (list, content) in [
+            (&inp["Edits"], false),
+            (&inp["ReplacementChunks"], false),
+            (&tc["content"], true),
+        ] {
+            for part in list.as_array().into_iter().flatten() {
+                if content && part["type"] == "content" {
+                    continue;
+                }
+                let mut endpoint = None;
+                for (key, value) in part.as_object().ok_or(Error::Denied)? {
+                    if let Some(text) = value.as_str() {
+                        self.body(&mut 0, text)?;
+                    }
+                    if ACP_PATHS.split_whitespace().any(|k| k == key) {
+                        let rel = self.wpath(value.as_str())?;
+                        require(
+                            paths.contains(&rel)
+                                && endpoint.as_ref().is_none_or(|prior| prior == &rel),
+                        )?;
+                        endpoint = Some(rel);
+                    } else {
+                        require(match key.as_str() {
+                            "type" => value == "diff",
+                            "StartLine" | "EndLine" => value.is_u64(),
+                            "AllowMultiple" => value.is_boolean(),
+                            "oldText" | "newText" | "Target" | "Replacement" | "old_string"
+                            | "new_string" | "TargetContent" | "ReplacementContent" => {
+                                value.is_null() || value.is_string()
+                            }
+                            "_meta" => acp_meta(value),
+                            _ => false,
+                        })?;
+                    }
+                }
+                if part["type"] == "diff"
+                    && part["newText"].is_string()
+                    && let Some(path) = endpoint
+                {
+                    diffs.insert(path);
+                }
+            }
+        }
+        if inp.is_null() || (batch && from.split_whitespace().any(|k| inp.get(k).is_some())) {
+            require(paths.iter().all(|p| diffs.contains(p)))?;
+        }
+        Ok(paths)
     }
 
     // Parse the whole target envelope before choosing direct or restricted
@@ -398,47 +516,68 @@ impl ParseCtx<'_> {
         let kind = req_str(tc, "kind")?;
         let inp = &tc["rawInput"];
         require(obj_all(tc, |k, v| match k {
-            "kind" | "toolCallId" | "title" | "status" => v.is_string(),
-            "rawInput" | "locations" | "content" => true,
+            "kind" | "toolCallId" => v.is_string(),
+            "title" | "status" => v.is_string() || v.is_null(),
+            "rawInput" | "locations" => true,
+            "content" => v.is_null() || v.is_array(),
+            "_meta" => acp_meta(v),
+            "rawOutput" => v.is_string() || acp_meta(v),
             _ => false,
         }))?;
         let locations = acp_locations(tc)?;
         let writing = matches!(kind, "edit" | "move" | "delete");
-        if !writing {
-            require(
-                tc.get("content")
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
-            )?;
+        self.body(&mut 0, &tc.to_string())?;
+        // Check the original values as well as the envelope: escaping can mask secrets.
+        let mut total = 0;
+        for text in inp
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .filter_map(Value::as_str)
+        {
+            self.body(&mut total, text)?;
+        }
+        for part in tc["content"].as_array().into_iter().flatten() {
+            if part["type"] == "content" {
+                require(obj_all(part, |k, v| {
+                    matches!(k, "type" | "content") || k == "_meta" && acp_meta(v)
+                }))?;
+                let data = &part["content"];
+                self.body(&mut total, req_str(data, "text")?)?;
+                require(
+                    data["type"] == "text"
+                        && data["text"].is_string()
+                        && obj_all(data, |k, v| {
+                            matches!(k, "type" | "text") || k == "_meta" && acp_meta(v)
+                        }),
+                )?;
+            } else {
+                require(writing && part["type"] == "diff")?;
+            }
         }
         if matches!(kind, "read" | "search") {
             return parse_acp_read(inp, locations, self.root, direct);
         }
-        require(inp.is_object())?;
+        require(
+            inp.is_object() || (inp.is_null() && direct && kind == "edit" && !locations.is_empty()),
+        )?;
         match kind {
             "edit" | "delete" if direct || kind == "edit" => {
-                let (rel, _) = self.acp_write_targets(tc, locations, !direct)?;
+                let mut paths = self.acp_write_targets(tc, locations, !direct)?;
                 if !direct {
-                    return self.restricted_file("Write", inp, rel);
+                    return self.restricted_file("Write", inp, paths.remove(0));
                 }
-                const E: &str = "Target Replacement old_string new_string";
-                let mut tot = 0;
-                self.scan_keys(&mut tot, inp, ACP_WRITE_TEXT)?;
-                for e in inp["Edits"].as_array().into_iter().flatten() {
-                    self.scan_keys(&mut tot, e, E)?;
-                }
-                for i in tc["content"].as_array().into_iter().flatten() {
-                    if i["type"] == "diff" {
-                        self.scan_keys(&mut tot, i, "newText oldText")?;
-                    }
-                }
-                let sum = format!("{kind} {rel}");
-                Ok(Operation::DirectWrite(vec![rel], sum, kind == "delete"))
+                let sum = if paths.len() == 1 {
+                    format!("{kind} {}", paths[0])
+                } else {
+                    format_batch_approval_paths(&paths)
+                };
+                Ok(Operation::DirectWrite(paths, sum, kind == "delete"))
             }
             "move" if direct => {
-                let (s, d) = self.acp_write_targets(tc, locations, false)?;
-                let d = d.ok_or(Error::Denied)?;
-                let sum = format!("move {s} -> {d}");
-                Ok(Operation::DirectWrite(vec![s, d], sum, false))
+                let paths = self.acp_write_targets(tc, locations, false)?;
+                let sum = format!("move {} -> {}", paths[0], paths[1]);
+                Ok(Operation::DirectWrite(paths, sum, false))
             }
             "execute" if direct => {
                 require(locations.is_empty())?;
@@ -447,6 +586,9 @@ impl ParseCtx<'_> {
                 require(obj_all(inp, |k, v| match k {
                     "command" | "cmd" | "CommandLine" => v == cmd,
                     "cwd" | "Cwd" => v.is_string() && v.as_str() == cwd,
+                    "WaitMsBeforeAsync" | "NotificationTimeoutSeconds" | "timeout_ms" => v.is_u64(),
+                    "SafeToAutoRun" | "IsDaemon" | "Blocking" => v.is_boolean(),
+                    "toolSummary" | "description" | "Description" => v.is_string(),
                     _ => false,
                 }))?;
                 if let Some(read) = self.git_status(cmd, cwd)? {
@@ -656,14 +798,18 @@ impl ParseCtx<'_> {
     }
 }
 fn acp_locations(tc: &Value) -> Result<&[Value]> {
-    let Some(v) = tc.get("locations") else {
+    let Some(v) = tc.get("locations").filter(|v| !v.is_null()) else {
         return Ok(&[]);
     };
     let locations = v.as_array().ok_or(Error::Denied)?;
     for loc in locations {
         require(
             loc["path"].is_string()
-                && obj_all(loc, |k, v| k == "path" || (k == "line" && v.is_u64())),
+                && obj_all(loc, |k, v| {
+                    k == "path"
+                        || (k == "line" && (v.is_u64() || v.is_null()))
+                        || k == "_meta" && acp_meta(v)
+                }),
         )?;
     }
     Ok(locations)
@@ -685,8 +831,9 @@ fn parse_acp_read(
         keys().any(|key| key == k)
             || match k {
                 "query" | "pattern" | "Query" | "Pattern" => v.is_string(),
-                "limit" | "offset" | "startLine" | "endLine" => v.is_u64(),
-                "case_sensitive" | "recursive" => v.is_boolean(),
+                "limit" | "offset" | "startLine" | "endLine" | "StartLine" | "EndLine"
+                | "ByteOffset" | "ByteCount" | "Limit" | "Offset" => v.is_u64(),
+                "case_sensitive" | "recursive" | "CaseSensitive" | "Recursive" => v.is_boolean(),
                 _ => false,
             }
     }))?;
@@ -709,9 +856,13 @@ fn parse_acp_read(
 }
 
 fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
+    validate_read_path(&workspace_alias(raw, root)?, root, dot)
+}
+
+fn workspace_alias<'a>(raw: &'a str, root: &Root) -> Result<std::borrow::Cow<'a, str>> {
     let path = Path::new(raw);
     if !path.is_absolute() || path.starts_with(root.path()) {
-        return validate_read_path(raw, root, dot);
+        return Ok(raw.into());
     }
     require(
         raw.len() <= 4096
@@ -726,7 +877,11 @@ fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<St
         if prefix.canonicalize().map_err(|_| Error::Denied)? == root.path() {
             let suffix = path.strip_prefix(&prefix).map_err(|_| Error::Denied)?;
             let mapped = root.path().join(suffix);
-            return validate_read_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
+            return Ok(mapped
+                .into_os_string()
+                .into_string()
+                .map_err(|_| Error::Denied)?
+                .into());
         }
     }
     Err(Error::Denied)
@@ -817,6 +972,8 @@ fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String
 }
 fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     require(!raw.is_empty() && !raw.chars().any(char::is_control))?;
+    let mapped = workspace_alias(raw, root)?;
+    let raw = mapped.as_ref();
     let (c, sh) = root_healthy(root)?;
     if matches!(raw, "." | "./") || Path::new(raw) == c {
         require(dot)?;
@@ -1175,6 +1332,149 @@ mod d84_tests {
                 assert!(parse(input.clone()).is_err(), "{input} direct={direct}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn v43_direct_literals_do_not_exempt_file_operands() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let red = Red::new();
+        let ctx = ParseCtx {
+            root: &root,
+            red: &red,
+            shell: true,
+        };
+        let parse = |cmd: &str| {
+            let item = json!({"command":cmd,"cwd":root.path()});
+            ctx.parse_codex("commandExecution", &item, &item)
+        };
+        for cmd in [
+            r"printf '%s\n' done > out.txt",
+            r"printf 'bytes=%s\n' 8",
+            "sed -i '' 's/foo//g' README.md",
+            "rg -q 'http://www.w3.org/2000/svg' index.html",
+        ] {
+            assert_eq!(parse(cmd)?.risk(), Risk::CommandExec, "{cmd}");
+        }
+        for cmd in [
+            r"cat '%s\n'",
+            r"printf '%s\n' ok > '%s\n'",
+            r"printf '%s\n' ok && cat '%s\n'",
+            r"printf '%s\n' ok > .hexagon/skills/a",
+            "sed -f 's/foo//g' README.md",
+            "sed -i '' 's/foo//ge' README.md",
+            "sed -i '' 's/foo//w .env' README.md",
+            "sed -i '' 's/foo//g' .git/config",
+            "rg -f 'http://example.org/a' index.html",
+            "rg -q 'http://example.org/a' .env",
+            "rg -q foo 'http://example.org/a'",
+            "rg -q 'http://example.org/a' --file 'http://example.org/a'",
+        ] {
+            assert!(parse(cmd).is_err(), "{cmd}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v43_acp_validates_all_locations_and_nested_fields() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let parse = |tc: Value| {
+            Operation::parse(
+                &json!({"toolCall":tc,"_meta":{}}),
+                &root,
+                &Red::new(),
+                true,
+                true,
+            )
+        };
+        let mut batch = json!({"kind":"edit","locations":[],"content":[],"rawInput":null});
+        for (name, raw) in [
+            ("write_file", json!({"file_path":"a.txt","content":"ok"})),
+            (
+                "write_to_file",
+                json!({"TargetFile":"a.txt","CodeContent":"ok","Append":false,"EmptyFile":false}),
+            ),
+            (
+                "replace_file_content",
+                json!({"AbsolutePath":"a.txt","TargetContent":"a","ReplacementContent":"b","StartLine":1,"EndLine":2,"AllowMultiple":false}),
+            ),
+            (
+                "multi_replace_file_content",
+                json!({"TargetFile":"a.txt","ReplacementChunks":[{"TargetContent":"a","ReplacementContent":"b"}]}),
+            ),
+        ] {
+            let input = json!({"kind":"edit","title":name,"rawInput":raw,"locations":[{"path":"a.txt","line":null}],"_meta":{"toolName":name}});
+            assert!(
+                matches!(parse(input),Ok(Operation::DirectWrite(paths,_,false)) if paths==["a.txt"])
+            );
+        }
+        let mut red = Red::new();
+        red.register_canary("fixture-marker");
+        let text = json!({"toolCall":{"kind":"edit","rawInput":{"TargetFile":"a.txt"},"content":[{"type":"content","content":{"type":"text","text":"fixture-marker"}}]}});
+        assert!(Operation::parse(&text, &root, &red, true, true).is_err());
+        for i in 0..8 {
+            let p = format!("file-{i}.txt");
+            batch["locations"]
+                .as_array_mut()
+                .ok_or(Error::Invalid)?
+                .push(json!({"path":p,"line":null}));
+            batch["content"]
+                .as_array_mut()
+                .ok_or(Error::Invalid)?
+                .push(json!({"type":"diff","path":p,"newText":"ok"}));
+        }
+        let Operation::DirectWrite(paths, summary, false) = parse(batch.clone())? else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(paths.len(), 8);
+        assert_eq!(summary, paths.join(", "));
+        let mut runner = TestRunner::new(ProptestConfig {
+            cases: 128,
+            rng_seed: RngSeed::Fixed(0x4303),
+            failure_persistence: None,
+            ..Default::default()
+        });
+        runner
+            .run(
+                &(
+                    0..8usize,
+                    any::<bool>(),
+                    prop::sample::select(vec![
+                        "../out",
+                        ".hexagon/skills/a/SKILL.md",
+                        ".git/config",
+                        "/tmp/out",
+                        ".env",
+                    ]),
+                ),
+                |(i, loc, bad)| {
+                    let mut v = batch.clone();
+                    v[if loc { "locations" } else { "content" }][i]["path"] = json!(bad);
+                    prop_assert!(parse(v).is_err());
+                    Ok(())
+                },
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let cmd = json!({"kind":"execute","rawInput":{"CommandLine":"ls -la","Cwd":".","WaitMsBeforeAsync":50,"NotificationTimeoutSeconds":1,"timeout_ms":5000,"SafeToAutoRun":true,"IsDaemon":false,"Blocking":true,"toolSummary":"list","description":"list","Description":"list"}});
+        assert!(parse(cmd.clone()).is_ok());
+        for key in [
+            "env",
+            "Env",
+            "grantRoot",
+            "additionalPermissions",
+            "Path",
+            "networkApprovalContext",
+        ] {
+            let mut v = cmd.clone();
+            v["rawInput"][key] = json!({"k":"v"});
+            assert!(parse(v).is_err());
+            let mut v = json!({"kind":"edit","rawInput":{"TargetFile":"a.txt","ReplacementChunks":[{"TargetContent":"a","ReplacementContent":"b"}]}});
+            v["rawInput"]["ReplacementChunks"][0][key] = json!("x");
+            assert!(parse(v.clone()).is_err());
+            v["rawInput"]["ReplacementChunks"][0]["type"] = json!("content");
+            assert!(parse(v).is_err());
+        }
+        assert!(parse(json!({"kind":"read","rawInput":{"AbsolutePath":"ok.txt","StartLine":1,"EndLine":3,"ByteOffset":0,"Query":"x","Pattern":"x"}})).is_ok());
         Ok(())
     }
 

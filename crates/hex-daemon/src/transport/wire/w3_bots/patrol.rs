@@ -2,6 +2,43 @@ use super::*;
 use LookAroundSuggestionStatus as Status;
 use hex_core::{LookAroundPolicy, LookAroundToolKind, QuietHours};
 
+const RULES: [&str; 7] = [
+    "检查项目规则",
+    "檢查專案規則",
+    "Review project rules",
+    "プロジェクトルールを確認",
+    "Revisar las reglas del proyecto",
+    "Revisar as regras do projeto",
+    "Vérifier les règles du projet",
+];
+const MISSING_RULES: [&str; 7] = [
+    "所选项目尚未保存规则。",
+    "所選專案尚未儲存規則。",
+    "The selected project has no saved rules.",
+    "選択したプロジェクトに保存済みのルールはありません。",
+    "El proyecto seleccionado no tiene reglas guardadas.",
+    "O projeto selecionado não tem regras salvas.",
+    "Le projet sélectionné n’a aucune règle enregistrée.",
+];
+const WORKSPACE: [&str; 7] = [
+    "检查工作区选择",
+    "檢查工作區選擇",
+    "Review workspace selection",
+    "ワークスペースの選択を確認",
+    "Revisar el espacio de trabajo",
+    "Revisar o espaço de trabalho",
+    "Vérifier l’espace de travail",
+];
+const MISSING_WORKSPACE: [&str; 7] = [
+    "这个机器人还没有默认工作区。",
+    "此機器人尚未設定預設工作區。",
+    "This bot has no default workspace.",
+    "このボットには既定のワークスペースがありません。",
+    "Este bot no tiene un espacio de trabajo predeterminado.",
+    "Este bot não tem um espaço de trabalho padrão.",
+    "Ce bot n’a pas d’espace de travail par défaut.",
+];
+
 fn quiet(config: &LookAroundConfig) -> Result<Option<QuietHours>> {
     let Some(hours) = &config.quiet_hours_utc else {
         return Ok(None);
@@ -105,22 +142,30 @@ pub(super) fn trigger_with_suggestions(
     }
     // Only local facts are inspected. The focus text never becomes an executable request.
     check_status()?;
+    let language: Option<String> = db.query_row(
+        "SELECT json_extract(body,'$.language') FROM app_settings WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let index = match language.as_deref() {
+        Some("zh-CN") => 0,
+        Some("zh-TW") => 1,
+        Some("ja") => 3,
+        Some("es") => 4,
+        Some("pt") => 5,
+        Some("fr") => 6,
+        _ => 2,
+    };
     let mut findings = vec![];
     if let Some(id) = &scope
         && projects(db, false)?
             .iter()
             .any(|p| p.workspace.scope_id() == Some(id) && p.rules_markdown.trim().is_empty())
     {
-        findings.push((
-            "Review project rules",
-            "The selected project has no saved rules.",
-        ));
+        findings.push((RULES, MISSING_RULES));
     }
     if scope.is_none() && bot.default_workspace_id.is_none() {
-        findings.push((
-            "Review workspace selection",
-            "This bot has no default workspace.",
-        ));
+        findings.push((WORKSPACE, MISSING_WORKSPACE));
     }
     let pending = list(db, Some(&bot_id), false)?;
     let mut created = Vec::new();
@@ -130,7 +175,7 @@ pub(super) fn trigger_with_suggestions(
     {
         if pending
             .iter()
-            .any(|s| s.workspace_scope_id == scope && s.title == title)
+            .any(|s| s.workspace_scope_id == scope && title.contains(&s.title.as_str()))
         {
             continue;
         }
@@ -138,8 +183,8 @@ pub(super) fn trigger_with_suggestions(
             suggestion_id: fresh().into(),
             bot_id: bot_id.clone(),
             workspace_scope_id: scope.clone(),
-            title: title.into(),
-            evidence_summary: evidence.into(),
+            title: title[index].into(),
+            evidence_summary: evidence[index].into(),
             status: Status::Pending,
             created_at_ms: ts,
         };

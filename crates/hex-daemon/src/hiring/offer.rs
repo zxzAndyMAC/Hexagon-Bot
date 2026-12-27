@@ -24,6 +24,7 @@ pub(crate) struct ExtendOfferInput {
     pub fallback_chain_id: Option<FallbackChainId>,
     pub capability_overrides: Vec<CapabilityOverride>,
     pub import_interview_summary: bool,
+    pub ready_backends: Vec<BackendId>,
     pub fallback_route: Option<(BackendId, String)>,
 }
 
@@ -105,7 +106,7 @@ pub(crate) fn extend_offer_tx(
         input.fallback_chain_id,
         candidate.profile.recommended_backend_id.as_ref(),
         candidate.profile.recommended_model_id.as_deref(),
-        input.fallback_route.as_ref(),
+        (input.fallback_route.as_ref(), &input.ready_backends),
         &display_name,
         now_ms,
     )?;
@@ -299,7 +300,7 @@ fn resolve_or_create_chain(
     requested: Option<FallbackChainId>,
     rec_backend: Option<&BackendId>,
     rec_model: Option<&str>,
-    fallback_route: Option<&(BackendId, String)>,
+    (fallback_route, ready): (Option<&(BackendId, String)>, &[BackendId]),
     bot_name: &str,
     now_ms: SafeU64,
 ) -> Result<FallbackChainId> {
@@ -344,27 +345,23 @@ fn resolve_or_create_chain(
             return Ok(chain_id);
         }
     }
-    // Reuse any existing shared FallbackChain when no custom chain was supplied,
-    // preferring real (non-Offline-demo) shared chains over demo fallbacks.
+    // Local profiles carry no model. Reuse an existing ready foreground chain.
     let mut stmt =
         db.prepare("SELECT body FROM wire_records WHERE kind='FallbackChain' ORDER BY rowid")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-    let mut demo_fallback = None;
     for raw in rows {
-        if let Ok(chain) = serde_json::from_str::<FallbackChain>(&raw?)
-            && chain.shared
+        let chain: FallbackChain = serde_json::from_str(&raw?).map_err(|_| Error::Invalid)?;
+        if !chain.name.starts_with("Offline demo")
+            && chain.slots.first().is_some_and(|s| {
+                !s.model_id.starts_with("demo-")
+                    && s.health == FallbackSlotHealth::Ready
+                    && ready.contains(&s.backend_id)
+            })
         {
-            let is_demo = chain.name.starts_with("Offline demo")
-                || chain.slots.iter().all(|s| s.model_id.starts_with("demo-"));
-            if !is_demo {
-                return Ok(chain.chain_id);
-            }
-            if demo_fallback.is_none() {
-                demo_fallback = Some(chain.chain_id);
-            }
+            return Ok(chain.chain_id);
         }
     }
-    demo_fallback.ok_or(Error::Exhausted)
+    Err(Error::Exhausted)
 }
 
 fn save_wire_record<T: Serialize>(db: &Connection, kind: &str, id: &str, value: &T) -> Result<()> {

@@ -74,6 +74,9 @@ fn inv_tos_02_background_sources_have_no_native_fallback() {
         }
     }
     assert!(utility.contains("route.native().is_some()"));
+    let hiring = include_str!("../src/transport/wire/hiring.rs");
+    assert!(hiring.contains("InternalRoutePolicy::HttpOnly"));
+    assert!(hiring.contains("interview::local_candidate"));
 }
 
 #[test]

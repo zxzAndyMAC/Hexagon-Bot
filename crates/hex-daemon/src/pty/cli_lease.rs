@@ -34,6 +34,8 @@ pub struct PreSwitchWatermark {
     pub git_head: Option<String>,
     pub telemetry_source: Option<String>,
     pub cursors: Vec<SavedCursor>,
+    #[serde(default)]
+    pub auth_config_fingerprints: Vec<(String, String)>,
     pub rules_fingerprints: Vec<(String, String)>,
     pub permission_mode: String,
     pub is_claude: bool,
@@ -46,6 +48,7 @@ pub struct ReconcileOutcome {
     pub facts: ExitFacts,
     pub plan: ExitPlan,
     pub detected_turns: u32,
+    pub config_changed: bool,
     pub telemetry_notes: Vec<String>,
     pub distillation: DistillationInput,
     pub backend_kind: String,
@@ -235,6 +238,39 @@ fn source_meta(name: &str) -> Option<(Source, &'static str)> {
     }
 }
 
+// Only fixed, non-secret settings paths. Never follow a symlinked config directory.
+fn config_fingerprints(home: &Path, name: &str) -> Vec<(String, String)> {
+    let rel = match name {
+        "claude" => ".claude/settings.json",
+        "codex" => ".codex/config.toml",
+        "gemini" => ".gemini/settings.json",
+        "agy" | "antigravity" => ".gemini/antigravity-cli/settings.json",
+        "opencode" => ".config/opencode/opencode.json",
+        _ => return Vec::new(),
+    };
+    let mut path = home.to_owned();
+    let mut stamp = String::from("missing");
+    for component in Path::new(rel).components() {
+        path.push(component);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => continue,
+            Ok(meta) if meta.is_file() && path == home.join(rel) => {
+                let Some(mtime) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                else {
+                    return Vec::new();
+                };
+                stamp = format!("{}:{}", meta.len(), mtime.as_nanos());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            _ => return Vec::new(),
+        }
+    }
+    vec![(rel.into(), stamp)]
+}
+
 pub fn capture_watermark(
     root: &Path,
     home: &Path,
@@ -268,6 +304,7 @@ pub fn capture_watermark(
         git_head: capture_git_head(&canon),
         telemetry_source: src_name.map(str::to_owned),
         cursors,
+        auth_config_fingerprints: config_fingerprints(home, src_name.unwrap_or_default()),
         rules_fingerprints: capture_rules_fingerprints(&canon),
         permission_mode: format!("{perm:?}"),
         is_claude: agent == Some(Agent::Claude),
@@ -315,7 +352,11 @@ pub fn evaluate_exit_reconciliation(
         claude_rules_or_permissions_changed: drift,
     };
     let plan = reconcile_exit(facts).ok_or(Error::Denied)?;
+    let post = config_fingerprints(home, &wm.backend_kind);
     Ok(ReconcileOutcome {
+        config_changed: !wm.auth_config_fingerprints.is_empty()
+            && !post.is_empty()
+            && wm.auth_config_fingerprints != post,
         facts,
         plan,
         detected_turns: detected,

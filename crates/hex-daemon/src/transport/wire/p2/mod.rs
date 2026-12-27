@@ -37,6 +37,13 @@ impl State {
         if let Ok(mut maps) = self.maps.try_lock() {
             *maps = HashMap::new();
         }
+        // Pulse and shadow owners retire entries. Never drop an active verification or lease.
+        if let Ok(mut pulses) = self.pulses.try_lock() {
+            pulses.shrink_to_fit();
+        }
+        if let Ok(mut shadows) = self.shadows.try_lock() {
+            shadows.shrink_to_fit();
+        }
     }
     pub(in crate::transport) fn attach(&self, k: &Kernel, key: [u8; 32]) -> Result<()> {
         self.host
@@ -242,12 +249,8 @@ fn doctor(k: &Kernel) -> Result<DoctorReport> {
     let obs = engines::doctor::Observations {
         runtime_ready: k.turn_host.running().is_ok(),
         git_signed_in: !k.accounts.lock().map_err(|_| Error::Stopped)?.is_empty(),
-        secrets_unlocked: k
-            .store
-            .p2
-            .secrets
-            .get()
-            .is_some_and(|s| s.registry.lease_count().is_ok_and(|n| n > 0)),
+        secrets_unlocked: matches!(accounts_drafts::query(k,Q::GetSecretProviderStatus)?,
+            R::SecretProviderStatus{providers} if providers.iter().any(|p| p.provider==SecretProviderKind::Keychain && p.available)),
         free_bytes,
         reachable: k
             .providers

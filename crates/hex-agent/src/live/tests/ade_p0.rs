@@ -517,6 +517,19 @@ async fn four_engines_four_modes_keep_one_process_for_two_turns() -> Check {
                 );
             }
             let args = host.args.lock().map_err(|_| Denied)?;
+            if engine == CodexAppServer {
+                for key in [
+                    "exclude_tmpdir_env_var=true",
+                    "exclude_slash_tmp=true",
+                    "network_access=false",
+                ] {
+                    let flag = format!("sandbox_workspace_write.{key}");
+                    assert_eq!(
+                        args.windows(2).any(|w| w[0] == "--config" && w[1] == flag),
+                        mode != MODES[0]
+                    );
+                }
+            }
             if engine == ClaudeStream {
                 assert!(
                     args.iter()
@@ -1015,7 +1028,12 @@ recv initialize
 emit '{{"id":1,"result":{{"userAgent":"test"}}}}'
 recv initialized
 recv thread/start
-emit '{{"id":2,"result":{{"thread":{{"id":"bound1"}}}}}}'
+if [ "{sandbox}" = workspaceWrite ]; then
+    case "$row" in *'"exclude_slash_tmp":true'*'"exclude_tmpdir_env_var":true'*'"network_access":false'*) tmp=true;; *) tmp=false;; esac
+    emit '{{"id":2,"result":{{"thread":{{"id":"bound1"}},"sandbox":{{"type":"workspaceWrite","excludeTmpdirEnvVar":'"$tmp"',"excludeSlashTmp":'"$tmp"',"networkAccess":false,"writableRoots":["'"$PWD"'/." ]}}}}}}'
+else
+    emit '{{"id":2,"result":{{"thread":{{"id":"bound1"}},"sandbox":{{"type":"readOnly","networkAccess":false}}}}}}'
+fi
 recv turn/start
 case "$row" in *'{policy}'*) ;; *) exit 74 ;; esac
 case "$row" in *'{sandbox}'*) ;; *) exit 75 ;; esac
@@ -1656,5 +1674,47 @@ async fn account_router_cannot_replace_a_credential_or_select_a_new_slot_on_429(
         return Err(Denied.into());
     };
     assert_eq!(fault.retry_after_ms, Some(16_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn v43_codex_failures_are_scoped_to_the_active_turn() -> Check {
+    for (frame, error) in [
+        (
+            r#"{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"failed"}}}"#,
+            Unavailable,
+        ),
+        (
+            r#"{"method":"turn/completed","params":{"threadId":"bound1","turn":{"id":"t","status":"failed","error":{"codexErrorInfo":"contextWindowExceeded"}}}}"#,
+            AgentError::TooLarge,
+        ),
+        (
+            r#"{"method":"error","params":{"threadId":"bound1","turnId":"t","willRetry":false,"error":{"codexErrorInfo":"contextWindowExceeded"}}}"#,
+            AgentError::TooLarge,
+        ),
+        (
+            r#"{"method":"error","params":{"threadId":"bound1","turnId":"t","willRetry":false}}"#,
+            Unavailable,
+        ),
+        (
+            r#"{"method":"turn/completed","params":{"threadId":"other","turn":{"id":"t","status":"failed"}}}"#,
+            Stale,
+        ),
+    ] {
+        let prog = codex_cmd_script("on-request", "readOnly", &format!("emit '{frame}'"));
+        let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog)?;
+        assert_eq!(
+            exchange(inst, &host, None, 1).await.err(),
+            Some(error),
+            "{frame}"
+        );
+    }
+    for (code, error) in [(-32601, AgentError::Incompatible), (-32001, Unavailable)] {
+        let prog = format!(
+            "{START}\nrecv initialize\nemit '{{\"id\":1,\"error\":{{\"code\":{code},\"message\":\"failed\"}}}}'\nrecv unused"
+        );
+        let (inst, host) = fixture(CodexAppServer, MODES[0], Response::Auto, &prog)?;
+        assert_eq!(exchange(inst, &host, None, 1).await.err(), Some(error));
+    }
     Ok(())
 }

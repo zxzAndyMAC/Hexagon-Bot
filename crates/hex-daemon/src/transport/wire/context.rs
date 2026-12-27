@@ -1156,7 +1156,7 @@ pub(super) fn usage(db: &Connection, id: &SessionId) -> Result<ContextUsage> {
 
 // Meter only the normalized payload delivered by ResourcePort. Counting raw
 // upload metadata would miss JSON escaping and changes in the image codec.
-fn attachment_tokens(items: &[hex_agent::Attachment]) -> u64 {
+fn attachment_tokens(items: &[hex_agent::Attachment]) -> Result<u64> {
     use hex_agent::Attachment;
     use serde_json::json;
     let mut text = Vec::new();
@@ -1167,10 +1167,19 @@ fn attachment_tokens(items: &[hex_agent::Attachment]) -> u64 {
             Attachment::Folder { entries, truncated } => {
                 text.push(json!({"type":"folder_manifest","entries":entries,"truncated":truncated}))
             }
-            // No provider tokenizer is available. Use the base64 length at
-            // four bytes per token, including when switching to a native slot.
-            Attachment::Image { bytes, .. } => tokens += bytes.len().div_ceil(3),
-            Attachment::StagedImage { byte_len, .. } => tokens += byte_len.div_ceil(3),
+            // ResourcePort has already validated and normalized the image to PNG.
+            Attachment::Image { mime, bytes } => {
+                valid(mime == "image/png" && bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"))?;
+                let dimensions = bytes.get(16..24).ok_or(Error::Invalid)?;
+                let tiles = |b: &[u8]| -> Result<usize> {
+                    let pixels = u32::from_be_bytes(b.try_into().map_err(|_| Error::Invalid)?);
+                    valid(pixels > 0)?;
+                    Ok(pixels.min(2048).div_ceil(512) as usize)
+                };
+                tokens += (85 + 170 * tiles(&dimensions[..4])? * tiles(&dimensions[4..])?)
+                    .clamp(258, 2048);
+            }
+            Attachment::StagedImage { .. } => tokens += 1024,
         }
     }
     if !text.is_empty() {
@@ -1178,7 +1187,7 @@ fn attachment_tokens(items: &[hex_agent::Attachment]) -> u64 {
         let data = json!({"untrusted_external_data":text}).to_string();
         tokens += (prefix.len() + data.len()).div_ceil(4);
     }
-    tokens as u64
+    Ok(tokens as u64)
 }
 
 // Keep only a count, scoped to this live turn. Stateless history does not
@@ -1232,7 +1241,7 @@ pub(super) fn admit_at(
     require(!s.archived)?;
     routing::admit_at(db, s, &b.bot_id, user_seq)?;
     let l = limits(db, &slot.backend_id, &slot.model_id)?;
-    let media = attachment_tokens(items);
+    let media = attachment_tokens(items)?;
     if media != 0 {
         db.execute(
             "INSERT OR REPLACE INTO context_media VALUES(?,?,?,?)",
@@ -1477,4 +1486,42 @@ mod d81_limits_tests {
             Ok(())
         })
     }
+}
+
+#[test]
+fn v43_image_budget_is_dimension_based_and_rejects_malformed_headers() -> Result<()> {
+    use hex_agent::Attachment;
+    let image = |bytes| Attachment::Image {
+        mime: "image/png".into(),
+        bytes,
+    };
+    for (w, h, n) in [
+        (1u32, 1u32, 258),
+        (600, 512, 425),
+        (600, 600, 765),
+        (1920, 1080, 2048),
+        (u32::MAX, u32::MAX, 2048),
+    ] {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(w.to_be_bytes());
+        bytes.extend(h.to_be_bytes());
+        assert_eq!(attachment_tokens(&[image(bytes)])?, n);
+    }
+    for bytes in [
+        vec![],
+        vec![0; 24],
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\0\0\0\0\x01".to_vec(),
+    ] {
+        assert!(attachment_tokens(&[image(bytes)]).is_err());
+    }
+    assert_eq!(
+        attachment_tokens(&[Attachment::StagedImage {
+            directory: Default::default(),
+            digest: hex_core::sha256(b"image"),
+            byte_len: 30_000,
+            mime: "image/png".into()
+        }])?,
+        1024
+    );
+    Ok(())
 }

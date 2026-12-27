@@ -630,3 +630,71 @@ async fn account_identifier_is_data_only_in_worktree_scope() -> Test {
     )
     .await
 }
+
+#[test]
+fn v43_native_probe_budget_and_hook_labels() -> Test {
+    use crate::native::text::Language::*;
+    let frame = ClientFrame::Command {
+        request_id: uuid::Uuid::now_v7().to_string().into(),
+        command: C::ProbeAllBackends {
+            include_login_shell_path: false,
+        },
+    };
+    assert_eq!(
+        crate::bridge::reply_budget(&frame),
+        std::time::Duration::from_secs(15)
+    );
+    let mut patrol = hex_protocol::LookAroundSuggestion {
+        suggestion_id: uuid::Uuid::now_v7().to_string().into(),
+        bot_id: uuid::Uuid::now_v7().to_string().into(),
+        workspace_scope_id: None,
+        title: "Review workspace selection".into(),
+        evidence_summary: "This bot has no default workspace.".into(),
+        status: hex_protocol::LookAroundSuggestionStatus::Pending,
+        created_at_ms: hex_protocol::SafeU64::ZERO,
+    };
+    let mut labels = std::collections::HashSet::new();
+    for lang in [Hans, Hant, En, Ja, Es, Pt, Fr] {
+        lang.patrol(&mut patrol);
+        assert!(labels.insert((patrol.title.clone(), patrol.evidence_summary.clone())));
+        assert_ne!(lang.fact_label("description"), "description");
+        assert_ne!(lang.fact_label("expected_digest"), "expected_digest");
+        for (key, value) in [
+            ("event", "pre_tool_use"),
+            ("event", "post_tool_use"),
+            ("on_failure", "fail_closed"),
+            ("on_failure", "fail_open"),
+            ("kind", "workspace"),
+            ("kind", "user_global"),
+        ] {
+            assert_ne!(lang.fact_value(key, value), value);
+            assert_eq!(lang.fact_value("command", value), value);
+        }
+        let bytes = crate::approval::digest(&("PushGitRemote", "unit", true, false))
+            .map_err(|_| "Git approval")?;
+        let sig = crate::approval::hex(&bytes);
+        assert_eq!(
+            sig,
+            "b8f0854c89cd4f231e076891878b3e9f447f3e0a599b49f1838cec3e865a0996"
+        );
+        let repo = "repo (main)";
+        for body in [
+            lang.git_push((&repo, &lang.flag(true), &lang.flag(false), &sig)),
+            lang.git_commit((&repo, &lang.flag(false), &lang.flag(true), &"subject", &sig)),
+            lang.git_drop((&repo, &"stash@{0}", &sig)),
+            lang.git_discard((&repo, &2, &"paths", &lang.flag(true), &sig)),
+            lang.git_pr((
+                &repo,
+                &"tree",
+                &"feature",
+                &"main",
+                &lang.flag(true),
+                &"title",
+                &sig,
+            )),
+        ] {
+            assert!(body.is_ok_and(|v| v.contains(repo) && v.contains(&sig)));
+        }
+    }
+    Ok(())
+}

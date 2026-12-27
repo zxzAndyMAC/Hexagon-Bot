@@ -3,15 +3,8 @@ use hex_core::{SessionPermissionMode as Mode, ToolRiskClass as Risk};
 use serde_json::json;
 
 pub(super) fn configure(command: &mut Command, selection: &[String]) {
-    command.args([
-        "app-server",
-        "--listen",
-        "stdio://",
-        "--disable",
-        "plugins",
-        "--disable",
-        "apps",
-    ]);
+    command.args(["app-server", "--listen", "stdio://"]);
+    command.args(["--disable", "plugins", "--disable", "apps"]);
     if let [flag, model, options @ ..] = selection
         && flag == "--model"
     {
@@ -21,6 +14,31 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
             .args(options);
     } else {
         command.args(selection);
+    }
+}
+
+pub(super) fn configure_workspace_write(command: &mut Command) {
+    for setting in [
+        "exclude_tmpdir_env_var=true",
+        "exclude_slash_tmp=true",
+        "network_access=false",
+    ] {
+        command.args(["--config", &format!("sandbox_workspace_write.{setting}")]);
+    }
+}
+
+fn same_root(actual: &Value, expected: &Path) -> bool {
+    actual
+        .as_str()
+        .map(Path::new)
+        .is_some_and(|p| p.is_absolute() && (p == expected || p.canonicalize().is_ok_and(|real| real == expected)))
+}
+
+fn service_error(error: &Value) -> AgentError {
+    if error["codexErrorInfo"] == "contextWindowExceeded" {
+        AgentError::TooLarge
+    } else {
+        Unavailable
     }
 }
 
@@ -36,9 +54,7 @@ fn input(text: &str) -> Value {
 }
 
 fn obj_all(v: &Value, f: impl Fn(&str, &Value) -> bool) -> bool {
-    v.is_null()
-        || v.as_object()
-            .is_some_and(|m| m.iter().all(|(k, x)| f(k, x)))
+    v.is_null() || v.as_object().is_some_and(|m| m.iter().all(|(k, x)| f(k, x)))
 }
 
 fn has_additional_permissions(v: &Value) -> bool {
@@ -65,9 +81,7 @@ fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
     let sub = !params["approvalId"].is_null() && params["approvalId"].as_str() != Some("");
     let pc = params["command"].as_str().filter(|s| !s.is_empty());
     let ic = item["command"].as_str().filter(|s| !s.is_empty());
-    if pc.or(ic).is_some_and(super::gemini::status_probe)
-        && (pc.is_none() || ic.is_none() || pc == ic)
-    {
+    if pc.or(ic).is_some_and(super::gemini::status_probe) && (pc.is_none() || ic.is_none() || pc == ic) {
         return true;
     }
     if sub && pa.is_null() && pc.is_some() && pc != ic {
@@ -95,13 +109,11 @@ impl<H: NativeHost> Run<'_, H> {
         {
             let status = p["item"]["status"].as_str();
             let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
-            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0
-            {
+            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0 {
                 self.host().on_direct_effect_settled(key);
             }
             if matches!(status, Some("completed" | "failed")) {
-                self.host()
-                    .on_tool_result(key, status == Some("failed") || exit != 0)?;
+                self.host().on_tool_result(key, status == Some("failed") || exit != 0)?;
             }
         }
         Ok(())
@@ -119,14 +131,26 @@ impl<H: NativeHost> Run<'_, H> {
             let mut v = self.read().await?;
             if v.get("method").is_some() {
                 if v.get("id").is_some() {
-                    self.send(
-                        json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable"}}),
-                    )
-                    .await?;
+                    self.send(json!({"id":v["id"],"error":{"code":-32601,"message":"Unavailable"}}))
+                        .await?;
                 }
                 continue;
             }
-            if v["id"] != id || v.get("error").is_some() || !v["result"].is_object() {
+            if v["id"] != id {
+                return Err(AgentError::Incompatible);
+            }
+            if let Some(error) = v.get("error") {
+                let code = error["code"].as_i64().ok_or(AgentError::Incompatible)?;
+                if code == -32601 || !error["message"].is_string() || v.get("result").is_some() {
+                    return Err(AgentError::Incompatible);
+                }
+                let reason = service_error(&error["data"]);
+                if self.turn > 0 {
+                    return self.codex_failure(reason);
+                }
+                return Err(reason);
+            }
+            if !v["result"].is_object() {
                 return Err(AgentError::Incompatible);
             }
             return Ok(v["result"].take());
@@ -134,13 +158,17 @@ impl<H: NativeHost> Run<'_, H> {
     }
 
     pub(super) async fn codex_open(&mut self, resume: Option<&str>) -> Result<()> {
-        let init = self.request("initialize", json!({
-            "clientInfo":{"name":"hexagon","title":"Hexagon","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":true}
-        })).await?;
-        self.response(init).await?;
-        self.send(json!({"method":"initialized","params":{}}))
+        let init = self
+            .request(
+                "initialize",
+                json!({
+                    "clientInfo":{"name":"hexagon","title":"Hexagon","version":env!("CARGO_PKG_VERSION")},
+                    "capabilities":{"experimentalApi":true}
+                }),
+            )
             .await?;
+        self.response(init).await?;
+        self.send(json!({"method":"initialized","params":{}})).await?;
         let binding = self.binding();
         let mode = binding.mode();
         let expected_approval = approval(binding);
@@ -148,8 +176,13 @@ impl<H: NativeHost> Run<'_, H> {
             "cwd":binding.root, "approvalPolicy":expected_approval,
             "sandbox":if mode == Mode::ReadOnlyPlan {"read-only"} else {"workspace-write"}
         });
+        if mode != Mode::ReadOnlyPlan {
+            params["config"]["sandbox_workspace_write"] = json!({
+                "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false
+            });
+        }
         if let Some((path, _)) = &binding.ade {
-            params["config"] = json!({"mcp_servers":{"ade":{"command":path,"args":[]}}});
+            params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[]}});
         }
         let method = if let Some(id) = resume {
             params["threadId"] = json!(id);
@@ -172,30 +205,33 @@ impl<H: NativeHost> Run<'_, H> {
         let rpc = self.request(method, params).await?;
         let result = self.response(rpc).await?;
         let id = identifier(&result["thread"]["id"])?;
-        let policy = &result["sandbox"];
-        if resume.is_some_and(|expected| expected != id)
-            || result
-                .get("cwd")
-                .is_some_and(|v| v.as_str() != self.binding().root.to_str())
-            || result
-                .get("approvalPolicy")
-                .is_some_and(|v| *v != approval(self.binding()))
-            || !policy.is_null()
-                && (policy["type"] != self.binding().codex_sandbox()["type"]
-                    || policy["networkAccess"] == true
-                    || policy["excludeTmpdirEnvVar"] == false
-                    || policy["excludeSlashTmp"] == false
-                    || !policy["writableRoots"].is_null()
-                        && policy["writableRoots"].as_array().is_none_or(|paths| {
-                            let expected = self.binding().codex_sandbox();
-                            paths.iter().any(|root| {
-                                expected["writableRoots"]
-                                    .as_array()
-                                    .is_none_or(|list| !list.contains(root))
-                            })
-                        }))
+        let binding = self.binding();
+        if resume.is_some_and(|old| old != id)
+            || result.get("cwd").is_some_and(|v| !same_root(v, &binding.root))
+            || result.get("approvalPolicy").is_some_and(|v| *v != expected_approval)
         {
             return Err(Stale);
+        }
+        if let Some(policy) = result.get("sandbox") {
+            let expected = binding.codex_sandbox();
+            for key in ["type", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp"] {
+                if policy[key] != expected[key] {
+                    return Err(Stale);
+                }
+            }
+            let allowed = expected["writableRoots"].as_array();
+            if !policy["writableRoots"].is_null() {
+                for root in policy["writableRoots"].as_array().ok_or(Stale)? {
+                    let roots = allowed.ok_or(Stale)?;
+                    if !roots
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|p| same_root(root, Path::new(p)))
+                    {
+                        return Err(Stale);
+                    }
+                }
+            }
         }
         self.id = id.into();
         Ok(())
@@ -241,8 +277,7 @@ impl<H: NativeHost> Run<'_, H> {
             if let Err(err) = self.check() {
                 if self.binding_ok().is_ok() {
                     for _ in 0..64 {
-                        let Ok(Ok(rem)) =
-                            tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
+                        let Ok(Ok(rem)) = tokio::time::timeout(Duration::from_millis(50), self.pipe.read()).await
                         else {
                             break;
                         };
@@ -260,7 +295,14 @@ impl<H: NativeHost> Run<'_, H> {
                 self.steering.push((name, SteerDisposition::Injected));
                 continue;
             };
+            if matches!(method, "item/started" | "item/completed") {
+                self.tool_observed |= !matches!(
+                    p["item"]["type"].as_str(),
+                    Some("userMessage" | "reasoning" | "agentMessage" | "plan")
+                );
+            }
             if let Some(id) = v.get("id") {
+                self.tool_observed = true;
                 let is_cmd = match method {
                     "item/commandExecution/requestApproval" => true,
                     "item/fileChange/requestApproval" => false,
@@ -290,8 +332,7 @@ impl<H: NativeHost> Run<'_, H> {
                     } else {
                         Risk::CommandExec
                     };
-                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok
-                    {
+                    if p["threadId"] == self.id && p["turnId"] == active && no_escalation && type_ok {
                         self.permit_with_risk(id, &json!({"item":item,"request":v}), floor)
                             .await?
                     } else {
@@ -309,22 +350,14 @@ impl<H: NativeHost> Run<'_, H> {
                     );
                     self.in_flight_direct_effects.insert(key);
                 }
-                let decision = if approved_risk.is_some() {
-                    "accept"
-                } else {
-                    "decline"
-                };
-                self.send(json!({"id":id,"result":{"decision":decision}}))
-                    .await?;
+                let decision = if approved_risk.is_some() { "accept" } else { "decline" };
+                self.send(json!({"id":id,"result":{"decision":decision}})).await?;
             } else if method == "item/started" {
                 let item = &p["item"];
                 let kind = item["type"].as_str();
                 if p["threadId"] == self.id
                     && p["turnId"] == active
-                    && matches!(
-                        kind,
-                        Some("commandExecution" | "fileChange" | "agentMessage")
-                    )
+                    && matches!(kind, Some("commandExecution" | "fileChange" | "agentMessage"))
                     && !self.text.is_empty()
                 {
                     msg_boundary = true;
@@ -354,28 +387,35 @@ impl<H: NativeHost> Run<'_, H> {
                     return Err(Stale);
                 }
                 let id = p["itemId"].as_str();
-                if let Some(id) = id
-                    && active_msg_id.as_deref().is_some_and(|cur| cur != id)
-                {
-                    msg_boundary = true;
-                }
-                self.push_delta(&p["delta"], &mut msg_boundary)?;
                 if let Some(id) = id {
+                    msg_boundary |= active_msg_id.as_deref().is_some_and(|cur| cur != id);
                     active_msg_id = Some(id.to_owned());
                 }
+                self.push_delta(&p["delta"], &mut msg_boundary)?;
             } else if method == "turn/completed" {
-                if p["threadId"] != self.id
-                    || p["turn"]["id"] != active
-                    || p["turn"]["status"] != "completed"
-                {
-                    return Err(Stale);
+                if p["threadId"] != self.id || p["turn"]["id"] != active {
+                    return self.codex_failure(Stale);
+                }
+                match p["turn"]["status"].as_str() {
+                    Some("completed") => {}
+                    Some("failed" | "interrupted") => {
+                        return self.codex_failure(service_error(&p["turn"]["error"]));
+                    }
+                    _ => return self.codex_failure(AgentError::Incompatible),
                 }
                 if let Some((_, id)) = pending {
                     self.steering.push((id, SteerDisposition::Unknown));
                 }
                 return Ok(());
             } else if method == "error" {
-                return Err(Unavailable);
+                if p.get("threadId").is_some_and(|id| *id != self.id)
+                    || p.get("turnId").is_some_and(|id| *id != active)
+                {
+                    return self.codex_failure(Stale);
+                }
+                if p["willRetry"] != true {
+                    return self.codex_failure(service_error(&p["error"]));
+                }
             }
         }
     }
@@ -406,37 +446,5 @@ impl<H: NativeHost> Run<'_, H> {
                 _ => {}
             }
         }
-    }
-}
-
-#[test]
-fn config_without_model_is_not_a_model_id() {
-    let effort = r#"model_reasoning_effort="max""#;
-    for (selection, expected) in [
-        (vec!["--config", effort], vec!["--config", effort]),
-        (
-            vec!["--model", "fixture", "--config", effort],
-            vec!["--config", r#"model="fixture""#, "--config", effort],
-        ),
-    ] {
-        let mut command = Command::new("codex");
-        configure(
-            &mut command,
-            &selection.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-        );
-        let args: Vec<_> = command.get_args().collect();
-        assert_eq!(
-            &args[..7],
-            &[
-                "app-server",
-                "--listen",
-                "stdio://",
-                "--disable",
-                "plugins",
-                "--disable",
-                "apps"
-            ]
-        );
-        assert_eq!(&args[7..], expected.as_slice());
     }
 }

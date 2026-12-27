@@ -190,15 +190,13 @@ impl Engine {
         let relay = std::sync::Arc::downgrade(&tx);
         let drain_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_drain_pending = std::sync::Arc::clone(&drain_pending);
-        let idle = std::sync::Arc::new(std::sync::Mutex::new(Some(
-            Instant::now() + Duration::from_secs(35),
-        )));
+        let idle = std::sync::Arc::new(std::sync::Mutex::new(None));
         let activity = idle.clone();
         let signal = relay.clone();
         let notify: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
             if let Ok(mut at) = activity.lock()
                 && at
-                    .replace(Instant::now() + Duration::from_secs(35))
+                    .replace(Instant::now() + Duration::from_secs(8))
                     .is_none()
                 && let Some(tx) = signal.upgrade()
             {
@@ -206,7 +204,7 @@ impl Engine {
             }
         });
         store.db.on_activity(notify.clone());
-        let _ = store.scm.cat_file_pool().activity.set(notify);
+        let _ = store.scm.cat_file_pool().activity.set(notify.clone());
         #[cfg(test)]
         let reclaims = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -257,7 +255,10 @@ impl Engine {
                             drop(at);
                             running.collect();
                             if !worker_cancel_ref.has_active() && lanes.is_empty() {
-                                store.scm.cat_file_pool().reap_idle_at(Instant::now());
+                                store
+                                    .scm
+                                    .cat_file_pool()
+                                    .reap_idle_with_ttl(Instant::now(), Duration::from_secs(6));
                                 crate::search::WorkspaceArenaCache::global()
                                     .evict_expired(Instant::now());
                                 store.p2.evict_idle_maps();
@@ -305,6 +306,7 @@ impl Engine {
                             continue;
                         }
                         Ok(Job::DrainOutbox) => {
+                            notify();
                             worker_drain_pending.store(false, std::sync::atomic::Ordering::Release);
                             running.collect();
                             if lanes.is_empty()
@@ -1944,11 +1946,14 @@ fn v42_offline_driver_has_one_deadline_across_two_idle_periods() -> Result<()> {
     let started = Instant::now();
     let count = || engine.reclaims.load(Ordering::Acquire);
     let (_tx, rx) = std::sync::mpsc::channel::<()>();
-    for (second, expected) in [(34, 0), (36, 1), (73, 1)] {
+    for (second, expected) in [(7, 0), (10, 1), (34, 1), (36, 1), (73, 1)] {
         let _ = rx.recv_timeout(Duration::from_secs(second).saturating_sub(started.elapsed()));
         assert_eq!(count(), expected, "idle elapsed {:?}", started.elapsed());
         let deadline = *engine.idle_deadline.lock().map_err(|_| Error::Stopped)?;
-        if second == 34 {
+        if second == 7 {
+            store
+                .db
+                .call(|db| Ok(db.query_row("SELECT 1", [], |_| Ok(()))?))?;
             assert!(deadline.is_some());
         } else {
             assert_eq!(deadline, None, "deadline rearmed at {second}s");

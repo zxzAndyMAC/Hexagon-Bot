@@ -580,7 +580,6 @@ impl Host {
                 let _ = proof.record(bridge.generation, Handshake::default());
                 self.rt.changes.notify();
             }
-            self.lease.take();
         }
         if bridge.registered.load(Ordering::Acquire) && !bridge.clean.load(Ordering::Acquire) {
             self.coalescer.close();
@@ -656,6 +655,18 @@ impl Host {
                     "native_zero_effect_quiesced"
                 };
                 self.finish_turn_shadow_checkpoint(true, shadow_reason)?;
+                if registered
+                    && seq == 0
+                    && delta_rx.try_recv().is_err()
+                    && bridge.group_confirmed.load(Ordering::Acquire)
+                    && !bridge.effect_dispatched.load(Ordering::Acquire)
+                    && !bridge.unresolved_direct_effect.load(Ordering::Acquire)
+                    && !bridge.tools_confirmed.load(Ordering::Acquire)
+                    && bridge.in_flight_receipts.lock().is_ok_and(|q| q.is_empty())
+                    && !revoked_without_effect
+                {
+                    return self.native_failure(runtime, err);
+                }
                 return Err(err);
             }
             other => other?,
