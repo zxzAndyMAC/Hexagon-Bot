@@ -130,6 +130,19 @@ pub(in crate::transport::wire) fn assemble(
         l1_parts.push(ws.to_owned());
     }
     let (mut entry_versions, mut mem_texts) = (Vec::with_capacity(mems.len() + 1), Vec::new());
+    let skills = skills::resolve_bound_skills_for_turn(db, inp.session, inp.bot, None)?;
+    if !skills.is_empty() {
+        let mut parts = Vec::with_capacity(skills.len());
+        for skill in skills {
+            entry_versions.push((
+                instruction_id("skill", &skill.name)?,
+                hex_core::Revision::initial(),
+                skill.digest,
+            ));
+            parts.push(skill.markdown);
+        }
+        l1_parts.push(format!("## Active Skills\n{}", parts.join("\n\n")));
+    }
     for (mid, rev, text) in mems {
         entry_versions.push((mid, rev, sha256(text.as_bytes())));
         mem_texts.push(text);
@@ -146,7 +159,7 @@ pub(in crate::transport::wire) fn assemble(
     if let Some((text, pid, rev)) =
         w3_work::render_approved_plan_anchor(db, inp.session, anchor_budget)?
     {
-        let mid = deterministic_plan_anchor_id(&pid)?;
+        let mid = instruction_id("plan-anchor", pid.as_str())?;
         entry_versions.push((
             mid,
             hex_core::Revision::new(rev + 1),
@@ -278,11 +291,9 @@ pub(in crate::transport::wire) fn assemble(
     })
 }
 
-fn deterministic_plan_anchor_id(plan_id: &ProposedPlanId) -> Result<hex_core::MemoryId> {
+fn instruction_id(kind: &str, id: &str) -> Result<hex_core::MemoryId> {
     let mut b = [0u8; 16];
-    b.copy_from_slice(
-        &sha256(format!("plan-anchor:{}", plan_id.as_str()).as_bytes()).as_bytes()[..16],
-    );
+    b.copy_from_slice(&sha256(format!("{kind}:{id}").as_bytes()).as_bytes()[..16]);
     (b[6], b[8]) = ((b[6] & 0x0f) | 0x70, (b[8] & 0x3f) | 0x80);
     Ok(hex_core::MemoryId::from_uuid(
         hex_core::UuidV7::try_from_bytes(b).map_err(|_| Error::Invalid)?,

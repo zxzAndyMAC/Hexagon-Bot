@@ -26,6 +26,7 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     projects: [],
     needsYouEntries: [],
     lookAroundSuggestions: [],
+    lookAroundErrorByBot: {},
     resolvingNeedsYouId: null,
     resolvingToolApprovalId: null,
 
@@ -279,23 +280,35 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     },
 
     updateLookAroundConfig: async (botId, config) => {
+      set((s) => ({
+        lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: null },
+      }) as Partial<T>)
       try {
         const res = await get().client.command({ op: 'update_look_around_config', bot_id: botId, config })
         if (res.op === 'look_around_config_updated') {
           set((s) => ({
             bots: s.bots.map((b) => (b.bot_id === botId ? { ...b, look_around: res.config } : b)),
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: null },
           }) as Partial<T>)
           get().pushToast({ tone: 'ok', text: i18n.t('bots.lookAroundSaved') })
           return true
         }
         return false
       } catch (err) {
-        notifyErr(err)
+        const pe = notifyErr(err)
+        if (pe.code !== 'user_cancelled') {
+          set((s) => ({
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: pe.message },
+          }) as Partial<T>)
+        }
         return false
       }
     },
 
     triggerLookAround: async (botId, workspaceScopeId = null) => {
+      set((s) => ({
+        lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: null },
+      }) as Partial<T>)
       try {
         const res = await get().client.command({
           op: 'trigger_look_around',
@@ -303,13 +316,21 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
           workspace_scope_id: workspaceScopeId,
         })
         if (res.op === 'look_around_triggered') {
+          set((s) => ({
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: null },
+          }) as Partial<T>)
           get().pushToast({ tone: 'ok', text: i18n.t('bots.lookAroundTriggered') })
           await get().refreshLookAroundSuggestions(botId)
           return true
         }
         return false
       } catch (err) {
-        notifyErr(err)
+        const pe = notifyErr(err)
+        if (pe.code !== 'user_cancelled') {
+          set((s) => ({
+            lookAroundErrorByBot: { ...s.lookAroundErrorByBot, [botId]: pe.message },
+          }) as Partial<T>)
+        }
         return false
       }
     },

@@ -159,6 +159,7 @@ export default function IdeEditorPane() {
   const requestIdeWorkspaceSearch = useAppStore((s) => s.requestIdeWorkspaceSearch)
   const requestIdeQuickOpen = useAppStore((s) => s.requestIdeQuickOpen)
   const loadIdeGitStatus = useAppStore((s) => s.loadIdeGitStatus)
+  const refreshGitWorkingStatus = useAppStore((s) => s.refreshGitWorkingStatus)
   const loadIdeWorkingDiff = useAppStore((s) => s.loadIdeWorkingDiff)
   const createWorkspaceEntry = useAppStore((s) => s.createWorkspaceEntry)
   const renameWorkspaceEntry = useAppStore((s) => s.renameWorkspaceEntry)
@@ -320,7 +321,10 @@ export default function IdeEditorPane() {
     seenTreeVersionRef.current = { key: `${activeSessionId}:${scopeId}`, version: curVersion }
     void loadWorkspaceFiles(activeSessionId, scopeId, null)
     void loadIdeGitStatus(scopeId)
-  }, [activeSessionId, scopeId, loadWorkspaceFiles, loadIdeGitStatus])
+    if (workspace.kind === 'git_repo') {
+      void refreshGitWorkingStatus(scopeId)
+    }
+  }, [activeSessionId, scopeId, workspace.kind, loadWorkspaceFiles, loadIdeGitStatus, refreshGitWorkingStatus])
 
   const rootKey = scopeId ? `${scopeId}:` : ''
   const rootEntries = useMemo(() => workspaceFilesByKey[rootKey] ?? [], [workspaceFilesByKey, rootKey])

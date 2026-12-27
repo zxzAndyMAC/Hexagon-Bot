@@ -15,6 +15,7 @@ import {
   type ServiceTestMode,
   type SessionPermissionMode,
   type ToolApprovalResolution,
+  type UserToolHookSpec,
 } from '@hexagon/protocol-ts'
 import { filterOutboundInlineAttachments } from '@/lib/attachments'
 import { ProtocolErrorException, type HexClient } from './client'
@@ -57,6 +58,9 @@ export const NATIVE_ALLOWED_OPS = new Set<CommandRequest['op']>([
   'add_mcp_server',
   'upsert_external_mcp_server',
   'approve_workspace_mcp_config',
+  'approve_workspace_hook_config',
+  'upsert_user_hook',
+  'update_group_task',
   'create_skill',
   'set_session_permission_mode',
   'update_app_settings',
@@ -75,6 +79,7 @@ export const ALWAYS_NATIVE_OPS = new Set<CommandRequest['op']>([
   'begin_credential_enrollment',
   'add_mcp_server',
   'approve_workspace_mcp_config',
+  'approve_workspace_hook_config',
   'create_skill',
   'prepare_app_update_restart',
   'discard_git_working_paths',
@@ -112,6 +117,28 @@ export function shouldRouteUpsertExternalMcpNative(
   input: Pick<McpServerDraftInput, 'transport_kind' | 'enabled'>,
 ): boolean {
   return input.transport_kind === 'stdio' && input.enabled === true
+}
+
+/**
+ * Wave P1-B (`UpsertUserHook`):
+ * Route via `hex_native_command` IF AND ONLY IF saving an enabled executable hook (`spec.enabled === true`).
+ * Disabled hook saves (`spec.enabled !== true`) MUST use `hex_command`.
+ */
+export function shouldRouteUpsertUserHookNative(
+  spec: Pick<UserToolHookSpec, 'enabled'>,
+): boolean {
+  return spec.enabled === true
+}
+
+/**
+ * Wave P1-B (`UpdateGroupTask` force-close):
+ * Route via `hex_native_command` IF AND ONLY IF supplying a non-empty human `force_reason`.
+ * Normal task updates without `force_reason` MUST stay on `hex_command`.
+ */
+export function shouldRouteUpdateGroupTaskNative(
+  req: Pick<Extract<CommandRequest, { op: 'update_group_task' }>, 'force_reason'>,
+): boolean {
+  return typeof req.force_reason === 'string' && req.force_reason.trim().length > 0
 }
 
 /**
@@ -373,6 +400,22 @@ export function assertCommandChannelAllowed(
         recovery_action: { kind: 'none' },
       })
     }
+    if (req.op === 'upsert_user_hook' && shouldRouteUpsertUserHookNative(req.spec)) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'UpsertUserHook(enabled=true) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
+    if (req.op === 'update_group_task' && shouldRouteUpdateGroupTaskNative(req)) {
+      throw new ProtocolErrorException({
+        code: 'unauthorized',
+        message: 'UpdateGroupTask(force_reason) requires hex_native_command',
+        retryable: false,
+        recovery_action: { kind: 'none' },
+      })
+    }
     if (req.op === 'run_git_sync_op' && req.sync_op.kind === 'push') {
       throw new ProtocolErrorException({
         code: 'unauthorized',
@@ -416,6 +459,22 @@ export function assertCommandChannelAllowed(
     throw new ProtocolErrorException({
       code: 'unauthorized',
       message: 'UpsertExternalMcpServer only permits hex_native_command when transport_kind=stdio and enabled=true',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  if (req.op === 'upsert_user_hook' && !shouldRouteUpsertUserHookNative(req.spec)) {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: 'UpsertUserHook only permits hex_native_command when enabled=true',
+      retryable: false,
+      recovery_action: { kind: 'none' },
+    })
+  }
+  if (req.op === 'update_group_task' && !shouldRouteUpdateGroupTaskNative(req)) {
+    throw new ProtocolErrorException({
+      code: 'unauthorized',
+      message: 'UpdateGroupTask only permits hex_native_command when force_reason is non-empty',
       retryable: false,
       recovery_action: { kind: 'none' },
     })
@@ -508,6 +567,25 @@ export function normalizeCommandForWire(req: CommandRequest): CommandRequest {
       return req.stash_op.kind === 'drop'
         ? { ...req, stash_op: { ...req.stash_op, host_approval_receipt_id: null } }
         : req
+    case 'update_group_task': {
+      const normalizedForceReason =
+        typeof req.force_reason === 'string' && req.force_reason.trim().length > 0
+          ? req.force_reason.trim()
+          : null
+      return {
+        op: 'update_group_task',
+        task_id: req.task_id,
+        expected_rev: req.expected_rev,
+        title: req.title ?? null,
+        done_means: req.done_means ?? null,
+        status: req.status ?? null,
+        priority: req.priority ?? null,
+        owner_bot_id: req.owner_bot_id ?? null,
+        linked_turn_id: req.linked_turn_id ?? null,
+        linked_rel_paths: req.linked_rel_paths ?? null,
+        force_reason: normalizedForceReason,
+      }
+    }
     case 'send_message':
       return {
         ...req,

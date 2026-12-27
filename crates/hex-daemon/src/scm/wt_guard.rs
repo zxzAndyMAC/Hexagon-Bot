@@ -35,7 +35,7 @@ pub fn validate_wt_rel_path(rel: &str, shield: &PrivacyShield) -> Result<()> {
             return Err(Error::Denied);
         }
     }
-    if !shield.evaluate(rel, false).is_allowed() {
+    if !shield.evaluate_skill_readable(rel, false).is_allowed() {
         return Err(Error::Denied);
     }
     Ok(())
@@ -80,7 +80,8 @@ pub(crate) fn verify_rel_path_nofollow(
     match fstatat(&dir, leaf.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(st) => {
             let kind = st.st_mode & nix::libc::S_IFMT;
-            let ok = kind == nix::libc::S_IFREG || (!forbid_dir && kind == nix::libc::S_IFDIR);
+            let ok = (kind == nix::libc::S_IFREG && st.st_nlink == 1)
+                || (!forbid_dir && kind == nix::libc::S_IFDIR);
             if ok { Ok(()) } else { Err(Error::Denied) }
         }
         Err(Errno::ENOENT) if allow_missing => Ok(()),
@@ -110,12 +111,18 @@ pub(crate) fn read_rel_file_nofollow_bounded(
     let file =
         fs::File::from(openat(&dir, leaf.as_str(), fl, Mode::empty()).map_err(|_| Error::Denied)?);
     let opened = file.metadata()?;
-    if !opened.is_file() || opened.dev() != st.st_dev as u64 || opened.ino() != st.st_ino {
+    if !opened.is_file()
+        || opened.nlink() != 1
+        || opened.dev() != st.st_dev as u64
+        || opened.ino() != st.st_ino
+    {
         return Err(Error::Denied);
     }
     let mut bytes = Vec::new();
-    file.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
+    (&file)
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes || file.metadata()?.nlink() != 1 {
         return Err(Error::Denied);
     }
     Ok(bytes)
@@ -199,19 +206,55 @@ pub(crate) fn redact_diff_entry(entry: &mut DiffFileEntry) {
 /// 1. Every staged path must pass `PrivacyShield` + `O_NOFOLLOW`.
 /// 2. Staged diff content must pass `SecretRedactor::inspect` fail-closed.
 pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> Result<()> {
+    // Raw NUL pairs include the index mode even when the working copy was replaced.
     let names = run_git_bounded(
         repo,
-        &["diff", "--cached", "--name-only", "-z"],
+        &["diff", "--cached", "--raw", "--no-renames", "-z"],
         None,
         GUARD_TIMEOUT,
     )?;
     if !names.success || names.stdout_truncated {
         return Err(Error::Denied);
     }
-    for raw in names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let rel = std::str::from_utf8(raw).map_err(|_| Error::Denied)?;
-        validate_wt_rel_path(rel, shield)?;
-        verify_rel_path_nofollow(repo, rel, true, true)?;
+    let mut records = names.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let mut blocked = 0;
+    while let Some(header) = records.next() {
+        let raw = records.next().ok_or(Error::Denied)?;
+        let mode = header.split(|&b| b == b' ').nth(1);
+        let mut safe = matches!(mode, Some(b"100644" | b"100755" | b"000000"))
+            && std::str::from_utf8(raw).is_ok_and(|rel| {
+                validate_wt_rel_path(rel, shield).is_ok()
+                    && verify_rel_path_nofollow(repo, rel, true, true).is_ok()
+            });
+        // A binary diff or a partial hunk cannot attest to the whole staged instruction.
+        if safe
+            && mode != Some(b"000000".as_slice())
+            && let Ok(path) = std::str::from_utf8(raw)
+            && hex_core::privacy_shield::is_safe_workspace_skill_path(path, false)
+        {
+            let blob = run_git_bounded(
+                repo,
+                &["cat-file", "blob", &format!(":{path}")],
+                None,
+                GUARD_TIMEOUT,
+            )?;
+            safe = blob.success
+                && !blob.stdout_truncated
+                && !blob.stdout.contains(&0)
+                && std::str::from_utf8(&blob.stdout)
+                    .is_ok_and(|text| SecretRedactor::new().inspect_workspace_source(text).is_ok());
+        }
+        if !safe {
+            blocked += 1;
+        }
+    }
+    if blocked > 0 {
+        return Err(Error::Protocol(Box::new(hex_protocol::ProtocolError::new(
+            ErrorCode::SecretRedactionBlocked,
+            format!(
+                "{blocked} staged file(s) blocked by PrivacyShield. Unstage the sensitive files in a terminal before committing."
+            ),
+        ))));
     }
     let args = [
         "diff",
@@ -226,7 +269,7 @@ pub(crate) fn verify_staged_commit_safe(repo: &Path, shield: &PrivacyShield) -> 
     }
     SecretRedactor::new()
         .inspect(&String::from_utf8_lossy(&diff.stdout))
-        .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+        .map_err(|_| Error::Public(ErrorCode::SecretRedactionBlocked, "Sensitive data detected in the index. Remove it and stage the cleaned files before committing."))?;
     Ok(())
 }
 

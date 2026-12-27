@@ -203,7 +203,11 @@ export interface W3SliceHost {
   cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
   refreshMcpServers: (workspaceScopeId?: WorkspaceScopeId | null) => Promise<void>
-  refreshSkills: (workspaceScopeId?: WorkspaceScopeId | null, botId?: BotId | null) => Promise<void>
+  refreshSkills: (
+    workspaceScopeId?: WorkspaceScopeId | null,
+    botId?: BotId | null,
+    opts?: { preserveManifests?: boolean },
+  ) => Promise<void>
   refreshMemories: () => Promise<void>
   pushToast: (toast: { tone: ToastTone; text: string; code?: string }) => number
 }
@@ -259,6 +263,7 @@ export interface ProjectsNeedsYouSlice {
   projects: ProjectEntry[]
   needsYouEntries: NeedsYouEntry[]
   lookAroundSuggestions: LookAroundSuggestion[]
+  lookAroundErrorByBot: Record<BotId, string | null>
   resolvingNeedsYouId: NeedsYouEntryId | null
   resolvingToolApprovalId: ToolApprovalId | null
 

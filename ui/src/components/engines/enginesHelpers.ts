@@ -66,6 +66,7 @@ export function effectiveDispatchReadiness(b: AgentBackendStatus): BackendDispat
 
 /** Detects installed/detected CLIs whose driver is not yet enabled (e.g. protocol_incompatible or dispatch_readiness mismatch). */
 export function isDriverUnsupported(b: AgentBackendStatus): boolean {
+  if (b.execution_readiness?.kind === 'unsupported_upstream') return true
   return (
     (b.orthogonal.installation.kind === 'available' &&
       (b.orthogonal.protocol.kind === 'incompatible' ||
@@ -74,7 +75,39 @@ export function isDriverUnsupported(b: AgentBackendStatus): boolean {
   )
 }
 
+/** P1-6A (`INV-P1BC-11`): explicit upstream-unsupported engine (e.g. unisolated Devin daemon). */
+export function isUpstreamUnsupported(b: AgentBackendStatus): boolean {
+  return b.execution_readiness?.kind === 'unsupported_upstream'
+}
+
+/** Extracts user-facing detail text from `execution_readiness` when present (`reason` / `login_hint` / `caveat`). */
+export function executionReadinessNote(
+  b: AgentBackendStatus,
+): { kind: 'auth_required' | 'experimental' | 'unsupported_upstream'; text: string } | null {
+  const er = b.execution_readiness
+  if (!er) return null
+  if (er.kind === 'unsupported_upstream') {
+    return { kind: 'unsupported_upstream', text: er.reason }
+  }
+  if (er.kind === 'auth_required') {
+    return { kind: 'auth_required', text: er.login_hint }
+  }
+  if (er.kind === 'experimental') {
+    return { kind: 'experimental', text: er.caveat }
+  }
+  return null
+}
+
 export function isBackendDispatchReady(b: AgentBackendStatus): boolean {
+  if (b.execution_readiness != null) {
+    if (
+      b.execution_readiness.kind === 'unsupported_upstream' ||
+      b.execution_readiness.kind === 'auth_required' ||
+      b.execution_readiness.kind === 'install_required'
+    ) {
+      return false
+    }
+  }
   if (isDriverUnsupported(b)) return false
   const readiness = effectiveDispatchReadiness(b)
   return readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo'
@@ -98,15 +131,34 @@ export function summarizeEngineReadiness(backends: readonly AgentBackendStatus[]
   return { ready, total, actionNeeded, probing }
 }
 
-/** D59 honest status dot + neutral micro-badge mapping (native CLI/ACP always local direct; DirectLlm API). */
+/** D59 + P1-6A honest status dot + neutral micro-badge mapping (NEVER fake green when execution_readiness or dispatch_readiness blocks). */
 export function readinessBadgeMeta(
   b: AgentBackendStatus,
   t: (k: string) => string,
 ): { dot: 'on' | 'warn' | 'err' | 'off'; label: string; microBadge?: string } {
+  if (b.execution_readiness?.kind === 'unsupported_upstream') {
+    return { dot: 'off', label: t('engines.execUnsupportedUpstream') }
+  }
+  if (b.execution_readiness?.kind === 'auth_required') {
+    return { dot: 'warn', label: t('engines.execAuthRequired') }
+  }
+  if (b.execution_readiness?.kind === 'install_required') {
+    return { dot: 'off', label: t('engines.execInstallRequired') }
+  }
   if (isDriverUnsupported(b)) {
     return { dot: 'off', label: t('engines.stateDriverUnsupported') }
   }
   const readiness = effectiveDispatchReadiness(b)
+  if (
+    b.execution_readiness?.kind === 'experimental' &&
+    (readiness === 'ready_direct' || readiness === 'ready_relay' || readiness === 'ready_demo')
+  ) {
+    return {
+      dot: 'warn',
+      label: t('engines.execExperimental'),
+      microBadge: b.kind === 'direct_llm' ? t('engines.filterApi') : t('engines.modeDirect'),
+    }
+  }
   switch (readiness) {
     case 'ready_direct':
       return { dot: 'on', label: t('engines.stateReady'), microBadge: t('engines.modeDirect') }
@@ -212,7 +264,29 @@ export function protocolStateLabel(state: ProtocolState, t: (k: string) => strin
   }
 }
 
-export function guideSummaryCopy(backend: AgentBackendStatus, t: (k: string) => string): string {
+export function guideSummaryCopy(
+  backend: AgentBackendStatus,
+  t: (k: string, opts?: Record<string, unknown>) => string,
+): string {
+  const er = backend.execution_readiness
+  if (er != null) {
+    switch (er.kind) {
+      case 'unsupported_upstream':
+        return t('engines.guideDescUnsupportedUpstream', { reason: er.reason })
+      case 'auth_required':
+        return er.login_hint || t('engines.guideDescCliAuth')
+      case 'install_required':
+        return backend.orthogonal.installation.kind === 'ambiguous'
+          ? t('engines.guideDescAmbiguous')
+          : t('engines.guideDescNotInstalled')
+      case 'experimental':
+        return t('engines.guideDescExperimental', { caveat: er.caveat })
+      case 'ready':
+        return backend.ui_status.primary === 'quota_exhausted'
+          ? t('engines.guideDescQuota')
+          : t('engines.guideDescReady')
+    }
+  }
   if (isDriverUnsupported(backend)) {
     return t('engines.guideDescDriverUnsupported')
   }

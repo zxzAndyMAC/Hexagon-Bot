@@ -106,7 +106,7 @@ impl Live {
             || self.installation.agent() != target.agent
             || !matches!(
                 target.agent,
-                Agent::Agy | Agent::Codex | Agent::Claude | Agent::Gemini
+                Agent::Agy | Agent::Codex | Agent::Claude | Agent::Gemini | Agent::OpenCode
             )
             || !self.installation.in_controlled_root()
             || self.installation.trust_tier() == super::TrustTier::UserLocalUnsigned

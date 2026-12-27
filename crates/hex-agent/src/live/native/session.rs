@@ -17,6 +17,7 @@ pub enum NativeProtocol {
     ClaudeStream,
     GeminiAcp,
     AgyAcp,
+    OpenCodeAcp,
     /// Positive installation evidence for an older build only. No runtime retry.
     LegacyCodex,
 }
@@ -133,6 +134,7 @@ pub trait NativeHost: Sync {
 pub use super::process::{
     NativeMailbox, NativeReply, NativeResult, NativeSteer, NativeTurn, native_mailbox,
 };
+pub use super::{devin_acp, opencode_acp};
 
 struct Lease<'a, H: NativeHost> {
     host: &'a H,
@@ -266,11 +268,11 @@ impl<'a, H: NativeHost> Run<'a, H> {
         mut turns: mpsc::Receiver<NativeTurn>,
     ) -> Result<()> {
         use NativeProtocol::*;
-        let protocol = self.binding().protocol;
-        let mut acp = None;
+        let (protocol, mut acp, mut oc) = (self.binding().protocol, None, None);
         match protocol {
             CodexAppServer => self.codex_open(resume).await?,
             GeminiAcp | AgyAcp => acp = Some(self.acp_open(resume, acp_model).await?),
+            OpenCodeAcp => oc = Some(self.opencode_open(resume, acp_model).await?),
             ClaudeStream | LegacyCodex => {}
         }
         while let Some(mut turn) = turns.recv().await {
@@ -294,6 +296,10 @@ impl<'a, H: NativeHost> Run<'a, H> {
                 ClaudeStream => self.claude_turn(&turn.prompt).await?,
                 GeminiAcp | AgyAcp => {
                     self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
+                        .await?
+                }
+                OpenCodeAcp => {
+                    self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?)
                         .await?
                 }
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
@@ -341,6 +347,7 @@ impl Installation {
                 (Engine::Codex, CodexAppServer | LegacyCodex)
                     | (Engine::Gemini, GeminiAcp)
                     | (Engine::Agy, AgyAcp)
+                    | (Engine::OpenCode, OpenCodeAcp)
                     | (Engine::Claude, ClaudeStream)
             )
         {
@@ -353,17 +360,15 @@ impl Installation {
             .or_else(std::env::home_dir)
             .ok_or(Denied)?;
         let home = home.as_path();
-        if binding.binary != spec.expected_sha256
-            || self.selection.iter().any(|arg| arg == "--image")
-        {
+        if binding.binary != spec.expected_sha256 || self.selection.iter().any(|a| a == "--image") {
             return Err(Denied);
         }
         if let Some(id) = resume {
             identifier(&Value::from(id))?;
             host.redactor().inspect(id).map_err(|_| Denied)?;
-            (binding.protocol != LegacyCodex)
-                .then_some(())
-                .ok_or(Denied)?;
+            if binding.protocol == LegacyCodex {
+                return Err(Denied);
+            }
             host.resume(&binding, id)?;
         }
         let root = File::options()
@@ -436,13 +441,10 @@ impl Installation {
         let unresolved = run.lease.unresolved;
         host.set_unresolved_direct_effects(!run.in_flight_direct_effects.is_empty());
         drop(run);
-        if unresolved
-            || !cancel
+        let ok = !unresolved
+            && cancel
                 .group_exit()
-                .is_some_and(|e| e.leader_reaped && e.group == Cleanup::Confirmed)
-        {
-            return Err(AgentError::UnknownWrite);
-        }
-        result
+                .is_some_and(|e| e.leader_reaped && e.group == Cleanup::Confirmed);
+        ok.then_some(result).ok_or(AgentError::UnknownWrite)?
     }
 }

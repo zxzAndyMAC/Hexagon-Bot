@@ -413,6 +413,7 @@
     "cadence24h": "毎日",
     "lookAroundRunNow": "今すぐ巡回",
     "lookAroundSaved": "パトロール設定を保存しました",
+    "lookAroundSaveError": "パトロール設定を更新できませんでした。",
     "lookAroundTriggered": "自主パトロールを開始しました",
     "lookAroundSuggestionsTitle": "保留中の提案（{{count}}）",
     "lookAroundDispatch": "セッションへ送る",
@@ -576,7 +577,14 @@
     "stateDriverUnsupported": "ドライバー未対応",
     "actionViewDetails": "詳細を見る",
     "guideDescDriverUnsupported": "ローカル CLI は検出されましたが、現在のバージョンではこのエンジンの実行ドライバーが未有効です。",
-    "guideDriverUnsupportedDetail": "再インストールは不要です。現在のリリースではこのエンジンの実行ドライバーが未対応のため、他の利用可能なエンジンを選択してください。"
+    "guideDriverUnsupportedDetail": "再インストールは不要です。現在のリリースではこのエンジンの実行ドライバーが未対応のため、他の利用可能なエンジンを選択してください。",
+    "execUnsupportedUpstream": "利用不可",
+    "execAuthRequired": "ログインが必要",
+    "execInstallRequired": "インストールが必要",
+    "execExperimental": "実験的",
+    "guideDescUnsupportedUpstream": "ローカルワークスペースでは現在無効です：{{reason}}",
+    "guideDescExperimental": "実験的なローカルエンジン：{{caveat}}",
+    "guideUnsupportedUpstreamDetail": "ローカルワークスペースの分離が検証されるまで、このエンジンは無効のままになります。クラウド専用エンドポイントは混在しません。"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -1284,6 +1292,7 @@
     "commentAuthorSystem": "システム",
     "taskBucket": {
       "in_progress": "進行中",
+      "waiting": "待機中",
       "needs_you": "要確認",
       "planned": "予定",
       "closed": "完了"
@@ -1393,6 +1402,7 @@
     "newFolder": "新規フォルダ",
     "newFolderPlaceholder": "フォルダ名",
     "nonGitRepo": "Gitリポジトリ外",
+    "unbornBranchHint": "{{branch}}（コミットなし）",
     "pathCopiedToast": "パスをコピーしました",
     "protectedEntryHint": "保護された項目やルートは変更・削除できません",
     "refreshTree": "ツリーを更新",
@@ -1605,6 +1615,7 @@
     "priceUnknownTokensOnly": "価格不明 · トークンのみ",
     "signedOutHint": "未ログイン — ログインで枠を表示",
     "apiUnavailableHint": "枠 API 未公開",
+    "cliQueryUnsupportedHint": "このエンジンでは使用量照会を利用できません",
     "signInLink": "ログイン →"
   },
   "reasoning": {
@@ -1831,6 +1842,8 @@
     "rejectBtn": "拒否",
     "rejected": "拒否済み",
     "rejectedByUser": "ユーザーにより拒否されました",
+    "showAllPaths": "すべてのパスを表示（他 {{count}} 件）",
+    "showFewerPaths": "パス一覧を折りたたむ",
     "guardianSourceDeterministic": "決定論的ルール",
     "guardianSourcePrewarmed": "プリウォーム Guardian",
     "guardianSourceFallback": "安全フォールバック手動承認"
@@ -1840,7 +1853,15 @@
     "reconnectingDaemon": "Hexagon デーモンへ再接続中…",
     "restoredSessionsNotice": "再接続しました · {{count}} セッションを復元",
     "retryNow": "今すぐ再試行",
-    "waitingSystemConfirm": "確認を待機中…"
+    "waitingSystemConfirm": "確認を待機中…",
+    "wakeRacingReconnect": "スリープ復帰後に再接続しています…",
+    "backoffReconnect": "ローカルサービスへ再接続中（{{attempt}} 回目、{{delayMs}}ms 後に再試行）…",
+    "recoveryCardTitle": "接続が回復しました",
+    "recoveryIncrementalSummary": "ライブストリームを欠落なく再開しました。",
+    "recoveryResyncSummary": "再接続後にワークスペースとセッション状態を再同期しました。",
+    "recoveryDowntime": "切断時間 {{duration}}",
+    "recoveryUnconfirmedWriteWarning": "切断時に実行中だった未確認の書き込み操作が {{count}} 件あります。自動再送は行われていないため、再実行前に確認してください。",
+    "recoveryReviewPending": "保留項目を確認"
   },
   "search": {
     "title": "会話履歴を検索",
@@ -2657,6 +2678,58 @@
     "newTurnsBadge": "新規ターン {{count}} 件",
     "editsLabel": "変更ファイル",
     "pendingLabel": "残作業",
-    "claudeEpochCaveat": "CLI セッション中にワークスペースルールまたは権限モードが変更されました。最新ルールを反映するため新しいコンテキストエポックの開始を推奨します。"
+    "claudeEpochCaveat": "CLI セッション中にワークスペースルールまたは権限モードが変更されました。最新ルールを反映するため新しいコンテキストエポックの開始を推奨します。",
+    "switchToCli": "ネイティブ CLI へ切替",
+    "returnToChat": "構造化チャットに戻る",
+    "switchingToCli": "CLI へ切替中…",
+    "reconcilingExit": "CLI の変更を同期中…",
+    "noEligibleCliTitle": "対応するローカル CLI エンジンを選択するか、カスタム CLI アダプターを追加してください。",
+    "ptyOwnerBadge": "ネイティブ CLI 実行中",
+    "claudeEpochRecommendedTitle": "新しいコンテキスト区切りの開始を推奨",
+    "startNewEpochBtn": "新しいコンテキスト区切りを開始",
+    "claudeEpochRotateHint": "ネイティブ CLI でのルール・権限変更後にコンテキストを更新"
+  },
+  "tier0Manifest": {
+    "sectionTitle": "カスタム CLI アダプター",
+    "sectionSubtitle": "明示的な絶対実行パスと制限された環境変数リストで追加のローカル CLI を登録します。",
+    "addManifest": "CLI アダプターを追加",
+    "emptyState": "カスタム CLI アダプターはまだ登録されていません。",
+    "slashEscapeBadge": "スラッシュコマンド対応",
+    "toggleEnabledAria": "{{name}} CLI アダプターを切り替え",
+    "binPathLabel": "実行ファイルパス",
+    "binPathHelp": "絶対パスのみ指定可能です（例：/opt/homebrew/bin/tool）。相対パスやシェル記号は拒否されます。",
+    "transcriptGlobLabel": "ログファイルパターン",
+    "transcriptGlobHelp": "終了時の変更要約に使用するワークスペース相対パターン（任意）。",
+    "editDialogTitle": "CLI アダプターを編集",
+    "addDialogTitle": "CLI アダプターを追加",
+    "dialogDesc": "単一書き込みターミナル切替用のローカル CLI を設定します。認証情報は保存されません。",
+    "manifestIdLabel": "アダプター ID",
+    "displayNameLabel": "表示名",
+    "newArgsLabel": "新規セッション引数",
+    "resumeArgsLabel": "再開引数",
+    "resumeArgsHelp": "再開引数を指定する場合は {session_id} を 1 回だけ含めてください。",
+    "sessionRegexLabel": "セッション ID パターン",
+    "sessionRegexHelp": "^[A-Za-z0-9_-]+$ のような安全なアンカー付き文字クラスを指定します。",
+    "envAllowlistLabel": "許可する環境変数",
+    "envAllowlistHelp": "ロケール変数のみ許可され、秘密情報は渡されません。",
+    "supportsSlashLabel": "スラッシュエスケープに対応",
+    "enabledLabel": "有効",
+    "deleteDialogTitle": "CLI アダプターを削除",
+    "deleteDialogDesc": "カスタム CLI アダプター「{{name}}」を削除しますか？",
+    "savedToast": "CLI アダプター「{{name}}」を保存しました",
+    "deletedToast": "CLI アダプターを削除しました",
+    "errors": {
+      "invalid_manifest_id": "アダプター ID には英数字、ドット、アンダースコア、ハイフンのみ使用できます。",
+      "invalid_display_name": "制御文字や機密情報を含まない有効な表示名を入力してください。",
+      "invalid_bin_path": "実行ファイルパスは相対要素やシェルメタ文字を含まない絶対パスである必要があります。",
+      "invalid_bin_sha256": "バイナリチェックサムは 64 文字の小文字 16 進数で指定してください。",
+      "invalid_new_args": "新規セッション引数に無効なフラグ、シェル記号、または禁止されたディレクトリ指定が含まれています。",
+      "invalid_resume_args": "再開引数に無効なフラグ、シェル記号、または禁止されたディレクトリ指定が含まれています。",
+      "resume_args_require_session_slot": "再開引数には {session_id} をちょうど 1 回含める必要があります。",
+      "invalid_env_allowlist": "許可する環境変数は LANG と LC_ALL のみです。",
+      "invalid_session_id_regex": "セッション ID パターンは ^[A-Za-z0-9_-]+$ のような安全な文字クラスである必要があります。",
+      "invalid_transcript_glob": "ログファイルパターンは '..' を含まないワークスペース相対パスである必要があります。",
+      "payload_too_large": "CLI アダプター設定が最大サイズを超えています。"
+    }
   }
 }

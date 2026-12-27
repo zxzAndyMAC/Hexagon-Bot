@@ -13,6 +13,7 @@ mod effort;
 mod media;
 mod native_stream;
 mod p1b_mcp;
+mod p1c_engines;
 mod probe;
 pub(super) mod requests;
 mod speech;

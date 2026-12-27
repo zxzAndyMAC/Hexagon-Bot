@@ -26,6 +26,7 @@ struct Job {
     sending: Mutex<()>,
     stop: Arc<AtomicBool>,
     log: Arc<Mutex<Log>>,
+    tail: Option<Arc<Mutex<crate::pty::cli_lease::BoundedTailRing>>>,
     thread: Mutex<Option<thread::JoinHandle<Result<()>>>>,
 }
 impl Job {
@@ -376,6 +377,7 @@ fn monitor(
     id: PtySessionId,
     stop: Arc<AtomicBool>,
     log: Arc<Mutex<Log>>,
+    tail: Option<Arc<Mutex<crate::pty::cli_lease::BoundedTailRing>>>,
     changes: Changes,
 ) -> Result<()> {
     let mut line = PendingLine::default();
@@ -399,6 +401,11 @@ fn monitor(
             break stopping;
         };
         let text = std::str::from_utf8(&frame.text).map_err(|_| Error::Invalid)?;
+        if let Some(ring) = &tail
+            && let Ok(mut guard) = ring.lock()
+        {
+            guard.push(&frame.text);
+        }
         let mut start = 0;
         require(p.wire_offsets().len() == frame.events.len())?;
         for (&offset, event) in p.wire_offsets().iter().zip(frame.events) {
@@ -580,7 +587,7 @@ impl Kernel {
                     (stop.clone(), log.clone(), self.changes.clone(), id.clone());
                 let worker = thread::Builder::new()
                     .name("pty-output".into())
-                    .spawn(move || monitor(terminal, target, token, events, changes))?;
+                    .spawn(move || monitor(terminal, target, token, events, None, changes))?;
                 jobs.insert(
                     id,
                     Arc::new(Job {
@@ -590,6 +597,7 @@ impl Kernel {
                         sending: Mutex::new(()),
                         stop,
                         log,
+                        tail: None,
                         thread: Mutex::new(Some(worker)),
                     }),
                 );
@@ -765,6 +773,304 @@ impl Kernel {
             }
             _ => Err(Error::Invalid),
         }
+    }
+
+    pub(super) fn start_cli_pty(
+        &self,
+        s: &Session,
+        session_id: SessionId,
+        workspace_scope_id: Option<WorkspaceScopeId>,
+        spec: crate::pty::cli_lease::CliSpawnSpec,
+        dimensions: PtyDimensions,
+    ) -> Result<PtySessionSummary> {
+        size(dimensions)?;
+        let owner = self.owner(s, Some(session_id.clone()), workspace_scope_id.clone())?;
+        let key = Uuid::now_v7();
+        self.authorize(s, key, Op::Run)?;
+        let id = PtySessionId::new(key.to_string());
+        let terminal = Terminal::managed_exec(
+            &spec.program,
+            &spec.args,
+            &spec.cwd,
+            spec.home.as_deref(),
+            dimensions,
+            &spec.env_allowlist,
+            spec.title.clone(),
+        )?;
+        let pty = PtySessionSummary {
+            pty_session_id: id.clone(),
+            session_id: Some(session_id),
+            workspace_scope_id,
+            dimensions,
+            state: PtySessionState::Running,
+            started_at_ms: now()?,
+            title: Some(spec.title),
+            raw_ansi: true,
+        };
+        let input = terminal.input()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let log = Arc::new(Mutex::new(Log {
+            summary: Some(pty.clone()),
+            ..Log::default()
+        }));
+        let tail = Arc::new(Mutex::new(crate::pty::cli_lease::BoundedTailRing::new()));
+        let mut jobs = self
+            .resources
+            .terminals
+            .jobs
+            .lock()
+            .map_err(|_| Error::Stopped)?;
+        if jobs.len() >= 16 {
+            jobs.retain(|_, j| !j.log.lock().is_ok_and(|l| l.exit.is_some()));
+        }
+        if jobs.len() >= 16 {
+            return Err(Error::Rpc(ErrorCode::QuotaExhausted));
+        }
+        let (token, events, tail_worker, changes, target) = (
+            stop.clone(),
+            log.clone(),
+            tail.clone(),
+            self.changes.clone(),
+            id.clone(),
+        );
+        let worker = thread::Builder::new()
+            .name("cli-pty-output".into())
+            .spawn(move || monitor(terminal, target, token, events, Some(tail_worker), changes))?;
+        jobs.insert(
+            id,
+            Arc::new(Job {
+                owner,
+                input,
+                express: AtomicUsize::new(0),
+                sending: Mutex::new(()),
+                stop,
+                log,
+                tail: Some(tail),
+                thread: Mutex::new(Some(worker)),
+            }),
+        );
+        Ok(pty)
+    }
+
+    pub(super) fn wait_and_take_cli_pty_tail(
+        &self,
+        s: &Session,
+        pty_session_id: &PtySessionId,
+        grace_ms: u64,
+    ) -> Result<(Cleanup, String)> {
+        let job = self.job(s, pty_session_id)?;
+        let grace = std::time::Instant::now() + Duration::from_millis(grace_ms);
+        while std::time::Instant::now() < grace {
+            if job.log.lock().is_ok_and(|l| l.exit.is_some()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let cleanup = job.stop()?;
+        let tail = job
+            .tail
+            .as_ref()
+            .and_then(|t| t.lock().ok().map(|r| r.snapshot_utf8()))
+            .unwrap_or_default();
+        Ok((cleanup, tail))
+    }
+
+    pub(super) fn distill_cli_tail_via_utility(
+        &self,
+        input: &hex_core::cli_interop::DistillationInput,
+        turns: u32,
+    ) -> (Option<String>, Vec<String>, Vec<String>, bool) {
+        use rusqlite::OptionalExtension;
+        let backend = self
+            .store
+            .db
+            .call(|db| {
+                let q = "SELECT backend FROM background_utility_route WHERE singleton=1";
+                Ok(db
+                    .query_row(q, [], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .map(BackendId::new))
+            })
+            .ok()
+            .flatten();
+        let raw = backend.and_then(|b| {
+            let prompt = format!(
+                "Return JSON {{\"goal\":str,\"edits\":[str],\"pending\":[str],\"auth_changed\":bool}}.\nPTY:\n{}\nDIFF:\n{}",
+                input.pty_tail, input.diff_stat
+            );
+            turns::live::utility::infer_bounded(
+                self.providers.clone(),
+                b,
+                prompt,
+                Duration::from_secs(6),
+                None,
+            )
+            .ok()
+            .flatten()
+        });
+        crate::pty::parse_or_fallback_distill(raw.as_deref(), input, turns)
+    }
+
+    pub(super) fn commit_cli_interop_delta(
+        db: &Connection,
+        lease: &CliInteropLeaseView,
+        summary: &mut CliInteropReconcileSummary,
+    ) -> Result<()> {
+        let mut sess = SessionSummary::get(db, &lease.session_id)?;
+        let su = Uuid::parse_str(lease.session_id.as_str()).map_err(|_| Error::Invalid)?;
+        let bu = Uuid::parse_str(lease.bot_id.as_str()).map_err(|_| Error::Invalid)?;
+        let back_u = Uuid::parse_str(lease.backend_id.as_str()).unwrap_or_else(|_| Uuid::now_v7());
+        let (tk, own) = match &sess.target {
+            SessionTarget::DirectBot { bot_id } => (
+                "bot",
+                Uuid::parse_str(bot_id.as_str()).map_err(|_| Error::Invalid)?,
+            ),
+            SessionTarget::GroupChat { group_id } => (
+                "group",
+                Uuid::parse_str(group_id.as_str()).map_err(|_| Error::Invalid)?,
+            ),
+        };
+        let cu = Bot::find(db, &lease.bot_id)?
+            .and_then(|b| Uuid::parse_str(b.fallback_chain_id.as_str()).ok())
+            .unwrap_or_else(Uuid::now_v7);
+        let (tu, au) = (Uuid::now_v7(), Uuid::now_v7());
+        db.execute("INSERT OR IGNORE INTO fallback_chains VALUES(?)", [cu])?;
+        db.execute(
+            "INSERT OR IGNORE INTO bots VALUES(?,?)",
+            rusqlite::params![bu, cu],
+        )?;
+        db.execute(
+            "INSERT OR IGNORE INTO sessions VALUES(?,?,?,?)",
+            rusqlite::params![
+                su,
+                tk,
+                own,
+                sess.workspace.scope_id().map(WorkspaceScopeId::as_str)
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO turns VALUES(?1,?2,?3,0,'closed')",
+            rusqlite::params![tu, su, bu],
+        )?;
+        db.execute(
+            "INSERT INTO attempts VALUES(?1,?2,0,?3,'closed',1)",
+            rusqlite::params![au, tu, back_u],
+        )?;
+        let q_ev = "INSERT INTO canonical_events SELECT ?1,?2,coalesce(max(seq),0)+1,?3,'cli_interop_delta',?4 FROM canonical_events WHERE session_id=?2 RETURNING seq";
+        let seq: i64 = db.query_row(
+            q_ev,
+            rusqlite::params![Uuid::now_v7(), su, au, json(summary)?],
+            |r| r.get(0),
+        )?;
+        summary.synced_through_seq = Some(safe(seq.max(0) as u64)?);
+        let kind = TimelineEntryKind::CliInteropDelta {
+            lease_id: lease.lease_id.clone(),
+            backend_id: lease.backend_id.clone(),
+            handoff_mode: lease.handoff_mode,
+            summary: summary.clone(),
+        };
+        summary.timeline_entry_seq = Some(sessions::append(db, &mut sess, kind)?);
+        let q_bb = "INSERT INTO backend_bindings(id,session_id,bot_id,backend_id,native_session_id,synced_through_seq) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id,bot_id,backend_id) DO UPDATE SET synced_through_seq=max(backend_bindings.synced_through_seq,excluded.synced_through_seq)";
+        db.execute(
+            q_bb,
+            rusqlite::params![Uuid::now_v7(), su, bu, back_u, au, seq],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn decode_cli_lease_row(
+        r: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<(CliInteropLeaseView, Option<String>)> {
+        let state = match r.get::<_, String>(5)?.as_str() {
+            "quiescing_for_cli" => CliInteropLeaseState::QuiescingForCli,
+            "cli_pty_owner" => CliInteropLeaseState::CliPtyOwner,
+            "reconciling_on_exit" => CliInteropLeaseState::ReconcilingOnExit,
+            _ => CliInteropLeaseState::StructuredActive,
+        };
+        let handoff_mode = if r.get::<_, String>(6)? == "shared_service_attach" {
+            CliInteropHandoffMode::SharedServiceAttach
+        } else {
+            CliInteropHandoffMode::ExclusiveLeaseHandoff
+        };
+        let started_at_ms =
+            SafeU64::new(r.get::<_, i64>(10)?.max(0) as u64).unwrap_or(SafeU64::ZERO);
+        let reconciled_at_ms = r
+            .get::<_, Option<i64>>(11)?
+            .and_then(|v| SafeU64::new(v.max(0) as u64).ok());
+        let last_reconcile = r
+            .get::<_, Option<String>>(9)?
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        Ok((
+            CliInteropLeaseView {
+                lease_id: UuidV7::new(r.get::<_, String>(0)?),
+                session_id: SessionId::new(r.get::<_, String>(1)?),
+                bot_id: BotId::new(r.get::<_, String>(2)?),
+                backend_id: BackendId::new(r.get::<_, String>(3)?),
+                native_session_id: r.get(4)?,
+                state,
+                handoff_mode,
+                pty_session_id: r.get::<_, Option<String>>(7)?.map(PtySessionId::new),
+                started_at_ms,
+                reconciled_at_ms,
+                last_reconcile,
+            },
+            r.get(8)?,
+        ))
+    }
+
+    pub(super) fn resolve_cli_backend_bin(&self, back_id: &BackendId) -> Result<(String, String)> {
+        let pick = |list: Vec<AgentBackendStatus>| {
+            list.into_iter()
+                .find(|b| b.backend_id == *back_id)
+                .map(|b| {
+                    let bin = match b.orthogonal.installation {
+                        InstallationState::Available {
+                            resolved_path: p, ..
+                        }
+                        | InstallationState::Ambiguous { pinned_path: p, .. } => p,
+                        _ => None,
+                    };
+                    (b.display_name, bin)
+                })
+        };
+        match pick(self.backends(true)?) {
+            Some((n, Some(p))) => Ok((n, p)),
+            Some(_) => match pick(self.scan(Some(false))?) {
+                Some((n, Some(p))) => Ok((n, p)),
+                Some(_) => Err(Error::Rpc(ErrorCode::BackendUnavailable)),
+                None => Err(Error::Rpc(ErrorCode::NotFound)),
+            },
+            None => Err(Error::Rpc(ErrorCode::NotFound)),
+        }
+    }
+
+    pub(super) fn cli_writer_busy(
+        db: &Connection,
+        sid: &SessionId,
+        bid: &BotId,
+        nid: Option<&str>,
+    ) -> Result<bool> {
+        let mem = turns::active_all(db)?
+            .into_iter()
+            .any(|(s, t)| s == *sid && t.bot_id == *bid);
+        let qn = "SELECT EXISTS(SELECT 1 FROM native_turns WHERE session=?1 AND subject=?2 AND pending=1)";
+        if mem
+            || cli_interop::has_active_cli_lease(db, sid, bid)?
+            || db.query_row(qn, rusqlite::params![sid.as_str(), bid.as_str()], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(true);
+        }
+        let qt = "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND bot_id=?2 AND status IN ('running','live'))";
+        if let (Ok(su), Ok(bu)) = (Uuid::parse_str(sid.as_str()), Uuid::parse_str(bid.as_str()))
+            && db.query_row(qt, rusqlite::params![su, bu], |r| r.get::<_, bool>(0))?
+        {
+            return Ok(true);
+        }
+        let qid = "SELECT EXISTS(SELECT 1 FROM cli_interop_leases WHERE native_session_id=?1 AND state!='structured_active')";
+        Ok(nid.map_or(Ok(false), |id| db.query_row(qid, [id], |r| r.get(0)))?)
     }
 
     pub(super) fn terminal_query(&self, s: &Session, q: Q) -> Result<R> {

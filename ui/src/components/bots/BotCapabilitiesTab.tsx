@@ -1,6 +1,6 @@
 // Bot Detail Tab 3: Independent Capabilities Mounting (Skills + Default Workspace #232 e2697 safe
 // + Mounted Connectors / MCP neutral summary).
-import { useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { FolderGit2, Plug, Puzzle, Shield } from 'lucide-react'
 import type { Bot, ToolPermissionProfile, WorkspaceScope, WorkspaceScopeId } from '@hexagon/protocol-ts'
@@ -24,16 +24,42 @@ export function BotCapabilitiesTab({
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const updateBotSettings = useAppStore((s) => s.updateBotSettings)
   const skillManifests = useAppStore((s) => s.skillManifests)
+  const botScopedBindings = useAppStore((s) => s.skillBindingsByBot[bot.bot_id])
   const skillBindings = useAppStore((s) => s.skillBindings)
   const skillUpdatingKey = useAppStore((s) => s.skillUpdatingKey)
+  const refreshSkills = useAppStore((s) => s.refreshSkills)
   const bindBotSkill = useAppStore((s) => s.bindBotSkill)
   const unbindBotSkill = useAppStore((s) => s.unbindBotSkill)
+  const settingsOpen = useAppStore((s) => s.settingsOpen)
   const connectors = useAppStore((s) => s.connectors)
   const mcpServers = useAppStore((s) => s.mcpServers)
   const openSettingsOnTab = useAppStore((s) => s.openSettingsOnTab)
 
   const [savingWs, setSavingWs] = useState(false)
   const [savingPerm, setSavingPerm] = useState(false)
+  const prevSettingsOpenRef = useRef(settingsOpen)
+
+  useEffect(() => {
+    void refreshSkills(bot.default_workspace_id ?? null, bot.bot_id, {
+      preserveManifests: bot.default_workspace_id == null,
+    })
+  }, [bot.bot_id, bot.default_workspace_id, refreshSkills])
+
+  useEffect(() => {
+    const wasOpen = prevSettingsOpenRef.current
+    prevSettingsOpenRef.current = settingsOpen
+    if (wasOpen && !settingsOpen) {
+      void refreshSkills(bot.default_workspace_id ?? null, bot.bot_id, {
+        preserveManifests: bot.default_workspace_id == null,
+      })
+    }
+  }, [settingsOpen, bot.bot_id, bot.default_workspace_id, refreshSkills])
+
+  const effectiveSkillBindings = useMemo(() => {
+    if (botScopedBindings !== undefined) return botScopedBindings
+    return skillBindings.filter((b) => b.target.kind === 'bot' && b.target.bot_id === bot.bot_id)
+  }, [botScopedBindings, skillBindings, bot.bot_id])
+
   const hasWorkspaceSkills = skillManifests.some((sk) => sk.scope.kind === 'workspace')
 
   const handlePermissionChange = async (nextKind: 'standard_workspace' | 'read_only') => {
@@ -124,7 +150,7 @@ export function BotCapabilitiesTab({
           ) : (
             <div className="flex flex-wrap gap-1.5">
               {skillManifests.map((sk) => {
-                const isBound = skillBindings.some(
+                const isBound = effectiveSkillBindings.some(
                   (b) =>
                     b.target.kind === 'bot' &&
                     b.target.bot_id === bot.bot_id &&

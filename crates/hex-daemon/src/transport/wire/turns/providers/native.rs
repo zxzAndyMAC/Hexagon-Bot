@@ -100,7 +100,7 @@ impl NativeProfile {
     pub(super) fn evidence(&self) -> Result<NativeEvidence> {
         let e = (self.probe)()?;
         let expected = match self.agent {
-            Agent::Agy => core::ProtocolAxis::Acp,
+            Agent::Agy | Agent::OpenCode => core::ProtocolAxis::Acp,
             Agent::Codex | Agent::Claude | Agent::Gemini => core::ProtocolAxis::Cli,
             _ => return Err(Error::Denied),
         };
@@ -123,6 +123,7 @@ impl NativeProfile {
             Agent::Claude => Installation::claude(),
             Agent::Gemini => Installation::gemini(),
             Agent::Agy => Installation::agy(),
+            Agent::OpenCode => Installation::opencode(),
             _ => return Err(Error::Denied),
         }
         .map_err(map_installation_error)?;
@@ -183,7 +184,7 @@ impl NativeProfile {
             spec.live.installation.verify_content()?;
             if !matches!(
                 self.agent,
-                Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy
+                Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy | Agent::OpenCode
             ) {
                 return Err(Error::Denied);
             }
@@ -232,7 +233,7 @@ impl NativeProfile {
             }
             let entry = spec.entry(model_id);
             require(entry.is_some() || spec.available_models.iter().any(|m| m == model_id))?;
-            if self.agent == Agent::Agy {
+            if matches!(self.agent, Agent::Agy | Agent::OpenCode) {
                 let level = requested
                     .map(|l| {
                         selection::LEVELS
@@ -328,7 +329,7 @@ impl Route {
             && live.direct()
         {
             let expected = match profile.agent {
-                Agent::Agy => core::ProtocolAxis::Acp,
+                Agent::Agy | Agent::OpenCode => core::ProtocolAxis::Acp,
                 Agent::Codex | Agent::Claude | Agent::Gemini => core::ProtocolAxis::Cli,
                 _ => return Err(Error::Denied),
             };
@@ -383,7 +384,7 @@ impl Route {
     ) -> Result<Self> {
         require(matches!(
             profile.agent,
-            Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy
+            Agent::Codex | Agent::Claude | Agent::Gemini | Agent::Agy | Agent::OpenCode
         ))?;
         let v = &profile.approved_version;
         require(
@@ -391,7 +392,7 @@ impl Route {
                 && v.split('.').count() == 3
                 && v.split('.').all(|x| x.parse::<u32>().is_ok()),
         )?;
-        let model = if profile.agent == Agent::Agy {
+        let model = if matches!(profile.agent, Agent::Agy | Agent::OpenCode) {
             dynamic
                 .available_models
                 .first()

@@ -216,6 +216,7 @@ fn fixture(
         GeminiAcp => "gemini",
         ClaudeStream => "claude",
         AgyAcp => "agy",
+        OpenCodeAcp => "opencode",
     };
     let path = bin.join(engine);
     let program = format!("#!/bin/sh\nset -eu\n{script}\n");
@@ -384,7 +385,7 @@ fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
                 },
             ),
         ClaudeStream => CLAUDE.into(),
-        GeminiAcp | AgyAcp => ACP.replace(
+        GeminiAcp | AgyAcp | OpenCodeAcp => ACP.replace(
             "THREAD",
             if resume {
                 "session/load"

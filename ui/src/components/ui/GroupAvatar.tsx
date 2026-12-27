@@ -5,6 +5,7 @@ import type { CSSProperties } from 'react'
 import { Camera, Users } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 import { agentSwatch } from '@/colors'
+import { firstGrapheme } from '@/lib/grapheme'
 import type { BotPresenceStatus, CustomAvatarMeta, CutoutBg } from './BotAvatarWithPresence'
 
 export type GroupAvatarVariant = 'list' | 'header' | 'message' | 'detail' | 'preview'
@@ -158,7 +159,7 @@ export function GroupAvatar({
           <img src={member.customAvatar.dataUrl} alt="" draggable={false} className="size-full object-cover" />
         ) : (
           <span className={isSingle ? spec.singleFontClass : spec.cellFontClass}>
-            {(member.name.trim().slice(0, 1) || 'B').toUpperCase()}
+            {firstGrapheme(member.name, 'B').toUpperCase()}
           </span>
         )}
       </span>

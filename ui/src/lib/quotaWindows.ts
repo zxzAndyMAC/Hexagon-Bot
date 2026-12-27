@@ -8,7 +8,7 @@ import type {
 } from '@hexagon/protocol-ts'
 
 export type LocalSpendStage = 'reserved' | 'settled' | 'unknown'
-export type HonestQuotaState = 'verified_live' | 'payg' | 'unknown'
+export type HonestQuotaState = 'verified_live' | 'payg' | 'unknown' | 'unsupported_local'
 export type HonestPricingState = 'known' | 'unknown' | 'unavailable_for_dimension'
 
 export const GLOBAL_LOCAL_SPEND_POOL_REF = 'local_spend_guard'
@@ -88,6 +88,7 @@ export interface HonestBackendQuotaCard {
   pricingState: HonestPricingState
   pricingKnown: boolean
   signedOut: boolean
+  quotaQuerySupported: boolean
 }
 
 export function usageWindowLabelKey(window: UsageWindow): string {
@@ -254,6 +255,7 @@ export function buildHonestQuotaCards(
         windows: [],
         ...pricing,
         signedOut,
+        quotaQuerySupported: true,
       })
     } else if (liveWindows.length > 0) {
       cards.push({
@@ -264,6 +266,7 @@ export function buildHonestQuotaCards(
         windows: liveWindows.slice(0, 3),
         ...pricing,
         signedOut,
+        quotaQuerySupported: true,
       })
     } else {
       cards.push({
@@ -274,11 +277,12 @@ export function buildHonestQuotaCards(
         windows: [],
         ...pricing,
         signedOut,
+        quotaQuerySupported: true,
       })
     }
   }
 
-  // Also include PAYG direct_llm or unauthenticated/unavailable backends without vendor windows
+  // Also include PAYG direct_llm, signed-out/unavailable, and installed authenticated CLIs without vendor quota APIs
   for (const backend of backends) {
     if (seen.has(backend.backend_id)) continue
     const signedOut =
@@ -296,8 +300,9 @@ export function buildHonestQuotaCards(
         windows: [],
         ...pricing,
         signedOut,
+        quotaQuerySupported: true,
       })
-    } else if (signedOut || backend.quota?.status.kind === 'unknown') {
+    } else if (signedOut) {
       cards.push({
         backendId: backend.backend_id,
         displayName: backend.display_name,
@@ -305,8 +310,42 @@ export function buildHonestQuotaCards(
         state: 'unknown',
         windows: [],
         ...pricing,
-        signedOut,
+        signedOut: true,
+        quotaQuerySupported: true,
       })
+    } else {
+      const installed =
+        backend.orthogonal.installation.kind === 'available' ||
+        backend.ui_status.primary === 'ready' ||
+        backend.ui_status.primary === 'quota_exhausted'
+      const authenticated =
+        backend.orthogonal.auth === 'authenticated' ||
+        backend.orthogonal.auth === 'configured' ||
+        backend.orthogonal.auth === 'not_required' ||
+        backend.ui_status.primary === 'ready'
+      if (installed && authenticated) {
+        cards.push({
+          backendId: backend.backend_id,
+          displayName: backend.display_name,
+          backend,
+          state: 'unsupported_local',
+          windows: [],
+          ...pricing,
+          signedOut: false,
+          quotaQuerySupported: false,
+        })
+      } else if (backend.quota?.status.kind === 'unknown') {
+        cards.push({
+          backendId: backend.backend_id,
+          displayName: backend.display_name,
+          backend,
+          state: 'unknown',
+          windows: [],
+          ...pricing,
+          signedOut: false,
+          quotaQuerySupported: true,
+        })
+      }
     }
   }
 

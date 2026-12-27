@@ -413,6 +413,7 @@
     "cadence24h": "Daily",
     "lookAroundRunNow": "Look Around Now",
     "lookAroundSaved": "Look-Around settings saved",
+    "lookAroundSaveError": "Could not update Look-Around patrol.",
     "lookAroundTriggered": "Look-Around patrol started",
     "lookAroundSuggestionsTitle": "Pending suggestions ({{count}})",
     "lookAroundDispatch": "Dispatch to session",
@@ -576,7 +577,14 @@
     "stateDriverUnsupported": "Driver not yet enabled",
     "actionViewDetails": "View details",
     "guideDescDriverUnsupported": "This local CLI was detected, or its execution driver is not yet enabled in this version.",
-    "guideDriverUnsupportedDetail": "No installation is required. Hexagon does not yet enable a native execution driver for this engine in the current release; select another ready engine for active tasks."
+    "guideDriverUnsupportedDetail": "No installation is required. Hexagon does not yet enable a native execution driver for this engine in the current release; select another ready engine for active tasks.",
+    "execUnsupportedUpstream": "Unavailable",
+    "execAuthRequired": "Sign-in required",
+    "execInstallRequired": "Install required",
+    "execExperimental": "Experimental",
+    "guideDescUnsupportedUpstream": "Currently disabled for local workspaces: {{reason}}",
+    "guideDescExperimental": "Experimental local engine: {{caveat}}",
+    "guideUnsupportedUpstreamDetail": "This engine stays disabled until local workspace isolation is verified. Cloud-only endpoints are never mixed into local workspaces."
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -1284,6 +1292,7 @@
     "commentAuthorSystem": "System",
     "taskBucket": {
       "in_progress": "In Progress",
+      "waiting": "Waiting",
       "needs_you": "Needs You",
       "planned": "Planned",
       "closed": "Closed"
@@ -1393,6 +1402,7 @@
     "newFolder": "New folder",
     "newFolderPlaceholder": "folder-name",
     "nonGitRepo": "Not a Git repo",
+    "unbornBranchHint": "{{branch}} (no commits)",
     "pathCopiedToast": "Path copied",
     "protectedEntryHint": "Protected workspace entry cannot be renamed or removed",
     "refreshTree": "Refresh files",
@@ -1605,6 +1615,7 @@
     "priceUnknownTokensOnly": "Price unknown · Tokens only",
     "signedOutHint": "Signed out — sign in to view quota",
     "apiUnavailableHint": "Quota API unavailable",
+    "cliQueryUnsupportedHint": "Quota query not exposed by this engine",
     "signInLink": "Sign in →"
   },
   "reasoning": {
@@ -1831,6 +1842,8 @@
     "rejectBtn": "Reject",
     "rejected": "Rejected",
     "rejectedByUser": "Declined by you",
+    "showAllPaths": "Show all paths (+{{count}} more)",
+    "showFewerPaths": "Show fewer paths",
     "guardianSourceDeterministic": "Deterministic rule",
     "guardianSourcePrewarmed": "Pre-warmed Guardian",
     "guardianSourceFallback": "Fail-closed fallback"
@@ -1840,7 +1853,15 @@
     "reconnectingDaemon": "Reconnecting to Hexagon daemon…",
     "restoredSessionsNotice": "Reconnected · Restored {{count}} sessions",
     "retryNow": "Retry now",
-    "waitingSystemConfirm": "Waiting for confirmation…"
+    "waitingSystemConfirm": "Waiting for confirmation…",
+    "wakeRacingReconnect": "Reconnecting after system wake…",
+    "backoffReconnect": "Reconnecting to local service (attempt {{attempt}}, retry in {{delayMs}}ms)…",
+    "recoveryCardTitle": "Connection restored",
+    "recoveryIncrementalSummary": "Live streams resumed cleanly without missing updates.",
+    "recoveryResyncSummary": "Workspace and session state resynchronized after reconnect.",
+    "recoveryDowntime": "Offline {{duration}}",
+    "recoveryUnconfirmedWriteWarning": "{{count}} pending write action(s) were in flight when the connection dropped and were not replayed automatically. Review before retrying.",
+    "recoveryReviewPending": "Review pending"
   },
   "search": {
     "title": "Search Conversation History",
@@ -2657,6 +2678,58 @@
     "newTurnsBadge": "{{count}} new turn(s)",
     "editsLabel": "Modified files",
     "pendingLabel": "Pending items",
-    "claudeEpochCaveat": "Workspace rules or permissions changed during the CLI session. Start a new context epoch so Claude picks up the updated instructions."
+    "claudeEpochCaveat": "Workspace rules or permissions changed during the CLI session. Start a new context epoch so Claude picks up the updated instructions.",
+    "switchToCli": "Switch to Native CLI",
+    "returnToChat": "Return to Structured Chat",
+    "switchingToCli": "Switching to CLI…",
+    "reconcilingExit": "Syncing CLI changes…",
+    "noEligibleCliTitle": "Select a supported local CLI engine or add a custom CLI adapter to switch.",
+    "ptyOwnerBadge": "Native CLI active",
+    "claudeEpochRecommendedTitle": "Start New Context Epoch recommended",
+    "startNewEpochBtn": "Start New Context Epoch",
+    "claudeEpochRotateHint": "Refresh workspace rules and permissions after native CLI edits"
+  },
+  "tier0Manifest": {
+    "sectionTitle": "Custom CLI Adapters",
+    "sectionSubtitle": "Register additional local CLI tools with an explicit executable path and restricted environment allowlist.",
+    "addManifest": "Add CLI Adapter",
+    "emptyState": "No custom CLI adapters configured yet.",
+    "slashEscapeBadge": "Slash commands",
+    "toggleEnabledAria": "Toggle {{name}} CLI adapter",
+    "binPathLabel": "Executable path",
+    "binPathHelp": "Absolute path only (for example /opt/homebrew/bin/tool). Relative paths and shell characters are blocked.",
+    "transcriptGlobLabel": "Transcript glob",
+    "transcriptGlobHelp": "Optional workspace-relative path pattern for exit summary discovery.",
+    "editDialogTitle": "Edit CLI Adapter",
+    "addDialogTitle": "Add CLI Adapter",
+    "dialogDesc": "Configure a local CLI binary for single-writer terminal handoff. Credentials are never stored here.",
+    "manifestIdLabel": "Adapter ID",
+    "displayNameLabel": "Display name",
+    "newArgsLabel": "New session arguments",
+    "resumeArgsLabel": "Resume arguments",
+    "resumeArgsHelp": "Include {session_id} once when specifying resume arguments.",
+    "sessionRegexLabel": "Session ID pattern",
+    "sessionRegexHelp": "Anchored character class such as ^[A-Za-z0-9_-]+$.",
+    "envAllowlistLabel": "Allowed environment keys",
+    "envAllowlistHelp": "Only locale variables are permitted; secrets are never passed.",
+    "supportsSlashLabel": "Supports slash escape commands",
+    "enabledLabel": "Enabled",
+    "deleteDialogTitle": "Delete CLI Adapter",
+    "deleteDialogDesc": "Remove {{name}} from your configured custom CLI adapters?",
+    "savedToast": "Saved CLI adapter {{name}}",
+    "deletedToast": "CLI adapter removed",
+    "errors": {
+      "invalid_manifest_id": "Adapter ID must use letters, digits, dots, underscores, or hyphens.",
+      "invalid_display_name": "Enter a valid display name without control characters or secrets.",
+      "invalid_bin_path": "Executable path must be an absolute path without relative segments or shell metacharacters.",
+      "invalid_bin_sha256": "Binary checksum must be a 64-character lowercase hexadecimal digest.",
+      "invalid_new_args": "New session arguments contain invalid flags, shell characters, or blocked directory options.",
+      "invalid_resume_args": "Resume arguments contain invalid flags, shell characters, or blocked directory options.",
+      "resume_args_require_session_slot": "Resume arguments must include {session_id} exactly once.",
+      "invalid_env_allowlist": "Only LANG and LC_ALL are allowed in the environment allowlist.",
+      "invalid_session_id_regex": "Session ID pattern must be a safe anchored class like ^[A-Za-z0-9_-]+$.",
+      "invalid_transcript_glob": "Transcript glob must be a safe workspace-relative pattern without '..'.",
+      "payload_too_large": "CLI adapter configuration exceeds the maximum allowed size."
+    }
   }
 }

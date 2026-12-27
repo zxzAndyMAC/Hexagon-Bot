@@ -168,6 +168,7 @@ impl Host {
             Agent::Claude => ClaudeStream,
             Agent::Gemini => GeminiAcp,
             Agent::Agy => AgyAcp,
+            Agent::OpenCode => OpenCodeAcp,
             _ => return Err(Error::Denied),
         };
         let mode = if restricted.is_none() {
@@ -342,7 +343,9 @@ impl NativeRun {
                     steer: codex,
                     acp: matches!(
                         self.binding.protocol,
-                        NativeProtocol::GeminiAcp | NativeProtocol::AgyAcp
+                        NativeProtocol::GeminiAcp
+                            | NativeProtocol::AgyAcp
+                            | NativeProtocol::OpenCodeAcp
                     ),
                 },
             );

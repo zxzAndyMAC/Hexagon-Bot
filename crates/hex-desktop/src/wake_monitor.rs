@@ -22,7 +22,7 @@ pub use crate::events::SYSTEM_WAKE as SYSTEM_WAKE_EVENT;
 pub const WAKE_RACE_WINDOW: Duration = Duration::from_millis(150);
 
 /// Polling cadence for syncing atomic `HexagonNative.wakeEpoch` into the Tokio runtime.
-const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const NATIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Payload emitted on [`SYSTEM_WAKE_EVENT`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -201,27 +201,40 @@ pub fn emit_system_wake(app: &AppHandle, wake_epoch: u64) {
 /// notifications from `native.m` into `Host::wake` and emitting `hex://system-wake`.
 pub fn spawn_observer(app: AppHandle, host: Arc<crate::host::Host>) {
     drop(tauri::async_runtime::spawn(async move {
-        let mut closing = host.closing_receiver();
-        let mut interval = tokio::time::interval(NATIVE_POLL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                res = closing.wait_for(|c| *c) => {
-                    let _ = res;
-                    break;
-                }
-                _ = interval.tick() => {
-                    let native_epoch = crate::native::wake_epoch();
-                    let native_sleeping = crate::native::is_sleeping();
-                    if let Some(wake_epoch) = host
-                        .wake_monitor()
-                        .sync_native_state(native_epoch, native_sleeping)
-                    {
-                        emit_system_wake(&app, wake_epoch);
-                    }
+        observe_wakes(&host, native_state, |epoch| emit_system_wake(&app, epoch)).await;
+    }));
+}
+
+pub(crate) fn native_state() -> (u64, bool) {
+    (crate::native::wake_epoch(), crate::native::is_sleeping())
+}
+pub(crate) async fn observe_wakes(
+    host: &crate::host::Host,
+    mut poll: impl FnMut() -> (u64, bool),
+    emit: impl Fn(u64),
+) {
+    let mut closing = host.closing_receiver();
+    let mut interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + NATIVE_POLL_INTERVAL,
+        NATIVE_POLL_INTERVAL,
+    );
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            res = closing.wait_for(|c| *c) => {
+                let _ = res;
+                break;
+            }
+            _ = interval.tick() => {
+                let (native_epoch,native_sleeping) = poll();
+                if let Some(wake_epoch) = host
+                    .wake_monitor()
+                    .sync_native_state(native_epoch, native_sleeping)
+                {
+                    emit(wake_epoch);
                 }
             }
         }
-    }));
+    }
 }

@@ -69,6 +69,11 @@ pub fn working_status(
     let (mut branch, mut head_oid, mut upstream) = (None, None, None);
     let (mut ahead, mut behind, mut detached, mut truncated) = (0u32, 0u32, false, false);
     let mut entries = Vec::new();
+    let visible = |p: &str| {
+        validate_wt_rel_path(p, shield).is_ok()
+            && (!hex_core::privacy_shield::is_safe_workspace_skill_path(p, false)
+                || verify_rel_path_nofollow(repo, p, true, true).is_ok())
+    };
     let mut iter = out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty());
     while let Some(rec) = iter.next() {
         let s = String::from_utf8_lossy(rec);
@@ -85,10 +90,7 @@ pub fn working_status(
         } else if let Some(v) = s.strip_prefix("# branch.ab ") {
             (ahead, behind) = parse_ab(v);
         } else if let Some(e) = parse_porcelain_entry(&s, &mut iter) {
-            let vis = validate_wt_rel_path(&e.rel_path, shield).is_ok()
-                && e.orig_rel_path
-                    .as_deref()
-                    .is_none_or(|p| validate_wt_rel_path(p, shield).is_ok());
+            let vis = visible(&e.rel_path) && e.orig_rel_path.as_deref().is_none_or(visible);
             if vis && entries.len() >= MAX_GIT_STATUS_ENTRIES {
                 truncated = true;
             } else if vis {

@@ -4,6 +4,7 @@
 #import <WebKit/WebKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#import <sys/resource.h>
 
 // Rust requires conformance before accepting any WindowEvent. Only add it
 // after checking the installed implementation on the sole Wry destination.
@@ -35,6 +36,7 @@ static uint64_t hoverLastEmitNs = 0;
 typedef unsigned char PasteImage[20 * 1024 * 1024];
 static uint64_t epoch;
 @interface HexagonPicker : NSObject
++ (int)hasHover;
 @end
 
 static void pushHover(int32_t phase, int32_t x, int32_t y) {
@@ -202,6 +204,14 @@ static int readImage(NSPasteboard *board, uint64_t expected, PasteImage *output)
 }
 
 @implementation HexagonPicker
+// The isolated regression probe reads process CPU before and after its idle window.
++ (uint64_t)cpuMicros {
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+    return (uint64_t)(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000
+        + usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+}
++ (int)hasHover { return NSThread.isMainThread && hoverCount > 0; }
 + (int)waiting { return NSThread.isMainThread && !claimed && source; }
 + (void)discard { if ([self waiting]) source = nil; }
 + (void)clear {
@@ -322,13 +332,16 @@ static BOOL performDrop(WKWebView *web, id<NSDraggingInfo> sender, NSWindow *key
 // Scope the adapter to Wry's concrete WKWebView class. Never change the
 // implementations on NSView or WKWebView. An invalid drag is consumed here,
 // without invoking either Wry or WebKit's default navigation.
+static Class installed;
+static NSMutableArray *dropObservers;
+
 static void guardDestination(NSView *view) {
+    if (installed) return;
     if (![view isKindOfClass:WKWebView.class]) {
         for (NSView *child in view.subviews) guardDestination(child);
         return;
     }
     Class cls = object_getClass(view);
-    static Class installed;
     if (cls == installed || ![NSStringFromClass(cls) containsString:@"::WryWebView"]) return;
     SEL drop = @selector(performDragOperation:);
     Method method = class_getInstanceMethod(cls, drop);
@@ -377,20 +390,26 @@ static void guardDestination(NSView *view) {
         return;
     }
     installed = cls;
+    for (id token in dropObservers)
+        [NSNotificationCenter.defaultCenter removeObserver:token];
+    dropObservers = nil;
 }
 
 __attribute__((constructor)) static void installDropGuard(void) {
     @autoreleasepool {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        dropObservers = [NSMutableArray arrayWithCapacity:3];
         // The main window starts hidden. Install synchronously on window
         // updates, including its first transition to visible.
         for (NSNotificationName name in @[NSWindowDidUpdateNotification,
                 NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification]) {
-            [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            id token = [center addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                if (!NSThread.isMainThread || installed) return;
                 NSWindow *window = note.object;
-                if (NSThread.isMainThread && ![window isKindOfClass:NSPanel.class])
+                if (![window isKindOfClass:NSPanel.class])
                     guardDestination(window.contentView);
             }];
+            [dropObservers addObject:token];
         }
     }
 }

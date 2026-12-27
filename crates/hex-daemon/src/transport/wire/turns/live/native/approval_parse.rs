@@ -3,7 +3,7 @@ use super::*;
 use hex_core::{PrivacyShield as Shield, SecretRedactor as Red, ToolRiskClass as Risk};
 use serde_json::Value;
 use std::path::PathBuf;
-use tools::{shell_lex, shell_lex::ShellTokenKind as Kind, shell_risk};
+use tools::{shell_lex, shell_risk};
 use w3_work::files::Root;
 
 const MAX_PAYLOAD: usize = 512 * 1024;
@@ -115,6 +115,10 @@ impl Operation {
         }
     }
 }
+pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
+    ps.iter()
+        .try_for_each(|p| require(validate_read_path(p, root, false)?.as_ref() == Some(p)))
+}
 pub(super) fn recheck_direct_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
         .try_for_each(|p| validate_path(p, root, false).map(|_| ()))
@@ -142,6 +146,22 @@ fn codex_hdr_ok(p: &Value) -> bool {
         && !has_additional_permissions(&p["additionalPermissions"])
         && p["networkApprovalContext"].is_null()
 }
+fn format_batch_approval_paths(paths: &[String]) -> String {
+    const MAX_VISIBLE_APPROVAL_PATHS: usize = 8;
+    const MAX_SUMMARY_BYTES: usize = 420;
+    let mut shown = paths.len().min(MAX_VISIBLE_APPROVAL_PATHS);
+    loop {
+        let mut summary = paths[..shown].join(", ");
+        if shown < paths.len() {
+            summary.push_str(&format!(" (+{} more)", paths.len() - shown));
+        }
+        if summary.len() <= MAX_SUMMARY_BYTES || shown == 0 {
+            return summary;
+        }
+        shown -= 1;
+    }
+}
+
 fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
     require(cmd.len() <= MAX_CMD + MAX_PAYLOAD && !cmd.contains('\0'))?;
     let u = shell_lex::unwrap_single_login_shell(cmd);
@@ -214,14 +234,23 @@ impl ParseCtx<'_> {
             "Read" | "Grep" | "Glob" => {
                 let dot = name != "Read";
                 let mut paths = vec![];
+                let mut whole_root = false;
                 for key in ["file_path", "path", "file", "directory"] {
                     if let Some(p) = inp.get(key) {
-                        paths.extend(validate_path(
-                            p.as_str().ok_or(Error::Denied)?,
-                            self.root,
-                            dot,
-                        )?);
+                        match validate_read_path(p.as_str().ok_or(Error::Denied)?, self.root, dot)?
+                        {
+                            Some(path) if !paths.contains(&path) => paths.push(path),
+                            None => whole_root = true,
+                            _ => {}
+                        }
                     }
+                }
+                // Ordinary callbacks may name several endpoints. A skill grant is for one file.
+                if paths
+                    .iter()
+                    .any(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false))
+                {
+                    require(!whole_root && paths.len() == 1)?;
                 }
                 if paths.is_empty() {
                     require(dot)?;
@@ -231,6 +260,11 @@ impl ParseCtx<'_> {
             }
             "Write" | "Edit" => {
                 let (rel, mut tot) = (self.wpath(str_any(inp, "file_path path file"))?, 0);
+                for key in ["file_path", "path", "file", "directory"] {
+                    if let Some(value) = inp.get(key) {
+                        require(self.wpath(value.as_str())? == rel)?;
+                    }
+                }
                 let keys = if name == "Write" {
                     "content"
                 } else {
@@ -243,10 +277,15 @@ impl ParseCtx<'_> {
                 let sum = format!("{name} {rel}");
                 Ok(Operation::DirectWrite(vec![rel], sum, false))
             }
-            "Bash" => self.parse_cmd(
-                str_any(inp, "command cmd").ok_or(Error::Denied)?,
-                inp["cwd"].as_str(),
-            ),
+            "Bash" => {
+                let cmd = str_any(inp, "command cmd").ok_or(Error::Denied)?;
+                require(
+                    ["command", "cmd"]
+                        .iter()
+                        .all(|k| inp.get(k).is_none_or(|v| v == cmd)),
+                )?;
+                self.parse_cmd(cmd, inp["cwd"].as_str())
+            }
             "mcp__ade__hex_session_rotate"
             | "mcp__ade__hex_session_policy_set"
             | "mcp__ade__ask_question" => {
@@ -414,18 +453,25 @@ impl ParseCtx<'_> {
             require(!(p["approvalId"].is_null() && pc.is_some() && ic.is_some() && pc != ic))?;
             let cmd = pc.or(ic).ok_or(Error::Denied)?;
             let cwd = pcwd.or(icwd);
-            recheck_direct_command(cmd, cwd, self.root)?;
-            if self.codex_ro(cmd, pc, ic, p, item) {
-                let mut paths = vec![];
-                for (kind, arg) in
-                    shell_risk::expand_command_candidates(cmd).ok_or(Error::Denied)?
-                {
-                    if kind != Kind::Command && !arg.starts_with('-') && arg != "/dev/null" {
-                        paths.extend(validate_path(&arg, self.root, true)?)
-                    }
-                }
+            let inner = shell_lex::unwrap_single_login_shell(cmd);
+            let skill = inner
+                .as_str()
+                .is_some_and(shell_risk::workspace_skill_reader);
+            if skill {
+                require(
+                    [pcwd, icwd]
+                        .into_iter()
+                        .flatten()
+                        .all(|c| matches!(c, "." | "./") || Path::new(c) == self.root.path()),
+                )?;
+                require(pc.is_none() || ic.is_none() || pc == ic)?;
+            } else {
+                recheck_direct_command(cmd, cwd, self.root)?;
+            }
+            if let Some(paths) = self.codex_ro(cmd, pc, ic, p, item)? {
                 return Ok(Operation::Read(paths));
             }
+            require(!skill)?;
             return self.parse_cmd(cmd, cwd);
         }
         require(kind == "fileChange")?;
@@ -445,13 +491,19 @@ impl ParseCtx<'_> {
                 self.body(&mut tot, req_str(ch, "diff")?)?;
             }
         }
-        let sum = match paths.len() {
-            1 => paths[0].clone(),
-            n => format!("{} (+{} more)", paths[0], n - 1),
-        };
+        let mut seen = std::collections::HashSet::new();
+        paths.retain(|p| seen.insert(p.clone()));
+        let sum = format_batch_approval_paths(&paths);
         Ok(Operation::DirectWrite(paths, sum, del))
     }
-    fn codex_ro(&self, c: &str, pc: Option<&str>, ic: Option<&str>, p: &Value, i: &Value) -> bool {
+    fn codex_ro(
+        &self,
+        c: &str,
+        pc: Option<&str>,
+        ic: Option<&str>,
+        p: &Value,
+        i: &Value,
+    ) -> Result<Option<Vec<String>>> {
         let ok_h = codex_hdr_ok(p)
             && c.len() <= MAX_CMD
             && !c.contains('\0')
@@ -464,30 +516,47 @@ impl ParseCtx<'_> {
             || !(ia.is_null() || ia.is_array())
             || pa.as_array().is_some_and(Vec::is_empty)
         {
-            return false;
+            return Ok(None);
         }
-        let (mut cnt, mut ok_l) = (0usize, true);
-        for l in [pa, ia]
-            .into_iter()
-            .filter_map(|v| v.as_array().filter(|a| !a.is_empty()))
-        {
-            cnt += 1;
-            ok_l &= l.iter().all(|a| {
-                let p = a["path"].as_str();
-                let p_ok = a["path"].is_null()
-                    || p.is_some_and(|s| s.is_empty() || validate_path(s, self.root, true).is_ok());
-                p_ok && matches!(a["type"].as_str(), Some("read" | "listFiles" | "search"))
-            });
-        }
-        let u = shell_lex::unwrap_single_login_shell(c);
-        let ok = |ps: Vec<String>| {
-            ps.iter()
-                .all(|x| validate_path(x, self.root, true).is_ok() && self.red.inspect(x).is_ok())
+        let inner = shell_lex::unwrap_single_login_shell(c);
+        let Some(operands) = inner
+            .as_str()
+            .and_then(shell_risk::extract_readonly_inspection_paths)
+        else {
+            return Ok(None);
         };
-        ok_l && cnt > 0
-            && u.as_str()
-                .and_then(shell_risk::extract_readonly_inspection_paths)
-                .is_some_and(ok)
+        let mut paths = Vec::new();
+        for operand in operands {
+            self.red.inspect(&operand).map_err(|_| Error::Denied)?;
+            paths.extend(validate_read_path(&operand, self.root, true)?);
+        }
+        let skill = inner
+            .as_str()
+            .is_some_and(shell_risk::workspace_skill_reader);
+        let mut declared = false;
+        for action in [pa, ia].into_iter().filter_map(Value::as_array).flatten() {
+            if !matches!(
+                action["type"].as_str(),
+                Some("read" | "listFiles" | "search")
+            ) {
+                return Ok(None);
+            }
+            declared = true;
+            if !action["path"].is_null() && action["path"] != "" {
+                let path = validate_read_path(req_str(action, "path")?, self.root, true)?;
+                if skill {
+                    require(path.as_ref() == paths.first())?;
+                } else if let Some(path) = path {
+                    require(!core::privacy_shield::is_safe_workspace_skill_path(
+                        &path, false,
+                    ))?;
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        Ok(declared.then_some(paths))
     }
     fn parse_cmd(&self, cmd: &str, cwd: Option<&str>) -> Result<Operation> {
         require(self.shell && !cmd.trim().is_empty())?;
@@ -561,7 +630,7 @@ fn parse_acp_read(
 fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     let path = Path::new(raw);
     if !path.is_absolute() || path.starts_with(root.path()) {
-        return validate_path(raw, root, dot);
+        return validate_read_path(raw, root, dot);
     }
     require(
         raw.len() <= 4096
@@ -576,7 +645,7 @@ fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<St
         if prefix.canonicalize().map_err(|_| Error::Denied)? == root.path() {
             let suffix = path.strip_prefix(&prefix).map_err(|_| Error::Denied)?;
             let mapped = root.path().join(suffix);
-            return validate_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
+            return validate_read_path(mapped.to_str().ok_or(Error::Denied)?, root, dot);
         }
     }
     Err(Error::Denied)
@@ -594,18 +663,24 @@ impl ParseCtx<'_> {
         } else {
             return Err(Error::Denied);
         };
-        let raw = str_any(inp, "file_path path Path FilePath").ok_or(Error::Denied)?;
-        require(!raw.starts_with("./"))?;
-        let path = validate_path(raw, root, false)?.ok_or(Error::Denied)?;
-        if matches!(tool, "Read" | "Grep" | "Glob") {
-            for key in ["file_path", "path", "Path", "FilePath"] {
-                if let Some(p) = inp.get(key) {
-                    require(
-                        validate_path(p.as_str().ok_or(Error::Denied)?, root, false)?.as_ref()
-                            == Some(&path),
-                    )?;
-                }
+        let read = matches!(tool, "Read" | "Grep" | "Glob");
+        let validate = if read {
+            validate_read_path
+        } else {
+            validate_path
+        };
+        let mut target = None;
+        for key in ["file_path", "path", "Path", "FilePath"] {
+            if let Some(value) = inp.get(key) {
+                let raw = value.as_str().ok_or(Error::Denied)?;
+                require(!raw.starts_with("./"))?;
+                let path = validate(raw, root, false)?.ok_or(Error::Denied)?;
+                require(target.as_ref().is_none_or(|prior| prior == &path))?;
+                target = Some(path);
             }
+        }
+        let path = target.ok_or(Error::Denied)?;
+        if read {
             return Ok(Operation::Read(vec![path]));
         }
         self.restricted_file(tool, inp, path)
@@ -645,6 +720,19 @@ fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
 }
 fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
     require(tools::path_contained(joined, canon, sh, true))
+}
+fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
+    let rel = Path::new(raw)
+        .strip_prefix(root.path())
+        .ok()
+        .and_then(Path::to_str)
+        .unwrap_or(raw);
+    if core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+        let (_, shield) = root_healthy(root)?;
+        root.read_skill(rel, &shield).map_err(|_| Error::Denied)?;
+        return Ok(Some(rel.to_owned()));
+    }
+    validate_path(raw, root, dot)
 }
 fn validate_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     require(!raw.is_empty() && !raw.chars().any(char::is_control))?;
@@ -724,6 +812,191 @@ mod d84_tests {
         assert!(parse_unbound_session_control_mcp(&extra, &Red::new()).is_err());
         extra["tool_name"] = json!("mcp__ade__ask_question_more");
         assert!(parse_unbound_session_control_mcp(&extra, &Red::new())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn inv_df1_02_read_only_skill_paths() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let path = ".hexagon/skills/demo/SKILL.md";
+        let file = root.path().join(path);
+        std::fs::create_dir_all(root.path().join(".hexagon/skills/demo"))?;
+        std::fs::write(&file, "safe text")?;
+        let parse = |r: Value, direct| Operation::parse(&r, &root, &Red::new(), direct, true);
+        let read = |p: &str| json!({"tool_name":"Read","input":{"file_path":p}});
+        let codex = |cmd: &str, p: &str| json!({"item":{"type":"commandExecution","command":cmd,"commandActions":[{"type":"read","path":p}]}});
+        let check = |request: Value, direct| -> Result<()> {
+            let Operation::Read(paths) = parse(request, direct)? else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(paths, [path]);
+            recheck_read_paths(&paths, &root)
+        };
+        for direct in [true, false] {
+            check(read(path), direct)?;
+            check(
+                json!({"toolCall":{"kind":"read","rawInput":{"path":path}}}),
+                direct,
+            )?;
+            check(
+                json!({"tool_name":"Read","input":{"file_path":path,"path":file}}),
+                direct,
+            )?;
+            for blocked in [
+                ".hexagon/hooks.json",
+                ".hexagon/v2/main.sqlite",
+                "~/.hexagon/skills/demo/SKILL.md",
+                ".hexagon/skills/../SKILL.md",
+                ".hexagon/skills/demo/README.md",
+                ".hexagon/skills/a.b/SKILL.md",
+            ] {
+                assert!(parse(read(blocked), direct).is_err(), "{blocked}");
+            }
+            for key in [
+                "file_path",
+                "path",
+                if direct { "file" } else { "Path" },
+                if direct { "directory" } else { "FilePath" },
+            ] {
+                check(json!({"tool_name":"Read","input":{(key):path}}), direct)?;
+                let other = if key == "file_path" {
+                    "path"
+                } else {
+                    "file_path"
+                };
+                for value in [json!("other.txt"), json!(".hexagon/hooks.json"), json!(42)] {
+                    assert!(
+                        parse(
+                            json!({"tool_name":"Read","input":{(other):path,(key):value}}),
+                            direct
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            assert!(
+                parse(
+                    json!({"tool_name":"Write","input":{"file_path":path,"content":"bad"}}),
+                    direct
+                )
+                .is_err()
+            );
+        }
+        for cmd in ["cat", "head", "tail", "wc", "nl"] {
+            check(codex(&format!("{cmd} {path}"), path), true)?;
+        }
+        for cmd in [
+            format!("cat {path} > out"),
+            format!("cat {path} | wc"),
+            format!("sh {path}"),
+            format!("cat -n {path}"),
+        ] {
+            assert!(parse(codex(&cmd, path), true).is_err(), "{cmd}");
+        }
+        let cmd = format!("cat {path}");
+        assert!(parse(codex(&cmd, "other.txt"), true).is_err());
+        assert!(parse(codex("cat ordinary", path), true).is_err());
+        for params in [
+            json!({"grantRoot":root.path()}),
+            json!({"approvalId":"sub","command":"cat ordinary","commandActions":[{"type":"read","path":path}]}),
+            json!({"cwd":".hexagon"}),
+            json!({"commandActions":[{"type":"read","path":"other.txt"}]}),
+        ] {
+            let mut request = codex(&cmd, path);
+            request["request"] = json!({"params":params});
+            assert!(parse(request, true).is_err());
+        }
+        for request in [
+            json!({"tool_name":"Bash","input":{"command":"pwd","cmd":format!("sh {path}")}}),
+            json!({"toolCall":{"kind":"execute","rawInput":{"command":cmd}}}),
+            json!({"toolCall":{"kind":"edit","rawInput":{"path":path,"content":"bad"}}}),
+            json!({"item":{"type":"fileChange","changes":[{"path":path,"kind":{"type":"add"}}]}}),
+        ] {
+            assert!(parse(request, true).is_err());
+        }
+        assert!(recheck_direct_paths(&[path.into()], &root).is_err());
+        assert!(
+            recheck_direct_command(&format!("cat >{path} <<'EOF'\na\nEOF"), None, &root).is_err()
+        );
+        assert!(recheck_direct_command(&format!("echo x > {path}"), None, &root).is_err());
+        assert!(tools::fs_tools::read_file_at_root(&root, &json!({"rel_path":path}), &[]).is_ok());
+        std::fs::write(root.path().join(".hexignore"), "skills/")?;
+        assert!(parse(read(path), true).is_err());
+        assert!(recheck_read_paths(&[path.into()], &root).is_err());
+        std::fs::remove_file(root.path().join(".hexignore"))?;
+        std::fs::hard_link(&file, root.path().join("other"))?;
+        assert!(parse(read(path), true).is_err());
+        assert!(validate_read_path(path, &root, false).is_err());
+        std::fs::remove_file(&file)?;
+        std::os::unix::fs::symlink("/private/tmp", &file)?;
+        assert!(parse(read(path), true).is_err());
+        assert!(recheck_read_paths(&[path.into()], &root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inv_df1_04_batch_approval_summary_lists_multiple_paths() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let changes = json!([{"path":"old.rs","kind":{"type":"update","move_path":"new.rs"}},
+            {"path":"public/页面.js","kind":{"type":"add"}},{"path":"new.rs","kind":{"type":"delete"}}]);
+        let req = json!({"item":{"type":"fileChange","changes":changes}});
+        let Operation::DirectWrite(paths, summary, true) =
+            Operation::parse(&req, &root, &Red::new(), true, true)?
+        else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(paths, ["old.rs", "new.rs", "public/页面.js"]);
+        assert_eq!(summary, "old.rs, new.rs, public/页面.js");
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_read_aliases_and_hidden_writes_are_denied() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        let parse = |req: Value, direct| Operation::parse(&req, &root, &Red::new(), direct, true);
+        assert!(
+            parse(
+                json!({"tool_name":"Read","input":{"path":"one","FilePath":"two"}}),
+                false
+            )
+            .is_err()
+        );
+        for direct in [true, false] {
+            let req = json!({"tool_name":"Write","input":{"file_path":"safe.txt","path":".hexagon/hooks.json","content":"bad"}});
+            assert!(parse(req, direct).is_err());
+        }
+        let req = json!({"item":{"type":"commandExecution","command":"cat first.txt second.txt","commandActions":[{"type":"read","path":"third.txt"}]}});
+        let Operation::Read(paths) = parse(req, true)? else {
+            return Err(Error::Invalid);
+        };
+        assert_eq!(paths, ["first.txt", "second.txt", "third.txt"]);
+        Ok(())
+    }
+
+    #[test]
+    fn inv_df1_07_complete_batch_targets() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        for count in [2, 8, 12] {
+            let paths: Vec<_> = (0..count).map(|i| format!("public/页面{i}.js")).collect();
+            let mut changes: Vec<_> = paths
+                .iter()
+                .map(|p| json!({"path":p,"kind":{"type":"add"}}))
+                .collect();
+            changes.push(changes[0].clone());
+            let req = json!({"item":{"type":"fileChange","changes":changes}});
+            let Operation::DirectWrite(actual, sum, _) =
+                Operation::parse(&req, &root, &Red::new(), true, true)?
+            else {
+                return Err(Error::Invalid);
+            };
+            assert_eq!(actual, paths);
+            assert_eq!(
+                sum,
+                paths[..count.min(8)].join(", ") + if count > 8 { " (+4 more)" } else { "" }
+            );
+        }
+        let long = format_batch_approval_paths(&["文".repeat(80), "字".repeat(80)]);
+        assert_eq!(long, format!("{} (+1 more)", "文".repeat(80)));
         Ok(())
     }
 

@@ -160,7 +160,16 @@ pub(crate) fn tool_review_details(
 ) -> Result<String> {
     let tool = truncate_utf8(lang.tool_label(tool_name), 128);
     let cleaned_target = clean_approval_target(target);
-    let target_label = if cleaned_target.is_empty() {
+    let target_label = if tool_name == "native_write" && cleaned_target.contains(", ") {
+        if cleaned_target.chars().any(char::is_control) {
+            return Err(denied());
+        }
+        let paths = cleaned_target
+            .splitn(8, ", ")
+            .collect::<Vec<_>>()
+            .join("\n• ");
+        truncate_utf8(&format!("• {paths}"), 1024)
+    } else if cleaned_target.is_empty() {
         "—".to_owned()
     } else {
         truncate_utf8(cleaned_target, 1024)

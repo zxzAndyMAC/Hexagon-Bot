@@ -538,7 +538,7 @@ fn trash_inspect_and_prepare_proof_invariants() -> Test {
         scope_id: scope_id.clone(),
         rel_path: "README.md".into(),
     })?;
-    assert!(matches!(blocked, Reply::Rejected));
+    assert!(matches!(blocked, Reply::Conflict(msg) if msg.contains("busy")));
     fx.set_session_running(&sid, false)?;
     Ok(())
 }
@@ -844,7 +844,7 @@ fn drop_import_conflicts_keep_both_skip_overwrite_cas_and_security() -> Test {
             target_rel_dir: "".into(),
             source_paths: vec![active_src.clone()],
         })?,
-        Reply::Rejected
+        Reply::Conflict(msg) if msg.contains("busy")
     ));
     fx.set_session_running(&sid, false)?;
     Ok(())
@@ -1245,7 +1245,7 @@ fn r2_architect_blockers_hexignore_overrides_lock_and_desktop_filters() -> Test 
             default_action: Some(DropConflictResolution::Overwrite),
             overrides: vec![],
         })?,
-        Reply::Rejected
+        Reply::Conflict(msg) if msg.contains("busy")
     ));
     assert!(
         !fx.repo.join("turn_nested").exists(),
@@ -1260,7 +1260,7 @@ fn r2_architect_blockers_hexignore_overrides_lock_and_desktop_filters() -> Test 
             target_rel_dir: "".into(),
             source_paths: vec![ext.join("turn_stage_dir")],
         })?,
-        Reply::Rejected
+        Reply::Conflict(msg) if msg.contains("busy")
     ));
     assert!(
         !fx.repo.join("turn_stage_dir").exists(),

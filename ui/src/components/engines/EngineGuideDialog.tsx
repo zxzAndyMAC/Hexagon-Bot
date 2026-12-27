@@ -22,7 +22,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { guideSummaryCopy, isDriverUnsupported, primaryBadgeMeta } from './enginesHelpers'
+import {
+  guideSummaryCopy,
+  isDriverUnsupported,
+  isUpstreamUnsupported,
+  primaryBadgeMeta,
+  readinessBadgeMeta,
+} from './enginesHelpers'
 import { BackendLoginTerminal } from './BackendLoginTerminal'
 
 export function EngineGuideDialog({
@@ -41,7 +47,8 @@ export function EngineGuideDialog({
   const shouldAutoRequestInstallPlan = Boolean(
     target &&
       !targetDriverUnsupported &&
-      target.ui_status.primary === 'not_installed' &&
+      (target.execution_readiness?.kind === 'install_required' ||
+        (target.execution_readiness == null && target.ui_status.primary === 'not_installed')) &&
       target.orthogonal.installation.kind === 'missing',
   )
 
@@ -270,11 +277,19 @@ export function EngineGuideDialog({
       <DialogContent className="w-[min(520px,calc(100vw-32px))]" data-slot="engine-guide-dialog">
         {target && (() => {
           const driverUnsupported = isDriverUnsupported(target)
-          const isNotInstalled = !driverUnsupported && target.ui_status.primary === 'not_installed'
+          const upstreamUnsupported = isUpstreamUnsupported(target)
+          const execReadiness = target.execution_readiness ?? null
+          const isNotInstalled =
+            !driverUnsupported &&
+            (execReadiness?.kind === 'install_required' ||
+              (execReadiness == null && target.ui_status.primary === 'not_installed'))
           const isApiEngine = target.kind === 'direct_llm'
-          const statusMeta = driverUnsupported
-            ? { dot: 'off' as const, label: t('engines.stateDriverUnsupported') }
-            : primaryBadgeMeta(target.ui_status.primary, t)
+          const statusMeta =
+            execReadiness != null
+              ? readinessBadgeMeta(target, t)
+              : driverUnsupported
+                ? { dot: 'off' as const, label: t('engines.stateDriverUnsupported') }
+                : primaryBadgeMeta(target.ui_status.primary, t)
 
           return (
             <>
@@ -316,9 +331,18 @@ export function EngineGuideDialog({
               {driverUnsupported ? (
                 <div
                   className="flex flex-col gap-2 rounded-[var(--r-card)] bg-inset p-3 text-[12px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
-                  data-guide-primary-flow="driver_unsupported"
+                  data-guide-primary-flow={upstreamUnsupported ? 'unsupported_upstream' : 'driver_unsupported'}
                 >
-                  <p className="m-0">{t('engines.guideDriverUnsupportedDetail')}</p>
+                  {execReadiness?.kind === 'unsupported_upstream' ? (
+                    <>
+                      <p className="m-0 font-medium text-ink" data-guide-unsupported-reason>
+                        {execReadiness.reason}
+                      </p>
+                      <p className="m-0 text-ink-2">{t('engines.guideUnsupportedUpstreamDetail')}</p>
+                    </>
+                  ) : (
+                    <p className="m-0">{t('engines.guideDriverUnsupportedDetail')}</p>
+                  )}
                 </div>
               ) : isNotInstalled ? (
                 <div className="flex flex-col gap-3" data-guide-primary-flow="install">
@@ -403,6 +427,24 @@ export function EngineGuideDialog({
                 </div>
               ) : (
                 <div className="flex flex-col gap-3" data-guide-primary-flow="cli_acp">
+                  {execReadiness?.kind === 'experimental' && (
+                    <div
+                      role="note"
+                      data-guide-experimental-caveat
+                      className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-orange-ink ring-1 ring-line-soft"
+                    >
+                      {execReadiness.caveat}
+                    </div>
+                  )}
+                  {execReadiness?.kind === 'auth_required' && execReadiness.login_hint && (
+                    <div
+                      role="note"
+                      data-guide-auth-hint
+                      className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-ink-2 ring-1 ring-line-soft"
+                    >
+                      {execReadiness.login_hint}
+                    </div>
+                  )}
                   {interactiveLoginOpen ? (
                     <BackendLoginTerminal
                       key={target.backend_id}

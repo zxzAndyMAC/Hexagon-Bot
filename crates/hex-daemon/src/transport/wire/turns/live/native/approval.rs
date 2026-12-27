@@ -561,7 +561,7 @@ impl NativeRun {
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         let managed = matches!(app.operation, Operation::Write(..));
         if let Operation::Read(paths) = &app.operation {
-            approval_parse::recheck_direct_paths(paths, root)?;
+            approval_parse::recheck_read_paths(paths, root)?;
         } else {
             self.installation.verify_content()?;
             let scm = matches!(
