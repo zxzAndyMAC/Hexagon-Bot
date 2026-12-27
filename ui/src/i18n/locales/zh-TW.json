@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "隨時開始，今天想推進什麼？",
     "greetingSubtitle": "無需建立設定即可直接開聊；需要時隨時綁定目錄或臨場切換引擎。",
+    "unboundIsolationNotice": "未綁定目錄純聊在原位執行未修改的官方命令列工具，沿用各廠商內建沙箱與真實 HOME 登入態；暫存 0700 目錄僅隔離工作目錄（cwd），不隔離 HOME。",
     "starter1": "檢視我最近的變更，找出潛在風險與邊界問題",
     "starter2": "整理一份清楚的介面契約與回歸驗證清單",
     "starter3": "快速摘要目前程式碼架構並提出下一步建議",
@@ -593,7 +594,9 @@
     "execExperimental": "實驗性",
     "guideDescUnsupportedUpstream": "目前在本機工作區中停用：{{reason}}",
     "guideDescExperimental": "實驗性本機引擎：{{caveat}}",
-    "guideUnsupportedUpstreamDetail": "在本機工作區隔離能力獲得驗證前，此引擎維持停用狀態；雲端端點不會混入本機工作區。"
+    "guideUnsupportedUpstreamDetail": "在本機工作區隔離能力獲得驗證前，此引擎維持停用狀態；雲端端點不會混入本機工作區。",
+    "complianceNoticeGeminiCli": "自 2026-06-18 起，個人免費與 Google One / AI Pro / Ultra 使用者已遷移至 Antigravity（agy）。Gemini CLI 需使用付費 Gemini API Key、Vertex AI 或 Standard/Enterprise 授權。",
+    "complianceNoticeOpenCode": "在 OpenCode 內透過 Google AI Ultra 登入適用 Google Unpaid Services 條款（提示詞、程式碼與工具呼叫可能被記錄並經人工審閱）。如需商業資料保護，請改用付費 API Key。"
   },
   "browser": {
     "title": "內建瀏覽器與 CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "本機 CLI 引擎的系統級預設安全連線策略。",
     "nativeExecModeLockedBadge": "系統鎖定 · 唯讀",
     "nativeExecModeDirectTitle": "本機登入直連（Tier 2）",
-    "nativeExecModeDirectDesc": "本機 CLI 引擎僅透過官方本機登入直連運作，已在系統層鎖定以保障帳號安全。",
+    "nativeExecModeDirectDesc": "原生命令列工具在原位執行未修改的官方二進位檔，沿用各廠商內建沙箱與你本機真實的 HOME 登入狀態。已在系統層鎖定以遵守服務條款並保障帳號安全。",
+    "nativeExecModeUnboundIsolationNote": "未綁定目錄純聊的暫存 0700 目錄僅隔離工作目錄（cwd），不隔離 HOME。",
     "nativeExecModeApiGuide": "如需純 API 呼叫路徑，請前往「模型服務商」設定並選用直連 API 模型。"
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "多帳號設定",
     "epochStickyBadge": "階段黏性路由",
-    "epochStickyNotice": "每個活躍對話階段固定綁定一個帳號，保護上下文快取折扣，絕不逐輪輪流切換。",
+    "epochStickyNotice": "每個活躍對話階段固定綁定一個帳號，以保護上下文快取折扣，絕不自動輪換切換。",
+    "manualSwitchOnlyNotice": "僅支援手動切換：Hexagon 絕不在 HTTP 429 或觸發限流時跨帳號自動輪換或故障切換。",
     "healthHealthy": "健康",
     "healthSoftWarn": "額度偏低（{{pct}}%）",
     "healthCooldown": "冷卻中",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "新增帳號",
     "accountFieldsRequired": "請填寫帳號 ID 與顯示名稱。",
     "switchModalTitle": "確認切換帳號",
-    "switchModalSubtitle": "對話中途切換帳號會開啟新的上下文階段並重建服務商快取。",
+    "switchModalSubtitle": "手動切換：對話中途切換帳號會開啟新的上下文階段並重建服務商快取。",
     "switchFromToLabel": "帳號變更",
     "switchRebuildTokensLabel": "預估快取重建量",
     "switchEstCostLabel": "預估重建成本",

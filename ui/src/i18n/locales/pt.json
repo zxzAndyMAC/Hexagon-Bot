@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "Pronto para começar. O que vamos construir?",
     "greetingSubtitle": "Converse imediatamente; vincule um diretório ou troque de motor quando precisar.",
+    "unboundIsolationNotice": "O chat sem diretório vinculado executa ferramentas CLI oficiais sem modificação no local, com o ambiente isolado integrado de cada fornecedor e sua sessão real em HOME. Seu diretório temporário 0700 isola apenas o diretório de trabalho (cwd), não HOME.",
     "starter1": "Revise minhas alterações recentes e aponte riscos e casos de borda",
     "starter2": "Desenhe um contrato de API limpo e uma lista de verificação",
     "starter3": "Resuma a arquitetura local e sugira os próximos passos",
@@ -593,7 +594,9 @@
     "execExperimental": "Experimental",
     "guideDescUnsupportedUpstream": "Desabilitado atualmente para espaços locais: {{reason}}",
     "guideDescExperimental": "Motor local experimental: {{caveat}}",
-    "guideUnsupportedUpstreamDetail": "Este motor permanece desabilitado até que o isolamento local seja verificado. Endpoints em nuvem nunca são misturados a espaços locais."
+    "guideUnsupportedUpstreamDetail": "Este motor permanece desabilitado até que o isolamento local seja verificado. Endpoints em nuvem nunca são misturados a espaços locais.",
+    "complianceNoticeGeminiCli": "Desde 2026-06-18, usuários pessoais gratuitos e Google One / AI Pro / Ultra migraram para o Antigravity (agy). O Gemini CLI exige uma Gemini API Key paga, Vertex AI ou licença Standard/Enterprise.",
+    "complianceNoticeOpenCode": "Entrar com Google AI Ultra no OpenCode segue os termos do Google Unpaid Services (prompts, código e chamadas de ferramentas podem ser registrados e revisados por humanos). Use uma API Key paga se precisar de proteção comercial de dados."
   },
   "browser": {
     "title": "Navegador integrado e CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "Política de conexão imposta pelo sistema para motores CLI locais.",
     "nativeExecModeLockedBadge": "Bloqueado pelo sistema · Somente leitura",
     "nativeExecModeDirectTitle": "Login local direto (Tier 2)",
-    "nativeExecModeDirectDesc": "Os motores CLI locais conectam-se diretamente usando seu login oficial local. Este modo é bloqueado no nível do sistema para proteger a segurança da conta.",
+    "nativeExecModeDirectDesc": "As ferramentas CLI nativas executam binários oficiais sem modificação no local, usando o ambiente isolado integrado de cada fornecedor e sua sessão local real em HOME. Bloqueado no nível do sistema para cumprir os termos do fornecedor e proteger sua conta.",
+    "nativeExecModeUnboundIsolationNote": "Os diretórios temporários 0700 do chat sem pasta vinculada isolam apenas o diretório de trabalho (cwd), não HOME.",
     "nativeExecModeApiGuide": "Se precisar de roteamento puramente por API, configure e selecione um modelo de API direta em Provedores de modelos."
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "Perfis multiconta",
     "epochStickyBadge": "Roteamento fixo por época",
-    "epochStickyNotice": "Cada época ativa permanece vinculada a uma conta para preservar o cache de prompt em vez de alternar por turno.",
+    "epochStickyNotice": "Cada época ativa permanece vinculada a uma única conta para preservar a economia de cache, em vez de alternar automaticamente.",
+    "manualSwitchOnlyNotice": "Somente troca manual: o Hexagon nunca alterna nem faz failover automático entre contas em HTTP 429 ou limites de taxa.",
     "healthHealthy": "Saudável",
     "healthSoftWarn": "Cota baixa ({{pct}}%)",
     "healthCooldown": "Em resfriamento",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "Adicionar conta",
     "accountFieldsRequired": "Informe um ID de conta e um nome exibido.",
     "switchModalTitle": "Confirmar troca de conta",
-    "switchModalSubtitle": "Trocar de conta durante a sessão inicia uma nova época e reconstrói o cache do provedor.",
+    "switchModalSubtitle": "Troca manual: trocar de conta durante a sessão inicia uma nova época de contexto e reconstrói o cache do provedor.",
     "switchFromToLabel": "Troca de conta",
     "switchRebuildTokensLabel": "Reconstrução estimada",
     "switchEstCostLabel": "Custo estimado",

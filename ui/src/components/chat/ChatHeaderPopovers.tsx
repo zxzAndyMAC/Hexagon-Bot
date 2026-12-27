@@ -161,18 +161,24 @@ export function ChatWorkspacePopover({
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
       {workspace.kind === 'unbound' ? (
-        <PopoverTrigger asChild>
-          <button
-            type="button"
-            data-workspace-capsule
-            aria-label={t('chat.workspaceUnbound')}
-            title={t('chat.workspaceUnbound')}
-            className="hx-focus inline-flex h-[26px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
-          >
-            <Icon name="folder" size={12} className="shrink-0" />
-            <span className="hidden min-w-0 truncate @lg:inline">{t('chat.workspaceUnbound')}</span>
-          </button>
-        </PopoverTrigger>
+        <Tooltip open={open ? false : undefined}>
+          <TooltipTrigger asChild>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                data-workspace-capsule
+                aria-label={t('chat.workspaceUnbound')}
+                className="hx-focus inline-flex h-[26px] min-w-0 shrink cursor-pointer items-center gap-1 rounded-full bg-inset px-2 text-[11.5px] text-ink-3 ring-1 ring-line-soft transition-colors hover:bg-hover hover:text-ink"
+              >
+                <Icon name="folder" size={12} className="shrink-0" />
+                <span className="hidden min-w-0 truncate @lg:inline">{t('chat.workspaceUnbound')}</span>
+              </button>
+            </PopoverTrigger>
+          </TooltipTrigger>
+          <TooltipContent data-workspace-unbound-tooltip>
+            {t('chat.unboundIsolationNotice')}
+          </TooltipContent>
+        </Tooltip>
       ) : (
         <Tooltip open={open ? false : undefined}>
           <TooltipTrigger asChild>
@@ -220,6 +226,15 @@ export function ChatWorkspacePopover({
           <span className="text-[12.5px] font-medium text-ink">{t('chat.workspaceBindPrompt')}</span>
         </div>
         <div className="flex flex-col gap-2.5">
+          {workspace.kind === 'unbound' && (
+            <div
+              role="note"
+              data-slot="workspace-unbound-isolation-notice"
+              className="rounded-[var(--r-xs)] bg-inset px-2.5 py-2 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+            >
+              {t('chat.unboundIsolationNotice')}
+            </div>
+          )}
           <Button
             size="xs"
             variant="primary"

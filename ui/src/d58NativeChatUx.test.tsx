@@ -7,6 +7,8 @@ import { GlobalSettingsDialog } from '@/components/shell/GlobalSettingsDialog'
 import { SidebarFooterDock } from '@/components/shell/SidebarFooterDock'
 import { RightWorkbench } from '@/components/shell/RightWorkbench'
 import { ChatHeader } from '@/components/chat/ChatHeader'
+import { ChatWorkspacePopover } from '@/components/chat/ChatHeaderPopovers'
+import { ChatWelcomeState } from '@/components/chat/ChatWelcomeState'
 import { ChatMessageItem } from '@/components/chat/ChatMessageItem'
 import { StructuredErrorCard } from '@/components/chat/StructuredErrorCard'
 import { UnifiedModelPickerPopover } from '@/components/chat/UnifiedModelPickerPopover'
@@ -1751,6 +1753,96 @@ describe('D58-8: 7-locale key parity & zero CJK leakage in en/es/fr/pt', () => {
       const leaks = Object.entries(all[loc]).filter(([, v]) => CJK_RE.test(v))
       expect(leaks, `CJK leaks in ${loc}`).toEqual([])
     }
+  })
+})
+
+describe('V42-C7: Unbound pure-chat honest cwd-only & real HOME isolation disclosures', () => {
+  it('renders non-interactive cwd-only and real HOME disclosure in ChatWelcomeState and ChatWorkspacePopover only when unbound', async () => {
+    await setupDemoStore('en')
+    const st = useAppStore.getState()
+    const sid = st.activeSessionId!
+    const boundWs = st.boundWorkspaces[0]!
+
+    // 1. Unbound ChatWelcomeState renders honest disclosure with zero interactive controls inside it
+    const unboundWelcome = await mountNode(
+      <ChatWelcomeState
+        workspaceBound={false}
+        starters={['Draft a spec']}
+        onPickStarter={() => {}}
+      />,
+    )
+    const welcomeNotice = unboundWelcome.querySelector<HTMLElement>('[data-slot="unbound-isolation-notice"]')!
+    expect(welcomeNotice).not.toBeNull()
+    expect(welcomeNotice.textContent).toContain('HOME')
+    expect(welcomeNotice.textContent).toContain('0700')
+    expect(welcomeNotice.textContent).toContain('cwd')
+    expect(welcomeNotice.textContent).toContain('unmodified official CLI')
+    expect(
+      welcomeNotice.querySelectorAll('button, input, a, [role="radio"], [role="switch"]'),
+    ).toHaveLength(0)
+
+    // Bound ChatWelcomeState hides the unbound-only disclosure
+    const boundWelcome = await mountNode(
+      <ChatWelcomeState
+        workspaceBound={true}
+        starters={['Inspect repo']}
+        onPickStarter={() => {}}
+      />,
+    )
+    expect(boundWelcome.querySelector('[data-slot="unbound-isolation-notice"]')).toBeNull()
+
+    // 2. Unbound ChatWorkspacePopover renders honest disclosure in popover with zero interactive controls inside it
+    await mountNode(
+      <ChatWorkspacePopover
+        open
+        sessionId={sid}
+        workspace={{ kind: 'unbound' }}
+        trustedWorkspaces={[boundWs]}
+        isTauriMode={false}
+        onOpenChange={() => {}}
+        onCloseAutoFocus={() => {}}
+      />,
+    )
+    const popoverNotice = document.querySelector<HTMLElement>('[data-slot="workspace-unbound-isolation-notice"]')!
+    expect(popoverNotice).not.toBeNull()
+    expect(popoverNotice.textContent).toContain('HOME')
+    expect(popoverNotice.textContent).toContain('0700')
+    expect(popoverNotice.textContent).toContain('cwd')
+    expect(
+      popoverNotice.querySelectorAll('button, input, a, [role="radio"], [role="switch"]'),
+    ).toHaveLength(0)
+
+    // Bound ChatWorkspacePopover hides the unbound isolation notice
+    await mountNode(
+      <ChatWorkspacePopover
+        open
+        sessionId={sid}
+        workspace={boundWs}
+        trustedWorkspaces={[boundWs]}
+        isTauriMode={false}
+        onOpenChange={() => {}}
+        onCloseAutoFocus={() => {}}
+      />,
+    )
+    expect(document.querySelector('[data-slot="workspace-unbound-isolation-notice"]')).toBeNull()
+
+    // 3. zh-CN rendering also discloses cwd-only and real HOME honestly
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+    })
+    const zhWelcome = await mountNode(
+      <ChatWelcomeState
+        workspaceBound={false}
+        starters={['起草方案']}
+        onPickStarter={() => {}}
+      />,
+    )
+    const zhNotice = zhWelcome.querySelector<HTMLElement>('[data-slot="unbound-isolation-notice"]')!
+    expect(zhNotice).not.toBeNull()
+    expect(zhNotice.textContent).toContain('0700')
+    expect(zhNotice.textContent).toContain('cwd')
+    expect(zhNotice.textContent).toContain('HOME')
+    expect(zhNotice.textContent).toContain('不隔离 HOME')
   })
 })
 

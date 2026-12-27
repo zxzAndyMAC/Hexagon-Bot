@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "準備完了です。何から始めましょうか？",
     "greetingSubtitle": "事前設定なしですぐ対話できます。ディレクトリ紐付けやエンジン切替もいつでも可能です。",
+    "unboundIsolationNotice": "未紐付けチャットは未改変の公式 CLI ツールを各ベンダー内蔵のサンドボックスと実際の HOME ログイン状態でそのまま実行します。一時 0700 ディレクトリが分離するのは作業ディレクトリ（cwd）のみで、HOME は分離しません。",
     "starter1": "直近の変更点を確認し、潜在リスクや境界ケースを洗い出す",
     "starter2": "明確な API 契約と回帰チェックリストを設計する",
     "starter3": "現在の構成を要約し、次の一手を提案する",
@@ -593,7 +594,9 @@
     "execExperimental": "実験的",
     "guideDescUnsupportedUpstream": "ローカルワークスペースでは現在無効です：{{reason}}",
     "guideDescExperimental": "実験的なローカルエンジン：{{caveat}}",
-    "guideUnsupportedUpstreamDetail": "ローカルワークスペースの分離が検証されるまで、このエンジンは無効のままになります。クラウド専用エンドポイントは混在しません。"
+    "guideUnsupportedUpstreamDetail": "ローカルワークスペースの分離が検証されるまで、このエンジンは無効のままになります。クラウド専用エンドポイントは混在しません。",
+    "complianceNoticeGeminiCli": "2026-06-18 以降、個人無料および Google One / AI Pro / Ultra ユーザーは Antigravity（agy）へ移行しました。Gemini CLI の利用には有料の Gemini API Key、Vertex AI、または Standard/Enterprise ライセンスが必要です。",
+    "complianceNoticeOpenCode": "OpenCode 内で Google AI Ultra によりサインインした場合、Google Unpaid Services 規約が適用されます（プロンプト・コード・ツール呼び出しが記録され、人手でレビューされる場合があります）。商用データ保護が必要な場合は有料 API Key を使用してください。"
   },
   "browser": {
     "title": "内蔵ブラウザと CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "ローカル CLI エンジン向けのシステム固定セキュリティ接続ポリシー。",
     "nativeExecModeLockedBadge": "システム固定・読み取り専用",
     "nativeExecModeDirectTitle": "ローカルログイン直結（Tier 2）",
-    "nativeExecModeDirectDesc": "ローカル CLI エンジンは公式のローカルサインインで直接接続します。アカウント保護のためシステムレベルで固定されています。",
+    "nativeExecModeDirectDesc": "ネイティブ CLI ツールは未改変の公式バイナリをそのまま実行し、各ベンダー内蔵のサンドボックスと本機の実際の HOME ログイン状態を利用します。利用規約の遵守とアカウント保護のためシステム層で固定されています。",
+    "nativeExecModeUnboundIsolationNote": "ワークスペース未紐付けチャットの一時 0700 ディレクトリが分離するのは作業ディレクトリ（cwd）のみで、HOME は分離しません。",
     "nativeExecModeApiGuide": "純粋な API 経路が必要な場合は、「モデルプロバイダー」で直接 API モデルを設定・選択してください。"
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "マルチアカウント設定",
     "epochStickyBadge": "エポック固定ルーティング",
-    "epochStickyNotice": "キャッシュ効率を守るため、各アクティブエポックは単一アカウントに固定されます。",
+    "epochStickyNotice": "キャッシュ効率を守るため、各アクティブエポックは単一アカウントに固定され、自動ローテーションは行いません。",
+    "manualSwitchOnlyNotice": "手動切替のみ：Hexagon は HTTP 429 やレート制限時に他アカウントへ自動ローテーション・自動フェイルオーバーしません。",
     "healthHealthy": "正常",
     "healthSoftWarn": "残量少（{{pct}}%）",
     "healthCooldown": "クールダウン中",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "追加",
     "accountFieldsRequired": "アカウント ID と表示名を入力してください。",
     "switchModalTitle": "アカウント切り替えの確認",
-    "switchModalSubtitle": "途中でアカウントを切り替えると新しいエポックが開始されキャッシュが再構築されます。",
+    "switchModalSubtitle": "手動切替：途中でアカウントを切り替えると新しいコンテキストエポックが開始され、プロバイダーキャッシュが再構築されます。",
     "switchFromToLabel": "切り替え先",
     "switchRebuildTokensLabel": "推定キャッシュ再構築量",
     "switchEstCostLabel": "推定再構築コスト",

@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "Ready to work. Where shall we start?",
     "greetingSubtitle": "Start chatting immediately—bind a directory or switch engines anytime.",
+    "unboundIsolationNotice": "Unbound chat runs unmodified official CLI tools in place with each vendor’s built-in sandbox and your real HOME sign-in. Its temporary 0700 directory isolates only the working directory (cwd), not HOME.",
     "starter1": "Review my latest changes and spot risks",
     "starter2": "Design a clean API contract and edge-case checklist",
     "starter3": "Summarize local architecture and suggest next steps",
@@ -593,7 +594,9 @@
     "execExperimental": "Experimental",
     "guideDescUnsupportedUpstream": "Currently disabled for local workspaces: {{reason}}",
     "guideDescExperimental": "Experimental local engine: {{caveat}}",
-    "guideUnsupportedUpstreamDetail": "This engine stays disabled until local workspace isolation is verified. Cloud-only endpoints are never mixed into local workspaces."
+    "guideUnsupportedUpstreamDetail": "This engine stays disabled until local workspace isolation is verified. Cloud-only endpoints are never mixed into local workspaces.",
+    "complianceNoticeGeminiCli": "Since 2026-06-18, personal free and Google One / AI Pro / Ultra users have migrated to Antigravity (agy). Gemini CLI requires a paid Gemini API Key, Vertex AI, or a Standard/Enterprise license.",
+    "complianceNoticeOpenCode": "Signing in with Google AI Ultra inside OpenCode is governed by Google Unpaid Services terms (prompts, code, and tool calls may be logged and reviewed by humans). Use a paid API Key if you require commercial data protection."
   },
   "browser": {
     "title": "Built-in Browser & CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "System-enforced connection policy for local CLI engines.",
     "nativeExecModeLockedBadge": "System-locked · Read-only",
     "nativeExecModeDirectTitle": "Local Login Direct (Tier 2)",
-    "nativeExecModeDirectDesc": "Local CLI engines connect directly using your official local sign-in. This mode is locked at the system level to protect account safety.",
+    "nativeExecModeDirectDesc": "Native CLI tools run unmodified official binaries in place using each vendor’s built-in sandbox and your real local HOME sign-in state. Locked at the system level to comply with vendor terms and protect account safety.",
+    "nativeExecModeUnboundIsolationNote": "Unbound pure-chat temporary 0700 directories isolate only the working directory (cwd), not HOME.",
     "nativeExecModeApiGuide": "If you need pure API routing, configure and select a direct API model in Model Providers."
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "Multi-Account Profiles",
     "epochStickyBadge": "Epoch-Sticky Routing",
-    "epochStickyNotice": "Each active session epoch stays pinned to one account to preserve prompt cache savings instead of rotating per turn.",
+    "epochStickyNotice": "Each active session epoch stays pinned to one account to preserve prompt cache savings rather than rotating automatically.",
+    "manualSwitchOnlyNotice": "Manual switching only: Hexagon never auto-rotates or fails over across accounts on HTTP 429 or rate limits.",
     "healthHealthy": "Healthy",
     "healthSoftWarn": "Low quota ({{pct}}%)",
     "healthCooldown": "Cooling down",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "Add Account",
     "accountFieldsRequired": "Enter an account ID and display name.",
     "switchModalTitle": "Confirm Account Switch",
-    "switchModalSubtitle": "Switching accounts mid-session starts a new context epoch and rebuilds the provider prompt cache.",
+    "switchModalSubtitle": "Manual switch: changing accounts mid-session starts a new context epoch and rebuilds the provider prompt cache.",
     "switchFromToLabel": "Account change",
     "switchRebuildTokensLabel": "Estimated cache rebuild",
     "switchEstCostLabel": "Estimated rebuild cost",

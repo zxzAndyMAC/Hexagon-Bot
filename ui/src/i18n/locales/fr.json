@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "Prêt à travailler. Par quoi commençons-nous ?",
     "greetingSubtitle": "Discutez immédiatement — liez un dossier ou changez de moteur à tout moment.",
+    "unboundIsolationNotice": "Une discussion non liée exécute les outils CLI officiels non modifiés sur place, avec le bac à sable intégré de chaque fournisseur et votre session réelle dans HOME. Son répertoire temporaire 0700 isole uniquement le répertoire de travail (cwd), pas HOME.",
     "starter1": "Passer en revue mes derniers changements et repérer les risques",
     "starter2": "Concevoir un contrat d'API propre et une liste de cas limites",
     "starter3": "Résumer l'architecture locale et proposer les prochaines étapes",
@@ -593,7 +594,9 @@
     "execExperimental": "Expérimental",
     "guideDescUnsupportedUpstream": "Actuellement désactivé pour les espaces locaux : {{reason}}",
     "guideDescExperimental": "Moteur local expérimental : {{caveat}}",
-    "guideUnsupportedUpstreamDetail": "Ce moteur reste désactivé tant que l'isolation locale n'est pas vérifiée. Les points de terminaison cloud ne sont jamais mêlés aux espaces locaux."
+    "guideUnsupportedUpstreamDetail": "Ce moteur reste désactivé tant que l'isolation locale n'est pas vérifiée. Les points de terminaison cloud ne sont jamais mêlés aux espaces locaux.",
+    "complianceNoticeGeminiCli": "Depuis le 2026-06-18, les utilisateurs personnels gratuits et Google One / AI Pro / Ultra ont migré vers Antigravity (agy). Gemini CLI nécessite une clé Gemini API payante, Vertex AI ou une licence Standard/Enterprise.",
+    "complianceNoticeOpenCode": "La connexion via Google AI Ultra dans OpenCode est soumise aux conditions Google Unpaid Services (les requêtes, le code et les appels d’outils peuvent être journalisés et examinés par des humains). Utilisez une clé API payante si vous avez besoin d’une protection commerciale des données."
   },
   "browser": {
     "title": "Navigateur intégré et CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "Politique de connexion imposée par le système pour les moteurs CLI locaux.",
     "nativeExecModeLockedBadge": "Verrouillé par le système · Lecture seule",
     "nativeExecModeDirectTitle": "Connexion locale directe (Tier 2)",
-    "nativeExecModeDirectDesc": "Les moteurs CLI locaux se connectent directement via votre connexion officielle locale. Ce mode est verrouillé au niveau du système pour protéger la sécurité du compte.",
+    "nativeExecModeDirectDesc": "Les outils CLI natifs exécutent les binaires officiels non modifiés sur place, en utilisant le bac à sable intégré de chaque fournisseur et votre session locale réelle dans HOME. Verrouillé au niveau du système pour respecter les conditions des fournisseurs et protéger votre compte.",
+    "nativeExecModeUnboundIsolationNote": "Les répertoires temporaires 0700 d’une discussion non liée isolent uniquement le répertoire de travail (cwd), pas HOME.",
     "nativeExecModeApiGuide": "Si vous avez besoin d’un routage exclusivement API, configurez et sélectionnez un modèle API direct dans Fournisseurs de modèles."
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "Profils multi-comptes",
     "epochStickyBadge": "Routage fixe par époque",
-    "epochStickyNotice": "Chaque époque active reste liée à un seul compte afin de préserver le cache au lieu d’alterner à chaque tour.",
+    "epochStickyNotice": "Chaque époque active reste liée à un seul compte afin de préserver le cache de prompt plutôt que d’alterner automatiquement.",
+    "manualSwitchOnlyNotice": "Changement manuel uniquement : Hexagon n’effectue jamais de rotation ni de basculement automatique entre comptes en cas de HTTP 429 ou de limite de débit.",
     "healthHealthy": "Sain",
     "healthSoftWarn": "Quota faible ({{pct}} %)",
     "healthCooldown": "En refroidissement",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "Ajouter",
     "accountFieldsRequired": "Saisissez un ID de compte et un nom affiché.",
     "switchModalTitle": "Confirmer le changement de compte",
-    "switchModalSubtitle": "Changer de compte en cours de session ouvre une nouvelle époque et reconstruit le cache du fournisseur.",
+    "switchModalSubtitle": "Changement manuel : changer de compte en cours de session ouvre une nouvelle époque de contexte et reconstruit le cache du fournisseur.",
     "switchFromToLabel": "Changement de compte",
     "switchRebuildTokensLabel": "Reconstruction estimée",
     "switchEstCostLabel": "Coût estimé",

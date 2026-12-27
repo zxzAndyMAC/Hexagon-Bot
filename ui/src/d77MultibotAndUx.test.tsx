@@ -1276,7 +1276,11 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
       expect(zhSection.getAttribute('data-execution-mode-readonly')).toBe('true')
       expect(zhSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
       expect(zhSection.textContent).toContain('本机登录直连（Tier 2）')
+      expect(zhSection.textContent).toContain('HOME')
+      expect(zhSection.textContent).toContain('0700')
+      expect(zhSection.textContent).toContain('cwd')
       expect(zhSection.textContent).toContain('模型服务商')
+      expect(zhSection.querySelector('[data-native-exec-unbound-isolation]')).not.toBeNull()
       expect(
         zhSection.querySelectorAll('button, input, [role="radio"], [role="radiogroup"], [role="switch"]'),
       ).toHaveLength(0)
@@ -1300,7 +1304,12 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
       expect(enSection.getAttribute('data-execution-mode-readonly')).toBe('true')
       expect(enSection.getAttribute('data-active-mode')).toBe('tier2_local_login_direct')
       expect(enSection.textContent).toContain('Local Login Direct (Tier 2)')
+      expect(enSection.textContent).toContain('unmodified official binaries')
+      expect(enSection.textContent).toContain('HOME')
+      expect(enSection.textContent).toContain('0700')
+      expect(enSection.textContent).toContain('cwd')
       expect(enSection.textContent).toContain('Model Providers')
+      expect(enSection.querySelector('[data-native-exec-unbound-isolation]')).not.toBeNull()
       expect(
         enSection.querySelectorAll('button, input, [role="radio"], [role="radiogroup"], [role="switch"]'),
       ).toHaveLength(0)
@@ -1340,7 +1349,14 @@ describe('D77-6 Group 7 (v1.1): EnginesToolbarAndUpdates check-updates receipt, 
         ['settings', 'nativeExecModeLockedBadge'],
         ['settings', 'nativeExecModeDirectTitle'],
         ['settings', 'nativeExecModeDirectDesc'],
+        ['settings', 'nativeExecModeUnboundIsolationNote'],
         ['settings', 'nativeExecModeApiGuide'],
+        ['chat', 'unboundIsolationNotice'],
+        ['engines', 'complianceNoticeGeminiCli'],
+        ['engines', 'complianceNoticeOpenCode'],
+        ['p2c', 'epochStickyNotice'],
+        ['p2c', 'switchModalSubtitle'],
+        ['p2c', 'manualSwitchOnlyNotice'],
       ]
       const nonCjkLocales = new Set(['en', 'es', 'fr', 'pt'])
       const CJK_RE = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/

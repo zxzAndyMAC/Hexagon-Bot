@@ -138,6 +138,7 @@
   "chat": {
     "greetingTitle": "Listo para empezar. ¿En qué trabajamos hoy?",
     "greetingSubtitle": "Conversa de inmediato; vincula un directorio o cambia de motor en cualquier momento.",
+    "unboundIsolationNotice": "El chat sin espacio vinculado ejecuta herramientas CLI oficiales sin modificar en su ubicación original, con el entorno aislado integrado de cada proveedor y tu sesión real en HOME. Su directorio temporal 0700 aísla solo el directorio de trabajo (cwd), no HOME.",
     "starter1": "Revisa mis últimos cambios e identifica riesgos y casos límite",
     "starter2": "Diseña un contrato de API limpio y una lista de verificación",
     "starter3": "Resume la arquitectura local y sugiere los siguientes pasos",
@@ -593,7 +594,9 @@
     "execExperimental": "Experimental",
     "guideDescUnsupportedUpstream": "Deshabilitado actualmente para espacios de trabajo locales: {{reason}}",
     "guideDescExperimental": "Motor local experimental: {{caveat}}",
-    "guideUnsupportedUpstreamDetail": "Este motor permanece deshabilitado hasta verificar el aislamiento local. Los puntos finales en la nube nunca se mezclan con espacios locales."
+    "guideUnsupportedUpstreamDetail": "Este motor permanece deshabilitado hasta verificar el aislamiento local. Los puntos finales en la nube nunca se mezclan con espacios locales.",
+    "complianceNoticeGeminiCli": "Desde el 2026-06-18, los usuarios personales gratuitos y de Google One / AI Pro / Ultra migraron a Antigravity (agy). Gemini CLI requiere una Gemini API Key de pago, Vertex AI o una licencia Standard/Enterprise.",
+    "complianceNoticeOpenCode": "Iniciar sesión con Google AI Ultra en OpenCode se rige por los términos de Google Unpaid Services (las indicaciones, el código y las llamadas de herramientas pueden registrarse y ser revisados por personas). Usa una API Key de pago si necesitas protección comercial de datos."
   },
   "browser": {
     "title": "Navegador integrado y CUA",
@@ -749,7 +752,8 @@
     "nativeExecModeSubtitle": "Política de conexión aplicada por el sistema para motores CLI locales.",
     "nativeExecModeLockedBadge": "Bloqueado por el sistema · Solo lectura",
     "nativeExecModeDirectTitle": "Inicio local directo (Tier 2)",
-    "nativeExecModeDirectDesc": "Los motores CLI locales se conectan directamente mediante tu inicio de sesión oficial local. Este modo está bloqueado a nivel del sistema para proteger la seguridad de tu cuenta.",
+    "nativeExecModeDirectDesc": "Las herramientas CLI nativas ejecutan binarios oficiales sin modificar en su ubicación original, usando el entorno aislado integrado de cada proveedor y tu sesión local real en HOME. Bloqueado a nivel del sistema para cumplir los términos del proveedor y proteger tu cuenta.",
+    "nativeExecModeUnboundIsolationNote": "Los directorios temporales 0700 del chat sin espacio vinculado aíslan solo el directorio de trabajo (cwd), no HOME.",
     "nativeExecModeApiGuide": "Si necesitas enrutamiento exclusivamente por API, configura y selecciona un modelo de API directa en Proveedores de modelos."
   },
   "debugLogs": {
@@ -2981,7 +2985,8 @@
     },
     "accountsTitle": "Perfiles multicuenta",
     "epochStickyBadge": "Enrutamiento fijo por época",
-    "epochStickyNotice": "Cada época activa permanece fijada a una cuenta para conservar el ahorro de caché en lugar de rotar en cada turno.",
+    "epochStickyNotice": "Cada época activa permanece fijada a una sola cuenta para conservar el ahorro de caché en lugar de rotar automáticamente.",
+    "manualSwitchOnlyNotice": "Solo cambio manual: Hexagon nunca rota ni conmuta automáticamente entre cuentas ante HTTP 429 o límites de tasa.",
     "healthHealthy": "Saludable",
     "healthSoftWarn": "Cuota baja ({{pct}} %)",
     "healthCooldown": "En enfriamiento",
@@ -2998,7 +3003,7 @@
     "addAccountBtn": "Añadir cuenta",
     "accountFieldsRequired": "Introduce un ID de cuenta y un nombre visible.",
     "switchModalTitle": "Confirmar cambio de cuenta",
-    "switchModalSubtitle": "Cambiar de cuenta en mitad de la sesión abre una nueva época y reconstruye la caché del proveedor.",
+    "switchModalSubtitle": "Cambio manual: cambiar de cuenta en mitad de la sesión inicia una nueva época de contexto y reconstruye la caché del proveedor.",
     "switchFromToLabel": "Cambio de cuenta",
     "switchRebuildTokensLabel": "Reconstrucción estimada",
     "switchEstCostLabel": "Costo estimado",

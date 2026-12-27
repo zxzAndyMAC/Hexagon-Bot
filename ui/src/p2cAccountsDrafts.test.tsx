@@ -118,6 +118,13 @@ describe('P2-C: External Secret Providers, Multi-Account Hot Switch & Draft Conf
     )
 
     expect(el.querySelector('[data-epoch-sticky-badge]')).not.toBeNull()
+    const sectionManualNotice = el.querySelector<HTMLElement>('[data-account-manual-only-notice]')!
+    expect(sectionManualNotice).not.toBeNull()
+    expect(sectionManualNotice.textContent).toMatch(/manual switching only/i)
+    expect(sectionManualNotice.textContent).toContain('HTTP 429')
+    expect(
+      sectionManualNotice.querySelectorAll('button, input, [role="radio"], [role="switch"]'),
+    ).toHaveLength(0)
     expect(el.querySelector('[data-account-card="acct-anthropic-primary"]')?.getAttribute('data-account-health')).toBe('healthy')
     expect(el.querySelector('[data-account-card="acct-anthropic-backup"]')?.getAttribute('data-account-health')).toBe('soft_warn')
 
@@ -125,7 +132,15 @@ describe('P2-C: External Secret Providers, Multi-Account Hot Switch & Draft Conf
     await act(async () => {
       el.querySelector<HTMLButtonElement>('[data-account-switch-btn="acct-anthropic-backup"]')!.click()
     })
-    expect(document.querySelector('[data-slot="account-switch-cost-modal"]')).not.toBeNull()
+    const switchModal = document.querySelector<HTMLElement>('[data-slot="account-switch-cost-modal"]')!
+    expect(switchModal).not.toBeNull()
+    const modalManualNotice = switchModal.querySelector<HTMLElement>('[data-account-manual-only-notice]')!
+    expect(modalManualNotice).not.toBeNull()
+    expect(modalManualNotice.textContent).toMatch(/manual switching only/i)
+    expect(modalManualNotice.textContent).toContain('HTTP 429')
+    expect(
+      modalManualNotice.querySelectorAll('button, input, [role="radio"], [role="switch"]'),
+    ).toHaveLength(0)
     expect(document.querySelector('[data-switch-rebuild-tokens]')?.textContent).toContain('48,200 tok')
     expect(document.querySelector('[data-switch-est-cost]')?.textContent).toContain('$0.1446')
 
@@ -145,6 +160,19 @@ describe('P2-C: External Secret Providers, Multi-Account Hot Switch & Draft Conf
     })
     expect(useAppStore.getState().accountSwitchModalOpen).toBe(false)
     expect(useAppStore.getState().activeAccountIdBySession[sid]).toBe('acct-anthropic-backup')
+
+    // Verify zh-CN localization of manual-only HTTP 429 disclosure
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+    })
+    const zhEl = await renderNode(
+      <div>
+        <AccountProfilesSection sessionId={sid} botId="bot-architect" />
+      </div>,
+    )
+    const zhNotice = zhEl.querySelector<HTMLElement>('[data-account-manual-only-notice]')!
+    expect(zhNotice.textContent).toContain('仅支持手动切换')
+    expect(zhNotice.textContent).toContain('HTTP 429')
   })
 
   it('DraftConflictMergeBar supports Keep local, Use latest, and Concatenate both without dropping text', async () => {

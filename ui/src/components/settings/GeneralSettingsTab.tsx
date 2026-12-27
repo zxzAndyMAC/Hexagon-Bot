@@ -223,6 +223,12 @@ export function GeneralSettingsTab() {
           <p className="text-[11.5px] leading-relaxed text-ink-2">
             {t('settings.nativeExecModeDirectDesc')}
           </p>
+          <p
+            data-native-exec-unbound-isolation
+            className="text-[11.5px] leading-relaxed text-ink-2"
+          >
+            {t('settings.nativeExecModeUnboundIsolationNote')}
+          </p>
           <p className="text-[11.5px] leading-relaxed text-ink-2">
             {t('settings.nativeExecModeApiGuide')}
           </p>
