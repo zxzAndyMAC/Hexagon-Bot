@@ -57,7 +57,9 @@ impl Drop for Policy {
     }
 }
 
-use super::session::{NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, identifier};
+use super::session::{
+    NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, acp_identifier, identifier,
+};
 use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
 use serde_json::json;
@@ -124,7 +126,7 @@ fn acp_option<'a>(options: &'a [Value], kind: &str) -> Option<&'a str> {
     let mut ids = options
         .iter()
         .filter(|o| o["kind"] == kind)
-        .filter_map(|o| identifier(&o["optionId"]).ok());
+        .filter_map(|o| acp_identifier(&o["optionId"]).ok());
     let id = ids.next()?;
     // An ID shared with any other option could select a persistent grant or denial.
     (ids.next().is_none() && options.iter().filter(|o| o["optionId"] == id).count() == 1)
@@ -294,7 +296,7 @@ impl<H: NativeHost> Run<'_, H> {
         else {
             return Ok(false);
         };
-        let Ok(cid) = identifier(&update["toolCallId"]) else {
+        let Ok(cid) = acp_identifier(&update["toolCallId"]) else {
             return Ok(false);
         };
         if used.len() >= MAX_ACP_CALLS && !used.contains_key(cid) {
@@ -336,7 +338,14 @@ impl<H: NativeHost> Run<'_, H> {
             _ => ToolRiskClass::ExternalSideEffect,
         };
         let options = p["options"].as_array().map_or(&[][..], Vec::as_slice);
-        let location_read = floor == ToolRiskClass::ReadOnlyProbe
+        let locations = call["locations"].as_array().map_or(&[][..], Vec::as_slice);
+        let location_only = (floor == ToolRiskClass::ReadOnlyProbe
+            || (call["kind"] == "edit"
+                && call["content"].as_array().is_some_and(|parts| {
+                    parts
+                        .iter()
+                        .any(|p| p["type"] == "diff" && p["newText"].is_string())
+                })))
             && call["rawInput"].is_null()
             && call["locations"].as_array().is_some_and(|locations| {
                 !locations.is_empty()
@@ -344,14 +353,35 @@ impl<H: NativeHost> Run<'_, H> {
                         .iter()
                         .all(|l| l["path"].as_str().is_some_and(|s| !s.is_empty()))
             });
+        let writable = if call["kind"] == "edit" {
+            let mut targets = [
+                "file_path",
+                "path",
+                "Path",
+                "FilePath",
+                "filePath",
+                "file",
+                "TargetFile",
+                "AbsolutePath",
+                "directory",
+                "Directory",
+            ]
+            .iter()
+            .filter_map(|k| call["rawInput"].get(k))
+            .chain(locations.iter().map(|l| &l["path"]))
+            .peekable();
+            (targets.peek().is_some() || self.binding().may_mutate(floor, None))
+                && targets.all(|target| self.binding().may_mutate(floor, target.as_str()))
+        } else {
+            self.binding().may_mutate(floor, None)
+        };
         let selected = if p["sessionId"] == self.id
-            && let Ok(cid) = identifier(&call["toolCallId"])
+            && let Ok(cid) = acp_identifier(&call["toolCallId"])
             // Reusing a pending ID makes any later completion ambiguous.
             && (used.len() < MAX_ACP_CALLS || used.contains_key(cid))
             && used.insert(cid.to_owned(), AcpCall::Retired).is_none()
-            && (call["rawInput"].is_object() || location_read)
-            && self.binding().may_mutate(floor, (call["kind"]=="edit").then(|| call["rawInput"]["file_path"].as_str().or_else(||call["rawInput"]["path"].as_str())).flatten())
-            && call["locations"].as_array().is_none_or(|ls|ls.iter().all(|l|self.binding().may_mutate(floor,l["path"].as_str())))
+            && (call["rawInput"].is_object() || location_only)
+            && writable
             && let Some(allow) = acp_option(options, "allow_once")
             && let Some(risk) = self.permit_with_risk(id, p, floor).await?
         {

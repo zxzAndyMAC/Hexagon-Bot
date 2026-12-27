@@ -68,6 +68,117 @@ pub fn current() -> Language {
 }
 
 impl Language {
+    pub(crate) fn patrol(self, s: &mut hex_protocol::LookAroundSuggestion) {
+        let i = self as usize;
+        for (titles, evidence) in [
+            (
+                [
+                    "检查项目规则",
+                    "檢查專案規則",
+                    "Review project rules",
+                    "プロジェクトルールを確認",
+                    "Revisar las reglas del proyecto",
+                    "Revisar as regras do projeto",
+                    "Vérifier les règles du projet",
+                ],
+                [
+                    "所选项目尚未保存规则。",
+                    "所選專案尚未儲存規則。",
+                    "The selected project has no saved rules.",
+                    "選択したプロジェクトに保存済みのルールはありません。",
+                    "El proyecto seleccionado no tiene reglas guardadas.",
+                    "O projeto selecionado não tem regras salvas.",
+                    "Le projet sélectionné n’a aucune règle enregistrée.",
+                ],
+            ),
+            (
+                [
+                    "检查工作区选择",
+                    "檢查工作區選擇",
+                    "Review workspace selection",
+                    "ワークスペースの選択を確認",
+                    "Revisar el espacio de trabajo",
+                    "Revisar o espaço de trabalho",
+                    "Vérifier l’espace de travail",
+                ],
+                [
+                    "这个机器人还没有默认工作区。",
+                    "此機器人尚未設定預設工作區。",
+                    "This bot has no default workspace.",
+                    "このボットには既定のワークスペースがありません。",
+                    "Este bot no tiene un espacio de trabajo predeterminado.",
+                    "Este bot não tem um espaço de trabalho padrão.",
+                    "Ce bot n’a pas d’espace de travail par défaut.",
+                ],
+            ),
+        ] {
+            if titles.contains(&s.title.as_str()) && evidence.contains(&s.evidence_summary.as_str())
+            {
+                s.title = titles[i].into();
+                s.evidence_summary = evidence[i].into();
+            }
+        }
+    }
+
+    pub(crate) fn fact_value<'a>(self, key: &str, value: &'a str) -> &'a str {
+        match (key, value) {
+            ("event", "pre_tool_use") => [
+                "工具运行前",
+                "工具執行前",
+                "Before tool use",
+                "ツール実行前",
+                "Antes de usar la herramienta",
+                "Antes de usar a ferramenta",
+                "Avant l’exécution de l’outil",
+            ][self as usize],
+            ("event", "post_tool_use") => [
+                "工具运行后",
+                "工具執行後",
+                "After tool use",
+                "ツール実行後",
+                "Después de usar la herramienta",
+                "Depois de usar a ferramenta",
+                "Après l’exécution de l’outil",
+            ][self as usize],
+            ("on_failure", "fail_closed") => [
+                "失败时阻止操作",
+                "失敗時阻止操作",
+                "Block on failure",
+                "失敗時に停止",
+                "Bloquear en caso de error",
+                "Bloquear em caso de falha",
+                "Bloquer en cas d’échec",
+            ][self as usize],
+            ("on_failure", "fail_open") => [
+                "失败时继续",
+                "失敗時繼續",
+                "Continue on failure",
+                "失敗時も続行",
+                "Continuar en caso de error",
+                "Continuar em caso de falha",
+                "Continuer en cas d’échec",
+            ][self as usize],
+            ("kind", "workspace") => [
+                "当前工作区",
+                "目前工作區",
+                "Current workspace",
+                "現在のワークスペース",
+                "Espacio de trabajo actual",
+                "Espaço de trabalho atual",
+                "Espace de travail actuel",
+            ][self as usize],
+            ("kind", "user_global") => [
+                "用户全局",
+                "使用者全域",
+                "All user workspaces",
+                "全ワークスペース",
+                "Todos los espacios del usuario",
+                "Todos os espaços do usuário",
+                "Tous les espaces de l’utilisateur",
+            ][self as usize],
+            _ => value,
+        }
+    }
     pub(crate) fn fact_label(self, key: &str) -> String {
         match key {
             "display_name" => {
@@ -191,6 +302,26 @@ impl Language {
                 "Espera (ms)",
                 "Espera (ms)",
                 "Délai (ms)",
+            ][self as usize]
+                .into(),
+            "description" => [
+                "说明",
+                "說明",
+                "Description",
+                "説明",
+                "Descripción",
+                "Descrição",
+                "Description",
+            ][self as usize]
+                .into(),
+            "expected_digest" => [
+                "预期摘要",
+                "預期摘要",
+                "Expected digest",
+                "想定ダイジェスト",
+                "Resumen esperado",
+                "Resumo esperado",
+                "Empreinte attendue",
             ][self as usize]
                 .into(),
             "hook_id" => {
@@ -693,6 +824,51 @@ macro_rules! messages {
 
 // zh-CN · zh-TW · en · ja · es · pt · fr
 messages! {
+    git_pr(repo,tree,from,to,draft,title,sig) => [
+        "创建 GitHub 拉取请求？\n仓库  {{repo}}\n工作树  {{tree}} ({{from}} → {{to}})\n草稿  {{draft}}\n标题  {{title}}\n{{sig}}",
+        "建立 GitHub 提取要求？\n儲存庫  {{repo}}\n工作樹  {{tree}} ({{from}} → {{to}})\n草稿  {{draft}}\n標題  {{title}}\n{{sig}}",
+        "Create a GitHub pull request?\nRepository  {{repo}}\nWorktree  {{tree}} ({{from}} → {{to}})\nDraft  {{draft}}\nTitle  {{title}}\n{{sig}}",
+        "GitHub プルリクエストを作成しますか？\nリポジトリ  {{repo}}\n作業ツリー  {{tree}} ({{from}} → {{to}})\n下書き  {{draft}}\nタイトル  {{title}}\n{{sig}}",
+        "¿Crear una solicitud de cambios en GitHub?\nRepositorio  {{repo}}\nÁrbol de trabajo  {{tree}} ({{from}} → {{to}})\nBorrador  {{draft}}\nTítulo  {{title}}\n{{sig}}",
+        "Criar uma solicitação de alteração no GitHub?\nRepositório  {{repo}}\nÁrvore de trabalho  {{tree}} ({{from}} → {{to}})\nRascunho  {{draft}}\nTítulo  {{title}}\n{{sig}}",
+        "Créer une demande de fusion sur GitHub ?\nDépôt  {{repo}}\nArbre de travail  {{tree}} ({{from}} → {{to}})\nBrouillon  {{draft}}\nTitre  {{title}}\n{{sig}}",
+    ];
+    git_discard(workspace,count,paths,untracked,sig) => [
+        "永久丢弃工作树中的更改？\n工作区  {{workspace}}\n路径  ({{count}}) {{paths}}\n包括未跟踪文件  {{untracked}}\n{{sig}}",
+        "永久捨棄工作樹中的變更？\n工作區  {{workspace}}\n路徑  ({{count}}) {{paths}}\n包含未追蹤檔案  {{untracked}}\n{{sig}}",
+        "Permanently discard working-tree changes?\nWorkspace  {{workspace}}\nPaths  ({{count}}) {{paths}}\nInclude untracked files  {{untracked}}\n{{sig}}",
+        "作業ツリーの変更を完全に破棄しますか？\nワークスペース  {{workspace}}\nパス  ({{count}}) {{paths}}\n未追跡ファイルを含める  {{untracked}}\n{{sig}}",
+        "¿Descartar permanentemente los cambios locales?\nEspacio de trabajo  {{workspace}}\nRutas  ({{count}}) {{paths}}\nIncluir archivos sin seguimiento  {{untracked}}\n{{sig}}",
+        "Descartar definitivamente as alterações locais?\nEspaço de trabalho  {{workspace}}\nCaminhos  ({{count}}) {{paths}}\nIncluir arquivos não rastreados  {{untracked}}\n{{sig}}",
+        "Supprimer définitivement les modifications locales ?\nEspace de travail  {{workspace}}\nChemins  ({{count}}) {{paths}}\nInclure les fichiers non suivis  {{untracked}}\n{{sig}}",
+    ];
+    git_drop(workspace,stash,sig) => [
+        "永久删除这条 Git 暂存记录？\n工作区  {{workspace}}\n记录  {{stash}}\n{{sig}}",
+        "永久刪除這筆 Git 暫存記錄？\n工作區  {{workspace}}\n記錄  {{stash}}\n{{sig}}",
+        "Permanently remove this Git stash?\nWorkspace  {{workspace}}\nEntry  {{stash}}\n{{sig}}",
+        "この Git スタッシュを完全に削除しますか？\nワークスペース  {{workspace}}\n項目  {{stash}}\n{{sig}}",
+        "¿Eliminar definitivamente esta entrada de Git stash?\nEspacio de trabajo  {{workspace}}\nEntrada  {{stash}}\n{{sig}}",
+        "Excluir definitivamente esta entrada do Git stash?\nEspaço de trabalho  {{workspace}}\nEntrada  {{stash}}\n{{sig}}",
+        "Supprimer définitivement cette entrée de remisage Git ?\nEspace de travail  {{workspace}}\nEntrée  {{stash}}\n{{sig}}",
+    ];
+    git_push(workspace,force,upstream,sig) => [
+        "推送提交到远程仓库？\n工作区  {{workspace}}\n仅在远端未变时强制推送  {{force}}\n设置上游分支  {{upstream}}\n{{sig}}",
+        "推送提交到遠端儲存庫？\n工作區  {{workspace}}\n僅在遠端未變時強制推送  {{force}}\n設定上游分支  {{upstream}}\n{{sig}}",
+        "Push commits to the Git remote?\nWorkspace  {{workspace}}\nForce only if remote is unchanged  {{force}}\nSet upstream branch  {{upstream}}\n{{sig}}",
+        "リモートにコミットをプッシュしますか？\nワークスペース  {{workspace}}\nリモートに変更がない場合のみ強制  {{force}}\n上流ブランチを設定  {{upstream}}\n{{sig}}",
+        "¿Enviar los cambios al repositorio remoto?\nEspacio de trabajo  {{workspace}}\nForzar solo si el remoto no cambió  {{force}}\nConfigurar rama de seguimiento  {{upstream}}\n{{sig}}",
+        "Enviar os commits ao repositório remoto?\nEspaço de trabalho  {{workspace}}\nForçar apenas se o remoto não mudou  {{force}}\nDefinir branch de acompanhamento  {{upstream}}\n{{sig}}",
+        "Pousser les commits vers le dépôt distant ?\nEspace de travail  {{workspace}}\nForcer si la branche distante reste inchangée  {{force}}\nDéfinir la branche amont  {{upstream}}\n{{sig}}",
+    ];
+    git_commit(workspace,amend,skip,subject,sig) => [
+        "确认提交并检查仓库钩子设置？\n工作区  {{workspace}}\n修改上次提交  {{amend}}\n跳过钩子  {{skip}}\n主题  {{subject}}\n{{sig}}",
+        "確認提交並檢查儲存庫掛鉤設定？\n工作區  {{workspace}}\n修改上次提交  {{amend}}\n略過掛鉤  {{skip}}\n主旨  {{subject}}\n{{sig}}",
+        "Confirm the Git commit and repository hook settings?\nWorkspace  {{workspace}}\nAmend last commit  {{amend}}\nSkip hooks  {{skip}}\nSubject  {{subject}}\n{{sig}}",
+        "コミットとリポジトリフックの設定を確認しますか？\nワークスペース  {{workspace}}\n直前のコミットを修正  {{amend}}\nフックをスキップ  {{skip}}\n件名  {{subject}}\n{{sig}}",
+        "¿Confirmar el commit y los hooks del repositorio?\nEspacio de trabajo  {{workspace}}\nModificar el último commit  {{amend}}\nOmitir hooks  {{skip}}\nAsunto  {{subject}}\n{{sig}}",
+        "Confirmar o commit e os hooks do repositório?\nEspaço de trabalho  {{workspace}}\nAlterar o último commit  {{amend}}\nIgnorar hooks  {{skip}}\nAssunto  {{subject}}\n{{sig}}",
+        "Confirmer le commit et les hooks du dépôt ?\nEspace de travail  {{workspace}}\nModifier le dernier commit  {{amend}}\nIgnorer les hooks  {{skip}}\nObjet  {{subject}}\n{{sig}}",
+    ];
     access => ["辅助功能允许操作应用界面。","輔助使用可操作應用程式介面。","Accessibility lets Hexagon control app interfaces.","アクセシビリティでアプリを操作します。","Accesibilidad permite controlar aplicaciones.","Acessibilidade permite controlar apps.","L’accessibilité permet de contrôler les applications."];
     screen => ["屏幕录制允许读取屏幕。","螢幕錄製允許讀取螢幕。","Screen Recording lets Hexagon see your screen.","画面収録で画面を読み取ります。","La grabación permite ver la pantalla.","A gravação permite ver a tela.","L’enregistrement permet de lire l’écran."];
     mic => ["麦克风用于语音输入。","麥克風用於語音輸入。","Use the microphone for voice input.","音声入力にマイクを使います。","Usar el micrófono para dictar.","Usar o microfone para ditado.","Utiliser le micro pour la dictée."];

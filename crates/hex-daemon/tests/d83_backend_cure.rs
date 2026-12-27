@@ -1142,12 +1142,49 @@ done
         None,
     )?;
     wait_idle(&mut c_loop, &s_loop.session_id, Duration::from_secs(10))?;
+    // V42 handles a direct rotation command locally, with no classifier or inference.
+    assert_eq!(server.captured_len(), before_loop);
+    let topic = serde_json::to_string(&hex_protocol::StreamTopic::SessionTimeline {
+        session_id: s_loop.session_id.clone(),
+    })?;
+    let body: String = Connection::open(home_loop.join(".hexagon/v2/db/main.sqlite"))?.query_row(
+        "SELECT body FROM wire_log WHERE topic=? ORDER BY seq DESC LIMIT 1",
+        [topic],
+        |row| row.get(0),
+    )?;
+    assert!(matches!(
+        serde_json::from_str::<hex_protocol::StreamPayload>(&body)?,
+        hex_protocol::StreamPayload::SessionDelta {
+            delta: hex_protocol::StreamDeltaEvent::RotationConfirmSuggested { .. },
+            ..
+        }
+    ));
+    // A question with the same classifier cues must reach only the foreground route.
+    send_message(
+        &mut c_loop,
+        &s_loop.session_id,
+        "How do I start a fresh session?",
+        None,
+    )?;
+    wait_idle(&mut c_loop, &s_loop.session_id, Duration::from_secs(10))?;
     let loop_reqs = server.captured_since(before_loop);
+    let R::SessionLoaded { snapshot } = query(
+        &mut c_loop,
+        Q::LoadSession {
+            session_id: s_loop.session_id.clone(),
+            since_seq: None,
+            limit: Some(8),
+        },
+    )?
+    else {
+        return Err("loop session".into());
+    };
     assert_eq!(
         loop_reqs.len(),
         1,
         "providers.dynamic()==false with unset background_utility_route must skip front-door classifier: {loop_reqs:?}"
     );
+    assert!(snapshot.entries.iter().any(|e| matches!(&e.kind, TimelineEntryKind::AssistantMessage {text,..} if text=="loop_normal_only")),"{:?}",snapshot.entries);
     Ok(())
 }
 
@@ -1442,5 +1479,151 @@ done
         "genuine mid-effect crash MUST persist OutcomeUnknown receipt: {:?}",
         snap4.entries
     );
+    Ok(())
+}
+
+#[test]
+fn v43_agy_real_edit_envelopes_use_the_workspace_approval_broker() -> Test {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir_in("/private/tmp")?;
+    let home = private_dir(tmp.path(), "home")?;
+    init_home_dirs(&home)?;
+    let ws = private_dir(&home, "repo")?;
+    write_exec(
+        &home.join(".local/bin/agy"),
+        r#"#!/bin/sh
+case "$1" in
+--version) echo 1.0.0; exit 0;;
+models) echo default; exit 0;;
+esac
+exec /usr/bin/python3 -IBu "$HOME/mock.py"
+"#,
+    )?;
+    fs::write(
+        home.join("mock.py"),
+        r#"import sys,json,pathlib
+def send(**v): print(json.dumps(dict(jsonrpc="2.0",**v)))
+home=pathlib.Path.home()
+for row in sys.stdin:
+ v=json.loads(row)
+ m=v.get('method')
+ if not m: continue
+ out={}
+ if m=='initialize': out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
+ if m in ('session/new','session/load'):
+    out=dict(sessionId='agy43',modes=dict(currentModeId='default',availableModes=[dict(id=s) for s in ['plan','default','accept-edits','auto']]))
+ if m=='session/prompt':
+    call=json.loads((home/'call').read_text())
+    call.update(toolCallId='edit:43',title=None,status=None,rawOutput=None,_meta={})
+    send(id=71,method='session/request_permission',params=dict(sessionId='agy43',toolCall=call,options=[dict(kind=k+'_once',optionId=k+':43') for k in ['allow','reject']]))
+    ans=json.loads(next(sys.stdin))['result']['outcome']['optionId']
+    (home/'answer').write_text(ans)
+    if ans=='allow:43':
+        if call['rawInput'] is None:
+            for diff in call['content']: pathlib.Path(diff['path']).write_text(diff['newText'])
+        else:
+            path=call['rawInput'].get('TargetFile') or call['rawInput']['AbsolutePath']
+            pathlib.Path(path).write_text('changed')
+        send(method='session/update',params=dict(sessionId='agy43',update=dict(sessionUpdate='tool_call_update',toolCallId='edit:43',status='completed')))
+    send(method='session/update',params=dict(sessionId='agy43',update=dict(sessionUpdate='agent_message_chunk',content=dict(type='text',text=ans))))
+    out=dict(stopReason='end_turn')
+ send(id=v['id'],result=out)
+"#,
+    )?;
+    assert!(
+        std::process::Command::new(home.join(".local/bin/agy"))
+            .env_clear()
+            .arg("--version")
+            .output()?
+            .status
+            .success()
+    );
+    let d = Daemon::start_host(&home)?;
+    let mut c = d.client()?;
+    let id = wait_for_agy_backend(&mut c)?;
+    let bot_id = configure_bot(
+        &mut c,
+        &id,
+        "default",
+        "Writer",
+        ToolPermissionProfile::StandardWorkspace,
+    )?;
+    let workspace = bind_workspace(&mut c, &ws)?;
+    let create = || C::CreateSession {
+        target: SessionTarget::DirectBot {
+            bot_id: bot_id.clone(),
+        },
+        workspace: workspace.clone(),
+        title: None,
+        is_instant: false,
+    };
+    let A::SessionCreated { session } = command(&mut c, create())? else {
+        return Err("controlled".into());
+    };
+    let sid = session.session_id;
+    use ToolApprovalResolution::*;
+    set_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L2,
+        SessionPermissionMode::ControlledApproval,
+    )?;
+    let edit = json!({"kind":"edit","rawInput":{"TargetFile":ws.join("one.txt"),"CodeContent":"changed","Append":false,"EmptyFile":false,"Overwrite":true,"Description":"write","Complexity":2},"locations":[{"path":"one.txt","line":null}],"content":[{"type":"content","content":{"type":"text","text":"change"}}]});
+    let batch = json!({"kind":"edit","rawInput":null,"locations":[{"path":"one.txt"},{"path":"two.txt"},{"path":"one.txt"}],"content":[{"type":"diff","path":"one.txt","oldText":null,"newText":"changed"},{"type":"diff","path":"two.txt","newText":"next"}]});
+    for (call, decision) in [
+        (&edit, Rejected),
+        (&batch, ApprovedOnce),
+        (&edit, ApprovedSession),
+    ] {
+        fs::write(home.join("call"), call.to_string())?;
+        send_message(&mut c, &sid, "write files", None)?;
+        let (aid, entry) = wait_pending_approval(&mut c, &sid, Duration::from_secs(10))?;
+        let card = serde_json::to_string(&entry)?;
+        assert!(
+            card.contains("one.txt") && (call != &batch || card.contains("two.txt")),
+            "{card}"
+        );
+        resolve_tool_approval(&mut c, &sid, aid, &entry, decision)?;
+        wait_idle(&mut c, &sid, Duration::from_secs(12))?;
+        assert_eq!(
+            fs::read_to_string(home.join("answer"))?,
+            if decision == Rejected {
+                "reject:43"
+            } else {
+                "allow:43"
+            }
+        );
+        assert_eq!(ws.join("one.txt").exists(), decision != Rejected);
+        if decision == ApprovedOnce {
+            assert_eq!(fs::read_to_string(ws.join("two.txt"))?, "next");
+        }
+    }
+    let A::SessionCreated { session } = command(&mut c, create())? else {
+        return Err("auto".into());
+    };
+    let sid = session.session_id;
+    fs::write(ws.join("one.txt"), "before")?;
+    set_autonomy_and_mode(
+        &mut c,
+        &sid,
+        AutonomyTier::L2,
+        SessionPermissionMode::WorkspaceAuto,
+    )?;
+    for path in ["one.txt", ".hexagon/skills/x/SKILL.md"] {
+        fs::remove_file(home.join("answer"))?;
+        fs::write(home.join("call"),json!({"kind":"edit","rawInput":{"AbsolutePath":path,"ReplacementChunks":[{"StartLine":1,"EndLine":1,"TargetContent":"before","ReplacementContent":"changed","AllowMultiple":false}],"Instruction":"edit"}}).to_string())?;
+        send_message(&mut c, &sid, "replace", None)?;
+        wait_idle(&mut c, &sid, Duration::from_secs(12))?;
+        assert_eq!(fs::read_to_string(ws.join("one.txt"))?, "changed");
+        assert!(!ws.join(".hexagon/skills/x/SKILL.md").exists());
+        assert_eq!(
+            fs::read_to_string(home.join("answer"))?,
+            if path == "one.txt" {
+                "allow:43"
+            } else {
+                "reject:43"
+            }
+        );
+    }
     Ok(())
 }

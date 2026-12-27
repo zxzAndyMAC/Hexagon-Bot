@@ -898,17 +898,15 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 draft,
             ))?;
             let sig = lang.decision_hash((&hex(&decision),))?;
-            let body = format!(
-                "Create GitHub Pull Request?\nRepository: {}/{}/{}\nWorktree: {} ({} -> {})\nDraft: {}\nTitle: {:?}\n{sig}",
-                remote.host,
-                remote.owner,
-                remote.repo,
+            let body = lang.git_pr((
+                &format_args!("{}/{}/{}", remote.host, remote.owner, remote.repo),
                 worktree_id,
-                tree.branch_name,
+                &tree.branch_name,
                 base_branch,
-                lang.flag(*draft),
-                title,
-            );
+                &lang.flag(*draft),
+                &format_args!("{title:?}"),
+                &sig,
+            ))?;
             Ok(W34aReview {
                 required: true,
                 kind: Kind::CreateGitHubPullRequest,
@@ -946,12 +944,13 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(", ");
-            let body = format!(
-                "Permanently discard working-tree changes?\nWorkspace: {display_name} ({})\nPaths ({}): {preview}\nInclude untracked: {}\n{sig}",
-                live_branch,
-                rel_paths.len(),
-                lang.flag(*include_untracked),
-            );
+            let body = lang.git_discard((
+                &format_args!("{display_name} ({live_branch})"),
+                &rel_paths.len(),
+                &preview,
+                &lang.flag(*include_untracked),
+                &sig,
+            ))?;
             Ok(W34aReview {
                 required: true,
                 kind: Kind::DiscardGitWorkingPaths,
@@ -975,10 +974,11 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
             let resource = digest(&("DropGitStash", workspace_scope_id, &common_dir_hash, index))?;
             let decision = digest(&("DropGitStash", workspace_scope_id, index))?;
             let sig = lang.decision_hash((&hex(&decision),))?;
-            let body = format!(
-                "Permanently drop Git stash entry?\nWorkspace: {display_name} ({})\nStash: stash@{{{index}}}\n{sig}",
-                live_branch,
-            );
+            let body = lang.git_drop((
+                &format_args!("{display_name} ({live_branch})"),
+                &format_args!("stash@{{{index}}}"),
+                &sig,
+            ))?;
             Ok(W34aReview {
                 required: true,
                 kind: Kind::DropGitStash,
@@ -1013,12 +1013,12 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 set_upstream,
             ))?;
             let sig = lang.decision_hash((&hex(&decision),))?;
-            let body = format!(
-                "Push commits to Git remote?\nWorkspace: {display_name} ({})\nForce-with-lease: {}, Set-upstream: {}\n{sig}",
-                live_branch,
-                lang.flag(*force_with_lease),
-                lang.flag(*set_upstream),
-            );
+            let body = lang.git_push((
+                &format_args!("{display_name} ({live_branch})"),
+                &lang.flag(*force_with_lease),
+                &lang.flag(*set_upstream),
+                &sig,
+            ))?;
             Ok(W34aReview {
                 required: true,
                 kind: Kind::PushGitRemote,
@@ -1059,12 +1059,13 @@ async fn inspect_w34a(peer: &Peer, c: &C) -> Result<W34aReview> {
                 skip_hooks,
             ))?;
             let sig = lang.decision_hash((&hex(&decision),))?;
-            let body = format!(
-                "Confirm Git commit with repository hooks?\nWorkspace: {display_name} ({})\nAmend: {}, Skip hooks: {}\nSubject: {subject:?}\n{sig}",
-                live_branch,
-                lang.flag(*amend),
-                lang.flag(*skip_hooks),
-            );
+            let body = lang.git_commit((
+                &format_args!("{display_name} ({live_branch})"),
+                &lang.flag(*amend),
+                &lang.flag(*skip_hooks),
+                &format_args!("{subject:?}"),
+                &sig,
+            ))?;
             Ok(W34aReview {
                 required: true,
                 kind: Kind::CreateGitCommitHooks,

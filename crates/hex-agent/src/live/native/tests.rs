@@ -617,6 +617,7 @@ read -r _thread
 echo '{{"id":2,"result":{{"thread":{{"id":"th-d65"}}}}}}'
 read -r _turn
 echo '{{"id":3,"result":{{"turn":{{"id":"tu-d65"}}}}}}'
+echo '{{"method":"error","params":{{"threadId":"th-d65","turnId":"tu-d65","willRetry":true}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"Hello world "}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"你好"}}}}'
 echo '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d65","turnId":"tu-d65","itemId":"m1","delta":"世界"}}}}'
@@ -1348,4 +1349,36 @@ fn linked_root_permissions_and_account_homes() -> Check {
     b.account_home_override = Some(b.root.clone());
     assert!(b.account_env(&mut cmd).is_err());
     Ok(())
+}
+
+#[test]
+fn config_without_model_is_not_a_model_id() {
+    let effort = r#"model_reasoning_effort="max""#;
+    for (selection, expected) in [
+        (vec!["--config", effort], vec!["--config", effort]),
+        (
+            vec!["--model", "fixture", "--config", effort],
+            vec!["--config", r#"model="fixture""#, "--config", effort],
+        ),
+    ] {
+        let mut command = Command::new("codex");
+        codex_app_server::configure(
+            &mut command,
+            &selection.into_iter().map(str::to_owned).collect::<Vec<_>>(),
+        );
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            &args[..7],
+            &[
+                "app-server",
+                "--listen",
+                "stdio://",
+                "--disable",
+                "plugins",
+                "--disable",
+                "apps"
+            ]
+        );
+        assert_eq!(&args[7..], expected.as_slice());
+    }
 }

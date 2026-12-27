@@ -53,8 +53,12 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             let has_ws = !k.store.db.call(|db| workspace::list(db))?.is_empty();
             let (status, summary, capsule) =
                 prestudy::resolve_for_session(auth.as_deref(), has_ws, &cancel)?;
-            let prompt = interview::build_candidate_prompt(&role, capsule.as_deref(), 1, &[], None);
-            let profile = gen_candidate(k, (&hid, &routes, 1, &role), (prompt, &[]))?;
+            let profile = gen_candidate(
+                k,
+                (&hid, &routes, 1, &role),
+                (capsule.as_deref(), &[], None),
+                preferred_backend_id.is_some(),
+            )?;
             let rec = offer::NewHiringRecord {
                 hiring_id: hid,
                 role_intent: role,
@@ -138,18 +142,24 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             interview::spawn_interview_worker(
                 k.store.clone(),
                 run,
-                move |prompt| {
-                    infer_hiring(
-                        &p,
-                        &runtime,
-                        &hid,
-                        &routes,
-                        prompt,
-                        (interview_timeout, 20),
-                        &c_i,
-                    )
-                    .ok()
-                    .map(|(_, text)| text)
+                move |prompt| match infer_hiring(
+                    &p,
+                    &runtime,
+                    &hid,
+                    &routes,
+                    prompt,
+                    (interview_timeout, 20),
+                    &c_i,
+                ) {
+                    Ok((_, text)) => Ok(Some(text)),
+                    Err(e)
+                        if turns::live::internal_failover::is_failover_eligible(
+                            &e, &c_i, false,
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
                 },
                 emit_interview_pair,
                 move |res| match res {
@@ -207,17 +217,11 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             let merged = interview::check_swap_budget(&row, &negative_tags)?;
             cancel_active(k, &hiring_id);
             let ord = row.swap_count.saturating_add(2);
-            let prompt = interview::build_candidate_prompt(
-                &row.role_intent,
-                row.prestudy_capsule.as_deref(),
-                ord,
-                &merged,
-                note.as_deref(),
-            );
             let prof = gen_candidate(
                 k,
                 (&hiring_id, &routes, ord, &row.role_intent),
-                (prompt, &merged),
+                (row.prestudy_capsule.as_deref(), &merged, note.as_deref()),
+                false,
             )?;
             let (ts, h_done) = (now()?, hiring_id.clone());
             let view = k.store.db.write(move |db| {
@@ -245,15 +249,18 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             let (ts, h_c, cancel) = (now()?, hiring_id.clone(), TurnCancel::default());
             k.hiring.register_cancel(&hiring_id, cancel.clone());
             let c_run = cancel.clone();
-            let (run, reviewer_count) = k.store.db.write(move |db| {
-                peer_review::begin_peer_review_tx(
+            let (run, reviewer_count, local_review) = k.store.db.write(move |db| {
+                let (run, count) = peer_review::begin_peer_review_tx(
                     db,
                     &h_c,
                     &reviewer_bot_ids,
                     focus_question.as_deref(),
                     c_run,
                     ts,
-                )
+                )?;
+                let candidate =
+                    hiring::load_candidate(db, &run.candidate_id)?.ok_or(Error::Stale)?;
+                Ok((run, count, interview::local_review(&candidate)))
             })?;
             let (ch, p) = (k.changes.clone(), k.providers.clone());
             let runtime = k.hiring.clone();
@@ -261,10 +268,24 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
             peer_review::spawn_reviewers_bounded(
                 run,
                 k.store.clone(),
-                move |prompt, rem| {
-                    infer_hiring(&p, &runtime, &hid, &routes, prompt, (rem, 20), &cancel)
-                        .ok()
-                        .map(|(_, text)| text)
+                move |prompt, rem| match infer_hiring(
+                    &p,
+                    &runtime,
+                    &hid,
+                    &routes,
+                    prompt,
+                    (rem, 20),
+                    &cancel,
+                ) {
+                    Ok((_, text)) => Some(text),
+                    Err(e)
+                        if turns::live::internal_failover::is_failover_eligible(
+                            &e, &cancel, false,
+                        ) =>
+                    {
+                        Some(local_review.clone())
+                    }
+                    _ => None,
                 },
                 |db, hid, review| {
                     emit_tx(db, hid, |h, seq| Ev::PeerReviewVerdict {
@@ -308,6 +329,18 @@ pub(super) fn command(k: &Kernel, s: &Session, c: C) -> Result<A> {
                 fallback_chain_id,
                 capability_overrides,
                 import_interview_summary,
+                ready_backends: k
+                    .providers
+                    .all()
+                    .into_iter()
+                    .filter(|r| {
+                        r.native().is_some()
+                            && k.providers.valid_now(&r.id).is_ok()
+                            && (r.is_tier2_direct_native_ready()
+                                || matches!(r.readiness(), Ok((_, hex_agent::Ready::Ready, _))))
+                    })
+                    .map(|r| r.id.clone())
+                    .collect(),
                 fallback_route,
             };
             let (mut bot, group) = k
@@ -414,7 +447,7 @@ fn pick_routes(k: &Kernel, pref: Option<&BackendId>) -> Result<Vec<Arc<turns::pr
         turns::providers::InternalRoutePolicy::HttpOnly,
         false,
     );
-    if routes.is_empty() {
+    if routes.is_empty() && pref.is_some() {
         return Err(http_required());
     }
     Ok(routes)
@@ -447,10 +480,12 @@ fn resolve_offer_model(k: &Kernel, r: &turns::providers::Route) -> String {
 fn gen_candidate(
     k: &Kernel,
     (hid, routes, ord, role): (&HiringId, &[Arc<turns::providers::Route>], u8, &str),
-    (prompt, tags): (String, &[CandidateRejectTag]),
+    (capsule, tags, note): (Option<&str>, &[CandidateRejectTag], Option<&str>),
+    pinned: bool,
 ) -> Result<HiringCandidateProfile> {
     let cancel = TurnCancel::default();
     k.hiring.register_cancel(hid, cancel.clone());
+    let prompt = interview::build_candidate_prompt(role, capsule, ord, tags, note);
     let total_budget = Duration::from_secs(24);
     let (winning, raw) = match infer_hiring(
         &k.providers,
@@ -463,7 +498,10 @@ fn gen_candidate(
     ) {
         Ok(res) => res,
         Err(err) if turns::live::internal_failover::is_failover_eligible(&err, &cancel, false) => {
-            return Err(http_required());
+            if pinned {
+                return Err(http_required());
+            }
+            return interview::local_candidate(role, capsule, ord, tags, note);
         }
         Err(err) => return Err(err),
     };

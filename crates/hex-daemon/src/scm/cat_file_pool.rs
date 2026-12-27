@@ -281,13 +281,17 @@ impl CatFileBatchPool {
     }
 
     pub fn reap_idle_at(&self, now: Instant) -> usize {
+        self.reap_idle_with_ttl(now, self.idle_ttl)
+    }
+
+    pub(crate) fn reap_idle_with_ttl(&self, now: Instant, ttl: Duration) -> usize {
         let Ok(mut map) = self.buckets.lock() else {
             return 0;
         };
         let mut total = 0;
         map.retain(|_, s| {
             let Ok(mut g) = s.lock() else { return false };
-            total += g.reap(now, self.idle_ttl);
+            total += g.reap(now, ttl);
             g.active() > 0
         });
         if total > 0 {

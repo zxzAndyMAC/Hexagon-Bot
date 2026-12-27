@@ -117,6 +117,7 @@ impl Selection {
 struct Refresh {
     search: bool,
     inspected: std::sync::atomic::AtomicUsize,
+    refreshed: Arc<AtomicBool>,
     done: mpsc::SyncSender<Result<bool>>,
 }
 
@@ -739,11 +740,17 @@ impl Kernel {
                                     .collect::<Vec<_>>();
                                 let mut result = Ok(());
                                 for (agent, inspection) in inspected {
-                                    result = result.and(inspection.and_then(|item| {
+                                    let refreshed = inspection.and_then(|item| {
                                         kernel.refresh_agent(
                                             agent, item, explicit, round, stop, inference,
                                         )
-                                    }));
+                                    });
+                                    if refreshed.is_ok()
+                                        && let Some(request) = explicit
+                                    {
+                                        request.refreshed.store(true, Ordering::Release);
+                                    }
+                                    result = result.and(refreshed);
                                 }
                                 result
                             };
@@ -1015,6 +1022,7 @@ impl Kernel {
     ) -> Result<Vec<AgentBackendStatus>> {
         if let Some(search) = probe {
             let (done, reply) = mpsc::sync_channel(2);
+            let refreshed = Arc::new(AtomicBool::new(false));
             {
                 let cache = self.backends.lock().map_err(|_| Error::Stopped)?;
                 cache
@@ -1024,6 +1032,7 @@ impl Kernel {
                     .try_send(Refresh {
                         search,
                         inspected: Default::default(),
+                        refreshed: refreshed.clone(),
                         done,
                     })
                     .map_err(|_| Error::Exhausted)?;
@@ -1038,12 +1047,19 @@ impl Kernel {
                 .recv_timeout(Duration::from_secs(2))
                 .map_err(|_| Error::Timeout)??
             {
-                match reply.recv_timeout(Duration::from_millis(1500)) {
+                let budget = if require_complete {
+                    Duration::from_secs(12)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                match reply.recv_timeout(budget) {
                     Ok(result) => {
                         result?;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Stopped),
-                    Err(mpsc::RecvTimeoutError::Timeout) if require_complete => {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                        if require_complete && !refreshed.load(Ordering::Acquire) =>
+                    {
                         return Err(Error::Timeout);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

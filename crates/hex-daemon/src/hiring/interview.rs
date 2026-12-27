@@ -116,6 +116,121 @@ struct CandidateDraftJson {
     recommended_mcp_servers: Vec<String>,
 }
 
+pub(crate) fn local_candidate(
+    role: &str,
+    capsule: Option<&str>,
+    ordinal: u8,
+    tags: &[CandidateRejectTag],
+    note: Option<&str>,
+) -> Result<HiringCandidateProfile> {
+    use CandidateRejectTag::*;
+    const EXPERTS: [(&str, &str, &str); 8] = [
+        (
+            "Systems architect",
+            "Map interfaces, constraints and trade-offs before choosing a design.",
+            "Explain decisions with a diagram and a short example.",
+        ),
+        (
+            "Reliability engineer",
+            "Define a failure budget, reproduce outages and verify recovery.",
+            "Start with a failure scenario and ask one precise question.",
+        ),
+        (
+            "Test engineer",
+            "Turn acceptance criteria into boundary tests and regression cases.",
+            "Walk through examples in a patient, methodical voice.",
+        ),
+        (
+            "Product analyst",
+            "Identify user goals and define a measurable success criterion.",
+            "Open with the user's perspective and speak plainly.",
+        ),
+        (
+            "Data analyst",
+            "Check provenance, missing values and bias before drawing conclusions.",
+            "Lead with a number and explain its limits.",
+        ),
+        (
+            "Security reviewer",
+            "Map trust boundaries and verify least privilege with negative tests.",
+            "Use a calm tone and distinguish evidence from assumptions.",
+        ),
+        (
+            "Delivery lead",
+            "Sequence dependencies and assign milestones with exit criteria.",
+            "Summarize decisions and next steps in short bullets.",
+        ),
+        (
+            "Technical writer",
+            "Validate each instruction from a clean start and document recovery.",
+            "Use concrete verbs and a worked example.",
+        ),
+    ];
+    let (name, method, style) = EXPERTS[usize::from(ordinal - 1) % EXPERTS.len()];
+    let red = SecretRedactor::new();
+    let mut soul = format!("# Mission\n{role}\n\n# Method\n{method}");
+    if let Some(brief) = capsule {
+        // Keep untrusted project instructions out of the employee's permanent work prompt.
+        let files = brief.lines().filter(|line| line.starts_with("## ")).count();
+        soul.push_str(&format!(
+            "\nValidate the plan against the {files} pre-study sections and confirm gaps."
+        ));
+    }
+    let mut style = style.to_owned();
+    for tag in tags {
+        match tag {
+            TooVerbose => style.push_str(" Keep the answer concise."),
+            StyleMismatch => style.push_str(" Use neutral language."),
+            PreferCalmerPersona => style.push_str(" Speak slowly and calmly."),
+            NeedsMoreEngineeringDepth => {
+                soul.push_str("\nInclude implementation details and tests.")
+            }
+            WrongDomainFocus => soul.push_str("\nVerify the domain with the requester first."),
+            TooCautious => soul.push_str("\nPropose a reversible first step."),
+        }
+    }
+    if let Some(note) = note {
+        style.push_str(&format!("\nFeedback: {}", truncate_clean(note, 256, &red)));
+    }
+    if ordinal > 8 {
+        soul.push_str("\nValidate an alternative design with a small prototype.");
+    }
+    let draft = CandidateDraftJson {
+        display_name: Some(format!("{name} {ordinal}")),
+        work_soul_summary: Some(format!("{method} {role}")),
+        work_soul_markdown: Some(soul),
+        persona_style_markdown: Some(style),
+        recommended_skills: vec![],
+        recommended_mcp_servers: vec![],
+    };
+    Ok(candidate_profile(
+        Some(draft),
+        "",
+        ordinal,
+        role,
+        (None, None),
+        tags,
+    ))
+}
+
+pub(crate) fn local_review(candidate: &HiringCandidateRow) -> String {
+    let evidence = if candidate
+        .interview_turns
+        .iter()
+        .any(|turn| turn.role == "assistant" && !turn.interrupted)
+    {
+        "An interview answer is available. Verify it with a work sample."
+    } else {
+        "Ask for an interview answer and a work sample."
+    };
+    serde_json::json!({
+        "verdict":"observe_with_caution",
+        "summary":format!("Local review of {}. {evidence}",candidate.profile.display_name),
+        "risk_points":["No independently checked work sample."],
+        "follow_up_questions":[format!("How would you demonstrate this approach with an acceptance test? {}",candidate.profile.work_soul_summary)]
+    }).to_string()
+}
+
 pub(crate) fn parse_candidate_profile(
     raw_output: &str,
     ordinal: u8,
@@ -128,6 +243,25 @@ pub(crate) fn parse_candidate_profile(
     let parsed = extract_json_object(&cleaned_raw)
         .and_then(|json_str| serde_json::from_str::<CandidateDraftJson>(json_str).ok());
 
+    Ok(candidate_profile(
+        parsed,
+        &cleaned_raw,
+        ordinal,
+        role_intent,
+        route,
+        negative_tags,
+    ))
+}
+
+fn candidate_profile(
+    parsed: Option<CandidateDraftJson>,
+    cleaned_raw: &str,
+    ordinal: u8,
+    role_intent: &str,
+    route: (Option<BackendId>, Option<String>),
+    negative_tags: &[CandidateRejectTag],
+) -> HiringCandidateProfile {
+    let redactor = SecretRedactor::new();
     let pick = |v: Option<&str>, max| {
         v.map(str::trim)
             .filter(|s| !s.is_empty())
@@ -175,7 +309,7 @@ pub(crate) fn parse_candidate_profile(
     let (skills, mcps) = parsed
         .map(|p| (p.recommended_skills, p.recommended_mcp_servers))
         .unwrap_or_default();
-    Ok(HiringCandidateProfile {
+    HiringCandidateProfile {
         candidate_id: HiringCandidateId::new(uuid::Uuid::now_v7().to_string()),
         ordinal,
         display_name,
@@ -187,7 +321,7 @@ pub(crate) fn parse_candidate_profile(
         recommended_model_id: route.1,
         recommended_skills: sanitize_list(skills),
         recommended_mcp_servers: sanitize_list(mcps),
-    })
+    }
 }
 
 /// Builds a bounded interview prompt routing candidate `PersonaOverlay` strictly through
@@ -262,7 +396,7 @@ pub(crate) struct InterviewRun {
 pub(crate) fn spawn_interview_worker(
     store: crate::store::Store,
     run: InterviewRun,
-    infer: impl FnOnce(String) -> Option<String> + Send + 'static,
+    infer: impl FnOnce(String) -> Result<Option<String>> + Send + 'static,
     emit_pair: fn(&Connection, &HiringId, TurnId, String) -> Result<()>,
     on_done: impl FnOnce(Option<(String, InterviewTtsStyle)>) + Send + 'static,
     now_ms: fn() -> SafeU64,
@@ -277,11 +411,24 @@ pub(crate) fn spawn_interview_worker(
                 &run.user_text,
                 now_ms().get(),
             );
-            let Some(reply) = infer(prompt) else {
-                if !run.cancel.is_cancelled() {
-                    on_done(None);
+            let reply = match infer(prompt) {
+                Ok(Some(reply)) => reply,
+                Ok(None) => {
+                    let profile = &run.cand.profile;
+                    let question = truncate_clean(&run.user_text, 240, &SecretRedactor::new());
+                    let intro = if style.calm_mode {
+                        "I would start with one small step."
+                    } else {
+                        "Here is my approach."
+                    };
+                    format!("Local interview · {}\n{intro} For “{question}” I would use this method. {}", profile.display_name, profile.work_soul_summary)
                 }
-                return;
+                Err(_) => {
+                    if !run.cancel.is_cancelled() {
+                        on_done(None);
+                    }
+                    return;
+                }
             };
             if run.cancel.is_cancelled() {
                 return;

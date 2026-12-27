@@ -1909,11 +1909,20 @@ impl Host {
             .map_err(|_| Error::Denied)?;
         let mut prompt = self.prompt(None)?;
         loop {
+            self.native_spawn_attempted = false;
             let stop = if self.control.manual_pending() {
                 Err(Error::Stale)
             } else {
-                self.request(&mut runtime, prompt.clone())
+                match self.request(&mut runtime, prompt.clone()) {
+                    Err(err) if !self.native_spawn_attempted => {
+                        self.native_failure(&mut runtime, err)
+                    }
+                    result => result,
+                }
             };
+            if stop.is_err() {
+                self.lease.take();
+            }
             let manual = self.manual(&mut runtime)?;
             if manual.is_none() {
                 match stop {
@@ -2204,6 +2213,22 @@ impl Host {
             ..Default::default()
         }
     }
+    fn dispatch_fence(&self, state: &core::SwitchoverState) -> Result<agent::TurnDispatch> {
+        Ok(agent::TurnDispatch {
+            token: core::FencingToken::new(
+                state.session_id(),
+                state.bot_id(),
+                state.turn_id(),
+                state.epoch(),
+            ),
+            backend_id: state.active_backend_id().ok_or(Error::Stale)?,
+            slot: state.active_slot_index().ok_or(Error::Stale)?,
+            request: self.request_id,
+            attempt: parse(&self.lane.attempt)?,
+            membership_revision: core::MemberVersion::initial(),
+        })
+    }
+
     fn prepare(
         &mut self,
         runtime: &agent::TurnRuntime,
@@ -2362,19 +2387,7 @@ impl Host {
             self.stage_images()?;
         }
         let host = core::ExecutionHostId::local_host();
-        let fence = agent::TurnDispatch {
-            token: core::FencingToken::new(
-                state.session_id(),
-                state.bot_id(),
-                state.turn_id(),
-                state.epoch(),
-            ),
-            backend_id: state.active_backend_id().ok_or(Error::Stale)?,
-            slot: state.active_slot_index().ok_or(Error::Stale)?,
-            request: self.request_id,
-            attempt: parse(&self.lane.attempt)?,
-            membership_revision: core::MemberVersion::initial(),
-        };
+        let fence = self.dispatch_fence(state)?;
         let slot = state.chain().slot(fence.slot).ok_or(Error::Stale)?;
         let mut backend = agent::AgentBackend::new(
             fence.backend_id,
@@ -2653,7 +2666,6 @@ impl Host {
         } = self.prepare(runtime, prompt)?;
         // Unified turn-boundary Pre checkpoint strictly BEFORE any tool/shell/native CLI writes (`INV-ADE-21`).
         // Pre failure aborts fail-closed with 0 writes.
-        self.native_spawn_attempted = false;
         self.begin_turn_shadow_checkpoint(native)?;
         let outcome = self.run_request_within_shadow(runtime, spec, driver, attr, native);
         if self.shadow_boundary.is_some() {

@@ -239,32 +239,34 @@ impl Review {
 
 // Keep each argument distinct, with embedded control characters escaped on one line.
 fn facts(value: &impl serde::Serialize, lang: native::text::Language) -> Result<String> {
-    fn show(v: &serde_json::Value, lang: native::text::Language) -> String {
+    fn show(key: &str, v: &serde_json::Value, lang: native::text::Language) -> String {
         use serde_json::Value::*;
         match v {
             Null => "—".into(),
             Bool(b) => lang.flag(*b).into(),
             String(v) => format!(
                 "“{}”",
-                v.chars()
+                lang.fact_value(key, v)
+                    .chars()
                     .flat_map(char::escape_debug)
                     .collect::<std::string::String>()
             ),
             Number(n) => n.to_string(),
             Array(a) => a
                 .iter()
-                .map(|v| show(v, lang))
+                .map(|v| show("", v, lang))
                 .collect::<Vec<_>>()
                 .join(" · "),
             Object(m) => m
                 .iter()
                 .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| format!("{}  {}", lang.fact_label(k), show(v, lang)))
+                .map(|(k, v)| format!("{}  {}", lang.fact_label(k), show(k, v, lang)))
                 .collect::<Vec<_>>()
                 .join("\n"),
         }
     }
     Ok(show(
+        "",
         &serde_json::to_value(value).map_err(|_| denied())?,
         lang,
     ))

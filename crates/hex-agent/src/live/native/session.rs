@@ -5,8 +5,8 @@ use super::{
     *,
 };
 use hex_core::{
-    BotId, ContentDigest, SessionId, SessionPermissionMode as Mode,
-    ToolPermissionVerdict as Verdict, ToolRiskClass as Risk, sha256,
+    BotId, ContentDigest, SessionId, SessionPermissionMode as Mode, ToolPermissionVerdict as Verdict,
+    ToolRiskClass as Risk, sha256,
 };
 use std::{collections::HashSet, process::Child, time::Instant};
 use tokio::sync::mpsc;
@@ -110,9 +110,7 @@ pub trait NativeHost: Sync {
     }
 }
 
-pub use super::process::{
-    NativeMailbox, NativeReply, NativeResult, NativeSteer, NativeTurn, native_mailbox,
-};
+pub use super::process::{NativeMailbox, NativeReply, NativeResult, NativeSteer, NativeTurn, native_mailbox};
 pub use super::{devin_acp, opencode_acp};
 
 struct Lease<'a, H: NativeHost> {
@@ -136,6 +134,7 @@ pub(super) struct Run<'a, H: NativeHost> {
     pub pipe: Channel,
     lease: Lease<'a, H>,
     pub(super) seen: HashSet<String>,
+    pub(super) tool_observed: bool,
     pub(super) in_flight_direct_effects: HashSet<String>,
     pub(super) approved_until: Option<Instant>,
     pub(super) turn: u64,
@@ -148,18 +147,33 @@ pub(super) struct Run<'a, H: NativeHost> {
 }
 
 pub(super) fn identifier(v: &Value) -> Result<&str> {
-    v.as_str()
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 256
-                && !s.starts_with(['-', '.'])
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        })
-        .ok_or(AgentError::InvalidFrame)
+    let id = acp_identifier(v)?;
+    (!id.contains(':')).then_some(id).ok_or(AgentError::InvalidFrame)
+}
+
+pub(super) fn acp_identifier(v: &Value) -> Result<&str> {
+    let s = v.as_str().ok_or(AgentError::InvalidFrame)?;
+    let valid = |b: u8| b.is_ascii_alphanumeric() || b"_-.:".contains(&b);
+    if s.is_empty() || s.len() > 256 || s.starts_with(['-', '.']) || !s.bytes().all(valid) {
+        return Err(AgentError::InvalidFrame);
+    }
+    Ok(s)
 }
 
 impl<'a, H: NativeHost> Run<'a, H> {
+    // A terminal reply can settle the transport, never an outstanding tool.
+    pub(super) fn codex_failure<T>(&mut self, error: AgentError) -> Result<T> {
+        if !self.tool_observed && self.in_flight_direct_effects.is_empty() {
+            // A short final token can still be buffered by the stream redactor.
+            if error == Unavailable && !self.text.is_empty() {
+                self.finish_stream()?;
+            }
+            self.host().quiesce(self.binding(), self.turn)?;
+            self.lease.unresolved = false;
+        }
+        Err(error)
+    }
+
     pub fn host(&self) -> &'a H {
         self.lease.host
     }
@@ -194,7 +208,7 @@ impl<'a, H: NativeHost> Run<'a, H> {
         if mode == Mode::ReadOnlyPlan && floor != Risk::ReadOnlyProbe {
             return Ok(None);
         }
-        let host = self.lease.host;
+        let host = self.host();
         let Ok((classified, hook)) = host.classify(request) else {
             return Ok(None);
         };
@@ -223,10 +237,8 @@ impl<'a, H: NativeHost> Run<'a, H> {
             || receipt.expires <= Instant::now()
             || receipt.expires > self.binding().expires
             || verdict == Verdict::DenyReadOnlyPlan
-            || verdict == Verdict::RequireHumanApproval
-                && receipt.authority != NativeAuthority::Human
-            || verdict == Verdict::RequireScopedApproval
-                && receipt.authority == NativeAuthority::Policy
+            || verdict == Verdict::RequireHumanApproval && receipt.authority != NativeAuthority::Human
+            || verdict == Verdict::RequireScopedApproval && receipt.authority == NativeAuthority::Policy
         {
             return Ok(None);
         }
@@ -276,25 +288,19 @@ impl<'a, H: NativeHost> Run<'a, H> {
             );
             self.host().begin_turn(self.binding(), self.turn, digest)?;
             self.lease.unresolved = true;
+            self.tool_observed = false;
             match protocol {
                 CodexAppServer => self.codex_turn(&mut turn).await?,
                 ClaudeStream => self.claude_turn(&turn).await?,
-                GeminiAcp | AgyAcp => {
-                    self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?)
-                        .await?
-                }
-                OpenCodeAcp => {
-                    self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?)
-                        .await?
-                }
+                GeminiAcp | AgyAcp => self.acp_turn(&mut turn, acp.as_mut().ok_or(Denied)?).await?,
+                OpenCodeAcp => self.opencode_turn(&mut turn, oc.as_mut().ok_or(Denied)?).await?,
                 LegacyCodex => self.exec_turn(&turn.prompt).await?,
             }
             self.host().quiesce(self.binding(), self.turn)?;
             if protocol != LegacyCodex && !alive(self.pipe.leader()) {
                 return Err(Stale);
             }
-            self.binding()
-                .current(self.lease.host, &self.lease.cancel)?;
+            self.binding_ok()?;
             self.guard().inspect(&self.id).map_err(|_| Denied)?;
             let text = self.finish_stream()?;
             turn.done
@@ -339,11 +345,7 @@ impl Installation {
             return Err(Denied);
         }
         let spec = self.verified.as_ref().ok_or(Denied)?;
-        let home = spec
-            .home
-            .clone()
-            .or_else(std::env::home_dir)
-            .ok_or(Denied)?;
+        let home = spec.home.clone().or_else(std::env::home_dir).ok_or(Denied)?;
         let home = home.as_path();
         if binding.binary != spec.expected_sha256 || self.selection.iter().any(|a| a == "--image") {
             return Err(Denied);
@@ -378,6 +380,9 @@ impl Installation {
             trust::verify_path(home, path, *digest, None)?;
         }
         let (mut cmd, _policy) = self.persistent_command(home, &binding, resume)?;
+        if binding.protocol == CodexAppServer && binding.mode() != Mode::ReadOnlyPlan {
+            super::codex_app_server::configure_workspace_write(&mut cmd);
+        }
         cmd.env("HOME", home).env("TMPDIR", private);
         binding.account_env(&mut cmd)?;
         binding.current(host, &cancel)?;
@@ -399,6 +404,7 @@ impl Installation {
             pipe,
             lease,
             seen: HashSet::new(),
+            tool_observed: false,
             in_flight_direct_effects: HashSet::new(),
             turn: 0,
             prompt_payload: self.prompt_payload,

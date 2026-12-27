@@ -325,6 +325,8 @@ if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{{"loggedIn":true}}'; ex
 if [ -n "${{OPENAI_API_KEY:-}}" ] || [ -n "${{ANTHROPIC_API_KEY:-}}" ]; then exit 99; fi
 MODE=$(cat "{}")
 if [ "$MODE" = "login_only" ]; then
+  mkdir -p "$HOME/.claude"
+  echo '{{}}' > "$HOME/.claude/settings.json"
   echo "Logged in cleanly"
   exit 0
 fi
@@ -472,7 +474,8 @@ exit 0
 
     // Reconcile sleeping CLI -> cleanly reaps PGID and releases lock.
     let A::CliPtyExitReconciled {
-        lease: freed_lease, ..
+        lease: freed_lease,
+        summary: unchanged,
     } = daemon.command(C::ReconcileCliPtyExit {
         session_id: sid.clone(),
         lease_id: lock_lease.lease_id,
@@ -483,7 +486,9 @@ exit 0
     };
     assert_eq!(freed_lease.state, CliInteropLeaseState::StructuredActive);
 
-    // === Path 1: 0 new turns (/login only) -> invalidates probe cache, one receipt for a non-empty tail ===
+    assert!(!unchanged.auth_changed && !unchanged.auth_or_config_only);
+
+    // A real settings change without a new turn invalidates the probe.
     let before_epoch = probe::cache_epoch();
     let A::CliPtySwitched { lease: l1 } = daemon.command(C::SwitchToCliPty {
         session_id: sid.clone(),
@@ -508,7 +513,7 @@ exit 0
         return Err("expected CliPtyExitReconciled (path 1)".into());
     };
     assert_eq!(l1_done.state, CliInteropLeaseState::StructuredActive);
-    assert!(s1.auth_or_config_only);
+    assert!(s1.auth_or_config_only && s1.auth_changed);
     assert_eq!(s1.new_turns_detected, 0);
     assert!(!s1.claude_context_epoch_recommended);
     assert!(probe::cache_epoch() > before_epoch);

@@ -853,7 +853,7 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
     );
     assert_eq!(fs::read_to_string(repo.join("slot.txt"))?, "slot-ok\n");
 
-    // 4. Verify Codex MCP isolation flags and that thread/start omits config when ade == None.
+    // With no ADE, pass only the sandbox settings so CLI MCP disables stay in effect.
     let args = fs::read_to_string(home.join("codex_args.log"))?;
     assert!(args.contains("--disable\nplugins\n--disable\napps\n"));
     assert!(args.contains("mcp_servers.user_repl.enabled=false"));
@@ -862,8 +862,11 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
     assert!(args.contains("mcp_servers.\"my spaced\".enabled=false"));
     let start_frame: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(home.join("codex_thread_start.json"))?)?;
+    let sandbox = serde_json::json!({
+        "exclude_tmpdir_env_var":true,"exclude_slash_tmp":true,"network_access":false
+    });
+    let config = &start_frame["params"]["config"];
     if !http {
-        let config = &start_frame["params"]["config"];
         let path = Path::new(
             config["mcp_servers"]["ade"]["command"]
                 .as_str()
@@ -873,13 +876,13 @@ fn check_seed_and_codex_isolation(http: bool) -> Test {
         assert!(path.starts_with(home.join(".local/bin")));
         assert_eq!(
             *config,
-            serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[]}}})
+            serde_json::json!({"mcp_servers":{"ade":{"command":path,"args":[]}},"sandbox_workspace_write":sandbox})
         );
         return d.stop();
     }
-    assert!(
-        start_frame["params"].get("config").is_none(),
-        "thread/start must not send empty config.mcp_servers={{}} that overwrites CLI disables"
+    assert_eq!(
+        *config,
+        serde_json::json!({"sandbox_workspace_write":sandbox})
     );
     d.stop()
 }
@@ -2296,7 +2299,10 @@ while IFS= read -r line; do
         *CASE_END_TURN_REJECT*)
           emit '{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"sessionId":"agy-d74-a","toolCall":{"kind":"edit","toolCallId":"tc-1","rawInput":{"Path":"index.html","Content":"<h1>d74-loop-a</h1>\n","Overwrite":true},"locations":[{"path":"index.html"}],"content":[{"type":"diff","newText":"<h1>d74-loop-a</h1>\n"}]},"options":'"$opts"'}}'
           r1=$(ans)
-          if [ "$r1" = "allow" ]; then printf '<h1>d74-loop-a</h1>\n' > index.html; fi
+          if [ "$r1" = "allow" ]; then
+            printf '<h1>d74-loop-a</h1>\n' > index.html || exit 97
+            emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-d74-a","update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed"}}}'
+          fi
           emit '{"jsonrpc":"2.0","id":"p2","method":"session/request_permission","params":{"sessionId":"agy-d74-a","toolCall":{"kind":"execute","toolCallId":"tc-2","rawInput":{"CommandLine":"python3 -m http.server 8000","Cwd":"'"$PWD"'"}},"options":'"$opts"'}}'
           r2=$(ans)
           if [ "$r2" != "reject_once" ]; then exit 94; fi
@@ -2333,10 +2339,7 @@ done
     assert!(snap1.active_turns.is_empty());
     assert!(!snap1.summary.is_running);
     assert!(!session_in_list(&mut c, &sid)?.is_running);
-    assert_eq!(
-        assistant_for_turn(&snap1, &t1).as_deref(),
-        Some("Requested action was rejected.")
-    );
+    assert_eq!(assistant_for_turn(&snap1, &t1).as_deref(), Some(""));
     assert_eq!(
         fs::read_to_string(repo.join("index.html"))?,
         "<h1>d74-loop-a</h1>\n"
@@ -2538,9 +2541,9 @@ while IFS= read -r line; do
   emit '{{"method":"item/commandExecution/requestApproval","id":"appr-'"$turn_n"'","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","itemId":"c1","command":"'"$cmd"'","cwd":"'"$PWD"'"}}}}'
   a=$(ans)
   if [ "$a" = "acc" ]; then
-    printf '<html>ok</html>\n' > d74-loop-b.html
+    printf '<html>ok</html>\n' > d74-loop-b.html || exit 97
+    emit '{{"method":"item/completed","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution","status":"completed","exitCode":0}}}}}}'
   fi
-  emit '{{"method":"item/completed","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","item":{{"id":"c1","type":"commandExecution"}}}}}}'
   emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"bound-d74-b","turnId":"'"$tid"'","delta":"commit-'"$a"'"}}}}'
   emit '{{"method":"turn/completed","params":{{"threadId":"bound-d74-b","turn":{{"id":"'"$tid"'","status":"completed"}}}}}}'
 done

@@ -630,12 +630,25 @@ done
     )
 }
 
+fn init_status_repository(repo: &Path) -> Test {
+    let status = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("HOME", repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .current_dir(repo)
+        .args(["init", "--quiet", "--template="])
+        .status()?;
+    assert!(status.success() && repo.join(".git/config").is_file());
+    Ok(())
+}
+
 #[test]
 fn cat1_codex_readonly_fast_path_auto_allows_at_l0_and_l1() -> Test {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_tmp, home, repo) = temp_root()?;
+    init_status_repository(&repo)?;
     let script = codex_stub(
         r#"
   emit '{"method":"item/started","params":{"threadId":"bound1","turnId":"'"$tid"'","item":{"id":"ro1","type":"commandExecution","command":"/bin/zsh -lc '\''cat README.md'\''","cwd":"'"$PWD"'","commandActions":[{"type":"read","path":"README.md"}]}}}'
@@ -1194,6 +1207,7 @@ fn r2_p0_readonly_bypasses_and_l3_sensitive_evasions_denied() -> Test {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_tmp, home, repo) = temp_root()?;
+    init_status_repository(&repo)?;
     fs::write(repo.join("id_rsa"), "PRIVATE-KEY\n")?;
     fs::write(repo.join("credentials.json"), "{}\n")?;
     symlink(home.join("outside"), repo.join("link_out"))?;

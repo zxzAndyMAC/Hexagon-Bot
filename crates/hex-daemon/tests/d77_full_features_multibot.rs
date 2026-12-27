@@ -703,8 +703,23 @@ exit 1
         Some(BackendDispatchReadiness::ReadyDirect)
     );
     assert_eq!(opencode_b.ui_status.primary, BackendUiPrimaryState::Ready);
+    let A::HiringSessionUpdated { session: offline } = command(
+        &mut c,
+        C::StartHiringSession {
+            role_intent: "Design a system".into(),
+            workspace_scope_id: None,
+            target_group_id: None,
+            preferred_backend_id: None,
+        },
+    )?
+    else {
+        return Err("local candidate".into());
+    };
+    let profile = offline.current_candidate.ok_or("offline profile")?;
+    assert!(profile.recommended_backend_id.is_none());
+    assert!(profile.work_soul_markdown.contains("Design a system"));
+    assert!(!launches.exists());
     for preferred_backend_id in [
-        None,
         Some(codex_b.backend_id.clone()),
         Some(opencode_b.backend_id),
     ] {
@@ -745,6 +760,85 @@ exit 1
         None,
         ToolPermissionProfile::ReadOnly,
     )?;
+    let hid = offline.hiring_id;
+    let mut names = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let A::HiringSessionUpdated { session } = command(
+            &mut c,
+            C::SwapHiringCandidate {
+                hiring_id: hid.clone(),
+                negative_tags: vec![protocol::CandidateRejectTag::PreferCalmerPersona],
+                note: Some("gentle delivery".into()),
+            },
+        )?
+        else {
+            return Err("swap".into());
+        };
+        let p = session.current_candidate.ok_or("candidate")?;
+        assert!(names.insert(p.work_soul_summary));
+        let persona = p.persona.ok_or("persona")?;
+        assert!(persona.calm_mode && persona.style_markdown.contains("gentle delivery"));
+        assert!(!p.work_soul_markdown.contains("gentle delivery"));
+    }
+    command(
+        &mut c,
+        C::SendInterviewTurn {
+            hiring_id: hid.clone(),
+            text: "How will you test?".into(),
+            voice_audio_token: None,
+            speak_reply: false,
+        },
+    )?;
+    for review in [false, true] {
+        if review {
+            command(
+                &mut c,
+                C::RequestHiringPeerReview {
+                    hiring_id: hid.clone(),
+                    reviewer_bot_ids: vec![hired_bot.bot_id.clone()],
+                    focus_question: None,
+                },
+            )?;
+        }
+        let start = Instant::now();
+        loop {
+            if let R::ActiveHiringSession { session: Some(s) } =
+                query(&mut c, Q::GetActiveHiringSession)?
+                && s.state == protocol::HiringState::Interviewing
+                && s.interview_turns
+                    .iter()
+                    .any(|t| t.role == "assistant" && t.text.contains("How will you test?"))
+                && (!review
+                    || s.peer_reviews.iter().any(|r| {
+                        r.summary.contains("Systems architect 9")
+                            && !r.summary.contains("gentle delivery")
+                    }))
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let A::HiringOfferAccepted { bot, .. } = command(
+        &mut c,
+        C::ExtendHiringOffer {
+            hiring_id: hid,
+            command_id: protocol::CommandId::new(fresh_id()),
+            display_name: None,
+            work_soul_override: None,
+            persona: None,
+            target_group_id: None,
+            fallback_chain_id: None,
+            capability_overrides: vec![],
+            import_interview_summary: false,
+        },
+    )?
+    else {
+        return Err("offer".into());
+    };
+    assert_eq!(bot.fallback_chain_id, hired_bot.fallback_chain_id);
+    assert!(!launches.exists());
     let sid = create_session(
         &mut c,
         SessionTarget::DirectBot {
@@ -784,11 +878,11 @@ exit 1
     assert_eq!(pending_native, 0);
     d.stop()?;
 
-    // 8. Negative control: with NO ready engines at all, Hiring returns actionable guidance.
+    // No ready engine is needed to draft a candidate.
     let (_tmp2, home2, _) = temp_root("hx-d77-noeng-")?;
     let d2 = Daemon::start(&home2)?;
     let mut c2 = d2.client()?;
-    let err = command_err(
+    let A::HiringSessionUpdated { session } = command(
         &mut c2,
         C::StartHiringSession {
             role_intent: "Build backend".into(),
@@ -796,14 +890,13 @@ exit 1
             target_group_id: None,
             preferred_backend_id: None,
         },
-    )?;
-    assert_eq!(err.code, ErrorCode::BackendUnavailable);
-    assert!(
-        !err.message
-            .contains("No ready LLM engine route available for hiring"),
-        "must not expose bare legacy hiring error: {}",
-        err.message
-    );
+    )?
+    else {
+        return Err("no engine".into());
+    };
+    let candidate = session.current_candidate.ok_or("no local candidate")?;
+    assert!(candidate.recommended_backend_id.is_none());
+    assert!(candidate.work_soul_summary.contains("Build backend"));
     d2.stop()
 }
 
@@ -2086,6 +2179,7 @@ done
 if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
 if [ "$1" = "--help" ]; then echo "app-server"; exit 0; fi
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Not logged in"; exit 1; fi
+echo invoked >> "$HOME/signed-out-starts"
 exit 1
 "#;
     write_exec(&home.join(".local/bin/codex"), signed_out_codex)?;
@@ -2110,7 +2204,7 @@ exit 1
         thread::sleep(Duration::from_millis(50));
     }
 
-    let hire_err = command_err(
+    let A::HiringSessionUpdated { session } = command(
         &mut c,
         C::StartHiringSession {
             role_intent: "Rust architect".into(),
@@ -2118,8 +2212,14 @@ exit 1
             target_group_id: None,
             preferred_backend_id: None,
         },
-    )?;
-    assert_eq!(hire_err.code, ErrorCode::BackendUnavailable);
+    )?
+    else {
+        return Err("signed out".into());
+    };
+    let local = session.current_candidate.ok_or("signed-out candidate")?;
+    assert!(local.recommended_backend_id.is_none());
+    assert!(local.work_soul_summary.contains("Rust architect"));
+    assert!(!home.join("signed-out-starts").exists());
 
     let A::ComposeDraftStarted { draft_id } = command(
         &mut c,

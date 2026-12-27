@@ -158,7 +158,9 @@ pub(crate) fn reply_budget(frame: &ClientFrame) -> Duration {
         } => Duration::from_secs(10),
         ClientFrame::Command {
             command:
-                CommandRequest::CaptureBrowserFrame { .. }
+                CommandRequest::ProbeAllBackends { .. }
+                | CommandRequest::ApplyDoctorFix { .. }
+                | CommandRequest::CaptureBrowserFrame { .. }
                 | CommandRequest::UploadAvatar { .. }
                 | CommandRequest::TestSpeechRoute { .. }
                 | CommandRequest::ResolveToolApproval { .. }
@@ -502,6 +504,13 @@ impl Lane {
                     && (crate::pair::query(query, result) || w35_pair_query(query, result)) =>
                 {
                     match result {
+                        // The desktop language is persisted by the shell, outside AppSettings.
+                        QueryResponse::LookAroundSuggestionList { suggestions } => {
+                            let language = crate::native::text::current();
+                            for suggestion in suggestions {
+                                language.patrol(suggestion);
+                            }
+                        }
                         QueryResponse::ProtocolInfo { info, .. } => {
                             peer.check_epoch(info.daemon_instance_epoch)?
                         }

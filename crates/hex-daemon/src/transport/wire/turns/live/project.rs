@@ -270,6 +270,136 @@ impl Host {
         }
     }
 
+    pub(super) fn native_failure(
+        &mut self,
+        runtime: &mut agent::TurnRuntime,
+        err: Error,
+    ) -> Result<agent::Stop> {
+        use std::sync::atomic::Ordering::Acquire;
+        if !matches!(
+            err,
+            Error::Rpc(
+                ErrorCode::BackendUnavailable
+                    | ErrorCode::QuotaExhausted
+                    | ErrorCode::RateLimited
+                    | ErrorCode::AuthExpired
+            )
+        ) || self.token.is_cancelled()
+            || self.control.manual_pending()
+            || self.lane.draft.is_some()
+            || self.lane.utility.is_some()
+            || self.lane.explicit_route.is_some()
+            || !self.output.is_empty()
+            || !self.reasoning.is_empty()
+            || self.lane.has_tool()
+            || self.unknown_side_effect.load(Acquire)
+            || self.redaction_blocked.get()
+            || !self
+                .emitted_tool_receipts
+                .lock()
+                .is_ok_and(|r| r.is_empty())
+            || self.shadow_boundary.is_some()
+        {
+            return Err(err);
+        }
+        let state = runtime.state();
+        let signal = core::FailureSignal {
+            adapter_version: 1,
+            origin: core::SignalOrigin::ControlChannel,
+            provider: core::ProviderFamily::Platform,
+            correlated_to_active_request: true,
+            code: core::ProviderErrorCode::ServiceUnavailable503,
+            retry_after_ms: None,
+            server_forbids_retry: true,
+            has_conflicting_evidence: false,
+            has_unknown_write_in_flight: false,
+            display_locale_hint: None,
+        };
+        let (next, effects) = core::SwitchoverFsm::step(
+            state.clone(),
+            Input::DriverFailed {
+                epoch: state.epoch(),
+                signal: signal.clone(),
+                has_emitted_output: false,
+            },
+            self.now(),
+        );
+        // Check the reducer's actual target, including cooldown and attempted-slot exclusions.
+        let Some(target) = next
+            .pending_target_slot()
+            .and_then(|i| state.chain().slot(i))
+        else {
+            return Err(err);
+        };
+        let fence = self.dispatch_fence(state)?;
+        let source = state.chain().slot(fence.slot).ok_or(Error::Stale)?;
+        let Some(engine) = self
+            .rt
+            .providers
+            .route(&self.lane.active.summary.backend_id)
+            .and_then(|r| r.native())
+        else {
+            return Err(err);
+        };
+        let Some(route) = self
+            .rt
+            .providers
+            .route(&BackendId::new(target.backend_id.to_string()))
+        else {
+            return Err(err);
+        };
+        use crate::platform::Agent::{Agy, Claude, Codex, Gemini};
+        let same_api = match engine {
+            Codex => matches!(
+                route.api,
+                agent::Api::OpenAiChat | agent::Api::OpenAiResponses
+            ),
+            Claude => route.api == agent::Api::AnthropicMessages,
+            _ => false,
+        };
+        // Reuse the registry's no-dispatch HTTP readiness and cooldown check.
+        let ready = if route.native().is_none() {
+            self.rt
+                .providers
+                .pick_internal_route(
+                    Some(&route.id),
+                    super::super::providers::InternalRoutePolicy::HttpOnly,
+                )
+                .is_some()
+        } else {
+            matches!(
+                route.dispatch_readiness(route.live_probe().is_some_and(|l| l.direct())),
+                Ok((_, agent::Ready::Ready, _))
+            )
+        };
+        if source.backend_id == target.backend_id
+            || source.pool_id == target.pool_id
+            || route.native() == Some(engine)
+            || (route.native().is_none() && !route.local_service() && same_api)
+            || matches!((engine, route.native()), (Agy | Gemini, Some(Agy | Gemini)))
+            || !ready
+            || !self.current(&fence)
+        {
+            return Err(err);
+        }
+        self.lease.take();
+        let stop = agent::Stop::Failed(signal);
+        let event = agent::Event {
+            fence,
+            seq: 1,
+            origin: agent::Origin::Live,
+            payload: agent::Payload::Terminal(stop.clone()),
+        };
+        if *state.run_state() == core::RunState::Opening {
+            // Before open there is no transport request registered on the event port.
+            self.project(&next, &effects, Some(&event))?;
+            *runtime = agent::TurnRuntime::new(next);
+        } else {
+            runtime.port(self).emit(event).map_err(|_| Error::Stale)?;
+        }
+        Ok(stop)
+    }
+
     pub(super) fn project(
         &mut self,
         state: &core::SwitchoverState,
@@ -281,6 +411,12 @@ impl Host {
         if self.token.output_revoked() {
             self.discard_output();
             self.coalescer.reset();
+        }
+        if matches!(
+            event.map(|e| &e.payload),
+            Some(agent::Payload::Terminal(agent::Stop::Failed(signal))) if signal.server_forbids_retry && signal.origin==core::SignalOrigin::ControlChannel && signal.provider==core::ProviderFamily::Platform
+        ) {
+            require(owner.request.is_none())?;
         }
         let tool = self.tool(event)?;
         require(self.lane.utility.is_none() || tool.is_none())?;

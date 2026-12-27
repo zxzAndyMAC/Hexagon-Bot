@@ -326,17 +326,17 @@ fn reconcile_exit_cmd(
         goal: None,
         edits: Vec::new(),
         pending: Vec::new(),
-        auth_changed: false,
+        auth_changed: out.config_changed,
         claude_context_epoch_recommended: out.plan.suggest_context_epoch,
         synced_through_seq: None,
         timeline_entry_seq: None,
         reconciled_at_ms: rec_at,
     };
+    if out.config_changed {
+        crate::platform::probe::invalidate_cache();
+    }
     match out.plan.route {
-        ExitRoute::InvalidateProbe => {
-            crate::platform::probe::invalidate_cache();
-            (sum.auth_or_config_only, sum.auth_changed) = (true, true);
-        }
+        ExitRoute::InvalidateProbe => sum.auth_or_config_only = out.config_changed,
         ExitRoute::NativeCursor => {
             sum.goal = Some(format!(
                 "Native {} CLI delta ({} turns)",
@@ -345,7 +345,7 @@ fn reconcile_exit_cmd(
             sum.edits = out.telemetry_notes;
         }
         ExitRoute::DistillSummary => {
-            (sum.goal, sum.edits, sum.pending, sum.auth_changed) =
+            (sum.goal, sum.edits, sum.pending, _) =
                 k.distill_cli_tail_via_utility(&out.distillation, out.detected_turns);
         }
     }
