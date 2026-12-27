@@ -130,6 +130,10 @@ fn compare<'a, T: DeserializeOwned + Serialize>(
         Value::Number(n) if is_avatar_crop_coord(op, path) => n
             .as_f64()
             .is_some_and(|x| typed.as_f64() == Some(f64::from(x as f32))),
+        // Both signs fit i64 throughout the exact range. Check before rounding to f64.
+        Value::Number(n) if typed.is_f64() && !n.is_f64() => n
+            .as_i64()
+            .is_some_and(|i| i.unsigned_abs() <= 1 << 53 && typed.as_f64() == Some(i as f64)),
         _ => input == typed,
     }
 }

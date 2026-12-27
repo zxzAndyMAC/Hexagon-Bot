@@ -101,6 +101,8 @@ pub(in crate::transport::wire) struct Visual {
     frames: Vec<(h::ContentDigest, br::FrameId)>,
     picks: Vec<(PickedElement, Option<br::StyleTarget>)>,
     draft: Option<br::VisualDraft>,
+    // VisualDraft requires a real DOM selection. Keep unanchored strokes local to this frame.
+    brush_draft: Option<(br::BrushInput, Option<h::SparseCursorTrace>)>,
 }
 const TRUST: ContentTrust = ContentTrust::UntrustedWebContent;
 
@@ -136,6 +138,7 @@ impl Visual {
                 *self = Self::default();
             }
             self.frames.push((h::sha256(shot.host_png()), shot.id));
+            self.brush_draft = None;
             if self.frames.len() > 200 {
                 self.frames.remove(0);
             }
@@ -284,8 +287,11 @@ impl Visual {
             } => {
                 let valid_layer =
                     |trust, ep, confirmation| trust == TRUST && ep == epoch && confirmation;
+                let count = bundle.elements.len();
                 require(
                     human_confirmed
+                        && session_id == current.frame_id.session_id
+                        && (count > 0 || bundle.brush.is_some())
                         && valid_layer(
                             bundle.trust,
                             bundle.document_epoch,
@@ -294,25 +300,50 @@ impl Visual {
                         && bundle.elements.iter().eq(self.picks.iter().map(|(e, _)| e))
                         && bundle.css_diffs.as_ref().is_none_or(|d| {
                             valid_layer(d.trust, d.document_epoch, d.requires_human_confirmation)
+                                && d.entries.len() <= MAX_CSS_MUTATIONS_PER_REQUEST
+                                && d.entries.iter().all(|e| {
+                                    self.pick(e.ref_index)
+                                        .is_ok_and(|(p, _)| p.css_selector == e.selector)
+                                })
                         }),
                 )?;
                 let brush = bundle
                     .brush
                     .map(|b| -> Result<_> {
+                        let &(screenshot_ref, id) = self.frames.last().ok_or(Error::Stale)?;
                         require(
                             valid_layer(b.trust, b.document_epoch, b.requires_human_confirmation)
+                                && id == frame
+                                && b.screenshot_ref.as_str() == screenshot_ref.to_hex()
+                                && !b.strokes.is_empty()
                                 && b.strokes.len() <= MAX_BRUSH_STROKES
-                                && b.strokes
-                                    .iter()
-                                    .all(|s| s.points.len() <= MAX_BRUSH_POINTS_PER_STROKE),
+                                && b.strokes.iter().map(|s| s.points.len()).sum::<usize>() <= 8192,
                         )?;
+                        for s in &b.strokes {
+                            valid(
+                                (1..=MAX_BRUSH_POINTS_PER_STROKE).contains(&s.points.len())
+                                    && s.anchored_element_indices.is_empty() == (count == 0),
+                            )?;
+                            if count == 0 {
+                                valid(s.points.iter().all(|p| {
+                                    p.x_permille <= MAX_BRUSH_COORD_PERMILLE
+                                        && p.y_permille <= MAX_BRUSH_COORD_PERMILLE
+                                }))?;
+                                match &s.kind {
+                                    BrushStrokeKind::Freehand => {}
+                                    BrushStrokeKind::Arrow | BrushStrokeKind::Rectangle => {
+                                        valid(s.points.len() == 2)?
+                                    }
+                                    BrushStrokeKind::Text { label } => {
+                                        valid(s.points.len() == 1)?;
+                                        clean_display_label(label, 1024)?;
+                                    }
+                                }
+                            }
+                        }
                         Ok(br::BrushInput {
                             frame,
-                            screenshot_ref: b
-                                .screenshot_ref
-                                .as_str()
-                                .parse()
-                                .map_err(|_| Error::Invalid)?,
+                            screenshot_ref,
                             strokes: b
                                 .strokes
                                 .into_iter()
@@ -366,7 +397,13 @@ impl Visual {
                             let id = self
                                 .frames
                                 .iter()
-                                .find(|(d, _)| *d == asset_ref)
+                                .find(|(d, id)| {
+                                    *d == asset_ref
+                                        && id.session() == frame.session()
+                                        && id.target_generation() == frame.target_generation()
+                                        && id.document_epoch() == frame.document_epoch()
+                                        && id.sequence() <= frame.sequence()
+                                })
                                 .ok_or(Error::Stale)?
                                 .1;
                             let reason = match v.reason {
@@ -399,9 +436,30 @@ impl Visual {
                 } else {
                     None
                 };
-                let draft = engine.visual_draft(frame, brush, trace).map_err(map)?;
-                require(!draft.bundle().auto_send_allowed())?;
-                self.draft = Some(draft);
+                if count == 0 {
+                    require(engine.dev_proxy_port().is_some())?;
+                    let brush = brush.ok_or(Error::Invalid)?;
+                    let trace = trace
+                        .map(|t| {
+                            require(
+                                t.samples.iter().all(|s| s.target_ref_idx.is_none())
+                                    && t.frames
+                                        .windows(2)
+                                        .all(|p| p[0].0.sequence() < p[1].0.sequence()),
+                            )?;
+                            let frames = t.frames.into_iter().map(|(_, key)| key).collect();
+                            h::SparseCursorTrace::new(epoch.get(), t.samples, frames)
+                                .ok_or(Error::Invalid)
+                        })
+                        .transpose()?;
+                    engine.validate_frame(frame).map_err(map)?;
+                    self.brush_draft = Some((brush, trace));
+                } else {
+                    let draft = engine.visual_draft(frame, brush, trace).map_err(map)?;
+                    require(!draft.bundle().auto_send_allowed())?;
+                    self.draft = Some(draft);
+                    self.brush_draft = None;
+                }
                 Ok(A::VisualAnnotationBundleAccepted {
                     session_id,
                     document_epoch: epoch,
