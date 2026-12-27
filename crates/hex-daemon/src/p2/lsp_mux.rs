@@ -2,7 +2,7 @@ pub use super::rpc_codec::read_frame;
 use super::{
     directory,
     repomap_service::{IndexPolicy, SymbolRow},
-    rpc_codec::Rpc,
+    rpc_codec::{Reply, Rpc},
 };
 use crate::{Error, Result, search::fs_walk};
 use rusqlite::Connection;
@@ -169,6 +169,7 @@ struct Server {
     root: PathBuf,
     identity: (u64, u64),
     language: LspLanguageId,
+    manifest: Option<PathBuf>,
     rpc: Rpc,
     used: Instant,
     pending: Option<SymbolRow>,
@@ -178,18 +179,29 @@ impl Server {
         root: &Path,
         identity: (u64, u64),
         language: LspLanguageId,
+        manifest: Option<PathBuf>,
         (mut cmd, verified): (Command, std::fs::Metadata),
     ) -> Result<Self> {
         let stamp = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
-        if stamp(&verified) != stamp(&std::fs::metadata(cmd.get_program())?) {
+        if stamp(&verified)
+            != stamp(&std::fs::metadata(cmd.get_program()).map_err(|_| Error::Stale)?)
+        {
             return Err(Error::Stale);
         }
         let mut rpc = Rpc::launch(&mut cmd)?;
         let end = Instant::now() + Duration::from_secs(15);
-        let reply = rpc.request("initialize", json!({"processId":std::process::id(),"rootUri":uri(root)?,
+        let mut options =
+            json!({"checkOnSave":false,"diagnostics":{"enable":false},"backgroundIndex":false});
+        if let Some(path) = &manifest {
+            options["linkedProjects"] = json!([path]);
+        }
+        let init = json!({"processId":std::process::id(),"rootUri":uri(root)?,
             "capabilities":{"textDocument":{"diagnostic":{"dynamicRegistration":false,"relatedDocumentSupport":false}}},
-            "initializationOptions":{"checkOnSave":false,"diagnostics":{"enable":false},"backgroundIndex":false}
-        }), end)?;
+            "initializationOptions":options
+        });
+        let Reply::Result(reply) = rpc.request("initialize", &init, end)? else {
+            return Err(Error::Invalid);
+        };
         if !reply["capabilities"].is_object() {
             return Err(Error::Invalid);
         }
@@ -198,6 +210,7 @@ impl Server {
             root: root.into(),
             identity,
             language,
+            manifest,
             rpc,
             used: Instant::now(),
             pending: None,
@@ -236,6 +249,7 @@ impl Server {
 struct Pool {
     db: Connection,
     live: Vec<Server>,
+    failed: Vec<((u64, u64), LspLanguageId, Instant)>,
     running: bool,
     closing: bool,
 }
@@ -269,6 +283,7 @@ impl LspMuxHost {
             Mutex::new(Pool {
                 db,
                 live: vec![],
+                failed: vec![],
                 running: false,
                 closing: false,
             }),
@@ -351,8 +366,8 @@ impl LspMuxHost {
     ) -> Result<Option<Value>> {
         let root = root.canonicalize()?;
         let fd = directory(&root)?;
-        if !IndexPolicy::new(&fd)?.allows(&root, rel) || !fs_walk::verify_regular_nofollow(&fd, rel)
-        {
+        let mut policy = IndexPolicy::new(&fd)?;
+        if !policy.allows(&root, rel) || !fs_walk::verify_regular_nofollow(&fd, rel) {
             return Err(Error::Denied);
         }
         let mut pool = self.0.0.lock().map_err(|_| Error::Stopped)?;
@@ -366,12 +381,42 @@ impl LspMuxHost {
             pool.evict(i)?;
             return Err(Error::Stale);
         }
-        let index = pool
+        let mut index = pool
             .live
             .iter()
             .position(|s| s.root == root && s.language == language);
         if index.is_none() && warm_only {
             return Ok(None);
+        }
+        let mut manifest = None;
+        if language == LspLanguageId::Rust {
+            // rel was validated component by component. Never search above the grant.
+            for dir in Path::new(rel).ancestors().skip(1) {
+                use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
+                let parent = crate::scm::open_dir_nofollow(&root.join(dir))?;
+                if matches!(
+                    fstatat(&parent, "Cargo.toml", AtFlags::AT_SYMLINK_NOFOLLOW),
+                    Err(Errno::ENOENT)
+                ) {
+                    continue;
+                }
+                let candidate = dir.join("Cargo.toml");
+                let name = candidate.to_str().ok_or(Error::Invalid)?;
+                if !policy.allows(&root, name) || !fs_walk::verify_regular_nofollow(&fd, name) {
+                    return Err(Error::Denied);
+                }
+                manifest = Some(root.join(candidate));
+                break;
+            }
+            if let Some(i) = index
+                && pool.live[i].manifest != manifest
+            {
+                if warm_only {
+                    return Ok(None);
+                }
+                pool.evict(i)?;
+                index = None;
+            }
         }
         let path = root.join(rel);
         let parent = crate::scm::open_dir_nofollow(path.parent().ok_or(Error::Invalid)?)?;
@@ -386,17 +431,29 @@ impl LspMuxHost {
         let mut s = if let Some(i) = index {
             pool.live.remove(i)
         } else {
+            pool.failed
+                .retain(|(_, _, at)| at.elapsed() < Duration::from_secs(60));
+            if pool
+                .failed
+                .iter()
+                .any(|&(id, lang, _)| id == identity && lang == language)
+            {
+                return Ok(None);
+            }
             let Some(cmd) = command(&root, language)? else {
-                return if language == LspLanguageId::TypeScript {
-                    Ok(None)
-                } else {
-                    Err(Error::Denied)
-                };
+                return Ok(None);
             };
             if pool.live.len() >= MAX_LIVE_LSPS {
                 pool.evict(0)?;
             }
-            Server::start(&root, identity, language, cmd)?
+            match Server::start(&root, identity, language, manifest, cmd) {
+                Ok(server) => server,
+                Err(Error::Invalid | Error::Io(_) | Error::Timeout | Error::Eof) => {
+                    pool.failed.push((identity, language, Instant::now()));
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
         };
         self.timer(&mut pool)?;
         s.flush(&pool.db)?;
@@ -416,19 +473,36 @@ impl LspMuxHost {
             }
             Query::DocumentSymbols => "documentSymbol",
         };
-        let result = s
-            .rpc
-            .request(&format!("textDocument/{method}"), params, end)?;
+        // Keep didOpen and the warm process across transient indexing races.
+        let method = format!("textDocument/{method}");
+        let mut result = None;
+        for attempt in 0..=3 {
+            match s.rpc.request(&method, &params, end)? {
+                Reply::Result(value) => {
+                    result = Some(value);
+                    break;
+                }
+                Reply::ContentModified | Reply::ServerCancelled => {
+                    let delay = Duration::from_millis(40 << attempt);
+                    if attempt == 3 || Instant::now() + delay >= end {
+                        break;
+                    }
+                    std::thread::sleep(delay);
+                }
+            }
+        }
         s.rpc
             .notify("textDocument/didClose", json!({"textDocument":doc}), end)?;
         if warm_only {
-            s.pending = SymbolRow::from_lsp(scope, rel, &meta, &result)?;
+            if let Some(value) = &result {
+                s.pending = SymbolRow::from_lsp(scope, rel, &meta, value)?;
+            }
             pool.live.insert(index.ok_or(Error::Stale)?, s);
         } else {
             s.used = Instant::now();
             pool.live.push(s);
         }
-        Ok(Some(result))
+        Ok(result)
     }
 }
 impl Drop for LspMuxHost {

@@ -1052,12 +1052,19 @@ impl Kernel {
             self.changes.notify();
             return Err(e);
         }
-        let navigated = matches!(result, Ok(A::BrowserNavigated { .. }));
+        let refresh = matches!(
+            result,
+            Ok(A::BrowserNavigated { .. }
+                | A::BrowserInputDispatched { .. }
+                | A::BrowserCssEditsPreviewed { .. }
+                | A::BrowserCssEditsReverted { .. })
+        );
         let authorized = || self.browser_owner(s, &id).is_ok_and(|o| o == owner);
         let mut current = authorized();
         let mut reason = None;
-        if navigated && current {
-            if a.capture(&self.store).is_err() {
+        if refresh && current {
+            if a.capture_settled(&self.store).is_err() {
+                a.visual.latest = None;
                 reason = Some("capture_failed");
             }
             current = authorized();
@@ -1679,17 +1686,22 @@ pub(super) fn summary(
     Ok(frame)
 }
 impl Active {
-    fn capture(&mut self, store: &Store) -> Result<BrowserFrameSummary> {
-        let session_id = self.id.clone();
-        let A::BrowserFrameCaptured { frame } = self.visual.command(
-            &mut self.engine,
-            store,
-            C::CaptureBrowserFrame { session_id },
-        )?
-        else {
-            return Err(Error::Invalid);
-        };
-        Ok(frame)
+    fn capture_settled(&mut self, store: &Store) -> Result<()> {
+        let mut retries = 3;
+        loop {
+            let session_id = self.id.clone();
+            match self.visual.command(
+                &mut self.engine,
+                store,
+                C::CaptureBrowserFrame { session_id },
+            ) {
+                Err(Error::Stale) if retries > 0 => {
+                    retries -= 1;
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                result => return result.map(|_| ()),
+            }
+        }
     }
 
     fn apply(&mut self, c: C, store: &Store) -> Result<A> {
@@ -1796,7 +1808,6 @@ impl Active {
                     }
                 }
                 .map_err(|error| self.observed(error))?;
-                self.visual.latest = None;
                 Ok(A::BrowserInputDispatched {
                     session_id,
                     frame_id: id,

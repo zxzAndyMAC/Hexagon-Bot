@@ -12,6 +12,12 @@ use std::{
 
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
+pub(super) enum Reply {
+    Result(Value),
+    ContentModified,
+    ServerCancelled,
+}
+
 struct Timed(ChildStdout, Instant);
 impl Read for Timed {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -101,7 +107,7 @@ impl Rpc {
         )
     }
 
-    pub fn request(&mut self, method: &str, params: Value, end: Instant) -> Result<Value> {
+    pub fn request(&mut self, method: &str, params: &Value, end: Instant) -> Result<Reply> {
         self.id = self.id.checked_add(1).ok_or(Error::Exhausted)?;
         self.write(
             json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}),
@@ -118,14 +124,25 @@ impl Rpc {
                     self.write(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}),end)?;
                 }
             } else if msg["id"] == self.id {
-                return msg.get("result").cloned().ok_or(Error::Invalid);
+                return match (msg.get("result"), msg.get("error")) {
+                    (Some(value), None) => Ok(Reply::Result(value.clone())),
+                    (None, Some(error)) => match error["code"].as_i64() {
+                        Some(-32801) => Ok(Reply::ContentModified),
+                        Some(-32802) => Ok(Reply::ServerCancelled),
+                        _ => Err(Error::Invalid),
+                    },
+                    _ => Err(Error::Invalid),
+                };
             }
         }
     }
 
     pub fn shutdown(&mut self) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(2);
-        if self.request("shutdown", Value::Null, end).is_ok() {
+        if matches!(
+            self.request("shutdown", &Value::Null, end),
+            Ok(Reply::Result(_))
+        ) {
             let _ = self.notify("exit", Value::Null, end);
             let mut buf = [0; 4096];
             while Instant::now() < end && matches!(self.output.read(&mut buf), Ok(1..)) {}

@@ -105,16 +105,17 @@ fn quoted(s: &str, lang: RepoLanguage, prev: &str) -> Option<usize> {
     Some(s.len())
 }
 
-fn declares(lang: RepoLanguage, token: &str, visible: bool, prev: &str) -> bool {
+fn declares(lang: RepoLanguage, token: &str, prev: &str) -> bool {
     use RepoLanguage::*;
     let words = match lang {
-        Rust if visible => "fn struct enum trait type const mod",
-        Rust if matches!(prev, "" | ";" | "}" | "]" | "unsafe") => "impl",
+        Rust if token == "impl" => return matches!(prev, "" | ";" | "}" | "]" | "unsafe"),
+        Rust if matches!(prev, "'" | "*" | "=" | ":" | "<" | ",") => return false,
+        Rust => "fn struct enum trait type const static mod",
         JavaScript | TypeScript if !matches!(prev, "." | "=" | "return" | "new" | "import") => {
             "function class interface type const let var enum"
         }
         Python => "class def",
-        Swift if visible => "func class struct protocol enum actor",
+        Swift => "func class struct protocol enum actor",
         Go => "func type",
         Cpp if !matches!(prev, "<" | ",") => "class struct namespace enum",
         ObjC if prev == "@" => "interface implementation protocol class",
@@ -149,8 +150,7 @@ impl RepoFile {
             references: BTreeMap::new(),
             lines: BTreeMap::new(),
         };
-        let (mut depth, mut prev, mut visible, mut top_line) =
-            (0u32, "", false, !s.starts_with([' ', '\t']));
+        let (mut depth, mut prev, mut top_line) = (0u32, "", !s.starts_with([' ', '\t']));
         let mut declaration = None;
         let (mut line, mut col, mut previous) = (0, 0, s);
         while !s.is_empty() {
@@ -198,7 +198,6 @@ impl RepoFile {
                 }
                 if top && matches!(c, '{' | ';' | '=') {
                     declaration = None;
-                    visible = false;
                 }
                 if top && lang == ObjC && matches!(c, '-' | '+') && s.trim_start().starts_with('(')
                 {
@@ -211,7 +210,13 @@ impl RepoFile {
                 && matches!((lang, token), (Rust, "fn") | (TypeScript, "enum"))
             {
                 declaration = Some(token);
-            } else if top && let Some(kind) = declaration.take() {
+            } else if top && lang == Rust && declaration == Some("static") && token == "mut" {
+                declaration = Some("static mut");
+            } else if top
+                && let Some(kind) = declaration.take()
+                // Keep the original type's signature and definition location.
+                && !(kind == "impl" && file.definitions.contains_key(token))
+            {
                 let mut signature = format!("{kind} {token}");
                 // Keep short parameter lists only when free of literals and comments.
                 let tail = s.trim_start();
@@ -226,17 +231,7 @@ impl RepoFile {
                 visit(token, line, col, true);
                 file.lines.insert(token.into(), line + 1);
                 file.definitions.insert(token.into(), signature);
-                visible = false;
-            } else if top
-                && matches!(
-                    (lang, token),
-                    (Rust, "pub")
-                        | (Swift, "public" | "open")
-                        | (JavaScript | TypeScript, "export")
-                )
-            {
-                visible = true;
-            } else if top && declares(lang, token, visible, prev) {
+            } else if top && declares(lang, token, prev) {
                 declaration = Some(token);
             } else if word {
                 visit(token, line, col, false);
