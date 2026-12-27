@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import { ArrowUpRight, Code2, Crosshair, Search, X } from 'lucide-react'
 import type { LspPosition, WorkspaceScopeId } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { EMPTY_LSP_INSTANCES, EMPTY_LSP_LOCATIONS, lspPositionKey } from '@/stores/codeIntelPulseSlice'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -36,6 +37,7 @@ export function LspSymbolHoverPopover({
   const references = useAppStore((s) => (posKey ? (s.lspReferencesByKey[posKey] ?? EMPTY_LSP_LOCATIONS) : EMPTY_LSP_LOCATIONS))
   const referencesTruncated = useAppStore((s) => (posKey ? Boolean(s.lspReferencesTruncatedByKey[posKey]) : false))
   const lspHostStatus = useAppStore((s) => s.lspHostStatus)
+  const codeIntelError = useAppStore((s) => s.codeIntelError)
   const hoverBusy = useAppStore((s) => Boolean(posKey && s.codeIntelBusyByKey[`hover:${posKey}`]))
   const defBusy = useAppStore((s) => Boolean(posKey && s.codeIntelBusyByKey[`def:${posKey}`]))
   const refsBusy = useAppStore((s) => Boolean(posKey && s.codeIntelBusyByKey[`refs:${posKey}`]))
@@ -46,8 +48,14 @@ export function LspSymbolHoverPopover({
 
   useEffect(() => {
     if (!open || !workspaceScopeId || !relPath) return
-    void queryLspHover(workspaceScopeId, relPath, position)
-    void refreshLspHostStatus()
+    let cancelled = false
+    void (async () => {
+      await queryLspHover(workspaceScopeId, relPath, position)
+      if (!cancelled) void refreshLspHostStatus()
+    })()
+    return () => {
+      cancelled = true
+    }
   }, [open, workspaceScopeId, relPath, position, queryLspHover, refreshLspHostStatus])
 
   useEffect(() => {
@@ -67,7 +75,20 @@ export function LspSymbolHoverPopover({
   const instances = lspHostStatus?.instances ?? EMPTY_LSP_INSTANCES
   const scopeInstance = instances.find((i) => i.workspace_scope_id === workspaceScopeId)
   const isWarm = scopeInstance?.state === 'warm'
-  const sourceTier: 'l1_lsp' | 'l0_lexer' = isWarm || hoverResult?.contents_markdown ? 'l1_lsp' : 'l0_lexer'
+  const sourceTier: 'l1_lsp' | 'l0_lexer' = isWarm ? 'l1_lsp' : 'l0_lexer'
+
+  const handleGotoDefinition = async () => {
+    const locs = await queryLspGotoDefinition(workspaceScopeId, relPath, position)
+    void refreshLspHostStatus()
+    if (locs.length === 1) {
+      onNavigateLocation(locs[0].rel_path, locs[0].range.start.line + 1)
+    }
+  }
+
+  const handleFindReferences = async () => {
+    await queryLspFindReferences(workspaceScopeId, relPath, position, true)
+    void refreshLspHostStatus()
+  }
 
   return (
     <div
@@ -99,6 +120,25 @@ export function LspSymbolHoverPopover({
         </div>
       </div>
 
+      {!isWarm && (
+        <div
+          data-lsp-l0-fallback-notice
+          className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11px] text-ink-2 ring-1 ring-line-soft"
+        >
+          {t('p2a.lspL0FallbackNotice')}
+        </div>
+      )}
+
+      {codeIntelError && (
+        <div
+          role="alert"
+          data-lsp-error
+          className="rounded-[var(--r-xs)] bg-inset px-2.5 py-1.5 text-[11.5px] text-red-ink ring-1 ring-line"
+        >
+          {formatProtocolErrorMessage(codeIntelError)}
+        </div>
+      )}
+
       <div className="rounded-[var(--r-sm)] bg-inset p-2.5 font-mono text-[12px] whitespace-pre-wrap text-ink">
         {hoverBusy
           ? t('p2a.lspLoadingHover')
@@ -111,7 +151,7 @@ export function LspSymbolHoverPopover({
           variant="default"
           loading={defBusy}
           data-lsp-goto-def-btn
-          onClick={() => void queryLspGotoDefinition(workspaceScopeId, relPath, position)}
+          onClick={() => void handleGotoDefinition()}
         >
           <Crosshair className="size-3" />
           {t('p2a.gotoDefinition')}
@@ -121,7 +161,7 @@ export function LspSymbolHoverPopover({
           variant="default"
           loading={refsBusy}
           data-lsp-find-refs-btn
-          onClick={() => void queryLspFindReferences(workspaceScopeId, relPath, position, true)}
+          onClick={() => void handleFindReferences()}
         >
           <Search className="size-3" />
           {t('p2a.findReferences')}

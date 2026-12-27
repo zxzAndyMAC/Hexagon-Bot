@@ -30,6 +30,8 @@ import {
   type WorkspaceConfigApprovalStatus,
 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
+import { readableWorkspaceName } from '@/lib/workspaceScope'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -293,7 +295,7 @@ export function UserHooksSection() {
           data-user-hooks-error
           className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-red-ink ring-1 ring-line"
         >
-          {error.message}
+          {formatProtocolErrorMessage(error)}
         </div>
       )}
 
@@ -342,14 +344,30 @@ export function UserHooksSection() {
 
           {form.scopeKind === 'workspace' && (
             <Field label={t('userHooks.workspaceScopeIdLabel')}>
-              <Input
-                value={form.workspaceScopeId}
-                onChange={(e) => setForm((f) => ({ ...f, workspaceScopeId: e.target.value }))}
-                placeholder={t('userHooks.workspaceScopeIdPlaceholder')}
-                aria-label={t('userHooks.workspaceScopeIdLabel')}
-                data-hook-workspace-input
-                className="h-8 font-mono text-[12px]"
-              />
+              {boundWorkspaces.length === 0 && !form.workspaceScopeId ? (
+                <p data-hook-workspace-empty className="text-[11.5px] text-ink-3">
+                  {t('userHooks.noBoundWorkspacesHint')}
+                </p>
+              ) : (
+                <StyledSelect
+                  aria-label={t('userHooks.workspaceScopeIdLabel')}
+                  data-hook-workspace-select
+                  size="sm"
+                  value={form.workspaceScopeId}
+                  onValueChange={(v) => setForm((f) => ({ ...f, workspaceScopeId: v }))}
+                  placeholder={t('userHooks.workspaceScopeIdPlaceholder')}
+                  options={[
+                    ...boundWorkspaces.map((ws) => ({
+                      value: ws.scope_id,
+                      label: readableWorkspaceName(ws, t('chat.workspaceBoundLabel')),
+                    })),
+                    ...(form.workspaceScopeId &&
+                    !boundWorkspaces.some((ws) => ws.scope_id === form.workspaceScopeId)
+                      ? [{ value: form.workspaceScopeId, label: form.workspaceScopeId }]
+                      : []),
+                  ]}
+                />
+              )}
             </Field>
           )}
 

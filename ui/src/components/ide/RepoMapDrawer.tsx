@@ -26,6 +26,17 @@ interface ParsedSymbolRow {
   segment: 'static_l1' | 'dynamic_l3'
 }
 
+function isRepoMapFenceLine(trimmed: string): boolean {
+  return (
+    !trimmed ||
+    trimmed.startsWith('##') ||
+    trimmed.startsWith('<<<') ||
+    trimmed.startsWith('>>>') ||
+    trimmed.startsWith('```') ||
+    /^[-=]{3,}$/.test(trimmed)
+  )
+}
+
 function parseRepoMapLines(
   content: string | undefined,
   segment: 'static_l1' | 'dynamic_l3',
@@ -34,20 +45,23 @@ function parseRepoMapLines(
   const rows: ParsedSymbolRow[] = []
   for (const rawLine of content.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
-    if (!trimmed) continue
-    const match = /^([^:\s][^:]*):(\d+):\s*(.*)$/.exec(trimmed)
-    if (match) {
+    if (isRepoMapFenceLine(trimmed)) continue
+    const matchWithLine = /^([^:\s][^:]*):(\d+):\s*(.*)$/.exec(trimmed)
+    if (matchWithLine) {
       rows.push({
-        relPath: match[1],
-        line: Math.max(1, Number(match[2]) || 1),
-        signature: match[3] || match[1],
+        relPath: matchWithLine[1],
+        line: Math.max(1, Number(matchWithLine[2]) || 1),
+        signature: matchWithLine[3] || matchWithLine[1],
         segment,
       })
-    } else {
+      continue
+    }
+    const matchNoLine = /^([^:\s][^:]*):\s+(.+)$/.exec(trimmed)
+    if (matchNoLine) {
       rows.push({
-        relPath: trimmed.split(/\s+/)[0] ?? trimmed,
+        relPath: matchNoLine[1],
         line: 1,
-        signature: trimmed,
+        signature: matchNoLine[2],
         segment,
       })
     }
@@ -66,6 +80,9 @@ export function RepoMapDrawer({
   const setOpen = useAppStore((s) => s.setRepoMapDrawerOpen)
   const snapshot = useAppStore((s) =>
     workspaceScopeId ? (s.repoMapByScope[workspaceScopeId] ?? null) : null,
+  )
+  const repoMapError = useAppStore((s) =>
+    workspaceScopeId ? (s.repoMapErrorByScope[workspaceScopeId] ?? null) : null,
   )
   const loading = useAppStore((s) =>
     Boolean(workspaceScopeId && s.codeIntelBusyByKey[`repomap:${workspaceScopeId}`]),
@@ -176,6 +193,15 @@ export function RepoMapDrawer({
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto p-2.5">
+        {repoMapError && (
+          <div
+            role="alert"
+            data-repomap-error
+            className="mb-1 rounded-[var(--r-sm)] bg-inset px-2.5 py-2 text-[12px] text-red-ink ring-1 ring-line"
+          >
+            {repoMapError}
+          </div>
+        )}
         {entries.length === 0 ? (
           <div className="rounded-[var(--r-sm)] bg-inset px-3 py-4 text-center text-[12px] text-ink-3">
             {loading ? t('p2a.repoMapLoading') : t('p2a.repoMapEmpty')}

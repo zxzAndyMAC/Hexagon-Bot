@@ -20,6 +20,7 @@ import {
   type UuidV7,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   normalizeProtocolError,
   type ConnectionRecoverySummary,
@@ -446,7 +447,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
             cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'error' },
             cliLeaseErrorBySession: { ...s.cliLeaseErrorBySession, [sessionId]: pe },
           }) as Partial<T>)
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -505,7 +506,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
             cliLeasePhaseBySession: { ...s.cliLeasePhaseBySession, [sessionId]: 'error' },
             cliLeaseErrorBySession: { ...s.cliLeaseErrorBySession, [sessionId]: pe },
           }) as Partial<T>)
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -626,7 +627,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ cliAdapterManifestsError: pe } as Partial<T>)
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return null
       } finally {
@@ -656,7 +657,7 @@ export function createEnginesD61Slice<T extends EnginesD61SliceHost>(
         if (get().client === client) {
           const pe = normalizeProtocolError(err)
           set({ cliAdapterManifestsError: pe } as Partial<T>)
-          get().pushToast({ tone: 'err', text: pe.message, code: pe.code })
+          get().pushToast({ tone: 'err', text: formatProtocolErrorMessage(pe), code: pe.code })
         }
         return false
       } finally {

@@ -7,6 +7,7 @@ import { useTranslation } from 'react-i18next'
 import { CheckCircle2, Copy, RefreshCw, Sparkles, Stethoscope, TriangleAlert, Wrench, X } from 'lucide-react'
 import type { DoctorSeverity } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   EMPTY_DOCTOR_CHECKS,
   isAllowlistedDoctorFix,
@@ -25,6 +26,34 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 
+const DOCTOR_DETAIL_I18N_MAP: Readonly<Record<string, string>> = Object.freeze({
+  'The app needs to restart.': 'doctor.detail.appRestart',
+  'Sign in to sync changes.': 'doctor.detail.signInSync',
+  'Check the installed coding tool and sign in.': 'doctor.detail.checkTool',
+  'Unlock saved passwords.': 'doctor.detail.unlockPasswords',
+  'Free up space before building.': 'doctor.detail.freeSpace',
+  'Check your connection.': 'doctor.detail.checkConnection',
+})
+
+const DOCTOR_FIX_SUMMARY_I18N_MAP: Readonly<Record<string, string>> = Object.freeze({
+  'Probe cache refreshed.': 'doctor.fixProbeCacheRefreshed',
+  'Manual action required.': 'doctor.fixManualActionRequired',
+})
+
+function localizeDoctorDetail(raw: string, t: (key: string) => string): string {
+  const safe = sanitizeDoctorDetail(raw)
+  if (!safe) return ''
+  const mappedKey = DOCTOR_DETAIL_I18N_MAP[safe]
+  return mappedKey ? t(mappedKey) : safe
+}
+
+function localizeDoctorFixSummary(raw: string, t: (key: string) => string): string {
+  const safe = sanitizeDoctorDetail(raw)
+  if (!safe) return ''
+  const mappedKey = DOCTOR_FIX_SUMMARY_I18N_MAP[safe]
+  return mappedKey ? t(mappedKey) : safe
+}
+
 function severityVariant(sev: DoctorSeverity | undefined): 'ok' | 'warn' | 'err' {
   if (sev === 'error') return 'err'
   if (sev === 'warning') return 'warn'
@@ -39,6 +68,7 @@ export function DoctorModal() {
   const loading = useAppStore((s) => Boolean(s.workbenchP2BusyByKey['doctor:run']))
   const applyingFixId = useAppStore((s) => s.doctorApplyingFixId)
   const lastFixSummary = useAppStore((s) => s.doctorLastFixSummary)
+  const workbenchP2Error = useAppStore((s) => s.workbenchP2Error)
   const runDoctorChecks = useAppStore((s) => s.runDoctorChecks)
   const applyDoctorFix = useAppStore((s) => s.applyDoctorFix)
 
@@ -103,12 +133,22 @@ export function DoctorModal() {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+          {workbenchP2Error && (
+            <div
+              role="alert"
+              data-doctor-error
+              className="mb-3 rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] text-red-ink ring-1 ring-line"
+            >
+              {formatProtocolErrorMessage(workbenchP2Error)}
+            </div>
+          )}
+
           {lastFixSummary && (
             <div
               data-doctor-last-fix
               className="mb-3 rounded-[var(--r-sm)] bg-green-tint px-3 py-2 text-[12px] text-green-ink"
             >
-              {lastFixSummary}
+              {localizeDoctorFixSummary(lastFixSummary, t)}
             </div>
           )}
 
@@ -120,7 +160,7 @@ export function DoctorModal() {
             <div className="flex flex-col gap-2.5" data-doctor-checks-list>
               {checks.map((item) => {
                 const sev = item.severity ?? 'ok'
-                const safeDetail = sanitizeDoctorDetail(item.detail_redacted ?? '')
+                const safeDetail = localizeDoctorDetail(item.detail_redacted ?? '', t)
                 const fixId =
                   item.suggested_fix_id && isAllowlistedDoctorFix(item.suggested_fix_id)
                     ? item.suggested_fix_id

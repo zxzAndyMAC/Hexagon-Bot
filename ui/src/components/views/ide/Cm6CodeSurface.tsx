@@ -30,6 +30,7 @@ import { lintGutter } from '@codemirror/lint'
 import { search } from '@codemirror/search'
 import type { WorkspaceDiagnosticEntry } from '@hexagon/protocol-ts'
 import { inferIdeLanguage } from '@/lib/codeHighlight'
+import { isMac } from '@/keymap'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { commentTokensExtensionForLang, resolveCm6Language } from './cm6Languages'
@@ -72,6 +73,7 @@ export interface Cm6CodeSurfaceProps {
   onViewReady?: (stateKey: string) => void
   onQuoteToChat?: (snippet: Cm6SelectionSnippet) => void
   onAskAi?: (snippet: Cm6SelectionSnippet) => void
+  onGotoDefinition?: (pos: { line: number; character: number }) => void
   onSaveShortcut: () => void
 }
 
@@ -133,6 +135,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     onViewReady,
     onQuoteToChat,
     onAskAi,
+    onGotoDefinition,
     onSaveShortcut,
   },
   ref,
@@ -180,6 +183,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     onToggleWordWrap,
     onQuoteToChat,
     onAskAi,
+    onGotoDefinition,
   })
   callbacksRef.current = {
     onChange,
@@ -189,6 +193,7 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
     onToggleWordWrap,
     onQuoteToChat,
     onAskAi,
+    onGotoDefinition,
   }
 
   const guard = useMemo(() => inspectLargeFileGuard(value, byteLength), [value, byteLength])
@@ -380,6 +385,19 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
           run: toggleComment,
         },
         {
+          key: 'F12',
+          run: (v) => {
+            if (!callbacksRef.current.onGotoDefinition) return false
+            const head = v.state.selection.main.head
+            const lineObj = v.state.doc.lineAt(head)
+            callbacksRef.current.onGotoDefinition({
+              line: lineObj.number - 1,
+              character: head - lineObj.from,
+            })
+            return true
+          },
+        },
+        {
           key: 'Shift-Mod-l',
           run: (v) => {
             const snippet = computeSelectionSnippet(v)
@@ -423,6 +441,21 @@ export const Cm6CodeSurface = forwardRef<Cm6SurfaceHandle, Cm6CodeSurfaceProps>(
         }
       }),
       EditorView.domEventHandlers({
+        mousedown: (ev, v) => {
+          const modHit = isMac ? ev.metaKey && !ev.ctrlKey : ev.ctrlKey && !ev.metaKey
+          if (!modHit || ev.altKey || ev.shiftKey || ev.button !== 0 || !callbacksRef.current.onGotoDefinition) {
+            return false
+          }
+          const pos = v.posAtCoords({ x: ev.clientX, y: ev.clientY })
+          if (pos === null) return false
+          ev.preventDefault()
+          const lineObj = v.state.doc.lineAt(pos)
+          callbacksRef.current.onGotoDefinition({
+            line: lineObj.number - 1,
+            character: pos - lineObj.from,
+          })
+          return true
+        },
         mouseup: (_ev, v) => {
           updateSelectionPill(v, computeSelectionSnippet(v))
           return false

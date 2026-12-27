@@ -49,6 +49,7 @@ export function HiringDrawer() {
   const refreshActiveHiringSession = useAppStore((s) => s.refreshActiveHiringSession)
   const refreshSpeechConfig = useAppStore((s) => s.refreshSpeechConfig)
   const clearHiringEntryContext = useAppStore((s) => s.clearHiringEntryContext)
+  const clearHiringLastOfferedBot = useAppStore((s) => s.clearHiringLastOfferedBot)
   const dismissHiringDraftBanner = useAppStore((s) => s.dismissHiringDraftBanner)
   const startHiringSession = useAppStore((s) => s.startHiringSession)
   const sendHiringInterviewTurn = useAppStore((s) => s.sendHiringInterviewTurn)
@@ -72,6 +73,9 @@ export function HiringDrawer() {
   useEffect(() => {
     return () => {
       const st = useAppStore.getState()
+      if (st.hiringLastOfferedBot) {
+        st.clearHiringLastOfferedBot()
+      }
       const tts = st.hiringTtsState
       if (
         tts.speaking ||
@@ -266,6 +270,17 @@ export function HiringDrawer() {
                 <span>{t('hiring.startChatWithBotBtn')}</span>
                 <ArrowRight className="size-3.5" />
               </Button>
+              <Button
+                size="sm"
+                variant="default"
+                data-hiring-continue-btn
+                onClick={() => {
+                  clearHiringLastOfferedBot()
+                  setRoleIntent('')
+                }}
+              >
+                {t('hiring.continueHiringBtn')}
+              </Button>
               <Button size="sm" variant="ghost" onClick={() => setActiveView('bots')}>{t('hiring.viewInBotsBtn')}</Button>
             </div>
           </div>
@@ -280,7 +295,7 @@ export function HiringDrawer() {
             onSkip={() => void handleSkipPreStudy()}
             onProceed={() => void handleProceedFromPreStudy()}
             onCancel={() => void cancelHiringSession('user_cancelled')}
-            onReauthorize={() => void pickAndBindWorkspace()}
+            onReauthorize={() => void pickAndBindWorkspace(null, { registerOnly: true })}
           />
         </div>
       ) : showActiveStage && hiringSession && hiringSession.current_candidate ? (
@@ -316,7 +331,7 @@ export function HiringDrawer() {
           onWorkspaceChange={setSelectedWorkspaceId}
           onGroupChange={setSelectedGroupId}
           onGoToEngines={() => setActiveView('usage')}
-          onAddProject={() => void pickAndBindWorkspace()}
+          onAddProject={() => void pickAndBindWorkspace(null, { registerOnly: true })}
           onStart={handleStart}
         />
       )}

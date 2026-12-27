@@ -187,12 +187,16 @@ export default function IdeEditorPane() {
   const [loadedDiffKey, setLoadedDiffKey] = useState<string>('')
   const [problemsOpen, setProblemsOpen] = useState(false)
   const [lspPopoverOpen, setLspPopoverOpen] = useState(false)
+  const [lspTriggerPos, setLspTriggerPos] = useState<{ line: number; character: number } | null>(null)
   const repoMapDrawerOpen = useAppStore((s) => s.repoMapDrawerOpen)
   const setRepoMapDrawerOpen = useAppStore((s) => s.setRepoMapDrawerOpen)
+  const queryLspGotoDefinition = useAppStore((s) => s.queryLspGotoDefinition)
+  const refreshLspHostStatus = useAppStore((s) => s.refreshLspHostStatus)
   const [quickOpenVisible, setQuickOpenVisible] = useState(false)
   const [pendingFocusTarget, setPendingFocusTarget] = useState<{ path: string; nonce: number } | null>(null)
   const [viewReadyTick, setViewReadyTick] = useState(0)
   const [seenQuickOpenNonce, setSeenQuickOpenNonce] = useState(ideQuickOpenNonce)
+  const quickOpenSelectedRef = useRef(false)
 
   if (ideQuickOpenNonce !== seenQuickOpenNonce) {
     setSeenQuickOpenNonce(ideQuickOpenNonce)
@@ -240,6 +244,7 @@ export default function IdeEditorPane() {
   }, [])
 
   const handleQuickOpenFileOpened = useCallback((path: string) => {
+    quickOpenSelectedRef.current = true
     nextFocusNonceRef.current += 1
     setPendingFocusTarget({ path, nonce: nextFocusNonceRef.current })
   }, [])
@@ -751,8 +756,18 @@ export default function IdeEditorPane() {
         Boolean(trashConfirm) ||
         Boolean(document.querySelector('[data-slot="dialog-content"], [data-slot="alert-dialog-content"]'))
 
+      const activeKind =
+        (store.workbenchTabs.find((tb) => tb.id === store.activeWorkbenchTabId) ?? store.workbenchTabs[0] ?? null)
+          ?.kind ?? null
+
       if (matches(e, bindingFor('searchHistory'), isMac)) {
-        if (isIdeWorkbenchSearchFocus(document.activeElement, hasGlobalModal)) {
+        if (
+          isIdeWorkbenchSearchFocus(document.activeElement, hasGlobalModal, {
+            sidecarOpen: store.sidecarOpen,
+            activeWorkbenchTabKind: activeKind,
+            hasWorkspaceScope: Boolean(scopeId),
+          })
+        ) {
           e.preventDefault()
           e.stopPropagation()
           requestIdeWorkspaceSearch()
@@ -1887,6 +1902,27 @@ export default function IdeEditorPane() {
                     onAskAi={(snippet) => {
                       if (effectiveActivePath) sendSnippetToComposer(snippet, effectiveActivePath, true)
                     }}
+                    onGotoDefinition={
+                      scopeId && activeSessionId && effectiveActivePath && !isVirtual
+                        ? (pos) => {
+                            setLspTriggerPos(pos)
+                            void queryLspGotoDefinition(scopeId, effectiveActivePath, pos).then((locs) => {
+                              void refreshLspHostStatus()
+                              if (locs.length === 1) {
+                                setLspPopoverOpen(false)
+                                void openWorkspaceFile(
+                                  activeSessionId,
+                                  scopeId,
+                                  locs[0].rel_path,
+                                  locs[0].range.start.line + 1,
+                                )
+                              } else {
+                                setLspPopoverOpen(true)
+                              }
+                            })
+                          }
+                        : undefined
+                    }
                     onSaveShortcut={() => {
                       if (canSave) void handleSave()
                     }}
@@ -1913,10 +1949,19 @@ export default function IdeEditorPane() {
             open={lspPopoverOpen}
             workspaceScopeId={scopeId}
             relPath={effectiveActivePath}
-            position={{ line: Math.max(0, cursorPos.line - 1), character: Math.max(0, cursorPos.col - 1) }}
-            onClose={() => setLspPopoverOpen(false)}
+            position={
+              lspTriggerPos ?? {
+                line: Math.max(0, cursorPos.line - 1),
+                character: Math.max(0, cursorPos.col - 1),
+              }
+            }
+            onClose={() => {
+              setLspPopoverOpen(false)
+              setLspTriggerPos(null)
+            }}
             onNavigateLocation={(relPath, line) => {
               setLspPopoverOpen(false)
+              setLspTriggerPos(null)
               if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
             }}
           />
@@ -2000,7 +2045,23 @@ export default function IdeEditorPane() {
       <QuickOpenModal
         open={quickOpenVisible}
         onOpenChange={(next) => {
-          if (next) setPendingFocusTarget(null)
+          if (next) {
+            quickOpenSelectedRef.current = false
+            setPendingFocusTarget(null)
+          } else if (!quickOpenSelectedRef.current) {
+            requestAnimationFrame(() => {
+              if (!mountedRef.current) return
+              const active = document.activeElement
+              if (active && active !== document.body && active !== document.documentElement) return
+              if (isMarkdownPreview) {
+                markdownPreviewRef.current?.focus({ preventScroll: true })
+              } else if (surfaceRef.current?.getView()) {
+                surfaceRef.current.focus()
+              } else if (treeContainerRef.current) {
+                treeContainerRef.current.focus({ preventScroll: true })
+              }
+            })
+          }
           setQuickOpenVisible(next)
         }}
         sessionId={activeSessionId}

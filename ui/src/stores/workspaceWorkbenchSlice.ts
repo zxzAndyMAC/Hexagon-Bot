@@ -24,6 +24,8 @@ import {
   type WorktreeId,
   type WorktreePoolSlotView,
 } from '@hexagon/protocol-ts'
+import i18n from '@/i18n'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import { normalizeProtocolError, type HexClient } from '@/transport/client'
 
 export const EMPTY_WORKTREE_POOL_SLOTS: readonly WorktreePoolSlotView[] = Object.freeze([])
@@ -439,7 +441,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
         set({
           workbenchP2Error: {
             code: 'validation_failed',
-            message: `Maximum ${MAX_LINKED_WORKSPACE_ROOTS} linked repositories allowed`,
+            message: i18n.t('p2b.workspaceSetMaxLinked', { max: MAX_LINKED_WORKSPACE_ROOTS }),
             retryable: false,
             recovery_action: { kind: 'none' },
           },
@@ -453,7 +455,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
           set({
             workbenchP2Error: {
               code: 'validation_failed',
-              message: `Invalid or duplicate alias: ${root.alias}`,
+              message: i18n.t('p2b.workspaceSetAliasInvalid'),
               retryable: false,
               recovery_action: { kind: 'none' },
             },
@@ -464,7 +466,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
           set({
             workbenchP2Error: {
               code: 'validation_failed',
-              message: `Duplicate workspace root: ${root.workspace_scope_id}`,
+              message: i18n.t('p2b.workspaceSetDuplicate'),
               retryable: false,
               recovery_action: { kind: 'none' },
             },
@@ -602,7 +604,7 @@ export function createWorkspaceWorkbenchSlice<T extends WorkspaceWorkbenchSliceH
                 clone_id: cloneId,
                 stage: 'failed',
                 percent: 0,
-                message: pe.message,
+                message: formatProtocolErrorMessage(pe),
                 updated_at_ms: Date.now(),
               },
             },

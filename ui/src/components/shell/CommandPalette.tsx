@@ -138,6 +138,21 @@ export function CommandPalette() {
                 <span className="flex-1">{t('palette.cmdBindWorkspace')}</span>
               </CommandItem>
               <CommandItem
+                data-cmd-workspace-sets
+                keywords={['workspace', 'set', 'sets', 'multi-repo', 'linked', 'repositories', '多仓', '工作区集合', '关联仓库']}
+                onSelect={() =>
+                  run(() => {
+                    setActiveView('projects')
+                    setTimeout(() => {
+                      document.getElementById('workspace-set-panel')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+                    }, 0)
+                  })
+                }
+              >
+                <Icon name="folder" size={14} className="text-ink-2" />
+                <span className="flex-1">{t('palette.cmdWorkspaceSets')}</span>
+              </CommandItem>
+              <CommandItem
                 data-cmd-probe-engines
                 keywords={['probe', 'engine', 'backend', 'check', 'refresh']}
                 onSelect={() =>

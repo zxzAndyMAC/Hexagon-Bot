@@ -334,9 +334,9 @@ body {
 ::-webkit-scrollbar-corner { background: transparent; }
 
 .shiki-wrap pre.shiki,
-.shiki-wrap pre.hx-shiki { background: transparent !important; margin: 0; white-space: pre-wrap; word-break: break-word; }
+.shiki-wrap pre.hx-shiki { background: transparent !important; margin: 0; white-space: pre; word-break: normal; }
 .shiki-wrap code { font-family: var(--mono); font-size: 12px; line-height: 1.55; }
-.shiki-fallback { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.shiki-fallback { margin: 0; white-space: pre; word-break: normal; }
 /* W2-QA-FIX-UI (A3c · P0 Visual): Static Hexagon OKLCH syntax token classes for pure-JS Shiki
    (zero WASM, zero inline style="color:...", auto-adapts across light and dark themes). */
 .hx-tk-k { color: var(--tk-k); font-weight: 500; }

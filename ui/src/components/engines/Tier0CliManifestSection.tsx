@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next'
 import { Pencil, Plus, RefreshCw, Terminal, Trash2 } from 'lucide-react'
 import type { CliAdapterManifest } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
   ALLOWED_TIER0_ENV_KEYS,
   validateCliAdapterManifestDraft,
@@ -226,7 +227,7 @@ export function Tier0CliManifestSection() {
       {storeError && !dialogOpen && (
         <InlineError
           data-slot="tier0-manifest-error"
-          title={storeError.message}
+          title={formatProtocolErrorMessage(storeError)}
           code={storeError.code}
           details={storeError.details}
         />
@@ -342,8 +343,12 @@ export function Tier0CliManifestSection() {
           </DialogHeader>
           <DialogDescription>{t('tier0Manifest.dialogDesc')}</DialogDescription>
 
-          {formError && (
-            <InlineError data-slot="cli-manifest-form-error" title={formError} code="validation_failed" />
+          {(formError || storeError) && (
+            <InlineError
+              data-slot="cli-manifest-form-error"
+              title={formError ?? formatProtocolErrorMessage(storeError!)}
+              code={formError ? 'validation_failed' : storeError?.code}
+            />
           )}
 
           <form onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3">
@@ -378,6 +383,19 @@ export function Tier0CliManifestSection() {
                 value={draft.binPath}
                 onChange={(e) => setDraft((prev) => ({ ...prev, binPath: e.target.value }))}
                 placeholder="/opt/homebrew/bin/custom-cli"
+                className="font-mono text-[12px]"
+              />
+            </Field>
+
+            <Field
+              label={t('tier0Manifest.binSha256Label')}
+              help={t('tier0Manifest.binSha256Help')}
+            >
+              <Input
+                data-tier0-input-bin-sha256
+                value={draft.binSha256}
+                onChange={(e) => setDraft((prev) => ({ ...prev, binSha256: e.target.value }))}
+                placeholder={t('tier0Manifest.binSha256Placeholder')}
                 className="font-mono text-[12px]"
               />
             </Field>

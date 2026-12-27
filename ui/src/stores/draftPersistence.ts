@@ -201,6 +201,16 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         const res = await cmdPromise
         if (get().client !== client || (sessionEpoch.get(sid) ?? 0) !== epochAtStart) return
         if (res.op === 'session_draft_conflict') {
+          const isEmptyRevZero =
+            (res.conflict.server_revision ?? 0) === 0 &&
+            !(res.conflict.server_text ?? '').trim() &&
+            !(res.conflict.server_stashed_text ?? '').trim()
+          if (isEmptyRevZero && baseRevision > 0) {
+            setRevision(sid, 0)
+            setConflict(sid, null)
+            resaveQueued.add(sid)
+            return
+          }
           unsyncedSessions.add(sid)
           resaveQueued.delete(sid)
           setConflict(sid, res.conflict)
@@ -275,6 +285,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       return
     }
     if (source === 'blur') {
+      if (get().draftConflictBySession[sid]) return
       if (timers.has(sid) || unsyncedSessions.has(sid)) void dispatchSave(sid)
       return
     }
@@ -330,9 +341,13 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     },
     applySessionDraftUpdated: (delta: Extract<StreamDeltaEvent, { kind: 'session_draft_updated' }>) => {
       const sid = delta.session_id
+      const currentRev = get().draftRevisionBySession[sid] ?? 0
+      if (delta.revision != null && delta.revision < currentRev) {
+        return
+      }
       // Echo filter: ignore updates originated by this window so cursor never jumps.
       if (delta.writer_window_id && delta.writer_window_id === selfWindowId) {
-        if (delta.revision != null) setRevision(sid, delta.revision)
+        if (delta.revision != null) setRevision(sid, Math.max(currentRev, delta.revision))
         return
       }
       const client = get().client
@@ -341,7 +356,10 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           set((s) => ({
             draftsBySession: { ...s.draftsBySession, [sid]: '' },
             stashedDraftBySession: { ...s.stashedDraftBySession, [sid]: null },
-            draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: delta.revision ?? 0 },
+            draftRevisionBySession: {
+              ...s.draftRevisionBySession,
+              [sid]: Math.max(s.draftRevisionBySession[sid] ?? 0, delta.revision ?? 0),
+            },
             draftConflictBySession: { ...s.draftConflictBySession, [sid]: null },
           }) as Partial<T>)
           return
@@ -352,10 +370,11 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
           void client.query({ op: 'get_session_draft', session_id: sid }).then((res) => {
             if (get().client !== client || res.op !== 'session_draft' || hasUnsavedLocalDraft(sid)) return
             const d = res.draft ?? null
+            const nextRev = Math.max(get().draftRevisionBySession[sid] ?? 0, d?.revision ?? delta.revision ?? 0)
             set((s) => ({
               draftsBySession: { ...s.draftsBySession, [sid]: d?.text ?? '' },
               stashedDraftBySession: { ...s.stashedDraftBySession, [sid]: d?.stashed_text ?? null },
-              draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: d?.revision ?? delta.revision ?? 0 },
+              draftRevisionBySession: { ...s.draftRevisionBySession, [sid]: nextRev },
             }) as Partial<T>)
           }).catch(() => {})
         }
@@ -367,7 +386,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         const serverDraft = res.draft ?? null
         setConflict(sid, {
           session_id: sid,
-          server_revision: serverDraft?.revision ?? delta.revision ?? 0,
+          server_revision: Math.max(serverDraft?.revision ?? 0, delta.revision ?? 0),
           server_text: serverDraft?.text ?? '',
           server_stashed_text: serverDraft?.stashed_text ?? null,
           server_writer_window_id: serverDraft?.writer_window_id ?? delta.writer_window_id ?? '',
@@ -376,13 +395,18 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       }).catch(() => {})
     },
     resolveDraftConflict: async (sid: SessionId, choice: DraftConflictChoice) => {
-      const conflict = get().draftConflictBySession[sid]
-      if (!conflict) return
+      const initialConflict = get().draftConflictBySession[sid]
+      if (!initialConflict) return
+      clearTimer(sid)
+      resaveQueued.delete(sid)
+      while (inFlightSave.has(sid)) {
+        resaveQueued.delete(sid)
+        await inFlightSave.get(sid)?.catch(() => {})
+      }
+      const conflict = get().draftConflictBySession[sid] ?? initialConflict
       const serverRev: SafeU64 = conflict.server_revision ?? 0
       const serverText = conflict.server_text ?? ''
       const localText = get().draftsBySession[sid] ?? ''
-      clearTimer(sid)
-      resaveQueued.delete(sid)
 
       if (choice === 'use_latest') {
         unsyncedSessions.delete(sid)

@@ -132,7 +132,8 @@
     "cmdCheckUpdatesRecovery": "检查更新与重启恢复任务",
     "gitRequiredHint": "请先绑定 Git 仓库，再管理工作树和 GitHub 检查。",
     "cmdSearchHistory": "全局跨会话搜索",
-    "cmdExportMarkdown": "导出当前会话为 Markdown"
+    "cmdExportMarkdown": "导出当前会话为 Markdown",
+    "cmdWorkspaceSets": "多仓工作区集合"
   },
   "chat": {
     "greetingTitle": "随时开始，今天想推进什么？",
@@ -294,13 +295,18 @@
       "outputTruncatedTitle": "本轮输出达到长度上限，已暂停",
       "outputTruncatedDesc": "模型在完成前触及单次输出上限。点击下方按钮即可接着生成剩余内容。",
       "actionContinueTruncated": "继续生成剩余部分",
-      "continueTruncatedPrompt": "请从上次中断处继续，完成剩余部分。"
+      "continueTruncatedPrompt": "请从上次中断处继续，完成剩余部分。",
+      "transientDescWithTools": "中断前已有 {{count}} 项工具操作成功执行并落盘。你可以直接重试继续，或切换至其他就绪引擎。"
     },
     "messageTooLargeNotice": "消息大小为 {{size}}，超出单条内联文本 {{max}} 上限。请精简文本，或改用文件附件发送。",
     "unknownSideEffectResolvedBadge": "已核查解锁",
     "pasteOverBudgetNotice": "当前正文总计 {{size}}，已超出 {{max}} 文本发送上限，建议转为文件附件或通过 + 导入文件。",
     "pasteConvertToAttachment": "转为文件附件",
-    "pasteImportViaPlus": "使用 + 导入文件"
+    "pasteImportViaPlus": "使用 + 导入文件",
+    "split1x1": "单窗格（1×1）",
+    "split1x2": "左右双栏（1×2）",
+    "split1x3": "三栏并排（1×3）",
+    "split2x2": "四宫格（2×2）"
   },
   "bots": {
     "composePlaceholder": "用一句话描述想要的 Bot 或协作群组…",
@@ -2315,7 +2321,8 @@
     "suggestQaSummary": "设计定向测试矩阵、复现边界场景并守住发布门禁。",
     "findingCandidateBtn": "正在物色候选人…",
     "submittingBannerTitle": "正在生成候选人画像与面试间…",
-    "submittingBannerDesc": "通常需要 10–30 秒，候选人就绪前表单已锁定，请稍候。"
+    "submittingBannerDesc": "通常需要 10–30 秒，候选人就绪前表单已锁定，请稍候。",
+    "continueHiringBtn": "继续招聘"
   },
   "speech": {
     "diag": {
@@ -2610,7 +2617,8 @@
     "timeoutRangeError": "超时时间必须为 {{min}} 到 {{max}} 毫秒之间的整数。",
     "workspaceRequiredError": "工作区级 Hook 必须填写工作区范围 ID。",
     "deleteConfirmTitle": "删除自定义 Hook？",
-    "deleteConfirmDesc": "确认删除 Hook「{{id}}」？删除后将不再在匹配的工具调用时执行。"
+    "deleteConfirmDesc": "确认删除 Hook「{{id}}」？删除后将不再在匹配的工具调用时执行。",
+    "noBoundWorkspacesHint": "请先授权至少一个本地项目文件夹，再创建工作区级 Hook。"
   },
   "askWizard": {
     "title": "助手提问",
@@ -2731,7 +2739,10 @@
       "invalid_session_id_regex": "会话 ID 规则必须是安全的锚定字符类，如 ^[A-Za-z0-9_-]+$。",
       "invalid_transcript_glob": "记录文件匹配必须是安全的工作区相对路径，不能包含 '..'。",
       "payload_too_large": "CLI 适配器配置超出允许的最大大小。"
-    }
+    },
+    "binSha256Label": "二进制 SHA-256（可选）",
+    "binSha256Placeholder": "留空将在保存时自动校验并锁定摘要",
+    "binSha256Help": "可选填写 64 位小写十六进制摘要；留空时，Hexagon 会在保存时自动校验可执行文件并锁定其 SHA-256。"
   },
   "p2a": {
     "lspPopoverTitle": "符号详情",
@@ -2779,7 +2790,8 @@
       "ready": "影子草案已就绪，缓存失效后可 0ms 切换恢复。",
       "promoted": "缓存到期后已 0ms 晋升影子草案。",
       "discarded": "活跃缓存仍然有效，已丢弃未使用的影子草案。"
-    }
+    },
+    "lspL0FallbackNotice": "外部语言服务当前休眠，正在使用本地词法索引提供定义与引用查找。"
   },
   "p2b": {
     "overlayToolbar": "视觉覆盖层工具",
@@ -2929,7 +2941,8 @@
       "none": "对当前会话无影响。",
       "cliProbeStale": "新安装或刚登录的引擎需刷新后才会显示最新状态。",
       "diskWarn": "若可用空间继续下降，工作树预热池会自动暂停。"
-    }
+    },
+    "workspaceSetPickLinkedRepo": "添加关联仓库"
   },
   "p2c": {
     "secretProvidersTitle": "外部凭据提供方",
@@ -2990,5 +3003,31 @@
     "draftConflictKeepLocal": "保留本地",
     "draftConflictUseLatest": "采用最新",
     "draftConflictConcatBoth": "拼接两者"
+  },
+  "doctor": {
+    "ready": "状态正常，已就绪。",
+    "noImpact": "对当前会话无影响。",
+    "appUnavailable": "本地后台服务暂不可用。",
+    "cannotStart": "服务恢复前无法启动会话与工具。",
+    "signInNeeded": "尚未登录仓库账号。",
+    "cannotSync": "远程仓库同步与拉取请求功能可能暂不可用。",
+    "toolMissing": "未检测到已登录的本地编程引擎。",
+    "cannotRunTasks": "需先配置并登录至少一个本地引擎后才能运行任务。",
+    "accessLocked": "系统凭据库已锁定或无法访问。",
+    "cannotSignIn": "暂时无法读取或保存登录凭据。",
+    "spaceLow": "可用磁盘空间偏低。",
+    "cannotSave": "释放空间前，工作树预热与本地保存可能暂停。",
+    "unreachable": "当前无法连通已配置的模型服务端点。",
+    "cannotConnect": "网络恢复前，在线模型回复可能失败。",
+    "fixProbeCacheRefreshed": "已刷新引擎状态缓存。",
+    "fixManualActionRequired": "此项需要手动处理完成后再重试。",
+    "detail": {
+      "appRestart": "需要重新启动应用。",
+      "signInSync": "登录后即可同步变更。",
+      "checkTool": "请检查已安装的编程工具并完成登录。",
+      "unlockPasswords": "请先解锁系统钥匙串中保存的凭据。",
+      "freeSpace": "构建前请先释放部分磁盘空间。",
+      "checkConnection": "请检查当前网络连接。"
+    }
   }
 }

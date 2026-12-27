@@ -240,12 +240,36 @@ export function isStructuredSystemNoticeError(
   return BARE_ENUM_RE.test(msg)
 }
 
+export function enrichTurnFailedProtocolError(
+  error: ProtocolError,
+  ctx: {
+    backendId?: string | null
+    modelId?: string | null
+    committedToolCount?: number
+  },
+): ProtocolError {
+  if (error.code !== 'backend_unavailable') return error
+  const baseDetails = error.details ?? ''
+  const tokens: string[] = []
+  if (!/backend_transient:/i.test(baseDetails) && (ctx.backendId || ctx.modelId)) {
+    tokens.push(`backend_transient:${ctx.backendId ?? ''}:${ctx.modelId ?? ''}`)
+  }
+  const count = ctx.committedToolCount ?? 0
+  if (count > 0 && !/committed_tools:\d+/i.test(baseDetails)) {
+    tokens.push(`committed_tools:${count}`)
+  }
+  if (tokens.length === 0) return error
+  return { ...error, details: [baseDetails, ...tokens].filter(Boolean).join(' ') }
+}
+
 export function parseStructuredChatError(input: {
   code?: ErrorCode | string | null
   message?: string | null
   details?: string | null
   recovery_action?: ErrorRecoveryAction | null
   backends?: AgentBackendStatus[]
+  model?: string | null
+  committedToolCount?: number | null
 }): StructuredErrorModel {
   const code = input.code ? String(input.code) : null
   const message = (input.message ?? '').trim()
@@ -344,18 +368,30 @@ export function parseStructuredChatError(input: {
     }
   }
 
-  const transientMatch = /backend_transient(?::([^\s:,;]+))?(?::([^\s:,;]+))?/i.exec(combined)
+  const transientMatch = /backend_transient(?::([^\s:,;]*))?(?::([^\s:,;]+))?/i.exec(combined)
+  const committedToolsMatch = /committed_tools:(\d+)/i.exec(combined)
+  const committedTools =
+    input.committedToolCount ??
+    (committedToolsMatch ? Number.parseInt(committedToolsMatch[1], 10) : 0)
   if (
     action?.kind === 'switch_backend' ||
     code === 'backend_unavailable' ||
     transientMatch ||
     /^BackendUnavailable$/i.test(message)
   ) {
-    const model = lookupModelLabel(transientMatch?.[2], transientMatch?.[1], input.backends)
+    const model = lookupModelLabel(
+      input.model ?? transientMatch?.[2],
+      transientMatch?.[1],
+      input.backends,
+    )
+    const reason =
+      committedTools > 0
+        ? i18n.t('chat.structuredErrors.transientDescWithTools', { count: committedTools })
+        : i18n.t('chat.structuredErrors.transientDesc')
     return {
       category: 'backend_transient',
       title: i18n.t('chat.structuredErrors.transientTitle', { model }),
-      reason: i18n.t('chat.structuredErrors.transientDesc'),
+      reason,
       primaryAction: {
         kind: 'retry_last_turn',
         label: i18n.t('common.retry'),

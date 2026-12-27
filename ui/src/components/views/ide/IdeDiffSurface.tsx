@@ -272,16 +272,16 @@ export function IdeDiffSurface({
       className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface outline-none"
     >
       {/* Lightweight Diff Sub-Toolbar */}
-      <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-line-soft bg-inset px-2.5 text-[11.5px]">
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="inline-flex items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
+      <div className="flex h-8 shrink-0 items-center justify-between gap-2 overflow-x-auto border-b border-line-soft bg-inset px-2.5 text-[11.5px]">
+        <div className="flex shrink-0 items-center gap-2">
+          <div className="inline-flex shrink-0 items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
             <button
               type="button"
               data-ide-diff-source-btn="git"
               aria-pressed={effectiveSource === 'git'}
               onClick={() => setSource('git')}
               className={[
-                'hx-focus h-5 cursor-pointer rounded-[5px] px-2 text-[11px] font-medium transition-colors',
+                'hx-focus h-5 shrink-0 cursor-pointer whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors',
                 effectiveSource === 'git' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
               ].join(' ')}
             >
@@ -294,7 +294,7 @@ export function IdeDiffSurface({
                 aria-pressed={effectiveSource === 'checkpoint'}
                 onClick={() => setSource('checkpoint')}
                 className={[
-                  'hx-focus h-5 cursor-pointer rounded-[5px] px-2 text-[11px] font-medium transition-colors',
+                  'hx-focus h-5 shrink-0 cursor-pointer whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors',
                   effectiveSource === 'checkpoint' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
                 ].join(' ')}
               >
@@ -303,31 +303,31 @@ export function IdeDiffSurface({
             )}
           </div>
 
-          <span data-ide-diff-stats className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
+          <span data-ide-diff-stats className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap font-mono text-[11px] tabular-nums">
             <span className="text-green-ink">+{diffPair.added}</span>
             <span className="text-red-ink">-{diffPair.removed}</span>
           </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <div className="inline-flex items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
+          <div className="inline-flex shrink-0 items-center rounded-[var(--r-sm)] bg-surface/70 p-0.5 ring-1 ring-line-soft">
             <button
               type="button"
               data-ide-diff-layout-btn="inline"
               aria-pressed={effectiveLayout === 'inline'}
               onClick={() => setRequestedLayout('inline')}
               className={[
-                'hx-focus inline-flex h-5 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium transition-colors',
+                'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors',
                 effectiveLayout === 'inline' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
               ].join(' ')}
             >
-              <Rows2 className="size-3" aria-hidden="true" />
+              <Rows2 className="size-3 shrink-0" aria-hidden="true" />
               <span>{t('ide.diffInline')}</span>
             </button>
 
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="inline-flex">
+                <span className="inline-flex shrink-0">
                   <button
                     type="button"
                     data-ide-diff-layout-btn="split"
@@ -337,11 +337,11 @@ export function IdeDiffSurface({
                       if (!splitDisabled) setRequestedLayout('split')
                     }}
                     className={[
-                      'hx-focus inline-flex h-5 cursor-pointer items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                      'hx-focus inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
                       effectiveLayout === 'split' ? 'bg-hover-2 text-ink' : 'text-ink-3 hover:text-ink',
                     ].join(' ')}
                   >
-                    <Columns2 className="size-3" aria-hidden="true" />
+                    <Columns2 className="size-3 shrink-0" aria-hidden="true" />
                     <span>{t('ide.diffSideBySide')}</span>
                   </button>
                 </span>
@@ -357,6 +357,7 @@ export function IdeDiffSurface({
             label={t('ide.diffPrevHunk')}
             data-ide-diff-prev-hunk
             disabled={!diffPair.hasChanges}
+            className="shrink-0"
             onClick={() => jumpChunk('prev')}
           >
             <ArrowUp className="size-3.5" />
@@ -366,6 +367,7 @@ export function IdeDiffSurface({
             label={t('ide.diffNextHunk')}
             data-ide-diff-next-hunk
             disabled={!diffPair.hasChanges}
+            className="shrink-0"
             onClick={() => jumpChunk('next')}
           >
             <ArrowDown className="size-3.5" />
@@ -376,9 +378,10 @@ export function IdeDiffSurface({
             variant="default"
             data-ide-diff-ask-ai
             disabled={!diffPair.hasChanges}
+            className="shrink-0 whitespace-nowrap"
             onClick={handleAskAiReview}
           >
-            <Sparkles className="size-3" />
+            <Sparkles className="size-3 shrink-0" />
             <span>{t('ide.diffAskAiReview')}</span>
           </Button>
         </div>
