@@ -551,6 +551,16 @@ fn validate_config_rows(
         let lower = key.to_ascii_lowercase();
         let (section, rest) = lower.split_once('.').ok_or(Error::Denied)?;
         let (sub, field) = rest.rsplit_once('.').unwrap_or(("", rest));
+        // A bare signing key is implicit true. Only an explicit empty value is false.
+        if matches!(lower.as_str(), "commit.gpgsign" | "tag.gpgsign")
+            && (!row.contains('\n')
+                || !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off" | ""
+                ))
+        {
+            return Err(Error::Denied);
+        }
         let forbidden = matches!(
             lower.as_str(),
             "core.sshcommand"
@@ -560,8 +570,6 @@ fn validate_config_rows(
                 | "core.pager"
                 | "core.editor"
                 | "core.attributesfile"
-                | "commit.gpgsign"
-                | "tag.gpgsign"
                 | "diff.external"
         ) || matches!(
             section,

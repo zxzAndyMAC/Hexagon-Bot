@@ -333,6 +333,8 @@ fn open_and_read_file(
         return Err(Error::Denied);
     }
     let before = identity(&meta);
+    #[cfg(debug_assertions)]
+    super::probe::HASH_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut hash = Context::new(&SHA256);
     let mut header = Vec::new();
     let mut buf = [0u8; 32768];
@@ -932,7 +934,7 @@ impl AgentRef {
         Ok(())
     }
 
-    pub(super) fn recheck(&self) -> Result<()> {
+    pub(crate) fn recheck(&self) -> Result<()> {
         if !self.current_identity() {
             return Err(Error::Denied);
         }

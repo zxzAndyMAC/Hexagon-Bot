@@ -52,12 +52,7 @@ pub fn intent(name: &str, body: &InvokeBody) -> Result<Intent> {
                     ..
                 }
                 | C::UpsertUserHook {
-                    spec:
-                        UserToolHookSpec {
-                            scope: UserHookScope::UserGlobal,
-                            enabled: true,
-                            ..
-                        },
+                    spec: UserToolHookSpec { enabled: true, .. },
                     host_approval_receipt_id: None,
                 }
                 | C::ApproveWorkspaceHookConfig {
@@ -1373,4 +1368,33 @@ pub async fn dispatch<F: Future<Output = Result<()>>>(
     }
     review::applied(state, &reply, settings, login, valid()).await?;
     Ok(reply)
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_hook_intent_is_native_only_for_enable() -> serde_json::Result<()> {
+    use serde_json::json;
+    for enabled in [false, true] {
+        let command = C::UpsertUserHook {
+            spec: serde_json::from_value(json!({
+                "hook_id":"local","scope":{"kind":"workspace","workspace_scope_id":format!("git-{}","a".repeat(64))},
+                "event":"pre_tool_use","tool_matcher_glob":"*","command":"/usr/bin/true",
+                "on_failure":"fail_closed","enabled":enabled
+            }))?,
+            host_approval_receipt_id: None,
+        };
+        assert_eq!(crate::bridge::renderer_command(&command).is_err(), enabled);
+        assert_eq!(review::handles(&command), enabled);
+        let frame = ClientFrame::Command {
+            request_id: uuid::Uuid::now_v7().to_string().into(),
+            command,
+        };
+        let mut body = json!({"frame":frame});
+        let native = |v| intent("hex_native_command", &InvokeBody::Json(v)).is_ok();
+        assert_eq!(native(body.clone()), enabled);
+        body["frame"]["command"]["host_approval_receipt_id"] =
+            json!(uuid::Uuid::now_v7().to_string());
+        assert!(!native(body));
+    }
+    Ok(())
 }

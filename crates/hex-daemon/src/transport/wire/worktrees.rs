@@ -72,7 +72,7 @@ impl Tree {
             kind,
             display_label: branch_name.clone(),
             branch_name,
-            head_oid: Some(head),
+            head_oid: head,
             destructive_git_blocked: active_turn_count > 0 || lifecycle != Life::Active,
             active_turn_count,
             lifecycle,
@@ -214,6 +214,10 @@ impl Kernel {
                 }
                 let owner = self.owner(s, None, Some(scope.clone()))?;
                 let root = self.remember_tree(&git, &owner, &self.directory(&scope)?, None)?;
+                let head = git.inspect(&root.checkout)?.0.ok_or(Error::Public(
+                    ErrorCode::ValidationFailed,
+                    "Create the first commit before adding a worktree.",
+                ))?;
                 // The private .hexagon state directory cannot be picked.
                 // Place selectable checkouts beside it, never beneath it.
                 let base = git.managed_base()?;
@@ -226,7 +230,6 @@ impl Kernel {
                         .lock()
                         .map_err(|_| Error::Stopped)?;
                     if let Some(pool) = pools.get_mut(&scope) {
-                        let head = git.inspect(&root.checkout)?.0;
                         match pool.lease(&p2::connect(&self.store)?, &branch_name, &head) {
                             Ok(lease) => Some(pool.path(&lease)?.to_owned()),
                             Err(Error::Exhausted) => None,

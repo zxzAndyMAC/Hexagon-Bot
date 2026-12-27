@@ -78,12 +78,24 @@ fn queue_orphan_fallback(k: &Kernel, items: &[SessionDraftAttachment]) {
         Ok(())
     });
 }
+pub(super) fn attachment_error(error: Error) -> Error {
+    match error {
+        Error::Denied | Error::Stale => Error::Public(
+            ErrorCode::ValidationFailed,
+            "Attachment unavailable. Please attach it again.",
+        ),
+        other => other,
+    }
+}
+
 fn revision(
     db: &Connection,
     sid: &SessionId,
     base: Option<SafeU64>,
 ) -> Result<(SafeU64, Option<A>)> {
-    let row = db.query_row("SELECT revision,text,stashed_text,writer_window_id,updated_at_ms FROM session_drafts WHERE session_id=?",[sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()?.unwrap_or_default();
+    let Some(row) = db.query_row("SELECT revision,text,stashed_text,writer_window_id,updated_at_ms FROM session_drafts WHERE session_id=?",[sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()? else {
+        return Ok((SafeU64::ZERO, None));
+    };
     let server_revision = safe(row.0 as u64)?;
     let conflict = if base.is_some_and(|r| r != server_revision) {
         Some(A::SessionDraftConflict {
@@ -149,13 +161,17 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     }
     // Non-destructive pre-check across ALL tokens before consuming any.
     for token in &tokens {
-        let _ = k.assets.peek_attachment_kind(owner, &session_id, token)?;
+        let _ = k
+            .assets
+            .peek_attachment_kind(owner, &session_id, token)
+            .map_err(attachment_error)?;
     }
     let mut added = Vec::with_capacity(tokens.len());
     for token in tokens {
         match k
             .assets
             .consume_for_delivery(owner, &session_id, &token)
+            .map_err(attachment_error)
             .and_then(|(att, _)| AssetStore::into_draft_attachment(att))
         {
             Ok(draft_att) => added.push(draft_att),
@@ -262,10 +278,20 @@ pub(super) fn retire_draft(
             queue_gc(db, &old, now_ms as i64)?;
         }
     }
-    db.execute(
-        "DELETE FROM session_drafts WHERE session_id=?",
-        [sid.as_str()],
-    )?;
+    // Permanent deletion removes the session first and must leave no draft or log.
+    if SessionSummary::find(db, sid)?.is_none() {
+        db.execute("DELETE FROM session_drafts WHERE session_id=?", [sid.as_str()])?;
+    } else if let Some(rev) = db.query_row(
+        "UPDATE session_drafts SET text='',stashed_text=NULL,attachments_json='[]',
+         updated_at_ms=?1,revision=revision+1,writer_window_id='' WHERE session_id=?2 RETURNING revision",
+        params![now_ms as i64, sid.as_str()], |r|r.get::<_,i64>(0)).optional()? {
+        let revision = safe(rev as u64)?;
+        let updated_at_ms = safe(now_ms)?;
+        streams::emit(db, &StreamTopic::SessionTimeline{session_id:sid.clone()}, |seq|
+            StreamPayload::SessionDelta{delta:StreamDeltaEvent::SessionDraftUpdated{
+                session_id:sid.clone(),seq,revision,writer_window_id:String::new(),updated_at_ms,cleared:true
+            }})?;
+    }
     Ok(())
 }
 fn referenced_in_db(db: &Connection, hash: &str) -> Result<bool> {

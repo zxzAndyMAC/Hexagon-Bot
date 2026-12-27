@@ -62,18 +62,23 @@ use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
 use serde_json::json;
 
+pub(super) fn status_probe(cmd: &str) -> bool {
+    let args: Vec<_> = cmd.split_ascii_whitespace().collect();
+    matches!(
+        args.as_slice(),
+        ["git" | "/usr/bin/git", "status", "--short" | "-s"]
+            | ["git" | "/usr/bin/git", "-C", _, "status", "--short" | "-s"]
+    ) && cmd
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ./_-".contains(&b))
+}
+
 pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Result<Option<Policy>> {
     if binding.protocol == NativeProtocol::GeminiAcp {
-        let mode =
-            if binding.workspace_bound && binding.mode() == SessionPermissionMode::ReadOnlyPlan {
-                "plan"
-            } else {
-                "default"
-            };
         command.args([
             "--experimental-acp",
             "--approval-mode",
-            mode,
+            "default",
             "--extensions",
             "none",
         ]);
@@ -228,19 +233,16 @@ impl<H: NativeHost> Run<'_, H> {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_model","params":{"sessionId":self.id,"modelId":model}})).await?;
             self.check_setting(id).await?;
         }
-        let (mode, require_explicit_current) = if !self.binding().workspace_bound {
-            ("default", true)
+        // Only Agy has a separate bound plan handshake. The host enforces every write.
+        let mode = if self.binding().workspace_bound
+            && self.binding().protocol == NativeProtocol::AgyAcp
+            && self.binding().mode() == SessionPermissionMode::ReadOnlyPlan
+        {
+            "plan"
         } else {
-            (
-                match self.binding().mode() {
-                    SessionPermissionMode::ReadOnlyPlan => "plan",
-                    SessionPermissionMode::ControlledApproval => "default",
-                    SessionPermissionMode::WorkspaceAuto => "accept-edits",
-                    SessionPermissionMode::FullAutonomy => "auto",
-                },
-                false,
-            )
+            "default"
         };
+        let require_explicit_current = !self.binding().workspace_bound;
         let needs_switch = if require_explicit_current {
             r["modes"]["currentModeId"]
                 .as_str()
@@ -256,6 +258,8 @@ impl<H: NativeHost> Run<'_, H> {
             let id = wire.steer.reserve_id()?;
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode","params":{"sessionId":self.id,"modeId":mode}})).await?;
             self.check_setting(id).await?;
+        } else if needs_switch && r["modes"]["currentModeId"].is_string() {
+            return Err(Denied);
         }
         Ok(PersistentAcp {
             wire,
@@ -323,6 +327,13 @@ impl<H: NativeHost> Run<'_, H> {
         let floor = match call["kind"].as_str() {
             Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
             Some("edit" | "move") => ToolRiskClass::WorkspaceWrite,
+            Some("execute")
+                if ["command", "cmd", "CommandLine"]
+                    .iter()
+                    .any(|k| call["rawInput"][*k].as_str().is_some_and(status_probe)) =>
+            {
+                ToolRiskClass::ReadOnlyProbe
+            }
             Some("execute") => ToolRiskClass::CommandExec,
             Some("delete") => ToolRiskClass::DestructiveMutation,
             _ => ToolRiskClass::ExternalSideEffect,

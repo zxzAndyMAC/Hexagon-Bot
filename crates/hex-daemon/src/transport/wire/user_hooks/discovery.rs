@@ -41,6 +41,11 @@ pub(in crate::transport::wire) fn snapshot(
         }));
         let spec: Spec = serde_json::from_value(hook).map_err(|_| Error::Invalid)?;
         valid(spec.scope == scope && !ids.contains(&spec.hook_id))?;
+        // Untrusted repository entries must not impersonate editable local hooks.
+        require(
+            !db.prepare("SELECT 1 FROM user_hooks WHERE hook_id=? AND scope!='workspace'")?
+                .exists([&spec.hook_id])?,
+        )?;
         validate(&spec)?;
         ids.push(spec.hook_id.clone());
         specs.push(spec);
@@ -75,7 +80,13 @@ pub(in crate::transport::wire) fn query(k: &Kernel, s: &Session, q: Q) -> Result
     let Q::ListUserHooks { workspace_scope_id } = q else {
         return Err(Error::Invalid);
     };
+    let owner = k.owner(s, None, workspace_scope_id.clone())?;
     k.store.db.call(move|db|{
+        let source=if let Some(id)=&workspace_scope_id {
+            let generation=workspace::generation(db,id)?;
+            require(owner.generation.as_ref()==Some(&generation))?;
+            format!("workspace_ui:{generation}")
+        }else{"user_global".to_owned()};
         let mut remaining = MAX_FRAME - 1024;
         let mut hooks=vec![];
         let mut workspace_approvals=vec![];
@@ -100,9 +111,9 @@ pub(in crate::transport::wire) fn query(k: &Kernel, s: &Session, q: Q) -> Result
                 }
             }
         }
-        if workspace_scope_id.is_none(){
-            let mut stmt=db.prepare("SELECT spec_json FROM user_hooks WHERE workspace_scope_id IS NULL ORDER BY enabled DESC,updated_at_ms DESC,hook_id")?;
-            for r in stmt.query_map([],|r|r.get::<_,String>(0))? {
+        {
+            let mut stmt=db.prepare("SELECT spec_json FROM user_hooks WHERE workspace_scope_id IS ? AND scope=? ORDER BY enabled DESC,updated_at_ms DESC,hook_id")?;
+            for r in stmt.query_map(params![workspace_scope_id.as_ref().map(WorkspaceScopeId::as_str),source],|r|r.get::<_,String>(0))? {
                 let spec:Spec=decode(r?)?;
                 let Some(left)=remaining.checked_sub(json(&spec)?.len()+1) else{continue};
                 remaining=left;

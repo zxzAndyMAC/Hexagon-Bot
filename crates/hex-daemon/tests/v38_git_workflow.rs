@@ -1738,6 +1738,9 @@ fn red_team_working_diff_redaction_and_staged_commit_dual_guard() -> Test {
     )?;
     fs::write(fx.repo.join(".env"), "PLAIN_CONFIG=1\n")?;
     git_cmd(&fx.repo, &["add", "-f", ".env"])?;
+    let head = git_cmd(&fx.repo, &["rev-parse", "HEAD"])?;
+    let staged = git_cmd(&fx.repo, &["ls-files", "--stage", "--", ".env"])?;
+    assert!(!staged.is_empty());
     let env_err = command_err(
         &mut c,
         C::CreateGitCommit {
@@ -1748,7 +1751,18 @@ fn red_team_working_diff_redaction_and_staged_commit_dual_guard() -> Test {
             hook_approval_receipt_id: None,
         },
     )?;
-    assert_eq!(env_err.code, ErrorCode::Unauthorized);
+    assert_eq!(env_err.code, ErrorCode::SecretRedactionBlocked);
+    assert!(
+        env_err
+            .message
+            .contains("1 staged file(s) blocked by PrivacyShield")
+    );
+    assert!(!env_err.message.contains(".env"));
+    assert_eq!(git_cmd(&fx.repo, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(
+        git_cmd(&fx.repo, &["ls-files", "--stage", "--", ".env"])?,
+        staged
+    );
     Ok(())
 }
 

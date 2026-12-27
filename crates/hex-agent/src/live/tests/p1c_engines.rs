@@ -230,7 +230,7 @@ case "$init_line" in *'"fs"'*|*'"terminal":true}'*"fs"*) exit 63 ;; esac
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
 IFS= read -r open_line || exit 64
 case "$open_line" in *'"method":"session/new"'*) ;; *) exit 65 ;; esac
-printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc-session-1","modes":{"currentModeId":"default","availableModes":[{"id":"plan"},{"id":"default"},{"id":"accept-edits"},{"id":"auto"}]}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"oc-session-1","modes":{"currentModeId":"plan","availableModes":[{"id":"plan"},{"id":"default"},{"id":"accept-edits"},{"id":"auto"}]}}}'
 while IFS= read -r line; do
     case "$line" in
         *'"method":"session/set_mode"'*)
@@ -265,7 +265,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
         (
             Permission::ReadOnlyPlan,
             ReviewOutcome::Approve,
-            "plan",
+            "default",
             false,
         ),
         (
@@ -283,13 +283,13 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
         (
             Permission::WorkspaceAuto,
             ReviewOutcome::Approve,
-            "accept-edits",
+            "default",
             true,
         ),
         (
             Permission::FullAutonomy,
             ReviewOutcome::Approve,
-            "auto",
+            "default",
             true,
         ),
     ];
@@ -333,7 +333,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
         if mode == Permission::ReadOnlyPlan {
             assert_eq!(broker.reviews.load(Ordering::Acquire), 0);
             let log = fs::read_to_string(broker.binding.root.join("set_modes.log"))?;
-            assert!(log.contains("\"modeId\":\"plan\""));
+            assert!(log.contains("\"modeId\":\"default\""));
         } else if mode == Permission::ControlledApproval && outcome == ReviewOutcome::Deny {
             assert_eq!(broker.reviews.load(Ordering::Acquire), 1);
             assert!(reply.text.contains("rejected"));
@@ -341,7 +341,7 @@ async fn opencode_acp_zero_port_four_modes_and_approval_routing() -> Check {
             assert_eq!(reply.text, "opencode-ok");
             assert_eq!(broker.reviews.load(Ordering::Acquire), 1);
         }
-        if expected_mode_id != "default" {
+        {
             let log = fs::read_to_string(broker.binding.root.join("set_modes.log"))?;
             assert!(log.contains(&format!("\"modeId\":\"{expected_mode_id}\"")));
         }

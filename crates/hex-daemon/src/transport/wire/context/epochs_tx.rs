@@ -191,6 +191,17 @@ pub(super) fn commit_epoch_rotation_tx(
         && matches!(s.target, SessionTarget::GroupChat { .. })
     {
         let mut room = speculative::room_digest(db, &s, inp.focus_hint)?;
+        let mut source = CapsuleGenerationSource::OfflineDeterministic;
+        if let Some((_, _, semantic)) = inp.capsules.iter().find(|(_, src, d)| {
+            *src == CapsuleGenerationSource::SemanticAi
+                && !d.goal.trim().is_empty()
+                && speculative::inspect_capsule_digest(d).is_ok()
+        }) {
+            let latest = room.goal;
+            room = semantic.clone();
+            room.goal = latest;
+            source = CapsuleGenerationSource::SemanticAi;
+        }
         for (_, _, digest) in inp.capsules {
             for (out, items) in [
                 (
@@ -212,13 +223,7 @@ pub(super) fn commit_epoch_rotation_tx(
         shared = inp
             .targets
             .iter()
-            .map(|b| {
-                (
-                    b.clone(),
-                    CapsuleGenerationSource::OfflineDeterministic,
-                    room.clone(),
-                )
-            })
+            .map(|b| (b.clone(), source, room.clone()))
             .collect::<Vec<_>>();
         &shared[..]
     } else {

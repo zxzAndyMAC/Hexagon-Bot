@@ -16,6 +16,19 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_millis(4_000);
 pub const MAX_STREAM_BYTES: usize = 16 * 1024;
 pub const AGY_TIMEOUT: Duration = Duration::from_millis(8_000);
 pub const CACHE_TTL: Duration = Duration::from_secs(25);
+#[cfg(debug_assertions)]
+pub(crate) static HASH_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(debug_assertions)]
+pub(crate) static TIMER_WAKES: AtomicU64 = AtomicU64::new(0);
+/// Process-wide diagnostic counters for isolated idle measurements.
+#[cfg(debug_assertions)]
+pub fn probe_activity() -> (u64, u64) {
+    (
+        TIMER_WAKES.load(Ordering::Relaxed),
+        HASH_READS.load(Ordering::Relaxed),
+    )
+}
+
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static TAKES: AtomicU64 = AtomicU64::new(0);
 static LONGEST_NS: AtomicU64 = AtomicU64::new(0);
@@ -114,8 +127,24 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
+type Wake = std::sync::mpsc::SyncSender<()>;
+static WORKERS: Mutex<Vec<std::sync::Weak<Wake>>> = Mutex::new(Vec::new());
+pub(crate) fn watch(worker: &Arc<Wake>) -> Result<()> {
+    let mut workers = WORKERS.lock().map_err(|_| Error::Stopped)?;
+    workers.retain(|w| w.strong_count() > 0);
+    workers.push(Arc::downgrade(worker));
+    Ok(())
+}
+pub(crate) fn notify_workers() {
+    if let Ok(workers) = WORKERS.lock() {
+        for w in workers.iter().filter_map(std::sync::Weak::upgrade) {
+            let _ = w.try_send(());
+        }
+    }
+}
 pub fn invalidate_cache() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
+    notify_workers();
 }
 pub fn cache_epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
@@ -473,7 +502,7 @@ pub(crate) fn refresh(
         o.record(ProbeEvent::Finished(generation, Instant::now(), r.observed));
         r
     });
-    if ep != cache_epoch() || stop.load(Ordering::Acquire) || agent.verify_content().is_err() {
+    if ep != cache_epoch() || stop.load(Ordering::Acquire) || !agent.current_identity() {
         return unknown();
     }
     report.clone()

@@ -6,7 +6,7 @@ use rusqlite::OptionalExtension;
 const TOOL: &str = "ResolveToolApproval";
 const MODE: &str = "SetSessionPermissionMode";
 const SETTINGS: &str = "UpdateAppSettings";
-const GLOBAL_HOOK: &str = "UpsertUserHook";
+const USER_HOOK: &str = "UpsertUserHook";
 const PIN_HOOK: &str = "ApproveWorkspaceHookConfig";
 const FORCE_TASK: &str = "ForceCloseGroupTask";
 const MCP: &str = "AddMcpServer";
@@ -145,9 +145,23 @@ fn authority(
             )?;
             (None, resource)
         }
-        GLOBAL_HOOK => {
-            check(expected == "global" && !target.trim().is_empty())?;
-            (None, resource)
+        USER_HOOK => {
+            check(!target.trim().is_empty())?;
+            if expected == "global" {
+                (None, resource)
+            } else {
+                let prior = db
+                    .query_row(
+                        "SELECT spec_json,updated_at_ms FROM user_hooks WHERE hook_id=?",
+                        [target],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                    )
+                    .optional()?;
+                (
+                    Some(WorkspaceScopeId::new(expected)),
+                    digest(&(resource, prior))?,
+                )
+            }
         }
         PIN_HOOK => {
             let scope = WorkspaceScopeId::new(target);
@@ -516,13 +530,19 @@ impl Grant {
                 host_approval_receipt_id: None,
             } => {
                 check(
-                    a.kind == GLOBAL_HOOK
+                    a.kind == USER_HOOK
                         && a.target == spec.hook_id
-                        && spec.scope == UserHookScope::UserGlobal
+                        && match &spec.scope {
+                            UserHookScope::UserGlobal => a.expected == "global",
+                            UserHookScope::Workspace { workspace_scope_id } => {
+                                a.expected == workspace_scope_id.as_str()
+                                    && a.scope.generation.is_some()
+                            }
+                        }
                         && spec.enabled
                         && a.resource == digest(spec)?,
                 )?;
-                digest(&(GLOBAL_HOOK, c))?
+                digest(&(USER_HOOK, c))?
             }
             C::ApproveWorkspaceHookConfig {
                 workspace_scope_id,

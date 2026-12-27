@@ -183,7 +183,16 @@ fn draft_resend_token_registers_claims_once_and_renews_idempotently() -> Test {
         .claim(7, &cmd)
         .err()
         .ok_or("expected replay claim rejection")?;
-    assert_eq!(replay_err.code, ErrorCode::Unauthorized);
+    assert_eq!(replay_err.code, ErrorCode::ValidationFailed);
+    assert!(
+        !replay_err
+            .message
+            .contains("Untrusted daemon endpoint or proof")
+    );
+    assert_eq!(
+        replay_err.message,
+        "Attachment unavailable. Please attach it again."
+    );
 
     // Re-registering an already-used token is rejected (anti-replay).
     let rereg_err = book
@@ -196,7 +205,16 @@ fn draft_resend_token_registers_claims_once_and_renews_idempotently() -> Test {
         )
         .err()
         .ok_or("expected used-token re-registration rejection")?;
-    assert_eq!(rereg_err.code, ErrorCode::Unauthorized);
+    assert_eq!(rereg_err.code, ErrorCode::ValidationFailed);
+    assert!(
+        !rereg_err
+            .message
+            .contains("Untrusted daemon endpoint or proof")
+    );
+    assert_eq!(
+        rereg_err.message,
+        "Attachment unavailable. Please attach it again."
+    );
     Ok(())
 }
 
@@ -296,7 +314,16 @@ async fn get_session_draft_roundtrip_registers_token_for_single_use_send() -> Te
         .await
         .err()
         .ok_or("expected replay SendMessage failure")?;
-    assert_eq!(replay_err.code, ErrorCode::Unauthorized);
+    assert_eq!(replay_err.code, ErrorCode::ValidationFailed);
+    assert!(
+        !replay_err
+            .message
+            .contains("Untrusted daemon endpoint or proof")
+    );
+    assert_eq!(
+        replay_err.message,
+        "Attachment unavailable. Please attach it again."
+    );
     Ok(())
 }
 

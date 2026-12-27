@@ -153,8 +153,12 @@ fn extract_direct_effect_key(request: &Value) -> Option<String> {
 }
 
 impl tools::ToolExecCtx<'_> {
-    pub(in crate::transport::wire::turns::live) fn private_shell(&self, cmd: &str) -> bool {
-        approval_parse::recheck_direct_command(cmd, None, self.root).is_ok()
+    pub(in crate::transport::wire::turns::live) fn private_shell(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+    ) -> bool {
+        approval_parse::recheck_direct_command(cmd, cwd, self.root).is_ok()
     }
 }
 
@@ -209,7 +213,43 @@ impl NativeRun {
         }
     }
 
-    pub(super) fn post_hook(
+    pub(super) fn post_hook(&self, effect: Option<&EffectCalls>, failed: bool) -> Result<()> {
+        let Some(effect) = effect else { return Ok(()) };
+        // Claude reports only tool_result. Codex may complete several approvals with one item.
+        if matches!(
+            self.binding.protocol,
+            NativeProtocol::ClaudeStream | NativeProtocol::CodexAppServer
+        ) {
+            let mut queue = self.in_flight_receipts.lock().map_err(|_| Error::Stopped)?;
+            let mut receipts = Vec::new();
+            for id in effect.calls.keys() {
+                if let Some(i) = queue.iter().position(|(_, r)| &r.call_id == id)
+                    && let Some((_, mut receipt)) = queue.remove(i)
+                {
+                    if failed {
+                        receipt.status = ToolExecutionStatus::Failed;
+                        receipt.summary = "Native tool failed".into();
+                    } else {
+                        receipt.digest = Some("settled".into());
+                    }
+                    receipts.push(receipt);
+                }
+            }
+            drop(queue);
+            if !receipts.is_empty() {
+                let turn = self.lane.active.turn_id.clone();
+                self.rt.store.db.write(move |db| {
+                    Active::get(db, &turn)?.publish_tools_batch(db, receipts, None)
+                })?;
+                self.rt.changes.notify();
+            }
+        }
+        for hook in effect.calls.values().flatten() {
+            self.run_post_hook(Some(hook), failed)?;
+        }
+        Ok(())
+    }
+    fn run_post_hook(
         &self,
         hook: Option<&crate::hooks::HookEvalRequest>,
         failed: bool,
@@ -293,7 +333,7 @@ impl NativeRun {
             return Ok(None);
         };
         let mut authority = NativeAuthority::Policy;
-        let expires = self
+        let mut expires = self
             .binding
             .expires
             .min(Instant::now() + Duration::from_secs(300));
@@ -309,6 +349,7 @@ impl NativeRun {
                 let b = before.as_deref().unwrap_or("new");
                 let sha = w3_work::files::sha(text);
                 let t = format!("{path} {b} → {sha} [{call_id}/{}]", self.binding.generation);
+                require(!tools::is_protected_workspace_metadata_path(path))?;
                 let bucket = before.is_none().then_some(
                     tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
                 );
@@ -321,7 +362,12 @@ impl NativeRun {
                     bucket,
                 ))
             }
-            Operation::DirectWrite(_, summary, destructive) => {
+            Operation::DirectWrite(paths, summary, destructive) => {
+                require(
+                    !paths
+                        .iter()
+                        .any(|p| tools::is_protected_workspace_metadata_path(p)),
+                )?;
                 require(eff != Mode::ReadOnlyPlan)?;
                 let t = clip(&format!(
                     "{summary} [{call_id}/{}]",
@@ -449,6 +495,7 @@ impl NativeRun {
                         NativeAuthority::Human
                     };
                 } else {
+                    let wait = self.channel.pause_for_human()?;
                     let (id, rx) = self.approvals.register_with_bucket(&self.rt, req, bucket)?;
                     let res = std::future::poll_fn(move |cx| {
                         use std::task::Poll;
@@ -471,7 +518,12 @@ impl NativeRun {
                         }
                     })
                     .await;
-                    self.approvals.remove(&id);
+                    drop(wait);
+                    self.approvals.remove(&id)?;
+                    expires = self
+                        .binding
+                        .expires
+                        .min(Instant::now() + Duration::from_secs(300));
                     let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
                         return Ok(None);
                     };
@@ -527,12 +579,16 @@ impl NativeRun {
     fn await_result(
         &self,
         key: Option<String>,
+        call_id: String,
         hook: Option<crate::hooks::HookEvalRequest>,
     ) -> Result<()> {
-        if let (Some(key), Some(hook)) = (key, hook) {
+        if let Some(key) = key {
             let mut pending = self.post_hooks.lock().map_err(|_| Error::Stopped)?;
-            require(!pending.contains_key(&key))?;
-            pending.insert(key, Some(hook));
+            let effect = pending
+                .entry(key)
+                .or_default()
+                .get_or_insert_with(EffectCalls::default);
+            require(effect.calls.insert(call_id, hook).is_none())?;
         }
         Ok(())
     }
@@ -556,14 +612,14 @@ impl NativeRun {
                 crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
             });
             require(ade_verified)?;
-            return self.await_result(app.result_key, app.hook);
+            return self.await_result(app.result_key, app.call.digest.to_hex(), app.hook);
         }
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         let managed = matches!(app.operation, Operation::Write(..));
         if let Operation::Read(paths) = &app.operation {
             approval_parse::recheck_read_paths(paths, root)?;
         } else {
-            self.installation.verify_content()?;
+            self.installation.recheck()?;
             let scm = matches!(
                 app.operation,
                 Operation::Write(..) | Operation::DirectWrite(..)
@@ -627,7 +683,7 @@ impl NativeRun {
                 }
             });
             if started.load(Ordering::Acquire) {
-                self.post_hook(app.hook.as_ref(), result.is_err())?;
+                self.run_post_hook(app.hook.as_ref(), result.is_err())?;
             }
             result?;
             if is_direct_async {
@@ -640,7 +696,7 @@ impl NativeRun {
             }
         }
         if !managed {
-            self.await_result(app.result_key, app.hook)?;
+            self.await_result(app.result_key, app.call.digest.to_hex(), app.hook)?;
         }
         self.negotiated(true).map_err(|_| Error::Stale)
     }

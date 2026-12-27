@@ -72,19 +72,33 @@ pub(crate) fn compile(s: &Spec) -> Result<UserToolHookSpec> {
     Ok(spec)
 }
 
-type Scopes = HashMap<Option<WorkspaceScopeId>, Arc<HookIndex>>;
+type Scopes = HashMap<(Option<WorkspaceScopeId>, Option<String>), Arc<HookIndex>>;
 static INDEXES: RwLock<std::collections::BTreeMap<PathBuf, Scopes>> =
     RwLock::new(std::collections::BTreeMap::new());
 
 pub(crate) fn load(db: &Connection) -> Result<Scopes> {
     let mut grouped: HashMap<_, Vec<_>> = HashMap::new();
     let mut stmt =
-        db.prepare("SELECT spec_json FROM user_hooks WHERE enabled=1 ORDER BY hook_id")?;
-    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
-        let s: Spec = serde_json::from_str(&row?).map_err(|_| Error::Invalid)?;
+        db.prepare("SELECT scope,spec_json FROM user_hooks WHERE enabled=1 ORDER BY hook_id")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (source, body) = row?;
+        let s: Spec = serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
         let key = match &s.scope {
-            Scope::UserGlobal => None,
-            Scope::Workspace { workspace_scope_id } => Some(workspace_scope_id.clone()),
+            Scope::UserGlobal if source == "user_global" => (None, None),
+            Scope::Workspace { workspace_scope_id } => {
+                let gen_id = if source == "workspace" {
+                    None
+                } else {
+                    Some(
+                        source
+                            .strip_prefix("workspace_ui:")
+                            .ok_or(Error::Denied)?
+                            .to_owned(),
+                    )
+                };
+                (Some(workspace_scope_id.clone()), gen_id)
+            }
+            _ => return Err(Error::Denied),
         };
         grouped.entry(key).or_default().push(compile(&s)?);
     }
@@ -118,28 +132,31 @@ pub(super) fn indexes(store: &Store, req: &HookEvalRequest) -> Result<Vec<Arc<Ho
     // Read on the same actor that publishes committed replacements, so a new
     // approval can never validate a previous snapshot's commands.
     store.actor().call(move |db| {
-        let (global, local) = {
-            let all = INDEXES.read().map_err(|_| Error::Stopped)?;
-            let Some(index) = all.get(&store_path) else {
-                return Ok(vec![]);
-            };
-            (
-                index.get(&None).cloned(),
-                scope.as_ref().and_then(|_| index.get(&scope).cloned()),
-            )
+        let all = INDEXES.read().map_err(|_| Error::Stopped)?;
+        let Some(index) = all.get(&store_path) else {
+            return Ok(vec![]);
         };
-        if local.is_some() {
-            let id = scope.ok_or(Error::Denied)?;
+        let mut selected: Vec<_> = index.get(&(None, None)).cloned().into_iter().collect();
+        let Some(id) = scope else { return Ok(selected) };
+        let generation = workspace::generation(db, &id)?;
+        let pinned = index.get(&(Some(id.clone()), None)).cloned();
+        let manual = index
+            .get(&(Some(id.clone()), Some(generation.clone())))
+            .cloned();
+        drop(all);
+        if pinned.is_some() || manual.is_some() {
             let path = root.ok_or(Error::Denied)?;
-            let generation = workspace::generation(db, &id)?;
             if !workspace::selected(db, &id, &generation, &workspace::fingerprint(&path)?)? {
                 return Err(Error::Denied);
             }
-            if !trusted(db, &id, read(&path).ok().map(|(pin, _)| pin).as_ref())? {
+            if pinned.is_some() && !trusted(db, &id, read(&path).ok().map(|(pin, _)| pin).as_ref())?
+            {
                 return Err(Error::Denied);
             }
+            selected.extend(pinned);
+            selected.extend(manual);
         }
-        Ok(global.into_iter().chain(local).collect())
+        Ok(selected)
     })
 }
 

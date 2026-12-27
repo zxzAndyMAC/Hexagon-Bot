@@ -27,12 +27,7 @@ pub(super) fn configure(command: &mut Command, selection: &[String]) {
 fn approval(binding: &NativeBinding) -> Value {
     match binding.mode() {
         Mode::ReadOnlyPlan if !binding.workspace_bound => json!("never"),
-        Mode::ReadOnlyPlan | Mode::ControlledApproval => json!("untrusted"),
-        Mode::WorkspaceAuto => json!("on-request"),
-        Mode::FullAutonomy => json!({"granular":{
-            "sandbox_approval":true, "rules":true, "skill_approval":true,
-            "request_permissions":true, "mcp_elicitations":true
-        }}),
+        _ => json!("untrusted"),
     }
 }
 
@@ -70,6 +65,11 @@ fn is_readonly_command_actions(params: &Value, item: &Value) -> bool {
     let sub = !params["approvalId"].is_null() && params["approvalId"].as_str() != Some("");
     let pc = params["command"].as_str().filter(|s| !s.is_empty());
     let ic = item["command"].as_str().filter(|s| !s.is_empty());
+    if pc.or(ic).is_some_and(super::gemini::status_probe)
+        && (pc.is_none() || ic.is_none() || pc == ic)
+    {
+        return true;
+    }
     if sub && pa.is_null() && pc.is_some() && pc != ic {
         return false;
     }
@@ -94,13 +94,12 @@ impl<H: NativeHost> Run<'_, H> {
             && let Some(key) = p["item"]["id"].as_str()
         {
             let status = p["item"]["status"].as_str();
-            if self.in_flight_direct_effects.remove(key)
-                && !matches!(status, Some("failed" | "cancelled" | "declined"))
+            let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
+            if self.in_flight_direct_effects.remove(key) && status == Some("completed") && exit == 0
             {
                 self.host().on_direct_effect_settled(key);
             }
             if matches!(status, Some("completed" | "failed")) {
-                let exit = p["item"]["exitCode"].as_i64().unwrap_or(0);
                 self.host()
                     .on_tool_result(key, status == Some("failed") || exit != 0)?;
             }
