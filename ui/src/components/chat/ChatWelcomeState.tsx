@@ -24,6 +24,15 @@ export function ChatWelcomeState({
       <p className="mt-1.5 max-w-[440px] text-[13px] leading-relaxed text-ink-2">
         {t('chat.greetingSubtitle')}
       </p>
+      {!workspaceBound && (
+        <p
+          role="note"
+          data-slot="unbound-isolation-notice"
+          className="mt-3 max-w-[480px] rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[11.5px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+        >
+          {t('chat.unboundIsolationNotice')}
+        </p>
+      )}
       <div
         className="mt-6 flex flex-wrap justify-center gap-2"
         data-slot="starter-chips"

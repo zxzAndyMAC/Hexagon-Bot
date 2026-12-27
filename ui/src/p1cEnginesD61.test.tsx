@@ -40,7 +40,11 @@ import {
 import { ConnectionStatusBanner } from './components/shell/ConnectionStatusBanner'
 import { EnginesCatalogTab } from './components/engines/EnginesCatalogTab'
 import { EngineGuideDialog } from './components/engines/EngineGuideDialog'
-import { isBackendDispatchReady, readinessBadgeMeta } from './components/engines/enginesHelpers'
+import {
+  engineComplianceNotice,
+  isBackendDispatchReady,
+  readinessBadgeMeta,
+} from './components/engines/enginesHelpers'
 import { Tier0CliManifestSection } from './components/engines/Tier0CliManifestSection'
 import { ChatHeader } from './components/chat/ChatHeader'
 import { ChatMessageItem } from './components/chat/ChatMessageItem'
@@ -740,6 +744,97 @@ describe('P1-6A Honest execution_readiness projection (OpenCode Ready, Devin Uns
     expect(demoSamples.find((b) => b.backend_id === 'devin-acp')?.execution_readiness?.kind).toBe(
       'unsupported_upstream',
     )
+  })
+
+  it('V42-C7: renders centralized Gemini CLI (2026-06-18 Antigravity migration) and OpenCode (Google AI Ultra unpaid terms) compliance notices in both EnginesCatalogTab and EngineGuideDialog', async () => {
+    const geminiCli = makeBackend({
+      backend_id: 'gemini-cli',
+      display_name: 'Gemini CLI',
+      brand_key: 'gemini',
+      kind: 'acp',
+      execution_readiness: { kind: 'auth_required', login_hint: 'Configure Gemini API Key or Vertex AI.' },
+    })
+    const openCode = makeBackend({
+      backend_id: 'opencode-acp',
+      display_name: 'OpenCode',
+      brand_key: 'opencode',
+      kind: 'acp',
+      execution_readiness: { kind: 'ready' },
+    })
+    const agyEngine = makeBackend({
+      backend_id: 'agy',
+      display_name: 'Antigravity',
+      brand_key: 'antigravity',
+      kind: 'acp',
+      execution_readiness: { kind: 'ready' },
+    })
+    const geminiDirectApi = makeBackend({
+      backend_id: 'gemini-api',
+      display_name: 'Gemini API',
+      brand_key: 'gemini',
+      kind: 'direct_llm',
+      execution_readiness: { kind: 'ready' },
+    })
+
+    // Centralized helper maps ONLY native Gemini CLI & OpenCode (never Agy or Direct LLM API)
+    expect(engineComplianceNotice(geminiCli)?.id).toBe('gemini_cli_migration')
+    expect(engineComplianceNotice(openCode)?.id).toBe('opencode_google_unpaid_terms')
+    expect(engineComplianceNotice(agyEngine)).toBeNull()
+    expect(engineComplianceNotice(geminiDirectApi)).toBeNull()
+
+    // 1. EnginesCatalogTab cards
+    const catalogEl = await mountNode(
+      <EnginesCatalogTab
+        filteredBackends={[geminiCli, openCode, agyEngine, geminiDirectApi]}
+        onOpenGuide={vi.fn()}
+      />,
+    )
+
+    const geminiCardNotice = catalogEl.querySelector<HTMLElement>(
+      '[data-backend-card="gemini-cli"] [data-engine-compliance-notice="gemini_cli_migration"]',
+    )!
+    expect(geminiCardNotice).not.toBeNull()
+    expect(geminiCardNotice.textContent).toContain('2026-06-18')
+    expect(geminiCardNotice.textContent).toContain('Antigravity (agy)')
+    expect(geminiCardNotice.textContent).toContain('Gemini API Key')
+    expect(geminiCardNotice.textContent).toContain('Vertex AI')
+
+    const openCodeCardNotice = catalogEl.querySelector<HTMLElement>(
+      '[data-backend-card="opencode-acp"] [data-engine-compliance-notice="opencode_google_unpaid_terms"]',
+    )!
+    expect(openCodeCardNotice).not.toBeNull()
+    expect(openCodeCardNotice.textContent).toContain('Google AI Ultra')
+    expect(openCodeCardNotice.textContent).toContain('Google Unpaid Services')
+    expect(openCodeCardNotice.textContent).toContain('API Key')
+
+    expect(
+      catalogEl.querySelector('[data-backend-card="agy"] [data-engine-compliance-notice]'),
+    ).toBeNull()
+    expect(
+      catalogEl.querySelector('[data-backend-card="gemini-api"] [data-engine-compliance-notice]'),
+    ).toBeNull()
+
+    // 2. EngineGuideDialog for Gemini CLI
+    await mountNode(<EngineGuideDialog target={geminiCli} onClose={vi.fn()} />)
+    const geminiGuideNotice = document.querySelector<HTMLElement>(
+      '[data-slot="engine-guide-dialog"] [data-guide-compliance-notice="gemini_cli_migration"]',
+    )!
+    expect(geminiGuideNotice).not.toBeNull()
+    expect(geminiGuideNotice.textContent).toContain('2026-06-18')
+    expect(geminiGuideNotice.textContent).toContain('Antigravity (agy)')
+
+    // 3. EngineGuideDialog for OpenCode (also check zh-CN rendering)
+    await act(async () => {
+      await i18n.changeLanguage('zh-CN')
+    })
+    await mountNode(<EngineGuideDialog target={openCode} onClose={vi.fn()} />)
+    const openCodeGuideNotice = document.querySelector<HTMLElement>(
+      '[data-slot="engine-guide-dialog"] [data-guide-compliance-notice="opencode_google_unpaid_terms"]',
+    )!
+    expect(openCodeGuideNotice).not.toBeNull()
+    expect(openCodeGuideNotice.textContent).toContain('Google AI Ultra')
+    expect(openCodeGuideNotice.textContent).toContain('Google Unpaid Services')
+    expect(openCodeGuideNotice.textContent).toContain('API Key')
   })
 })
 

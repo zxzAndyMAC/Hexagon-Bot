@@ -10,6 +10,7 @@ import type {
   QuotaWindow,
 } from '@hexagon/protocol-ts'
 import type { IconName } from '@/components/Icon'
+import { iconKeyForBackendStatus } from '@/providerIcons'
 
 export function fmtCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
@@ -78,6 +79,52 @@ export function isDriverUnsupported(b: AgentBackendStatus): boolean {
 /** P1-6A (`INV-P1BC-11`): explicit upstream-unsupported engine (e.g. unisolated Devin daemon). */
 export function isUpstreamUnsupported(b: AgentBackendStatus): boolean {
   return b.execution_readiness?.kind === 'unsupported_upstream'
+}
+
+export interface EngineComplianceNotice {
+  id: 'gemini_cli_migration' | 'opencode_google_unpaid_terms'
+  i18nKey: 'engines.complianceNoticeGeminiCli' | 'engines.complianceNoticeOpenCode'
+}
+
+/** V42 C7 centralized compliance & licensing notice mapping for native CLI engines. */
+export function engineComplianceNotice(b: AgentBackendStatus): EngineComplianceNotice | null {
+  if (b.kind === 'direct_llm') return null
+  const iconKey = iconKeyForBackendStatus(b)
+  const idLower = b.backend_id.toLowerCase()
+  const brandLower = (b.brand_key ?? '').toLowerCase()
+  const productLower = (b.product_icon_key ?? '').toLowerCase()
+
+  const isGeminiCli =
+    iconKey === 'gemini-cli' ||
+    iconKey === 'gemini' ||
+    brandLower === 'gemini' ||
+    brandLower === 'gemini-cli' ||
+    productLower === 'gemini-cli' ||
+    idLower === 'gemini' ||
+    idLower.startsWith('gemini-') ||
+    idLower.startsWith('gemini_')
+  if (isGeminiCli) {
+    return {
+      id: 'gemini_cli_migration',
+      i18nKey: 'engines.complianceNoticeGeminiCli',
+    }
+  }
+
+  const isOpenCode =
+    iconKey === 'opencode' ||
+    brandLower === 'opencode' ||
+    productLower === 'opencode' ||
+    idLower === 'opencode' ||
+    idLower.startsWith('opencode-') ||
+    idLower.startsWith('opencode_')
+  if (isOpenCode) {
+    return {
+      id: 'opencode_google_unpaid_terms',
+      i18nKey: 'engines.complianceNoticeOpenCode',
+    }
+  }
+
+  return null
 }
 
 /** Extracts user-facing detail text from `execution_readiness` when present (`reason` / `login_hint` / `caveat`). */

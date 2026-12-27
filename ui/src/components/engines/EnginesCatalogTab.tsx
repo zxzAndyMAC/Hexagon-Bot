@@ -15,6 +15,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import {
   authStateLabel,
   effectiveDispatchReadiness,
+  engineComplianceNotice,
   executionReadinessNote,
   fmtTime,
   installStateLabel,
@@ -86,6 +87,7 @@ export function EnginesCatalogTab({
           const driverUnsupported = isDriverUnsupported(b)
           const upstreamUnsupported = isUpstreamUnsupported(b)
           const execNote = executionReadinessNote(b)
+          const complianceNotice = engineComplianceNotice(b)
           const execKind = b.execution_readiness?.kind ?? 'legacy'
           const rMeta = readinessBadgeMeta(b, t)
           const quotaEst = b.quota?.source === 'estimated'
@@ -158,6 +160,15 @@ export function EnginesCatalogTab({
                     ].join(' ')}
                   >
                     {execNote.text}
+                  </div>
+                )}
+                {complianceNotice && (
+                  <div
+                    role="note"
+                    data-engine-compliance-notice={complianceNotice.id}
+                    className="rounded-[var(--r-sm)] bg-inset px-2.5 py-1.5 text-[11.5px] leading-snug text-ink-2 ring-1 ring-line-soft"
+                  >
+                    {t(complianceNotice.i18nKey)}
                   </div>
                 )}
                 {(b.quota?.remaining_percent != null || avgSpeed != null) && (

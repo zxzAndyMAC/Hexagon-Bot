@@ -23,6 +23,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import {
+  engineComplianceNotice,
   guideSummaryCopy,
   isDriverUnsupported,
   isUpstreamUnsupported,
@@ -279,6 +280,7 @@ export function EngineGuideDialog({
           const driverUnsupported = isDriverUnsupported(target)
           const upstreamUnsupported = isUpstreamUnsupported(target)
           const execReadiness = target.execution_readiness ?? null
+          const complianceNotice = engineComplianceNotice(target)
           const isNotInstalled =
             !driverUnsupported &&
             (execReadiness?.kind === 'install_required' ||
@@ -308,6 +310,16 @@ export function EngineGuideDialog({
               <DialogDescription data-guide-summary>
                 {guideSummaryCopy(target, t)}
               </DialogDescription>
+
+              {complianceNotice && (
+                <div
+                  role="note"
+                  data-guide-compliance-notice={complianceNotice.id}
+                  className="rounded-[var(--r-sm)] bg-inset px-3 py-2 text-[12px] leading-relaxed text-ink-2 ring-1 ring-line-soft"
+                >
+                  {t(complianceNotice.i18nKey)}
+                </div>
+              )}
 
               {guideError && (
                 <InlineError
