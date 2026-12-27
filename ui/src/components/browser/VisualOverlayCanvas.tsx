@@ -141,6 +141,10 @@ export function VisualOverlaySvgLayer({
 
   const handlePointerUp = () => {
     if (draftPoints.length === 0 || tool === 'select' || tool === 'text') return
+    if ((tool === 'rectangle' || tool === 'arrow') && draftPoints.length < 2) {
+      setDraftPoints([])
+      return
+    }
     const kind: BrushStrokeKind =
       tool === 'freehand'
         ? { kind: 'freehand' }
@@ -314,7 +318,7 @@ export function VisualOverlayCanvas({
   const { t } = useTranslation()
   const pickedElements = useAppStore((s) => s.pickedElements ?? EMPTY_PICKED_ELEMENTS)
   const brushStrokes = useAppStore((s) => s.brushStrokes ?? EMPTY_BRUSH_STROKES)
-  const cssDiffPatch = useAppStore((s) => s.cssDiffPatch)
+  const brushScreenshotRef = useAppStore((s) => s.brushScreenshotRef)
   const visualSubmitting = useAppStore((s) => s.visualSubmitting)
   const visualError = useAppStore((s) => s.visualError)
   const removePickedElement = useAppStore((s) => s.removePickedElement)
@@ -329,10 +333,11 @@ export function VisualOverlayCanvas({
   const textLabel = controlledTextLabel ?? internalTextLabel
   const setTextLabel = onTextLabelChange ?? setInternalTextLabel
 
-  const hasCssDiffs = (cssDiffPatch?.entries?.length ?? 0) > 0
-  const canSendVisual = Boolean(
-    sessionId && (pickedElements.length > 0 || brushStrokes.length > 0 || hasCssDiffs),
-  )
+  // Contract §2.2: When `elements.length === 0`, Send is enabled ONLY with non-empty brush strokes
+  // backed by a valid 64-hex latest-frame PNG SHA-256 `screenshot_ref` (pure CSS with 0 elements is rejected).
+  const hasValidBrush =
+    brushStrokes.length > 0 && Boolean(brushScreenshotRef && isValidSha256Hex(brushScreenshotRef))
+  const canSendVisual = Boolean(sessionId && (pickedElements.length > 0 || hasValidBrush))
 
   const handleHumanConfirmSend = async () => {
     if (!sessionId) return

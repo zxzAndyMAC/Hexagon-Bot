@@ -282,23 +282,87 @@ describe('V42-CURE-UI Regression Suite', () => {
     })
     expect(useAppStore.getState().pickedElements).toHaveLength(1)
 
-    // Pure brush (0 picked elements + SHA-256 screenshot ref) enables Send button & submits with 0 auto-send
+    // Pure brush (0 picked elements + SHA-256 screenshot ref) enforces contract §2.2 invariants:
+    // 1. Stroke anchored_element_indices strictly [] (never [1]) at creation & on wire
+    // 2. Cursor sample target_ref_idx strictly null (never 1) at creation & on wire
+    // 3. Send disabled/guarded when brush screenshot_ref is missing/invalid; enabled when valid 64-hex SHA-256
+    // 4. Pure CSS diffs with 0 elements & 0 brush strokes disabled in UI & rejected in slice
     await unmountNode()
     await act(async () => {
       useAppStore.getState().clearPickedElements()
+      useAppStore.getState().clearCursorTrace()
       useAppStore.getState().syncVisualDocumentEpoch(19)
-      useAppStore.getState().setBrushScreenshotRef(shaHex)
-      useAppStore.getState().addBrushStroke(
-        { kind: { kind: 'freehand' }, points: [{ x_permille: 100, y_permille: 120 }, { x_permille: 220, y_permille: 240 }] },
-        { width: 1280, height: 750 },
-      )
+      useAppStore.getState().setBrushScreenshotRef(null)
+      useAppStore.setState({
+        cssDiffPatch: {
+          trust: 'untrusted_web_content',
+          document_epoch: 19,
+          entries: [
+            {
+              ref_index: 1,
+              selector: 'button#primary',
+              property: 'color',
+              before: '#000000',
+              after: '#2563eb',
+            },
+          ],
+          inline_style_fallback: false,
+          requires_human_confirmation: true,
+        },
+      })
     })
     cmdSpy.mockClear()
     const canvasEl = await mountNode(
       <VisualOverlayCanvas sessionId={sid} frameId={frameId} viewportWidth={1280} viewportHeight={750} />,
     )
+    // Invariant 4: 0 elements + 0 brush strokes + non-empty cssDiffs -> Send disabled & slice rejects
+    const sendBtnCssOnly = canvasEl.querySelector<HTMLButtonElement>('[data-visual-send-btn]')!
+    expect(sendBtnCssOnly.getAttribute('aria-disabled')).toBe('true')
+    await act(async () => {
+      const ok = await useAppStore.getState().submitVisualAnnotationBundle(sid, true)
+      expect(ok).toBe(false)
+    })
+    expect(cmdSpy.mock.calls.some(([c]) => c.op === 'submit_visual_annotation_bundle')).toBe(false)
+
+    // Invariant 1 & 2 & 3 (missing screenshot hash -> disabled & rejected; valid SHA-256 -> enabled & accepted)
+    await act(async () => {
+      useAppStore.getState().addBrushStroke(
+        {
+          kind: { kind: 'freehand' },
+          points: [{ x_permille: 100, y_permille: 120 }, { x_permille: 220, y_permille: 240 }],
+          anchored_element_indices: [1],
+        },
+        { width: 1280, height: 750 },
+      )
+      useAppStore.getState().recordCursorSample({
+        t_ms: 0,
+        x_permille: 100,
+        y_permille: 120,
+        kind: 'click',
+        target_ref_idx: 1,
+      })
+      useAppStore.getState().setCursorKeyframes([
+        { t_ms: 0, reason: 'click', asset_ref: shaHex },
+        { t_ms: 20, reason: 'click', asset_ref: shaHex },
+        { t_ms: 40, reason: 'click', asset_ref: shaHex },
+      ])
+    })
+    // Stroke anchor strictly [] & cursor target strictly null when pickedElements.length === 0
+    expect(useAppStore.getState().brushStrokes[0]?.anchored_element_indices).toEqual([])
+    expect(useAppStore.getState().cursorSamples[0]?.target_ref_idx).toBeNull()
+    // Missing screenshot_ref -> Send disabled & slice rejects
+    expect(canvasEl.querySelector<HTMLButtonElement>('[data-visual-send-btn]')!.getAttribute('aria-disabled')).toBe('true')
+    await act(async () => {
+      const ok = await useAppStore.getState().submitVisualAnnotationBundle(sid, true)
+      expect(ok).toBe(false)
+    })
+
+    // Populate valid 64-hex SHA-256 screenshot_ref -> Send enabled, zero auto-send, wire payload matches 088527ee
+    await act(async () => {
+      useAppStore.getState().setBrushScreenshotRef(shaHex)
+    })
     const sendBtn = canvasEl.querySelector<HTMLButtonElement>('[data-visual-send-btn]')!
-    expect(sendBtn.disabled).toBe(false)
+    expect(sendBtn.getAttribute('aria-disabled')).toBeNull()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'submit_visual_annotation_bundle')).toBe(false)
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
 
@@ -308,7 +372,18 @@ describe('V42-CURE-UI Regression Suite', () => {
     const submitCall = cmdSpy.mock.calls.find(([c]) => c.op === 'submit_visual_annotation_bundle')?.[0]
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.human_confirmed).toBe(true)
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.elements).toEqual([])
+    expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.css_diffs).toBeNull()
     expect(submitCall && submitCall.op === 'submit_visual_annotation_bundle' && submitCall.bundle.brush?.screenshot_ref).toBe(shaHex)
+    expect(
+      submitCall &&
+        submitCall.op === 'submit_visual_annotation_bundle' &&
+        submitCall.bundle.brush?.strokes?.[0]?.anchored_element_indices,
+    ).toEqual([])
+    expect(
+      submitCall &&
+        submitCall.op === 'submit_visual_annotation_bundle' &&
+        submitCall.bundle.cursor_trace?.samples?.[0]?.target_ref_idx,
+    ).toBeNull()
     expect(cmdSpy.mock.calls.some(([c]) => c.op === 'send_message')).toBe(false)
   })
 
