@@ -6,6 +6,7 @@ import type {
   ApprovalReceiptId,
   AskWizardDraftAnswer,
   AttachmentToken,
+  PersistedQueuedMessage,
   AuditLogFilter,
   BackendDispatchReadiness,
   BackendId,
@@ -154,9 +155,12 @@ export const MAX_DIFF_ANNOTATION_COMMENT_BYTES = 1_024 as const;
 export const MAX_DIFF_ANNOTATION_PATH_BYTES = 512 as const;
 
 export const MAX_GUARDIAN_RISK_NOTE_BYTES = 512 as const;
+export const MAX_SESSION_DRAFT_QUEUED_MESSAGES = 16 as const;
+export const MAX_QUEUED_MESSAGE_TEXT_BYTES = 16_384 as const;
+export const MAX_QUEUED_MESSAGE_MENTIONS = 16 as const;
 export const MAX_SESSION_DRAFT_TEXT_BYTES = 32_768 as const;
 export const MAX_SESSION_DRAFT_STASHED_BYTES = 32_768 as const;
-/** Combined `text + stashed_text` budget (`48 KiB`), keeping full draft frames `< 64 KiB`. */
+/** Combined `text + stashed_text + queued messages` budget (`48 KiB`), keeping full draft frames `< 64 KiB`. */
 export const MAX_SESSION_DRAFT_COMBINED_BYTES = 49_152 as const;
 export const MAX_SESSION_DRAFT_ATTACHMENTS = 8 as const;
 export const MAX_SESSION_DRAFT_TOKEN_BYTES = 128 as const;
@@ -769,6 +773,10 @@ function hasIllegalCommentControlChar(text: string): boolean {
   return false;
 }
 
+function validQueueId(id: string): boolean {
+  return typeof id === "string" && !!id.trim() && utf8ByteLength(id) <= 64 && !hasAnyControlChar(id);
+}
+
 function hasIllegalDraftControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
@@ -901,6 +909,9 @@ export function createSaveSessionDraftFrame(
     attachmentTokens?: AttachmentToken[];
     retainedAttachmentIds?: string[];
     stashedText?: string | null;
+    queuedMessages?: PersistedQueuedMessage[];
+    baseRevision?: SafeU64;
+    windowId?: string;
   },
 ): Extract<ClientFrame, { type: "command" }> {
   const tokens = options?.attachmentTokens ?? [];
@@ -908,6 +919,9 @@ export function createSaveSessionDraftFrame(
   const stashed = options?.stashedText ?? null;
   return createCommandFrame(requestId, {
     op: "save_session_draft",
+    ...(options?.queuedMessages?.length ? { queued_messages: options.queuedMessages } : {}),
+    ...(options?.baseRevision !== undefined ? { base_revision: options.baseRevision } : {}),
+    ...(options?.windowId !== undefined ? { window_id: options.windowId } : {}),
     session_id: sessionId,
     text,
     ...(tokens.length > 0 ? { attachment_tokens: tokens } : {}),
@@ -1530,6 +1544,9 @@ export function encodeClientFrame(frame: ClientFrame): string {
   }
   if (frame.type === "command") {
     if (frame.command.op === "send_message") {
+      if (frame.command.retire_queued_item_id != null && !validQueueId(frame.command.retire_queued_item_id)) {
+        throw new RangeError("Invalid retire_queued_item_id");
+      }
       if (frame.command.reply_to !== undefined && frame.command.reply_to !== null) {
         assertSafeU64(frame.command.reply_to.target_seq, "reply_to.target_seq");
       }
@@ -1605,7 +1622,24 @@ export function encodeClientFrame(frame: ClientFrame): string {
       if (stashed !== null && (stashedBytes > MAX_SESSION_DRAFT_STASHED_BYTES || hasIllegalDraftControlChar(stashed))) {
         throw new RangeError(`Invalid save_session_draft.stashed_text (max ${MAX_SESSION_DRAFT_STASHED_BYTES} B)`);
       }
-      if (textBytes + stashedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) {
+      const queue = frame.command.queued_messages ?? [];
+      if (!Array.isArray(queue) || queue.length > MAX_SESSION_DRAFT_QUEUED_MESSAGES) {
+        throw new RangeError("Invalid queued_messages");
+      }
+      const ids = new Set<string>();
+      let queuedBytes = 0;
+      for (const item of queue) {
+        if (!validQueueId(item.id) || ids.has(item.id) || !item.text.trim() ||
+            hasIllegalDraftControlChar(item.text) || utf8ByteLength(item.text) > MAX_QUEUED_MESSAGE_TEXT_BYTES ||
+            !Number.isSafeInteger(item.created_at_ms) || item.created_at_ms < 0 ||
+            !Array.isArray(item.mentions) || item.mentions.length > MAX_QUEUED_MESSAGE_MENTIONS ||
+            !item.mentions.every(validQueueId)) {
+          throw new RangeError("Invalid queued message");
+        }
+        ids.add(item.id);
+        queuedBytes += utf8ByteLength(item.text);
+      }
+      if (textBytes + stashedBytes + queuedBytes > MAX_SESSION_DRAFT_COMBINED_BYTES) {
         throw new RangeError(`save_session_draft combined text exceeds ${MAX_SESSION_DRAFT_COMBINED_BYTES} B`);
       }
       const tokens = frame.command.attachment_tokens ?? [];

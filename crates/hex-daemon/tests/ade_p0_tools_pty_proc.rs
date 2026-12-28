@@ -121,7 +121,19 @@ impl LiveDaemon {
         fs::set_permissions(&cargo_home, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&cargo_bin, fs::Permissions::from_mode(0o700))?;
         let fake_tool = cargo_bin.join("hex_fake_toolchain");
-        fs::write(&fake_tool, "#!/bin/sh\necho FAKE_TOOLCHAIN_OK\n")?;
+        // The fixture knows the expected path independently of the shell's environment.
+        fs::write(
+            &fake_tool,
+            format!(
+                r#"#!/bin/sh
+[ "$CARGO_HOME" = '{}' ] || exit 2
+[ "$LC_ALL" = C ] || exit 3
+[ -z "$OPENAI_API_KEY" ] && [ -z "$ANTHROPIC_API_KEY" ] && [ -z "$AWS_SECRET_ACCESS_KEY" ] && [ -z "$GH_TOKEN" ] || exit 4
+printf 'LC=%s\nCH_OK=YES\nTOOL=FAKE_TOOLCHAIN_OK\nO=\nA=\nW=\nG=\n' "$LC_ALL"
+"#,
+                cargo_home.display()
+            ),
+        )?;
         fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o700))?;
 
         let v2_root = home.join(".hexagon/v2");
@@ -447,6 +459,7 @@ fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test {
         result: A::MessageAccepted { .. },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],
@@ -1317,13 +1330,23 @@ fn inv_ade_04_05_07_08_13_15_16_17_26_27_daemon_end_to_end() -> Test {
          \"$OPENAI_API_KEY\" \"$ANTHROPIC_API_KEY\" \"$AWS_SECRET_ACCESS_KEY\" \"$GH_TOKEN\"",
         expected_cargo_home.display()
     );
+    let blocked = run_single_tool_turn(
+        &mut c,
+        &listener,
+        &sid,
+        "reject the workspace-external comparison",
+        "run_shell",
+        &json!({ "command": check_cmd }),
+        109,
+    )?;
+    assert_eq!(blocked, "Replacement denied by PrivacyShield");
     let shell_out = run_single_tool_turn(
         &mut c,
         &listener,
         &sid,
         "inspect env and toolchain",
         "run_shell",
-        &json!({ "command": check_cmd }),
+        &json!({ "command": "hex_fake_toolchain" }),
         9,
     )?;
     assert!(
@@ -1837,6 +1860,7 @@ fn inv_ade_06_09_10_real_http_server_port_hint_and_session_teardown_e2e() -> Tes
             },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: s3.session_id.clone(),
         text: "complete cleanly before cancel".into(),
         attachments: vec![],
@@ -1879,6 +1903,7 @@ fn inv_ade_06_09_10_real_http_server_port_hint_and_session_teardown_e2e() -> Tes
             },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: s3.session_id.clone(),
         text: "hold active turn for cancel".into(),
         attachments: vec![],
@@ -2467,6 +2492,7 @@ fetch('/api/fail?token=secret123&' + qs.toString());\n\
                 },
             ..
         } = c.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: text.into(),
             attachments: vec![],

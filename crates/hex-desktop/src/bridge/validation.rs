@@ -527,10 +527,7 @@ fn valid_secret_ref_view(view: &hex_protocol::SecretRefView) -> bool {
         }
         (hex_protocol::SecretProviderKind::EnvAllowlist, "env") => matches!(
             rest,
-            "OPENAI_API_KEY"
-                | "ANTHROPIC_API_KEY"
-                | "GEMINI_API_KEY"
-                | "OP_SERVICE_ACCOUNT_TOKEN"
+            "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "GEMINI_API_KEY" | "OP_SERVICE_ACCOUNT_TOKEN"
         ),
         _ => false,
     }
@@ -781,10 +778,15 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             .then_some(())
             .ok_or_else(invalid),
         C::SendMessage {
-            diff_annotations, ..
-        } => valid_diff_annotations(diff_annotations)
-            .then_some(())
-            .ok_or_else(invalid),
+            diff_annotations,
+            retire_queued_item_id,
+            ..
+        } => (retire_queued_item_id
+            .as_deref()
+            .is_none_or(hex_protocol::valid_queue_id)
+            && valid_diff_annotations(diff_annotations))
+        .then_some(())
+        .ok_or_else(invalid),
         C::SteerTurn {
             session_id,
             turn_id,
@@ -812,22 +814,27 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
             && crate::pair::sha256_hex(expected_sha256.as_str()))
         .then_some(())
         .ok_or_else(invalid),
+        C::SetBrowserScreencast { session_id, .. } => crate::approval::v7(session_id.as_str())
+            .then_some(())
+            .ok_or_else(invalid),
         C::SaveSessionDraft {
             session_id,
             text,
             attachment_tokens,
             retained_attachment_ids,
             stashed_text,
+            queued_messages,
             window_id,
             ..
-        } => validate_save_session_draft(
-            session_id,
-            text,
-            attachment_tokens,
-            retained_attachment_ids,
-            stashed_text.as_deref(),
-            window_id.as_deref(),
-        )
+        } => (hex_protocol::valid_draft_queue(text, stashed_text.as_deref(), queued_messages)
+            && validate_save_session_draft(
+                session_id,
+                text,
+                attachment_tokens,
+                retained_attachment_ids,
+                stashed_text.as_deref(),
+                window_id.as_deref(),
+            ))
         .then_some(())
         .ok_or_else(invalid),
         C::SaveUiResumeState { state } => valid_ui_resume_state(state)
@@ -1621,9 +1628,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                 (1..=hex_protocol::MAX_MULTI_SELECTED_ELEMENTS).contains(&e.ref_index)
                     && !e.selector.trim().is_empty()
                     && crate::workspace::source_safe_text(&e.selector, 256)
-                    && e.style_sheet_id
-                        .as_deref()
-                        .is_none_or(valid_bounded_id)
+                    && e.style_sheet_id.as_deref().is_none_or(valid_bounded_id)
                     && valid_css_property(&e.property)
                     && valid_css_value(&e.value)
             }))
@@ -1724,8 +1729,7 @@ fn wire_command(command: &CommandRequest) -> Result<()> {
                             && s.y_permille <= hex_protocol::MAX_BRUSH_COORD_PERMILLE
                             && s.target_ref_idx.is_none_or(valid_ref)
                     })
-                    && (hex_protocol::MIN_SEMANTIC_KEYFRAMES
-                        ..=hex_protocol::MAX_SEMANTIC_KEYFRAMES)
+                    && (hex_protocol::MIN_SEMANTIC_KEYFRAMES..=hex_protocol::MAX_SEMANTIC_KEYFRAMES)
                         .contains(&t.keyframes.len())
                     && t.keyframes.iter().all(|k| {
                         k.t_ms < hex_protocol::MAX_CURSOR_TRACE_DURATION_MS

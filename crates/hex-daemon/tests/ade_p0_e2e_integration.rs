@@ -1577,6 +1577,7 @@ fn suite2_unified_host_turn_shadow_checkpoint_10_files_run_shell_and_memory_roll
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Edit 10 files".into(),
         attachments: vec![],
@@ -1658,6 +1659,7 @@ fn suite2_unified_host_turn_shadow_checkpoint_10_files_run_shell_and_memory_roll
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Run shell write".into(),
         attachments: vec![],
@@ -2042,6 +2044,7 @@ while IFS= read -r _ignored; do :; done\n"
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Native edit multi.txt".into(),
         attachments: vec![],
@@ -2161,6 +2164,7 @@ while IFS= read -r _ignored; do :; done\n"
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "FAIL_EXIT_UNCONFIRMED native crash".into(),
         attachments: vec![],
@@ -2240,6 +2244,7 @@ while IFS= read -r _ignored; do :; done\n"
         result: A::MessageAccepted { .. },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: iso_session_id.clone(),
         text: "Queued writer blocked on WorktreeWriteGuard".into(),
         attachments: vec![],
@@ -2436,6 +2441,7 @@ while IFS= read -r _ignored; do :; done\n"
         result: A::MessageAccepted { .. },
         ..
     } = c2.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: iso_session_id.clone(),
         text: "Post-reopen write must still be blocked by conflict isolation".into(),
         attachments: vec![],
@@ -2609,6 +2615,7 @@ impl PendingShadowFixture {
                 },
             ..
         } = booted.client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: booted.session_id.clone(),
             text: "trigger pending shadow".into(),
             attachments: vec![],
@@ -2698,6 +2705,7 @@ impl PendingShadowFixture {
                 },
             ..
         } = booted.client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: booted.session_id.clone(),
             text: "real apply_patch then interrupt".into(),
             attachments: vec![],
@@ -2777,6 +2785,7 @@ impl PendingShadowFixture {
                 },
             ..
         } = booted.client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: booted.session_id.clone(),
             text: "mixed apply_patch plus run_shell".into(),
             attachments: vec![],
@@ -3030,6 +3039,7 @@ fn suite2d_shadow_reopen_hard_crash_attributed_clean_external_edit_and_inode_gen
                 result: A::MessageAccepted { .. },
                 ..
             } = c2.ping(cmd_frame(C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: post_sid.clone(),
                 text: "post-recovery subsequent write turn".into(),
                 attachments: vec![],
@@ -3350,6 +3360,7 @@ fn suite2c_identical_write_capable_fixture_normal_control_vs_pre_failure() -> Te
     // Run 1 (Normal Control): exact fixture succeeds -> Pre==1, Post==1, control_ok.txt written!
     let (pre0, post0, _) = shadow_checkpoint_counters();
     let ServerFrame::CommandAck { .. } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Write control file".into(),
         attachments: vec![],
@@ -3384,6 +3395,7 @@ fn suite2c_identical_write_capable_fixture_normal_control_vs_pre_failure() -> Te
 
     let (pre2_s, post2_s, _) = shadow_checkpoint_counters();
     let ServerFrame::CommandAck { .. } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Write blocked file".into(),
         attachments: vec![],
@@ -4246,6 +4258,7 @@ fn suite3e_lockfree_post_turn_semantic_compaction_zero_db_write_lock_held() -> T
     });
 
     let send_frame = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Summarize the full daemon wiring status in detail.".into(),
         attachments: vec![],
@@ -4519,6 +4532,7 @@ fn suite4_full_16_cell_fork_permission_matrix_and_fail_closed_ancestors() -> Tes
         result: A::MessageAccepted { .. },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: ro_child.clone(),
         text: "Try creating escaped.txt".into(),
         attachments: vec![],

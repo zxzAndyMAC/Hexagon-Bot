@@ -4,9 +4,8 @@ use crate::{Result, denied, invalid, workspace};
 use hex_protocol::{ErrorCode, ProtocolError, SafeU64};
 use serde::Serialize;
 use std::{
-    fs::File,
-    io::{ErrorKind, Read},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    io::Read,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -94,17 +93,94 @@ fn parse_local_path(raw: &str) -> Result<PathBuf> {
         return Err(bad("Local preview requires a valid absolute path"));
     }
     let path = PathBuf::from(decoded);
-    check_components(&path)?;
-    Ok(path)
+    // Accept the system /tmp spelling without following a user-controlled parent.
+    Ok(if let Ok(rel) = path.strip_prefix("/tmp") {
+        Path::new("/private/tmp").join(rel)
+    } else {
+        path
+    })
 }
 
-pub(crate) fn read_local_preview_file(raw_path: &str) -> Result<LocalPreviewFile> {
-    use nix::libc::{O_CLOEXEC, O_NOFOLLOW, O_NONBLOCK, O_RDONLY};
-    let open_err = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotFound => ProtocolError::new(ErrorCode::NotFound, "Local file not found"),
-        _ => denied(),
+#[derive(serde::Serialize)]
+enum PrivateRequest<'a> {
+    ResolveLocalPreviewTarget {
+        session_id: &'a str,
+        scope_id: &'a str,
+        path: &'a Path,
+    },
+}
+#[derive(serde::Deserialize)]
+enum PrivateReply {
+    WorkspaceTargetResolved {
+        canonical_path: PathBuf,
+        dev: u64,
+        ino: u64,
+        is_dir: bool,
+    },
+    Rejected,
+}
+pub(crate) async fn preview(
+    state: &crate::Desktop,
+    args: crate::invoke::ReadLocalPreviewFileArgs,
+) -> Result<LocalPreviewFile> {
+    let path = parse_local_path(&args.path)?;
+    let identity = match (args.session_id, args.scope_id) {
+        (Some(sid), Some(scope)) if crate::approval::v7(&sid) && crate::v3::id(&scope) => {
+            check_components(&path)?;
+            let peer = state.host.bound().await?;
+            let mut link = peer.private_link().await?;
+            let reply = link
+                .private(
+                    &PrivateRequest::ResolveLocalPreviewTarget {
+                        session_id: &sid,
+                        scope_id: &scope,
+                        path: &path,
+                    },
+                    &|| peer.live(),
+                )
+                .await?;
+            link.park();
+            let PrivateReply::WorkspaceTargetResolved {
+                canonical_path,
+                dev,
+                ino,
+                is_dir: false,
+            } = reply
+            else {
+                return Err(denied());
+            };
+            if canonical_path != path {
+                return Err(denied());
+            }
+            Some((dev, ino))
+        }
+        (None, None) => {
+            let exports = state.host.home().join(".hexagon/v2/exports");
+            if path.parent() != Some(exports.as_path()) {
+                return Err(denied());
+            }
+            check_components(path.strip_prefix(exports).map_err(|_| denied())?)?;
+            None
+        }
+        _ => return Err(denied()),
     };
-    let path = parse_local_path(raw_path)?;
+    crate::files::blocking(move || read_file(path, identity)).await?
+}
+
+#[cfg(test)]
+pub(crate) fn read_local_preview_file(root: &Path, raw: &str) -> Result<LocalPreviewFile> {
+    let path = parse_local_path(raw)?;
+    check_components(&path)?;
+    if !path.starts_with(root) {
+        return Err(denied());
+    }
+    let m = path
+        .symlink_metadata()
+        .map_err(|_| ProtocolError::new(ErrorCode::NotFound, "Local file not found"))?;
+    read_file(path, Some((m.dev(), m.ino())))
+}
+
+fn read_file(path: PathBuf, identity: Option<(u64, u64)>) -> Result<LocalPreviewFile> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -117,20 +193,10 @@ pub(crate) fn read_local_preview_file(raw_path: &str) -> Result<LocalPreviewFile
         .and_then(|n| n.to_str())
         .ok_or_else(denied)?
         .to_owned();
-    let canon_parent = path
-        .parent()
-        .ok_or_else(denied)?
-        .canonicalize()
-        .map_err(open_err)?;
-    check_components(&canon_parent)?;
-    let target = canon_parent.join(&file_name);
-    let file = File::options()
-        .read(true)
-        .custom_flags(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        .open(&target)
-        .map_err(open_err)?;
+    let target = path;
+    let file = crate::files::open(&target, false)?;
     let meta = file.metadata().map_err(|_| denied())?;
-    if !meta.is_file() || (meta.mode() & 0o111) != 0 {
+    if meta.mode() & 0o111 != 0 || identity.is_some_and(|id| id != (meta.dev(), meta.ino())) {
         return Err(denied());
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PREVIEW_BYTES));

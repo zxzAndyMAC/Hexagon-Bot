@@ -3198,15 +3198,77 @@ fn terminal_receipt(r: &ToolReceiptSummary) -> bool {
         || r.status == ToolExecutionStatus::OutcomeUnknown
         || r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")
 }
+// A host-only denial is visible in the timeline but must not evict execution evidence.
+fn low_retention(r: &ToolReceiptSummary) -> bool {
+    r.tier == ToolExecutionTier::ReadChip
+        || (r.tier == ToolExecutionTier::WriteOrCommandCard
+            && r.tool_name == "native_permission_denied"
+            && r.status == ToolExecutionStatus::Failed
+            && r.payload.is_none()
+            && r.digest.is_none()
+            && r.affected_target.is_none()
+            && r.call_id.strip_prefix("denied:").is_some_and(|id| {
+                Uuid::parse_str(id).is_ok_and(|v| v.get_version_num() == 7 && v.to_string() == id)
+            })
+            && matches!(r.summary.split_once(": "),Some(("SchemaRejected"|"ProtectedPathDenied"|"PolicyDenied"|"ReadOnlyPlanDenied",detail)) if !detail.is_empty()))
+}
+
 fn merge_receipts(
     emitted: Vec<ToolReceiptSummary>,
     settled: Vec<ToolReceiptSummary>,
     lane_receipt: Option<ToolReceiptSummary>,
     limit: usize,
 ) -> Vec<ToolReceiptSummary> {
-    let settled_ids: std::collections::HashSet<String> =
+    let mut settled_ids: std::collections::HashSet<String> =
         settled.iter().map(|r| r.call_id.clone()).collect();
     let lane_call_id = lane_receipt.as_ref().map(|r| r.call_id.clone());
+    let mut settled = settled;
+    // A direct shell decision and its Bash result share a call ID but carry distinct evidence.
+    for decision in &mut settled {
+        let Some(ToolReceiptPayload::Approval {
+            approval_id,
+            tool_name,
+            resolution:
+                Some(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession),
+            ..
+        }) = &decision.payload
+        else {
+            continue;
+        };
+        if decision.tool_name != "run_shell"
+            || tool_name != "run_shell"
+            || !emitted.iter().any(|r| {
+                r.call_id == decision.call_id
+                    && r.tool_name == decision.tool_name
+                    && matches!(
+                        r.status,
+                        ToolExecutionStatus::Committed | ToolExecutionStatus::Failed
+                    )
+                    && matches!(r.payload, Some(ToolReceiptPayload::Bash { .. }))
+            })
+        {
+            continue;
+        }
+        let mut id = format!("approval:{approval_id}");
+        if let Some(prior) = emitted.iter().find(|r| {
+            r.payload == decision.payload
+                && r.call_id
+                    .strip_prefix(&id)
+                    .is_some_and(|suffix| suffix.bytes().all(|b| b == b':'))
+        }) {
+            id.clone_from(&prior.call_id);
+        }
+        while settled_ids.contains(&id)
+            || lane_call_id.as_ref() == Some(&id)
+            || emitted
+                .iter()
+                .any(|r| r.call_id == id && r.payload != decision.payload)
+        {
+            id.push(':');
+        }
+        settled_ids.insert(id.clone());
+        decision.call_id = id;
+    }
     let mut merged: Vec<ToolReceiptSummary> = Vec::with_capacity(emitted.len() + settled.len() + 1);
     // Start with the engine events, then fill missing approvals and the lane.
     for receipt in emitted.into_iter().chain(settled).chain(lane_receipt) {
@@ -3222,7 +3284,7 @@ fn merge_receipts(
         // Evict oldest non-settled ReadChip receipts first so WriteOrCommandCard / approval
         // receipts and lane_receipt are never pushed out by exploration reads.
         if let Some(idx) = merged.iter().position(|r| {
-            r.tier == ToolExecutionTier::ReadChip
+            low_retention(r)
                 && !settled_ids.contains(&r.call_id)
                 && lane_call_id.as_deref() != Some(r.call_id.as_str())
         }) {
@@ -3463,9 +3525,7 @@ fn bound_persisted_receipts(
     while !receipts.is_empty() && json(&receipts)?.len() > budget {
         if let Some(idx) = receipts
             .iter()
-            .position(|r| {
-                r.tier == ToolExecutionTier::ReadChip && lane_call_id != Some(r.call_id.as_str())
-            })
+            .position(|r| low_retention(r) && lane_call_id != Some(r.call_id.as_str()))
             .or_else(|| {
                 receipts
                     .iter()
@@ -3612,6 +3672,93 @@ mod shadow_publish_recheck_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn v45_direct_shell_projection_keeps_decision_and_execution() {
+        use hex_protocol::{AutonomyTier, ToolApprovalResolution as Resolution};
+        for (decision, status, exit) in [
+            (Resolution::ApprovedOnce, ToolExecutionStatus::Committed, 0),
+            (Resolution::ApprovedSession, ToolExecutionStatus::Failed, 7),
+        ] {
+            let id = Uuid::now_v7().to_string();
+            let shell = ToolReceiptSummary {
+                call_id: "direct".into(),
+                tool_name: "run_shell".into(),
+                tier: ToolExecutionTier::WriteOrCommandCard,
+                status,
+                summary: format!("exit {exit}"),
+                digest: None,
+                affected_target: Some("echo test".into()),
+                payload: Some(ToolReceiptPayload::Bash {
+                    command: "echo test".into(),
+                    cwd: None,
+                    exit_code: Some(exit),
+                    duration_ms: None,
+                    stdout_tail: Some("test".into()),
+                    stderr_tail: None,
+                }),
+            };
+            let approval = ToolReceiptSummary {
+                status: ToolExecutionStatus::Running,
+                summary: "approved".into(),
+                payload: Some(ToolReceiptPayload::Approval {
+                    approval_id: id.clone().into(),
+                    tool_name: shell.tool_name.clone(),
+                    target: "echo test".into(),
+                    tier: AutonomyTier::L2,
+                    requires_host_approval_receipt: false,
+                    resolution: Some(decision),
+                    guardian_verdict: None,
+                    guardian_source: None,
+                    guardian_risk_note: None,
+                }),
+                ..shell.clone()
+            };
+            let merge = |events| merge_emitted_and_settled(events, vec![approval.clone()], None);
+            let mut expected = approval.clone();
+            expected.call_id = format!("approval:{id}");
+            let pair = vec![shell.clone(), expected.clone()];
+            assert_eq!(merge(vec![shell.clone()]), pair);
+            assert_eq!(merge(vec![approval.clone(), shell.clone()]), pair);
+            assert_eq!(merge(vec![shell.clone(), approval.clone()]), pair);
+            assert_eq!(merge(pair.clone()), pair);
+
+            let collision = ToolReceiptSummary {
+                call_id: expected.call_id.clone(),
+                ..shell.clone()
+            };
+            let mut full = vec![shell.clone(), collision.clone()];
+            full.extend((0..15).map(|i| ToolReceiptSummary {
+                call_id: format!("read-{i}"),
+                tool_name: "read_file".into(),
+                tier: ToolExecutionTier::ReadChip,
+                payload: None,
+                ..shell.clone()
+            }));
+            let projected = merge(full);
+            assert_eq!(projected.len(), MAX_TERMINAL_RECEIPTS);
+            assert!(projected.contains(&shell) && projected.contains(&collision));
+            assert!(
+                projected
+                    .iter()
+                    .any(|r| r.call_id != collision.call_id && r.payload == approval.payload)
+            );
+            assert_eq!(merge(projected.clone()), projected);
+            let retained: Vec<_> = projected
+                .into_iter()
+                .filter(|r| r.call_id != collision.call_id)
+                .collect();
+            assert_eq!(merge(retained.clone()), retained);
+            let native = ToolReceiptSummary {
+                tool_name: "native_command".into(),
+                ..approval.clone()
+            };
+            assert_eq!(
+                merge_emitted_and_settled(vec![shell.clone()], vec![native], None),
+                vec![shell]
+            );
+        }
+    }
 
     fn list_reconcile_leftovers(dir: &std::path::Path) -> Result<Vec<String>> {
         let mut out = Vec::new();

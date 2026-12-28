@@ -617,6 +617,7 @@ fn group2_three_fast_path_exceptions() -> Test {
     } = send_cmd(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "pure chat hello".into(),
             attachments: vec![],
@@ -848,6 +849,7 @@ fn group4_speculative_precompaction_restart_activation_and_invalidations() -> Te
         let _ = send_cmd(
             &mut c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: long_msg.clone(),
                 attachments: vec![],
@@ -956,6 +958,7 @@ fn group4_speculative_precompaction_restart_activation_and_invalidations() -> Te
     let _ = send_cmd(
         &mut c2,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid2.clone(),
             text: long_msg.clone(),
             attachments: vec![],
@@ -972,6 +975,7 @@ fn group4_speculative_precompaction_restart_activation_and_invalidations() -> Te
     let _ = send_cmd(
         &mut c2,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid2.clone(),
             text: long_msg,
             attachments: vec![],
@@ -1331,6 +1335,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: sid_a.clone(),
@@ -1346,6 +1351,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: sid_a.clone(),
@@ -1361,6 +1367,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: SessionId::new(fresh_id()),
@@ -1385,6 +1392,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid_a.clone(),
@@ -1407,6 +1415,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: sid_b.clone(),
@@ -1425,6 +1434,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid_b.clone(),
@@ -1474,6 +1484,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
         send_cmd_err(
             &mut c2,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid_a.clone(),
                 text: "forged staged".into(),
                 attachments: vec![MessageAttachment::StagedAsset {
@@ -1503,6 +1514,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let _ = send_cmd(
         &mut c2,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid_a.clone(),
             text: "send using resend token".into(),
             attachments: vec![],
@@ -1533,7 +1545,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     // Clearing the draft publishes a new revision so stale windows cannot restore it.
     let cleared = after_send.ok_or("missing cleared draft revision")?;
     assert!(cleared.text.is_empty());
-    assert!(cleared.stashed_text.is_none());
+    assert_eq!(cleared.stashed_text.as_deref(), Some("stashed A"));
     assert!(cleared.attachments.is_empty());
     assert!(cleared.writer_window_id.is_empty());
     assert_eq!(cleared.revision.get(), before_send.get() + 1);
@@ -1546,6 +1558,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let _ = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid_c.clone(),
@@ -1558,6 +1571,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let A::SessionDraftSaved { cleared, .. } = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid_c.clone(),
@@ -1584,6 +1598,7 @@ fn group6_sqlite_drafts_resend_token_anti_oracle_and_safe_orphan_gc() -> Test {
     let _ = send_cmd(
         &mut c2,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid_d.clone(),
@@ -1768,6 +1783,7 @@ fn group4_loopback_speculative_compaction_zero_llm_calls() -> Test {
         let _ = send_cmd(
             &mut c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: long_msg.clone(),
                 attachments: vec![],
@@ -1865,6 +1881,7 @@ fn r2_fix1_speculative_outbox_e2e_turn_completion_and_activation() -> Test {
         let _ = send_cmd(
             &mut c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: msg.clone(),
                 attachments: vec![],
@@ -2005,6 +2022,7 @@ fn r2_fix2_multibot_speculative_fast_path_atomic_no_partial_commit() -> Test {
         let _ = send_cmd(
             &mut c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: long_msg.clone(),
                 attachments: vec![],
@@ -2179,6 +2197,7 @@ fn r2_fix3_production_lifecycles_startup_gc_session_guard_and_fyi_coalescer() ->
     } = send_cmd(
         &mut c2,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid_cancel.clone(),
             text: "trigger active guard then cancel".into(),
             attachments: vec![],
@@ -2281,6 +2300,7 @@ fn r2_fix3_production_lifecycles_startup_gc_session_guard_and_fyi_coalescer() ->
     let _ = send_cmd(
         &mut c2,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: grp_sid.clone(),
             text: "urgent user message breaking 2s window".into(),
             attachments: vec![],
@@ -2353,6 +2373,7 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: sid.clone(),
@@ -2374,6 +2395,7 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
         send_cmd_err(
             &mut c,
             C::SaveSessionDraft {
+                queued_messages: vec![],
                 base_revision: None,
                 window_id: None,
                 session_id: sid.clone(),
@@ -2394,6 +2416,7 @@ fn r2_fix4_draft_atomic_token_precheck_and_lock_held_gc_unlink() -> Test {
     } = send_cmd(
         &mut c,
         C::SaveSessionDraft {
+            queued_messages: vec![],
             base_revision: None,
             window_id: None,
             session_id: sid.clone(),

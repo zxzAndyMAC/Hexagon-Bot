@@ -299,6 +299,7 @@ fn send_to(
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],

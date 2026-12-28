@@ -768,6 +768,76 @@ pub(crate) fn is_safe_workspace_shell_for_bucket(
         .all(|(k, c)| check_shell_candidate(*k, c, &base, &canon, &sh))
 }
 
+fn confirmed_patch(
+    ctx: &ToolExecCtx<'_>,
+    call: &str,
+    p: &patch_tool::ParsedPatch,
+    approval_id: Option<ToolApprovalId>,
+) -> Result<patch_tool::Grant> {
+    use hex_core::{self as h, patch_engine::SkillWriteGrant};
+    if !p.has_skill() {
+        return Ok((
+            if p.has_delete() {
+                PatchApproval::Human
+            } else {
+                PatchApproval::Scoped
+            },
+            None,
+        ));
+    }
+    let id = approval_id.ok_or(Error::Denied)?;
+    let paths = p.paths();
+    let target = paths.join(", ");
+    let (sid, tid, key) = (
+        ctx.active.session_id.clone(),
+        ctx.active.turn_id.clone(),
+        call.to_owned(),
+    );
+    // The broker settles only after consuming the host receipt for this chat decision.
+    ctx.rt.store.db.call(move |db| {
+        require(approval_broker::settled_receipts_for_turn(db, &sid, &tid)?.into_iter().any(|r|
+            r.call_id == key && matches!(r.payload,Some(ToolReceiptPayload::Approval{
+                approval_id, tool_name, target: shown, requires_host_approval_receipt: true,
+                resolution:Some(ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession), ..
+            }) if approval_id==id && matches!(tool_name.as_str(),TOOL_APPLY_PATCH|"native_write") && shown == target)))
+    })?;
+    let scope = ctx.root.patch_context(&p.ops, &ctx.active.turn_id, call);
+    let action_digest = SkillWriteGrant::digest(scope, &paths);
+    let subject = ctx
+        .active
+        .summary
+        .bot_id
+        .as_str()
+        .parse()
+        .map_err(|_| Error::Invalid)?;
+    let mut seed = crate::auth::EntropySource(true);
+    let (issuer, verifier) = h::HumanApprovalPair::bootstrap(&mut seed);
+    require(seed.0)?;
+    let permit = issuer
+        .issue_approval(h::HumanApprovalRequest {
+            subject,
+            action_digest,
+            fencing: None,
+            issued_at: h::LogicalTime::ZERO,
+            expires_at: h::LogicalTime::new(1),
+        })
+        .map_err(|_| Error::Denied)?;
+    let decision = verifier
+        .verify_and_consume(
+            permit,
+            &h::HumanApprovalVerifyCtx {
+                now: h::LogicalTime::ZERO,
+                expected_subject: subject,
+                expected_action_digest: action_digest,
+                expected_fencing: None,
+                min_revocation_epoch: 1,
+            },
+        )
+        .map_err(|_| Error::Denied)?;
+    let proof = SkillWriteGrant::confirm(decision, scope, &paths).map_err(|_| Error::Denied)?;
+    Ok((PatchApproval::Human, Some(proof)))
+}
+
 fn preflight_apply_patch_paths(ctx: &ToolExecCtx<'_>, parsed: &patch_tool::ParsedPatch) -> bool {
     let (Ok(sh), Ok(canon)) = (ctx.root.shield(), ctx.root.path().canonicalize()) else {
         return false;
@@ -778,6 +848,9 @@ fn preflight_apply_patch_paths(ctx: &ToolExecCtx<'_>, parsed: &patch_tool::Parse
     let redactor = redactor_with_canary(ctx.secret);
     parsed.ops.iter().all(|op| {
         let (rel, j) = (op.rel_path(), canon.join(op.rel_path()));
+        if core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+            return redactor.inspect(rel).is_ok() && ctx.root.check_skill_target(rel).is_ok();
+        }
         !is_protected_workspace_metadata_path(rel)
             && files::validate_rel_path(rel).is_ok()
             && check_ancestors_and_file(&sh, rel, false).is_ok()
@@ -1322,7 +1395,10 @@ pub(super) fn execute_controlled(
     ctx: ToolExecCtx<'_>,
     call_id: &str,
     request: ControlledRequest,
-    authorize: impl FnOnce(Option<SessionGrantBucket>, &dyn Fn() -> Result<()>) -> Result<()>,
+    authorize: impl FnOnce(
+        Option<SessionGrantBucket>,
+        &dyn Fn() -> Result<()>,
+    ) -> Result<Option<ToolApprovalId>>,
 ) -> Result<ToolCallExecution> {
     let check = || {
         require(!ctx.cancel.is_cancelled())?;
@@ -1363,7 +1439,7 @@ pub(super) fn execute_controlled(
     check()?;
     let mode = CoreMode::ControlledApproval;
     let bucket = match &request {
-        ControlledRequest::Patch(p) if !p.has_delete() => {
+        ControlledRequest::Patch(p) if !p.has_delete() && !p.has_skill() => {
             Some(SessionGrantBucket::WorkspaceWriteNonDestructive)
         }
         ControlledRequest::Shell(p, risk, hook)
@@ -1375,7 +1451,7 @@ pub(super) fn execute_controlled(
         }
         _ => None,
     };
-    authorize(bucket, &check)?;
+    let approval_id = authorize(bucket, &check)?;
     check()?;
     match request {
         ControlledRequest::Patch(p) => Ok(execute_apply_patch(
@@ -1383,11 +1459,7 @@ pub(super) fn execute_controlled(
             call_id,
             &p,
             mode,
-            if p.has_delete() {
-                PatchApproval::Human
-            } else {
-                PatchApproval::Scoped
-            },
+            confirmed_patch(&ctx, call_id, &p, approval_id)?,
         )),
         ControlledRequest::Shell(p, ..) => run_shell_with_shadow_taint(&ctx, call_id, &p),
     }
@@ -1458,7 +1530,19 @@ pub(super) fn dispatch_coding_tool(
             };
             let (tier, effective_mode, core_mode, verdict, bot_allows) =
                 evaluate_policy(ctx.rt, ctx.active, TOOL_APPLY_PATCH, risk, false)?;
-            let target = if review {
+            let skill = parsed.has_skill();
+            let review = review || skill;
+            let target = if skill {
+                let paths = parsed.paths().join(", ");
+                require(
+                    paths.len() <= 420
+                        && matches!(
+                            core_mode,
+                            CoreMode::ControlledApproval | CoreMode::WorkspaceAuto
+                        ),
+                )?;
+                paths
+            } else if review {
                 json(&call.args)?
             } else {
                 parsed.summary_target()
@@ -1499,7 +1583,7 @@ pub(super) fn dispatch_coding_tool(
                     &call.call_id,
                     &parsed,
                     core_mode,
-                    PatchApproval::None,
+                    (PatchApproval::None, None),
                 ));
             }
             let bucket = (!review && !parsed.has_delete())
@@ -1513,7 +1597,7 @@ pub(super) fn dispatch_coding_tool(
                 target: &target,
                 tier,
                 requires_host_approval_receipt: review,
-                high_severity: parsed.has_delete(),
+                high_severity: skill || parsed.has_delete(),
                 guardian: None,
                 mcp_min_autonomy: None,
             };
@@ -1529,7 +1613,7 @@ pub(super) fn dispatch_coding_tool(
                     &call.call_id,
                     &parsed,
                     core_mode,
-                    PatchApproval::Scoped,
+                    (PatchApproval::Scoped, None),
                 ));
             }
             spec.guardian = Some(guardian::record_deterministic(
@@ -1550,17 +1634,12 @@ pub(super) fn dispatch_coding_tool(
                     if review && !preflight_apply_patch_paths(&ctx, &parsed) {
                         return Ok(blocked("Workspace privacy changed before execution"));
                     }
-                    let grant = if parsed.has_delete() {
-                        PatchApproval::Human
-                    } else {
-                        PatchApproval::Scoped
-                    };
                     Ok(execute_apply_patch(
                         &ctx,
                         &call.call_id,
                         &parsed,
                         core_mode,
-                        grant,
+                        confirmed_patch(&ctx, &call.call_id, &parsed, Some(approval_id))?,
                     ))
                 }
             }

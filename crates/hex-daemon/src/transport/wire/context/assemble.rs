@@ -90,23 +90,29 @@ pub(in crate::transport::wire) fn derive_prompt_cache_key(
     h.update(key_input.as_bytes());
     Some(h.finalize().to_hex())
 }
+const NAVIGATION: &str = "Hexagon: Left Sidebar -> Hire (招聘员工) / Bots (⌘2) -> New Bot";
+
+pub(super) fn constitution(instruction: &str, bot: &Bot, coordination: &str) -> String {
+    let soul = if is_placeholder_soul(&bot.soul.markdown) {
+        ""
+    } else {
+        &bot.soul.markdown
+    };
+    [instruction, soul, coordination, NAVIGATION]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 pub(in crate::transport::wire) fn assemble(
     db: &Connection,
     inp: AssembleInput<'_>,
 ) -> Result<AssembledPrompt> {
     let (sid, bid) = (&inp.session.session_id, &inp.bot.bot_id);
     let instr = turns::handoff::instruction(db, inp.session)?;
-    let soul = if is_placeholder_soul(&inp.bot.soul.markdown) {
-        ""
-    } else {
-        &inp.bot.soul.markdown
-    };
     let coordination = group_tasks::coordinator_prompt::render(db, inp.session, bid)?;
-    let constitution = [instr, soul, &coordination]
-        .into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let constitution = constitution(instr, inp.bot, &coordination);
     let tool_digests: Vec<_> = inp
         .tools
         .iter()

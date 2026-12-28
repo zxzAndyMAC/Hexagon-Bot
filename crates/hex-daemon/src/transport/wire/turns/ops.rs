@@ -84,6 +84,7 @@ fn submit_edit_inner(
     context::refresh_mcp(k, s, session_id)?;
     resources.workspace_instructions = context::refresh_instructions(k, s, session_id)?;
     let synthetic = C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: new_text.clone(),
         attachments: Vec::new(),

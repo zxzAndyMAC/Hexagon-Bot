@@ -27,6 +27,7 @@ pub fn init(db: &Connection) -> Result<()> {
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
     init(db)?;
     for (name, declaration) in [
+        ("queued_messages_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("revision", "INTEGER NOT NULL DEFAULT 1"),
         ("writer_window_id", "TEXT NOT NULL DEFAULT ''"),
     ] {
@@ -93,20 +94,30 @@ fn revision(
     sid: &SessionId,
     base: Option<SafeU64>,
     caller: &str,
+    saving_queue: bool,
 ) -> Result<(SafeU64, Option<A>)> {
     let Some(row) = db.query_row(
-        "SELECT revision,text,stashed_text,writer_window_id,updated_at_ms,attachments_json FROM session_drafts WHERE session_id=?",
-        [sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?))
+        "SELECT revision,text,stashed_text,writer_window_id,updated_at_ms,attachments_json,queued_messages_json FROM session_drafts WHERE session_id=?",
+        [sid.as_str()], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,String>(5)?,r.get::<_,String>(6)?))
     ).optional()? else {
         return Ok((SafeU64::ZERO, None));
     };
-    let retired = row.1.is_empty() && row.2.is_none() && row.3.is_empty() && row.5 == "[]";
+    let queue: Vec<PersistedQueuedMessage> = decode(row.6)?;
+    let retired = queue.is_empty()
+        && row.1.is_empty()
+        && row.2.is_none()
+        && row.3.is_empty()
+        && row.5 == "[]";
     let same_window = !caller.is_empty() && caller == row.3;
     let server_revision = safe(row.0 as u64)?;
-    let conflict = if !retired && !same_window && base.is_some_and(|r| r != server_revision) {
+    let has_queue = saving_queue || !queue.is_empty();
+    let conflict = if (has_queue || !retired && !same_window)
+        && base.map_or(has_queue, |r| r != server_revision)
+    {
         Some(A::SessionDraftConflict {
             conflict: DraftConflict {
                 session_id: sid.clone(),
+                server_queued_messages: queue,
                 server_revision,
                 server_text: row.1,
                 server_stashed_text: row.2,
@@ -127,6 +138,7 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
         attachment_tokens: tokens,
         retained_attachment_ids: retained,
         stashed_text,
+        queued_messages,
         base_revision,
         window_id,
     } = c
@@ -136,6 +148,18 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let owner = k.media_owner(s)?;
     let stash = stashed_text.as_deref().unwrap_or("");
     let writer_window_id = window_id.unwrap_or_default();
+    let red = k.store.p2.redactor()?;
+    let saving_queue = !queued_messages.is_empty();
+    valid(valid_draft_queue(&text, Some(stash), &queued_messages))?;
+    for item in &queued_messages {
+        for value in [item.text.as_str(), item.id.as_str()]
+            .into_iter()
+            .chain(item.mentions.iter().map(|m| m.as_str()))
+        {
+            red.inspect(value)
+                .map_err(|_| Error::Rpc(ErrorCode::SecretRedactionBlocked))?;
+        }
+    }
     let ok = writer_window_id.len() <= MAX_WINDOW_ID_BYTES
         && !writer_window_id.chars().any(char::is_control)
         && valid_text(&text, MAX_SESSION_DRAFT_TEXT_BYTES)
@@ -155,7 +179,7 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let (sid_check, ret_check) = (session_id.clone(), retained.clone());
     if let Some(conflict) = k.store.db.call(move |db| {
         let _ = SessionSummary::get(db, &sid_check)?;
-        if let (_, Some(c)) = revision(db, &sid_check, base_revision, &caller)? {
+        if let (_, Some(c)) = revision(db, &sid_check, base_revision, &caller, saving_queue)? {
             return Ok(Some(c));
         }
         let cur = load_assets(db, &sid_check)?;
@@ -193,7 +217,7 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
     let ts = now()?;
     let saved = k.store.db.write(move |db| {
         let _ = SessionSummary::get(db, &session_id)?;
-        let (current, conflict) = revision(db,&session_id,base_revision,&writer_window_id)?;
+        let (current, conflict) = revision(db,&session_id,base_revision,&writer_window_id,saving_queue)?;
         if let Some(c)=conflict {return Ok(c);}
         let revision=current.checked_add(1).ok_or(Error::Exhausted)?;
         let prev = load_assets(db, &session_id)?;
@@ -218,11 +242,13 @@ pub(super) fn save(k: &Kernel, s: &Session, c: C) -> Result<A> {
             }
         }
         let stashed = stashed_text.filter(|t| !t.is_empty());
-        let cleared = text.is_empty() && stashed.is_none() && kept.is_empty();
+        // Reserve space for reminted tickets, conflict fields and the UDS envelope.
+        valid(json(&(&text,&stashed,&queued_messages,&kept))?.len()+kept.len()*(MAX_SESSION_DRAFT_TOKEN_BYTES+32)+1024<=MAX_FRAME)?;
+        let cleared = !saving_queue && text.is_empty() && stashed.is_none() && kept.is_empty();
         // Keep the counter on clear so stale windows cannot recreate a deleted draft.
-        db.execute("INSERT INTO session_drafts(session_id,text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id) DO UPDATE SET text=?2,stashed_text=?3,attachments_json=?4,updated_at_ms=?5,revision=?6,writer_window_id=?7",
-                params![session_id.as_str(), text, stashed, json(&kept)?, ts.get() as i64, revision.get() as i64,writer_window_id])?;
+        db.execute("INSERT INTO session_drafts(session_id,text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id,queued_messages_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(session_id) DO UPDATE SET text=?2,stashed_text=?3,attachments_json=?4,updated_at_ms=?5,revision=?6,writer_window_id=?7,queued_messages_json=?8",
+                params![session_id.as_str(), text, stashed, json(&kept)?, ts.get() as i64, revision.get() as i64,writer_window_id,json(&queued_messages)?])?;
         streams::emit(db, &StreamTopic::SessionTimeline{session_id:session_id.clone()}, |seq|StreamPayload::SessionDelta{delta:StreamDeltaEvent::SessionDraftUpdated{session_id:session_id.clone(),seq,revision,writer_window_id:writer_window_id.clone(),updated_at_ms:ts,cleared}})?;
         Ok(A::SessionDraftSaved {
             session_id, revision, writer_window_id,
@@ -243,14 +269,20 @@ pub(super) fn get(k: &Kernel, s: &Session, session_id: SessionId) -> Result<R> {
     let owner = k.media_owner(s)?;
     let sid = session_id.clone();
     let row = k.store.db.call(move |db| {
-        let sql = "SELECT text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id FROM session_drafts WHERE session_id=?";
-        db.query_row(sql, [sid.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get(5)?)))
+        let sql = "SELECT text,stashed_text,attachments_json,updated_at_ms,revision,writer_window_id,queued_messages_json FROM session_drafts WHERE session_id=?";
+        db.query_row(sql, [sid.as_str()], |r| Ok((r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?, r.get(2)?, r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get(5)?,r.get::<_,String>(6)?)))
             .optional()
             .map_err(Into::into)
     })?;
-    let Some((text, stashed_text, att_json, ts, rev, writer_window_id)) = row else {
+    let Some((text, stashed_text, att_json, ts, rev, writer_window_id, queue)) = row else {
         return Ok(R::SessionDraft { draft: None });
     };
+    let queued_messages: Vec<PersistedQueuedMessage> = decode(queue)?;
+    valid(valid_draft_queue(
+        &text,
+        stashed_text.as_deref(),
+        &queued_messages,
+    ))?;
     let mut attachments: Vec<SessionDraftAttachment> = decode(att_json)?;
     for a in &mut attachments {
         let ok = k
@@ -267,6 +299,7 @@ pub(super) fn get(k: &Kernel, s: &Session, session_id: SessionId) -> Result<R> {
             text,
             stashed_text,
             attachments,
+            queued_messages,
             updated_at_ms: safe(ts as u64)?,
             revision: safe(rev as u64)?,
             writer_window_id,
@@ -277,26 +310,56 @@ pub(super) fn retire_draft(
     db: &Connection,
     sid: &SessionId,
     promoted: &[MessageAttachment],
+    retire_queued_item_id: Option<&str>,
     now_ms: u64,
 ) -> Result<()> {
-    for old in load_assets(db, sid)? {
-        let kept = promoted.iter().any(|p| matches!(p, MessageAttachment::StagedAsset { attachment_id, .. } if *attachment_id == old.attachment_id));
-        if !kept {
-            queue_gc(db, &old, now_ms as i64)?;
+    let deleting = SessionSummary::find(db, sid)?.is_none();
+    if !deleting && let Some(id) = retire_queued_item_id {
+        valid(valid_queue_id(id))?;
+        let raw = db
+            .query_row(
+                "SELECT queued_messages_json FROM session_drafts WHERE session_id=?",
+                [sid.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or(Error::Stale)?;
+        let mut queue: Vec<PersistedQueuedMessage> = decode(raw)?;
+        let pos = queue.iter().position(|q| q.id == id).ok_or(Error::Stale)?;
+        queue.remove(pos);
+        db.execute(
+            "UPDATE session_drafts SET queued_messages_json=? WHERE session_id=?",
+            params![json(&queue)?, sid.as_str()],
+        )?;
+    } else {
+        for old in load_assets(db, sid)? {
+            let kept = promoted.iter().any(|p| matches!(p, MessageAttachment::StagedAsset { attachment_id, .. } if *attachment_id == old.attachment_id));
+            if !kept {
+                queue_gc(db, &old, now_ms as i64)?;
+            }
         }
+        // Permanent deletion removes the session first and must leave no draft or log.
+        if deleting {
+            db.execute(
+                "DELETE FROM session_drafts WHERE session_id=?",
+                [sid.as_str()],
+            )?;
+            return Ok(());
+        }
+        db.execute(
+            "UPDATE session_drafts SET text='',attachments_json='[]' WHERE session_id=?",
+            [sid.as_str()],
+        )?;
     }
-    // Permanent deletion removes the session first and must leave no draft or log.
-    if SessionSummary::find(db, sid)?.is_none() {
-        db.execute("DELETE FROM session_drafts WHERE session_id=?", [sid.as_str()])?;
-    } else if let Some(rev) = db.query_row(
-        "UPDATE session_drafts SET text='',stashed_text=NULL,attachments_json='[]',
-         updated_at_ms=?1,revision=revision+1,writer_window_id='' WHERE session_id=?2 RETURNING revision",
-        params![now_ms as i64, sid.as_str()], |r|r.get::<_,i64>(0)).optional()? {
+    if let Some((rev,cleared)) = db.query_row(
+        "UPDATE session_drafts SET updated_at_ms=?1,revision=revision+1,writer_window_id='' WHERE session_id=?2
+         RETURNING revision,text='' AND coalesce(stashed_text,'')='' AND attachments_json='[]' AND queued_messages_json='[]'",
+        params![now_ms as i64, sid.as_str()], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?))).optional()? {
         let revision = safe(rev as u64)?;
         let updated_at_ms = safe(now_ms)?;
         streams::emit(db, &StreamTopic::SessionTimeline{session_id:sid.clone()}, |seq|
             StreamPayload::SessionDelta{delta:StreamDeltaEvent::SessionDraftUpdated{
-                session_id:sid.clone(),seq,revision,writer_window_id:String::new(),updated_at_ms,cleared:true
+                session_id:sid.clone(),seq,revision,writer_window_id:String::new(),updated_at_ms,cleared
             }})?;
     }
     Ok(())
@@ -340,4 +403,18 @@ pub fn gc_orphan_blobs(db: &Connection, assets: &AssetStore) -> Result<GcReport>
         db.execute(del, [&att_id])?;
     }
     Ok(report)
+}
+
+#[test]
+fn v45_migrate_legacy_drafts_twice() -> Result<()> {
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    db.execute(
+        "INSERT INTO session_drafts VALUES('old','body','stash','[]',42)",
+        [],
+    )?;
+    migrate(&db)?;
+    migrate(&db)?;
+    assert!(db.query_row("SELECT text='body' AND stashed_text='stash' AND queued_messages_json='[]' AND revision=1 FROM session_drafts WHERE session_id='old'",[],|row| row.get::<_,bool>(0))?);
+    Ok(())
 }

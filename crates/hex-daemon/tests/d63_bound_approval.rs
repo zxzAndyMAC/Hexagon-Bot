@@ -390,6 +390,7 @@ fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test<TurnId> 
     } = command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: text.into(),
             attachments: vec![],

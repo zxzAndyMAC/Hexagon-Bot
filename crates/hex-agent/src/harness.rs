@@ -295,10 +295,10 @@ fn classify(
                 diff: None,
             });
         }
-        "bash" | "shell" | "run_shell_command" | "command_execution" => {
+        "bash" | "shell" | "run_command" | "run_shell_command" | "command_execution" => {
             return Some(Bash {
-                command: field(&["command", "cmd"])?,
-                cwd: field(&["cwd", "dir_path", "directory"]),
+                command: field(&["command", "cmd", "CommandLine"])?,
+                cwd: field(&["cwd", "Cwd", "dir_path", "directory"]),
                 exit_code: None,
                 duration_ms: None,
                 stdout_tail: None,

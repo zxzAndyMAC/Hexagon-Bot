@@ -760,7 +760,33 @@ fn main() -> tauri::Result<()> {
         })
         .build(tauri::generate_context!())?;
     events::install(&app)?;
-    app.run(|app, event| {
+    let exiting = AtomicBool::new(false);
+    let ready = Arc::new(AtomicBool::new(false));
+    app.run(move |app, event| {
+        if let RunEvent::ExitRequested { ref api, .. } = event
+            && !ready.load(Ordering::Acquire)
+        {
+            api.prevent_exit();
+            if !exiting.swap(true, Ordering::AcqRel) {
+                let state = app.state::<Desktop>();
+                let page = state.page();
+                let deadline = Instant::now() + std::time::Duration::from_millis(200);
+                if let Some(view) = app.get_webview_window("main")
+                    && let Ok(audience) = state.listeners.audience(page, events::FLUSH_DRAFTS)
+                {
+                    let _ = state.listeners.emit(&view, page, &audience, &());
+                }
+                let (ready, app, commands) = (ready.clone(), app.clone(), state.commands.clone());
+                tauri::async_runtime::spawn(async move {
+                    // Let the renderer submit its pending saves, then drain the command lane.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let _ =
+                        tokio::time::timeout_at(deadline.into(), commands.acquire_many(8)).await;
+                    ready.store(true, Ordering::Release);
+                    app.exit(0);
+                });
+            }
+        }
         #[cfg(target_os = "macos")]
         if let RunEvent::MainEventsCleared = event {
             notifications::deliver(app);

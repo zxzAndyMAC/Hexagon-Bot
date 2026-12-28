@@ -77,16 +77,7 @@ impl<H: NativeHost> Run<'_, H> {
             Some("Read" | "Grep" | "Glob") => Some(Risk::ReadOnlyProbe),
             Some("Edit" | "Write") => Some(Risk::WorkspaceWrite),
             Some("Bash") => Some(Risk::CommandExec),
-            Some(
-                "mcp__ade__hex_session_rotate"
-                | "mcp__ade__hex_session_policy_set"
-                | "mcp__ade__ask_question"
-                | "mcp__ade__group_list_members"
-                | "mcp__ade__group_list_tasks"
-                | "mcp__ade__group_create_task"
-                | "mcp__ade__group_delegate_bot"
-                | "mcp__ade__group_update_task",
-            ) if self.binding().ade.is_some() => Some(Risk::ReadOnlyProbe),
+            Some(tool) if self.binding().ade_control(tool) => Some(Risk::ReadOnlyProbe),
             Some(tool) if tool.starts_with("mcp__ade__") && self.binding().ade.is_some() => {
                 Some(Risk::ExternalSideEffect)
             }

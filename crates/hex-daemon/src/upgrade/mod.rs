@@ -481,8 +481,8 @@ fn needs_schema(db: &Connection) -> Result<bool> {
     }
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='resume_queue')
-       OR (SELECT count(*) < 2 FROM pragma_table_info('session_drafts')
-           WHERE name IN ('revision','writer_window_id'))
+       OR (SELECT count(*) < 3 FROM pragma_table_info('session_drafts')
+           WHERE name IN ('revision','writer_window_id','queued_messages_json'))
        OR EXISTS(SELECT 1 FROM effects e WHERE e.status='OutcomeUnknown' AND NOT EXISTS
           (SELECT 1 FROM resume_checkpoints c WHERE c.turn=e.turn_id AND c.action=e.action_key))",
         [],

@@ -66,6 +66,7 @@ fn target(c: &C) -> Option<&SessionId> {
         C::OpenBrowserSession { session_id, .. }
         | C::CloseBrowserSession { session_id }
         | C::NavigateBrowser { session_id, .. }
+        | C::SetBrowserScreencast { session_id, .. }
         | C::CaptureBrowserFrame { session_id }
         | C::PickBrowserElement { session_id, .. }
         | C::PreviewBrowserCssEdits { session_id, .. }
@@ -434,6 +435,7 @@ impl Browser {
         owner: &Owner,
         state: State,
         latest_frame: Option<BrowserFrameSummary>,
+        casting: bool,
         cleanup: Option<Cleanup>,
         reason: Option<&str>,
     ) -> Result<()> {
@@ -446,6 +448,7 @@ impl Browser {
                 safe(seq)?,
                 owner.clone(),
                 BrowserStatusEvent {
+                    screencast_active: Some(casting),
                     session_id,
                     state,
                     latest_frame,
@@ -467,12 +470,12 @@ impl Browser {
         } else {
             State::QuarantinedCleanupUnconfirmed
         };
-        self.publish(owner, state, None, Some(cleanup), None)
+        self.publish(owner, state, None, false, Some(cleanup), None)
     }
     fn close(&self, slot: &mut Slot) -> Result<Cleanup> {
         let owner = slot.active.as_ref().ok_or(Error::Stale)?.owner.clone();
         // Even if publication fails, a live engine is still ours to drain.
-        let closing = self.publish(&owner, State::Closing, None, None, None);
+        let closing = self.publish(&owner, State::Closing, None, false, None, None);
         let cleanup = slot.drain();
         self.publish_cleanup(&owner, cleanup)?;
         closing.map(|_| cleanup)
@@ -489,7 +492,7 @@ impl Browser {
             opening.closing = true;
             // Registration and publication share the commit lock. Even a
             // waiter that times out leaves cancellation latched.
-            let _ = self.publish(&opening.owner, State::Closing, None, None, None);
+            let _ = self.publish(&opening.owner, State::Closing, None, false, None, None);
         }
         let completion = opening.completion.clone();
         opening.signal();
@@ -538,7 +541,7 @@ impl Browser {
         }
     }
     fn retire_dev(&self, mut entry: Active) -> Cleanup {
-        let _ = self.publish(&entry.owner, State::Closing, None, None, None);
+        let _ = self.publish(&entry.owner, State::Closing, None, false, None, None);
         let cleanup = if entry.engine.close().is_ok() {
             Cleanup::Confirmed
         } else {
@@ -656,13 +659,21 @@ impl Kernel {
                 && let Ok(Some(shot)) = a.engine.take_latest_screencast()
             {
                 match a.visual.install(&self.store, id.clone(), shot) {
-                    Ok(frame) => browser.publish(&owner, State::Ready, Some(frame), None, None)?,
+                    Ok(frame) => browser.publish(
+                        &owner,
+                        State::Ready,
+                        Some(frame),
+                        a.engine.is_screencast_active(),
+                        None,
+                        None,
+                    )?,
                     Err(_) => {
                         a.visual.clear_frames();
                         browser.publish(
                             &owner,
                             State::Ready,
                             None,
+                            a.engine.is_screencast_active(),
                             None,
                             Some("capture_failed"),
                         )?;
@@ -684,6 +695,7 @@ impl Kernel {
         Ok((
             safe(1)?,
             BrowserStatusEvent {
+                screencast_active: Some(false),
                 session_id: id.clone(),
                 state: State::Closed,
                 latest_frame: None,
@@ -795,7 +807,7 @@ impl Kernel {
                 .prepare_browser_open(self.epoch, &id, request, requested, || {
                     let token = cancel.clone();
                     let delivery = Delivery::arm(move || token.cancel())?;
-                    browser.publish(&owner, State::Opening, None, None, None)?;
+                    browser.publish(&owner, State::Opening, None, false, None, None)?;
                     Ok(delivery)
                 })?;
         state.opening = Some(Opening {
@@ -868,11 +880,11 @@ impl Kernel {
         let result = opened
             .and(delivery)
             .and_then(|()| state.check(generation))
-            .and_then(|()| browser.publish(&owner, State::Ready, None, None, None));
+            .and_then(|()| browser.publish(&owner, State::Ready, None, false, None, None));
         if let Err(error) = result {
             drop(shared);
             if slot.active.is_some() && !opening.closing {
-                let _ = browser.publish(&owner, State::Closing, None, None, None);
+                let _ = browser.publish(&owner, State::Closing, None, false, None, None);
             }
             drop(state);
             self.store.reject_unsent_resize(resize);
@@ -1001,6 +1013,39 @@ impl Kernel {
             transition = Some((origin, proxy, a.viewport));
         }
         let dev = sessions.contains_key(&id);
+        if let C::SetBrowserScreencast { active, .. } = c {
+            let a = sessions
+                .get_mut(&id)
+                .or(slot.active.as_mut())
+                .ok_or(Error::Stale)?;
+            let changes = self.changes.clone();
+            let result = if active && !a.engine.is_screencast_active() {
+                a.engine.start_screencast(move || changes.notify())
+            } else if !active {
+                a.engine.stop_screencast()
+            } else {
+                Ok(())
+            };
+            let actual = a.engine.is_screencast_active();
+            require(self.browser_owner(s, &id)? == owner)?;
+            browser.publish(
+                &owner,
+                State::Ready,
+                a.summary(),
+                actual,
+                None,
+                result.is_err().then_some("screencast_failed"),
+            )?;
+            drop(sessions);
+            drop(slot);
+            self.changes.notify();
+            result.map_err(map)?;
+            require(actual == active)?;
+            return Ok(A::BrowserScreencastUpdated {
+                session_id: id,
+                active: actual,
+            });
+        }
         let key = if dev
             || matches!(
                 c,
@@ -1065,6 +1110,7 @@ impl Kernel {
             .or(slot.active.as_mut())
             .ok_or(Error::Stale)?;
         let had_frame = a.visual.latest.is_some();
+        let casting = a.engine.is_screencast_active();
         let input = matches!(c, C::DispatchBrowserInput { .. });
         let freeze = matches!(
             c,
@@ -1115,8 +1161,19 @@ impl Kernel {
             } else {
                 browser.close(&mut slot)?;
             }
-        } else if result.is_ok() || stale_input || (had_frame && a.visual.latest.is_none()) {
-            browser.publish(&owner, State::Ready, a.summary(), None, reason)?;
+        } else if casting != a.engine.is_screencast_active()
+            || result.is_ok()
+            || stale_input
+            || (had_frame && a.visual.latest.is_none())
+        {
+            browser.publish(
+                &owner,
+                State::Ready,
+                a.summary(),
+                a.engine.is_screencast_active(),
+                None,
+                reason,
+            )?;
         }
         drop(sessions);
         drop(slot);
@@ -1163,7 +1220,14 @@ impl Kernel {
                     Ok(()) => {}
                     Err(B::StaleFrame) => {
                         active.visual.clear_frames();
-                        browser.publish(&owner, State::Ready, None, None, None)?;
+                        browser.publish(
+                            &owner,
+                            State::Ready,
+                            None,
+                            active.engine.is_screencast_active(),
+                            None,
+                            None,
+                        )?;
                         self.changes.notify();
                     }
                     Err(e) => return Err(map(e)),
@@ -1360,6 +1424,7 @@ impl Kernel {
             &entry.owner,
             State::Ready,
             entry.summary(),
+            entry.engine.is_screencast_active(),
             None,
             reason,
         )?;

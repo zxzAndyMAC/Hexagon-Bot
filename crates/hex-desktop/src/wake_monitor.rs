@@ -551,6 +551,7 @@ mod p2c_zeroize_tests {
 
         // 3. SaveSessionDraft pairs with SessionDraftConflict & SessionDraftUpdated stream delta.
         let save_cmd = CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: sid.clone(),
             text: "local".to_owned(),
             attachment_tokens: vec![],
@@ -564,6 +565,7 @@ mod p2c_zeroize_tests {
             &save_cmd,
             &CommandResponse::SessionDraftConflict {
                 conflict: DraftConflict {
+                    server_queued_messages: vec![],
                     session_id: sid.clone(),
                     server_revision: SafeU64::from_u32(2),
                     server_text: "remote".to_owned(),

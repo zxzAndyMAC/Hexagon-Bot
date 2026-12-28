@@ -83,6 +83,7 @@ fn standard_turn_wire_payload_within_4000_bytes() -> TestResult {
     let send_frame = ClientFrame::Command {
         request_id: req_id.clone(),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Inspect Cargo.toml and summarize the workspace crate layers.".to_owned(),
             attachments: Vec::new(),
@@ -444,6 +445,7 @@ fn three_channel_frames_and_phase2_seams_roundtrip() -> TestResult {
     let _ = roundtrip(&ClientFrame::Command {
         request_id: RequestId::new("c-send-annotated"),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Fix button alignment".to_owned(),
             attachments: vec![MessageAttachment::ElementAnnotation { annotation }],
@@ -1422,6 +1424,7 @@ fn w2a_builtin_browser_rpc_and_stream_roundtrip() -> TestResult {
         seq: SafeU64::from_u32(1),
         payload: StreamPayload::BrowserStatus {
             event: BrowserStatusEvent {
+                screencast_active: None,
                 session_id,
                 state: BrowserSessionLifecycleState::QuarantinedCleanupUnconfirmed,
                 latest_frame: Some(frame_summary),
@@ -3909,6 +3912,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
     let send_without_reply = ClientFrame::Command {
         request_id: RequestId::new("c-send-plain"),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Plain message".to_owned(),
             attachments: Vec::new(),
@@ -3931,6 +3935,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
     let send_with_reply = ClientFrame::Command {
         request_id: RequestId::new("c-send-reply"),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Confirmed, keeping standard Turn well below 4,000 B.".to_owned(),
             attachments: Vec::new(),
@@ -3983,6 +3988,7 @@ fn d29_6_reply_reference_roundtrip_and_legacy_compat() -> TestResult {
         ClientFrame::Command {
             request_id: RequestId::new("c-legacy-send"),
             command: CommandRequest::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session_id.clone(),
                 text: "Legacy client payload".to_owned(),
                 attachments: Vec::new(),
@@ -4641,6 +4647,7 @@ fn w32a_all_8_groups_roundtrip_and_contracts() -> TestResult {
         let _ = roundtrip(&ClientFrame::Command {
             request_id: RequestId::new("c-send-w32a"),
             command: CommandRequest::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session_id.clone(),
                 text: "Review the attached mockup".to_owned(),
                 attachments: Vec::new(),
@@ -6485,6 +6492,7 @@ fn w33a_steer_and_diff_hunk_contracts_and_compat() -> TestResult {
     let send_with_annotations = ClientFrame::Command {
         request_id: RequestId::new("c-send-diff-ann"),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id,
             text: "Please address the two inline diff comments.".to_owned(),
             attachments: Vec::new(),
@@ -6740,6 +6748,7 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
         result: QueryResponse::SessionDraft { draft: None },
     })?;
     let populated_draft = SessionDraft {
+        queued_messages: vec![],
         session_id: session_id.clone(),
         text: "Investigate lock hierarchy".to_owned(),
         stashed_text: Some("Stashed follow-up note".to_owned()),
@@ -6789,6 +6798,7 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
     let save_cmd = ClientFrame::Command {
         request_id: RequestId::new("c-save-draft"),
         command: CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: session_id.clone(),
             text: "Investigate lock hierarchy".to_owned(),
             attachment_tokens: vec![AttachmentToken::new("tok_new_01")],
@@ -6830,6 +6840,7 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
     let full_save_tokens = ClientFrame::Command {
         request_id: RequestId::new("c-save-draft-full-tokens"),
         command: CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: session_id.clone(),
             text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
             attachment_tokens: (0..MAX_SESSION_DRAFT_ATTACHMENTS)
@@ -6853,6 +6864,7 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
     let full_save_retained = ClientFrame::Command {
         request_id: RequestId::new("c-save-draft-full-retained"),
         command: CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: session_id.clone(),
             text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
             attachment_tokens: Vec::new(),
@@ -6877,6 +6889,7 @@ fn w33b_guardian_mcp_lazy_and_session_draft_contracts_and_compat() -> TestResult
         request_id: RequestId::new("q-draft-full"),
         result: QueryResponse::SessionDraft {
             draft: Some(SessionDraft {
+                queued_messages: vec![],
                 session_id,
                 text: "a".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
                 stashed_text: Some(
@@ -10640,6 +10653,7 @@ fn ade_core_p2_all_roundtrip_legacy_compat_and_zero_proxy() -> TestResult {
         request_id: RequestId::new("p2c-conflict"),
         result: CommandResponse::SessionDraftConflict {
             conflict: DraftConflict {
+                server_queued_messages: vec![],
                 session_id: session_id.clone(),
                 server_revision: SafeU64::from_u32(5),
                 server_text: "Latest text from window B".to_owned(),

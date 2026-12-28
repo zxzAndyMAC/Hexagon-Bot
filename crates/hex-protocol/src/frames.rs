@@ -1129,6 +1129,8 @@ pub enum CommandRequest {
         session_id: SessionId,
     },
     SendMessage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retire_queued_item_id: Option<Box<str>>,
         session_id: SessionId,
         text: String,
         /// Legacy/inline attachment references (`FileRef` / `ElementAnnotation` only).
@@ -1291,6 +1293,10 @@ pub enum CommandRequest {
     NavigateBrowser {
         session_id: SessionId,
         action: BrowserNavigationAction,
+    },
+    SetBrowserScreencast {
+        session_id: SessionId,
+        active: bool,
     },
     CaptureBrowserFrame {
         session_id: SessionId,
@@ -1825,6 +1831,8 @@ pub enum CommandRequest {
 
     // Wave 3.3B (2D): Idempotent upsert/clear of daemon SQLite per-session composer draft
     SaveSessionDraft {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        queued_messages: Vec<crate::PersistedQueuedMessage>,
         session_id: SessionId,
         text: String,
         /// Newly staged one-time tokens from host private media upload (`AssetStore`).
@@ -2490,6 +2498,10 @@ pub enum CommandResponse {
         session_id: SessionId,
         viewport: BrowserViewport,
         outcome_unknown: bool,
+    },
+    BrowserScreencastUpdated {
+        session_id: SessionId,
+        active: bool,
     },
     BrowserFrameCaptured {
         frame: BrowserFrameSummary,

@@ -698,10 +698,27 @@ fn inv_d81_01_tier2_binary_drift_fail_closed_and_scan_stability() -> Test {
 fn inv_d81_02_non_composer_http_service_never_shadows_tier2_compose_draft() -> Test {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_tmp, home, _repo) = temp_root("hx-d81-02-")?;
-    install_fake_codex(
+    let cli = install_fake_codex(
         &home,
         r#"{"rationale":"Tier2 drafted bot","members":[{"name":"Tier2Bot","soul":"Built by Tier 2 Codex"}]}"#,
     )?;
+    let starts = home.join("cli-starts");
+    let inference = home.join("cli-inference");
+    let script = fs::read_to_string(&cli)?
+        .replacen(
+            "#!/bin/sh",
+            &format!("#!/bin/sh\necho x >> '{}'", starts.display()),
+            1,
+        )
+        .replacen(
+            r#"*'"method":"thread/start"'*)"#,
+            &format!(
+                r#"*'"method":"thread/start"'*) touch '{}' ;"#,
+                inference.display()
+            ),
+            1,
+        );
+    write_exec(&cli, &script)?;
 
     // Loopback HTTP server supporting /models, MinimalGeneration, and ComposeDraft chat completion.
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -778,7 +795,13 @@ fn inv_d81_02_non_composer_http_service_never_shadows_tier2_compose_draft() -> T
         },
     )?;
 
-    // Part A: non-composer HTTP service is Verified, Tier 2 Codex is Ready -> StartComposeDraft MUST pick Tier 2!
+    // Part A: a ready native route cannot be used for background work.
+    assert_eq!(
+        codex_b.dispatch_readiness,
+        Some(BackendDispatchReadiness::ReadyDirect)
+    );
+    let baseline = fs::read_to_string(&starts)?;
+    assert!(!baseline.is_empty() && !inference.exists());
     let db_path = home.join(".hexagon/v2/db/main.sqlite");
     let A::ComposeDraftStarted { draft_id } = command(
         &mut c,
@@ -796,10 +819,11 @@ fn inv_d81_02_non_composer_http_service_never_shadows_tier2_compose_draft() -> T
     };
     let origin = wait_draft_origin(&db_path, &draft_id, Duration::from_secs(12))?;
     assert_eq!(
-        origin["ModelGenerated"]["backend_id"].as_str(),
-        Some(codex_b.backend_id.as_str()),
-        "non-composer HTTP service must NOT shadow Tier 2 into OfflineTemplate; got {origin:?}"
+        origin,
+        serde_json::json!({"OfflineTemplate":{"reason":"NoAuthorizedProvider"}})
     );
+    assert_eq!(fs::read_to_string(&starts)?, baseline);
+    assert!(!inference.exists());
     assert_eq!(http_draft_hits.load(Ordering::Acquire), 0);
 
     // Part B: designate HTTP service as background_utility_route (composer == true) -> HTTP composer takes priority!
@@ -1412,6 +1436,7 @@ fn inv_d81_05_and_06_and_10_truncated_tool_preservation_and_l1_prompt() -> Test 
         } = command(
             c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: prompt.into(),
                 attachments: vec![],

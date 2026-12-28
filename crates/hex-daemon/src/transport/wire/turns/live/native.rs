@@ -1100,7 +1100,13 @@ impl NativeRun {
                     .map(|op| op.rel_path().to_owned())
                     .collect();
                 let target = approval_parse::format_batch_approval_paths(&paths);
-                let destructive = patch.has_delete() || target != paths.join(", ");
+                let skill = paths
+                    .iter()
+                    .any(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false));
+                if skill {
+                    require(target == paths.join(", "))?;
+                }
+                let destructive = skill || patch.has_delete() || target != paths.join(", ");
                 patch_paths = Some(paths);
                 (
                     ControlledRequest::Patch(patch),
@@ -1110,10 +1116,7 @@ impl NativeRun {
                 )
             }
             tools::TOOL_RUN_SHELL => {
-                require(
-                    self.policy.allow_shell
-                        && !self.binding.linked_roots.iter().any(|r| r.read_only),
-                )?;
+                require(self.policy.allow_shell)?;
                 let shell: tools::bash_tool::RunShellArgs =
                     serde_json::from_value(args.clone()).map_err(|_| Error::Denied)?;
                 // Native commands bound the 4 KiB header separately from validated literal heredocs.
@@ -1223,6 +1226,7 @@ impl NativeRun {
             };
             check()?;
             preflight()?;
+            let mut confirmed = None;
             if let Some(id) = grant {
                 approval = Some(publish_reused_session_grant(
                     &self.rt,
@@ -1241,6 +1245,7 @@ impl NativeRun {
                     decision,
                     ToolApprovalResolution::ApprovedOnce | ToolApprovalResolution::ApprovedSession
                 ))?;
+                confirmed = Some(id);
                 let a = active.clone();
                 let key = call_id.clone();
                 approval = Some(self.rt.store.db.call(move |db| {
@@ -1254,7 +1259,7 @@ impl NativeRun {
             preflight()?;
             self.effect_dispatched.store(true, Ordering::Release);
             self.host_executing.store(true, Ordering::Release);
-            Ok(())
+            Ok(confirmed)
         });
         let executing = self.host_executing.swap(false, Ordering::AcqRel);
         // A path or policy can change during the prompt. Retire only this attempt's new grant
@@ -1270,7 +1275,9 @@ impl NativeRun {
                 Ok(())
             })?;
         }
-        if executing && !self.active.load(Ordering::Acquire) {
+        if executing
+            && (!self.active.load(Ordering::Acquire) || self.guard.cancel_token().is_cancelled())
+        {
             self.unresolved_direct_effect.store(true, Ordering::Release);
         } else if let Some(mut receipt) = approval {
             // Approval is not a commit. Only a successful host executor settles the call.

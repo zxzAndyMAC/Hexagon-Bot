@@ -411,6 +411,7 @@ fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test<TurnId> 
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],
@@ -1122,6 +1123,7 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
 
     // Reject invalid diff_annotation path traversal.
     let bad = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session.session_id.clone(),
         text: "bad ann".into(),
         attachments: vec![],
@@ -1150,6 +1152,7 @@ fn steer_turn_tool_boundary_and_diff_annotations_preserve_l0_l1_l2_prefix() -> T
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session.session_id.clone(),
         text: "review with comments".into(),
         attachments: vec![],
@@ -1712,6 +1715,7 @@ fn steer_turn_non_destructive_attachments_and_image_fail_closed() -> Test {
         result: A::MessageAccepted { .. },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session.session_id.clone(),
         text: "use surviving doc token".into(),
         attachments: vec![],

@@ -519,6 +519,7 @@ fn wire_get_turn_diff_sha256_and_revert_turn_hunk_cas_and_active_turn_guards() -
         },
         ..
     } = client.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "Apply two hunks".into(),
         attachments: vec![],
@@ -645,6 +646,7 @@ fn wire_get_turn_diff_sha256_and_revert_turn_hunk_cas_and_active_turn_guards() -
     // 5. Active running turn on session -> RevertTurnHunk returns Conflict.
     assert!(matches!(
         client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Keep turn running".into(),
             attachments: vec![],
@@ -855,6 +857,7 @@ fn run_loopback_turn(
         },
         ..
     } = client.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: prompt.into(),
         attachments: vec![],
@@ -1143,6 +1146,7 @@ fn r2_p1_1_dual_ledger_sync_and_running_turn_checkpoint_conflict() -> Test {
     // 3. Active running turn blocks RevertTurnCheckpoint with Conflict.
     assert!(matches!(
         client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: "Hold turn active".into(),
             attachments: vec![],

@@ -573,6 +573,7 @@ pub(super) fn dispatch(
         session_id,
         text,
         attachments,
+        retire_queued_item_id,
         mut mentions,
         override_backend_id,
         override_model_id,
@@ -621,7 +622,13 @@ pub(super) fn dispatch(
     }
     s.is_running = true;
     let reply_to = w3_work::reply(db, &s, reply_to)?;
-    drafts::retire_draft(db, &session_id, &attachments, now()?.get())?;
+    drafts::retire_draft(
+        db,
+        &session_id,
+        &attachments,
+        retire_queued_item_id.as_deref(),
+        now()?.get(),
+    )?;
     if matches!(s.target, SessionTarget::GroupChat { .. })
         && let Some(fyi) = &data.resources.piggybacked_fyi
     {

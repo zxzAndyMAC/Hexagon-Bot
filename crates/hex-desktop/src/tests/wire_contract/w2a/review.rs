@@ -375,6 +375,7 @@ async fn review_partial_write_retired_before_ack() -> Test {
     let request = ClientFrame::Command {
         request_id: "partial".into(),
         command: C::SendMessage {
+            retire_queued_item_id: None,
             session_id: "s".into(),
             text: "x".repeat(63 * 1024),
             attachments: vec![],

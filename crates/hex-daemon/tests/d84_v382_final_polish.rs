@@ -175,6 +175,7 @@ fn send_message(
     command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: text.into(),
             attachments: vec![],
@@ -1581,7 +1582,12 @@ done
             assert!(
                 tool_receipts
                     .iter()
-                    .all(|r| r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")),
+                    .all(|r| if r.tool_name=="native_permission_denied" {
+                        r.affected_target.is_none() && r.call_id.strip_prefix("denied:").is_some_and(|id| uuid::Uuid::parse_str(id).is_ok_and(|v| v.get_version_num()==7 && v.to_string()==id)) && r.status==ToolExecutionStatus::Failed
+                            && r.tier == hex_protocol::ToolExecutionTier::WriteOrCommandCard
+                            && r.digest.is_none() && r.payload.is_none()
+                            && matches!(r.summary.split_once(": "),Some(("SchemaRejected"|"ProtectedPathDenied"|"PolicyDenied"|"ReadOnlyPlanDenied",detail)) if !detail.is_empty())
+                    } else {r.digest.as_ref().is_some_and(|d| d.as_str() == "settled")}),
                 "{tool_receipts:?}"
             );
         }

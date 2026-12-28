@@ -404,6 +404,7 @@ fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test<TurnId> 
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],
@@ -646,7 +647,7 @@ fn guardian_triage_layer1_layer2_zero_llm_and_layer3_live_classification() -> Te
         &mut p_io,
         "c-l3-allow",
         "run_shell",
-        &json!({"command": "printf 'alpha\\nbeta\\n' | head -n 1"}),
+        &json!({"command": "printf '%s\\n' alpha beta | head -n 1"}),
         30,
     )?;
     let (mut g_io, g_req) = accept_http_json(&utility)?;
@@ -669,7 +670,7 @@ fn guardian_triage_layer1_layer2_zero_llm_and_layer3_live_classification() -> Te
         &mut p_io,
         "c-l3-esc",
         "run_shell",
-        &json!({"command": "printf 'x\\n' | cat"}),
+        &json!({"command": "printf '%s\\n' x | cat"}),
         40,
     )?;
     drop(p_io);
@@ -728,7 +729,7 @@ fn guardian_fail_closed_on_timeout_corrupt_json_and_missing_route() -> Test {
         &mut p_io,
         "c-timeout",
         "run_shell",
-        &json!({"command": "printf 'slow\\n' | head -n 1"}),
+        &json!({"command": "printf '%s\\n' slow | head -n 1"}),
         10,
     )?;
     drop(p_io);
@@ -755,7 +756,7 @@ fn guardian_fail_closed_on_timeout_corrupt_json_and_missing_route() -> Test {
         &mut p_io,
         "c-corrupt",
         "run_shell",
-        &json!({"command": "printf 'bad\\n' | head -n 1"}),
+        &json!({"command": "printf '%s\\n' bad | head -n 1"}),
         20,
     )?;
     drop(p_io);
@@ -790,7 +791,7 @@ fn guardian_fail_closed_on_timeout_corrupt_json_and_missing_route() -> Test {
         &mut p_io,
         "c-noroute",
         "run_shell",
-        &json!({"command": "printf 'noroute\\n' | head -n 1"}),
+        &json!({"command": "printf '%s\\n' noroute | head -n 1"}),
         30,
     )?;
     drop(p_io);
@@ -832,7 +833,7 @@ fn guardian_preserve_review_writes_on_cancel_and_survives_delete_session() -> Te
         &mut p_io,
         "c-cancel",
         "run_shell",
-        &json!({"command": "printf 'cancel-me\\n' | head -n 1"}),
+        &json!({"command": "printf '%s\\n' cancel-me | head -n 1"}),
         10,
     )?;
     drop(p_io);

@@ -127,7 +127,21 @@ pub struct ParsedPatch {
     pub ops: Vec<BatchFileOp>,
 }
 
+pub(super) type Grant = (
+    PatchApproval,
+    Option<hex_core::patch_engine::SkillWriteGrant>,
+);
+
 impl ParsedPatch {
+    pub(super) fn paths(&self) -> Vec<&str> {
+        self.ops.iter().map(BatchFileOp::rel_path).collect()
+    }
+    pub(super) fn has_skill(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| hex_core::privacy_shield::is_safe_workspace_skill_path(op.rel_path(), false))
+    }
+
     pub fn primary_rel_path(&self) -> &str {
         self.ops.first().map_or("", BatchFileOp::rel_path)
     }
@@ -184,8 +198,10 @@ pub fn parse_patch_args(args: &Value) -> std::result::Result<ParsedPatch, String
 }
 
 fn parse_batch_item(item: RawBatchItem) -> std::result::Result<BatchFileOp, String> {
-    files::validate_rel_path(&item.rel_path)
-        .map_err(|_| "Invalid or unsafe relative path".to_owned())?;
+    if !hex_core::privacy_shield::is_safe_workspace_skill_path(&item.rel_path, false) {
+        files::validate_rel_path(&item.rel_path)
+            .map_err(|_| "Invalid or unsafe relative path".to_owned())?;
+    }
     if item.rel_path == ".hexignore"
         || item
             .rel_path
@@ -302,7 +318,7 @@ pub(super) fn execute_apply_patch(
     call_id: &str,
     parsed: &ParsedPatch,
     effective_mode: CoreMode,
-    approval: PatchApproval,
+    approval: Grant,
 ) -> ToolCallExecution {
     match apply_patch_inner(ctx, call_id, parsed, effective_mode, approval) {
         Ok(content) => ToolCallExecution {
@@ -321,7 +337,7 @@ fn apply_patch_inner(
     call_id: &str,
     parsed: &ParsedPatch,
     effective_mode: CoreMode,
-    approval: PatchApproval,
+    approval: Grant,
 ) -> std::result::Result<String, String> {
     if ctx.cancel.is_cancelled() {
         return Err("Turn cancelled before apply_patch".to_owned());
@@ -347,7 +363,24 @@ fn apply_patch_inner(
         .root
         .shield()
         .map_err(|_| "Workspace root verification failed".to_owned())?;
+    let (approval, permit) = approval;
+    let scope = ctx
+        .root
+        .patch_context(&parsed.ops, &ctx.active.turn_id, call_id);
+    if parsed.has_skill()
+        && !permit
+            .as_ref()
+            .is_some_and(|p| p.matches(scope, &parsed.paths()))
+    {
+        return Err("Skill patch needs explicit approval".into());
+    }
     for op in &parsed.ops {
+        if hex_core::privacy_shield::is_safe_workspace_skill_path(op.rel_path(), false) {
+            ctx.root
+                .check_skill_target(op.rel_path())
+                .map_err(|_| "Invalid skill target")?;
+            continue;
+        }
         if super::is_protected_workspace_metadata_path(op.rel_path()) {
             return Err("Protected workspace metadata".into());
         }
@@ -363,7 +396,7 @@ fn apply_patch_inner(
         if let BatchFileOp::Modify { rel_path, hunks } = op {
             let current = ctx
                 .root
-                .read_managed_text(rel_path, &journal_dir)
+                .read_patch_text(rel_path, &journal_dir, permit.as_ref())
                 .map_err(|e| format!("Cannot read patch target: {e}"))?
                 .ok_or_else(|| "Cannot read patch target: not found".to_owned())?;
             let applied = apply_hunks(&current, hunks).map_err(format_patch_error)?;
@@ -398,7 +431,14 @@ fn apply_patch_inner(
     };
     let committed = ctx
         .root
-        .execute_patch_batch(effective_mode, approval, &redactor, &parsed.ops, &opts)
+        .execute_verified_batch(
+            effective_mode,
+            approval,
+            &redactor,
+            &parsed.ops,
+            &opts,
+            permit.map(|p| (p, &ctx.active.turn_id, call_id)),
+        )
         .map_err(|e| format!("Atomic batch patch failed: {e}"))?;
 
     let window = crate::transport::wire::p2::code_intel::Edit::begin(

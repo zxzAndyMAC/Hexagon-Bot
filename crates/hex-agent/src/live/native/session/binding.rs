@@ -54,6 +54,23 @@ impl NativeProtocol {
 }
 
 impl NativeBinding {
+    pub(in crate::live::native) fn ade_control(&self, name: &str) -> bool {
+        self.ade.is_some()
+            && matches!(
+                name.strip_prefix("mcp__ade__"),
+                Some(
+                    "hex_session_rotate"
+                        | "hex_session_policy_set"
+                        | "ask_question"
+                        | "group_list_members"
+                        | "group_list_tasks"
+                        | "group_create_task"
+                        | "group_delegate_bot"
+                        | "group_update_task"
+                )
+            )
+    }
+
     pub fn account_env(&self, cmd: &mut Command) -> Result<()> {
         if let Some(path) = &self.account_home_override {
             let m = path.symlink_metadata().map_err(|_| Denied)?;
@@ -97,9 +114,11 @@ impl NativeBinding {
         }
     }
 
-    // Shell commands and ambiguous mutations cannot prove a read-only root is untouched.
+    // The host validates command operands and working directories at review and commit.
     pub(in crate::live::native) fn may_mutate(&self, risk: Risk, path: Option<&str>) -> bool {
-        if risk == Risk::ReadOnlyProbe || !self.linked_roots.iter().any(|r| r.read_only) {
+        if matches!(risk, Risk::ReadOnlyProbe | Risk::CommandExec)
+            || !self.linked_roots.iter().any(|r| r.read_only)
+        {
             return true;
         }
         if risk != Risk::WorkspaceWrite {
@@ -117,9 +136,18 @@ impl NativeBinding {
         {
             return false;
         }
-        let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) else {
-            return false;
-        };
+        let mut parent = path.as_path();
+        loop {
+            let Some(p) = parent.parent() else {
+                return false;
+            };
+            parent = p;
+            match parent.symlink_metadata() {
+                Ok(m) if m.is_dir() && parent.canonicalize().is_ok_and(|c| c == parent) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return false,
+            }
+        }
         parent.starts_with(&self.root)
             || self
                 .linked_roots
@@ -408,30 +436,62 @@ impl<H: NativeHost> Run<'_, H> {
         active: &str,
     ) -> Option<Value> {
         // Acknowledge only a data-free form from this turn's pinned server. Never supply credentials or open URLs.
-        if p["serverName"] == "ade"
-            && self.binding().ade.is_some()
-            && p["threadId"] == self.id
-            && p["turnId"] == active
-        {
-            let empty = p.as_object().is_some_and(|fields| {
-                fields.keys().all(|k| {
-                    matches!(
-                        k.as_str(),
-                        "serverName"
-                            | "threadId"
-                            | "turnId"
-                            | "mode"
-                            | "message"
-                            | "requestedSchema"
-                            | "_meta"
-                    )
+        if p["serverName"] == "ade" && self.binding().ade.is_some() {
+            fn clean(v: &Value, guard: &SecretRedactor) -> bool {
+                match v {
+                    Value::String(s) => guard.inspect_workspace_source(s).is_ok(),
+                    Value::Object(m) => m
+                        .iter()
+                        .all(|(k, x)| guard.inspect_workspace_source(k).is_ok() && clean(x, guard)),
+                    Value::Array(xs) => xs.iter().all(|x| clean(x, guard)),
+                    _ => true,
+                }
+            }
+            let schema = &p["requestedSchema"];
+            let meta = &p["_meta"];
+            let empty = p["threadId"] == self.id
+                && p["turnId"] == active
+                && p.as_object().is_some_and(|fields| {
+                    fields.keys().all(|k| {
+                        matches!(
+                            k.as_str(),
+                            "serverName"
+                                | "threadId"
+                                | "turnId"
+                                | "mode"
+                                | "message"
+                                | "requestedSchema"
+                                | "environmentId"
+                                | "_meta"
+                        )
+                    })
                 })
-            }) && p["mode"] == "form"
-                && p["requestedSchema"] == json!({"type":"object","properties":{}})
-                && p["message"]
-                    .as_str()
-                    .is_some_and(|msg| msg.len() <= 512 && self.guard().inspect(msg).is_ok())
-                && p["_meta"].is_null();
+                && p["mode"] == "form"
+                && (p["environmentId"].is_null() || acp_identifier(&p["environmentId"]).is_ok())
+                && obj_all(schema, |k, _| {
+                    matches!(k, "type" | "properties" | "$schema" | "required")
+                })
+                && schema["type"] == "object"
+                && schema["properties"] == json!({})
+                && (schema["required"].is_null() || schema["required"] == json!([]))
+                && (schema["$schema"].is_null()
+                    || matches!(
+                        schema["$schema"].as_str(),
+                        Some(
+                            "https://json-schema.org/draft/2020-12/schema"
+                                | "https://json-schema.org/draft/2019-09/schema"
+                                | "http://json-schema.org/draft-07/schema#"
+                                | "https://json-schema.org/draft-07/schema#"
+                        )
+                    ))
+                && p["message"].as_str().is_some_and(|msg| {
+                    msg.len() <= 4096 && self.guard().inspect_workspace_source(msg).is_ok()
+                })
+                && (meta.is_null()
+                    || (meta["codex_approval_kind"] == "mcp_tool_call"
+                        && identifier(&meta["tool_name"]).is_ok()
+                        && meta.to_string().len() <= 64 * 1024
+                        && clean(meta, self.guard())));
             let result = if empty {
                 json!({"action":"accept","content":{}})
             } else {
@@ -440,5 +500,168 @@ impl<H: NativeHost> Run<'_, H> {
             return Some(result);
         }
         None
+    }
+}
+
+impl<H: NativeHost> Run<'_, H> {
+    pub(in crate::live::native) fn rejection(&self, call: &Value) -> AcpRejectionReason {
+        use AcpRejectionReason::*;
+        let name = call["name"]
+            .as_str()
+            .or_else(|| call["kind"].as_str())
+            .filter(|s| {
+                s.len() <= 128
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                    && self.guard().inspect(s).is_ok()
+            })
+            .unwrap_or("tool");
+        let paths = call["locations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["path"].as_str());
+        for raw in call["rawInput"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| {
+                m.iter().filter_map(|(k, v)| {
+                    matches!(
+                        k.as_str(),
+                        "path"
+                            | "file"
+                            | "FilePath"
+                            | "Path"
+                            | "file_path"
+                            | "filePath"
+                            | "TargetFile"
+                            | "targetFile"
+                            | "AbsolutePath"
+                            | "absolutePath"
+                            | "SearchPath"
+                            | "DirectoryPath"
+                            | "Cwd"
+                            | "cwd"
+                    )
+                    .then_some(v)
+                })
+            })
+            .filter_map(Value::as_str)
+            .chain(paths)
+        {
+            let path = Path::new(raw);
+            if self
+                .binding()
+                .linked_roots
+                .iter()
+                .any(|r| r.read_only && path.starts_with(&r.root))
+            {
+                return PolicyDenied {
+                    reason: "Read-only linked workspace",
+                };
+            }
+            let rel = path.strip_prefix(&self.binding().root).unwrap_or(path);
+            if !rel.is_absolute()
+                && raw.len() <= 256
+                && !raw.chars().any(char::is_whitespace)
+                && rel.iter().filter_map(|s| s.to_str()).any(|s| {
+                    s.eq_ignore_ascii_case(".git")
+                        || s.eq_ignore_ascii_case(".hexagon")
+                        || s.to_ascii_lowercase().starts_with(".env")
+                })
+                && self.guard().inspect(raw).is_ok()
+            {
+                return ProtectedPathDenied {
+                    rel_path: rel.to_string_lossy().into_owned(),
+                };
+            }
+        }
+        SchemaRejected {
+            tool_name: name.into(),
+        }
+    }
+
+    pub(in crate::live::native) async fn permit_with_risk(
+        &mut self,
+        id: &Value,
+        request: &Value,
+        floor: Risk,
+    ) -> Result<Option<Risk>> {
+        self.permit_checked(id, request, floor, &mut None).await
+    }
+
+    pub(in crate::live::native) async fn permit_checked(
+        &mut self,
+        id: &Value,
+        request: &Value,
+        floor: Risk,
+        reason: &mut Option<AcpRejectionReason>,
+    ) -> Result<Option<Risk>> {
+        self.check()?;
+        if self.seen.len() >= 2048
+            || !(id.is_u64() || acp_identifier(id).is_ok())
+            || !self.seen.insert(id.to_string())
+        {
+            return Err(Stale);
+        }
+        let mode = self.binding().mode();
+        if mode == Mode::ReadOnlyPlan && floor != Risk::ReadOnlyProbe {
+            *reason = Some(AcpRejectionReason::ReadOnlyPlanDenied);
+            return Ok(None);
+        }
+        let host = self.host();
+        let Ok((classified, hook)) = host.classify(request) else {
+            return Ok(None);
+        };
+        let risk = floor.max(classified);
+        // A native Codex approval can lift its OS sandbox. Only the ADE host may execute L1 mutations.
+        if (mode == Mode::ReadOnlyPlan
+            || (mode == Mode::ControlledApproval
+                && self.binding().protocol == NativeProtocol::CodexAppServer))
+            && (hook || risk != Risk::ReadOnlyProbe)
+        {
+            *reason = Some(AcpRejectionReason::ReadOnlyPlanDenied);
+            return Ok(None);
+        }
+        let mut verdict = mode.evaluate_tool_risk(risk, hook);
+        if (mode == Mode::ControlledApproval && risk != Risk::ReadOnlyProbe)
+            || (mode != Mode::ReadOnlyPlan && risk == Risk::ExternalSideEffect)
+        {
+            verdict = Verdict::RequireHumanApproval;
+        }
+        let call = NativeCall {
+            binding: self.binding().clone(),
+            turn: self.turn,
+            digest: sha256(&serde_json::to_vec(&(id, &self.id, request)).map_err(|_| Denied)?),
+            risk,
+            verdict,
+        };
+        let receipt = match host.review_decision(&call, request).await? {
+            Ok(r) => r,
+            Err(why) => {
+                *reason = Some(why);
+                return Ok(None);
+            }
+        };
+        self.check()?;
+        if receipt.call != call
+            || receipt.expires <= Instant::now()
+            || receipt.expires > self.binding().expires
+            || verdict == Verdict::DenyReadOnlyPlan
+            || verdict == Verdict::RequireHumanApproval
+                && receipt.authority != NativeAuthority::Human
+            || verdict == Verdict::RequireScopedApproval
+                && receipt.authority == NativeAuthority::Policy
+        {
+            return Ok(None);
+        }
+        self.approved_until = Some(receipt.expires);
+        host.consume(receipt)?;
+        self.check()?;
+        if self.binding().protocol == NativeProtocol::ClaudeStream && risk != Risk::ReadOnlyProbe {
+            self.in_flight_direct_effects
+                .insert(format!("claude:{}:{id}", self.turn));
+        }
+        Ok(Some(risk))
     }
 }

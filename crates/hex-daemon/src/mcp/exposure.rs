@@ -551,6 +551,39 @@ impl GroupCoordBinding {
         out
     }
 }
+pub(super) fn annotate(tools: &mut [Value]) {
+    for tool in tools {
+        tool["annotations"] = annotations(tool["name"].as_str().unwrap_or_default());
+    }
+}
+fn annotations(name: &str) -> Value {
+    let read = matches!(
+        name,
+        "group_list_members"
+            | "group_list_tasks"
+            | TOOL_BROWSER_SNAPSHOT
+            | TOOL_BROWSER_DIAGNOSTICS
+            | TOOL_HEX_PROC_READ_LOG
+            | TOOL_HEX_PROC_LIST_PORTS
+            | TOOL_SEARCH_NAME
+    );
+    let destructive = !read
+        && !matches!(
+            name,
+            "group_create_task" | "ask_question" | TOOL_BROWSER_OPEN | TOOL_HEX_PROC_START
+        );
+    let open = matches!(
+        name,
+        TOOL_BROWSER_NAVIGATE
+            | TOOL_BROWSER_INTERACT
+            | TOOL_HEX_PROC_START
+            | MCP_INVOKE_NAME
+            | "run_shell"
+            | "group_delegate_bot"
+    );
+    json!({"readOnlyHint":read,"destructiveHint":destructive,"idempotentHint":read,"openWorldHint":open})
+}
+
 pub(super) fn ade_tools(
     surface: super::AdeToolSurface,
     store: &super::Store,

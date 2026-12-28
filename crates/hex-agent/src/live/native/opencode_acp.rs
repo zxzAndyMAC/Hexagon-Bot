@@ -1,7 +1,9 @@
 //! OpenCode local ACP execution kernel (`opencode acp --cwd <root> --print-logs`).
 //! Zero localhost TCP ports: strictly NDJSON ACP over stdio inside an isolated PGID.
 
-use super::session::{NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, identifier};
+use super::session::{
+    NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, acp_identifier, identifier,
+};
 use super::*;
 use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
@@ -241,29 +243,30 @@ impl<H: NativeHost> Run<'_, H> {
     async fn oc_perm(
         &mut self,
         v: &Value,
-        rej: &mut bool,
+        rej: &mut Option<session::AcpRejectionReason>,
         used: &mut HashMap<String, bool>,
     ) -> Result<()> {
         let (p, call, id) = (&v["params"], &v["params"]["toolCall"], &v["id"]);
         let floor = self.binding().acp_floor(call);
         let opts = p["options"].as_array().map_or(&[][..], Vec::as_slice);
+        *rej = None;
         let selected = if p["sessionId"] == self.id
-            && let Ok(cid) = identifier(&call["toolCallId"])
+            && let Ok(cid) = acp_identifier(&call["toolCallId"])
             && (used.len() < MAX_CALLS || used.contains_key(cid))
             && used.insert(cid.to_owned(), false).is_none()
             && call["rawInput"].is_object()
             && self.binding().acp_writable(call, floor)
             && let Some(allow) = pick_opt(opts, "allow_once")
-            && let Some(risk) = self.permit_with_risk(id, p, floor).await?
+            && let Some(risk) = self.permit_checked(id, p, floor, rej).await?
         {
-            *rej = false;
             used.insert(cid.to_owned(), true);
             if risk != ToolRiskClass::ReadOnlyProbe {
                 self.in_flight_direct_effects.insert(cid.to_owned());
             }
             Some(allow)
         } else if self.check().is_ok() {
-            *rej = true;
+            self.host()
+                .on_acp_rejection(rej.get_or_insert_with(|| self.rejection(call)))?;
             pick_opt(opts, "reject_once")
         } else {
             None
@@ -302,8 +305,8 @@ impl<H: NativeHost> Run<'_, H> {
             st.image,
         )?;
         self.send(prompt).await?;
-        let (mut h, mut rej, mut done) = (crate::harness::Harness::default(), false, 0u32);
-        let rej_msg = Value::String("Requested action was rejected.".into());
+        let (mut h, mut rej, mut done) = (crate::harness::Harness::default(), None, 0u32);
+
         loop {
             let mut v = self.pipe.read().await?;
             if v["jsonrpc"] != "2.0" {
@@ -319,12 +322,17 @@ impl<H: NativeHost> Run<'_, H> {
                 && v["params"]["sessionId"] == self.id
                 && upd["sessionUpdate"] == "tool_call_update"
                 && let Some(status) = upd["status"].as_str()
-                && let Ok(cid) = identifier(&upd["toolCallId"])
+                && let Ok(cid) = acp_identifier(&upd["toolCallId"])
                 && settle_call(&mut st.used, cid, status, |key, failed| {
-                    self.host().on_tool_result(key, failed)
+                    let error = gemini::acp_failure(upd, self.guard());
+                    if let Some(msg) = &error {
+                        self.host().on_failed_effect(key, msg)?;
+                    }
+                    self.host().on_tool_result(key, failed || error.is_some())
                 })?
                 && self.in_flight_direct_effects.remove(cid)
                 && status == "completed"
+                && gemini::acp_failure(upd, self.guard()).is_none()
             {
                 self.host().on_direct_effect_settled(cid);
                 done += 1;
@@ -341,9 +349,9 @@ impl<H: NativeHost> Run<'_, H> {
                 if inspect_auth_required(&v, self.guard()).is_some() {
                     return Err(Unavailable);
                 }
-                if v.get("error").is_some() && rej && self.check().is_ok() {
+                if v.get("error").is_some() && rej.is_some() && self.check().is_ok() {
                     if done == 0 && self.text.trim().is_empty() {
-                        self.delta(&rej_msg)?;
+                        self.delta(&Value::String(rej.as_ref().ok_or(Denied)?.message()))?;
                     }
                     return Ok(());
                 }
@@ -357,10 +365,10 @@ impl<H: NativeHost> Run<'_, H> {
                 match ev {
                     Payload::Delta(_, c) => self.delta(&Value::String(c))?,
                     Payload::Terminal(Stop::Completed | Stop::Cancelled | Stop::Refused)
-                        if rej && self.check().is_ok() =>
+                        if rej.is_some() && self.check().is_ok() =>
                     {
                         if done == 0 && self.text.trim().is_empty() {
-                            self.delta(&rej_msg)?;
+                            self.delta(&Value::String(rej.as_ref().ok_or(Denied)?.message()))?;
                         }
                         return Ok(());
                     }

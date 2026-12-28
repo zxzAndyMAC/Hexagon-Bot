@@ -259,6 +259,10 @@ pub(crate) struct OpenExternalHttpsArgs {
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReadLocalPreviewFileArgs {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub scope_id: Option<String>,
     pub path: String,
 }
 
@@ -556,8 +560,7 @@ async fn read_local_preview_file(
     if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }
-    let path = args.path;
-    let file = files::blocking(move || local_preview::read_local_preview_file(&path)).await??;
+    let file = local_preview::preview(&state, args).await?;
     if state.page() != page || !workspace::valid_document(&view, &state, page) {
         return Err(denied());
     }

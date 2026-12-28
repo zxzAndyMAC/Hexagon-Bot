@@ -475,12 +475,41 @@ fn sha256_json(val: &impl serde::Serialize) -> Result<[u8; 32], Box<dyn std::err
 fn boundary_1_no_llm_engine_fails_closed_with_open_engine_center_and_zero_pollution() -> TestResult
 {
     let mut d = TestDaemon::start_host()?;
-    let frame = d.command_frame(C::StartHiringSession {
+    let request = |preferred_backend_id| C::StartHiringSession {
         role_intent: "Rust systems architect".into(),
         workspace_scope_id: None,
         target_group_id: None,
-        preferred_backend_id: None,
-    })?;
+        preferred_backend_id,
+    };
+    let A::HiringSessionUpdated { session } = d.command(request(None))? else {
+        return Err("expected offline candidate".into());
+    };
+    let candidate = session.current_candidate.ok_or("missing candidate")?;
+    assert_eq!(session.role_intent, "Rust systems architect");
+    assert_eq!(candidate.display_name, "Systems architect 1");
+    assert_eq!(
+        candidate.work_soul_summary,
+        "Map interfaces, constraints and trade-offs before choosing a design. Rust systems architect"
+    );
+    assert!(candidate.recommended_backend_id.is_none() && candidate.recommended_model_id.is_none());
+    assert!(matches!(
+        d.command(C::CancelHiringSession {
+            hiring_id: session.hiring_id,
+            reason: HiringCancelReason::UserCancelled,
+        })?,
+        A::HiringSessionClosed { .. }
+    ));
+    let empty = |d: &TestDaemon| -> TestResult {
+        let count: i64 = Connection::open(d.db_path())?.query_row(
+            "SELECT (SELECT count(*) FROM hiring_sessions) + (SELECT count(*) FROM hiring_candidates)", [], |r| r.get(0)
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    };
+    empty(&d)?;
+    let frame = d.command_frame(request(Some(hex_protocol::BackendId::new(
+        Uuid::now_v7().to_string(),
+    ))))?;
     match frame {
         ServerFrame::Error { error, .. } => {
             assert_eq!(error.code, ErrorCode::BackendUnavailable);
@@ -491,6 +520,7 @@ fn boundary_1_no_llm_engine_fails_closed_with_open_engine_center_and_zero_pollut
         }
         other => return Err(format!("expected BackendUnavailable, got {other:?}").into()),
     }
+    empty(&d)?;
     assert!(matches!(
         d.query(Q::GetActiveHiringSession)?,
         R::ActiveHiringSession { session: None }

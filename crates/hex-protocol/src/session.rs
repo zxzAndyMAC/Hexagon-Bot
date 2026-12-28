@@ -250,6 +250,45 @@ pub const MAX_SESSION_DRAFT_ATTACHMENTS: usize = 8;
 /// Maximum UTF-8 byte length permitted for each `SaveSessionDraft.attachment_tokens` entry (`128` B).
 pub const MAX_SESSION_DRAFT_TOKEN_BYTES: usize = 128;
 
+pub const MAX_SESSION_DRAFT_QUEUED_MESSAGES: usize = 16;
+pub const MAX_QUEUED_MESSAGE_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_QUEUED_MESSAGE_MENTIONS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PersistedQueuedMessage {
+    pub id: String,
+    pub text: String,
+    pub mentions: Vec<BotId>,
+    pub created_at_ms: SafeU64,
+}
+#[must_use]
+pub fn valid_queue_id(id: &str) -> bool {
+    !id.trim().is_empty() && id.len() <= 64 && !id.chars().any(char::is_control)
+}
+#[must_use]
+pub fn valid_draft_queue(
+    text: &str,
+    stash: Option<&str>,
+    queue: &[PersistedQueuedMessage],
+) -> bool {
+    let mut total = text.len() + stash.map_or(0, str::len);
+    queue.len() <= MAX_SESSION_DRAFT_QUEUED_MESSAGES
+        && queue.iter().enumerate().all(|(i, q)| {
+            total += q.text.len();
+            valid_queue_id(&q.id)
+                && !queue[..i].iter().any(|other| other.id == q.id)
+                && !q.text.trim().is_empty()
+                && q.text.len() <= MAX_QUEUED_MESSAGE_TEXT_BYTES
+                && !q
+                    .text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                && q.mentions.len() <= MAX_QUEUED_MESSAGE_MENTIONS
+                && q.mentions.iter().all(|m| valid_queue_id(m.as_str()))
+        })
+        && total <= MAX_SESSION_DRAFT_COMBINED_BYTES
+}
+
 /// Persisted content-addressed draft attachment with transparent disk-liveness state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct SessionDraftAttachment {
@@ -281,6 +320,8 @@ pub struct SessionDraftAttachment {
 /// Durable per-session composer draft persisted in daemon SQLite (`session_drafts`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct SessionDraft {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_messages: Vec<PersistedQueuedMessage>,
     pub session_id: SessionId,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

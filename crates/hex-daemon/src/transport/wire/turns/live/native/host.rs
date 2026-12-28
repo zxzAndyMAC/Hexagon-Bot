@@ -526,12 +526,13 @@ impl NativeHost for NativeRun {
             }
             return Err(Denied);
         };
-        let op = Operation::parse(
+        let op = Operation::parse_bound(
             request,
             root,
             &self.redactor,
             self.route.live_probe().is_some_and(|p| p.direct()),
             self.policy.allow_shell,
+            Some(&self.binding),
         )
         .map_err(|_| Denied)?;
         Ok((op.risk(), op.is_push_or_hook()))
@@ -542,20 +543,28 @@ impl NativeHost for NativeRun {
         call: &NativeCall,
         request: &Value,
     ) -> agent::Result<Option<NativeReceipt>> {
+        Ok(self.review_decision(call, request).await?.ok())
+    }
+    async fn review_decision(
+        &self,
+        call: &NativeCall,
+        request: &Value,
+    ) -> agent::Result<agent::live::NativeDecision> {
         let approved = self
             .review_operation(call, request)
             .await
             .map_err(|_| Denied)?;
         // Evidence is advisory. Failed revalidation leaves all Shadow paths visible.
-        if approved.is_some()
+        if approved.is_ok()
             && matches!(call.risk, Risk::WorkspaceWrite | Risk::DestructiveMutation)
             && let Some(root) = &self.root
-            && let Ok(op) = Operation::parse(
+            && let Ok(op) = Operation::parse_bound(
                 request,
                 root,
                 &self.redactor,
                 self.route.live_probe().is_some_and(|p| p.direct()),
                 self.policy.allow_shell,
+                Some(&self.binding),
             )
             && let Ok(mut writes) = self.write_paths.lock()
         {
@@ -604,8 +613,12 @@ impl NativeHost for NativeRun {
         self.tools_confirmed.store(true, Ordering::Release);
     }
     fn set_unresolved_direct_effects(&self, unresolved: bool) {
-        self.unresolved_direct_effect
-            .store(unresolved, Ordering::Release);
+        // Dropping the native pipe cancels the same token as ADE. Latch an in-flight
+        // host effect before cancellation can unwind it and clear host_executing.
+        self.unresolved_direct_effect.fetch_or(
+            unresolved || self.host_executing.load(Ordering::Acquire),
+            Ordering::AcqRel,
+        );
     }
 
     fn on_tool_result(&self, key: &str, failed: bool) -> agent::Result<()> {
@@ -616,6 +629,56 @@ impl NativeHost for NativeRun {
             .get_mut(key)
             .and_then(Option::take);
         self.post_hook(hook.as_ref(), failed).map_err(|_| Denied)
+    }
+
+    fn on_acp_rejection(&self, reason: &agent::live::AcpRejectionReason) -> agent::Result<()> {
+        if matches!(reason, agent::live::AcpRejectionReason::UserDeclined) {
+            return Ok(());
+        }
+        let summary = reason.message();
+        let turn = self.lane.active.turn_id.clone();
+        self.rt
+            .store
+            .db
+            .write(move |db| {
+                Active::get(db, &turn)?.publish_tool(
+                    db,
+                    ToolReceiptSummary {
+                        call_id: format!("denied:{}", fresh()),
+                        tool_name: "native_permission_denied".into(),
+                        tier: ToolExecutionTier::WriteOrCommandCard,
+                        status: ToolExecutionStatus::Failed,
+                        summary,
+                        digest: None,
+                        affected_target: None,
+                        payload: None,
+                    },
+                    None,
+                )
+            })
+            .map_err(|_| Denied)?;
+        self.rt.changes.notify();
+        Ok(())
+    }
+
+    fn on_failed_effect(&self, key: &str, summary: &str) -> agent::Result<()> {
+        let Some(mut receipt) = pop_settled_receipt(
+            &mut *self.in_flight_receipts.lock().map_err(|_| Denied)?,
+            key,
+        ) else {
+            return Ok(());
+        };
+        receipt.status = ToolExecutionStatus::Failed;
+        receipt.digest = None;
+        receipt.summary = summary.into();
+        let turn = self.lane.active.turn_id.clone();
+        self.rt
+            .store
+            .db
+            .write(move |db| Active::get(db, &turn)?.publish_tool(db, receipt, None))
+            .map_err(|_| Denied)?;
+        self.rt.changes.notify();
+        Ok(())
     }
 
     fn on_direct_effect_settled(&self, effect_key: &str) {

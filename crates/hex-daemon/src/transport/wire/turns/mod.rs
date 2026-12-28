@@ -654,6 +654,118 @@ struct Active {
     summary: TurnSummary,
 }
 record!(Active, TurnId, turn_id);
+#[derive(Default)]
+pub(super) struct RunTools {
+    through: i64,
+    running: Vec<(String, String, ActiveRunPhase)>,
+}
+impl RunTools {
+    // Scan each committed delta once. Never poll, retain output, or replay prior turns.
+    fn update(&mut self, db: &Connection, sid: &SessionId, id: &TurnId) -> Result<()> {
+        let topic = json(&StreamTopic::SessionTimeline {
+            session_id: sid.clone(),
+        })?;
+        let mut stmt = db.prepare_cached(
+            "SELECT seq,body FROM wire_log WHERE topic=? AND seq>? ORDER BY seq DESC",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![topic, self.through])?;
+        let mut through = self.through;
+        let mut events = Vec::new();
+        while let Some(row) = rows.next()? {
+            through = through.max(row.get(0)?);
+            let StreamPayload::SessionDelta { delta } = decode(row.get(1)?)? else {
+                continue;
+            };
+            match delta {
+                StreamDeltaEvent::TurnStarted { turn_id, .. } if turn_id == *id => break,
+                StreamDeltaEvent::ToolEvent {
+                    turn_id, receipt, ..
+                } if turn_id == *id => events.push(receipt),
+                _ => {}
+            }
+        }
+        for r in events.into_iter().rev() {
+            self.running.retain(|(call, _, _)| *call != r.call_id);
+            if r.status == ToolExecutionStatus::Running {
+                let phase = if matches!(
+                    r.payload,
+                    Some(ToolReceiptPayload::Approval {
+                        resolution: None,
+                        ..
+                    })
+                ) {
+                    ActiveRunPhase::WaitingApproval
+                } else {
+                    ActiveRunPhase::ToolExecuting
+                };
+                self.running.push((r.call_id, r.tool_name, phase));
+            }
+        }
+        self.through = through;
+        Ok(())
+    }
+}
+pub(super) fn active_runs(
+    db: &Connection,
+    tools: &mut std::collections::HashMap<TurnId, RunTools>,
+) -> Result<Vec<ActiveRunEntry>> {
+    let mut runs = Vec::new();
+    for a in Active::all(db)? {
+        let t = a.summary;
+        let mut phase = match t.state {
+            TurnState::Streaming => ActiveRunPhase::Streaming,
+            TurnState::Queued | TurnState::Switching => ActiveRunPhase::Thinking,
+            _ => continue,
+        };
+        let s = SessionSummary::get(db, &a.session_id)?;
+        let mut name = None;
+        let cursor = tools.entry(t.turn_id.clone()).or_default();
+        cursor.update(db, &a.session_id, &t.turn_id)?;
+        if let Some((_, tool, p)) = cursor.running.last() {
+            phase = *p;
+            if !tool.trim().is_empty() && tool.len() <= 128 && !tool.chars().any(char::is_control) {
+                name = Some(tool.clone());
+            }
+        }
+        let mut title = s.title;
+        title.retain(|c| !c.is_control());
+        title.truncate(title.floor_char_boundary(256));
+        runs.push(ActiveRunEntry {
+            session_id: a.session_id,
+            turn_id: t.turn_id,
+            bot_id: t.bot_id,
+            group_id: match s.target {
+                SessionTarget::GroupChat { group_id } => Some(group_id),
+                _ => None,
+            },
+            group_task_id: None,
+            session_title: title,
+            current_tool_name: name,
+            phase,
+            started_at_ms: t.started_at_ms,
+            updated_at_ms: t.started_at_ms,
+        });
+    }
+    runs.sort_by(|a, b| a.turn_id.as_str().cmp(b.turn_id.as_str()));
+    runs.truncate(MAX_ACTIVE_RUNS);
+    tools.retain(|id, _| runs.iter().any(|r| r.turn_id == *id));
+    if json(&runs)?.len() > MAX_ACTIVE_RUNS_FRAME_BYTES {
+        for run in &mut runs {
+            run.session_title.clear();
+        }
+        if json(&runs)?.len() > MAX_ACTIVE_RUNS_FRAME_BYTES {
+            for run in &mut runs {
+                run.current_tool_name = None;
+                run.group_id = None;
+            }
+        }
+        while json(&runs)?.len() > MAX_ACTIVE_RUNS_FRAME_BYTES {
+            runs.pop();
+        }
+    }
+    Ok(runs)
+}
+
 pub(super) fn idle_service(db: &Connection, id: &ServiceId) -> Result<()> {
     let mut query = db.prepare("SELECT backend FROM route_bindings WHERE service=?")?;
     let routes = query

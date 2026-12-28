@@ -1084,8 +1084,7 @@ fn meter(
     let instruction = turns::handoff::instruction(db, s)?;
     let ws_instruction_tokens = instruction_tokens(db, &s.session_id)?;
     let segments = ContextSegments {
-        system_rules: u64::from(b.soul.estimated_tokens)
-            + instruction.len().div_ceil(4) as u64
+        system_rules: assemble::constitution(instruction, b, "").len().div_ceil(4) as u64
             + ws_instruction_tokens
             + u64::from(l.tools),
         mcp_schemas: mcp_tokens(db, &s.session_id, &b.bot_id)?,

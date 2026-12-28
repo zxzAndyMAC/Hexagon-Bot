@@ -267,6 +267,7 @@ fn ade_p0_chunked_ide_2mib_and_64kib_frame_boundaries() {
     let make_send = |text: String| ClientFrame::Command {
         request_id: RequestId::new("r"),
         command: CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text,
             attachments: Vec::new(),

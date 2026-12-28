@@ -50,6 +50,12 @@ pub(in crate::transport::wire) fn handle_steer_turn(
         Ok((ro, unknown, act, backend))
     })?;
 
+    // A completed turn can still have a mailbox until its runner drops the slot.
+    let live_slot = live_slot.filter(|_| {
+        active_row
+            .as_ref()
+            .is_some_and(|a| a.session_id == session_id)
+    });
     let (phase, capability, mailbox_opt) = if let Some(slot) = live_slot {
         let (mut ph, cap, is_maint, preempted) = slot.steer.state_snapshot();
         if preempted {

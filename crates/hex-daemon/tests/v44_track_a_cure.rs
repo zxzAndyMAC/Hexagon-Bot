@@ -26,11 +26,12 @@ const DRIVER: &str = r#"import json,sys,subprocess,pathlib,os
 home=pathlib.Path.home()
 mode=(home/'mode').read_text()
 def emit(**d): print(json.dumps(dict(jsonrpc='2.0',**d)))
-def permit(name,args,kind='other',want='yes'):
+def permit(name,args,kind='other',want='yes',key=None):
+ key=key or name
  meta=dict(antigravity=dict(autoReview=dict(mode='auto',decision='allow',trigger=dict(type='edit',detail='file'))))
- tc=dict(toolCallId=name,kind=kind,sessionUpdate='tool_call',name=name,args=args,rawInput=args,_meta=meta)
+ tc=dict(toolCallId=key,kind=kind,sessionUpdate='tool_call',name=name,args=args,rawInput=args,_meta=meta)
  opts=[dict(kind=k+'_once',optionId=i) for k,i in [('allow','yes'),('reject','no')]]
- emit(id=name,method='session/request_permission',params=dict(sessionId='agy',toolCall=tc,options=opts,_meta=meta))
+ emit(id=key,method='session/request_permission',params=dict(sessionId='agy',toolCall=tc,options=opts,_meta=meta))
  assert json.loads(next(sys.stdin))['result']['outcome']['optionId']==want
 def call(name,args,ok=True):
  if acp and name.startswith('group_'): permit('mcp__ade__'+name,args)
@@ -44,11 +45,12 @@ for row in sys.stdin:
  if 'id' not in v:continue
  if m=='initialize':out=dict(protocolVersion=1,agentCapabilities=dict(loadSession=True))
  if m in ('session/new','session/load'):
+    if mode=='hot-read':assert m=='session/new' and '--sandbox' in sys.argv
     acp=True; ade=p['mcpServers'][0]['command']
     out=dict(sessionId='agy',modes=dict(currentModeId='default'))
  if m in ('thread/start','thread/resume'):
     acp=False; server=p['config']['mcp_servers']['ade']; ade=server['command']
-    assert server['enabled'] and p['approvalsReviewer']=='user' and p['sandbox']=='read-only'
+    assert server['default_tools_approval_mode']=='approve' and server['enabled'] and p['approvalsReviewer']=='user' and p['sandbox']=='read-only'
     if m=='thread/start':assert 'mcp__ade__apply_patch' in p['developerInstructions']
     else:assert 'developerInstructions' not in p
     out=dict(thread=dict(id='lead'),approvalsReviewer='auto_review' if mode=='reviewer' else 'user',sandbox=dict(type='readOnly',networkAccess=False))
@@ -77,9 +79,13 @@ for row in sys.stdin:
         if mode=='patch':
             req=json.dumps(dict(jsonrpc='2.0',method='tools/list',id=4))+chr(10)
             tools=json.loads(subprocess.check_output([ade],input=req,text=True))['result']['tools']
+            for tool in tools:
+                assert len(tool['annotations'])==4
+                if tool['name'] in ('apply_patch','run_shell','ask_question'):
+                    assert not tool['annotations']['readOnlyHint']
             names={t['name'] for t in tools}
             assert {'apply_patch','run_shell'} <= names and not {'hex_proc_start','mcp_invoke','tool_search'} & names
-            emit(method='mcpServer/elicitation/request',id=70,params=dict(ctx,serverName='other',mode='form',requestedSchema=dict(type='object',properties={})))
+            emit(method='mcpServer/elicitation/request',id=70,params=dict(ctx,serverName='other',mode='form',message='Continue?',environmentId='local',_meta=dict(codex_approval_kind='mcp_tool_call',tool_name='apply_patch'),requestedSchema=dict(type='object',properties={},required=[],**{'$schema':'https://json-schema.org/draft/2020-12/schema'})))
             assert 'error' in json.loads(next(sys.stdin))
             for n,a in [('apply_patch',dict(op='create',rel_path=x,content='x')) for x in ['.env','.hexagon/hooks.json','link','broken','alias/file','../escape']]+[('run_shell',dict(command='cat .env'))]:
                 call(n,a,False)
@@ -87,6 +93,13 @@ for row in sys.stdin:
                 files=[dict(op='create',rel_path=x,content='data')]
                 if x=='once':files+=[dict(op='modify',rel_path='old',hunks=[dict(old_lines=['before'],new_lines=['after'])])]
                 call('apply_patch',dict(files=files),x!='denied')
+            skill='.hexagon/skills/v45/SKILL.md'
+            call('apply_patch',dict(files=[dict(op='create',rel_path=skill,content='ok'),dict(op='create',rel_path='.git/config',content='bad')]),False)
+            assert not pathlib.Path(skill).exists()
+            call('apply_patch',dict(op='create',rel_path=skill,content='ok'),False)
+            assert not pathlib.Path(skill).exists()
+            call('apply_patch',dict(op='create',rel_path=skill,content='ok'))
+            assert pathlib.Path(skill).read_text()=='ok'
             batch=[dict(op='create',rel_path='batch'+str(i),content='data') for i in range(9)]
             call('apply_patch',dict(files=batch[:8]+[dict(op='create',rel_path='.hexagon/private',content='bad')]),False)
             call('apply_patch',dict(files=batch),False)
@@ -97,10 +110,25 @@ for row in sys.stdin:
             for path in ['.env','link','broken','alias/file','.hexagon/config']:
                 call('run_shell',dict(command='echo nope > '+path),False)
             call('apply_patch',dict(rel_path='.env',op='create',content='bad'),False)
+    if acp and mode=='hot-read':
+        permit('mcp__ade__ask_question',dict(questions=[dict(question_id='q',header='test',prompt='test',options=[dict(option_id='a',label='A'),dict(option_id='b',label='B')])]),key='ask:1')
+        permit('write_to_file',dict(targetFile='unauthorized',codeContent='bad'),'edit','no','edit:blocked')
     if acp and mode in ('auto','controlled'):
         permit('write_to_file',dict(targetFile=mode,codeContent='data',TargetLintErrorIds=[],Classification='code',Importance=1),'edit')
         pathlib.Path(mode).write_text('data')
+        assert '--sandbox' not in sys.argv
         emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='write_to_file',status='completed')))
+        if mode=='auto':
+            for idx,x in enumerate(['.git/config','.env','.hexagon/hooks.json']):
+                permit('write_to_file',dict(targetFile=x,codeContent='bad'),'edit','no','deny'+str(idx))
+            skill='.hexagon/skills/auto/SKILL.md'
+            permit('write_to_file',dict(targetFile=skill,codeContent='safe'),'edit','yes','skill')
+            pathlib.Path(skill).parent.mkdir(parents=True,exist_ok=True)
+            pathlib.Path(skill).write_text('safe')
+            emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='skill',status='completed')))
+        if mode=='controlled':
+            permit('run_command',dict(CommandLine='echo test > checked',Cwd=None,WaitMsBeforeAsync=None),'execute')
+            emit(method='session/update',params=dict(sessionId='agy',update=dict(sessionUpdate='tool_call_update',toolCallId='run_command',status='completed',rawOutput=dict(exit_code=1,output='ghp_1234567890abcdefghijklmnop\nno permission'))))
     if mode.startswith('team') and not (home/mode).exists():
         assert acp==(mode=='team-agy')
         (home/mode).touch()
@@ -108,8 +136,15 @@ for row in sys.stdin:
             permit('mcp__other__group_list_tasks',{},want='no')
             permit('mcp__ade__group_update_task',{},want='no')
         else:
-            emit(method='mcpServer/elicitation/request',id=71,params=dict(ctx,serverName='ade',mode='form',message='Continue?',requestedSchema=dict(type='object',properties={})))
-            assert json.loads(next(sys.stdin))['result']['action']=='accept'
+            schema={'$schema':'https://json-schema.org/draft/2020-12/schema','type':'object','properties':{},'required':None}
+            meta=dict(codex_approval_kind='mcp_tool_call',tool_name='group_create_task',tool_description='Create task',tool_params=dict(title='Review',delegate=False))
+            form=dict(ctx,serverName='ade',environmentId='local',mode='form',message='Continue?'+'x'*600,requestedSchema=schema,_meta=meta)
+            for i,override in enumerate([{},dict(serverName='other'),dict(mode='url'),dict(requestedSchema=dict(schema,properties=dict(x={}))),dict(_meta=dict(meta,tool_params=['ghp_1234567890abcdefghijklmnop'])),dict(threadId='wrong'),dict(message='x'*4097),dict(turnId='old'),dict(_meta=dict(meta,tool_name='bad name')),dict(_meta=dict(meta,tool_description='x'*65536))]):
+                emit(method='mcpServer/elicitation/request',id=71+i,params=dict(form,**override))
+                r=json.loads(next(sys.stdin))
+                if i==1:assert r['error']['code']==-32601
+                elif i:assert r['result']['action']=='decline'
+                else:assert r['result']==dict(action='accept',content={})
         task=json.loads(call('group_create_task',dict(title='Review',delegate=False)))
         call('group_delegate_bot',dict(task_id=task['task_id'],target_bot_id=(home/'owners').read_text().splitlines()[0],instruction='Review'))
     if acp:
@@ -149,7 +184,7 @@ case "$1" in
 login) echo "Logged in using ChatGPT"; exit 0;;
 models) echo default; exit 0;;
 esac
-exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
+exec /usr/bin/python3 -IBu "$HOME/mock.py" "$@" 2>>"$HOME/fixture-error"
 "#
         );
         fs::write(&bin, stub)?;
@@ -306,6 +341,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
             fs::write(home.join("mode"), mode)?;
             fs::write(home.join("prompts"), "")?;
             let dispatched_turn_ids = call!(SendMessage {
+                retire_queued_item_id:None,
                 session_id:sid.clone(),text:mode.into(),attachments:vec![],mentions:vec![],
                 override_backend_id:acp.then(||next.backend_id.clone()),override_model_id:acp.then(||"default".into()),
                 reply_to:None,attachment_tokens:vec![],reply_target:None,diff_annotations:vec![]
@@ -317,12 +353,15 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
                     ("denied", Rejected),
                     ("once, old", ApprovedOnce),
                     ("grant", ApprovedSession),
+                    (".hexagon/skills/v45/SKILL.md", Rejected),
+                    (".hexagon/skills/v45/SKILL.md", ApprovedOnce),
                     ("(+1 more)", Rejected),
                     ("echo hello", Rejected),
                     ("printf hello", ApprovedSession),
                     ("rm -r approved", Rejected),
                 ],
-                "controlled" => vec![("controlled", ApprovedOnce)],
+                "controlled" => vec![("controlled", ApprovedOnce), ("echo test", ApprovedOnce)],
+                "auto" => vec![(".hexagon/skills/auto/SKILL.md", ApprovedOnce)],
                 _ => vec![],
             }
             .into_iter();
@@ -366,6 +405,27 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
                         e.requires_host_approval_receipt && target.contains(want),
                         "{target}"
                     );
+                    let skill = want.starts_with(".hexagon/skills/");
+                    let invalid = |receipt| ClientFrame::Command {
+                        request_id: id().into(),
+                        command: C::ResolveToolApproval {
+                            session_id: sid.clone(),
+                            approval_id: approval_id.clone(),
+                            resolution: ApprovedOnce,
+                            note: None,
+                            host_approval_receipt_id: receipt,
+                        },
+                    };
+                    if skill {
+                        assert_eq!(e.severity, NeedsYouSeverity::High);
+                        let runs = get!(Q::ListActiveRuns => ActiveRunList.runs);
+                        assert!(
+                            runs.iter().any(|r| r.turn_id == *turn
+                                && r.phase == ActiveRunPhase::WaitingApproval)
+                        );
+                        assert!(matches!(c.ping(invalid(None))?, ServerFrame::Error { .. }));
+                        assert!(!repo.join(want).exists());
+                    }
                     let kind = "ResolveToolApproval";
                     let rev = e.rev.get().to_string();
                     let choice = (kind, &sid, approval_id, res, None::<&String>);
@@ -374,12 +434,65 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
                     } else {
                         Some(attest! {kind,approval_id.as_str(),rev,digest(&e)?,choice})
                     };
-                    let _ = call! {ResolveToolApproval {session_id:sid.clone(),approval_id:approval_id.clone(),resolution:res,note:None,host_approval_receipt_id:receipt}};
+                    let _ = call! {ResolveToolApproval {session_id:sid.clone(),approval_id:approval_id.clone(),resolution:res,note:None,host_approval_receipt_id:receipt.clone()}};
+                    if skill && receipt.is_some() {
+                        assert!(matches!(
+                            c.ping(invalid(receipt))?,
+                            ServerFrame::Error { .. }
+                        ));
+                    }
                 }
                 thread::sleep(Duration::from_millis(25));
             };
             assert_eq!(approvals.len(), 0, "{mode} {entries:?}");
             let log = serde_json::to_string(&entries)?;
+            if mode == "auto" {
+                assert!(
+                    log.contains("ProtectedPathDenied")
+                        && !log.contains("Requested action was rejected."),
+                    "{log}"
+                );
+                assert_eq!(
+                    fs::read_to_string(repo.join(".hexagon/skills/auto/SKILL.md"))?,
+                    "safe"
+                );
+            }
+            if mode == "controlled" {
+                let db = rusqlite::Connection::open_with_flags(
+                    home.join(".hexagon/v2/db/main.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                let history = || {
+                    db.query_row(
+                        "SELECT count(*), count(native_id) FROM native_turns WHERE session=?",
+                        [sid.as_str()],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                };
+                assert_eq!(history()?, (1, 1));
+                let _ = call! {SetSessionPermissionMode{session_id:sid.clone(),mode:SessionPermissionMode::ReadOnlyPlan,host_approval_receipt_id:None}};
+                assert_eq!(history()?, (1, 0));
+                fs::write(home.join("mode"), "hot-read")?;
+                let _ = call! {SendMessage{retire_queued_item_id:None,session_id:sid.clone(),text:"hot-read".into(),attachments:vec![],mentions:vec![],override_backend_id:Some(next.backend_id.clone()),override_model_id:Some("default".into()),reply_to:None,attachment_tokens:vec![],reply_target:None,diff_annotations:vec![]}};
+                let started = Instant::now();
+                loop {
+                    let snapshot = get!(Q::LoadSession{session_id:sid.clone(),since_seq:None,limit:None} => SessionLoaded.snapshot);
+                    if !snapshot.summary.is_running {
+                        assert!(
+                            serde_json::to_string(&snapshot.entries)?
+                                .contains("ReadOnlyPlanDenied")
+                        );
+                        break;
+                    }
+                    assert!(started.elapsed() < Duration::from_secs(20));
+                    thread::sleep(Duration::from_millis(25));
+                }
+                assert_eq!(history()?, (1, 1));
+                assert!(!repo.join("unauthorized").exists());
+                assert!(fs::read_to_string(home.join("prompts"))?.contains("hot-read"));
+
+                assert!(!log.contains("ghp_") && entries.iter().any(|e|matches!(&e.kind,TimelineEntryKind::AssistantMessage{tool_receipts,..} if tool_receipts.iter().any(|r|r.tool_name=="native_command" && r.status==ToolExecutionStatus::Failed && r.summary.contains("exit_code=1") && r.summary.contains("no permission")))),"{log}");
+            }
             let prompts = fs::read_to_string(home.join("prompts"))?;
             if !acp && !matches!(mode, "retry" | "timeout") && !mode.starts_with("team") {
                 assert!(prompts.is_empty(), "{mode} {log}");

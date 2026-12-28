@@ -706,6 +706,7 @@ fn timeline(id: &SessionId) -> StreamTopic {
 }
 fn send_text(id: &SessionId, text: &str) -> C {
     C::SendMessage {
+        retire_queued_item_id: None,
         session_id: id.clone(),
         text: text.into(),
         attachments: vec![],

@@ -399,6 +399,7 @@ fn claude_needs_login_preserves_catalog_and_rejects_dispatch() -> Test {
 
         // Direct override targeting unauthenticated claude + sonnet must be strictly rejected.
         let override_reply = client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session.session_id.clone(),
             text: "hello claude".into(),
             attachments: vec![],
@@ -446,6 +447,7 @@ fn claude_needs_login_preserves_catalog_and_rejects_dispatch() -> Test {
         assert_eq!(options.options[0].models[0].effort_spec, expected_effort);
 
         let chain_reply = client.ping(cmd_frame(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session.session_id.clone(),
             text: "hello claude via chain".into(),
             attachments: vec![],
@@ -580,6 +582,7 @@ fn chat(c: &mut Client, home: &Path, configured: bool) -> Test {
         return Err("session".into());
     };
     let send = C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session.session_id.clone(),
         text: "hi".into(),
         attachments: vec![],
@@ -1189,6 +1192,7 @@ fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> 
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "turn 1".into(),
                 attachments: vec![],
@@ -1250,6 +1254,7 @@ fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> 
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "turn 2".into(),
                 attachments: vec![],
@@ -1274,6 +1279,7 @@ fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> 
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "turn 3".into(),
                 attachments: vec![],
@@ -1296,6 +1302,7 @@ fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> 
             command_error(
                 &mut client,
                 C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id: session.session_id.clone(),
                     text: "invalid override".into(),
                     attachments: vec![],
@@ -1371,6 +1378,7 @@ fn d59_bug2_multiturn_switch_preserves_effort_and_never_falls_back_to_demo() -> 
             command_error(
                 &mut client,
                 C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id: mixed_session.session_id.clone(),
                     text: "must fail closed".into(),
                     attachments: vec![],
@@ -1474,6 +1482,7 @@ fn d59_legacy_tier1_sqlite_auto_upgrades_to_direct_without_approval() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "direct after legacy db upgrade".into(),
                 attachments: vec![],
@@ -1704,6 +1713,7 @@ fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "hi".into(),
                 attachments: vec![],
@@ -1753,6 +1763,7 @@ fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "repeat my last message".into(),
                 attachments: vec![],
@@ -1804,6 +1815,7 @@ fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: agy_sess.session_id.clone(),
                 text: "hi".into(),
                 attachments: vec![],
@@ -1855,6 +1867,7 @@ fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: agy_fb_sess.session_id.clone(),
                 text: "hi".into(),
                 attachments: vec![],
@@ -1902,6 +1915,7 @@ fn d60_scenario_a_unbound_chat_clean_wire_codex_agy_claude() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: claude_sess.session_id.clone(),
                 text: "hi".into(),
                 attachments: vec![],
@@ -2024,6 +2038,7 @@ fn d60_scenario_b_bound_workspace_resume_kv_cache_and_no_double_agents_md() -> T
             command(
                 &mut client,
                 C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id: codex_s.session_id.clone(),
                     text: msg.into(),
                     attachments: vec![],
@@ -2083,6 +2098,7 @@ fn d60_scenario_b_bound_workspace_resume_kv_cache_and_no_double_agents_md() -> T
             command(
                 &mut client,
                 C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id: claude_s.session_id.clone(),
                     text: msg.into(),
                     attachments: vec![],
@@ -2131,6 +2147,7 @@ fn d60_scenario_b_bound_workspace_resume_kv_cache_and_no_double_agents_md() -> T
             command(
                 &mut client,
                 C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id: agy_s.session_id.clone(),
                     text: msg.into(),
                     attachments: vec![],
@@ -2294,6 +2311,7 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "hi".into(),
                 attachments: vec![],
@@ -2337,6 +2355,7 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: session.session_id.clone(),
                 text: "hi again".into(),
                 attachments: vec![],
@@ -2422,6 +2441,7 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: group_sess.session_id.clone(),
                 text: "bot1 share status".into(),
                 attachments: vec![],
@@ -2442,6 +2462,7 @@ fn d60_scenario_c_custom_soul_memory_fence_group_history_untrusted_and_soul_rev(
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: group_sess.session_id.clone(),
                 text: "peer please audit".into(),
                 attachments: vec![],
@@ -2675,6 +2696,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: u_agy1.session_id.clone(),
                 text: "hi unbound default".into(),
                 attachments: vec![],
@@ -2734,6 +2756,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: u_agy2.session_id.clone(),
                 text: "hi unbound from plan".into(),
                 attachments: vec![],
@@ -2775,6 +2798,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: u_claude.session_id.clone(),
                 text: "hi claude unbound".into(),
                 attachments: vec![],
@@ -2811,6 +2835,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: u_gemini.session_id.clone(),
                 text: "hi gemini unbound".into(),
                 attachments: vec![],
@@ -2848,7 +2873,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
             return Err("bind ws".into());
         };
 
-        // 2a. Agy bound Plan: MUST send session/set_mode("plan").
+        // Bound Agy stays in default and receives the read-only boundary.
         let _ = fs::remove_file(home.join("agy_wire.jsonl"));
         fs::write(home.join("agy_start_mode"), "default")?;
         let A::SessionCreated { session: b_agy } = command(
@@ -2876,6 +2901,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: b_agy.session_id.clone(),
                 text: "plan bound agy".into(),
                 attachments: vec![],
@@ -2894,8 +2920,12 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
             .iter()
             .filter(|f| f["method"] == "session/set_mode")
             .collect();
-        assert_eq!(mode_calls.len(), 1);
-        assert_eq!(mode_calls[0]["params"]["modeId"], "plan");
+        assert!(mode_calls.is_empty());
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.to_string().contains("implementation_plan.md"))
+        );
 
         // 2b. Claude bound Plan: --permission-mode plan + --tools Read,Grep,Glob.
         let _ = fs::remove_file(home.join("claude_args.log"));
@@ -2924,6 +2954,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: b_claude.session_id.clone(),
                 text: "plan bound claude".into(),
                 attachments: vec![],
@@ -2966,6 +2997,7 @@ fn d67_unbound_chat_vs_bound_plan_mode_end_to_end() -> Test {
         command(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: b_gemini.session_id.clone(),
                 text: "plan bound gemini".into(),
                 attachments: vec![],

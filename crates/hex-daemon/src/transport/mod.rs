@@ -88,6 +88,11 @@ fn encode_frame(bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    ResolveLocalPreviewTarget {
+        session_id: hex_protocol::SessionId,
+        scope_id: hex_protocol::WorkspaceScopeId,
+        path: PathBuf,
+    },
     ResolveWorkspaceTarget {
         session_id: hex_protocol::SessionId,
         scope_id: hex_protocol::WorkspaceScopeId,
@@ -576,6 +581,7 @@ impl Kernel {
                     let workspace = matches!(
                         cmd,
                         Request::PrepareWorkspaceTrash { .. }
+                            | Request::ResolveLocalPreviewTarget { .. }
                             | Request::ResolveWorkspaceTarget { .. }
                     );
                     let reply = self
@@ -1078,6 +1084,11 @@ impl Kernel {
                 .transpose()?,
         };
         match cmd {
+            Request::ResolveLocalPreviewTarget {
+                session_id,
+                scope_id,
+                path,
+            } => self.resolve_local_preview_target(runtime.session, session_id, scope_id, path),
             Request::ResolveWorkspaceTarget {
                 session_id,
                 scope_id,
@@ -1298,7 +1309,9 @@ impl Request {
             DepositCredential { receipt_id, .. } => (*receipt_id, Op::Keychain),
             ZeroSecretLeases { .. } | CompleteMcpOAuthCallback { .. } => (subject, Op::Keychain),
             SubscribeVoiceSynth => (subject, Op::Read),
-            ResolveWorkspaceTarget { .. } | ActiveAdeMcpCount => (subject, Op::Read),
+            ResolveLocalPreviewTarget { .. }
+            | ResolveWorkspaceTarget { .. }
+            | ActiveAdeMcpCount => (subject, Op::Read),
             PrepareWorkspaceTrash { .. }
             | StageDroppedImport { .. }
             | CommitDroppedImport { .. }

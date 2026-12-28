@@ -177,6 +177,32 @@ impl Visual {
             let frame = self.install(store, session_id, shot)?;
             return Ok(A::BrowserFrameCaptured { frame });
         }
+        let mut c = c;
+        if let C::SubmitVisualAnnotationBundle {
+            session_id,
+            bundle,
+            human_confirmed,
+        } = &mut c
+            && let Some(brush) = &mut bundle.brush
+            && let Some((shot, summary)) = &self.latest
+            && shot.format == br::FrameFormat::Jpeg
+        {
+            let epoch = summary.frame_id.document_epoch;
+            require(
+                *human_confirmed
+                    && *session_id == summary.frame_id.session_id
+                    && bundle.document_epoch == epoch
+                    && brush.document_epoch == epoch
+                    && bundle.trust == TRUST
+                    && brush.trust == TRUST
+                    && brush.requires_human_confirmation
+                    && bundle.requires_human_confirmation
+                    && brush.screenshot_ref.as_str() == h::sha256(shot.host_bytes()).to_hex(),
+            )?;
+            let frozen = engine.freeze_frame(shot.id).map_err(map)?;
+            brush.screenshot_ref = h::sha256(frozen.host_bytes()).to_hex().into();
+            self.install(store, session_id.clone(), frozen)?;
+        }
         let (shot, current) = self.current(engine)?.ok_or(Error::Stale)?;
         let (frame, epoch) = (shot.id, current.frame_id.document_epoch);
         match c {

@@ -458,6 +458,7 @@ exit 0
     // New structured SendMessage turn while CliPtyOwner MUST fail closed with Conflict!
     assert!(matches!(
         daemon.command_raw(C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "blocked during cli owner".into(),
             attachments: vec![],

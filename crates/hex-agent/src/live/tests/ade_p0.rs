@@ -394,7 +394,7 @@ fn script(protocol: NativeProtocol, mode: Permission, resume: bool) -> String {
                 },
             ),
         ClaudeStream => CLAUDE.into(),
-        GeminiAcp | AgyAcp | OpenCodeAcp => ACP.replace("CURRENT", if mode==Permission::ReadOnlyPlan && protocol!=GeminiAcp {"plan"}else{"default"}).replace(
+        GeminiAcp | AgyAcp | OpenCodeAcp => ACP.replace("CURRENT", if mode==Permission::ReadOnlyPlan && protocol==OpenCodeAcp {"plan"}else{"default"}).replace(
             "THREAD",
             if resume {
                 "session/load"
@@ -1401,18 +1401,23 @@ recv unused
     assert_eq!(host.reviews.load(Ordering::Acquire), 0);
     unchanged(&host)?;
 
-    // 1c. Agy bound workspace explicit Plan (workspace_bound == true, ReadOnlyPlan): MUST still send session/set_mode("plan").
+    // 1c. Agy bound workspace explicit Plan (workspace_bound == true, ReadOnlyPlan): stay in default with the OS sandbox and no plan artifacts.
     let agy_bound_plan = format!(
         r#"{START}
+case " $* " in *" --sandbox "*) ;; *) exit 84 ;; esac
 recv initialize
-emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true}}}}}}'
+emit '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"_meta":{{"antigravity":{{"systemPrompt":{{"append":true}}}}}}}}}}}}'
 recv session/new
-emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"default","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
+case "$row" in *implementation_plan.md*file://*) ;; *) exit 85 ;; esac
+emit '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"bound1","modes":{{"currentModeId":"plan","availableModes":[{{"id":"default"}},{{"id":"plan"}}]}}}}}}'
 recv session/set_mode
-case "$row" in *'"modeId":"plan"'*) ;; *) exit 83 ;; esac
+case "$row" in *'"modeId":"default"'*) ;; *) exit 83 ;; esac
 set_id=$(printf '%s' "$row" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
 emit '{{"jsonrpc":"2.0","id":'"$set_id"',"result":{{}}}}'
 recv session/prompt
+emit '{{"jsonrpc":"2.0","id":"req_edit","method":"session/request_permission","params":{{"sessionId":"bound1","toolCall":{{"kind":"edit","toolCallId":"e1","rawInput":{{"file":"approved"}}}},"options":[{{"kind":"allow_once","optionId":"once"}}]}} }}'
+IFS= read -r perm1 || exit 72
+case "$perm1" in *'"outcome":"cancelled"'*) ;; *) exit 82 ;; esac
 emit '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"bound1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"bound-plan-ok"}}}}}}}}'
 emit '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}'
 recv unused

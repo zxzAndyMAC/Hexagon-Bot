@@ -30,6 +30,30 @@ pub enum NativeAuthority {
     Policy,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AcpRejectionReason {
+    UserDeclined,
+    ReadOnlyPlanDenied,
+    ProtectedPathDenied { rel_path: String },
+    PolicyDenied { reason: &'static str },
+    SchemaRejected { tool_name: String },
+}
+impl AcpRejectionReason {
+    pub fn message(&self) -> String {
+        match self {
+            Self::UserDeclined => "Requested action was rejected.".into(),
+            Self::ReadOnlyPlanDenied => {
+                "ReadOnlyPlanDenied: changes are disabled in read-only mode.".into()
+            }
+            Self::ProtectedPathDenied { rel_path } => format!("ProtectedPathDenied: {rel_path}"),
+            Self::PolicyDenied { reason } => format!("PolicyDenied: {reason}"),
+            Self::SchemaRejected { tool_name } => format!("SchemaRejected: {tool_name}"),
+        }
+    }
+}
+
+pub type NativeDecision = std::result::Result<NativeReceipt, AcpRejectionReason>;
+
 pub struct NativeReceipt {
     pub call: NativeCall,
     pub expires: Instant,
@@ -60,6 +84,24 @@ pub trait NativeHost: Sync {
         call: &NativeCall,
         request: &Value,
     ) -> impl Future<Output = Result<Option<NativeReceipt>>> + Send;
+    fn review_decision(
+        &self,
+        call: &NativeCall,
+        request: &Value,
+    ) -> impl Future<Output = Result<NativeDecision>> + Send {
+        async move {
+            Ok(self
+                .review(call, request)
+                .await?
+                .ok_or(AcpRejectionReason::UserDeclined))
+        }
+    }
+    fn on_acp_rejection(&self, _reason: &AcpRejectionReason) -> Result<()> {
+        Ok(())
+    }
+    fn on_failed_effect(&self, _key: &str, _summary: &str) -> Result<()> {
+        Ok(())
+    }
     fn consume(&self, receipt: NativeReceipt) -> Result<()>;
     fn finish(&self, binding: &NativeBinding, exit: Option<GroupExit>, unresolved: bool);
     fn on_tool_observed(&self) {}
@@ -167,74 +209,6 @@ impl<'a, H: NativeHost> Run<'a, H> {
     }
     pub fn guard(&self) -> &SecretRedactor {
         self.lease.host.redactor()
-    }
-
-    pub(super) async fn permit_with_risk(
-        &mut self,
-        id: &Value,
-        request: &Value,
-        floor: Risk,
-    ) -> Result<Option<Risk>> {
-        self.check()?;
-        if self.seen.len() >= 2048
-            || !(id.is_u64() || identifier(id).is_ok())
-            || !self.seen.insert(id.to_string())
-        {
-            return Err(Stale);
-        }
-        let mode = self.binding().mode();
-        if mode == Mode::ReadOnlyPlan && floor != Risk::ReadOnlyProbe {
-            return Ok(None);
-        }
-        let host = self.host();
-        let Ok((classified, hook)) = host.classify(request) else {
-            return Ok(None);
-        };
-        let risk = floor.max(classified);
-        // A native Codex approval can lift its OS sandbox. Only the ADE host may execute L1 mutations.
-        if (mode == Mode::ReadOnlyPlan
-            || (mode == Mode::ControlledApproval
-                && self.binding().protocol == NativeProtocol::CodexAppServer))
-            && (hook || risk != Risk::ReadOnlyProbe)
-        {
-            return Ok(None);
-        }
-        let mut verdict = mode.evaluate_tool_risk(risk, hook);
-        if (mode == Mode::ControlledApproval && risk != Risk::ReadOnlyProbe)
-            || (mode != Mode::ReadOnlyPlan && risk == Risk::ExternalSideEffect)
-        {
-            verdict = Verdict::RequireHumanApproval;
-        }
-        let call = NativeCall {
-            binding: self.binding().clone(),
-            turn: self.turn,
-            digest: sha256(&serde_json::to_vec(&(id, &self.id, request)).map_err(|_| Denied)?),
-            risk,
-            verdict,
-        };
-        let Some(receipt) = host.review(&call, request).await? else {
-            return Ok(None);
-        };
-        self.check()?;
-        if receipt.call != call
-            || receipt.expires <= Instant::now()
-            || receipt.expires > self.binding().expires
-            || verdict == Verdict::DenyReadOnlyPlan
-            || verdict == Verdict::RequireHumanApproval
-                && receipt.authority != NativeAuthority::Human
-            || verdict == Verdict::RequireScopedApproval
-                && receipt.authority == NativeAuthority::Policy
-        {
-            return Ok(None);
-        }
-        self.approved_until = Some(receipt.expires);
-        host.consume(receipt)?;
-        self.check()?;
-        if self.binding().protocol == NativeProtocol::ClaudeStream && risk != Risk::ReadOnlyProbe {
-            self.in_flight_direct_effects
-                .insert(format!("claude:{}:{id}", self.turn));
-        }
-        Ok(Some(risk))
     }
 
     async fn drive(

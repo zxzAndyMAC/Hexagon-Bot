@@ -165,6 +165,7 @@ fn race(index: usize, undo: bool, both: bool) -> Test {
         },
         ..
     } = c.ping(cmd(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: id.clone(),
         text: "edit".into(),
         attachments: vec![],

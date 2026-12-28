@@ -184,7 +184,7 @@ fn inv01_14_15_snapshot_and_zero_loss() -> Test {
     drop(Store::open(&root)?);
     let path = root.join("main.sqlite");
     let db = Connection::open(&path)?;
-    db.execute_batch("ALTER TABLE session_drafts DROP COLUMN revision; ALTER TABLE session_drafts DROP COLUMN writer_window_id;
+    db.execute_batch("ALTER TABLE session_drafts DROP COLUMN revision; ALTER TABLE session_drafts DROP COLUMN writer_window_id; ALTER TABLE session_drafts DROP COLUMN queued_messages_json;
         INSERT INTO session_drafts VALUES('old','preserved','stashed','[]',7)")?;
     drop(db);
     drop(Store::open(&root)?);
@@ -200,6 +200,14 @@ fn inv01_14_15_snapshot_and_zero_loss() -> Test {
         row,
         ("preserved".into(), "stashed".into(), 1, String::new())
     );
+    assert_eq!(
+        db.query_row(
+            "SELECT queued_messages_json FROM session_drafts WHERE session_id='old'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "[]"
+    );
     assert_eq!(PROTOCOL_VERSION, 1);
     for table in [
         "lsp_symbol_cache",
@@ -210,6 +218,65 @@ fn inv01_14_15_snapshot_and_zero_loss() -> Test {
     ] {
         assert!(db.table_exists(None, table)?);
     }
+    Ok(())
+}
+
+#[test]
+fn v45_v44_snapshot_precedes_queue_migration() -> Test {
+    use hex_daemon::store::Store;
+    use rusqlite::OpenFlags;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("store");
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+    drop(Store::open(&root)?);
+    let path = root.join("main.sqlite");
+    let db = Connection::open(&path)?;
+    db.execute("INSERT INTO session_drafts (session_id,text,stashed_text,updated_at_ms,revision,writer_window_id) VALUES('legacy','body','stash',7,19,'editor')",[])?;
+    drop(db);
+    let snapshots = || -> Test<_> {
+        let dir = root.join("snapshots");
+        let mut paths = std::collections::BTreeSet::new();
+        if dir.try_exists()? {
+            for entry in fs::read_dir(dir)? {
+                paths.insert(entry?.path());
+            }
+        }
+        Ok(paths)
+    };
+    let before = snapshots()?;
+    drop(Store::open(&root)?);
+    assert_eq!(snapshots()?, before);
+    let db = Connection::open(&path)?;
+    db.execute_batch("ALTER TABLE session_drafts DROP COLUMN queued_messages_json")?;
+    drop(db);
+    drop(Store::open(&root)?);
+    let after = snapshots()?;
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "missing pre-migration snapshot"
+    );
+    let fresh = after.difference(&before).collect::<Vec<_>>();
+    assert_eq!(fresh.len(), 1);
+    let snapshot = fresh[0].join("main.sqlite");
+    for (source, queue) in [(&snapshot, false), (&path, true)] {
+        let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert!(db.query_row("SELECT text='body' AND stashed_text='stash' AND attachments_json='[]' AND updated_at_ms=7 AND revision=19 AND writer_window_id='editor' FROM session_drafts WHERE session_id='legacy'",[],|r|r.get::<_,bool>(0))?);
+        assert_eq!(db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_drafts') WHERE name='queued_messages_json')",[],|r|r.get::<_,bool>(0))?,queue);
+        if queue {
+            assert_eq!(
+                db.query_row(
+                    "SELECT queued_messages_json FROM session_drafts WHERE session_id='legacy'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "[]"
+            );
+        }
+    }
+    drop(Store::open(&root)?);
+    assert_eq!(snapshots()?, after);
     Ok(())
 }
 

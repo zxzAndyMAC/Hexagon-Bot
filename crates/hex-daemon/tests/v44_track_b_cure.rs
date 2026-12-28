@@ -399,9 +399,14 @@ fn exact_jpeg_limit_epoch_fence_and_close() -> Test {
     browser.validate_frame_epoch(initial.id)?;
     // One extra decoded byte fits in the same number of base64 characters.
     damage.send(frame(22, &format!("/9j/{zeros}Af/Z")))?;
+    assert!(ready.recv_timeout(Duration::from_millis(200)).is_err());
+    assert!(browser.take_latest_screencast()?.is_none());
     damage.send(json!({"sessionId":"tab","method":"DOM.documentUpdated","params":{}}))?;
     damage.send(frame(23, "/9j//9k="))?;
-    assert!(ready.recv_timeout(Duration::from_millis(200)).is_err());
+    ready.recv_timeout(Duration::from_millis(200))?;
+    let next = browser.take_latest_screencast()?.ok_or("new epoch")?;
+    assert_eq!(next.host_bytes(), &[255, 216, 255, 255, 217]);
+    assert_eq!(next.id.document_epoch(), limit.id.document_epoch() + 1);
     assert_eq!(
         browser.validate_frame_epoch(limit.id),
         Err(Error::StaleFrame)
