@@ -15,6 +15,14 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+// Exists only for this invocation, after checking the proof against every operation.
+struct VerifiedSkillWriteSet<'a>(Vec<&'a str>);
+impl VerifiedSkillWriteSet<'_> {
+    fn covers(&self, path: &str) -> bool {
+        self.0.contains(&path)
+            && hex_core::privacy_shield::is_safe_workspace_skill_path(path, false)
+    }
+}
 const LIMIT: usize = 48 * 1024;
 pub(in crate::transport::wire) const HUNK_LIMIT: usize = 512 * 1024;
 pub fn sha(text: &str) -> String {
@@ -187,6 +195,77 @@ impl Locked {
 }
 
 impl Kernel {
+    pub(in crate::transport) fn resolve_local_preview_target(
+        &self,
+        s: &Session,
+        session: SessionId,
+        scope: WorkspaceScopeId,
+        path: PathBuf,
+    ) -> Result<crate::transport::Reply> {
+        let primary = Root::load(self, s, session.clone(), scope)?;
+        self.store.db.call(move |db| {
+            primary.check(db)?;
+            let linked = p2::native_roots(
+                db,
+                &SessionSummary::get(db, &session)?,
+                Some(primary.path()),
+            )?;
+            let (base, mut dir) = if path.starts_with(primary.path()) {
+                (primary.path(), primary.dir(None)?)
+            } else {
+                let link = linked
+                    .iter()
+                    .find(|l| path.starts_with(&l.root))
+                    .ok_or(Error::Denied)?;
+                let mut dir = File::open("/")?;
+                for name in link
+                    .root
+                    .strip_prefix("/")
+                    .map_err(|_| Error::Denied)?
+                    .iter()
+                {
+                    dir = open(
+                        &dir,
+                        name.to_str().ok_or(Error::Denied)?,
+                        OFlag::O_DIRECTORY,
+                    )?;
+                }
+                let m = dir.metadata()?;
+                require((m.dev(), m.ino()) == link.identity)?;
+                (link.root.as_path(), dir)
+            };
+            let shield = crate::p2::shield(&dir)?;
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|_| Error::Denied)?
+                .to_str()
+                .ok_or(Error::Denied)?;
+            check_ancestors_shield(&shield, rel)?;
+            check_shield(&shield, rel, false)?;
+            let mut parts = rel.split('/').peekable();
+            while let Some(name) = parts.next() {
+                require(!matches!(name, "" | "." | ".."))?;
+                dir = open(
+                    &dir,
+                    name,
+                    if parts.peek().is_some() {
+                        OFlag::O_DIRECTORY
+                    } else {
+                        OFlag::O_RDONLY
+                    },
+                )?;
+            }
+            let m = dir.metadata()?;
+            require(m.is_file() && m.nlink() == 1 && m.mode() & 0o111 == 0)?;
+            Ok(crate::transport::Reply::WorkspaceTargetResolved {
+                canonical_path: path,
+                dev: m.dev(),
+                ino: m.ino(),
+                is_dir: false,
+            })
+        })
+    }
+
     pub(in crate::transport) fn resolve_workspace_target(
         &self,
         s: &Session,
@@ -362,6 +441,19 @@ impl Root {
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
+    pub(in crate::transport::wire) fn check_skill_target(&self, rel: &str) -> Result<()> {
+        require(hex_core::privacy_shield::is_safe_workspace_skill_path(
+            rel, false,
+        ))?;
+        let shield = self.shield()?;
+        for (offset, _) in rel.match_indices('/') {
+            check_ide_path(&shield, &rel[..offset], true)?;
+        }
+        check_ide_path(&shield, rel, false)?;
+        self.inspect_live_state(rel, HUNK_LIMIT)?;
+        Ok(())
+    }
+
     pub fn read_skill(&self, rel: &str, shield: &hex_core::PrivacyShield) -> Result<String> {
         crate::skills::read_workspace_skill(&self.dir(None)?, self.path(), rel, shield)
     }
@@ -1061,12 +1153,25 @@ impl Root {
         rel_path: &'a str,
         shield: &hex_core::PrivacyShield,
     ) -> Result<(File, &'a str)> {
-        validate_rel_path(rel_path)?;
-        if is_protected_patch_path(rel_path) {
-            return Err(Error::Denied);
+        self.patch_parents(rel_path, shield, None)
+    }
+    fn patch_parents<'a>(
+        &self,
+        rel_path: &'a str,
+        shield: &hex_core::PrivacyShield,
+        verified: Option<&VerifiedSkillWriteSet<'_>>,
+    ) -> Result<(File, &'a str)> {
+        let skill = verified.is_some_and(|v| v.covers(rel_path));
+        if skill {
+            self.check_skill_target(rel_path)?;
+        } else {
+            validate_rel_path(rel_path)?;
+            if is_protected_patch_path(rel_path) {
+                return Err(Error::Denied);
+            }
+            check_ancestors_shield(shield, rel_path)?;
+            check_shield(shield, rel_path, false)?;
         }
-        check_ancestors_shield(shield, rel_path)?;
-        check_shield(shield, rel_path, false)?;
         let (parent_rel, file_name) = rel_path
             .rsplit_once('/')
             .map_or((None, rel_path), |(d, n)| (Some(d), n));
@@ -1078,7 +1183,11 @@ impl Root {
                     accum.push('/');
                 }
                 accum.push_str(seg);
-                check_shield(shield, &accum, true)?;
+                if skill {
+                    check_ide_path(shield, &accum, true)?;
+                } else {
+                    check_shield(shield, &accum, true)?;
+                }
                 match open(&cur, seg, OFlag::O_DIRECTORY) {
                     Ok(next) => cur = next,
                     Err(Error::Rpc(ErrorCode::NotFound)) => {
@@ -1113,7 +1222,16 @@ impl Root {
     }
 
     /// Reads a managed workspace file under ONE unified lease + idempotent recovery (`INV-ADE-05`).
+    #[cfg(test)]
     pub fn read_managed_text(&self, rel_path: &str, journal_dir: &Path) -> Result<Option<String>> {
+        self.read_patch_text(rel_path, journal_dir, None)
+    }
+    pub(in crate::transport::wire) fn read_patch_text(
+        &self,
+        rel_path: &str,
+        journal_dir: &Path,
+        permit: Option<&hex_core::patch_engine::SkillWriteGrant>,
+    ) -> Result<Option<String>> {
         let _lease = self.acquire_write_lease()?;
         if matches!(
             self.recover_journal_locked(journal_dir)?,
@@ -1122,8 +1240,14 @@ impl Root {
             return Err(Error::Stale);
         }
         let shield = self.shield()?;
-        check_ancestors_shield(&shield, rel_path)?;
-        check_shield(&shield, rel_path, false)?;
+        if permit.is_some_and(|p| p.covers(rel_path))
+            && hex_core::privacy_shield::is_safe_workspace_skill_path(rel_path, false)
+        {
+            self.check_skill_target(rel_path)?;
+        } else {
+            check_ancestors_shield(&shield, rel_path)?;
+            check_shield(&shield, rel_path, false)?;
+        }
         Ok(self
             .inspect_live_state(rel_path, HUNK_LIMIT)?
             .map(|(t, _, _)| t))
@@ -1193,9 +1317,20 @@ impl Root {
             remove_journal(journal_dir, &self.directory)?;
             return Ok(RecoveryOutcome::RolledBack);
         }
+        // An interrupted grant cannot authorize a new skill write on restart.
+        if need_publish.iter().any(|i| {
+            hex_core::privacy_shield::is_safe_workspace_skill_path(
+                &journal.entries[*i].rel_path,
+                false,
+            )
+        }) {
+            return Ok(RecoveryOutcome::PausedConflict {
+                backups: journal.conflict_backups,
+            });
+        }
         for idx in need_publish {
             let entry = &journal.entries[idx];
-            self.publish_journal_entry(&shield, entry)?;
+            self.publish_journal_entry(&shield, entry, None)?;
         }
         remove_journal(journal_dir, &self.directory)?;
         Ok(RecoveryOutcome::RolledForward)
@@ -1205,11 +1340,17 @@ impl Root {
         &self,
         shield: &hex_core::PrivacyShield,
         entry: &JournalEntry,
+        verified: Option<&VerifiedSkillWriteSet<'_>>,
     ) -> Result<()> {
+        let skill = hex_core::privacy_shield::is_safe_workspace_skill_path(&entry.rel_path, false);
+        if skill {
+            require(verified.is_some_and(|v| v.covers(&entry.rel_path)))?;
+            self.check_skill_target(&entry.rel_path)?;
+        }
         match entry.op.as_str() {
             "create" => {
                 let text = entry.post_content.as_deref().ok_or(Error::Invalid)?;
-                let (parent, name) = self.ensure_parent_dirs(&entry.rel_path, shield)?;
+                let (parent, name) = self.patch_parents(&entry.rel_path, shield, verified)?;
                 let temp = format!(".hex-batch-{}", fresh());
                 let mut f = open(
                     &parent,
@@ -1266,6 +1407,7 @@ impl Root {
     /// Executes a transactional multi-file patch batch (`create` / `modify` / `delete`,
     /// `1..=16` files) with full-batch preflight, shared exclusive write lease,
     /// crash-recoverable journal, and external-conflict preservation (`INV-ADE-04`, `INV-ADE-05`).
+    #[cfg(test)]
     pub fn execute_patch_batch(
         &self,
         mode: hex_core::SessionPermissionMode,
@@ -1274,6 +1416,46 @@ impl Root {
         ops: &[BatchFileOp],
         opts: &BatchExecOptions,
     ) -> Result<BatchCommitResult> {
+        self.execute_verified_batch(mode, approval, redactor, ops, opts, None)
+    }
+    pub(in crate::transport::wire) fn patch_context(
+        &self,
+        ops: &[BatchFileOp],
+        turn: &TurnId,
+        call: &str,
+    ) -> hex_core::ContentDigest {
+        hex_core::sha256(
+            format!(
+                "{:?}",
+                (
+                    &self.session,
+                    &self.scope,
+                    &self.generation,
+                    &self.directory,
+                    turn,
+                    call,
+                    ops
+                )
+            )
+            .as_bytes(),
+        )
+    }
+    pub(in crate::transport::wire) fn execute_verified_batch(
+        &self,
+        mode: hex_core::SessionPermissionMode,
+        approval: hex_core::patch_engine::PatchApproval,
+        redactor: &hex_core::SecretRedactor,
+        ops: &[BatchFileOp],
+        opts: &BatchExecOptions,
+        grant: Option<(hex_core::patch_engine::SkillWriteGrant, &TurnId, &str)>,
+    ) -> Result<BatchCommitResult> {
+        let (permit, verified) = if let Some((proof, turn, call)) = grant {
+            let paths = ops.iter().map(BatchFileOp::rel_path).collect::<Vec<_>>();
+            require(proof.matches(self.patch_context(ops, turn, call), &paths))?;
+            (Some(proof), Some(VerifiedSkillWriteSet(paths)))
+        } else {
+            (None, None)
+        };
         if mode == hex_core::SessionPermissionMode::ReadOnlyPlan {
             return Err(Error::Denied);
         }
@@ -1288,12 +1470,16 @@ impl Root {
         let mut pre_snapshots: Vec<Option<(String, u64, u64)>> = Vec::with_capacity(ops.len());
         for op in ops {
             let rel = op.rel_path();
-            validate_rel_path(rel)?;
-            if is_protected_patch_path(rel) {
-                return Err(Error::Denied);
+            if verified.as_ref().is_some_and(|v| v.covers(rel)) {
+                self.check_skill_target(rel)?;
+            } else {
+                validate_rel_path(rel)?;
+                if is_protected_patch_path(rel) {
+                    return Err(Error::Denied);
+                }
+                check_ancestors_shield(&shield, rel)?;
+                check_shield(&shield, rel, false)?;
             }
-            check_ancestors_shield(&shield, rel)?;
-            check_shield(&shield, rel, false)?;
             let live = self.inspect_live_state(rel, HUNK_LIMIT)?;
             match op {
                 BatchFileOp::Create { content, .. } => {
@@ -1340,12 +1526,13 @@ impl Root {
                 }
             })
             .collect();
-        let prepared = hex_core::patch_engine::preflight_patch_batch(
+        let prepared = hex_core::patch_engine::preflight_authorized_batch(
             mode,
             &shield,
             redactor,
             &patch_files,
             None,
+            permit,
         )
         .map_err(|e| match e {
             hex_core::patch_engine::BatchError::Permission
@@ -1450,6 +1637,10 @@ impl Root {
             });
         }
 
+        // Prefer publishing authorized skills before ordinary recoverable writes.
+        entries.sort_by_key(|e| {
+            !hex_core::privacy_shield::is_safe_workspace_skill_path(&e.rel_path, false)
+        });
         // Phase 2: Persist crash-recoverable Prepared journal.
         let mut journal = PatchJournal {
             receipt: receipt_hex.clone(),
@@ -1494,7 +1685,7 @@ impl Root {
                 let _ = write_atomic_private_file(&journal_dir, &j_name, &raw_c);
                 return Err(Error::Stale);
             }
-            self.publish_journal_entry(&shield, entry)?;
+            self.publish_journal_entry(&shield, entry, verified.as_ref())?;
             published_idx += 1;
             #[cfg(test)]
             if let Some(BatchCrashPoint::MidPublish { after_files }) = opts.crash_point
@@ -2398,6 +2589,38 @@ mod ade_p0_files_tests {
             dir_fp,
             canon,
         )
+    }
+
+    #[test]
+    fn v45_plain_human_and_import_paths_do_not_grant_skill_writes() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/private/tmp")?;
+        let root = test_root(tmp.path(), SessionId::new(fresh()))?;
+        let rel = ".hexagon/skills/fixture/SKILL.md";
+        let ops = [BatchFileOp::Create {
+            rel_path: rel.into(),
+            content: "skill".into(),
+        }];
+        for mode in [CoreMode::ControlledApproval, CoreMode::WorkspaceAuto] {
+            assert!(
+                root.execute_patch_batch(
+                    mode,
+                    PatchApproval::Human,
+                    &SecretRedactor::new(),
+                    &ops,
+                    &BatchExecOptions::default()
+                )
+                .is_err()
+            );
+        }
+        assert!(root.ensure_parent_dirs(rel, &root.shield()?).is_err());
+        assert!(!root.path().join(".hexagon").exists());
+        let tid = TurnId::new(fresh());
+        let a = root.patch_context(&ops, &tid, "a");
+        assert_ne!(a, root.patch_context(&ops, &tid, "b"));
+        let mut different = root.clone();
+        different.generation.push('2');
+        assert_ne!(a, different.patch_context(&ops, &tid, "a"));
+        Ok(())
     }
 
     #[test]

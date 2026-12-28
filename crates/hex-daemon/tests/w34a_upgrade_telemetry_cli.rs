@@ -1436,6 +1436,7 @@ fn hex_cli_and_readonly_cli_sock_allowlist_enforcement() -> TestResult {
         ClientFrame::Command {
             request_id: RequestId::new("f-send"),
             command: C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: SessionId::new("s1"),
                 text: "hi".into(),
                 attachments: vec![],
@@ -1621,6 +1622,7 @@ fn direct_llm_passive_rate_limit_headers_and_downgrade_rejection() -> TestResult
         &mut client,
         "c-msg",
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session.session_id,
             text: "ping".into(),
             attachments: vec![],

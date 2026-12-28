@@ -72,6 +72,7 @@ fn concurrent_writers_cannot_clobber_nonempty_content() -> Test {
     };
     let save = |text: &str, base| {
         cmd(CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: session.session_id.clone(),
             text: text.into(),
             attachment_tokens: vec![],

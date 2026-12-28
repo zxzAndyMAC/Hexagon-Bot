@@ -119,6 +119,7 @@ impl Sample {
             ..
         } = self
             .command(CommandRequest::SendMessage {
+                retire_queued_item_id: None,
                 session_id: id.clone(),
                 text: text.into(),
                 attachments: vec![],

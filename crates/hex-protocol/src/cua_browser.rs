@@ -364,6 +364,8 @@ pub enum BrowserInputAction {
 /// Streamed lifecycle, frame-summary, and teardown status update for a managed browser session.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 pub struct BrowserStatusEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screencast_active: Option<bool>,
     pub session_id: SessionId,
     pub state: BrowserSessionLifecycleState,
     pub latest_frame: Option<BrowserFrameSummary>,

@@ -125,7 +125,9 @@ fn local_preview_reads_valid_files_and_file_urls() -> Test {
     let body = "# Plan\nSee [spec](file:///tmp/example/spec.md) for details.\n";
     std::fs::write(&plan, body)?;
 
-    let read_ok = |p: &str| local_preview::read_local_preview_file(p).map_err(|e| format!("{e:?}"));
+    let read_ok = |p: &str| {
+        local_preview::read_local_preview_file(dir.path(), p).map_err(|e| format!("{e:?}"))
+    };
 
     let res = read_ok(plan.to_str().ok_or("utf8")?)?;
     assert_eq!(res.file_name, "implementation_plan.md");
@@ -165,15 +167,16 @@ fn local_preview_reads_valid_files_and_file_urls() -> Test {
 fn local_preview_maps_missing_file_to_not_found() -> Test {
     let dir = TempDirGuard::new("nf")?;
     let missing = dir.path().join("does_not_exist.md");
-    let err = local_preview::read_local_preview_file(missing.to_str().ok_or("utf8")?)
+    let err = local_preview::read_local_preview_file(dir.path(), missing.to_str().ok_or("utf8")?)
         .err()
         .ok_or("expected NotFound")?;
     assert_eq!(err.code, ErrorCode::NotFound);
 
     let missing_dir = dir.path().join("no_such_dir/plan.md");
-    let err2 = local_preview::read_local_preview_file(missing_dir.to_str().ok_or("utf8")?)
-        .err()
-        .ok_or("expected NotFound for missing parent")?;
+    let err2 =
+        local_preview::read_local_preview_file(dir.path(), missing_dir.to_str().ok_or("utf8")?)
+            .err()
+            .ok_or("expected NotFound for missing parent")?;
     assert_eq!(err2.code, ErrorCode::NotFound);
     Ok(())
 }
@@ -184,21 +187,44 @@ fn local_preview_enforces_all_security_redlines() -> Test {
     let real = dir.path().join("real.md");
     std::fs::write(&real, "# Real doc")?;
 
+    let outside = TempDirGuard::new("outside")?;
+    for rel in [
+        "note.md",
+        ".gemini/antigravity/implementation_plan.md",
+        "Library/plan.md",
+        ".config/doc.md",
+    ] {
+        let file = outside.path().join(rel);
+        std::fs::create_dir_all(file.parent().ok_or("parent")?)?;
+        std::fs::write(&file, "private")?;
+        assert!(
+            local_preview::read_local_preview_file(dir.path(), file.to_str().ok_or("utf8")?)
+                .is_err()
+        );
+    }
+
     // 1. Symlink file rejected (O_NOFOLLOW).
     let link = dir.path().join("link.md");
     symlink(&real, &link)?;
-    assert!(local_preview::read_local_preview_file(link.to_str().ok_or("utf8")?).is_err());
+    assert!(
+        local_preview::read_local_preview_file(dir.path(), link.to_str().ok_or("utf8")?).is_err()
+    );
 
     // 2. Executable file rejected (mode & 0o111 != 0).
     let exec_md = dir.path().join("exec.md");
     std::fs::write(&exec_md, "# Exec")?;
     std::fs::set_permissions(&exec_md, std::fs::Permissions::from_mode(0o755))?;
-    assert!(local_preview::read_local_preview_file(exec_md.to_str().ok_or("utf8")?).is_err());
+    assert!(
+        local_preview::read_local_preview_file(dir.path(), exec_md.to_str().ok_or("utf8")?)
+            .is_err()
+    );
 
     // 3. Directory masquerading as .md rejected.
     let dir_md = dir.path().join("folder.md");
     std::fs::create_dir(&dir_md)?;
-    assert!(local_preview::read_local_preview_file(dir_md.to_str().ok_or("utf8")?).is_err());
+    assert!(
+        local_preview::read_local_preview_file(dir.path(), dir_md.to_str().ok_or("utf8")?).is_err()
+    );
 
     // 4. Disallowed extensions (.sh, .app, .command, .pkg, .dmg, no ext) rejected.
     for name in [
@@ -212,7 +238,7 @@ fn local_preview_enforces_all_security_redlines() -> Test {
         let p = dir.path().join(name);
         std::fs::write(&p, "echo hi")?;
         assert!(
-            local_preview::read_local_preview_file(p.to_str().ok_or("utf8")?).is_err(),
+            local_preview::read_local_preview_file(dir.path(), p.to_str().ok_or("utf8")?).is_err(),
             "disallowed extension must fail: {name}"
         );
     }
@@ -251,7 +277,7 @@ fn local_preview_enforces_all_security_redlines() -> Test {
         }
         std::fs::write(&p, "safe-looking text")?;
         assert!(
-            local_preview::read_local_preview_file(p.to_str().ok_or("utf8")?).is_err(),
+            local_preview::read_local_preview_file(dir.path(), p.to_str().ok_or("utf8")?).is_err(),
             "sensitive path must fail: {rel}"
         );
     }
@@ -260,12 +286,15 @@ fn local_preview_enforces_all_security_redlines() -> Test {
     let alias_dir = dir.path().join("safe_alias");
     symlink(dir.path().join(".ssh"), &alias_dir)?;
     let via_alias = alias_dir.join("note.md");
-    assert!(local_preview::read_local_preview_file(via_alias.to_str().ok_or("utf8")?).is_err());
+    assert!(
+        local_preview::read_local_preview_file(dir.path(), via_alias.to_str().ok_or("utf8")?)
+            .is_err()
+    );
 
     // 7. Oversized (> 512 KiB) rejected with ValidationFailed.
     let big = dir.path().join("big.md");
     std::fs::write(&big, "a".repeat(local_preview::MAX_PREVIEW_BYTES + 1))?;
-    let big_err = local_preview::read_local_preview_file(big.to_str().ok_or("utf8")?)
+    let big_err = local_preview::read_local_preview_file(dir.path(), big.to_str().ok_or("utf8")?)
         .err()
         .ok_or("expected oversized error")?;
     assert_eq!(big_err.code, ErrorCode::ValidationFailed);
@@ -273,9 +302,10 @@ fn local_preview_enforces_all_security_redlines() -> Test {
     // 8. Invalid UTF-8 rejected with ValidationFailed.
     let bad_utf8 = dir.path().join("bad.txt");
     std::fs::write(&bad_utf8, [0xff_u8, 0xfe, 0xfd])?;
-    let utf8_err = local_preview::read_local_preview_file(bad_utf8.to_str().ok_or("utf8")?)
-        .err()
-        .ok_or("expected utf8 error")?;
+    let utf8_err =
+        local_preview::read_local_preview_file(dir.path(), bad_utf8.to_str().ok_or("utf8")?)
+            .err()
+            .ok_or("expected utf8 error")?;
     assert_eq!(utf8_err.code, ErrorCode::ValidationFailed);
 
     // 9. Secret content inside .md rejected with SecretRedactionBlocked.
@@ -289,7 +319,7 @@ fn local_preview_enforces_all_security_redlines() -> Test {
     {
         let p = dir.path().join(format!("leak_{idx}.md"));
         std::fs::write(&p, content)?;
-        let err = local_preview::read_local_preview_file(p.to_str().ok_or("utf8")?)
+        let err = local_preview::read_local_preview_file(dir.path(), p.to_str().ok_or("utf8")?)
             .err()
             .ok_or("expected secret rejection")?;
         assert_eq!(err.code, ErrorCode::SecretRedactionBlocked);
@@ -308,7 +338,7 @@ fn local_preview_enforces_all_security_redlines() -> Test {
     ];
     for input in &bad_inputs {
         assert!(
-            local_preview::read_local_preview_file(input).is_err(),
+            local_preview::read_local_preview_file(dir.path(), input).is_err(),
             "malformed input must fail: {input:?}"
         );
     }

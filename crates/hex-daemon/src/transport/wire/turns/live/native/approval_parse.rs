@@ -101,6 +101,10 @@ pub(super) fn inspect_fields(value: &Value, red: &Red) -> Result<()> {
 }
 
 fn validate_control(name: &str, args: &Value, red: &Red) -> Result<()> {
+    if name == "mcp__ade__ask_question" {
+        require(tools::schema::valid_question(args))?;
+        return inspect_fields(args, red);
+    }
     let name = name.strip_prefix("mcp__ade__").ok_or(Error::Denied)?;
     require(
         tools::schema::group_tools()
@@ -129,8 +133,33 @@ impl Operation {
     pub(super) fn is_push_or_hook(&self) -> bool {
         matches!(self, Self::DirectCommand(_, _, _, _, true))
     }
+    #[cfg(test)]
     pub(super) fn parse(r: &Value, root: &Root, red: &Red, dir: bool, shell: bool) -> Result<Self> {
-        let ctx = ParseCtx { root, red, shell };
+        Self::parse_bound(r, root, red, dir, shell, None)
+    }
+    pub(super) fn parse_bound(
+        r: &Value,
+        root: &Root,
+        red: &Red,
+        dir: bool,
+        shell: bool,
+        binding: Option<&agent::live::NativeBinding>,
+    ) -> Result<Self> {
+        let ctx = ParseCtx {
+            root,
+            red,
+            shell,
+            linked_roots: binding.map_or(&[], |b| b.linked_roots.as_slice()),
+            skill: dir
+                && binding.is_some_and(|b| {
+                    b.workspace_bound
+                        && matches!(
+                            b.mode(),
+                            hex_core::SessionPermissionMode::ControlledApproval
+                                | hex_core::SessionPermissionMode::WorkspaceAuto
+                        )
+                }),
+        };
         if let Some(op) = parse_unbound_session_control_mcp(r, red)? {
             return Ok(op);
         }
@@ -177,6 +206,7 @@ impl Operation {
         }
     }
 }
+#[cfg(test)]
 pub(super) fn recheck_read_paths(ps: &[String], root: &Root) -> Result<()> {
     ps.iter()
         .try_for_each(|p| require(validate_read_path(p, root, false)?.as_ref() == Some(p)))
@@ -202,20 +232,26 @@ fn acp_meta(v: &Value, red: &Red) -> bool {
     };
     obj_all(v, |k, v| match k {
         "toolName" | "tool_name" => v.as_str().is_some_and(valid_acp_tool_name) && text(v, 128),
+        "title" | "description" | "toolDescription" | "toolSummary" => v.is_null() || text(v, 4096),
         "antigravity" => {
             let r = &v["autoReview"];
-            v.as_object().is_some_and(|m| m.len() == 1)
-                && text(&r["decision"], 128)
-                && text(&r["mode"], 128)
-                && obj_all(r, |k, t| match k {
-                    "decision" | "mode" => true,
-                    "trigger" => {
-                        t.as_object().is_some_and(|m| m.len() == 2)
-                            && text(&t["type"], 128)
-                            && text(&t["detail"], 4096)
-                    }
-                    _ => false,
-                })
+            obj_all(v, |k, x| match k {
+                "autoReview" => true,
+                "toolName" | "toolCallId" | "stepId" | "trajectoryId" => text(x, 128),
+                "toolSummary" | "description" => text(x, 4096),
+                _ => false,
+            }) && (r.is_null()
+                || text(&r["decision"], 128)
+                    && text(&r["mode"], 128)
+                    && obj_all(r, |k, t| match k {
+                        "decision" | "mode" => true,
+                        "trigger" => {
+                            t.as_object().is_some_and(|m| m.len() == 2)
+                                && text(&t["type"], 128)
+                                && text(&t["detail"], 4096)
+                        }
+                        _ => false,
+                    }))
         }
         _ => false,
     })
@@ -269,7 +305,7 @@ fn unwrap_heredoc(cmd: &str) -> Result<(String, Vec<(String, String)>)> {
     Ok((hdr, docs))
 }
 pub(super) fn recheck_direct_command(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<()> {
-    recheck_direct_command_inner(cmd, cwd, root).map(|_| ())
+    recheck_direct_command_inner(cmd, cwd, root, &[]).map(|_| ())
 }
 // Only literal argument positions in these grammars are data. File operands, option
 // arguments and redirects still go through the normal path checks, even for identical bytes.
@@ -329,7 +365,12 @@ fn literal_arguments(scan: &str) -> Vec<String> {
     literals
 }
 
-fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Result<bool> {
+pub(super) fn recheck_direct_command_inner(
+    cmd: &str,
+    cwd: Option<&str>,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+) -> Result<bool> {
     let base = if let Some(c) = cwd {
         check_cwd_path(c, root)?;
         root.path().join(c)
@@ -355,6 +396,19 @@ fn recheck_direct_command_inner(cmd: &str, cwd: Option<&str>, root: &Root) -> Re
     require(!sens(&hdr) && (!docs.is_empty() || !sens(cmd)))?;
     let mut literals = None;
     for (kind, candidate) in cands {
+        if links
+            .iter()
+            .any(|l| Path::new(&candidate).starts_with(&l.root))
+        {
+            let read = kind == shell_lex::ShellTokenKind::Arg
+                && matches!(
+                    scan.split_ascii_whitespace().next(),
+                    Some("cat" | "head" | "tail" | "wc" | "ls")
+                )
+                && !scan.contains([';', '|', '&', '>', '<', '\n']);
+            bound_path(&candidate, root, links, !read, true, false)?;
+            continue;
+        }
         if tools::check_shell_candidate(kind, &candidate, &base, &canon, &sh) {
             // The checked spelling must remain authoritative even for links inside the root.
             let path: std::path::PathBuf = base.join(&candidate).components().collect();
@@ -398,6 +452,8 @@ fn str_any<'a>(v: &'a Value, keys: &str) -> Option<&'a str> {
 }
 struct ParseCtx<'a> {
     root: &'a Root,
+    linked_roots: &'a [agent::live::LinkedNativeRoot],
+    skill: bool,
     red: &'a Red,
     shell: bool,
 }
@@ -410,7 +466,9 @@ impl ParseCtx<'_> {
             .map_err(|_| Error::Denied)
     }
     fn wpath(&self, raw: Option<&str>) -> Result<String> {
-        let r = validate_path(raw.ok_or(Error::Denied)?, self.root, false)?.ok_or(Error::Denied)?;
+        let raw = raw.ok_or(Error::Denied)?;
+        let r = bound_path(raw, self.root, self.linked_roots, true, false, self.skill)?
+            .ok_or(Error::Denied)?;
         self.red.inspect(&r).map_err(|_| Error::Denied)?;
         Ok(r)
     }
@@ -422,8 +480,14 @@ impl ParseCtx<'_> {
                 let mut whole_root = false;
                 for key in ["file_path", "path", "file", "directory"] {
                     if let Some(p) = inp.get(key) {
-                        match validate_read_path(p.as_str().ok_or(Error::Denied)?, self.root, dot)?
-                        {
+                        match bound_path(
+                            p.as_str().ok_or(Error::Denied)?,
+                            self.root,
+                            self.linked_roots,
+                            false,
+                            dot,
+                            false,
+                        )? {
                             Some(path) if !paths.contains(&path) => paths.push(path),
                             None => whole_root = true,
                             _ => {}
@@ -516,6 +580,25 @@ impl ParseCtx<'_> {
         };
         require(obj_all(inp, |key, value| {
             allowed(key)
+                || (value.is_null()
+                    && tc["kind"] == "edit"
+                    && (matches!(
+                        key,
+                        "TargetLintErrorIds"
+                            | "Classification"
+                            | "Importance"
+                            | "Overwrite"
+                            | "overwrite"
+                            | "Append"
+                            | "EmptyFile"
+                            | "allowMultiple"
+                            | "AllowMultiple"
+                            | "StartLine"
+                            | "EndLine"
+                            | "Complexity"
+                            | "Edits"
+                            | "ReplacementChunks"
+                    ) || ACP_WRITE_TEXT.split_whitespace().any(|k| k == key)))
                 || (tc["kind"] == "edit"
                     && match key {
                         "Edits" | "edits" | "replacementChunks" | "replacement_chunks"
@@ -551,6 +634,7 @@ impl ParseCtx<'_> {
             for path in keys
                 .split_whitespace()
                 .filter_map(|k| inp.get(k))
+                .filter(|v| !v.is_null())
                 .chain(locations.get(index).map(|loc| &loc["path"]))
             {
                 let raw = path.as_str().ok_or(Error::Denied)?;
@@ -664,6 +748,7 @@ impl ParseCtx<'_> {
             _ => false,
         }))?;
         let locations = acp_locations(tc, self.red)?;
+        inspect_fields(tc, self.red)?;
         let writing = matches!(kind, "edit" | "move" | "delete");
         self.body(&mut 0, &tc.to_string())?;
         // Check the original values as well as the envelope: escaping can mask secrets.
@@ -695,7 +780,7 @@ impl ParseCtx<'_> {
             }
         }
         if matches!(kind, "read" | "search") {
-            return parse_acp_read(inp, locations, self.root, direct);
+            return parse_acp_read(inp, locations, self.root, direct, self.linked_roots);
         }
         require(
             inp.is_object() || (inp.is_null() && direct && kind == "edit" && !locations.is_empty()),
@@ -725,6 +810,25 @@ impl ParseCtx<'_> {
                 let cwd = str_any(inp, "cwd Cwd");
                 require(obj_all(inp, |k, v| match k {
                     "command" | "cmd" | "CommandLine" | "commandLine" | "command_line" => v == cmd,
+                    "RunPersistent"
+                    | "RequestedTerminalID"
+                    | "SandboxAllocationID"
+                    | "BypassSandbox"
+                    | "cwd"
+                    | "Cwd"
+                    | "WaitMsBeforeAsync"
+                    | "NotificationTimeoutSeconds"
+                    | "timeout_ms"
+                    | "SafeToAutoRun"
+                    | "IsDaemon"
+                    | "Blocking"
+                    | "toolSummary"
+                    | "description"
+                    | "Description"
+                        if v.is_null() =>
+                    {
+                        true
+                    }
                     "RunPersistent" => v.is_boolean(),
                     "RequestedTerminalID" | "SandboxAllocationID" => v
                         .as_str()
@@ -908,6 +1012,20 @@ impl ParseCtx<'_> {
         let base = cwd.unwrap_or(".");
         check_cwd_path(base, self.root)?;
         let dir = self.root.path().join(base).join(path);
+        if self.linked_roots.iter().any(|r| r.root == dir) {
+            bound_path(
+                dir.to_str().ok_or(Error::Denied)?,
+                self.root,
+                self.linked_roots,
+                false,
+                true,
+                false,
+            )?;
+            crate::scm::audit_wt_git_config(&dir)?;
+            return Ok(Some(Operation::Read(vec![
+                dir.to_string_lossy().into_owned(),
+            ])));
+        }
         check_cwd_path(dir.to_str().ok_or(Error::Denied)?, self.root)?;
         // Resolve the same nearest repository as Git without walking above the workspace.
         let dir = dir.canonicalize()?;
@@ -934,7 +1052,7 @@ impl ParseCtx<'_> {
         let mut tot = 0usize;
         docs.iter().try_for_each(|(_, b)| self.body(&mut tot, b))?;
         let mut r = shell_risk::classify_shell_risk(&display).max(Risk::CommandExec);
-        if recheck_direct_command_inner(cmd, cwd, self.root)? {
+        if recheck_direct_command_inner(cmd, cwd, self.root, self.linked_roots)? {
             r = Risk::DestructiveMutation;
         }
         let h = shell_risk::is_push_or_setup_hook(&display);
@@ -947,6 +1065,8 @@ pub(super) fn controlled_command(root: &Root, red: &Red, cmd: &str) -> Result<Op
         root,
         red,
         shell: true,
+        linked_roots: &[],
+        skill: false,
     }
     .parse_cmd(cmd, None)
 }
@@ -956,6 +1076,7 @@ fn acp_locations<'a>(tc: &'a Value, red: &Red) -> Result<&'a [Value]> {
         return Ok(&[]);
     };
     let locations = v.as_array().ok_or(Error::Denied)?;
+    require(locations.len() <= 128)?;
     for loc in locations {
         require(
             loc["path"].is_string()
@@ -974,6 +1095,7 @@ fn parse_acp_read(
     locations: &[Value],
     root: &Root,
     direct: bool,
+    links: &[agent::live::LinkedNativeRoot],
 ) -> Result<Operation> {
     require(input.is_object() || (input.is_null() && !locations.is_empty()))?;
     let keys = || {
@@ -984,6 +1106,25 @@ fn parse_acp_read(
     require(obj_all(input, |k, v| {
         keys().any(|key| key == k)
             || match k {
+                "Includes" | "Excludes" | "Extensions" => {
+                    v.is_null()
+                        || v.as_array().is_some_and(|a| {
+                            a.len() <= 128
+                                && a.iter().all(|p| {
+                                    p.as_str().is_some_and(|s| {
+                                        s.len() <= 256
+                                            && !s.starts_with('/')
+                                            && !s.contains("..")
+                                            && !s.contains('\\')
+                                            && !tools::is_protected_workspace_metadata_path(s)
+                                    })
+                                })
+                        })
+                }
+                "MaxDepth" => v.is_null() || v.is_u64(),
+                "Type" => v.is_null() || v.is_string(),
+                "FullPath" | "MatchPerLine" | "IsRegex" | "FixedStrings" | "CaseInsensitive"
+                | "AllowMultiline" => v.is_null() || v.is_boolean(),
                 "query" | "pattern" | "Query" | "Pattern" => v.is_string(),
                 "limit" | "offset" | "startLine" | "endLine" | "StartLine" | "EndLine"
                 | "ByteOffset" | "ByteCount" | "Limit" | "Offset" => v.is_u64(),
@@ -991,26 +1132,34 @@ fn parse_acp_read(
                 _ => false,
             }
     }))?;
-    let mut target = None;
-    for path in keys()
-        .filter_map(|k| input.get(k))
-        .chain(locations.iter().map(|loc| &loc["path"]))
-    {
+    let check = |path: &Value| {
         let raw = path.as_str().ok_or(Error::Denied)?;
         require(direct || !raw.starts_with("./"))?;
-        let validated = validate_acp_read_path(raw, root, direct)?;
-        require(target.as_ref().is_none_or(|prior| prior == &validated))?;
-        target = Some(validated);
+        bound_path(raw, root, links, false, direct, false)
+    };
+    let mut target = None;
+    for path in keys().filter_map(|k| input.get(k)) {
+        let p = check(path)?;
+        require(target.as_ref().is_none_or(|prev| prev == &p))?;
+        target = Some(p);
     }
-    if target.is_none() {
+    let mut paths: Vec<_> = target.clone().flatten().into_iter().collect();
+    for loc in locations {
+        let p = check(&loc["path"])?;
+        if locations.len() == 1 {
+            require(target.as_ref().is_none_or(|prev| prev == &p))?;
+        }
+        if let Some(p) = p
+            && !paths.contains(&p)
+        {
+            paths.push(p);
+        }
+    }
+    if target.is_none() && locations.is_empty() {
         require(direct)?;
         root_healthy(root)?;
     }
-    Ok(Operation::Read(target.flatten().into_iter().collect()))
-}
-
-fn validate_acp_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
-    validate_read_path(&workspace_alias(raw, root)?, root, dot)
+    Ok(Operation::Read(paths))
 }
 
 fn workspace_alias<'a>(raw: &'a str, root: &Root) -> Result<std::borrow::Cow<'a, str>> {
@@ -1111,6 +1260,75 @@ fn root_healthy(root: &Root) -> Result<(PathBuf, Shield)> {
 fn check_contained(joined: &Path, canon: &Path, sh: &Shield) -> Result<()> {
     require(tools::path_contained(joined, canon, sh, true))
 }
+pub(super) fn bound_path(
+    raw: &str,
+    root: &Root,
+    links: &[agent::live::LinkedNativeRoot],
+    write: bool,
+    dot: bool,
+    skill: bool,
+) -> Result<Option<String>> {
+    use std::{
+        fs::File,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let path = Path::new(raw);
+    if let Some(link) = links.iter().find(|l| path.starts_with(&l.root)) {
+        require(!write || !link.read_only)?;
+        let fd = File::options()
+            .read(true)
+            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+            .open(&link.root)?;
+        let m = fd.metadata()?;
+        require((m.dev(), m.ino()) == link.identity && link.root.canonicalize()? == link.root)?;
+        let shield = crate::p2::shield(&fd)?;
+        let rel = path
+            .strip_prefix(&link.root)
+            .map_err(|_| Error::Denied)?
+            .to_str()
+            .ok_or(Error::Denied)?;
+        if rel.is_empty() {
+            require(dot && !write)?;
+            return Ok(Some(raw.into()));
+        }
+        require(!tools::is_protected_workspace_metadata_path(rel))?;
+        let target = super::super::validate_safe_rel_path(&link.root, rel)?;
+        check_contained(&target, &link.root, &shield)?;
+        require(
+            !target
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() != 1),
+        )?;
+        tools::check_ancestors_and_file(&shield, rel, target.is_dir())
+            .map_err(|_| Error::Denied)?;
+        return Ok(Some(raw.to_owned()));
+    }
+    if write {
+        let rel = path
+            .strip_prefix(root.path())
+            .unwrap_or(path)
+            .to_str()
+            .ok_or(Error::Denied)?;
+        if skill && core::privacy_shield::is_safe_workspace_skill_path(rel, false) {
+            root.check_skill_target(rel)?;
+            return Ok(Some(rel.into()));
+        }
+        let target = validate_path(raw, root, dot)?;
+        if let Some(rel) = &target {
+            require(
+                !root
+                    .path()
+                    .join(rel)
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.is_file() || m.nlink() > 1),
+            )?;
+        }
+        Ok(target)
+    } else {
+        validate_read_path(raw, root, dot)
+    }
+}
+
 fn validate_read_path(raw: &str, root: &Root, dot: bool) -> Result<Option<String>> {
     let rel = Path::new(raw)
         .strip_prefix(root.path())
@@ -1276,6 +1494,50 @@ mod d84_tests {
             dir.clone(),
         )?;
         Ok((tmp, root))
+    }
+
+    #[test]
+    fn v45_linked_paths_and_skill_preflight() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let (_tmp, root) = fixture()?;
+        let (_linked, other) = fixture()?;
+        let meta = other.path().metadata()?;
+        let mut link = agent::live::LinkedNativeRoot {
+            root: other.path().to_owned(),
+            identity: (meta.dev(), meta.ino()),
+            alias: "docs".into(),
+            read_only: true,
+        };
+        let raw = other.path().join("new/file.txt");
+        let raw = raw.to_str().ok_or(Error::Invalid)?;
+        let links = std::slice::from_ref(&link);
+        let loc = json!([{"path":"ok.txt"},{"path":raw}]);
+        let input = json!({"SearchDirectory":".","Includes":["*.rs"],"MatchPerLine":true,"AllowMultiline":false,"Excludes":[],"MaxDepth":4,"Type":"file","FullPath":true,"Extensions":["rs"]});
+        assert!(
+            matches!(parse_acp_read(&input,loc.as_array().ok_or(Error::Invalid)?,&root,true,links)?,Operation::Read(paths) if paths.len()==2)
+        );
+        assert!(bound_path(raw, &root, links, true, false, false).is_err());
+        recheck_direct_command_inner("echo hi > file.txt", None, &root, links)?;
+        assert!(
+            recheck_direct_command_inner(&format!("echo hi > {raw}"), None, &root, links).is_err()
+        );
+        link.read_only = false;
+        bound_path(raw, &root, std::slice::from_ref(&link), true, false, false)?;
+        link.identity.1 += 1;
+        assert!(bound_path(raw, &root, &[link], true, false, false).is_err());
+        let target = ".hexagon/skills/demo/SKILL.md";
+        bound_path(target, &root, &[], true, false, true)?;
+        assert!(!root.path().join(".hexagon").exists());
+        for bad in [
+            ".git/config",
+            ".env",
+            ".env.local",
+            ".hexagon/hooks.json",
+            ".hexagon/mcp.json",
+        ] {
+            assert!(bound_path(bad, &root, &[], true, false, true).is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1614,6 +1876,19 @@ mod d84_tests {
     }
 
     #[test]
+    fn v45_quoted_pipeline_format_does_not_grant_arbitrary_escape() -> Result<()> {
+        let (_tmp, root) = fixture()?;
+        for literal in [r"alpha\nbeta", "x", "slow", "bad", "noroute", "cancel-me"] {
+            let sink = if literal == "x" { "cat" } else { "head -n 1" };
+            let old = format!(r"printf '{literal}\n' | {sink}");
+            assert!(recheck_direct_command(&old, None, &root).is_err());
+            let words = literal.replace(r"\n", " ");
+            recheck_direct_command(&format!(r"printf '%s\n' {words} | {sink}"), None, &root)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn v43_direct_literals_do_not_exempt_file_operands() -> Result<()> {
         let (_tmp, root) = fixture()?;
         let red = Red::new();
@@ -1621,6 +1896,8 @@ mod d84_tests {
             root: &root,
             red: &red,
             shell: true,
+            linked_roots: &[],
+            skill: false,
         };
         let parse = |cmd: &str| {
             let item = json!({"command":cmd,"cwd":root.path()});

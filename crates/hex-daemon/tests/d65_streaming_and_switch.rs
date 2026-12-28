@@ -290,6 +290,7 @@ fn write_codex_cache(home: &Path) -> Test {
 
 fn send_msg(session_id: SessionId, text: &str) -> C {
     C::SendMessage {
+        retire_queued_item_id: None,
         session_id,
         text: text.into(),
         attachments: vec![],

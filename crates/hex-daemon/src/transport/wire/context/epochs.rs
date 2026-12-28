@@ -225,6 +225,7 @@ pub(in crate::transport::wire) fn command(k: &Kernel, s: &Session, c: C) -> Resu
             let (ack, carry) = rotate_context_epoch(k, req)?;
             if let Some(text) = carry {
                 let msg = C::SendMessage {
+                    retire_queued_item_id: None,
                     session_id,
                     text,
                     attachments: vec![],

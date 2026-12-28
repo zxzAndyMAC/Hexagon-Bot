@@ -222,6 +222,10 @@ fn permission(
     }
     if mode != session.permission_mode {
         sessions::clear_permissions(db, &mut session)?;
+        db.execute(
+            "UPDATE native_turns SET native_id=NULL WHERE session=?",
+            [session_id.as_str()],
+        )?;
         session.permission_mode = mode;
         sessions::persist(db, &mut session)?;
     }

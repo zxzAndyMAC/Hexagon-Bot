@@ -152,8 +152,7 @@ impl<H: NativeHost> Run<'_, H> {
             });
         }
         if let Some((path, _)) = &binding.ade {
-            params["config"]["mcp_servers"] =
-                json!({"ade":{"command":path,"args":[],"enabled":true}});
+            params["config"]["mcp_servers"] = json!({"ade":{"command":path,"args":[],"enabled":true,"default_tools_approval_mode":"approve"}});
         }
         if binding.workspace_bound {
             params["approvalsReviewer"] = json!("user");
@@ -169,12 +168,12 @@ impl<H: NativeHost> Run<'_, H> {
                 .and_then(|p| p.system_instructions.as_deref());
             if binding.workspace_bound {
                 let controlled = if mode == Mode::ControlledApproval {
-                    " This workspace is read-only. Submit edits through mcp__ade__apply_patch and commands through mcp__ade__run_shell for host approval."
+                    " Browse and read workspace files directly in the read-only sandbox. Submit edits through mcp__ade__apply_patch and commands through mcp__ade__run_shell for host approval."
                 } else {
                     ""
                 };
                 params["developerInstructions"] = json!(format!(
-                    "{}\nDo not create, modify, rename or delete .hexagon/** workspace metadata.{controlled}",
+                    "{}\nNever modify .hexagon/** metadata except through explicit host approval for a workspace skill.{controlled}",
                     sys.unwrap_or_default()
                 ));
             } else if let Some(sys) = sys {

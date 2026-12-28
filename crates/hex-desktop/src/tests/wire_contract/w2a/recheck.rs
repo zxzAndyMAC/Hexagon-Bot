@@ -165,6 +165,7 @@ async fn missing_first_draft_delta_is_rejected() -> Test {
 #[test]
 fn reply_must_precede_the_accepted_message() {
     let c = C::SendMessage {
+        retire_queued_item_id: None,
         session_id: "s".into(),
         text: "reply".into(),
         attachments: vec![],
@@ -575,6 +576,7 @@ async fn first_turn_and_new_peer_preserve_unknown_without_implicit_probes() -> T
         let f = ClientFrame::Command {
             request_id: "turn".into(),
             command: C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: "s".into(),
                 text: "offline".into(),
                 attachments: vec![],

@@ -407,6 +407,7 @@ fn wait_idle_observed(
 
 fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test<TurnId> {
     let frame = cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],
@@ -2288,6 +2289,7 @@ exit 1
     wait_ready(&mut c, Agent::Codex)?;
     assert_eq!(events.wait("launches")?, "x");
     let expected = match c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: id.clone(),
         text: "retry".into(),
         attachments: vec![],

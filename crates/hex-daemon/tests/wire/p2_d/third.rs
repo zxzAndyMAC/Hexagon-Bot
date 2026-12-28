@@ -82,7 +82,10 @@ fn system_segment_includes_the_actual_chat_declarations_once() -> Test {
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
     let body = measured(&mut c, &d, &server)?;
     let system_text = body["messages"][0]["content"].as_str().ok_or("prompt")?;
-    assert_eq!(system_text, "Verify every change carefully.");
+    assert_eq!(
+        system_text,
+        "Verify every change carefully.\n\nHexagon: Left Sidebar -> Hire (招聘员工) / Bots (⌘2) -> New Bot"
+    );
     let rules = system_text.len().div_ceil(4);
     let system = rules as u64 + u64::from(tool_tokens(&body)?);
     let parts = usage.breakdown.ok_or("segments")?;
@@ -249,7 +252,12 @@ fn native_route_does_not_pay_for_chat_declarations() -> Test {
     set_budget(&mut c, &id, 2130)?;
     let usage = c.load(&id)?.context_usage.ok_or("usage")?;
     let parts = usage.breakdown.ok_or("parts")?;
-    assert_eq!(parts.system_rules.get(), 7);
+    assert_eq!(
+        parts.system_rules.get(),
+        "Hexagon: Left Sidebar -> Hire (招聘员工) / Bots (⌘2) -> New Bot"
+            .len()
+            .div_ceil(4) as u64
+    );
     assert_eq!(parts.mcp_schemas.get(), 0);
     let mut p = d.client()?;
     p.sub("native", timeline(&id), None)?;

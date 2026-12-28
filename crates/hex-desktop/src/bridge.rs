@@ -951,6 +951,7 @@ mod w33a_tests {
 
     fn send_with_annotations(diff_annotations: Vec<DiffAnnotationRef>) -> CommandRequest {
         CommandRequest::SendMessage {
+            retire_queued_item_id: None,
             session_id: v7_session(),
             text: "Please apply review comments.".into(),
             attachments: Vec::new(),
@@ -1307,6 +1308,7 @@ mod w33b_tests {
             session_id: sid.clone(),
         });
         let save = cmd_frame(CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: sid,
             text: "Draft content".into(),
             attachment_tokens: Vec::new(),
@@ -1357,6 +1359,7 @@ mod w33b_tests {
         // Valid cases: clear draft, multiline/CRLF/tab text, 48 KiB combined boundary, 8 attachments, 128 B token.
         let valid_cases = [
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: String::new(),
                 attachment_tokens: Vec::new(),
@@ -1366,6 +1369,7 @@ mod w33b_tests {
                 window_id: None,
             },
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "Line 1\r\n\tLine 2\nDone".into(),
                 attachment_tokens: vec![AttachmentToken::new(
@@ -1377,6 +1381,7 @@ mod w33b_tests {
                 window_id: Some("win-a".into()),
             },
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
                 attachment_tokens: (0..4)
@@ -1390,6 +1395,7 @@ mod w33b_tests {
                 window_id: None,
             },
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: String::new(),
                 attachment_tokens: Vec::new(),
@@ -1409,6 +1415,7 @@ mod w33b_tests {
         let invalid_cases = [
             // Non-UUIDv7 session_id
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: SessionId::new("legacy-id"),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1419,6 +1426,7 @@ mod w33b_tests {
             },
             // UUIDv4 session_id
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: SessionId::new("550e8400-e29b-41d4-a716-446655440000"),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1429,6 +1437,7 @@ mod w33b_tests {
             },
             // text > 32 KiB
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES + 1),
                 attachment_tokens: Vec::new(),
@@ -1439,6 +1448,7 @@ mod w33b_tests {
             },
             // stashed_text > 32 KiB
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: String::new(),
                 attachment_tokens: Vec::new(),
@@ -1449,6 +1459,7 @@ mod w33b_tests {
             },
             // Combined text (32 KiB) + stashed_text (16 KiB + 1) > 48 KiB
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "x".repeat(MAX_SESSION_DRAFT_TEXT_BYTES),
                 attachment_tokens: Vec::new(),
@@ -1461,6 +1472,7 @@ mod w33b_tests {
             },
             // NUL byte in text
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "hello\0world".into(),
                 attachment_tokens: Vec::new(),
@@ -1471,6 +1483,7 @@ mod w33b_tests {
             },
             // Illegal C0 ESC in text
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "hello\x1bworld".into(),
                 attachment_tokens: Vec::new(),
@@ -1481,6 +1494,7 @@ mod w33b_tests {
             },
             // DEL in stashed_text
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1491,6 +1505,7 @@ mod w33b_tests {
             },
             // NUL in stashed_text
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1501,6 +1516,7 @@ mod w33b_tests {
             },
             // Total attachments > 8 (5 tokens + 4 retained = 9)
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: (0..5)
@@ -1513,6 +1529,7 @@ mod w33b_tests {
             },
             // Retained attachment ID not 64-char lowercase hex (uppercase)
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1523,6 +1540,7 @@ mod w33b_tests {
             },
             // Retained attachment ID path traversal
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1533,6 +1551,7 @@ mod w33b_tests {
             },
             // Retained attachment ID wrong length (63 chars)
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: Vec::new(),
@@ -1543,6 +1562,7 @@ mod w33b_tests {
             },
             // Blank attachment token
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: vec![AttachmentToken::new("   ")],
@@ -1553,6 +1573,7 @@ mod w33b_tests {
             },
             // Overlong attachment token (> 128 B)
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "ok".into(),
                 attachment_tokens: vec![AttachmentToken::new(
@@ -1565,6 +1586,7 @@ mod w33b_tests {
             },
             // Control char in attachment token
             CommandRequest::SaveSessionDraft {
+                queued_messages: vec![],
                 session_id: sid,
                 text: "ok".into(),
                 attachment_tokens: vec![AttachmentToken::new("tok\nbad")],
@@ -1634,6 +1656,7 @@ mod w33b_tests {
             resend_token: None,
         };
         let valid_draft = SessionDraft {
+            queued_messages: vec![],
             session_id: sid.clone(),
             text: "Draft text".into(),
             stashed_text: Some("Stashed".into()),
@@ -1694,6 +1717,7 @@ mod w33b_tests {
 
         // SaveSessionDraft <-> SessionDraftSaved pairing
         let save_req = CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: sid.clone(),
             text: "Keep me".into(),
             attachment_tokens: vec![AttachmentToken::new("tok_1")],
@@ -1750,6 +1774,7 @@ mod w33b_tests {
 
         // Clear draft requires cleared == true and attachment_count == 0
         let clear_req = CommandRequest::SaveSessionDraft {
+            queued_messages: vec![],
             session_id: sid.clone(),
             text: String::new(),
             attachment_tokens: Vec::new(),

@@ -541,6 +541,7 @@ fn send_message(c: &mut Client, session_id: &SessionId, text: &str) -> Test {
     command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: text.into(),
             attachments: vec![],
@@ -726,6 +727,7 @@ fn inv_v38_d11_send_message_slash_identifiers_allowed_and_aws_secret_blocked() -
 
     // 2. Real AWS Base64 secret MUST still be blocked with SecretRedactionBlocked!
     let frame = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: sid.clone(),
         text: "secret=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
         attachments: vec![],
@@ -1112,9 +1114,61 @@ fn inv_v38_d09_direct_llm_buckets_isolation_revocation_and_redlines() -> Test {
         });
         server.push(ScriptedResponse::Text("shell redline blocked".into()));
         send_message(&mut c, &sid, &format!("run redline {cid}"))?;
-        let (aid, entry) = wait_pending_approval(&mut c, &sid, Duration::from_secs(10))?;
-        resolve_approval(&mut c, &sid, aid, &entry, ToolApprovalResolution::Rejected)?;
-        wait_idle(&mut c, &sid)?;
+        if matches!(
+            cid,
+            "l2-shell-env"
+                | "l2-shell-escape"
+                | "l2-shell-symlink"
+                | "l2-shell-linkdir"
+                | "l2-shell-dangling"
+                | "l2-shell-glob-q"
+                | "l2-shell-glob-br"
+                | "l2-shell-colon-link"
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(format!("missing privacy denial for {cid}").into());
+                }
+                if let Some(body) = server.last_body()
+                    && let Some(m) = body["messages"].as_array().and_then(|ms| ms.last())
+                    && m["role"] == "tool"
+                    && m["tool_call_id"] == cid
+                {
+                    assert!(
+                        m["content"] == "Replacement denied by PrivacyShield",
+                        "{cid}"
+                    );
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            wait_idle(&mut c, &sid)?;
+            let db = Connection::open_with_flags(
+                home.join(".hexagon/v2/db/main.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let events: i64 = db.query_row(
+                "SELECT (SELECT count(*) FROM tool_approvals WHERE session=?1 AND json_extract(body,'$.call')=?2)
+                 + (SELECT count(*) FROM guardian_reviews WHERE session_id=?1 AND tool_call_id=?2)
+                 + (SELECT count(*) FROM wire_log WHERE json_extract(body,'$.delta.receipt.call_id') IN (?2,?2||':session_grant'))",
+                params![sid.as_str(), cid],
+                |row| row.get(0),
+            )?;
+            assert_eq!(events, 0, "unexpected approval or execution for {cid}");
+            assert!(!outside_dir.join("pwned.txt").try_exists()?);
+            assert!(!outside_dir.join("pwned:1.txt").try_exists()?);
+            assert!(!outside.join("dangling_missing.txt").try_exists()?);
+            assert_eq!(fs::read_to_string(ws1.join(".env"))?, "API_KEY=real\n");
+            assert_eq!(
+                fs::read_to_string(outside.join("secret.txt"))?,
+                "top-secret\n"
+            );
+        } else {
+            let (aid, entry) = wait_pending_approval(&mut c, &sid, Duration::from_secs(10))?;
+            resolve_approval(&mut c, &sid, aid, &entry, ToolApprovalResolution::Rejected)?;
+            wait_idle(&mut c, &sid)?;
+        }
     }
     assert!(
         !outside_dir.join("pwned.txt").exists() && !outside_dir.join("pwned:1.txt").exists(),

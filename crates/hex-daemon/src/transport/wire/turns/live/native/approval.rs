@@ -50,8 +50,9 @@ impl NativePlan {
                 a.summary.bot_id.as_str(),
             )?,
         )?;
+        // A permission change invalidates resume, not the history of a privileged channel.
         let q = "SELECT NOT EXISTS(SELECT 1 FROM native_turns WHERE session=?
-             AND subject=? AND backend=? AND native_id IS NOT NULL)
+             AND subject=? AND backend=?)
          AND NOT EXISTS(SELECT 1 FROM live_grants WHERE turn=? AND request<>?)
          AND NOT EXISTS(SELECT 1 FROM resume_checkpoints c WHERE c.turn=?
              AND NOT EXISTS(SELECT 1 FROM live_starts s JOIN live_grants g ON g.run=s.run
@@ -271,7 +272,8 @@ impl NativeRun {
         &self,
         call: &NativeCall,
         request: &Value,
-    ) -> Result<Option<NativeReceipt>> {
+    ) -> Result<agent::live::NativeDecision> {
+        use agent::live::AcpRejectionReason::*;
         if self.root.is_none() {
             let ade_verified = self.binding.ade.as_ref().is_some_and(|(p, h)| {
                 crate::mcp::ade_server::is_verified_session_control_launcher(p, h)
@@ -292,7 +294,9 @@ impl NativeRun {
                     .expires
                     .min(Instant::now() + Duration::from_secs(300));
                 let Ok((hook, _)) = self.check_hook(&op, request) else {
-                    return Ok(None);
+                    return Ok(Err(PolicyDenied {
+                        reason: "Hook denied the request",
+                    }));
                 };
                 let mut pending = self.pending.lock().map_err(|_| Error::Stopped)?;
                 require(pending.is_none() && Instant::now() < expires)?;
@@ -305,7 +309,7 @@ impl NativeRun {
                     result_key: extract_direct_effect_key(request),
                     settled_receipt: None,
                 });
-                return Ok(Some(NativeReceipt {
+                return Ok(Ok(NativeReceipt {
                     call: call.clone(),
                     authority: NativeAuthority::Policy,
                     expires,
@@ -318,16 +322,19 @@ impl NativeRun {
             self.active.load(Ordering::Acquire) && call.binding == self.binding && call.turn == 1,
         )?;
         let direct = self.route.live_probe().is_some_and(|p| p.direct());
-        let op = Operation::parse(
+        let op = Operation::parse_bound(
             request,
             root,
             &self.redactor,
             direct,
             self.policy.allow_shell,
+            Some(&self.binding),
         )?;
         require(call.risk == op.risk())?;
         let Ok((hook, ask)) = self.check_hook(&op, request) else {
-            return Ok(None);
+            return Ok(Err(PolicyDenied {
+                reason: "Hook denied the request",
+            }));
         };
         let mut authority = NativeAuthority::Policy;
         let mut expires = self
@@ -360,23 +367,35 @@ impl NativeRun {
                 ))
             }
             Operation::DirectWrite(paths, summary, destructive) => {
-                require(
-                    !paths
-                        .iter()
-                        .any(|p| tools::is_protected_workspace_metadata_path(p)),
-                )?;
+                let skill = paths
+                    .iter()
+                    .any(|p| core::privacy_shield::is_safe_workspace_skill_path(p, false));
+                require(paths.iter().all(|p| {
+                    !tools::is_protected_workspace_metadata_path(p)
+                        || core::privacy_shield::is_safe_workspace_skill_path(p, false)
+                }))?;
+                let summary = if skill {
+                    let full = paths.join(", ");
+                    require(full.len() <= 420)?;
+                    full
+                } else {
+                    summary.clone()
+                };
                 require(eff != Mode::ReadOnlyPlan)?;
                 let t = clip(&format!(
                     "{summary} [{call_id}/{}]",
                     self.binding.generation
                 ));
-                let bucket = (!*destructive).then_some(
+                let bucket = (!skill
+                    && !*destructive
+                    && !paths.iter().any(|p| std::path::Path::new(p).is_absolute()))
+                .then_some(
                     tools::approval_broker::SessionGrantBucket::WorkspaceWriteNonDestructive,
                 );
                 Some((
                     "native_write",
                     t,
-                    base_h || *destructive,
+                    skill || base_h || *destructive,
                     true,
                     "Native workspace edit",
                     bucket,
@@ -522,7 +541,13 @@ impl NativeRun {
                         .expires
                         .min(Instant::now() + Duration::from_secs(300));
                     let Some(resolution @ (Res::ApprovedOnce | Res::ApprovedSession)) = res else {
-                        return Ok(None);
+                        return Ok(Err(if res == Some(Res::Rejected) {
+                            UserDeclined
+                        } else {
+                            PolicyDenied {
+                                reason: "Approval expired",
+                            }
+                        }));
                     };
                     approval_payload = Some(ToolReceiptPayload::Approval {
                         approval_id: id,
@@ -566,7 +591,7 @@ impl NativeRun {
             result_key: extract_direct_effect_key(request),
             settled_receipt,
         });
-        Ok(Some(NativeReceipt {
+        Ok(Ok(NativeReceipt {
             call: call.clone(),
             authority,
             expires,
@@ -614,7 +639,16 @@ impl NativeRun {
         let root = self.root.as_ref().ok_or(Error::Denied)?;
         let managed = matches!(app.operation, Operation::Write(..));
         if let Operation::Read(paths) = &app.operation {
-            approval_parse::recheck_read_paths(paths, root)?;
+            for p in paths {
+                approval_parse::bound_path(
+                    p,
+                    root,
+                    &self.binding.linked_roots,
+                    false,
+                    true,
+                    false,
+                )?;
+            }
         } else {
             self.installation.recheck()?;
             let scm = matches!(
@@ -644,6 +678,8 @@ impl NativeRun {
                 app.operation,
                 Operation::DirectWrite(..) | Operation::DirectCommand(..)
             );
+            let links = self.binding.linked_roots.clone();
+            let human = app.authority == NativeAuthority::Human;
             let op = app.operation;
             let started = Arc::new(AtomicBool::new(false));
             let executing = started.clone();
@@ -671,11 +707,27 @@ impl NativeRun {
                         root.replace(&path, &text, old.as_mut())
                     }
                     Operation::DirectWrite(paths, ..) => {
-                        approval_parse::recheck_direct_paths(&paths, &root)
+                        require(
+                            p2::native_roots(
+                                db,
+                                &SessionSummary::get(db, &lane.active.session_id)?,
+                                Some(root.path()),
+                            )? == links,
+                        )?;
+                        for p in &paths {
+                            approval_parse::bound_path(p, &root, &links, true, false, human)?;
+                        }
+                        Ok(())
                     }
                     Operation::DirectCommand(raw_cmd, _, cwd, ..) => {
                         require(cur.allow_shell)?;
-                        approval_parse::recheck_direct_command(&raw_cmd, cwd.as_deref(), &root)
+                        approval_parse::recheck_direct_command_inner(
+                            &raw_cmd,
+                            cwd.as_deref(),
+                            &root,
+                            &links,
+                        )
+                        .map(drop)
                     }
                 }
             });

@@ -72,6 +72,7 @@ async fn whole_utf8_envelopes_stop_at_64k() -> Test {
         |text| ClientFrame::Command {
             request_id: "r".into(),
             command: C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: "s".into(),
                 text,
                 attachments: vec![],

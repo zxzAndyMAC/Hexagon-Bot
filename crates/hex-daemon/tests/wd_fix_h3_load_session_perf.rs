@@ -293,6 +293,7 @@ fn send_text(c: &mut Client, sid: &SessionId, text: &str) -> Test {
     let _ = cmd(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: text.to_owned(),
             attachments: Vec::new(),
@@ -543,8 +544,11 @@ fn scenario3_instruction_freshness_racy_git_and_secret_redaction() -> Test {
     let d = HostDaemon::start_live(run, synthetic)?;
     let mut c = d.client()?;
     let bot_id = configure_live_bot(&mut c, &backend, "demo-chat")?;
+    let empty = private_dir(tmp.path(), "empty")?;
+    let scope = bind_path(&mut c, &empty)?;
+    let control = create_session(&mut c, bot_id.clone(), scope)?;
+    let baseline = load_system_rules(&mut c, &control)?;
     let sid = create_session(&mut c, bot_id, WireScope::Unbound)?;
-    let baseline = load_system_rules(&mut c, &sid)?;
 
     let v1 = "Rule alpha: be concise.";
     let v2 = "Rule bravo: be precise.";
@@ -655,8 +659,10 @@ fn scenario4_security_fail_closed_negative_controls() -> Test {
     let d = HostDaemon::start_host(run)?;
     let mut c = d.client()?;
     let bot_id = first_bot_id(&mut c)?;
-    let unbound_sid = create_session(&mut c, bot_id.clone(), WireScope::Unbound)?;
-    let baseline = load_system_rules(&mut c, &unbound_sid)?;
+    let empty = private_dir(tmp.path(), "empty")?;
+    let scope = bind_path(&mut c, &empty)?;
+    let control = create_session(&mut c, bot_id.clone(), scope)?;
+    let baseline = load_system_rules(&mut c, &control)?;
 
     // Git repo for hardlink, symlink, and 2nd worktree controls.
     let repo = tmp.path().join("repo");

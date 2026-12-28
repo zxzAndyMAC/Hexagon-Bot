@@ -367,6 +367,7 @@ fn send_msg(
     } = command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: text.into(),
             attachments: vec![],
@@ -1532,6 +1533,7 @@ done
     let non_member_err = command_err(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "@不存在的成员 请回答".into(),
             attachments: vec![],
@@ -1665,6 +1667,7 @@ done
     let over_16k_err = command_err(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "x".repeat(16_385),
             attachments: vec![],
@@ -1835,6 +1838,7 @@ done
     let huge_err = command_err(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "review huge".into(),
             attachments: vec![],
@@ -1887,6 +1891,7 @@ done
     let img_err = command_err(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "inspect screenshot".into(),
             attachments: vec![],
@@ -1914,6 +1919,7 @@ done
     let secret_err = command_err(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "inspect leak".into(),
             attachments: vec![],
@@ -1932,6 +1938,7 @@ done
     //    MUST still be hard-rejected (`SecretRedactionBlocked` / `PolicyHardRefusal`), proving 0%
     //    user-input relaxation!
     let direct_reply = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: sid.clone(),
         text: "USER_DIRECT_LITERAL_PROBE const token = 'abc12345';".into(),
         attachments: vec![],

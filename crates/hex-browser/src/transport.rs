@@ -586,6 +586,9 @@ impl Pump {
             | "DOM.documentUpdated"
             | "Page.frameResized" => {
                 events.epoch = events.epoch.checked_add(1).ok_or(Error::Protocol)?;
+                if let Some(cast) = &mut events.cast {
+                    cast.frames = [None, None];
+                }
                 if let Some(ledger) = events.styles.upgrade() {
                     *ledger.lock().map_err(|_| Error::Disconnected)? = Default::default();
                 }
@@ -625,6 +628,12 @@ impl Pump {
                         events.navigating = false;
                     }
                     _ => {}
+                }
+                let epoch = events.epoch;
+                if !events.navigating
+                    && let Some(cast) = &mut events.cast
+                {
+                    cast.epoch = epoch;
                 }
             }
             "Page.frameStoppedLoading" if params["frameId"].as_str() == events.main.as_deref() => {

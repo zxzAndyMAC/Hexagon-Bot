@@ -5,6 +5,7 @@ use tokio::sync::mpsc;
 pub(super) fn status(s: &str, nested: &str) -> StreamPayload {
     StreamPayload::BrowserStatus {
         event: BrowserStatusEvent {
+            screencast_active: None,
             session_id: s.into(),
             state: BrowserSessionLifecycleState::Ready,
             latest_frame: Some(frame(nested)),

@@ -28,11 +28,12 @@ use hex_daemon::{
 };
 use hex_protocol::{
     self as protocol, AppSettingsPatch, ApprovalReceiptId, AttachmentToken, AutonomyTier,
-    BackendDispatchReadiness, BackendId, BackendUiPrimaryState, ClientFrame, CommandId,
-    CommandRequest as C, CommandResponse as A, ErrorCode, FallbackChain, FallbackSlot,
+    BackendDispatchReadiness, BackendId, BackendKind, BackendUiPrimaryState, ClientFrame,
+    CommandId, CommandRequest as C, CommandResponse as A, ErrorCode, FallbackChain, FallbackSlot,
     FallbackSlotHealth, MemoryEntry, MemoryId, MemoryKind, MemoryScope, MemorySource,
-    NeedsYouDecision, NeedsYouDetail, NeedsYouEntry, NoticeSeverity, QueryRequest as Q,
-    QueryResponse as R, RecoveryHumanDecision, SafeU64, ServerFrame, SessionId,
+    ModelServiceProtocol, NeedsYouDecision, NeedsYouDetail, NeedsYouEntry, NoticeSeverity,
+    QueryRequest as Q, QueryResponse as R, RecoveryHumanDecision, SafeU64, ServerFrame,
+    ServiceDraftInput, ServiceKeyState, ServiceTestMode, ServiceView, SessionId,
     SessionPermissionMode, SessionTarget, SpeechConfigPatch, SpeechCredentialProvider,
     TimelineEntryKind, ToolApprovalId, ToolApprovalResolution, ToolPermissionProfile, TurnId,
     TurnState, WorkspaceScope,
@@ -47,6 +48,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     sync::{
@@ -368,6 +370,7 @@ fn send_msg(
     } = command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: text.into(),
             attachments: vec![],
@@ -601,41 +604,198 @@ fn inject_memory_record(db_path: &Path, entry: &MemoryEntry) -> Test {
     Ok(())
 }
 
-fn write_codex_hiring_stub(home: &Path, interview_reply_json_escaped: &str) -> Test {
-    let script = format!(
-        r##"#!/bin/sh
+fn enroll_local_service(
+    c: &mut Client,
+    addr: SocketAddr,
+    name: &str,
+) -> Test<(ServiceView, BackendId)> {
+    let A::ServicePrepared { prepared } = command(
+        c,
+        C::PrepareService {
+            draft: ServiceDraftInput {
+                preset_id: None,
+                name: name.into(),
+                protocol: ModelServiceProtocol::OpenAiChat,
+                base_url: format!("http://{addr}/v1"),
+                local_no_key: true,
+                brand_key: None,
+            },
+            expected_rev: None,
+            target_service_id: None,
+        },
+    )?
+    else {
+        return Err("PrepareService failed".into());
+    };
+    let _ = query(
+        c,
+        Q::FetchServiceModels {
+            service_or_draft_id: prepared.draft_id.to_string(),
+            cursor: None,
+        },
+    )?;
+    let A::ServiceSaved { service } = command(
+        c,
+        C::CreateService {
+            command_id: CommandId::new(fresh_id()),
+            draft_id: prepared.draft_id,
+            credential_receipt_id: None,
+            enabled: true,
+        },
+    )?
+    else {
+        return Err("CreateService failed".into());
+    };
+    let R::BackendList { backends } = query(
+        c,
+        Q::ListBackends {
+            kind_filter: Some(BackendKind::DirectLlm),
+        },
+    )?
+    else {
+        return Err("ListBackends failed".into());
+    };
+    let bid = backends
+        .into_iter()
+        .find(|b| b.display_name == name)
+        .map(|b| b.backend_id)
+        .ok_or("enrolled local service backend missing")?;
+    Ok((service, bid))
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Test<(String, String)> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut buf = Vec::new();
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let hdr_str = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+            content_len = hdr_str
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+            let body = String::from_utf8_lossy(&buf[end..end + content_len]).into_owned();
+            return Ok((head, body));
+        }
+    }
+    Err("incomplete HTTP request".into())
+}
+
+struct HiringHttp {
+    addr: SocketAddr,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for HiringHttp {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = TcpStream::connect(self.addr);
+            let _ = worker.join();
+        }
+    }
+}
+
+fn hiring_fixture(home: &Path, reply: &'static str) -> Test<HiringHttp> {
+    write_exec(
+        &home.join(".local/bin/codex"),
+        r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "codex-cli 0.177.4"; exit 0; fi
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then echo "Logged in using ChatGPT"; exit 0; fi
-emit() {{ printf '%s\n' "$1"; }}
-while IFS= read -r line; do
-  case "$line" in
-    *'"method":"initialize"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"id":'"$rid"',"result":{{"serverInfo":{{"name":"codex","version":"0.177.4"}}}}}}'
-      ;;
-    *'"method":"thread/start"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"id":'"$rid"',"result":{{"thread":{{"id":"th-d80"}}}}}}'
-      ;;
-    *'"method":"turn/start"'*)
-      rid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-      emit '{{"id":'"$rid"',"result":{{"turn":{{"id":"tu-d80"}}}}}}'
-      case "$line" in
-        *'"work_soul_markdown"'*|*'JSON'*|*'candidate'*)
-          emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d80","turnId":"tu-d80","itemId":"m1","delta":"{{\"display_name\":\"Frame Specialist\",\"work_soul_summary\":\"Render loop engineer\",\"work_soul_markdown\":\"# Mission\\nBuild smooth UI loops\",\"persona_style_markdown\":\"Direct and clear\",\"recommended_skills\":[],\"recommended_mcp_servers\":[]}}"}}}}'
-          ;;
-        *)
-          emit '{{"method":"item/agentMessage/delta","params":{{"threadId":"th-d80","turnId":"tu-d80","itemId":"m1","delta":"{interview_reply}"}}}}'
-          ;;
-      esac
-      emit '{{"method":"turn/completed","params":{{"threadId":"th-d80","turn":{{"id":"tu-d80","status":"completed"}}}}}}'
-      ;;
-  esac
-done
-"##,
-        interview_reply = interview_reply_json_escaped
+exit 91
+"#,
+    )?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let worker = thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let Ok((head, body)) = read_http_request(&mut stream) else {
+                break;
+            };
+            if head.starts_with("GET /v1/models") {
+                let data = r#"{"data":[{"id":"gpt-5.4"}]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                );
+                continue;
+            }
+            let content = if body.contains("Say A") {
+                "A"
+            } else if body.contains("Design ONE virtual employee") {
+                r##"{"display_name":"Frame Specialist","work_soul_summary":"Render loop engineer","work_soul_markdown":"# Mission\nBuild smooth UI loops","persona_style_markdown":"Direct and clear","recommended_skills":[],"recommended_mcp_servers":[]}"##
+            } else {
+                reply
+            };
+            let payload = serde_json::json!({"model":"gpt-5.4","choices":[{"index":0,"delta":{"content":content},"finish_reason":"stop"}]});
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {payload}\n\ndata: [DONE]\n\n"
+            );
+        }
+    });
+    Ok(HiringHttp {
+        addr,
+        worker: Some(worker),
+    })
+}
+
+fn hiring_route(
+    c: &mut Client,
+    server: &HiringHttp,
+    native: &BackendId,
+    role: &str,
+) -> Test<BackendId> {
+    let refused = c.ping(cmd_frame(C::StartHiringSession {
+        role_intent: role.into(),
+        workspace_scope_id: None,
+        target_group_id: None,
+        preferred_backend_id: Some(native.clone()),
+    }))?;
+    assert!(
+        matches!(refused, ServerFrame::Error{error,..} if error.code==ErrorCode::BackendUnavailable)
     );
-    write_exec(&home.join(".local/bin/codex"), &script)
+    let (svc, bid) = enroll_local_service(c, server.addr, "Hiring HTTP")?;
+    let kind = "TestServiceMinimalGeneration";
+    let _ = attest(
+        c,
+        kind,
+        svc.id.as_str(),
+        svc.rev.get().to_string(),
+        sha256_json(&(
+            svc.id.as_str(),
+            svc.rev,
+            &svc.endpoint_display,
+            ModelServiceProtocol::OpenAiChat,
+            ServiceKeyState::LocalNoKey,
+        ))?,
+        sha256_json(&(kind, svc.id.as_str(), "gpt-5.4"))?,
+    )?;
+    let _ = command(
+        c,
+        C::TestService {
+            service_or_draft_id: svc.id.to_string(),
+            mode: ServiceTestMode::MinimalGeneration,
+            model_id: Some("gpt-5.4".into()),
+        },
+    )?;
+    Ok(bid)
 }
 
 fn wait_interview_turns(c: &mut Client, expected_turns: usize) -> Test {
@@ -664,7 +824,7 @@ fn d80_1_multiline_and_code_identifier_memory_passes_query_load_and_hiring_impor
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let models_json = r#"{"models":[{"slug":"gpt-5.4","priority":1,"supported_reasoning_levels":[{"effort":"low"}]}]}"#;
     let (_tmp, home, _repo) = temp_root("hx-d80-m1-", models_json)?;
-    write_codex_hiring_stub(
+    let http = hiring_fixture(
         &home,
         r#"Use `requestAnimationFrame()` and `window.requestAnimationFrame` with max_recovery_attempts."#,
     )?;
@@ -672,6 +832,12 @@ fn d80_1_multiline_and_code_identifier_memory_passes_query_load_and_hiring_impor
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;
     let codex_b = wait_backend(&mut c, Agent::Codex)?;
+    let http_id = hiring_route(
+        &mut c,
+        &http,
+        &codex_b.backend_id,
+        "Frontend animation specialist",
+    )?;
 
     // Inject an exact QA-style multiline + requestAnimationFrame MemoryEntry directly in SQLite.
     let db_path = home.join(".hexagon/v2/db/main.sqlite");
@@ -753,7 +919,7 @@ fn d80_1_multiline_and_code_identifier_memory_passes_query_load_and_hiring_impor
             role_intent: "Frontend animation specialist".into(),
             workspace_scope_id: None,
             target_group_id: None,
-            preferred_backend_id: Some(codex_b.backend_id),
+            preferred_backend_id: Some(http_id),
         },
     )?
     else {
@@ -841,7 +1007,7 @@ fn d80_2_poisoned_secret_memory_is_isolated_without_bricking_or_leaking_and_offe
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let models_json = r#"{"models":[{"slug":"gpt-5.4","priority":1,"supported_reasoning_levels":[{"effort":"low"}]}]}"#;
     let (_tmp, home, _repo) = temp_root("hx-d80-m2-", models_json)?;
-    write_codex_hiring_stub(
+    let http = hiring_fixture(
         &home,
         r#"Keep A9!k7$g2@Zt5%Q1h and hex-v374-pelican-project out of logs."#,
     )?;
@@ -849,6 +1015,7 @@ fn d80_2_poisoned_secret_memory_is_isolated_without_bricking_or_leaking_and_offe
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;
     let codex_b = wait_backend(&mut c, Agent::Codex)?;
+    let http_id = hiring_route(&mut c, &http, &codex_b.backend_id, "Security auditor")?;
     let bot = create_bot(
         &mut c,
         "CleanSiblingBot",
@@ -962,7 +1129,7 @@ fn d80_2_poisoned_secret_memory_is_isolated_without_bricking_or_leaking_and_offe
             role_intent: "Security auditor".into(),
             workspace_scope_id: None,
             target_group_id: None,
-            preferred_backend_id: Some(codex_b.backend_id),
+            preferred_backend_id: Some(http_id),
         },
     )?
     else {
@@ -1129,11 +1296,17 @@ fn d80_4_hiring_default_route_resolves_real_non_demo_model_in_start_and_offer() 
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let models_json = r#"{"models":[{"slug":"gpt-5.4","priority":1,"supported_reasoning_levels":[{"effort":"low"}]}]}"#;
     let (_tmp, home, _repo) = temp_root("hx-d80-hire-", models_json)?;
-    write_codex_hiring_stub(&home, "Ready to work.")?;
+    let http = hiring_fixture(&home, "Ready to work.")?;
 
     let d = Daemon::start(&home)?;
     let mut c = d.client()?;
     let codex_b = wait_backend(&mut c, Agent::Codex)?;
+    let http_id = hiring_route(
+        &mut c,
+        &http,
+        &codex_b.backend_id,
+        "Rust backend specialist",
+    )?;
     assert!(
         codex_b.available_models.iter().any(|m| m == "gpt-5.4"),
         "expected gpt-5.4 in Codex available_models: {:?}",
@@ -1157,10 +1330,7 @@ fn d80_4_hiring_default_route_resolves_real_non_demo_model_in_start_and_offer() 
         .current_candidate
         .as_ref()
         .ok_or("missing current_candidate")?;
-    assert_eq!(
-        cand.recommended_backend_id.as_ref(),
-        Some(&codex_b.backend_id)
-    );
+    assert_eq!(cand.recommended_backend_id.as_ref(), Some(&http_id));
     assert_eq!(
         cand.recommended_model_id.as_deref(),
         Some("gpt-5.4"),
@@ -1197,7 +1367,7 @@ fn d80_4_hiring_default_route_resolves_real_non_demo_model_in_start_and_offer() 
     };
     let chain_a = load_chain(bot_a.fallback_chain_id.as_str())?;
     assert_eq!(chain_a.slots.len(), 1);
-    assert_eq!(chain_a.slots[0].backend_id, codex_b.backend_id);
+    assert_eq!(chain_a.slots[0].backend_id, http_id);
     assert_eq!(
         chain_a.slots[0].model_id, "gpt-5.4",
         "INV-D80-07: offered bot chain must bind real non-demo model"
@@ -1250,7 +1420,7 @@ fn d80_4_hiring_default_route_resolves_real_non_demo_model_in_start_and_offer() 
     };
     let chain_b = load_chain(bot_b.fallback_chain_id.as_str())?;
     assert_eq!(chain_b.slots.len(), 1);
-    assert_eq!(chain_b.slots[0].backend_id, codex_b.backend_id);
+    assert_eq!(chain_b.slots[0].backend_id, http_id);
     assert_eq!(
         chain_b.slots[0].model_id, "gpt-5.4",
         "INV-D80-07: ExtendHiringOffer fallback_route must resolve default to real non-demo model"

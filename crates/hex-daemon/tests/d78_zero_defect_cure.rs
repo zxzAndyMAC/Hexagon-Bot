@@ -360,6 +360,7 @@ fn send_msg(
     } = command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: text.into(),
             attachments: vec![],

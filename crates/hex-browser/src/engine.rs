@@ -565,6 +565,13 @@ impl BrowserSession {
         })
     }
 
+    #[must_use]
+    pub fn is_screencast_active(&self) -> bool {
+        self.link.shared.events().is_ok_and(|e| {
+            !e.navigating && e.cast.as_ref().is_some_and(|cast| cast.epoch == e.epoch)
+        })
+    }
+
     pub fn start_screencast(
         &mut self,
         on_screencast_frame: impl Fn() + Send + Sync + 'static,

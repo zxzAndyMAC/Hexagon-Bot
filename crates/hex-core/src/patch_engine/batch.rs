@@ -85,21 +85,96 @@ fn permitted(mode: SessionPermissionMode, file: &PatchFile<'_>) -> bool {
     }
 }
 
+/// Consumed human decision for a single immutable host request. The host includes
+/// the workspace generation, subject, turn, call and exact operations in context.
+pub struct SkillWriteGrant {
+    decision: crate::ConsumedHumanApproval,
+    context: ContentDigest,
+    targets: Vec<String>,
+}
+
+impl SkillWriteGrant {
+    #[must_use]
+    pub fn digest(context: ContentDigest, paths: &[&str]) -> ContentDigest {
+        let mut hash = Sha256::new();
+        hash.update(b"hex-skill-patch-v1");
+        hash.update(context.as_bytes());
+        for path in paths {
+            hash.update(&(path.len() as u64).to_be_bytes());
+            hash.update(path.as_bytes());
+        }
+        hash.finalize()
+    }
+    pub fn confirm(
+        decision: crate::ConsumedHumanApproval,
+        context: ContentDigest,
+        paths: &[&str],
+    ) -> Result<Self, BatchError> {
+        if !paths
+            .iter()
+            .any(|p| crate::privacy_shield::is_safe_workspace_skill_path(p, false))
+            || decision.action_digest() != Self::digest(context, paths)
+        {
+            return Err(BatchError::Permission);
+        }
+        Ok(Self {
+            decision,
+            context,
+            targets: paths.iter().map(|s| (*s).to_owned()).collect(),
+        })
+    }
+    #[must_use]
+    pub fn covers(&self, path: &str) -> bool {
+        self.targets.iter().any(|p| p == path)
+    }
+    #[must_use]
+    pub fn matches(&self, context: ContentDigest, paths: &[&str]) -> bool {
+        self.context == context && self.decision.action_digest() == Self::digest(context, paths)
+    }
+}
+
 fn check_targets(
     mode: SessionPermissionMode,
     shield: &PrivacyShield,
     redactor: &SecretRedactor,
     files: &[PatchFile<'_>],
+    permit: Option<SkillWriteGrant>,
 ) -> Result<(), BatchError> {
     if !(1..=MAX_PATCH_FILES).contains(&files.len()) {
         return Err(BatchError::FileCount);
     }
+    let authorized = permit
+        .is_some_and(|p| p.matches(p.context, &files.iter().map(|f| f.path).collect::<Vec<_>>()));
     let mut targets = Vec::<String>::new();
     for file in files {
         if !permitted(mode, file) {
             return Err(BatchError::Permission);
         }
-        if let Some(reason) = shield.evaluate(file.path, false).block_reason() {
+        let decision = if crate::privacy_shield::is_safe_workspace_skill_path(file.path, false)
+            && authorized
+        {
+            if !matches!(file.approval, PatchApproval::Human)
+                || !matches!(
+                    mode,
+                    SessionPermissionMode::ControlledApproval
+                        | SessionPermissionMode::WorkspaceAuto
+                )
+            {
+                return Err(BatchError::Permission);
+            }
+            for (i, _) in file.path.match_indices('/') {
+                if let Some(reason) = shield
+                    .evaluate_skill_readable(&file.path[..i], true)
+                    .block_reason()
+                {
+                    return Err(BatchError::Privacy(reason));
+                }
+            }
+            shield.evaluate_skill_readable(file.path, false)
+        } else {
+            shield.evaluate(file.path, false)
+        };
+        if let Some(reason) = decision.block_reason() {
             return Err(BatchError::Privacy(reason));
         }
         if redactor.inspect(file.path).is_err() {
@@ -145,7 +220,18 @@ pub fn preflight_patch_batch<'a>(
     files: &[PatchFile<'a>],
     committed: Option<ContentDigest>,
 ) -> Result<PreparedBatch<'a>, BatchError> {
-    check_targets(mode, shield, redactor, files)?;
+    preflight_authorized_batch(mode, shield, redactor, files, committed, None)
+}
+
+pub fn preflight_authorized_batch<'a>(
+    mode: SessionPermissionMode,
+    shield: &PrivacyShield,
+    redactor: &SecretRedactor,
+    files: &[PatchFile<'a>],
+    committed: Option<ContentDigest>,
+    permit: Option<SkillWriteGrant>,
+) -> Result<PreparedBatch<'a>, BatchError> {
+    check_targets(mode, shield, redactor, files, permit)?;
     let mut changes = Vec::with_capacity(files.len());
     let mut digest = Sha256::new();
     digest.update(b"hex-patch-batch-v1\0");
@@ -202,4 +288,39 @@ pub fn preflight_patch_batch<'a>(
         return Err(BatchError::Conflict);
     }
     Ok(PreparedBatch { receipt, changes })
+}
+
+#[test]
+fn v45_skill_batch_requires_bound_grant_even_in_auto() {
+    let files = [PatchFile {
+        path: ".hexagon/skills/review/SKILL.md",
+        op: PatchOp::Create("hello"),
+        current: None,
+        approval: PatchApproval::Human,
+    }];
+    let context = sha256(b"workspace-1/turn-1/call-1");
+    let digest = SkillWriteGrant::digest(context, &[files[0].path]);
+    assert_ne!(
+        digest,
+        SkillWriteGrant::digest(context, &[".hexagon/skills/other/SKILL.md"])
+    );
+    assert_ne!(
+        digest,
+        SkillWriteGrant::digest(sha256(b"workspace-1/turn-1/call-2"), &[files[0].path])
+    );
+    for mode in [
+        SessionPermissionMode::ControlledApproval,
+        SessionPermissionMode::WorkspaceAuto,
+    ] {
+        assert!(
+            preflight_patch_batch(
+                mode,
+                &PrivacyShield::absent(),
+                &SecretRedactor::new(),
+                &files,
+                None
+            )
+            .is_err()
+        );
+    }
 }

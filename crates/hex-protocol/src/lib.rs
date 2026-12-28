@@ -308,7 +308,11 @@ pub fn export_typescript() -> Result<String, specta_typescript::Error> {
 }
 
 fn normalize_typescript_output(raw: &str) -> String {
-    let mut normalized = raw.replace("\r\n", "\n");
+    let mut normalized = raw
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
     if !normalized.ends_with('\n') {
         normalized.push('\n');
     }

@@ -1456,6 +1456,7 @@ fn plan_persists_across_workspace_roundtrip_blocks_unapproved_escalation_and_dis
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Draft an execution plan for the GitHub and compaction pipeline. ".repeat(18),
             attachments: vec![],
@@ -2145,6 +2146,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Create a detailed plan for the remote resolver and compaction pipeline. "
                 .repeat(24),
@@ -2184,6 +2186,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Verbose pre-compaction context filler message to guarantee shrinkage. "
                 .repeat(30),
@@ -2247,6 +2250,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Additional verbose discussion for second compaction round shrinkage. "
                 .repeat(35),
@@ -2312,6 +2316,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text:
                 "Extra long follow-up message for speculative online timeout vs positive control. "
@@ -2336,6 +2341,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Manual compact hard deadline verification payload to guarantee shrinkage. "
                 .repeat(36),
@@ -2410,6 +2416,7 @@ fn real_compact_online_six_field_two_rounds_15s_timeout_and_prompt_plan_anchor()
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Fresh verbose post-manual turn for speculative and automatic bounded tests. "
                 .repeat(36),
@@ -2819,6 +2826,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Cold-start architecture specification note for active route compaction. "
                 .repeat(85),
@@ -2895,6 +2903,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Proceed with the next step.".into(),
             attachments: vec![],
@@ -2951,6 +2960,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Verbose Turn 3 transcript payload to trigger timeout fallback test. ".repeat(45),
             attachments: vec![],
@@ -3024,6 +3034,7 @@ fn cold_start_default_auto_and_manual_compact_use_active_online_route_without_re
         let _ = c_call(
             &mut client,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: "Turn 4 after timeout.".into(),
                 attachments: vec![],
@@ -3483,6 +3494,7 @@ fn real_plan_escalation_read_only_to_controlled_and_revert_turn_memory_conflicts
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Propose a plan in read-only mode.".into(),
             attachments: vec![],
@@ -3792,6 +3804,7 @@ fn plan_update_step_b2_committed_receipt_and_cas_reopen_e2e() -> TestResult {
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Propose a two-step plan.".into(),
             attachments: vec![],
@@ -4507,6 +4520,7 @@ data: [DONE]\n\n"
     } = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Propose a two-step plan for our linked worktree.".into(),
             attachments: vec![],
@@ -4571,6 +4585,7 @@ data: [DONE]\n\n"
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Execute step 1 and update plan.".into(),
             attachments: vec![],
@@ -4668,6 +4683,7 @@ data: [DONE]\n\n"
     let _ = c_call(
         &mut client,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "Trigger retryable turn on linked worktree.".into(),
             attachments: vec![],

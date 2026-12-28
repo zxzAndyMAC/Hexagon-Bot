@@ -71,7 +71,7 @@ pub(super) fn delete_session(k: &Kernel, session_id: SessionId) -> Result<A> {
         )?;
         db.execute("DELETE FROM session_turn_retries WHERE session_id=?", [id_str])?;
         let ts = now()?.get();
-        drafts::retire_draft(db, &sid, &[], ts)?;
+        drafts::retire_draft(db, &sid, &[], None, ts)?;
         context::speculative::invalidate_session(db, &sid)?;
         turns::outbox::cancel_session_jobs(db, id_str, ts).map_err(|_| Error::Invalid)?;
         if db.table_exists(Some("temp"), "context_media")? {

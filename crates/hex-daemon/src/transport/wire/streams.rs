@@ -391,12 +391,31 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
+#[derive(Default)]
+struct ActiveRunsCache {
+    tools: std::collections::HashMap<TurnId, turns::RunTools>,
+    runs: Vec<ActiveRunEntry>,
+    at: SafeU64,
+}
 #[derive(Default, Clone)]
 pub(in crate::transport) struct Changes {
+    active_runs: Arc<Mutex<ActiveRunsCache>>,
     listeners: Arc<Mutex<Vec<Weak<UnixStream>>>>,
     bytes: lag::ByteIndexMap,
 }
 impl Changes {
+    pub(super) fn active_runs(&self, k: &Kernel) -> Result<(Vec<ActiveRunEntry>, SafeU64)> {
+        let cache = self.active_runs.clone();
+        k.store.db.call(move |db| {
+            let mut c = cache.lock().map_err(|_| Error::Stopped)?;
+            let runs = turns::active_runs(db, &mut c.tools)?;
+            if c.at == SafeU64::ZERO || c.runs != runs {
+                c.at = now()?;
+                c.runs = runs;
+            }
+            Ok((c.runs.clone(), c.at))
+        })
+    }
     pub(super) fn byte_index(&self) -> &lag::ByteIndexMap {
         &self.bytes
     }
@@ -477,6 +496,16 @@ impl Listener {
 impl Sub {
     fn snapshot(&mut self, k: &Kernel, s: &Session) -> Result<Page> {
         let (rev, items) = match &self.topic {
+            StreamTopic::ActiveRuns => {
+                let (runs, snapshot_at_ms) = k.changes.active_runs(k)?;
+                (
+                    None,
+                    vec![StreamPayload::ActiveRunsChanged {
+                        runs,
+                        snapshot_at_ms,
+                    }],
+                )
+            }
             StreamTopic::ModelSelection { session_id } => {
                 let id = session_id.clone();
                 (

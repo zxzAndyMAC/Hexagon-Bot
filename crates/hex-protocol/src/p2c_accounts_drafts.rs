@@ -122,6 +122,8 @@ pub struct SecretProviderStatusEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct DraftConflict {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_queued_messages: Vec<crate::PersistedQueuedMessage>,
     pub session_id: SessionId,
     #[serde(default)]
     pub server_revision: SafeU64,

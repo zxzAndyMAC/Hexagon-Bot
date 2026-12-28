@@ -125,9 +125,7 @@ pub(crate) fn valid_epoch_rotation_scope(scope: &EpochRotationScope) -> bool {
             }
             let mut seen = std::collections::HashSet::with_capacity(bot_ids.len());
             bot_ids.iter().all(|bot_id| {
-                id(bot_id.as_str())
-                    && bot_id.as_str().len() <= 128
-                    && seen.insert(bot_id.as_str())
+                id(bot_id.as_str()) && bot_id.as_str().len() <= 128 && seen.insert(bot_id.as_str())
             })
         }
         EpochRotationScope::WholeRoom => true,
@@ -160,7 +158,8 @@ pub(crate) fn valid_epoch_capsule_digest(digest: &EpochCapsuleDigest) -> bool {
                     .as_ref()
                     .is_none_or(|hash| sha256_hex(hash.as_str()))
         })
-        && serde_json::to_vec(digest).is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_CAPSULE_DIGEST_BYTES)
+        && serde_json::to_vec(digest)
+            .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_CAPSULE_DIGEST_BYTES)
 }
 
 fn valid_bot_context_epoch_summary(
@@ -406,6 +405,7 @@ pub fn query(q: &Q, s: &S) -> bool {
             draft.as_ref().is_none_or(|d| {
                 let stashed_len = d.stashed_text.as_deref().map_or(0, str::len);
                 session_id == &d.session_id
+                    && valid_draft_queue(&d.text, d.stashed_text.as_deref(), &d.queued_messages)
                     && d.text.len() <= MAX_SESSION_DRAFT_TEXT_BYTES
                     && stashed_len <= MAX_SESSION_DRAFT_STASHED_BYTES
                     && d.text.len().saturating_add(stashed_len) <= MAX_SESSION_DRAFT_COMBINED_BYTES
@@ -624,16 +624,10 @@ pub fn query(q: &Q, s: &S) -> bool {
                         && p.proc_id.as_ref().is_none_or(|pid| id(pid.as_str()))
                 })
         }
-        (
-            Q::GetGitWorkingStatus { workspace_scope_id },
-            S::GitWorkingStatus { status },
-        ) => {
+        (Q::GetGitWorkingStatus { workspace_scope_id }, S::GitWorkingStatus { status }) => {
             workspace_scope_id == &status.workspace_scope_id
                 && status.entries.len() <= MAX_GIT_STATUS_ENTRIES
-                && status
-                    .branch
-                    .as_deref()
-                    .is_none_or(workspace::branch)
+                && status.branch.as_deref().is_none_or(workspace::branch)
         }
         (
             Q::GetGitWorkingDiff {
@@ -648,9 +642,7 @@ pub fn query(q: &Q, s: &S) -> bool {
                 ..
             },
         ) => {
-            workspace_scope_id == wid
-                && staged == actual_staged
-                && rel_path == &entry.relative_path
+            workspace_scope_id == wid && staged == actual_staged && rel_path == &entry.relative_path
         }
         (
             Q::ListGitBranches {
@@ -821,9 +813,9 @@ pub fn query(q: &Q, s: &S) -> bool {
                             .as_ref()
                             .is_none_or(|r| workspace::public_text(&r.redacted_label))
                 })
-                && workspace_approvals.iter().all(|a| {
-                    id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str())
-                })
+                && workspace_approvals
+                    .iter()
+                    .all(|a| id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str()))
         }
         (
             Q::ListUserHooks { .. },
@@ -834,9 +826,9 @@ pub fn query(q: &Q, s: &S) -> bool {
         ) => {
             hooks.len() <= MAX_USER_HOOKS
                 && hooks.iter().all(|h| id(&h.hook_id))
-                && workspace_approvals.iter().all(|a| {
-                    id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str())
-                })
+                && workspace_approvals
+                    .iter()
+                    .all(|a| id(a.workspace_scope_id.as_str()) && sha256_hex(a.sha256.as_str()))
         }
         (Q::GetAskWizard { wizard_id }, S::AskWizardDetail { wizard }) => wizard
             .as_ref()
@@ -925,7 +917,12 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .as_deref()
                     .is_none_or(|m| workspace::source_safe_text(m, MAX_LSP_HOVER_BYTES))
         }
-        (Q::GetRepoMap { workspace_scope_id, .. }, S::RepoMapSnapshot { snapshot }) => {
+        (
+            Q::GetRepoMap {
+                workspace_scope_id, ..
+            },
+            S::RepoMapSnapshot { snapshot },
+        ) => {
             workspace_scope_id == &snapshot.workspace_scope_id
                 && snapshot.total_estimated_tokens <= MAX_REPO_MAP_TOKENS
                 && snapshot.static_segment.estimated_tokens <= MAX_REPO_MAP_STATIC_TOKENS
@@ -966,17 +963,16 @@ pub fn query(q: &Q, s: &S) -> bool {
         ) => {
             workspace_scope_id == wid
                 && slots.len() <= usize::from(MAX_WORKTREE_POOL_SLOTS)
-                && slots.iter().all(|s| &s.workspace_scope_id == wid && id(&s.slot_id))
+                && slots
+                    .iter()
+                    .all(|s| &s.workspace_scope_id == wid && id(&s.slot_id))
         }
         (Q::ListWorkspaceSets, S::WorkspaceSetList { sets }) => sets.iter().all(|s| {
             crate::approval::v7(s.set_id.as_str())
                 && id(s.primary_scope_id.as_str())
                 && s.linked_roots.len() <= MAX_LINKED_WORKSPACE_ROOTS
         }),
-        (
-            Q::ListUnifiedThreads { limit, .. },
-            S::UnifiedThreadList { rows, .. },
-        ) => {
+        (Q::ListUnifiedThreads { limit, .. }, S::UnifiedThreadList { rows, .. }) => {
             rows.len() <= limit.unwrap_or(MAX_UNIFIED_THREADS_LIMIT) as usize
                 && rows.iter().all(|r| {
                     id(r.session_id.as_str()) && workspace::source_safe_text(&r.title, 256)
@@ -1020,9 +1016,7 @@ pub fn query(q: &Q, s: &S) -> bool {
                     .as_ref()
                     .is_none_or(|d| sha256_hex(d.as_str()))
         }
-        (Q::GetSecretProviderStatus, S::SecretProviderStatus { providers }) => {
-            providers.len() <= 8
-        }
+        (Q::GetSecretProviderStatus, S::SecretProviderStatus { providers }) => providers.len() <= 8,
         _ => false,
     }
 }
@@ -1190,9 +1184,9 @@ pub fn valid(c: &C) -> bool {
             crate::approval::v7(command_id.as_str())
                 && crate::approval::v7(session_id.as_str())
                 && valid_epoch_rotation_scope(scope)
-                && focus_hint
-                    .as_deref()
-                    .is_none_or(|hint| workspace::source_safe_text(hint, MAX_EPOCH_FOCUS_HINT_BYTES))
+                && focus_hint.as_deref().is_none_or(|hint| {
+                    workspace::source_safe_text(hint, MAX_EPOCH_FOCUS_HINT_BYTES)
+                })
                 && carry_over_prompt.as_deref().is_none_or(|prompt| {
                     workspace::source_safe_text(prompt, MAX_EPOCH_CARRY_OVER_PROMPT_BYTES)
                 })
@@ -1489,6 +1483,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 attachment_tokens,
                 retained_attachment_ids,
                 stashed_text,
+                queued_messages,
                 ..
             },
             A::SessionDraftSaved {
@@ -1502,7 +1497,8 @@ pub fn command(c: &C, a: &A) -> bool {
             let expected = attachment_tokens
                 .len()
                 .saturating_add(retained_attachment_ids.len());
-            let cleared_ok = text.is_empty()
+            let cleared_ok = queued_messages.is_empty()
+                && text.is_empty()
                 && stashed_text.as_deref().is_none_or(str::is_empty)
                 && expected == 0;
             session_id == sid
@@ -1512,11 +1508,13 @@ pub fn command(c: &C, a: &A) -> bool {
                 && (*cleared == cleared_ok)
                 && writer_window_id.len() <= MAX_WINDOW_ID_BYTES
         }
-        (
-            C::SaveSessionDraft { session_id, .. },
-            A::SessionDraftConflict { conflict },
-        ) => {
+        (C::SaveSessionDraft { session_id, .. }, A::SessionDraftConflict { conflict }) => {
             session_id == &conflict.session_id
+                && valid_draft_queue(
+                    &conflict.server_text,
+                    conflict.server_stashed_text.as_deref(),
+                    &conflict.server_queued_messages,
+                )
                 && conflict.server_text.len() <= MAX_SESSION_DRAFT_TEXT_BYTES
                 && conflict
                     .server_stashed_text
@@ -1524,6 +1522,13 @@ pub fn command(c: &C, a: &A) -> bool {
                     .is_none_or(|s| s.len() <= MAX_SESSION_DRAFT_STASHED_BYTES)
                 && conflict.server_writer_window_id.len() <= MAX_WINDOW_ID_BYTES
         }
+        (
+            C::SetBrowserScreencast { session_id, active },
+            A::BrowserScreencastUpdated {
+                session_id: sid,
+                active: actual,
+            },
+        ) => session_id == sid && active == actual,
         (C::SaveUiResumeState { .. }, A::UiResumeStateSaved { .. }) => true,
         (
             C::StartAppUpdateDownload { target_version, .. },
@@ -1798,10 +1803,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 && sync_op == actual_op
                 && workspace::source_safe_text(summary, 4_096)
         }
-        (
-            C::DraftGitCommitIntent { workspace_scope_id },
-            A::GitCommitIntentDrafted { draft },
-        ) => {
+        (C::DraftGitCommitIntent { workspace_scope_id }, A::GitCommitIntentDrafted { draft }) => {
             workspace_scope_id == &draft.workspace_scope_id
                 && workspace::source_safe_text(&draft.subject, 4_096)
                 && workspace::source_safe_text(&draft.body, 16_384)
@@ -1933,10 +1935,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 && serde_json::to_vec(a)
                     .is_ok_and(|bytes| bytes.len() <= MAX_EPOCH_RESPONSE_PAYLOAD_BYTES)
         }
-        (
-            C::UpsertExternalMcpServer { input, .. },
-            A::ExternalMcpServerSaved { server },
-        ) => {
+        (C::UpsertExternalMcpServer { input, .. }, A::ExternalMcpServerSaved { server }) => {
             id(server.server_id.as_str())
                 && input
                     .server_id
@@ -1954,10 +1953,9 @@ pub fn command(c: &C, a: &A) -> bool {
                 && !result.state.is_empty()
                 && result.state.len() <= 2_048
         }
-        (
-            C::RevokeMcpOAuth { server_id },
-            A::McpOAuthRevoked { server_id: sid, .. },
-        ) => server_id == sid,
+        (C::RevokeMcpOAuth { server_id }, A::McpOAuthRevoked { server_id: sid, .. }) => {
+            server_id == sid
+        }
         (
             C::ApproveWorkspaceMcpConfig {
                 workspace_scope_id,
@@ -1989,8 +1987,7 @@ pub fn command(c: &C, a: &A) -> bool {
                 && expected_sha256 == &approval.sha256
         }
         (C::SynthesizeUserHookDraft { .. }, A::UserHookDraftSynthesized { result }) => {
-            id(&result.draft.hook_id)
-                && workspace::source_safe_text(&result.rationale, 2_048)
+            id(&result.draft.hook_id) && workspace::source_safe_text(&result.rationale, 2_048)
         }
         (
             C::SaveAskWizardDraft { wizard_id, .. }
@@ -1999,15 +1996,12 @@ pub fn command(c: &C, a: &A) -> bool {
             A::AskWizardUpdated { wizard },
         ) => wizard_id == &wizard.wizard_id && valid_ask_wizard_view(wizard),
         (
-            C::AnswerQuestionBubble { bubble_id, .. }
-            | C::DismissQuestionBubble { bubble_id, .. },
+            C::AnswerQuestionBubble { bubble_id, .. } | C::DismissQuestionBubble { bubble_id, .. },
             A::QuestionBubbleUpdated { bubble },
         ) => bubble_id == &bubble.bubble_id && valid_question_bubble_view(bubble),
         (
             C::SwitchToCliPty {
-                session_id,
-                bot_id,
-                ..
+                session_id, bot_id, ..
             },
             A::CliPtySwitched { lease },
         ) => {
@@ -2118,10 +2112,9 @@ pub fn command(c: &C, a: &A) -> bool {
                 ..
             },
         ) => workspace_scope_id == wid && worktree_id == wtid,
-        (
-            C::CloneRepository { clone_id, .. },
-            A::RepositoryCloneStarted { clone_id: cid, .. },
-        ) => clone_id == cid,
+        (C::CloneRepository { clone_id, .. }, A::RepositoryCloneStarted { clone_id: cid, .. }) => {
+            clone_id == cid
+        }
         (
             C::UpsertWorkspaceSet {
                 primary_scope_id, ..
@@ -2146,10 +2139,9 @@ pub fn command(c: &C, a: &A) -> bool {
                 && profile.provider == saved.provider
                 && workspace::source_safe_text(&saved.secret_ref.uri, MAX_SECRET_REF_URI_BYTES)
         }
-        (
-            C::DeleteAccountProfile { account_id },
-            A::AccountProfileDeleted { account_id: aid },
-        ) => account_id == aid,
+        (C::DeleteAccountProfile { account_id }, A::AccountProfileDeleted { account_id: aid }) => {
+            account_id == aid
+        }
         (
             C::SwitchSessionAccount {
                 session_id,

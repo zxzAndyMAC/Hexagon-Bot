@@ -242,6 +242,7 @@ fn send_message(
     command(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: text.into(),
             attachments: vec![],
@@ -1064,6 +1065,7 @@ done
     let _ = command_with_timeout(
         &d.sock,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid_http.clone(),
             text: "Start a fresh session now".into(),
             attachments: vec![],
@@ -1405,7 +1407,7 @@ done
         t2_assistant.1
     );
 
-    // --- Turn 3: acp_permission returns {"outcome":"cancelled"} on non-object rawInput -> sets rejected_tool=true -> settles with "Requested action was rejected." ---
+    // Malformed rawInput is a schema failure, not a human refusal.
     fs::write(&mode_file, "cancel_bad_raw")?;
     send_message(&mut c, &sid, "trigger malformed permission", None)?;
     wait_idle(&mut c, &sid, Duration::from_secs(12))?;
@@ -1443,10 +1445,8 @@ done
             _ => None,
         })
         .ok_or("Turn 3 missing AssistantMessage")?;
-    assert_eq!(
-        t3_text, "Requested action was rejected.",
-        "gemini.rs::acp_permission cancelled outcome must set rejected_tool=true"
-    );
+    assert!(t3_text.contains("SchemaRejected"));
+    assert!(!t3_text.contains("Requested action was rejected."));
 
     // --- Turn 4: Genuine crash mid-effect (no tool_call_update, exit 42) -> MUST isolate as OutcomeUnknown ---
     fs::write(&mode_file, "crash_unresolved")?;
@@ -1613,6 +1613,15 @@ for row in sys.stdin:
         fs::remove_file(home.join("answer"))?;
         fs::write(home.join("call"),json!({"kind":"edit","rawInput":{"AbsolutePath":path,"ReplacementChunks":[{"StartLine":1,"EndLine":1,"TargetContent":"before","ReplacementContent":"changed","AllowMultiple":false}],"Instruction":"edit"}}).to_string())?;
         send_message(&mut c, &sid, "replace", None)?;
+        if path == ".hexagon/skills/x/SKILL.md" {
+            let (aid, entry) = wait_pending_approval(&mut c, &sid, Duration::from_secs(10))?;
+            assert_eq!(entry.severity, hex_protocol::NeedsYouSeverity::High);
+            assert!(
+                entry.requires_host_approval_receipt
+                    && matches!(&entry.detail,hex_protocol::NeedsYouDetail::ToolApproval{target,..} if target.starts_with(path))
+            );
+            resolve_tool_approval(&mut c, &sid, aid, &entry, Rejected)?;
+        }
         wait_idle(&mut c, &sid, Duration::from_secs(12))?;
         assert_eq!(fs::read_to_string(ws.join("one.txt"))?, "changed");
         assert!(!ws.join(".hexagon/skills/x/SKILL.md").exists());

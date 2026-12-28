@@ -221,6 +221,7 @@ impl AdeMcpServer {
                 if self.ask_binding(&params).is_some() {
                     ask_wizard::append_ade_tool_if_enabled(&mut tools);
                 }
+                super::exposure::annotate(&mut tools);
                 rpc_ok(id, json!({ "tools": tools }))
             }
             "tools/call" => self.handle_tool_call(id, &params),

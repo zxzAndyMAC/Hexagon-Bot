@@ -1245,6 +1245,7 @@ fn w351_r2_p0_1_dynamic_native_model_selection_and_verified_cli_args() -> Test {
     );
 
     let send_msg = |text: &str| C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: Vec::new(),
@@ -1414,6 +1415,7 @@ fn w351_r2_p1_2_skill_paths_partial_survival_after_cold_restart() -> Test {
         },
     )?;
     let send_msg = || C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: "partial survival ping".into(),
         attachments: Vec::new(),

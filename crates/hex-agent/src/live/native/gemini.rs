@@ -58,7 +58,8 @@ impl Drop for Policy {
 }
 
 use super::session::{
-    NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, acp_identifier, identifier,
+    AcpRejectionReason, NativeBinding, NativeHost, NativeProtocol, NativeTurn, Run, acp_identifier,
+    identifier,
 };
 use crate::wire::{Acp, Phase};
 use hex_core::{SessionPermissionMode, ToolRiskClass};
@@ -92,7 +93,11 @@ pub(super) fn configure(command: &mut Command, binding: &NativeBinding) -> Resul
             )?));
         }
     } else {
-        command.args(["acp", "--sandbox", "--log-file", "/dev/null"]);
+        command.arg("acp");
+        if binding.mode() == SessionPermissionMode::ReadOnlyPlan {
+            command.arg("--sandbox");
+        }
+        command.args(["--log-file", "/dev/null"]);
     }
     binding.add_dirs(command);
     Ok(None)
@@ -103,6 +108,42 @@ fn frame(io: Outbound) -> Result<Value> {
         return Err(Denied);
     };
     serde_json::from_slice(&line).map_err(|_| AgentError::InvalidFrame)
+}
+
+pub(super) fn acp_failure(update: &Value, red: &SecretRedactor) -> Option<String> {
+    let raw = &update["rawOutput"];
+    let code = ["exit_code", "exitCode"]
+        .into_iter()
+        .filter_map(|k| raw.get(k))
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        .find(|c| *c != Some(0));
+    if code.is_none() && update["status"] != "failed" {
+        return None;
+    }
+    let mut tail = red.redact_for_diagnostic(
+        raw["output"]
+            .as_str()
+            .or_else(|| raw["stderr"].as_str())
+            .unwrap_or(""),
+    );
+    tail.retain(|c| !c.is_control() || c == '\n');
+    let tail = &tail[tail.ceil_char_boundary(tail.len().saturating_sub(320))..];
+    let label = match code {
+        Some(Some(n)) => format!("exit_code={n}"),
+        Some(None) => "Invalid exit_code".into(),
+        None => "Execution failed".into(),
+    };
+    Some(format!("{label} {tail}").trim().into())
+}
+
+#[test]
+fn v45_completed_nonzero_is_failure() {
+    for key in ["exit_code", "exitCode"] {
+        let update = json!({"status":"completed","rawOutput":{(key):1,"output":"ghp_1234567890abcdefghijklmnop\nfailed"}});
+        let msg = acp_failure(&update, &SecretRedactor::new()).unwrap_or_default();
+        assert!(msg.contains("exit_code=1") && !msg.contains("ghp_") && msg.contains("failed"));
+    }
 }
 
 const MAX_ACP_CALLS: usize = 2048;
@@ -143,7 +184,14 @@ pub(super) fn valid_mode_ack(result: &Value, mode: &str) -> bool {
             .is_none_or(|m| m["currentModeId"] == mode)
 }
 
+const NO_ARTIFACTS: &str = "Read only. Do not create files, including implementation_plan.md or other artifacts in $HOME, <appDataDir>/brain/ or outside the workspace. Present plans directly in your reply. Never link file:// paths outside the workspace.";
 impl NativeBinding {
+    fn agy_plan(&self) -> bool {
+        self.workspace_bound
+            && self.protocol == NativeProtocol::AgyAcp
+            && self.mode() == SessionPermissionMode::ReadOnlyPlan
+    }
+
     pub(super) fn acp_floor(&self, call: &Value) -> ToolRiskClass {
         match call["kind"].as_str() {
             Some("read" | "search") => ToolRiskClass::ReadOnlyProbe,
@@ -163,24 +211,7 @@ impl NativeBinding {
             }
             Some("execute") => ToolRiskClass::CommandExec,
             Some("delete") => ToolRiskClass::DestructiveMutation,
-            Some("other" | "mcp")
-                if self.ade.is_some()
-                    && call["name"]
-                        .as_str()
-                        .and_then(|n| n.strip_prefix("mcp__ade__"))
-                        .is_some_and(|n| {
-                            matches!(
-                                n,
-                                "group_list_members"
-                                    | "group_list_tasks"
-                                    | "group_create_task"
-                                    | "group_delegate_bot"
-                                    | "group_update_task"
-                                    | "hex_session_rotate"
-                                    | "hex_session_policy_set"
-                            )
-                        }) =>
-            {
+            Some("other" | "mcp") if call["name"].as_str().is_some_and(|n| self.ade_control(n)) => {
                 ToolRiskClass::ReadOnlyProbe
             }
             _ => ToolRiskClass::ExternalSideEffect,
@@ -207,6 +238,7 @@ impl NativeBinding {
             ]
             .iter()
             .filter_map(|k| call["rawInput"].get(k))
+            .filter(|v| !v.is_null())
             .chain(locations.iter().map(|l| &l["path"]))
             .peekable();
             (targets.peek().is_some() || self.may_mutate(floor, None))
@@ -282,20 +314,17 @@ impl<H: NativeHost> Run<'_, H> {
                 "name":"ade","command":path,"args":[],"env":[]
             }]);
         }
-        if resume.is_none()
-            && supports_meta_append
-            && let Some(sys) = self
+        if resume.is_none() && supports_meta_append {
+            let sys = self
                 .prompt_payload
                 .as_ref()
-                .and_then(|p| p.system_instructions.as_deref())
-        {
-            open["params"]["_meta"] = json!({
-                "antigravity": {
-                    "systemPrompt": {
-                        "append": sys
-                    }
-                }
-            });
+                .and_then(|p| p.system_instructions.as_deref());
+            if self.binding().agy_plan() {
+                open["params"]["_meta"]["antigravity"]["systemPrompt"]["append"] =
+                    json!(format!("{}\n{NO_ARTIFACTS}", sys.unwrap_or_default()));
+            } else if let Some(sys) = sys {
+                open["params"]["_meta"]["antigravity"]["systemPrompt"]["append"] = json!(sys);
+            }
         }
         self.send(open).await?;
         let result = self.handshake_response(2).await?;
@@ -315,15 +344,8 @@ impl<H: NativeHost> Run<'_, H> {
             self.send(json!({"jsonrpc":"2.0","id":id,"method":"session/set_model","params":{"sessionId":self.id,"modelId":model}})).await?;
             self.check_setting(id, None).await?;
         }
-        // Only Agy has a separate bound plan handshake. The host enforces every write.
-        let mode = if self.binding().workspace_bound
-            && self.binding().protocol == NativeProtocol::AgyAcp
-            && self.binding().mode() == SessionPermissionMode::ReadOnlyPlan
-        {
-            "plan"
-        } else {
-            "default"
-        };
+        // Agy plan mode grants access to a private artifact directory outside the workspace.
+        let mode = "default";
         let needs_switch = r["modes"]["currentModeId"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -388,13 +410,17 @@ impl<H: NativeHost> Run<'_, H> {
         }
         if used.insert(cid.to_owned(), AcpCall::Retired) == Some(AcpCall::Pending) {
             let direct = self.in_flight_direct_effects.remove(cid);
-            let completed = direct && status == "completed";
+            let error = acp_failure(update, self.guard());
+            let completed = direct && status == "completed" && error.is_none();
+            if direct && let Some(summary) = &error {
+                self.host().on_failed_effect(cid, summary)?;
+            }
             // As in Codex, settle the keyed write before the generic post hook consumes it.
             if completed {
                 self.host().on_direct_effect_settled(cid);
             }
             if status != "cancelled" {
-                self.host().on_tool_result(cid, status == "failed")?;
+                self.host().on_tool_result(cid, error.is_some())?;
             }
             return Ok(completed);
         }
@@ -403,7 +429,7 @@ impl<H: NativeHost> Run<'_, H> {
     async fn acp_permission(
         &mut self,
         v: &Value,
-        rejected_tool: &mut bool,
+        rejected_tool: &mut Option<AcpRejectionReason>,
         used: &mut HashMap<String, AcpCall>,
     ) -> Result<()> {
         let p = &v["params"];
@@ -426,6 +452,7 @@ impl<H: NativeHost> Run<'_, H> {
                         .all(|l| l["path"].as_str().is_some_and(|s| !s.is_empty()))
             });
         let writable = self.binding().acp_writable(call, floor);
+        *rejected_tool = None;
         let selected = if p["sessionId"] == self.id
             && let Ok(cid) = acp_identifier(&call["toolCallId"])
             // Reusing a pending ID makes any later completion ambiguous.
@@ -434,16 +461,16 @@ impl<H: NativeHost> Run<'_, H> {
             && (call["rawInput"].is_object() || location_only)
             && writable
             && let Some(allow) = acp_option(options, "allow_once")
-            && let Some(risk) = self.permit_with_risk(id, p, floor).await?
+            && let Some(risk) = self.permit_checked(id,p,floor,rejected_tool).await?
         {
-            *rejected_tool = false;
             used.insert(cid.to_owned(), AcpCall::Pending);
             if risk != ToolRiskClass::ReadOnlyProbe {
                 self.in_flight_direct_effects.insert(cid.to_owned());
             }
             Some(allow)
         } else if self.check().is_ok() {
-            *rejected_tool = true;
+            self.host()
+                .on_acp_rejection(rejected_tool.get_or_insert_with(|| self.rejection(call)))?;
             acp_option(options, "reject_once")
         } else {
             None
@@ -461,13 +488,11 @@ impl<H: NativeHost> Run<'_, H> {
         wire: &mut Acp,
         separate: &mut bool,
         approved_effects_completed: u32,
+        reason: &AcpRejectionReason,
     ) -> Result<()> {
         // With committed receipts, an empty summary is more honest than a blanket rejection.
         if approved_effects_completed == 0 && self.text.trim().is_empty() {
-            self.push_delta(
-                &Value::String("Requested action was rejected.".into()),
-                separate,
-            )?;
+            self.push_delta(&Value::String(reason.message()), separate)?;
         }
         wire.steer.expire_pending_into_settled();
         self.steering.extend(wire.steer.drain_settled());
@@ -500,7 +525,12 @@ impl<H: NativeHost> Run<'_, H> {
         } else {
             turn.prompt.clone()
         };
-        prompt["params"]["prompt"][0]["text"] = json!(text);
+        prompt["params"]["prompt"][0]["text"] =
+            if self.binding().agy_plan() && (!state.meta_append_supported || state.resumed) {
+                json!(format!("{NO_ARTIFACTS}\n{text}"))
+            } else {
+                json!(text)
+            };
         turn.append_images(
             &mut prompt["params"]["prompt"],
             self.binding().protocol,
@@ -511,7 +541,7 @@ impl<H: NativeHost> Run<'_, H> {
         let mut listen = wire.steer.capability() == SteerCapability::OverlappingPrompt;
         let mut deadline = None;
         let mut separate = false;
-        let mut rejected_tool = false;
+        let mut rejected_tool = None;
         let mut approved_effects_completed = 0u32;
         loop {
             let mut v = tokio::select! {
@@ -581,11 +611,12 @@ impl<H: NativeHost> Run<'_, H> {
             }
             if v.get("method").is_none() {
                 if v["id"] == id {
-                    if v.get("error").is_some() && rejected_tool && self.check().is_ok() {
+                    if v.get("error").is_some() && rejected_tool.is_some() && self.check().is_ok() {
                         return self.settle_rejected_acp(
                             wire,
                             &mut separate,
                             approved_effects_completed,
+                            rejected_tool.as_ref().ok_or(Denied)?,
                         );
                     }
                     v["id"] = json!(3);
@@ -609,11 +640,15 @@ impl<H: NativeHost> Run<'_, H> {
                         self.push_delta(&Value::String(text), &mut separate)?;
                     }
                     Payload::Terminal(Stop::Completed) => {
-                        if self.text.trim().is_empty() && rejected_tool && self.check().is_ok() {
+                        if self.text.trim().is_empty()
+                            && rejected_tool.is_some()
+                            && self.check().is_ok()
+                        {
                             return self.settle_rejected_acp(
                                 wire,
                                 &mut separate,
                                 approved_effects_completed,
+                                rejected_tool.as_ref().ok_or(Denied)?,
                             );
                         }
                         self.steering.extend(wire.steer.drain_settled());
@@ -625,12 +660,13 @@ impl<H: NativeHost> Run<'_, H> {
                         return Ok(());
                     }
                     Payload::Terminal(Stop::Cancelled | Stop::Refused)
-                        if rejected_tool && self.check().is_ok() =>
+                        if rejected_tool.is_some() && self.check().is_ok() =>
                     {
                         return self.settle_rejected_acp(
                             wire,
                             &mut separate,
                             approved_effects_completed,
+                            rejected_tool.as_ref().ok_or(Denied)?,
                         );
                     }
                     Payload::Terminal(Stop::Failed(signal)) => return self.failed_signal(&signal),

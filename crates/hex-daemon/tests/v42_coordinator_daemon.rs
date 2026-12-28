@@ -247,6 +247,7 @@ fn send_to(
         },
         ..
     } = c.ping(cmd_frame(C::SendMessage {
+        retire_queued_item_id: None,
         session_id: session_id.clone(),
         text: text.into(),
         attachments: vec![],
@@ -590,6 +591,7 @@ fn inv03_reject_self_and_specialist_delegation() -> Test {
 fn inv08_stale_same_window_and_retired_drafts_advance_but_other_windows_conflict() -> Test {
     let mut team = Team::new()?;
     let save = |window: &str| C::SaveSessionDraft {
+        queued_messages: vec![],
         session_id: team.sid.clone(),
         text: "draft".into(),
         attachment_tokens: vec![],
@@ -1742,6 +1744,7 @@ sys.stdout.buffer.write(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',u(s)*2+bytes([8,2,0,0
         command(
             c,
             C::SendMessage {
+                retire_queued_item_id: None,
                 session_id: sid.clone(),
                 text: "Review this image".into(),
                 attachments: vec![],

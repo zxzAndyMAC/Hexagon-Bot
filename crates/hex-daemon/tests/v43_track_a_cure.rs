@@ -323,6 +323,7 @@ exec /usr/bin/python3 -IBu "$HOME/mock.py" 2>>"$HOME/fixture-error"
                 command(
                     &mut c,
                     C::SendMessage {
+                        retire_queued_item_id: None,
                         session_id: sid.clone(),
                         text: format!("Complete the {action} objective"),
                         attachments: vec![],

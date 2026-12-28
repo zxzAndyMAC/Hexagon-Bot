@@ -116,6 +116,34 @@ struct CandidateDraftJson {
     recommended_mcp_servers: Vec<String>,
 }
 
+fn is_zh_text(s: &str) -> bool {
+    s.chars().any(|c| matches!(c,'一'..='鿿'|'㐀'..='䶿'))
+}
+
+fn extract_zh_role_title(role: &str) -> String {
+    let s = role
+        .trim()
+        .trim_start_matches("请")
+        .trim_start_matches("帮我")
+        .trim_start_matches("想")
+        .trim_start_matches("找")
+        .trim_start_matches("招聘")
+        .trim_start_matches("新建")
+        .trim_start_matches("一")
+        .trim_start_matches(['个', '位', '名'])
+        .trim();
+    let title = s
+        .split(['，', '。', '、', '：', ',', '\n'])
+        .next()
+        .unwrap_or_default();
+    let title = title.split("负责").next().unwrap_or_default().trim();
+    if title.is_empty() {
+        "项目助手".into()
+    } else {
+        title.chars().take(16).collect()
+    }
+}
+
 pub(crate) fn local_candidate(
     role: &str,
     capsule: Option<&str>,
@@ -124,6 +152,61 @@ pub(crate) fn local_candidate(
     note: Option<&str>,
 ) -> Result<HiringCandidateProfile> {
     use CandidateRejectTag::*;
+    if ordinal == 0 {
+        return Err(Error::Invalid);
+    }
+    if is_zh_text(role) {
+        let title = extract_zh_role_title(role);
+        let method = if title.contains("领班") || title.contains("主管") {
+            "按工序安排分工，明确交接时间，逐项验收。"
+        } else if title.contains("评审") || title.contains("测试") {
+            "对照验收标准复现问题，列出风险和可验证的改进建议。"
+        } else {
+            "先确认交付标准，做一份可检查的样例，再根据反馈完善。"
+        };
+        let mut style = String::from(
+            [
+                "先说结论，再给出行动步骤。",
+                "用实例说明判断依据。",
+                "先确认限制条件，再逐项说明。",
+            ][usize::from(ordinal - 1) % 3],
+        );
+        for tag in tags {
+            style.push_str(match tag {
+                TooVerbose => "简短作答。",
+                StyleMismatch => "使用中性表述。",
+                PreferCalmerPersona => "语气平和。",
+                NeedsMoreEngineeringDepth => "说明实现和验证细节。",
+                WrongDomainFocus => "先确认专业范围。",
+                TooCautious => "提出可撤销的第一步。",
+            });
+        }
+        if let Some(note) = note {
+            style.push_str(&truncate_clean(note, 256, &SecretRedactor::new()));
+        }
+        let draft = CandidateDraftJson {
+            display_name: Some(format!("{title} {ordinal}")),
+            work_soul_summary: Some(format!("{title}的职责是{method}")),
+            work_soul_markdown: Some(format!(
+                "# 职责\n{role}\n\n# 工作方法\n{method}{}",
+                capsule.map_or_else(String::new, |brief| {
+                    let files = brief.lines().filter(|line| line.starts_with("## ")).count();
+                    format!("\n逐项核对预研中的 {files} 个章节，并确认遗漏。")
+                })
+            )),
+            persona_style_markdown: Some(style),
+            recommended_skills: vec![],
+            recommended_mcp_servers: vec![],
+        };
+        return Ok(candidate_profile(
+            Some(draft),
+            "",
+            ordinal,
+            role,
+            (None, None),
+            tags,
+        ));
+    }
     const EXPERTS: [(&str, &str, &str); 8] = [
         (
             "Systems architect",
@@ -213,12 +296,40 @@ pub(crate) fn local_candidate(
     ))
 }
 
+fn local_reply(profile: &HiringCandidateProfile, user_text: &str, calm: bool) -> String {
+    let question = truncate_clean(user_text, 240, &SecretRedactor::new());
+    if is_zh_text(&profile.display_name) || is_zh_text(&profile.work_soul_summary) {
+        return format!(
+            "我是{}。关于“{question}”，{}我会先交付一个小样，请你核对结果。",
+            profile.display_name, profile.work_soul_summary
+        );
+    }
+    let intro = if calm {
+        "I would start with one small step."
+    } else {
+        "Here is my approach."
+    };
+    format!(
+        "Local interview · {}\n{intro} For “{question}” I would use this method. {}",
+        profile.display_name, profile.work_soul_summary
+    )
+}
+
 pub(crate) fn local_review(candidate: &HiringCandidateRow) -> String {
-    let evidence = if candidate
+    let interviewed = candidate
         .interview_turns
         .iter()
-        .any(|turn| turn.role == "assistant" && !turn.interrupted)
-    {
+        .any(|turn| turn.role == "assistant" && !turn.interrupted);
+    if is_zh_text(&candidate.profile.display_name) {
+        let evidence = if interviewed {
+            "已有面试答复，建议核对工作样例。"
+        } else {
+            "请先完成面试并索取工作样例。"
+        };
+        return serde_json::json!({"verdict":"observe_with_caution","summary":format!("{}的本地评审。{evidence}",candidate.profile.display_name),
+            "risk_points":["尚未独立核验工作样例。"],"follow_up_questions":[format!("如何用实际样例验证这项能力？{}",candidate.profile.work_soul_summary)]}).to_string();
+    }
+    let evidence = if interviewed {
         "An interview answer is available. Verify it with a work sample."
     } else {
         "Ask for an interview answer and a work sample."
@@ -413,16 +524,7 @@ pub(crate) fn spawn_interview_worker(
             );
             let reply = match infer(prompt) {
                 Ok(Some(reply)) => reply,
-                Ok(None) => {
-                    let profile = &run.cand.profile;
-                    let question = truncate_clean(&run.user_text, 240, &SecretRedactor::new());
-                    let intro = if style.calm_mode {
-                        "I would start with one small step."
-                    } else {
-                        "Here is my approach."
-                    };
-                    format!("Local interview · {}\n{intro} For “{question}” I would use this method. {}", profile.display_name, profile.work_soul_summary)
-                }
+                Ok(None) => local_reply(&run.cand.profile, &run.user_text, style.calm_mode),
                 Err(_) => {
                     if !run.cancel.is_cancelled() {
                         on_done(None);
@@ -560,6 +662,25 @@ pub(crate) fn commit_swap_tx(
 #[cfg(test)]
 mod d78_prompt_tests {
     use super::*;
+
+    #[test]
+    fn v45_offline_role() -> Result<()> {
+        let p = local_candidate("请找个木工领班，安排工序", None, 1, &[], None)?;
+        assert_eq!(p.display_name, "木工领班 1");
+        assert!(p.work_soul_summary.contains("工序"));
+        assert!(!p.work_soul_markdown.contains("Mission"));
+        let answer = local_reply(&p, "怎样交接？", false);
+        assert!(
+            answer.contains("木工领班")
+                && answer.contains("交接时间")
+                && !answer.contains("Local interview")
+        );
+        let en = local_candidate("Build engineer", None, 1, &[], None)?;
+        assert!(
+            local_reply(&en, "How?", true).starts_with("Local interview · Systems architect 1")
+        );
+        Ok(())
+    }
 
     #[test]
     fn build_candidate_prompt_starts_with_compact_no_tools_json_directive() {

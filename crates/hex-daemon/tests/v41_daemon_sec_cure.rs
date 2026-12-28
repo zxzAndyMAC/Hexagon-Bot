@@ -699,6 +699,9 @@ impl Fixture {
         }
     }
     fn run(&mut self, sid: &SessionId, allow_once: bool) -> Test<Value> {
+        self.run_matrix(sid, allow_once, false)
+    }
+    fn run_matrix(&mut self, sid: &SessionId, allow_once: bool, skill_cards: bool) -> Test<Value> {
         let c = &mut self.client;
         let start = Instant::now();
         let mut approved = false;
@@ -719,8 +722,32 @@ impl Fixture {
                     ..
                 } = &entry.detail
                 {
+                    let paths = target
+                        .strip_suffix(']')
+                        .and_then(|s| s.rsplit_once(" ["))
+                        .and_then(|(p, stamp)| {
+                            let (call, generation) = stamp.split_once('/')?;
+                            (call.len() == 64
+                                && call.bytes().all(|b| b.is_ascii_hexdigit())
+                                && generation.parse::<u64>().is_ok())
+                            .then_some(p)
+                        })
+                        .unwrap_or(target);
+                    if skill_cards
+                        && (paths == SKILL
+                            || paths == format!("public.txt, {SKILL}")
+                            || paths == format!("{SKILL}, public.txt"))
+                    {
+                        assert_eq!(entry.severity, NeedsYouSeverity::High);
+                        assert!(entry.requires_host_approval_receipt);
+                        cmd!(c,{"op":"resolve_tool_approval","session_id":sid,"approval_id":approval_id,"resolution":ToolApprovalResolution::Rejected,"host_approval_receipt_id":null})?;
+                        continue;
+                    }
                     assert!(
-                        allow_once && !approved && target.contains("first.txt"),
+                        allow_once
+                            && !approved
+                            && target.contains("first.txt")
+                            && !target.contains(SKILL),
                         "unexpected {target}"
                     );
                     let kind = "ResolveToolApproval";
@@ -811,7 +838,11 @@ fn inv01_native_callbacks_protect_metadata_before_grants() -> Test {
             }
             fs::write(home.join("answers"), "")?;
             cmd!(&mut f.client,{"op":"send_message","session_id":sid,"text":"Build chart","attachments":[],"mentions":[]})?;
-            let snap = f.run(&sid, mode == ControlledApproval)?;
+            let snap = f.run_matrix(
+                &sid,
+                mode == ControlledApproval,
+                matches!(mode, ControlledApproval | WorkspaceAuto),
+            )?;
             let log = fs::read_to_string(home.join("answers"))?;
             let allowed = mode != ReadOnlyPlan;
             assert_eq!(

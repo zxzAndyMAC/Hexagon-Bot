@@ -552,6 +552,13 @@ impl Kernel {
             | Q::ListConnectors
             | Q::ListNeedsYou { .. }
             | Q::ListLookAroundSuggestions { .. } => w3_bots::query(self, s, q),
+            Q::ListActiveRuns => {
+                let (runs, snapshot_at_ms) = self.changes.active_runs(self)?;
+                Ok(R::ActiveRunList {
+                    runs,
+                    snapshot_at_ms,
+                })
+            }
             Q::ListBots | Q::GetBot { .. } => {
                 let mut result = self.store.db.call(move |db| catalog::query(db, q))?;
                 w3_bots::project_bots(self, s, &mut result)?;
@@ -842,6 +849,10 @@ impl Kernel {
                     raw_arguments,
                 );
             }
+            C::SendMessage {
+                retire_queued_item_id: Some(_),
+                ..
+            } => return turns::command(self, s, c),
             C::SendMessage { .. } => {
                 let (outcome, attempt) =
                     context::epoch_intent::maybe_handle_front_door(self, s, &c)?;
@@ -880,6 +891,7 @@ impl Kernel {
                                 self,
                                 s,
                                 C::SendMessage {
+                                    retire_queued_item_id: None,
                                     session_id,
                                     text: prompt,
                                     attachments,

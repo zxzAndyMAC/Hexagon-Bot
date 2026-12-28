@@ -38,6 +38,7 @@ fn desktop_for(m: &Mock) -> Desktop {
 
 fn send_message_cmd(sid: &SessionId, tokens: Vec<AttachmentToken>) -> CommandRequest {
     CommandRequest::SendMessage {
+        retire_queued_item_id: None,
         session_id: sid.clone(),
         text: "hello".into(),
         attachments: vec![],
@@ -82,6 +83,7 @@ fn draft_query_result(
         request_id: request_id.into(),
         result: QueryResponse::SessionDraft {
             draft: Some(SessionDraft {
+                queued_messages: vec![],
                 session_id: sid.clone(),
                 text: "draft body".into(),
                 stashed_text: None,

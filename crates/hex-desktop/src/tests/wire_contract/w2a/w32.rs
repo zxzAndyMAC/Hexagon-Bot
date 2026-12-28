@@ -18,6 +18,7 @@ fn upload(token: &str) -> C {
 }
 fn message(sid: &SessionId, token: &str) -> C {
     C::SendMessage {
+        retire_queued_item_id: None,
         session_id: sid.clone(),
         text: String::new(),
         attachments: vec![],

@@ -427,20 +427,42 @@ fn extract_mcp_server_key(path: &str) -> Option<&str> {
 fn parse_codex_mcp_server_names(text: &str) -> BTreeSet<String> {
     const MAX_SERVERS: usize = 64;
     let mut names = BTreeSet::new();
-    let mut in_top_level = true;
+    let mut section = "";
+    fn profile_path(path: &str) -> Option<&str> {
+        let Some(profile) = path
+            .strip_prefix("profiles")
+            .and_then(|p| p.trim_start().strip_prefix('.'))
+        else {
+            return Some(path);
+        };
+        let profile = profile.trim_start();
+        let rest = if let Some(quote @ ('\'' | '"')) = profile.chars().next() {
+            profile[1..]
+                .split_once(quote)?
+                .1
+                .trim_start()
+                .strip_prefix('.')?
+        } else {
+            profile.split_once('.')?.1
+        };
+        Some(rest.trim())
+    }
     for line in text.lines() {
         let trimmed = strip_toml_comment(line).trim();
         if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') {
-            in_top_level = false;
+            section = "invalid";
             if trimmed.starts_with("[[") {
                 continue;
             }
             if let Some(header) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                && let Some(key) = extract_mcp_server_key(header)
+                && let Some(path) = profile_path(header.trim())
             {
+                section = path;
+            }
+            if let Some(key) = extract_mcp_server_key(section) {
                 names.insert(key.to_owned());
                 if names.len() >= MAX_SERVERS {
                     break;
@@ -448,11 +470,18 @@ fn parse_codex_mcp_server_names(text: &str) -> BTreeSet<String> {
             }
             continue;
         }
-        if in_top_level
-            && let Some((lhs, _)) = split_unquoted_eq(trimmed)
-            && let Some(key) = extract_mcp_server_key(lhs)
+        if let Some((lhs, _)) = split_unquoted_eq(trimmed)
+            && let Some(key) = match section {
+                "" => profile_path(lhs)
+                    .and_then(extract_mcp_server_key)
+                    .map(str::to_owned),
+                "mcp_servers" => {
+                    extract_mcp_server_key(&format!("mcp_servers.{lhs}")).map(str::to_owned)
+                }
+                _ => None,
+            }
         {
-            names.insert(key.to_owned());
+            names.insert(key);
             if names.len() >= MAX_SERVERS {
                 break;
             }
@@ -497,6 +526,10 @@ command = "node"
 [mcp_servers."-dash-key"]
 command = "node"
 
+[mcp_servers]
+ade = { command = "fake" }
+[profiles."dev.env".mcp_servers.local]
+command = "fake"
 [other_table]
 mcp_servers.not_top_level.url = "https://ignored.invalid"
 "#;
@@ -506,8 +539,10 @@ mcp_servers.not_top_level.url = "https://ignored.invalid"
             formatted,
             vec![
                 "mcp_servers.\"-dash-key\".enabled=false",
+                "mcp_servers.ade.enabled=false",
                 "mcp_servers.bare_srv.enabled=false",
                 "mcp_servers.\"inline.srv\".enabled=false",
+                "mcp_servers.local.enabled=false",
                 "mcp_servers.\"my spaced server\".enabled=false",
                 "mcp_servers.\"my.dotted.server\".enabled=false",
                 "mcp_servers.\"spaced top\".enabled=false",

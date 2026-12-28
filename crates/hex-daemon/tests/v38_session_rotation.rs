@@ -171,6 +171,7 @@ fn send_msg(c: &mut Client, session_id: &SessionId, text: &str) -> Test {
     send_cmd(
         c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: session_id.clone(),
             text: text.into(),
             attachments: vec![],
@@ -1497,6 +1498,7 @@ fn inv_v38_d04_group_chat_partial_whole_room_undo_and_permission_monotonicity() 
     send_cmd(
         &mut c,
         C::SendMessage {
+            retire_queued_item_id: None,
             session_id: sid.clone(),
             text: "KEEP_THIS_NEW_EPOCH_MSG".into(),
             attachments: vec![],
@@ -2122,13 +2124,13 @@ fn r2_redteam_2_large_epoch1_no_false_overflow_and_history_zero_leak() -> Test {
     };
     let sid = session.session_id;
 
-    // Set a tight working budget (4800 tokens, threshold 60%).
+    // Keep the original 2094 conversation tokens when the 18-token navigation replaces the 7-token placeholder.
     send_cmd(
         &mut c,
         C::SetContextPolicy {
             session_id: sid.clone(),
             auto_compact_threshold_pct: Some(60),
-            working_budget_tokens: Some(SafeU64::from_u32(4800)),
+            working_budget_tokens: Some(SafeU64::from_u32(4811)),
         },
     )?;
 
@@ -2139,6 +2141,44 @@ fn r2_redteam_2_large_epoch1_no_false_overflow_and_history_zero_leak() -> Test {
         mock.push(MockReply::Text(format!("e1-reply-{idx}: {big_block}")));
         send_msg(&mut c, &sid, &format!("e1-turn-{idx}: {big_block}"))?;
         wait_idle(&mut c, &sid)?;
+        if idx == 1 {
+            let mut body = mock
+                .captured_since(0)
+                .into_iter()
+                .next()
+                .ok_or("epoch1 request")?;
+            let system = body["messages"][0]["content"].as_str().ok_or("system")?;
+            assert_eq!(system.len(), 69);
+            let rules = system.len().div_ceil(4) as u64;
+            let bytes = body.to_string().len();
+            body.as_object_mut()
+                .and_then(|m| m.remove("tools"))
+                .ok_or("tools")?;
+            let tools = (bytes - body.to_string().len()).div_ceil(4) as u64;
+            assert_eq!((rules, tools), (18, 651));
+            assert_eq!(body["max_tokens"], 2048);
+            let R::SessionLoaded { snapshot } = send_query(
+                &mut c,
+                Q::LoadSession {
+                    session_id: sid.clone(),
+                    since_seq: None,
+                    limit: Some(0),
+                },
+            )?
+            else {
+                return Err("session usage".into());
+            };
+            let usage = snapshot.context_usage.ok_or("context")?;
+            let parts = usage.breakdown.ok_or("segments")?;
+            assert_eq!(parts.system_rules.get(), rules + tools);
+            assert_eq!(parts.output_reserve.get(), 2048);
+            assert_eq!((parts.mcp_schemas.get(), parts.memory.get()), (0, 0));
+            let budget = usage.working_budget_tokens.ok_or("budget")?.get();
+            assert_eq!(budget, 4811);
+            let available = budget - parts.system_rules.get() - parts.output_reserve.get();
+            assert_eq!(available, 2094);
+            assert_eq!(available, 4800 - 7 - 651 - 2048);
+        }
     }
 
     // Rotate to Epoch 2 (`MemoryOnly` -> clean conversation segment, no old summary carried).
