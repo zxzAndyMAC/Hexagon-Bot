@@ -27,7 +27,6 @@ import {
   parseStructuredChatError,
   type StructuredErrorActionKind,
 } from '@/lib/formatProtocolError'
-import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { isMac } from '@/keymap'
 import { useAvatarResolver } from '@/lib/useResolvedAvatar'
 import { useStickToBottom } from '@/hooks/useStickToBottom'
@@ -73,9 +72,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const liveTurns = useAppStore((s) => s.liveTurns)
   const sessionErrors = useAppStore((s) => s.sessionErrors)
   const recoveryQueue = useAppStore((s) => s.recoveryQueue)
-  const draftsBySession = useAppStore((s) => s.draftsBySession)
-  const pastedSnippetsBySession = useAppStore((s) => s.pastedSnippetsBySession)
-  const attachmentsBySession = useAppStore((s) => s.attachmentsBySession)
   const richAttachmentsBySession = useAppStore((s) => s.richAttachmentsBySession)
   const overrideBackendBySession = useAppStore((s) => s.overrideBackendBySession)
   const activeModelSelectionBySession = useAppStore((s) => s.activeModelSelectionBySession)
@@ -85,10 +81,9 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const groups = useAppStore((s) => s.groups)
   const backends = useAppStore((s) => s.backends)
 
-  const clearPastedSnippets = useAppStore((s) => s.clearPastedSnippets)
   const addRichAttachments = useAppStore((s) => s.addRichAttachments)
   const bindWorkspace = useAppStore((s) => s.bindWorkspace)
-  const sendMessage = useAppStore((s) => s.sendMessage)
+  const submitComposerMessage = useAppStore((s) => s.submitComposerMessage)
   const createNewSession = useAppStore((s) => s.createNewSession)
   const switchEmptySessionTarget = useAppStore((s) => s.switchEmptySessionTarget)
   const switchTurnBackend = useAppStore((s) => s.switchTurnBackend)
@@ -103,7 +98,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const resolveToolApproval = useAppStore((s) => s.resolveToolApproval)
   const resolvingToolApprovalId = useAppStore((s) => s.resolvingToolApprovalId)
   const pickNativeComposerAttachments = useAppStore((s) => s.pickNativeComposerAttachments)
-  const enqueueComposerMessage = useAppStore((s) => s.enqueueComposerMessage)
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile)
   const highlightedMessageSeq = useAppStore((s) => s.highlightedMessageSeq)
   const startHighlightPulse = useAppStore((s) => s.startHighlightPulse)
@@ -171,15 +165,6 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const snapshot = activeSessionId ? snapshots[activeSessionId] : undefined
   const liveTurn = activeSessionId ? (liveTurns[activeSessionId] as LiveTurnViewModel | undefined) : undefined
   const rawInlineError = activeSessionId ? sessionErrors[activeSessionId] ?? null : null
-  const draft = activeSessionId ? draftsBySession[activeSessionId] ?? '' : ''
-  const pastedSnippets = useMemo(
-    () => (activeSessionId ? pastedSnippetsBySession[activeSessionId] ?? [] : []),
-    [activeSessionId, pastedSnippetsBySession],
-  )
-  const attachments = useMemo(
-    () => (activeSessionId ? attachmentsBySession[activeSessionId] ?? [] : []),
-    [activeSessionId, attachmentsBySession],
-  )
   const richAttachments = useMemo(
     () => (activeSessionId ? richAttachmentsBySession[activeSessionId] ?? [] : []),
     [activeSessionId, richAttachmentsBySession],
@@ -195,7 +180,18 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const workspaceRootPath =
     workspace.kind !== 'unbound' && workspace.display_name.startsWith('/') ? workspace.display_name : null
   const target = activeSummary?.target
-  const sessionTitle = activeSummary?.title ?? t('sidebar.newChat')
+  const hasReadyRealEngine = useMemo(
+    () =>
+      backends.some(
+        (b) => !isDemoBackend(b) && (isBackendDispatchReady(b) || isBackendReady(b) || b.ui_status.primary === 'ready'),
+      ),
+    [backends],
+  )
+  const rawSummaryTitle = activeSummary?.title?.trim() ?? ''
+  const sessionTitle =
+    !rawSummaryTitle || (hasReadyRealEngine && /^offline\s+demo$/i.test(rawSummaryTitle))
+      ? t('sidebar.newChat')
+      : rawSummaryTitle
   const defaultPreferredBot = useMemo(
     () => pickPreferredDefaultBot(bots, fallbackChains, backends),
     [bots, fallbackChains, backends],
@@ -479,31 +475,14 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
   const handleSend = useCallback(
     async (explicitText?: string, mentions: BotId[] = []) => {
       if (!activeSessionId) return
-      const hasSendableRich = richAttachments.some((a) => !a.missingOnDisk)
-      const hasPayload = draft.trim().length > 0 || pastedSnippets.length > 0 || attachments.length > 0 || hasSendableRich
-      if (explicitText === undefined && !hasPayload) return
-      if (explicitText === undefined && liveTurn && (draft.trim().length > 0 || pastedSnippets.length > 0) && attachments.length === 0 && !hasSendableRich) {
-        const composed = pastedSnippets.length > 0 ? composeOutgoingMessage(draft, pastedSnippets) : draft.trim()
-        if (enqueueComposerMessage(activeSessionId, composed, mentions)) clearPastedSnippets(activeSessionId)
-        return
+      const outcome = await submitComposerMessage(activeSessionId, { explicitText, mentions })
+      if (outcome === 'sent') {
+        pinToBottom()
+        setSendSeq((n) => n + 1)
+        pinToBottom()
       }
-      pinToBottom()
-      setSendSeq((n) => n + 1)
-      await sendMessage(activeSessionId, explicitText, mentions)
-      pinToBottom()
     },
-    [
-      activeSessionId,
-      richAttachments,
-      draft,
-      pastedSnippets,
-      attachments,
-      liveTurn,
-      enqueueComposerMessage,
-      clearPastedSnippets,
-      pinToBottom,
-      sendMessage,
-    ],
+    [activeSessionId, submitComposerMessage, pinToBottom],
   )
 
   const handleContinueTruncatedTurn = useCallback(async () => {
@@ -947,8 +926,8 @@ export function ChatView({ macOverride }: { macOverride?: boolean } = {}) {
             paneCount > 1 && focusedPaneIndex === 0 ? 'ring-1 ring-inset ring-[var(--accent)]/40' : '',
           ].join(' ')}
         >
-          <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="min-h-0 flex-1 overflow-y-auto px-6 pt-6 pb-14 [overflow-anchor:none]" style={{ scrollPaddingBottom: 180, overflowAnchor: 'none' }}>
-            <div className={isColdStart ? 'mx-auto flex min-h-full w-full flex-col justify-center gap-4' : 'mx-auto flex w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
+          <div ref={scrollRef} onScroll={onScroll} onWheel={onWheel} onPointerDown={cancelPin} data-slot="chat-scroll-region" className="min-h-0 min-w-0 flex-1 overflow-y-auto px-6 pt-6 pb-14 [overflow-anchor:none]" style={{ scrollPaddingBottom: 180, overflowAnchor: 'none' }}>
+            <div className={isColdStart ? 'mx-auto flex min-h-full min-w-0 w-full flex-col justify-center gap-4' : 'mx-auto flex min-w-0 w-full flex-col'} style={{ maxWidth: 'var(--col-w)' }}>
               {isColdStart ? (
                 <ChatWelcomeState workspaceBound={workspace.kind !== 'unbound'} starters={starters} onPickStarter={handlePickStarter} />
               ) : (

@@ -265,7 +265,7 @@ describe('D76-UI-REJECT-NEUTRAL: RichToolReceiptCard user-rejected neutrality vs
 })
 
 describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel localization + INV-D68-01', () => {
-  it('localizes sentinel only with rejected approval receipt in ChatMessageItem and preserves wire INV-D68-01 excerpt on Reply & Quick Reply', async () => {
+  it('localizes exact rejected-action sentinel in ChatMessageItem, leaves ordinary English prose verbatim, and preserves wire INV-D68-01 excerpt on Reply & Quick Reply', async () => {
     await act(async () => {
       await i18n.changeLanguage('zh-CN')
     })
@@ -279,15 +279,25 @@ describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel 
     const rejectedEntry = makeAssistantEntry(sid, 1, 'turn-reject-msg', 'Requested action was rejected.', [
       makeRejectedApprovalReceipt(),
     ])
-    const noReceiptControlEntry = makeAssistantEntry(sid, 2, 'turn-plain-sentinel', 'Requested action was rejected.', [])
-    const approvedControlEntry = makeAssistantEntry(sid, 3, 'turn-approved-sentinel', 'Requested action was rejected.', [
-      makeApprovedOnceFailedReceipt(),
-    ])
+    const ordinaryProseControlEntry = makeAssistantEntry(
+      sid,
+      2,
+      'turn-plain-prose',
+      'Configuration update completed without changes.',
+      [],
+    )
+    const approvedControlEntry = makeAssistantEntry(
+      sid,
+      3,
+      'turn-approved-prose',
+      'Write failed due to filesystem permission error.',
+      [makeApprovedOnceFailedReceipt()],
+    )
 
     const currentSnap: CanonicalSessionSnapshot = {
       ...baseSnap,
       head_seq: 3,
-      entries: [rejectedEntry, noReceiptControlEntry, approvedControlEntry],
+      entries: [rejectedEntry, ordinaryProseControlEntry, approvedControlEntry],
       summary: { ...baseSnap.summary, is_running: false },
     }
     await act(async () => {
@@ -298,21 +308,21 @@ describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel 
 
     const el = await mountNode(<ChatView />)
 
-    // 1. Sentinel WITH rejected approval receipt displays zh-CN localized text
+    // 1. Exact rejected-action sentinel displays zh-CN localized text
     const msgHost1 = el.querySelector<HTMLElement>('[data-msg-menu-host="asst-1"]')!
     expect(msgHost1).not.toBeNull()
     expect(msgHost1.textContent?.trim()).toBe('已按你的决定取消该操作。')
     expect(msgHost1.textContent).not.toContain('Requested action was rejected.')
 
-    // 2. Negative controls: sentinel WITHOUT rejected approval receipt renders verbatim English
+    // 2. Negative controls: ordinary non-sentinel English prose renders verbatim
     const msgHost2 = el.querySelector<HTMLElement>('[data-msg-menu-host="asst-2"]')!
     expect(msgHost2).not.toBeNull()
-    expect(msgHost2.textContent?.trim()).toBe('Requested action was rejected.')
+    expect(msgHost2.textContent?.trim()).toBe('Configuration update completed without changes.')
     expect(msgHost2.textContent).not.toContain('已按你的决定取消该操作。')
 
     const msgHost3 = el.querySelector<HTMLElement>('[data-msg-menu-host="asst-3"]')!
     expect(msgHost3).not.toBeNull()
-    expect(msgHost3.textContent?.trim()).toBe('Requested action was rejected.')
+    expect(msgHost3.textContent?.trim()).toBe('Write failed due to filesystem permission error.')
     expect(msgHost3.textContent).not.toContain('已按你的决定取消该操作。')
 
     // 3. Clicking [data-msg-reply] on sentinel message emits raw wire-canonical English into replyToBySession[sid].excerpt
@@ -351,7 +361,7 @@ describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel 
     expect(useAppStore.getState().replyToBySession[sid]?.excerpt).toBe('Requested action was rejected.')
   })
 
-  it('localizes sentinel in LiveTurnMessageItem under zh-CN only when a rejected approval receipt is present', async () => {
+  it('localizes exact rejected-action sentinel in LiveTurnMessageItem under zh-CN and leaves ordinary prose untouched', async () => {
     await act(async () => {
       await i18n.changeLanguage('zh-CN')
     })
@@ -393,7 +403,7 @@ describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel 
             reasoning_elapsed_ms: 0,
             live_tok_per_sec: null,
             tool_receipts: [],
-            text: 'Requested action was rejected.',
+            text: 'Streaming ordinary prose from assistant.',
           }}
           sessionId="sess-demo-repo"
           isGroupChat={false}
@@ -415,7 +425,7 @@ describe('D76-UI-REJECT-NEUTRAL: ChatMessageItem & LiveTurnMessageItem sentinel 
 
     const liveControlBody = el.querySelector<HTMLElement>('[data-turn-id="live-control-1"] [data-streaming-caret="true"]')!
     expect(liveControlBody).not.toBeNull()
-    expect(liveControlBody.textContent?.trim()).toBe('Requested action was rejected.')
+    expect(liveControlBody.textContent?.trim()).toBe('Streaming ordinary prose from assistant.')
     expect(liveControlBody.textContent).not.toContain('已按你的决定取消该操作。')
   })
 })

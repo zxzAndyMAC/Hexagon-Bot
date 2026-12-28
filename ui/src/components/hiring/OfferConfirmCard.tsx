@@ -104,6 +104,7 @@ export function OfferConfirmCard({
 }: OfferConfirmCardProps) {
   const { t } = useTranslation()
   const backends = useAppStore((s) => s.backends)
+  const bots = useAppStore((s) => s.bots)
   const [displayName, setDisplayName] = useState(candidate.display_name)
   const [workSoulOverride, setWorkSoulOverride] = useState(candidate.work_soul_markdown)
   const [persona, setPersona] = useState<PersonaOverlay>(() => normalizePersonaOverlay(initialPersona ?? candidate.persona))
@@ -128,6 +129,12 @@ export function OfferConfirmCard({
   } else if (open !== prevOpen) {
     setPrevOpen(open)
   }
+
+  // INV-V44-06: Filter out other bots' private (`shared === false`) fallback chains so new hires
+  // never collide with another bot's dedicated chain and fail future permission updates.
+  const selectableFallbackChains = fallbackChains.filter(
+    (c) => c.shared || !bots.some((b) => b.fallback_chain_id === c.chain_id),
+  )
 
   const defaultRoute = resolveDefaultOfferRoute(candidate, backends)
   const defaultChainLabel = defaultRoute
@@ -222,7 +229,7 @@ export function OfferConfirmCard({
                   onValueChange={setFallbackChainId}
                   options={[
                     { value: DEFAULT_CHAIN, label: defaultChainLabel },
-                    ...fallbackChains.map((c) => ({ value: c.chain_id, label: c.name })),
+                    ...selectableFallbackChains.map((c) => ({ value: c.chain_id, label: c.name })),
                   ]}
                 />
               </Field>

@@ -21,6 +21,56 @@ export interface StickToBottomResult {
 
 export type ScrollSyncOutcome = 'clamped' | 'followed' | 'noop'
 
+export interface SessionScrollAnchor {
+  scrollTop: number
+  isAtBottom: boolean
+  topIndex: number | null
+  topSeq: number | null
+}
+
+export const SESSION_SCROLL_ANCHOR_LRU_CAP = 64
+
+// Bounded 64-slot LRU scroll anchor cache keyed by sessionId (INV-V44-13).
+const sessionScrollAnchorById = new Map<string, SessionScrollAnchor>()
+
+export function getSessionScrollAnchor(sessionId: string | null | undefined): SessionScrollAnchor | null {
+  if (!sessionId) return null
+  const existing = sessionScrollAnchorById.get(sessionId)
+  if (!existing) return null
+  // Touch LRU entry.
+  sessionScrollAnchorById.delete(sessionId)
+  sessionScrollAnchorById.set(sessionId, existing)
+  return existing
+}
+
+export function recordSessionScrollAnchor(
+  sessionId: string | null | undefined,
+  patch: Partial<SessionScrollAnchor>,
+): void {
+  if (!sessionId) return
+  const prev = sessionScrollAnchorById.get(sessionId)
+  const next: SessionScrollAnchor = {
+    scrollTop: patch.scrollTop !== undefined ? Math.max(0, patch.scrollTop) : (prev?.scrollTop ?? 0),
+    isAtBottom: patch.isAtBottom !== undefined ? patch.isAtBottom : (prev?.isAtBottom ?? true),
+    topIndex: patch.topIndex !== undefined ? patch.topIndex : (prev?.topIndex ?? null),
+    topSeq: patch.topSeq !== undefined ? patch.topSeq : (prev?.topSeq ?? null),
+  }
+  sessionScrollAnchorById.delete(sessionId)
+  sessionScrollAnchorById.set(sessionId, next)
+  if (sessionScrollAnchorById.size > SESSION_SCROLL_ANCHOR_LRU_CAP) {
+    const oldestKey = sessionScrollAnchorById.keys().next().value
+    if (oldestKey !== undefined) sessionScrollAnchorById.delete(oldestKey)
+  }
+}
+
+export function clearSessionScrollAnchors(): void {
+  sessionScrollAnchorById.clear()
+}
+
+export function getSessionScrollAnchorCount(): number {
+  return sessionScrollAnchorById.size
+}
+
 // Tracks forward-follow `el.scrollTop = el.scrollHeight` writes that were NOT synchronously clamped
 // by a non-clamping mock DOM (e.g. HappyDOM). Always empty in real browsers / WKWebView because
 // native `scrollTop` clamps to `maxScrollTop` synchronously on assignment.
@@ -87,8 +137,19 @@ export function useStickToBottom(
   const prevDepSigRef = useRef<string>('')
   const prevResetKeyRef = useRef<unknown>(resetKey)
   const lastObservedScrollHeightRef = useRef<number>(0)
-  const [isAtBottom, setIsAtBottom] = useState(true)
+  const [isAtBottom, setIsAtBottom] = useState(() => {
+    const initialAnchor = typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null
+    return !(initialAnchor && !initialAnchor.isAtBottom)
+  })
   const [hasNewContent, setHasNewContent] = useState(false)
+  const [syncedResetKey, setSyncedResetKey] = useState<unknown>(resetKey)
+  if (!Object.is(syncedResetKey, resetKey)) {
+    setSyncedResetKey(resetKey)
+    const nextSaved = typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null
+    const nextAtBottom = !suppressAutoBottom && !(nextSaved && !nextSaved.isAtBottom)
+    setIsAtBottom(nextAtBottom)
+    setHasNewContent(false)
+  }
 
   useLayoutEffect(() => {
     suppressAutoBottomRef.current = suppressAutoBottom
@@ -174,9 +235,12 @@ export function useStickToBottom(
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
         setIsAtBottom(false)
+        if (typeof resetKey === 'string' && resetKey) {
+          recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: false })
+        }
       }
     },
-    [cancelPin],
+    [cancelPin, resetKey],
   )
 
   const onScroll = useCallback(() => {
@@ -225,6 +289,9 @@ export function useStickToBottom(
         setIsAtBottom(false)
       }
       prevScrollTopRef.current = el.scrollTop
+      if (typeof resetKey === 'string' && resetKey) {
+        recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: isAtBottomRef.current })
+      }
       return
     }
     const near = checkNearBottom(el)
@@ -234,7 +301,10 @@ export function useStickToBottom(
       setHasNewContent(false)
     }
     prevScrollTopRef.current = el.scrollTop
-  }, [checkNearBottom, scheduleFollowUpClamp])
+    if (typeof resetKey === 'string' && resetKey) {
+      recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: near })
+    }
+  }, [checkNearBottom, scheduleFollowUpClamp, resetKey])
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current
@@ -249,7 +319,10 @@ export function useStickToBottom(
     if (outcome === 'clamped') scheduleFollowUpClamp()
     prevScrollTopRef.current = el.scrollTop
     lastObservedScrollHeightRef.current = el.scrollHeight
-  }, [scheduleFollowUpClamp])
+    if (typeof resetKey === 'string' && resetKey) {
+      recordSessionScrollAnchor(resetKey, { scrollTop: el.scrollTop, isAtBottom: true })
+    }
+  }, [scheduleFollowUpClamp, resetKey])
 
   const pinToBottom = useCallback(() => {
     programmaticClampTopRef.current = null
@@ -334,12 +407,19 @@ export function useStickToBottom(
   const depSig = deps.map((d) => String(d ?? '')).join('|')
 
   useLayoutEffect(() => {
-    const resetChanged = !Object.is(prevResetKeyRef.current, resetKey)
+    const prevKey = prevResetKeyRef.current
+    const resetChanged = !Object.is(prevKey, resetKey)
     prevResetKeyRef.current = resetKey
     const changed = prevDepSigRef.current !== '' && prevDepSigRef.current !== depSig
     prevDepSigRef.current = depSig
     const el = scrollRef.current
     if (resetChanged) {
+      if (typeof prevKey === 'string' && prevKey && el) {
+        recordSessionScrollAnchor(prevKey, {
+          scrollTop: el.scrollTop,
+          isAtBottom: isAtBottomRef.current && !userScrolledUpRef.current,
+        })
+      }
       cancelPin()
       cancelClampRaf()
       programmaticClampTopRef.current = null
@@ -348,9 +428,20 @@ export function useStickToBottom(
         programmaticJumpActiveRef.current = true
         userScrolledUpRef.current = true
         isAtBottomRef.current = false
-        setIsAtBottom(false)
-        setHasNewContent(false)
         if (el) {
+          prevScrollTopRef.current = el.scrollTop
+          lastObservedScrollHeightRef.current = el.scrollHeight
+        }
+        return
+      }
+      const savedAnchor = typeof resetKey === 'string' && resetKey ? getSessionScrollAnchor(resetKey) : null
+      if (savedAnchor && !savedAnchor.isAtBottom) {
+        programmaticJumpActiveRef.current = false
+        userScrolledUpRef.current = true
+        isAtBottomRef.current = false
+        if (el) {
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight)
+          el.scrollTop = maxTop > 0 ? Math.min(savedAnchor.scrollTop, maxTop) : savedAnchor.scrollTop
           prevScrollTopRef.current = el.scrollTop
           lastObservedScrollHeightRef.current = el.scrollHeight
         }
@@ -359,8 +450,6 @@ export function useStickToBottom(
       programmaticJumpActiveRef.current = false
       userScrolledUpRef.current = false
       isAtBottomRef.current = true
-      setIsAtBottom(true)
-      setHasNewContent(false)
       if (el) {
         if (el.scrollHeight <= el.clientHeight) {
           el.scrollTop = 0

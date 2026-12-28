@@ -140,6 +140,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
   const resaveQueued = new Set<SessionId>()
   const unsyncedSessions = new Set<SessionId>()
   const tombstoneRebased = new Set<SessionId>()
+  const pendingUserSendSessions = new Set<SessionId>()
   const sessionEpoch = new Map<SessionId, number>()
 
   const clearTimer = (sid: SessionId) => { const t = timers.get(sid); if (t !== undefined) { clearTimeout(t); timers.delete(sid) } }
@@ -316,6 +317,12 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       bumpDirty(sid)
       while (inFlightSave.has(sid)) { resaveQueued.delete(sid); await inFlightSave.get(sid)?.catch(() => {}) }
     },
+    beginPendingUserSend: (sid: SessionId) => {
+      pendingUserSendSessions.add(sid)
+    },
+    endPendingUserSend: (sid: SessionId) => {
+      pendingUserSendSessions.delete(sid)
+    },
     onSessionDraftSendOptimisticClear: (sid: SessionId) => {
       clearTimer(sid); resaveQueued.delete(sid); bumpEpoch(sid)
       if (get().client.mode === 'demo') writePersistedDraft(sid, '')
@@ -331,7 +338,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
       else onSessionDraftMutated(sid, 'text')
     },
     clearSessionDraftPersistence: (sid: SessionId) => {
-      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
+      clearTimer(sid); resaveQueued.delete(sid); unsyncedSessions.delete(sid); tombstoneRebased.delete(sid); pendingUserSendSessions.delete(sid); bumpEpoch(sid); dirtyGen.delete(sid); hydrationSeq.delete(sid)
       inFlightSave.delete(sid); setWarning(sid, null); setConflict(sid, null); setRevision(sid, 0)
       if (get().client.mode === 'demo') {
         writePersistedDraft(sid, '')
@@ -357,10 +364,18 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
         return
       }
       // Server-side post-send retirement (`cleared === true && !writer_window_id`):
-      // advance revision monotonically without interrupting new local typing or raising false conflicts.
+      // advance revision monotonically without clearing active local typing, in-flight sends,
+      // or queue dispatches (INV-V44-07).
       if (delta.cleared && !delta.writer_window_id) {
         const nextRev = Math.max(currentRev, delta.revision ?? 0)
-        if (!hasUnsavedLocalDraft(sid) && !inFlightSave.has(sid)) {
+        const hasLocalTypedText = (get().draftsBySession[sid] ?? '').length > 0
+        if (
+          !hasUnsavedLocalDraft(sid) &&
+          !inFlightSave.has(sid) &&
+          !pendingUserSendSessions.has(sid) &&
+          !get().isQueueDispatchInFlight(sid) &&
+          !hasLocalTypedText
+        ) {
           set((s) => ({
             draftsBySession: { ...s.draftsBySession, [sid]: '' },
             stashedDraftBySession: { ...s.stashedDraftBySession, [sid]: null },
@@ -463,7 +478,7 @@ export function createDraftPersistenceHandlers<T extends W3Slice & W3SliceHost>(
     resetDraftPersistenceTransient: () => {
       for (const t of timers.values()) clearTimeout(t)
       timers.clear(); dirtyGen.clear(); hydrationSeq.clear(); inFlightSave.clear()
-      resaveQueued.clear(); unsyncedSessions.clear(); tombstoneRebased.clear(); sessionEpoch.clear()
+      resaveQueued.clear(); unsyncedSessions.clear(); tombstoneRebased.clear(); pendingUserSendSessions.clear(); sessionEpoch.clear()
       set({
         draftSaveWarningBySession: {},
         draftRevisionBySession: {},

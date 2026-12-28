@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import type { Bot, BotId, Group, SessionId, WorkspaceScope } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { selectSessionContextEpochBucket } from '@/stores/sessionEpochSlice'
 import { formatPreferredEditorName } from '@/lib/projectIdeActions'
 import type { SplitLayoutMode } from '@/stores/splitPaneSlice'
@@ -343,7 +344,7 @@ export function ChatHeader({
               }}
               className="group/title hx-focus inline-flex min-w-0 @[180px]:min-w-[72px] @[220px]:min-w-[88px] @[360px]:min-w-[112px] max-w-[140px] shrink cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover @lg:max-w-[200px]"
             >
-              <span className="min-w-0 truncate">{sessionTitle}</span>
+              <span className="min-w-0 truncate">{stripLeadingEmoji(sessionTitle)}</span>
               <Pencil className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity group-hover/title:opacity-100" />
             </button>
           ))}
@@ -352,7 +353,7 @@ export function ChatHeader({
           open={openPopover === 'target'}
           isColdStart={isColdStart}
           target={target}
-          targetName={targetName}
+          targetName={stripLeadingEmoji(targetName)}
           onOpenChange={(open) => onOpenPopoverChange(open ? 'target' : openPopover === 'target' ? null : openPopover)}
           onCloseAutoFocus={onPopoverCloseAutoFocus}
           onPickTarget={onPickTarget}

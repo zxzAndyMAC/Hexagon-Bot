@@ -14,6 +14,7 @@ import {
   type TurnId,
 } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
+import { composeOutgoingMessage } from '@/lib/markdownComposer'
 import { normalizeProtocolError } from '@/transport'
 import {
   createDraftPersistenceHandlers,
@@ -21,7 +22,7 @@ import {
   writePersistedDraft,
 } from './draftPersistence'
 import { readW3Storage, writeW3Storage } from './storage'
-import type { ComposerQueueSlice, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
+import type { ComposerQueueSlice, ComposerSendSnapshot, QueuedComposerMessage, SteerOutcomeRecord, W3Slice, W3SliceHost } from './w3Types'
 
 export { readPersistedDrafts, writePersistedDraft }
 
@@ -39,6 +40,7 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 ): ComposerQueueSlice {
   let qSeq = 0
   const inFlightQueueDispatch = new Set<SessionId>()
+  const activeSendLockBySession = new Set<SessionId>()
   const completedTurnWhileSteeringBySession = new Map<SessionId, TurnId>()
   const nextQueueId = () => {
     qSeq += 1
@@ -82,11 +84,13 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
 
     clearQueueDispatchGuards: () => {
       inFlightQueueDispatch.clear()
+      activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
     },
 
     resetComposerQueueTransient: () => {
       inFlightQueueDispatch.clear()
+      activeSendLockBySession.clear()
       completedTurnWhileSteeringBySession.clear()
       draftHandlers.resetDraftPersistenceTransient()
       set({
@@ -113,6 +117,117 @@ export function createComposerQueueSlice<T extends W3Slice & W3SliceHost>(
       }) as Partial<T>)
       get().setSessionDraft(sessionId, '')
       return item
+    },
+
+    submitComposerMessage: async (sessionId: SessionId, opts?: { explicitText?: string; mentions?: BotId[] }) => {
+      // INV-V44-07: Synchronously snapshot composer state BEFORE any `await` and read authoritative
+      // store busy state (never stale React closures) so turn-boundary Enter never loses input.
+      const s = get()
+      const explicitText = opts?.explicitText
+      const mentions = opts?.mentions ?? []
+      const rawDraft = explicitText === undefined ? (s.draftsBySession[sessionId] ?? '') : explicitText
+      const snippets = explicitText === undefined ? [...(s.pastedSnippetsBySession[sessionId] ?? [])] : []
+      const attachments = explicitText === undefined ? [...(s.attachmentsBySession[sessionId] ?? [])] : []
+      const richAttachments = explicitText === undefined ? [...(s.richAttachmentsBySession?.[sessionId] ?? [])] : []
+      const hasSendableRich = richAttachments.some((a) => !a.missingOnDisk)
+      const composedText =
+        explicitText !== undefined
+          ? explicitText.trim()
+          : snippets.length > 0
+            ? composeOutgoingMessage(rawDraft, snippets)
+            : rawDraft.trim()
+
+      const hasPayload = composedText.length > 0 || attachments.length > 0 || hasSendableRich
+      if (!hasPayload) return 'noop'
+
+      const isPlainTextOnly = composedText.length > 0 && attachments.length === 0 && !hasSendableRich
+      const sessionRunning = Boolean(
+        s.sessions.find((x) => x.session_id === sessionId)?.is_running ||
+          s.snapshots[sessionId]?.summary.is_running,
+      )
+      const isBusy = Boolean(
+        s.liveTurns[sessionId] ||
+          s.isQueueDispatchInFlight(sessionId) ||
+          activeSendLockBySession.has(sessionId) ||
+          (s.queuedMessagesBySession[sessionId]?.length ?? 0) > 0 ||
+          sessionRunning,
+      )
+
+      const enqueuePlainText = (preserveCurrentDraft: boolean) => {
+        if (!preserveCurrentDraft) {
+          const queued = get().enqueueComposerMessage(sessionId, composedText, mentions)
+          if (queued && snippets.length > 0) {
+            get().clearPastedSnippets?.(sessionId)
+          }
+          return Boolean(queued)
+        }
+        const trimmed = composedText.trim()
+        if (!trimmed) return false
+        const item: QueuedComposerMessage = {
+          id: nextQueueId(),
+          sessionId,
+          text: trimmed,
+          mentions: [...mentions],
+          createdAtMs: Date.now(),
+        }
+        set((cur) => ({
+          queuedMessagesBySession: {
+            ...cur.queuedMessagesBySession,
+            [sessionId]: [...(cur.queuedMessagesBySession[sessionId] ?? []), item],
+          },
+        }) as Partial<T>)
+        return true
+      }
+
+      if (isBusy && isPlainTextOnly) {
+        return enqueuePlainText(explicitText !== undefined) ? 'queued' : 'noop'
+      }
+
+      const snapshot: ComposerSendSnapshot = {
+        rawDraft,
+        snippets,
+        attachments,
+        richAttachments,
+        composedText,
+      }
+      const client = s.client
+      activeSendLockBySession.add(sessionId)
+      draftHandlers.beginPendingUserSend(sessionId)
+      try {
+        const ok = await get().sendMessage(sessionId, explicitText, mentions, { snapshot })
+        if (ok) return 'sent'
+        // If daemon rejected with busy `conflict` at a turn boundary, automatically fall back to FIFO enqueue (0 loss).
+        if (get().client === client && isPlainTextOnly) {
+          const curErr = (
+            get() as unknown as {
+              sessionErrors?: Record<string, { error?: { code?: string | null } } | null | undefined>
+            }
+          ).sessionErrors?.[sessionId]
+          if (curErr?.error?.code === 'conflict') {
+            const curDraft = get().draftsBySession[sessionId] ?? ''
+            const userTypedMore = explicitText !== undefined || (curDraft.length > 0 && curDraft !== rawDraft)
+            if (enqueuePlainText(userTypedMore)) {
+              if (!userTypedMore && snippets.length > 0) {
+                get().clearPastedSnippets?.(sessionId)
+              }
+              set((cur) => {
+                const errs = (
+                  cur as unknown as {
+                    sessionErrors?: Record<string, unknown>
+                  }
+                ).sessionErrors
+                if (!errs || !(sessionId in errs)) return {} as Partial<T>
+                return { sessionErrors: { ...errs, [sessionId]: null } } as unknown as Partial<T>
+              })
+              return 'queued'
+            }
+          }
+        }
+        return 'noop'
+      } finally {
+        activeSendLockBySession.delete(sessionId)
+        draftHandlers.endPendingUserSend(sessionId)
+      }
     },
 
     removeQueuedMessage: (sessionId: SessionId, id: string) => {

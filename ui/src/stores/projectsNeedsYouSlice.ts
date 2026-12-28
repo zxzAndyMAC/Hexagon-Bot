@@ -1,5 +1,5 @@
 // Projects, Authoritative NeedsYou, Look-Around & Bot Settings Slice (<= 240 lines).
-import type { NeedsYouDecision, ToolReceiptSummary } from '@hexagon/protocol-ts'
+import type { Bot, NeedsYouDecision, ToolReceiptSummary } from '@hexagon/protocol-ts'
 import i18n from '@/i18n'
 import { formatProtocolErrorMessage } from '@/lib/formatProtocolError'
 import {
@@ -392,27 +392,61 @@ export function createProjectsNeedsYouSlice<T extends W3Slice & W3SliceHost>(
     },
 
     updateBotSettings: async (bot, patch) => {
+      const client = get().client
+      const buildReq = (fallbackChainId: Bot['fallback_chain_id']): Parameters<HexClient['command']>[0] => ({
+        op: 'upsert_bot',
+        bot_id: bot.bot_id,
+        display_name: patch.display_name ?? bot.display_name,
+        color_token: bot.color_token,
+        soul_markdown: patch.soul_markdown ?? bot.soul.markdown,
+        fallback_chain_id: fallbackChainId,
+        tool_permissions: patch.tool_permissions ?? bot.tool_permissions,
+        ...(patch.default_workspace_id_changed ? { default_workspace_id: patch.default_workspace_id ?? null } : {}),
+        ...(patch.capability_overrides !== undefined ? { capability_overrides: patch.capability_overrides } : {}),
+        ...(patch.look_around !== undefined ? { look_around: patch.look_around } : {}),
+      })
       try {
         // #232 e2697: ONLY include `default_workspace_id` if explicitly changed; omit when untouched.
-        const req: Parameters<HexClient['command']>[0] = {
-          op: 'upsert_bot',
-          bot_id: bot.bot_id,
-          display_name: patch.display_name ?? bot.display_name,
-          color_token: bot.color_token,
-          soul_markdown: patch.soul_markdown ?? bot.soul.markdown,
-          fallback_chain_id: bot.fallback_chain_id,
-          tool_permissions: patch.tool_permissions ?? bot.tool_permissions,
-          ...(patch.default_workspace_id_changed ? { default_workspace_id: patch.default_workspace_id ?? null } : {}),
-          ...(patch.capability_overrides !== undefined ? { capability_overrides: patch.capability_overrides } : {}),
-          ...(patch.look_around !== undefined ? { look_around: patch.look_around } : {}),
-        }
-        const res = await get().client.command(req)
+        const res = await client.command(buildReq(bot.fallback_chain_id))
         if (res.op === 'bot_saved') {
           set((s) => ({ bots: s.bots.map((b) => (b.bot_id === res.bot.bot_id ? res.bot : b)) }) as Partial<T>)
           return res.bot
         }
         return null
       } catch (err) {
+        const pe = normalizeProtocolError(err)
+        // INV-V44-06: Self-heal legacy bots that share another bot's `shared: false` private chain
+        // by auto-cloning a dedicated private chain on `conflict` and retrying `upsert_bot` cleanly.
+        if (pe.code === 'conflict') {
+          const currentChain = get().fallbackChains.find((c) => c.chain_id === bot.fallback_chain_id)
+          if (currentChain && !currentChain.shared) {
+            try {
+              const cloneRes = await client.command({
+                op: 'upsert_fallback_chain',
+                chain_id: null,
+                name: `${bot.display_name} (${i18n.t('bots.privateChainSuffix')})`,
+                shared: false,
+                slots: currentChain.slots,
+              })
+              if (cloneRes.op === 'fallback_chain_saved') {
+                const cloned = cloneRes.chain
+                set((s) => ({
+                  fallbackChains: [...s.fallbackChains.filter((c) => c.chain_id !== cloned.chain_id), cloned],
+                }) as Partial<T>)
+                const retryRes = await client.command(buildReq(cloned.chain_id))
+                if (retryRes.op === 'bot_saved') {
+                  set((s) => ({
+                    bots: s.bots.map((b) => (b.bot_id === retryRes.bot.bot_id ? retryRes.bot : b)),
+                  }) as Partial<T>)
+                  return retryRes.bot
+                }
+              }
+            } catch (retryErr) {
+              notifyErr(retryErr)
+              return null
+            }
+          }
+        }
         notifyErr(err)
         return null
       }

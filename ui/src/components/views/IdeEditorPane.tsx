@@ -1858,7 +1858,14 @@ export default function IdeEditorPane() {
           </>
         )}
 
-        <div className="flex min-h-0 min-w-[280px] flex-1 flex-col bg-surface">
+        <div
+          data-slot="ide-editor-repomap-stage"
+          className={[
+            'flex min-h-0 min-w-0 flex-1 overflow-hidden',
+            ideBodyWidth > 0 && ideBodyWidth < 720 ? 'flex-col' : 'flex-row',
+          ].join(' ')}
+        >
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-surface">
           {!effectiveActivePath ? (
             isWorkspaceUnauthorized ? (
               <div className="flex flex-1 flex-col items-center justify-center p-6">
@@ -2065,11 +2072,12 @@ export default function IdeEditorPane() {
           workspaceScopeId={scopeId}
           sessionId={activeSessionId}
           mentionedPaths={repoMapMentionedPaths}
-          overlayMode={ideBodyWidth > 0 ? ideBodyWidth < 720 : undefined}
+          layout={ideBodyWidth > 0 ? (ideBodyWidth < 720 ? 'bottom' : 'inline') : undefined}
           onOpenPath={(relPath, line) => {
             if (activeSessionId && scopeId) void openWorkspaceFile(activeSessionId, scopeId, relPath, line)
           }}
         />
+        </div>
       </div>
 
       {lspPopoverOpen && (

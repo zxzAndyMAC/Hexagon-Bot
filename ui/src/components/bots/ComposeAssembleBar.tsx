@@ -3,6 +3,7 @@ import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BotDraft, ComposeDraftKind } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { stripLeadingEmoji } from '@/lib/grapheme'
 import { bindingFor } from '@/keymap'
 import { sanitizeSlotsForWire } from '@/lib/fallbackSlotHelpers'
 import { Icon } from '@/components/Icon'
@@ -406,7 +407,7 @@ export function ComposeAssembleBar() {
                         ].join(' ')}
                       >
                         <Avatar agentId={member.temp_id} name={member.display_name} size={18} />
-                        <span>{member.display_name}</span>
+                        <span>{stripLeadingEmoji(member.display_name)}</span>
                       </button>
                       {canRemove && (
                         <button

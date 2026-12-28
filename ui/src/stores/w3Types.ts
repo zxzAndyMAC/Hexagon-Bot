@@ -165,6 +165,14 @@ export interface DraftSaveWarning {
   maxAttachments?: number
 }
 
+export interface ComposerSendSnapshot {
+  rawDraft: string
+  snippets: PastedSnippet[]
+  attachments: MessageAttachment[]
+  richAttachments: RichComposerAttachment[]
+  composedText: string
+}
+
 export interface W3SliceHost {
   client: HexClient
   backends: AgentBackendStatus[]
@@ -176,6 +184,7 @@ export interface W3SliceHost {
   liveTurns: Record<SessionId, unknown>
   boundWorkspaces: BoundWorkspaceScope[]
   boundWorkspacesLoaded: boolean
+  skillManifests?: SkillManifestSummary[]
   worktreeReclaimNotice: {
     workspaceScopeId: WorkspaceScopeId
     worktreeId: WorktreeId
@@ -198,11 +207,12 @@ export interface W3SliceHost {
   setSettingsOpen: (open: boolean) => void
   setSessionDraft: (sessionId: SessionId, text: string) => void
   selectSession: (sessionId: SessionId) => Promise<void>
+  clearPastedSnippets?: (sessionId: SessionId) => void
   sendMessage: (
     sessionId: SessionId,
     text?: string,
     mentions?: BotId[],
-    opts?: { isolateComposer?: boolean },
+    opts?: { isolateComposer?: boolean; snapshot?: ComposerSendSnapshot },
   ) => Promise<boolean>
   cancelActiveTurn: (sessionId: SessionId) => Promise<boolean>
   refreshWorktrees: (workspaceScopeId: WorkspaceScopeId) => Promise<WorktreeSummary[]>
@@ -445,6 +455,7 @@ export interface AppSettingsSlice {
     slash_command?: SlashCommandSummary | null
     lifecycle_hook?: LifecycleHookSpecSummary | null
   }) => Promise<SkillManifestSummary | null>
+  deleteSkill: (name: string, scope: SkillScope) => Promise<'deleted' | 'conflict' | 'not_found' | 'failed'>
   dedupeMemories: (opts?: {
     workspace_scope_id?: WorkspaceScopeId | null
     bot_id?: BotId | null
@@ -500,6 +511,8 @@ export interface ComposerQueueSlice {
   onSessionDraftMutated: (sessionId: SessionId, source?: 'text' | 'stash' | 'attachments' | 'blur') => void
   flushPendingDraftSave: (sessionId: SessionId) => Promise<void>
   prepareSessionDraftForSend: (sessionId: SessionId) => Promise<void>
+  beginPendingUserSend: (sessionId: SessionId) => void
+  endPendingUserSend: (sessionId: SessionId) => void
   onSessionDraftSendOptimisticClear: (sessionId: SessionId) => void
   onSessionDraftSendAccepted: (sessionId: SessionId) => void
   onSessionDraftSendFailed: (sessionId: SessionId, restoredDraft: string) => void
@@ -509,6 +522,10 @@ export interface ComposerQueueSlice {
   resolveDraftConflict: (sessionId: SessionId, choice: DraftConflictChoice) => Promise<void>
   resetDraftPersistenceTransient: () => void
   enqueueComposerMessage: (sessionId: SessionId, text: string, mentions?: BotId[]) => QueuedComposerMessage | null
+  submitComposerMessage: (
+    sessionId: SessionId,
+    opts?: { explicitText?: string; mentions?: BotId[] },
+  ) => Promise<'sent' | 'queued' | 'noop'>
   removeQueuedMessage: (sessionId: SessionId, id: string) => void
   editQueuedMessage: (sessionId: SessionId, id: string) => string | null
   relayNextQueuedMessage: (sessionId: SessionId) => Promise<boolean>

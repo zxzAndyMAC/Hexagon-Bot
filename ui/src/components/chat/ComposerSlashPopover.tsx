@@ -2,6 +2,14 @@
 import { useTranslation } from 'react-i18next'
 import type { SlashCommandEntry, SlashCommandSource } from '@hexagon/protocol-ts'
 
+const BUILTIN_SLASH_DESC_KEY: Readonly<Record<string, string>> = {
+  '/new': 'slash.builtinDesc.new',
+  '/clear': 'slash.builtinDesc.clear',
+  '/compact': 'slash.builtinDesc.compact',
+  '/model': 'slash.builtinDesc.model',
+  '/epochs': 'slash.builtinDesc.epochs',
+}
+
 function sourceLabelKey(source: SlashCommandSource): string {
   switch (source) {
     case 'builtin':
@@ -52,6 +60,8 @@ export function ComposerSlashPopover({
               </div>
               {builtins.map(({ entry, idx }) => {
                 const selected = idx === activeIdx
+                const descKey = BUILTIN_SLASH_DESC_KEY[entry.command]
+                const localizedDesc = descKey ? t(descKey) : entry.description
                 return (
                   <button
                     key={`${entry.source}:${entry.command}`}
@@ -74,8 +84,8 @@ export function ComposerSlashPopover({
                           <span className="truncate text-[11px] text-ink-3">{entry.argument_hint}</span>
                         )}
                       </div>
-                      <div className="truncate text-[11px] text-ink-3" title={entry.description}>
-                        {entry.description}
+                      <div className="truncate text-[11px] text-ink-3" title={localizedDesc}>
+                        {localizedDesc}
                       </div>
                     </div>
                   </button>

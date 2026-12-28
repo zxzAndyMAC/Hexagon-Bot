@@ -81,6 +81,7 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const skillManifests = useAppStore((s) => s.skillManifests)
   const boundWorkspaces = useAppStore((s) => s.boundWorkspaces)
   const createSkill = useAppStore((s) => s.createSkill)
+  const deleteSkill = useAppStore((s) => s.deleteSkill)
   const refreshMcpServers = useAppStore((s) => s.refreshMcpServers)
   const refreshSkills = useAppStore((s) => s.refreshSkills)
   const slashCommands = useAppStore((s) => s.slashCommands)
@@ -104,6 +105,9 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
   const [skillScopeValue, setSkillScopeValue] = useState('global')
   const [skillBody, setSkillBody] = useState('')
   const [skillCreating, setSkillCreating] = useState(false)
+  const [confirmDeleteSkillKey, setConfirmDeleteSkillKey] = useState<string | null>(null)
+  const [deletingSkillKey, setDeletingSkillKey] = useState<string | null>(null)
+  const [skillDeleteErrorByKey, setSkillDeleteErrorByKey] = useState<Record<string, string | null>>({})
   const skillBodyRef = useRef<HTMLTextAreaElement | null>(null)
 
   useEffect(() => {
@@ -517,22 +521,96 @@ export function ConnectorsMcpSkillsTab({ mode }: { mode: 'connectors' | 'mcp' | 
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" data-slot="skills-catalog-list">
-              {manifests.map((sk) => (
-                <div
-                  key={`${sk.scope.kind}:${sk.name}:${sk.content_digest}`}
-                  data-skill-manifest={sk.name}
-                  className="flex flex-col gap-1 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-mono text-[12.5px] font-medium text-ink">{sk.name}</span>
-                    <div className="flex items-center gap-1">
-                      {sk.slash_command && <Badge variant="neutral">{sk.slash_command.command}</Badge>}
-                      <Badge variant="line">{skillScopeLabel(sk.scope, t)}</Badge>
+              {manifests.map((sk) => {
+                const skillKey = `${sk.scope.kind}:${sk.scope.kind === 'workspace' ? sk.scope.workspace_scope_id : sk.scope.kind === 'bot' ? sk.scope.bot_id : 'global'}:${sk.name}`
+                const isConfirming = confirmDeleteSkillKey === skillKey
+                const isDeleting = deletingSkillKey === skillKey
+                const deleteErr = skillDeleteErrorByKey[skillKey]
+                return (
+                  <div
+                    key={`${skillKey}:${sk.content_digest}`}
+                    data-skill-manifest={sk.name}
+                    className="flex flex-col gap-1.5 rounded-[var(--r-card)] bg-surface p-3 shadow-[var(--shadow-card)]"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-[12.5px] font-medium text-ink">{sk.name}</span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {sk.slash_command && <Badge variant="neutral">{sk.slash_command.command}</Badge>}
+                        <Badge variant="line">{skillScopeLabel(sk.scope, t)}</Badge>
+                      </div>
+                    </div>
+                    <p className="line-clamp-2 text-[11.5px] text-ink-2">{sk.trigger_description}</p>
+                    {deleteErr && (
+                      <p role="alert" data-skill-delete-error={sk.name} className="text-[11px] text-red-ink">
+                        {deleteErr}
+                      </p>
+                    )}
+                    <div className="mt-auto flex items-center justify-end gap-1.5 pt-1">
+                      {isConfirming ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={isDeleting}
+                            data-skill-delete-cancel={sk.name}
+                            onClick={() => setConfirmDeleteSkillKey(null)}
+                          >
+                            {t('common.cancel')}
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="danger"
+                            loading={isDeleting}
+                            data-skill-delete-confirm={sk.name}
+                            onClick={async () => {
+                              setDeletingSkillKey(skillKey)
+                              setSkillDeleteErrorByKey((prev) => ({ ...prev, [skillKey]: null }))
+                              try {
+                                const outcome = await deleteSkill(sk.name, sk.scope)
+                                if (outcome === 'deleted') {
+                                  setConfirmDeleteSkillKey(null)
+                                } else if (outcome === 'conflict') {
+                                  setConfirmDeleteSkillKey(null)
+                                  setSkillDeleteErrorByKey((prev) => ({
+                                    ...prev,
+                                    [skillKey]: t('skills.deleteConflictBound', { name: sk.name }),
+                                  }))
+                                } else if (outcome === 'not_found') {
+                                  setConfirmDeleteSkillKey(null)
+                                  setSkillDeleteErrorByKey((prev) => ({
+                                    ...prev,
+                                    [skillKey]: t('skills.deleteNotFound', { name: sk.name }),
+                                  }))
+                                }
+                              } finally {
+                                setDeletingSkillKey(null)
+                              }
+                            }}
+                          >
+                            <Trash2 className="size-3" />
+                            {t('skills.confirmDeleteBtn')}
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="text-red-ink"
+                          disabled={isDeleting}
+                          data-skill-delete-btn={sk.name}
+                          onClick={() => {
+                            setSkillDeleteErrorByKey((prev) => ({ ...prev, [skillKey]: null }))
+                            setConfirmDeleteSkillKey(skillKey)
+                          }}
+                        >
+                          <Trash2 className="size-3" />
+                          {t('common.delete')}
+                        </Button>
+                      )}
                     </div>
                   </div>
-                  <p className="line-clamp-2 text-[11.5px] text-ink-2">{sk.trigger_description}</p>
-                </div>
-              ))}
+                )
+              })}
             </div>
           )}
           {(manifests.length === 0 || !hasWorkspaceSkills) && (

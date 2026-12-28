@@ -110,17 +110,32 @@ export function NeedsYouView() {
     setActiveView('chat')
   }
 
+  const localizePatrolText = (raw: string): string => {
+    switch (raw.trim()) {
+      case 'Review project rules':
+        return t('needsYou.patrolReviewProjectRulesTitle')
+      case 'The selected project has no saved rules.':
+        return t('needsYou.patrolReviewProjectRulesSummary')
+      case 'Review workspace selection':
+        return t('needsYou.patrolReviewWorkspaceTitle')
+      case 'This bot has no default workspace.':
+        return t('needsYou.patrolReviewWorkspaceSummary')
+      default:
+        return raw
+    }
+  }
+
   const localizeEntryTitle = (raw: string): string => {
     if (raw === 'Tool permission') return t('needsYou.toolPermissionTitle')
     if (raw === 'Recovery review') return t('needsYou.recoveryReviewTitle')
-    return raw
+    return localizePatrolText(raw)
   }
 
   const localizeEntrySummary = (raw: string): string => {
     if (raw === 'External write requires reconciliation') {
       return t('needsYou.externalWriteReconciliationSummary')
     }
-    return raw
+    return localizePatrolText(raw)
   }
 
   const resolveWorkspaceBadge = (
@@ -400,8 +415,12 @@ export function NeedsYouView() {
 
                   {entry.detail.kind === 'look_around_suggestion' && (
                     <div className="min-w-0 overflow-hidden rounded-[var(--r-sm)] bg-inset p-3 text-[12px] text-ink-2 ring-1 ring-line-soft">
-                      <div className="min-w-0 break-words font-medium text-ink">{entry.detail.suggestion.title}</div>
-                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-ink-2">{entry.detail.suggestion.evidence_summary}</p>
+                      <div className="min-w-0 break-words font-medium text-ink">
+                        {localizePatrolText(entry.detail.suggestion.title)}
+                      </div>
+                      <p className="mt-1 break-words [overflow-wrap:anywhere] text-ink-2">
+                        {localizePatrolText(entry.detail.suggestion.evidence_summary)}
+                      </p>
                     </div>
                   )}
 

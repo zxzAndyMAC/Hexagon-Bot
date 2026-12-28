@@ -46,6 +46,26 @@ export interface AskQuestionWizardCardProps {
   onOpenFile?: (path: string, line?: number) => void
 }
 
+const RECOMMENDED_SUFFIX_RE = /\s*[([（【]\s*recommended\s*[)\]）】]\s*$/i
+const RECOMMENDED_PREFIX_RE = /^\s*[([（【]\s*recommended\s*[)\]）】]\s*/i
+
+function parseWizardOptionLabel(
+  rawLabel: string,
+  recommended?: boolean,
+): { cleanLabel: string; isRecommended: boolean } {
+  let clean = rawLabel.trim()
+  let isRecommended = Boolean(recommended)
+  if (RECOMMENDED_SUFFIX_RE.test(clean)) {
+    clean = clean.replace(RECOMMENDED_SUFFIX_RE, '').trim()
+    isRecommended = true
+  }
+  if (RECOMMENDED_PREFIX_RE.test(clean)) {
+    clean = clean.replace(RECOMMENDED_PREFIX_RE, '').trim()
+    isRecommended = true
+  }
+  return { cleanLabel: clean || rawLabel, isRecommended }
+}
+
 function wizardStateBadgeMeta(
   state: AskWizardState,
   t: (k: string) => string,
@@ -302,6 +322,7 @@ export function AskQuestionWizardCard({
         >
           {currentQuestion.options.map((opt) => {
             const selected = (currentDraft.selected_option_ids ?? []).includes(opt.option_id)
+            const { cleanLabel, isRecommended } = parseWizardOptionLabel(opt.label, opt.recommended)
             return (
               <SelectableOptionCard
                 key={opt.option_id}
@@ -309,10 +330,10 @@ export function AskQuestionWizardCard({
                 selected={selected}
                 disabled={isReadOnly || busy}
                 data-wizard-option={opt.option_id}
-                title={opt.label}
+                title={cleanLabel}
                 description={opt.description ?? undefined}
                 badge={
-                  opt.recommended ? (
+                  isRecommended ? (
                     <Badge variant="neutral" data-wizard-recommended={opt.option_id}>
                       <Sparkles className="size-2.5" />
                       {t('askWizard.recommendedBadge')}

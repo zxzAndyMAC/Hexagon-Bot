@@ -5,12 +5,13 @@ import { useTranslation } from 'react-i18next'
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, GitBranch, LocateFixed, Pencil, Search, X } from 'lucide-react'
 import type { Bot, BotId, EpochInheritMode, SafeU64, SessionId, TimelineEntry, UuidV7 } from '@hexagon/protocol-ts'
 import { useAppStore } from '@/store'
+import { isComposingEvent } from '@/keymap'
 import { selectSessionContextEpochBucket, type BotContextEpochSummaryCompat } from '@/stores/sessionEpochSlice'
 import { BotAvatarWithPresence, type CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
 
 interface SegmentVm {
   epochNo: number; representativeId: UuidV7; allIds: UuidV7[]; title: string; isActive: boolean; archivedInUi: boolean
-  inheritMode: EpochInheritMode; createdAtMs: SafeU64; memberBotIds: BotId[]; startSeq: SafeU64; endSeq: SafeU64
+  inheritMode: EpochInheritMode; createdAtMs: SafeU64 | null; memberBotIds: BotId[]; startSeq: SafeU64; endSeq: SafeU64
   firstEntrySeq: SafeU64 | null; dividerSeq: SafeU64 | null; messageCount: number; capsuleId: UuidV7 | null
   beforePct: number | null; afterPct: number | null; tokensSaved: SafeU64 | null
 }
@@ -63,7 +64,8 @@ function buildSegments(contextEpochs: readonly BotContextEpochSummaryCompat[], e
       epochNo, representativeId: first.context_epoch_id, allIds: items.map((i) => i.context_epoch_id),
       title: first.title?.trim() || firstMsg.trim().slice(0, 36) || `#${epochNo}`,
       isActive: items.some((i) => i.status === 'active'), archivedInUi: items.every((i) => Boolean(i.archived_in_ui)),
-      inheritMode: first.inherit_mode ?? 'handoff_capsule', createdAtMs: first.created_at_ms ?? Date.now(),
+      inheritMode: first.inherit_mode ?? 'handoff_capsule',
+      createdAtMs: first.created_at_ms ?? curDiv?.timestamp_ms ?? msgs[0]?.timestamp_ms ?? segEntries[0]?.timestamp_ms ?? null,
       memberBotIds: [...new Set(items.map((i) => i.bot_id))], startSeq, endSeq,
       firstEntrySeq: msgs[0]?.seq ?? segEntries[0]?.seq ?? null, dividerSeq: curDiv?.seq ?? null,
       messageCount: msgs.length, capsuleId: first.capsule_id ?? null,
@@ -179,7 +181,27 @@ export function EpochHistoryDrawer({ sessionId, open, onClose, triggerRef, bots,
         <div className="shrink-0 border-b border-line-soft px-3 py-2">
           <div className="flex items-center gap-1.5 rounded-[var(--r-sm)] bg-inset px-2.5 py-1.5 ring-1 ring-line-soft focus-within:ring-[var(--accent)]">
             <Search className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
-            <input ref={searchInputRef} type="text" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('contextSegment.drawerSearchPlaceholder')} aria-label={t('contextSegment.drawerSearchPlaceholder')} data-epoch-drawer-search className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-3" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (isComposingEvent(e)) return
+                if (e.key === 'Enter' && trimmedQuery && displayedSegments.length > 0) {
+                  e.preventDefault()
+                  const firstSeg = displayedSegments[0]
+                  const firstHits = searchHitsByNo.get(firstSeg.epochNo) ?? []
+                  const targetSeq =
+                    firstHits[0]?.seq ?? firstSeg.firstEntrySeq ?? firstSeg.dividerSeq ?? Math.max(1, firstSeg.startSeq)
+                  jumpToSeq(targetSeq)
+                }
+              }}
+              placeholder={t('contextSegment.drawerSearchPlaceholder')}
+              aria-label={t('contextSegment.drawerSearchPlaceholder')}
+              data-epoch-drawer-search
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-3"
+            />
             {query && <button type="button" aria-label={t('contextSegment.clearSearch')} onClick={() => setQuery('')} className="cursor-pointer text-ink-3 hover:text-ink"><X className="size-3" /></button>}
           </div>
         </div>
@@ -215,7 +237,7 @@ export function EpochHistoryDrawer({ sessionId, open, onClose, triggerRef, bots,
 
                     <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-3">
                       <span>{t('contextSegment.segmentN', { n: seg.epochNo })}</span>
-                      <span>{fmtTime(seg.createdAtMs)}</span>
+                      {seg.createdAtMs != null && <span data-epoch-item-time>{fmtTime(seg.createdAtMs)}</span>}
                       <span className="tabular-nums">{t('contextSegment.messageCount', { count: seg.messageCount })}</span>
                       {seg.beforePct != null && seg.afterPct != null ? (
                         <span

@@ -451,7 +451,12 @@
     "permStandardWorkspace": "标准工作区（受会话审批约束）",
     "permReadOnly": "仅只读规划",
     "permStandardBadge": "标准工作区",
-    "permReadOnlyBadge": "只读"
+    "permReadOnlyBadge": "只读",
+    "privateChainSuffix": "专属路由",
+    "permissionSaved": "权限模式已保存。",
+    "permissionSaveFailed": "保存权限模式失败，请稍后重试。",
+    "defaultWorkspaceSaved": "默认工作区已保存。",
+    "defaultWorkspaceSaveFailed": "保存默认工作区失败。"
   },
   "engines": {
     "sectionBackends": "统一引擎探活与引导",
@@ -997,7 +1002,11 @@
     "createdToast": "已创建技能 {{name}}",
     "namePlaceholder": "技能名称（不可含 ':'）",
     "triggerPlaceholder": "触发条件说明",
-    "scopeSelectLabel": "生效范围"
+    "scopeSelectLabel": "生效范围",
+    "deletedToast": "已删除技能「{{name}}」。",
+    "deleteConflictBound": "技能「{{name}}」仍被 Bot 启用绑定，请先解除绑定后再删除。",
+    "deleteNotFound": "无法删除「{{name}}」（不存在或为磁盘自动发现的技能）。",
+    "confirmDeleteBtn": "确认删除"
   },
   "pty": {
     "title": "受管终端",
@@ -1128,7 +1137,10 @@
     "staleAttemptHint": "点击重试即可按最新状态重新发起，或切换到其他就绪引擎。",
     "actionRejectedTitle": "该操作已被取消或未获放行。",
     "actionRejectedHint": "如需继续执行，请在审批卡选择允许或调整本会话权限档位后重试。",
-    "invalidFrameHint": "请直接重试；若在浏览器批注中反复出现，请清空旧批注后再发送。"
+    "invalidFrameHint": "请直接重试；若在浏览器批注中反复出现，请清空旧批注后再发送。",
+    "turnFailedModifiedWorkspaceTitle": "回合在修改了 {{count}} 个工作区文件后中断",
+    "turnFailedModifiedWorkspaceDesc": "重试前请先检查或回滚已改动文件：{{paths}}",
+    "turnFailedModifiedWorkspaceToast": "回合在修改 {{count}} 个文件（{{paths}}）后中断，请先检查变更。"
   },
   "attachments": {
     "clickPreviewIde": "点击在右侧 IDE 预览",
@@ -1177,7 +1189,9 @@
     "aiRouteUnconfiguredHint": "尚未配置专用的图像生成路由。",
     "configureImageRouteBtn": "前往模型服务配置",
     "deletedToast": "已移除头像",
-    "generatedToast": "AI 头像已生成"
+    "generatedToast": "AI 头像已生成",
+    "emojiPickerTitle": "选择 Emoji 头像",
+    "emojiCustomPlaceholder": "自定义"
   },
   "connectors": {
     "title": "外部连接器",
@@ -1509,7 +1523,11 @@
     },
     "toolPermissionTitle": "工具权限审批",
     "recoveryReviewTitle": "中断恢复核查",
-    "externalWriteReconciliationSummary": "外部写入操作结果待人工核对与解锁"
+    "externalWriteReconciliationSummary": "外部写入操作结果待人工核对与解锁",
+    "patrolReviewProjectRulesTitle": "检查项目规则",
+    "patrolReviewProjectRulesSummary": "所选项目尚未保存规则。",
+    "patrolReviewWorkspaceTitle": "检查工作区选择",
+    "patrolReviewWorkspaceSummary": "这个机器人还没有默认工作区。"
   },
   "permission": {
     "title": "会话权限模式",
@@ -2063,7 +2081,14 @@
     "manageCustomLink": "管理自定义命令",
     "skillsSectionTitle": "自定义 Slash 命令",
     "skillsSectionHint": "在聊天输入框输入 / 即可展开",
-    "skillsSectionEmpty": "暂未发现自定义 Slash 命令。"
+    "skillsSectionEmpty": "暂未发现自定义 Slash 命令。",
+    "builtinDesc": {
+      "new": "在当前会话原地开启新的上下文分段",
+      "clear": "清空草稿或开启可撤销的新上下文分段",
+      "compact": "压缩当前对话历史以释放上下文窗口",
+      "model": "切换当前会话的模型或思考强度",
+      "epochs": "打开上下文分段历史抽屉"
+    }
   },
   "cascader": {
     "dialogAria": "选择引擎、模型与推理强度",
@@ -2717,7 +2742,9 @@
     "ptyOwnerBadge": "原生 CLI 独占中",
     "claudeEpochRecommendedTitle": "建议开启新对话阶段",
     "startNewEpochBtn": "开启新对话阶段",
-    "claudeEpochRotateHint": "原生 CLI 修改工作区规则或权限后刷新上下文"
+    "claudeEpochRotateHint": "原生 CLI 修改工作区规则或权限后刷新上下文",
+    "returnedZeroTurns": "已从 {{engine}} 返回，本次未产生新回合。",
+    "returnedWithTurns": "已从 {{engine}} 返回，共同步 {{count}} 个新回合。"
   },
   "tier0Manifest": {
     "sectionTitle": "自定义 CLI 适配器",
@@ -2923,7 +2950,7 @@
     },
     "safeCloneSubmit": "开始安全克隆",
     "doctorTitle": "环境体检",
-    "doctorSubtitle": "用通俗语言说明环境状态，并仅提供受控白名单修复动作。",
+    "doctorSubtitle": "用通俗语言说明环境状态，并提供安全的受控修复操作。",
     "doctorRerun": "重新体检",
     "doctorRunning": "正在检查环境…",
     "doctorEmpty": "暂无体检结果。",
@@ -2933,7 +2960,7 @@
     "doctorDomain": {
       "runtime_and_sandbox": "运行时与隔离",
       "git_ssh_auth": "Git 与 SSH 认证",
-      "cli_acp_engines": "CLI 与 ACP 引擎",
+      "cli_acp_engines": "本地 AI 引擎",
       "keychain_and_secrets": "钥匙串与凭据",
       "disk_and_build_cache": "磁盘与构建缓存",
       "network_connectivity": "网络连通性"
@@ -2949,7 +2976,7 @@
       "open_keychain_access_guide": "查看钥匙串指引",
       "reinit_worktree_pool_slot": "重置预热工作树槽位",
       "reset_stale_socket": "重置本地连接",
-      "open_cli_login_escape_hatch": "打开 CLI 登录"
+      "open_cli_login_escape_hatch": "打开引擎登录"
     },
     "doctorCause": {
       "runtimeOk": "工作区隔离与运行时组件工作正常。",

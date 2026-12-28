@@ -49,8 +49,27 @@ import { EMPTY_ASK_WIZARD_IDS, EMPTY_QUESTION_BUBBLE_IDS } from '@/stores/askCol
 export { AttachmentCard } from './ChatMessageParts'
 
 const REJECTED_ACTION_SENTINEL = 'Requested action was rejected.'
-function hasRejectedApprovalReceipt(receipts: readonly ToolReceiptSummary[]): boolean {
-  return receipts.some((r) => r.payload?.kind === 'approval' && r.payload.resolution === 'rejected')
+const CLI_INTEROP_RETURNED_RE = /^Returned from (.+?)(?:\s+CLI)?\.\s*(\d+)\s+new turns? detected\.?$/i
+const CLI_INTEROP_NATIVE_DELTA_RE = /^Native (.+?)(?:\s+CLI)? delta \((\d+)\s+turns?\)\.?$/i
+
+function localizeCliInteropGoal(
+  rawGoal: string | null | undefined,
+  engineLabel: string,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string | null {
+  if (!rawGoal) return null
+  const trimmed = rawGoal.trim()
+  if (!trimmed) return null
+  const retMatch = CLI_INTEROP_RETURNED_RE.exec(trimmed) ?? CLI_INTEROP_NATIVE_DELTA_RE.exec(trimmed)
+  if (retMatch) {
+    const count = Number.parseInt(retMatch[2], 10)
+    if (Number.isFinite(count)) {
+      return count === 0
+        ? t('cliInterop.returnedZeroTurns', { engine: engineLabel })
+        : t('cliInterop.returnedWithTurns', { engine: engineLabel, count })
+    }
+  }
+  return trimmed
 }
 
 function formatMessageTime(tsMs?: number | null): string {
@@ -596,11 +615,14 @@ export const ChatMessageItem = memo(function ChatMessageItem({
           {timestamp && <span className="font-mono text-[11px] text-ink-3">{timestamp}</span>}
         </div>
 
-        {summary.goal && (
-          <p className="mt-2 break-words text-[12.5px] text-ink" data-cli-interop-goal>
-            {summary.goal}
-          </p>
-        )}
+        {(() => {
+          const localizedGoal = localizeCliInteropGoal(summary.goal, backendDisplayName(k.backend_id), t)
+          return localizedGoal ? (
+            <p className="mt-2 break-words text-[12.5px] text-ink" data-cli-interop-goal>
+              {localizedGoal}
+            </p>
+          ) : null
+        })()}
 
         {edits.length > 0 && (
           <div className="mt-2 flex flex-col gap-1" data-cli-interop-edits>
@@ -647,7 +669,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
   const roleLabel = botObj?.soul?.markdown?.startsWith('# ')
     ? botObj.soul.markdown.split('\n')[0].replace(/^#\s+/, '')
     : null
-  const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL && hasRejectedApprovalReceipt(k.tool_receipts)
+  const isRejectedActionSentinel = k.text.trim() === REJECTED_ACTION_SENTINEL
   const displayAssistantText = isRejectedActionSentinel ? t('chat.rejectedActionSettled') : k.text
   const triggerAssistantReply = (selectedText?: string | null) =>
     onReply(entry.seq, botName(k.bot_id), isRejectedActionSentinel ? null : selectedText, k.text)
@@ -758,7 +780,7 @@ export const ChatMessageItem = memo(function ChatMessageItem({
             onQuickReply={triggerAssistantReply}
             onForkFromHere={onForkFromHere ? () => void onForkFromHere(entry.seq) : undefined}
             forkDisabled={liveTurnActive}
-            className="msg-body max-w-none border-0 bg-transparent p-0"
+            className="msg-body min-w-0 w-full max-w-full border-0 bg-transparent p-0"
           >
             <MarkdownBody
               workspaceRootPath={workspaceRootPath}
@@ -867,7 +889,7 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
   const botObj = bots.find((b) => b.bot_id === liveTurn.bot_id)
   const label = botObj?.display_name ?? liveTurn.bot_id
   const displayLiveText =
-    liveTurn.text.trim() === REJECTED_ACTION_SENTINEL && hasRejectedApprovalReceipt(liveTurn.tool_receipts)
+    liveTurn.text.trim() === REJECTED_ACTION_SENTINEL
       ? t('chat.rejectedActionSettled')
       : liveTurn.text
 
@@ -934,7 +956,7 @@ export const LiveTurnMessageItem = memo(function LiveTurnMessageItem({
             onResolveApproval={onResolveApproval}
           />
           {liveTurn.text ? (
-            <div className="msg-body live max-w-none border-0 bg-transparent p-0" data-streaming-caret="true">
+            <div className="msg-body live min-w-0 w-full max-w-full border-0 bg-transparent p-0" data-streaming-caret="true">
               <MarkdownBody
                 workspaceRootPath={workspaceRootPath}
                 onOpenFile={onOpenFile}

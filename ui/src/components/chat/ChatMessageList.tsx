@@ -18,7 +18,12 @@ import type {
   WorkspaceScopeId,
 } from '@hexagon/protocol-ts'
 import type { CustomAvatarMeta } from '@/components/ui/BotAvatarWithPresence'
-import { clearUnclampedForwardHeight, syncScrollBottomOnLayout } from '@/hooks/useStickToBottom'
+import {
+  clearUnclampedForwardHeight,
+  getSessionScrollAnchor,
+  recordSessionScrollAnchor,
+  syncScrollBottomOnLayout,
+} from '@/hooks/useStickToBottom'
 import { useAppStore } from '@/store'
 import { selectSessionContextEpochBucket, type ContextEpochPendingTransition } from '@/stores/sessionEpochSlice'
 import { ChatMessageItem, LiveTurnMessageItem } from './ChatMessageItem'
@@ -81,7 +86,7 @@ function VirtuosoLiveTurnFooter({ context }: { context?: VirtuosoListContext }) 
         />
       )}
       {context.visibleLiveTurn && (
-        <div className="w-full flow-root" data-slot="live-turn-row">
+        <div className="min-w-0 w-full flow-root" data-slot="live-turn-row">
           <LiveTurnMessageItem
             liveTurn={context.visibleLiveTurn}
             sessionId={context.sessionId}
@@ -440,9 +445,11 @@ export function ChatMessageList({
     prevHadLiveTurnRef.current = hasLiveTurn
     if (sessionChanged) {
       programmaticClampTopRef.current = null
-      userScrolledUpRef.current = false
-      isAtBottomRef.current = true
-      setIsAtBottom(true)
+      const savedAnchor = getSessionScrollAnchor(sessionId)
+      const restoreScrolledUp = Boolean(savedAnchor && !savedAnchor.isAtBottom)
+      userScrolledUpRef.current = restoreScrolledUp
+      isAtBottomRef.current = !restoreScrolledUp
+      setIsAtBottom(!restoreScrolledUp)
     }
 
     const scroller = scrollParentRef.current
@@ -714,7 +721,7 @@ export function ChatMessageList({
       const rotationId = entry.kind.kind === 'context_epoch_divider' ? entry.kind.rotation_id : ''
 
       return (
-        <div id={regionId ?? `timeline-row-${entry.seq}`} className={`w-full flow-root ${rowPaddingClass}`}>
+        <div id={regionId ?? `timeline-row-${entry.seq}`} className={`min-w-0 w-full flow-root ${rowPaddingClass}`}>
           <ChatMessageItem
             entry={entry}
             sessionId={sessionId}
@@ -841,6 +848,19 @@ export function ChatMessageList({
     [hostProvidesScrollPill],
   )
 
+  const handleVirtuosoRangeChanged = useCallback(
+    (range: { startIndex: number; endIndex: number }) => {
+      if (!sessionId) return
+      const topRow = visibleRows[range.startIndex]
+      if (!topRow) return
+      recordSessionScrollAnchor(sessionId, {
+        topIndex: range.startIndex,
+        topSeq: topRow.entry.seq,
+      })
+    },
+    [sessionId, visibleRows],
+  )
+
   const handleJumpToBottom = () => {
     userScrolledUpRef.current = false
     isAtBottomRef.current = true
@@ -856,23 +876,42 @@ export function ChatMessageList({
     if (scrollParentRef.current) {
       prevScrollTopRef.current = scrollParentRef.current.scrollTop
     }
+    if (sessionId) {
+      const lastIdx = Math.max(0, visibleRows.length - 1)
+      recordSessionScrollAnchor(sessionId, {
+        scrollTop: scrollParentRef.current?.scrollTop ?? 0,
+        isAtBottom: true,
+        topIndex: visibleRows.length > 0 ? lastIdx : null,
+        topSeq: visibleRows[lastIdx]?.entry.seq ?? null,
+      })
+    }
   }
 
   const initialItemCount = Math.min(visibleRows.length, VIRTUAL_INITIAL_ITEM_CAP)
-  const initialTopMostItemIndex =
-    !isTestDom && highlightedSeq == null && visibleRows.length > 0
-      ? visibleRows.length - 1
-      : undefined
+  const savedAnchor = getSessionScrollAnchor(sessionId)
+  const initialTopMostItemIndex = (() => {
+    if (isTestDom || highlightedSeq != null || visibleRows.length === 0) return undefined
+    if (savedAnchor && !savedAnchor.isAtBottom) {
+      if (savedAnchor.topSeq != null) {
+        const seqIdx = visibleRows.findIndex((r) => r.entry.seq === savedAnchor.topSeq)
+        if (seqIdx >= 0) return seqIdx
+      }
+      if (savedAnchor.topIndex != null) {
+        return Math.max(0, Math.min(visibleRows.length - 1, savedAnchor.topIndex))
+      }
+    }
+    return visibleRows.length - 1
+  })()
   // react-virtuoso@4.x treats `initialItemCount` + `initialTopMostItemIndex` together as an
   // unbounded range `[topMost .. topMost + initialItemCount - 1]`, indexing `data[N] === undefined`
   // when `2 <= N <= 46`. Keep `initialItemCount` strictly for layout-less test DOMs and anchor real
-  // browsers/WKWebView to the bottom solely via `initialTopMostItemIndex`.
+  // browsers/WKWebView solely via `initialTopMostItemIndex`.
   const virtuosoInitialItemCount = isTestDom ? initialItemCount : undefined
 
   return (
     <div
       ref={handleListRef}
-      className="relative flex w-full flex-col [overflow-anchor:none]"
+      className="relative flex min-w-0 w-full flex-col [overflow-anchor:none]"
       style={{ overflowAnchor: 'none' }}
       data-slot="chat-message-list"
       data-virtualized={isVirtualized ? 'true' : 'false'}
@@ -909,6 +948,7 @@ export function ChatMessageList({
             initialTopMostItemIndex={initialTopMostItemIndex}
             computeItemKey={computeItemKey}
             itemContent={renderItem}
+            rangeChanged={handleVirtuosoRangeChanged}
             followOutput={false}
             atBottomStateChange={handleVirtuosoAtBottomChange}
             atBottomThreshold={AT_BOTTOM_THRESHOLD_PX}
@@ -919,7 +959,7 @@ export function ChatMessageList({
       ) : (
         <>
           {visibleRows.map((row, idx) => (
-            <div key={computeItemKey(idx, row)} className="w-full">
+            <div key={computeItemKey(idx, row)} className="min-w-0 w-full">
               {renderItem(idx, row)}
             </div>
           ))}

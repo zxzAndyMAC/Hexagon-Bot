@@ -451,7 +451,12 @@
     "permStandardWorkspace": "標準ワークスペース（承認保護）",
     "permReadOnly": "読み取り専用プランニング",
     "permStandardBadge": "標準ワークスペース",
-    "permReadOnlyBadge": "読み取り専用"
+    "permReadOnlyBadge": "読み取り専用",
+    "privateChainSuffix": "専用ルート",
+    "permissionSaved": "権限プロファイルを保存しました。",
+    "permissionSaveFailed": "権限プロファイルの保存に失敗しました。",
+    "defaultWorkspaceSaved": "既定のワークスペースを保存しました。",
+    "defaultWorkspaceSaveFailed": "既定のワークスペースの保存に失敗しました。"
   },
   "engines": {
     "sectionBackends": "エンジン検出とオンボーディング",
@@ -997,7 +1002,11 @@
     "createdToast": "スキル {{name}} を作成しました",
     "namePlaceholder": "skill-name（':' 不可）",
     "triggerPlaceholder": "トリガー条件の説明",
-    "scopeSelectLabel": "適用範囲"
+    "scopeSelectLabel": "適用範囲",
+    "deletedToast": "スキル「{{name}}」を削除しました。",
+    "deleteConflictBound": "「{{name}}」はボットで有効なため削除できません。先にバインドを解除してください。",
+    "deleteNotFound": "スキル「{{name}}」はここでは削除できません（未登録またはディスク検出）。",
+    "confirmDeleteBtn": "削除を確定"
   },
   "pty": {
     "title": "管理ターミナル",
@@ -1128,7 +1137,10 @@
     "staleAttemptHint": "再試行をクリックして最新状態で実行するか、別の利用可能なエンジンに切り替えてください。",
     "actionRejectedTitle": "要求された操作はキャンセルされました。",
     "actionRejectedHint": "続行する場合は承認するか、このセッションの権限レベルを調整して再試行してください。",
-    "invalidFrameHint": "もう一度お試しください。ブラウザ注釈で繰り返す場合は、古い注釈をクリアして再送信してください。"
+    "invalidFrameHint": "もう一度お試しください。ブラウザ注釈で繰り返す場合は、古い注釈をクリアして再送信してください。",
+    "turnFailedModifiedWorkspaceTitle": "{{count}} 件のワークスペースファイル変更後にターンが失敗しました",
+    "turnFailedModifiedWorkspaceDesc": "再試行する前に変更ファイルを確認または復元してください: {{paths}}",
+    "turnFailedModifiedWorkspaceToast": "{{count}} 件のファイル（{{paths}}）変更後に失敗しました。再試行前に変更を確認してください。"
   },
   "attachments": {
     "clickPreviewIde": "クリックして IDE でプレビュー",
@@ -1177,7 +1189,9 @@
     "aiRouteUnconfiguredHint": "専用の画像生成ルートが未設定です。",
     "configureImageRouteBtn": "プロバイダーで設定",
     "deletedToast": "アバターを削除しました",
-    "generatedToast": "AI アバターを生成しました"
+    "generatedToast": "AI アバターを生成しました",
+    "emojiPickerTitle": "絵文字アイコンを選択",
+    "emojiCustomPlaceholder": "カスタム"
   },
   "connectors": {
     "title": "コネクタ",
@@ -1509,7 +1523,11 @@
     },
     "toolPermissionTitle": "ツール権限の承認",
     "recoveryReviewTitle": "中断リカバリの確認",
-    "externalWriteReconciliationSummary": "外部書き込みの結果について手動確認とロック解除が必要です"
+    "externalWriteReconciliationSummary": "外部書き込みの結果について手動確認とロック解除が必要です",
+    "patrolReviewProjectRulesTitle": "プロジェクトルールを確認",
+    "patrolReviewProjectRulesSummary": "選択したプロジェクトに保存済みのルールはありません。",
+    "patrolReviewWorkspaceTitle": "ワークスペースの選択を確認",
+    "patrolReviewWorkspaceSummary": "このボットには既定のワークスペースがありません。"
   },
   "permission": {
     "title": "セッション権限モード",
@@ -2063,7 +2081,14 @@
     "manageCustomLink": "カスタムコマンドを管理",
     "skillsSectionTitle": "カスタム Slash コマンド",
     "skillsSectionHint": "入力欄で / を入力して展開",
-    "skillsSectionEmpty": "カスタム Slash コマンドはまだありません。"
+    "skillsSectionEmpty": "カスタム Slash コマンドはまだありません。",
+    "builtinDesc": {
+      "new": "ルームを離れずに新しいコンテキスト区間を開始",
+      "clear": "下書きをクリア、または元に戻せる新しい区間を開始",
+      "compact": "会話履歴を圧縮してコンテキスト容量を確保",
+      "model": "このセッションのモデルや推論レベルを切り替え",
+      "epochs": "コンテキスト区間の履歴ドロワーを開く"
+    }
   },
   "cascader": {
     "dialogAria": "エンジン・モデル・推論強度を選択",
@@ -2717,7 +2742,9 @@
     "ptyOwnerBadge": "ネイティブ CLI 実行中",
     "claudeEpochRecommendedTitle": "新しいコンテキスト区切りの開始を推奨",
     "startNewEpochBtn": "新しいコンテキスト区切りを開始",
-    "claudeEpochRotateHint": "ネイティブ CLI でのルール・権限変更後にコンテキストを更新"
+    "claudeEpochRotateHint": "ネイティブ CLI でのルール・権限変更後にコンテキストを更新",
+    "returnedZeroTurns": "{{engine}} から復帰しました。新しいターンはありませんでした。",
+    "returnedWithTurns": "{{engine}} から復帰し、{{count}} 件の新しいターンを同期しました。"
   },
   "tier0Manifest": {
     "sectionTitle": "カスタム CLI アダプター",
@@ -2923,7 +2950,7 @@
     },
     "safeCloneSubmit": "安全クローン開始",
     "doctorTitle": "環境ドクター",
-    "doctorSubtitle": "分かりやすい診断説明と許可リスト済みの安全な修復操作のみを提供します。",
+    "doctorSubtitle": "分かりやすい診断説明と安全なガイド付き修復操作を提供します。",
     "doctorRerun": "再チェック",
     "doctorRunning": "環境をチェックしています…",
     "doctorEmpty": "まだチェック結果はありません。",
@@ -2933,7 +2960,7 @@
     "doctorDomain": {
       "runtime_and_sandbox": "ランタイムと分離",
       "git_ssh_auth": "Git と SSH 認証",
-      "cli_acp_engines": "CLI と ACP エンジン",
+      "cli_acp_engines": "ローカル AI エンジン",
       "keychain_and_secrets": "キーチェーンと認証情報",
       "disk_and_build_cache": "ディスクとビルドキャッシュ",
       "network_connectivity": "ネットワーク接続"
@@ -2949,7 +2976,7 @@
       "open_keychain_access_guide": "キーチェーン案内を開く",
       "reinit_worktree_pool_slot": "ワークツリースロットを初期化",
       "reset_stale_socket": "ローカル接続をリセット",
-      "open_cli_login_escape_hatch": "CLI サインインを開く"
+      "open_cli_login_escape_hatch": "エンジンサインインを開く"
     },
     "doctorCause": {
       "runtimeOk": "ワークスペース分離とランタイム補助機能は正常です。",
